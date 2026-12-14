@@ -8,11 +8,12 @@ use futures_util::TryStreamExt;
 use mnesis::Version;
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
-    CommandCommit, CommandInbox, CommandLookup, GuardedCommit, GuardedWrite, PolicyInbox,
+    CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome, GuardedCommit,
+    GuardedWrite, PolicyInbox, PolicyRevision,
 };
 use mnesis_store::{
-    AppendError, Encode, JsonCodec, PendingBatch, PersistedEnvelope, RawEventStore, SchemaVersion,
-    Store, StreamKey, pending_envelope,
+    AppendError, Encode, JsonCodec, Payload, PendingBatch, PersistedEnvelope, RawEventStore,
+    SchemaVersion, Store, StreamKey, pending_envelope,
 };
 
 use crate::durable::{
@@ -28,12 +29,13 @@ use crate::ports::reminder::{PersistentTimestamp, ReminderDraft, ReminderPort, R
 use super::model::{
     AccountState, CommitFaultController, CommitFaultError, CommitFaultMode, CommitFaultStore,
     Credit, Debit, DoubleCredit, InsufficientBalance, LedgerAccount, LedgerEvent, LegacyAccount,
-    LegacyDeposit, NoOpCommand, V2UpcastCodec, extract_commit_fault_error,
+    LegacyDeposit, NoOpCommand, V2UpcastCodec,
 };
 use super::{
-    DurableConformanceFailure, DurableInstance, LawResult, check_invariant, check_outcome_eq,
-    invariant_violated, store_failure, unexpected_outcome, with_aggregate_codec, with_app,
-    with_commit_fault_apps,
+    DurableConformanceFailure, DurableInstance, FaultEntityResult, GuardedCommitResult, LawResult,
+    check_invariant, check_outcome_eq, extract_entity_error, extract_fault_entity_error,
+    invariant_violated, map_outbox_error, map_reminder_error, store_failure, unexpected_outcome,
+    with_aggregate_codec, with_app, with_commit_fault_apps,
 };
 
 const FIRST_GENERATION: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
@@ -92,88 +94,23 @@ pub(super) fn guarded_commit_label<Position>(commit: &GuardedCommit<Position>) -
     }
 }
 
-pub(super) fn map_entity_error<SetupError, StoreError, Codec, Authority>(
-    context: &'static str,
-    err: EntityError<impl RawEventStore<Error = StoreError>, LedgerAccount, Codec, Authority>,
-) -> DurableConformanceFailure<SetupError, StoreError>
-where
-    Codec: crate::durable::EventCodec<LedgerAccount> + mnesis_store::Decode<LedgerEvent>,
-    Authority: crate::durable::placement::Assignments<String>,
-{
-    match err {
-        EntityError::Store(resolution) => match *resolution {
-            Resolution::Read(cause) | Resolution::ReplayRead { cause, .. } => {
-                DurableConformanceFailure::Store(Box::new(cause))
-            }
-            other => unexpected_outcome(context, other.variant_label()),
-        },
-        other => unexpected_outcome(context, other),
-    }
+pub(super) fn encode_credit_bytes<SetupError, StoreError>(
+    amount: u64,
+) -> Result<Bytes, DurableConformanceFailure<SetupError, StoreError>> {
+    JsonCodec::default()
+        .encode(&LedgerEvent::Credited(amount))
+        .map_err(|err| invariant_violated(format!("encode credit failed: {err}")))
 }
 
-pub(super) fn map_fault_entity_error<SetupError, StoreError>(
-    context: &'static str,
-    err: EntityError<
-        CommitFaultStore<impl PolicyInbox<Error = StoreError> + 'static>,
-        LedgerAccount,
-        JsonCodec,
-        core::convert::Infallible,
-    >,
-) -> DurableConformanceFailure<SetupError, StoreError> {
-    match err {
-        EntityError::Store(resolution) => match *resolution {
-            Resolution::Read(cause) | Resolution::ReplayRead { cause, .. } => {
-                extract_commit_fault_error(cause)
-            }
-            other => unexpected_outcome(context, other.variant_label()),
-        },
-        EntityError::Uncertain {
-            cause: Uncertainty::Store(AppendError::Store(CommitFaultError::Inner(inner))),
-            ..
-        } => DurableConformanceFailure::Store(inner),
-        other => unexpected_outcome(context, other),
-    }
-}
-
-pub(super) trait ResolutionLabel {
-    fn variant_label(&self) -> &'static str;
-}
-
-impl<Backend, A, Codec, AuthorityCause> ResolutionLabel
-    for Resolution<Backend, A, Codec, AuthorityCause>
-where
-    Backend: RawEventStore,
-    A: crate::durable::Hosted,
-    Codec: crate::durable::EventCodec<A>,
-{
-    fn variant_label(&self) -> &'static str {
-        match self {
-            Self::Committed { .. } => "Resolution::Committed",
-            Self::Rejected(_) => "Resolution::Rejected",
-            Self::Current(_) => "Resolution::Current",
-            Self::HostingEpoch(_) => "Resolution::HostingEpoch",
-            Self::Activated(_) => "Resolution::Activated",
-            Self::WriterNotActive { .. } => "Resolution::WriterNotActive",
-            Self::ReminderRefused(_) => "Resolution::ReminderRefused",
-            Self::ReminderStore(_) => "Resolution::ReminderStore",
-            Self::Recovered(_) => "Resolution::Recovered",
-            Self::Missing => "Resolution::Missing",
-            Self::Advance(_) => "Resolution::Advance",
-            Self::Retention(_) => "Resolution::Retention",
-            Self::Unreadable(_) => "Resolution::Unreadable",
-            Self::Read(_) => "Resolution::Read",
-            Self::Policy { .. } => "Resolution::Policy",
-            Self::PolicyChanged { .. } => "Resolution::PolicyChanged",
-            Self::Inbox(_) => "Resolution::Inbox",
-            Self::Authority(_) => "Resolution::Authority",
-            Self::Conflict { .. } => "Resolution::Conflict",
-            Self::Regressed { .. } => "Resolution::Regressed",
-            Self::ReplayRead { .. } => "Resolution::ReplayRead",
-            Self::Quarantined(_) => "Resolution::Quarantined",
-            Self::Prepare(_) => "Resolution::Prepare",
-            Self::Uncertain(_) => "Resolution::Uncertain",
-        }
-    }
+pub(super) fn probe_outcome<SetupError, StoreError>(
+    bytes: &'static [u8],
+) -> Result<CommandOutcome, DurableConformanceFailure<SetupError, StoreError>> {
+    let payload = Payload::from_bytes(Bytes::from_static(bytes))
+        .map_err(|err| invariant_violated(format!("probe CommandOutcome payload failed: {err}")))?;
+    Ok(CommandOutcome {
+        schema: SchemaVersion::INITIAL,
+        payload,
+    })
 }
 
 // =============================================================================
@@ -209,7 +146,7 @@ async fn dur05_verify_batch<Instance: DurableInstance>(
     let cmd_id = entity
         .issue_command_id()
         .await
-        .map_err(|err| map_entity_error("DUR-05 issue command id", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 issue command id", err))?;
     let payload = b"dur-05-double-credit";
     let outcome = entity
         .handle_with_id(
@@ -221,7 +158,7 @@ async fn dur05_verify_batch<Instance: DurableInstance>(
             },
         )
         .await
-        .map_err(|err| map_entity_error("DUR-05 handle DoubleCredit", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 handle DoubleCredit", err))?;
     check_outcome_eq(
         &outcome,
         &Handled::Decided(Decision::Changed(expected_state.clone())),
@@ -241,7 +178,7 @@ async fn dur05_verify_batch<Instance: DurableInstance>(
     let cold_state = entity
         .state()
         .await
-        .map_err(|err| map_entity_error("DUR-05 cold state read", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 cold state read", err))?;
     check_invariant(&cold_state == expected_state, || {
         format!("DUR-05 cold state {cold_state:?} disagreed with {expected_state:?}")
     })?;
@@ -253,7 +190,7 @@ async fn dur05_verify_batch<Instance: DurableInstance>(
     let recovered = entity
         .recover(cmd_id, payload)
         .await
-        .map_err(|err| map_entity_error("DUR-05 recover committed batch", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 recover committed batch", err))?;
     check_outcome_eq(
         &recovered,
         &Some(expected_recorded),
@@ -270,7 +207,7 @@ async fn dur05_verify_batch<Instance: DurableInstance>(
             },
         )
         .await
-        .map_err(|err| map_entity_error("DUR-05 retry committed batch", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 retry committed batch", err))?;
     check_outcome_eq(
         &retry,
         &Handled::Recorded(expected_recorded),
@@ -295,12 +232,12 @@ async fn dur05_verify_noop_and_rejection<Instance: DurableInstance>(
     let noop_id = entity
         .issue_command_id()
         .await
-        .map_err(|err| map_entity_error("DUR-05 issue noop id", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 issue noop id", err))?;
     let noop_payload = b"dur-05-noop";
     let noop_outcome = entity
         .handle_with_id(noop_id, noop_payload, NoOpCommand)
         .await
-        .map_err(|err| map_entity_error("DUR-05 handle NoOp", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 handle NoOp", err))?;
     check_outcome_eq(
         &noop_outcome,
         &Handled::Decided(Decision::NoOp(expected_state.clone())),
@@ -316,7 +253,7 @@ async fn dur05_verify_noop_and_rejection<Instance: DurableInstance>(
     let noop_retry = entity
         .handle_with_id(noop_id, noop_payload, NoOpCommand)
         .await
-        .map_err(|err| map_entity_error("DUR-05 retry NoOp", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 retry NoOp", err))?;
     check_outcome_eq(
         &noop_retry,
         &Handled::Recorded(Recorded {
@@ -329,12 +266,12 @@ async fn dur05_verify_noop_and_rejection<Instance: DurableInstance>(
     let reject_id = entity
         .issue_command_id()
         .await
-        .map_err(|err| map_entity_error("DUR-05 issue reject id", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 issue reject id", err))?;
     let reject_payload = b"dur-05-reject";
     let reject_outcome = entity
         .handle_with_id(reject_id, reject_payload, Debit(999))
         .await
-        .map_err(|err| map_entity_error("DUR-05 handle rejected Debit", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 handle rejected Debit", err))?;
     check_outcome_eq(
         &reject_outcome,
         &Handled::Decided(Decision::Rejected(InsufficientBalance {
@@ -346,7 +283,7 @@ async fn dur05_verify_noop_and_rejection<Instance: DurableInstance>(
     let reject_recovered = entity
         .recover(reject_id, reject_payload)
         .await
-        .map_err(|err| map_entity_error("DUR-05 recover rejected command", err))?;
+        .map_err(|err| extract_entity_error("DUR-05 recover rejected command", err))?;
     check_invariant(reject_recovered.is_none(), || {
         format!("DUR-05 domain rejection persisted a receipt: {reject_recovered:?}")
     })?;
@@ -396,11 +333,11 @@ async fn dur07_verify_uncertainty<Instance: DurableInstance>(
     let cmd1_id = entity
         .issue_command_id()
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 issue cmd1", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 issue cmd1", err))?;
     controller.arm(CommitFaultMode::CommitThenFail);
     let uncertain1 = entity.handle_with_id(cmd1_id, payload1, Credit(11)).await;
     controller.disarm();
-    assert_uncertain_store(uncertain1, cmd1_id)?;
+    assert_uncertain_store::<Instance, _>(uncertain1, cmd1_id)?;
 
     let expected_rec1 = Recorded {
         accepted: Accepted::Changed(()),
@@ -409,7 +346,7 @@ async fn dur07_verify_uncertainty<Instance: DurableInstance>(
     let rec1 = entity
         .recover(cmd1_id, payload1)
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 recover CommitThenFail", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 recover CommitThenFail", err))?;
     check_outcome_eq(
         &rec1,
         &Some(expected_rec1),
@@ -418,7 +355,7 @@ async fn dur07_verify_uncertainty<Instance: DurableInstance>(
     let retry1 = entity
         .handle_with_id(cmd1_id, payload1, Credit(11))
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 retry CommitThenFail", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 retry CommitThenFail", err))?;
     check_outcome_eq(
         &retry1,
         &Handled::Recorded(expected_rec1),
@@ -431,7 +368,7 @@ async fn dur07_verify_uncertainty<Instance: DurableInstance>(
     let cold1 = entity
         .state()
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 cold state after cmd1", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 cold state after cmd1", err))?;
     check_invariant(
         cold1
             == (AccountState {
@@ -444,24 +381,24 @@ async fn dur07_verify_uncertainty<Instance: DurableInstance>(
     let cmd2_id = entity
         .issue_command_id()
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 issue cmd2", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 issue cmd2", err))?;
     let payload2 = b"dur-07-fail-before-commit";
     controller.arm(CommitFaultMode::FailBeforeCommit);
     let uncertain2 = entity.handle_with_id(cmd2_id, payload2, Credit(13)).await;
     controller.disarm();
-    assert_uncertain_store(uncertain2, cmd2_id)?;
+    assert_uncertain_store::<Instance, _>(uncertain2, cmd2_id)?;
 
     let rec2 = entity
         .recover(cmd2_id, payload2)
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 recover FailBeforeCommit", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 recover FailBeforeCommit", err))?;
     check_invariant(rec2.is_none(), || {
         format!("DUR-07 FailBeforeCommit unexpectedly recorded a receipt: {rec2:?}")
     })?;
     let retry2 = entity
         .handle_with_id(cmd2_id, payload2, Credit(13))
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 retry FailBeforeCommit", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 retry FailBeforeCommit", err))?;
     check_outcome_eq(
         &retry2,
         &Handled::Decided(Decision::Changed(AccountState {
@@ -484,7 +421,7 @@ async fn dur07_verify_conflicts<Instance: DurableInstance>(
     let cmd3_id = entity
         .issue_command_id()
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 issue cmd3", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 issue cmd3", err))?;
     let payload3 = b"dur-07-toctou-conflict";
     controller.arm(CommitFaultMode::InjectExternalConflict { amount: 7 });
     let conflict_outcome = entity.handle_with_id(cmd3_id, payload3, Credit(19)).await;
@@ -495,20 +432,26 @@ async fn dur07_verify_conflicts<Instance: DurableInstance>(
                 resolution.as_ref(),
                 Resolution::Conflict {
                     expected: Some(exp),
-                    actual: Some(act),
-                } if *exp == v2 && *act == v3
+                    actual,
+                } if *exp == v2 && actual.is_none_or(|act| act == v3)
             ) => {}
-        other => {
+        Err(err) => {
+            return Err(extract_fault_entity_error(
+                "Err(EntityError::Store(Resolution::Conflict { expected: Some(2), actual: None | Some(3) }))",
+                err,
+            ));
+        }
+        Ok(ok) => {
             return Err(unexpected_outcome(
-                "Err(EntityError::Store(Resolution::Conflict { expected: Some(2), actual: Some(3) }))",
-                other,
+                "Err(EntityError::Store(Resolution::Conflict { expected: Some(2), actual: None | Some(3) }))",
+                ok,
             ));
         }
     }
     let rec3 = entity
         .recover(cmd3_id, payload3)
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 recover conflicted cmd3", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 recover conflicted cmd3", err))?;
     check_invariant(rec3.is_none(), || {
         format!("DUR-07 conflicted command persisted receipt: {rec3:?}")
     })?;
@@ -519,7 +462,7 @@ async fn dur07_verify_conflicts<Instance: DurableInstance>(
     let state_after = entity
         .state()
         .await
-        .map_err(|err| map_fault_entity_error("DUR-07 state after conflict", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-07 state after conflict", err))?;
     check_invariant(
         state_after
             == (AccountState {
@@ -543,11 +486,16 @@ async fn dur07_verify_conflicts<Instance: DurableInstance>(
         .append(stream, Some(Version::INITIAL), stale_batch)
         .await
     {
-        Err(AppendError::Conflict { .. }) => Ok(()),
+        Err(AppendError::Conflict {
+            expected, actual, ..
+        }) if expected == Some(Version::INITIAL) && actual.is_none_or(|act| act == v3) => Ok(()),
         Err(AppendError::Store(err)) => Err(store_failure(err)),
-        Err(other) => Err(unexpected_outcome("Err(AppendError::Conflict)", other)),
+        Err(other) => Err(unexpected_outcome(
+            "Err(AppendError::Conflict { expected: Some(1), actual: None | Some(3) })",
+            other,
+        )),
         Ok(pos) => Err(unexpected_outcome(
-            "Err(AppendError::Conflict)",
+            "Err(AppendError::Conflict { expected: Some(1), actual: None | Some(3) })",
             format!("Ok({pos:?})"),
         )),
     }
@@ -560,22 +508,44 @@ async fn dur07_verify_fingerprints<Instance: DurableInstance>(
     cmd1_id: OrdinaryCommandId,
     payload1: &'static [u8],
 ) -> LawResult<Instance> {
-    let conflict_payload = entity
+    match entity
         .handle_with_id(cmd1_id, b"dur-07-altered-payload", Credit(11))
-        .await;
-    match conflict_payload {
+        .await
+    {
         Err(EntityError::Store(resolution))
             if matches!(
                 resolution.as_ref(),
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)
             ) => {}
-        other => {
+        Err(err) => {
+            return Err(extract_fault_entity_error(
+                "Err(EntityError::Store(Resolution::Retention(DeduplicationStop::ConflictingPayload)))",
+                err,
+            ));
+        }
+        Ok(ok) => {
             return Err(unexpected_outcome(
                 "Err(EntityError::Store(Resolution::Retention(DeduplicationStop::ConflictingPayload)))",
-                other,
+                ok,
             ));
         }
     }
+    let state_after_conflict = entity
+        .state()
+        .await
+        .map_err(|err| extract_fault_entity_error("DUR-07 state after conflicting payload", err))?;
+    check_invariant(
+        state_after_conflict
+            == (AccountState {
+                balance: 31,
+                applied: 3,
+            }),
+        || {
+            format!(
+                "DUR-07 conflicting payload mutated state: expected (31, 3), observed {state_after_conflict:?}"
+            )
+        },
+    )?;
 
     let live_policy = raw_store
         .raw()
@@ -592,9 +562,31 @@ async fn dur07_verify_fingerprints<Instance: DurableInstance>(
         .ok_or_else(|| invariant_violated("DUR-07 missing stream authority epoch"))?;
 
     let offer1 = CommandOffer::new(cmd1_id, Bytes::from_static(payload1));
-    let mut wrong_fp_key = ledger::key(stream, &offer1);
+    let exact_key = ledger::key(stream, &offer1);
+    let mut wrong_fp_key = exact_key;
     wrong_fp_key.fingerprint[0] ^= 0xFF;
 
+    dur07_probe_direct_fingerprint_and_replay::<Instance>(
+        raw_store,
+        stream,
+        policy_rev,
+        live_epoch,
+        live_policy.head,
+        exact_key,
+        wrong_fp_key,
+    )
+    .await
+}
+
+async fn dur07_probe_direct_fingerprint_and_replay<Instance: DurableInstance>(
+    raw_store: &Store<Instance::Backend>,
+    stream: &StreamKey,
+    policy_rev: PolicyRevision,
+    live_epoch: NonZeroU64,
+    head: Option<Version>,
+    exact_key: CommandKey,
+    wrong_fp_key: CommandKey,
+) -> LawResult<Instance> {
     let direct_lookup = raw_store
         .raw()
         .lookup_command(stream, wrong_fp_key)
@@ -626,18 +618,111 @@ async fn dur07_verify_fingerprints<Instance: DurableInstance>(
         ));
     }
 
-    let wrong_fp_write = GuardedWrite {
-        key: wrong_fp_key,
+    // Event-bearing + receipt-bearing wrong-fingerprint guarded commit probe.
+    dur07_probe_guarded_fp_commits::<Instance>(
+        raw_store,
+        stream,
+        policy_rev,
+        live_epoch,
+        head,
+        wrong_fp_key,
+    )
+    .await?;
+
+    // Direct exact-key TOCTOU replay probe on commit_guarded.
+    let exact_replay_write = GuardedWrite {
+        key: exact_key,
         epoch: live_epoch,
-        expected: live_policy.head,
+        expected: head,
         events: None,
         record: None,
     };
     match raw_store
         .raw()
-        .commit_guarded(stream, Some(policy_rev), wrong_fp_write)
+        .commit_guarded(stream, Some(policy_rev), exact_replay_write)
         .await
     {
+        Ok(GuardedCommit::Checked(CommandCommit::Replayed(_))) => {}
+        Err(AppendError::Store(err)) => return Err(store_failure(err)),
+        Ok(other) => {
+            return Err(unexpected_outcome(
+                "Ok(GuardedCommit::Checked(CommandCommit::Replayed(_)))",
+                guarded_commit_label(&other),
+            ));
+        }
+        Err(other) => {
+            return Err(unexpected_outcome(
+                "Ok(GuardedCommit::Checked(CommandCommit::Replayed(_)))",
+                other,
+            ));
+        }
+    }
+
+    let envelopes = read_stream_envelopes::<Instance>(raw_store, stream).await?;
+    check_invariant(envelopes.len() == 3, || {
+        format!(
+            "DUR-07 fingerprint/replay probes mutated stream length: expected 3, observed {}",
+            envelopes.len()
+        )
+    })
+}
+
+async fn dur07_probe_guarded_fp_commits<Instance: DurableInstance>(
+    raw_store: &Store<Instance::Backend>,
+    stream: &StreamKey,
+    policy_rev: PolicyRevision,
+    live_epoch: NonZeroU64,
+    head: Option<Version>,
+    wrong_fp_key: CommandKey,
+) -> LawResult<Instance> {
+    let next_version = match head {
+        Some(prev) => prev
+            .next()
+            .ok_or_else(|| invariant_violated("DUR-07 head version overflowed"))?,
+        None => Version::INITIAL,
+    };
+    let probe_env = pending_envelope(next_version)
+        .event_type("Credited")
+        .payload(encode_credit_bytes(55)?)
+        .schema_version(SchemaVersion::INITIAL)
+        .build()
+        .map_err(|err| invariant_violated(format!("DUR-07 fp probe envelope failed: {err}")))?;
+    let probe_batch = PendingBatch::new(core::slice::from_ref(&probe_env))
+        .ok_or_else(|| invariant_violated("DUR-07 fp probe batch was empty"))?;
+    let outcome_bytes = probe_outcome(b"dur-07-fp-probe")?;
+    let event_fp_write = GuardedWrite {
+        key: wrong_fp_key,
+        epoch: live_epoch,
+        expected: head,
+        events: Some(probe_batch),
+        record: Some(outcome_bytes.clone()),
+    };
+    assert_guarded_fingerprint_mismatch::<Instance>(
+        raw_store
+            .raw()
+            .commit_guarded(stream, Some(policy_rev), event_fp_write)
+            .await,
+    )?;
+
+    let noop_fp_write = GuardedWrite {
+        key: wrong_fp_key,
+        epoch: live_epoch,
+        expected: head,
+        events: None,
+        record: Some(outcome_bytes),
+    };
+    assert_guarded_fingerprint_mismatch::<Instance>(
+        raw_store
+            .raw()
+            .commit_guarded(stream, Some(policy_rev), noop_fp_write)
+            .await,
+    )
+}
+
+fn assert_guarded_fingerprint_mismatch<Instance: DurableInstance>(
+    result: GuardedCommitResult<Instance>,
+) -> LawResult<Instance> {
+    match result {
         Ok(GuardedCommit::Checked(CommandCommit::FingerprintMismatch)) => Ok(()),
         Err(AppendError::Store(err)) => Err(store_failure(err)),
         Ok(other) => Err(unexpected_outcome(
@@ -651,25 +736,22 @@ async fn dur07_verify_fingerprints<Instance: DurableInstance>(
     }
 }
 
-fn assert_uncertain_store<SetupError, StoreError, Output, Backend>(
-    result: Result<
-        Output,
-        EntityError<Backend, LedgerAccount, JsonCodec, core::convert::Infallible>,
-    >,
+fn assert_uncertain_store<Instance: DurableInstance, Output: core::fmt::Debug>(
+    result: FaultEntityResult<Instance, Output>,
     expected_cmd: OrdinaryCommandId,
-) -> Result<(), DurableConformanceFailure<SetupError, StoreError>>
-where
-    Output: core::fmt::Debug,
-    Backend: RawEventStore,
-{
+) -> LawResult<Instance> {
     match result {
         Err(EntityError::Uncertain {
             command,
-            cause: Uncertainty::Store(_),
+            cause: Uncertainty::Store(AppendError::Store(CommitFaultError::InjectedUncertainty)),
         }) if command == expected_cmd => Ok(()),
-        other => Err(unexpected_outcome(
-            "Err(EntityError::Uncertain { command, cause: Uncertainty::Store(_) })",
-            other,
+        Err(err) => Err(extract_fault_entity_error(
+            "Err(EntityError::Uncertain { command, cause: Uncertainty::Store(InjectedUncertainty) })",
+            err,
+        )),
+        Ok(ok) => Err(unexpected_outcome(
+            "Err(EntityError::Uncertain { command, cause: Uncertainty::Store(InjectedUncertainty) })",
+            ok,
         )),
     }
 }
@@ -680,12 +762,14 @@ where
 
 struct Dur09PhaseOne {
     cmd_id: OrdinaryCommandId,
+    noop_id: OrdinaryCommandId,
     epoch_one: HostingEpoch,
     outbox_scope: OwnedStreamScope,
     reminder_scope: OwnedStreamScope,
 }
 
 const DUR09_CMD_PAYLOAD: &[u8] = b"dur-09-primary-credit";
+const DUR09_NOOP_PAYLOAD: &[u8] = b"dur-09-noop-receipt";
 const DUR09_OUTBOX_PAYLOAD: &[u8] = b"dur-09-outbox-body";
 const DUR09_REMINDER_ID: &[u8] = b"dur-09-rem";
 const DUR09_REMINDER_BODY: &[u8] = b"dur-09-rem-body";
@@ -709,11 +793,11 @@ async fn dur09_seed_phase<Instance: DurableInstance>(
         let cmd_id = entity
             .issue_command_id()
             .await
-            .map_err(|err| map_entity_error("DUR-09 issue cmd id", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 issue cmd id", err))?;
         let committed = entity
             .handle_with_id(cmd_id, DUR09_CMD_PAYLOAD, Credit(40))
             .await
-            .map_err(|err| map_entity_error("DUR-09 commit Credit(40)", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 commit Credit(40)", err))?;
         check_outcome_eq(
             &committed,
             &Handled::Decided(Decision::Changed(AccountState {
@@ -725,20 +809,24 @@ async fn dur09_seed_phase<Instance: DurableInstance>(
         let epoch_one = entity
             .hosting_epoch()
             .await
-            .map_err(|err| map_entity_error("DUR-09 hosting_epoch", err))?
+            .map_err(|err| extract_entity_error("DUR-09 hosting_epoch", err))?
             .ok_or_else(|| invariant_violated("DUR-09 active writer missing hosting epoch"))?;
 
-        let noop = entity
-            .handle(NoOpCommand)
+        let noop_id = entity
+            .issue_command_id()
             .await
-            .map_err(|err| map_entity_error("DUR-09 commit NoOp", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 issue noop id", err))?;
+        let noop = entity
+            .handle_with_id(noop_id, DUR09_NOOP_PAYLOAD, NoOpCommand)
+            .await
+            .map_err(|err| extract_entity_error("DUR-09 commit NoOp", err))?;
         check_outcome_eq(
             &noop,
-            &Decision::NoOp(AccountState {
+            &Handled::Decided(Decision::NoOp(AccountState {
                 balance: 40,
                 applied: 1,
-            }),
-            "Decision::NoOp(40, 1)",
+            })),
+            "Handled::Decided(Decision::NoOp(40, 1))",
         )?;
 
         let recipient = OwnedStreamScope::new("local", "", b"dur-09-recipient".as_slice());
@@ -752,7 +840,7 @@ async fn dur09_seed_phase<Instance: DurableInstance>(
         let outbox_res = entity
             .handle_with_outbox(Credit(10), &[draft])
             .await
-            .map_err(|err| map_entity_error("DUR-09 commit outbox credit", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 commit outbox credit", err))?;
         check_outcome_eq(
             &outbox_res,
             &Decision::Changed(AccountState {
@@ -771,7 +859,7 @@ async fn dur09_seed_phase<Instance: DurableInstance>(
         let rem_res = entity
             .handle_with_reminders(Credit(5), &[reminder_draft])
             .await
-            .map_err(|err| map_entity_error("DUR-09 commit reminder credit", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 commit reminder credit", err))?;
         check_outcome_eq(
             &rem_res,
             &Decision::Changed(AccountState {
@@ -783,6 +871,7 @@ async fn dur09_seed_phase<Instance: DurableInstance>(
 
         Ok(Dur09PhaseOne {
             cmd_id,
+            noop_id,
             epoch_one,
             outbox_scope: entity.outbox_scope(),
             reminder_scope: entity.reminder_scope(),
@@ -806,7 +895,7 @@ async fn dur09_verify_reopen<Instance: DurableInstance>(
         let cold_state = entity
             .state()
             .await
-            .map_err(|err| map_entity_error("DUR-09 cold state after reopen", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 cold state after reopen", err))?;
         check_invariant(cold_state == expected_state, || {
             format!(
                 "DUR-09 state lost across reopen: expected {expected_state:?}, observed {cold_state:?}"
@@ -820,17 +909,30 @@ async fn dur09_verify_reopen<Instance: DurableInstance>(
         let recovered = entity
             .recover(phase_one.cmd_id, DUR09_CMD_PAYLOAD)
             .await
-            .map_err(|err| map_entity_error("DUR-09 recover after reopen", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 recover after reopen", err))?;
         check_outcome_eq(
             &recovered,
             &Some(expected_recorded),
             "Some(Recorded { accepted: Changed(()), version: Some(1) })",
         )?;
 
+        let recovered_noop = entity
+            .recover(phase_one.noop_id, DUR09_NOOP_PAYLOAD)
+            .await
+            .map_err(|err| extract_entity_error("DUR-09 recover NoOp after reopen", err))?;
+        check_outcome_eq(
+            &recovered_noop,
+            &Some(Recorded {
+                accepted: Accepted::NoOp(()),
+                version: Some(Version::INITIAL),
+            }),
+            "Some(Recorded { accepted: NoOp(()), version: Some(1) })",
+        )?;
+
         let retry = entity
             .handle_with_id(phase_one.cmd_id, DUR09_CMD_PAYLOAD, Credit(40))
             .await
-            .map_err(|err| map_entity_error("DUR-09 retry after reopen", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 retry after reopen", err))?;
         check_outcome_eq(
             &retry,
             &Handled::Recorded(expected_recorded),
@@ -839,7 +941,7 @@ async fn dur09_verify_reopen<Instance: DurableInstance>(
         let state_after_retry = entity
             .state()
             .await
-            .map_err(|err| map_entity_error("DUR-09 state after retry", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 state after retry", err))?;
         check_invariant(state_after_retry == expected_state, || {
             format!("DUR-09 retry mutated state across reopen: {state_after_retry:?}")
         })?;
@@ -847,7 +949,7 @@ async fn dur09_verify_reopen<Instance: DurableInstance>(
         let epoch_two = entity
             .activate()
             .await
-            .map_err(|err| map_entity_error("DUR-09 activate after reopen", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 activate after reopen", err))?;
         check_invariant(epoch_two > phase_one.epoch_one, || {
             format!(
                 "DUR-09 epoch did not advance monotonically across reopen: {epoch_two:?} <= {:?}",
@@ -856,43 +958,52 @@ async fn dur09_verify_reopen<Instance: DurableInstance>(
         })?;
 
         let outbox = app.outbox_for::<LedgerAccount, _>();
-        let outbox_page = outbox
-            .load_actionable(
-                &phase_one.outbox_scope,
-                OutboxTime::from_unix_millis(10_000),
-                None,
-                BATCH_LIMIT,
-            )
-            .await
-            .map_err(|err| invariant_violated(format!("DUR-09 load outbox failed: {err}")))?;
-        check_invariant(
-            outbox_page.records().len() == 1
-                && outbox_page.records()[0].intent().payload() == DUR09_OUTBOX_PAYLOAD,
-            || {
-                format!(
-                    "DUR-09 outbox intent did not survive reopen: count={}",
-                    outbox_page.records().len()
-                )
-            },
-        )?;
-
         let reminders = app.reminders_for::<LedgerAccount, _>();
-        let reminder_page = reminders
-            .load_actionable(&phase_one.reminder_scope, due_time, None, BATCH_LIMIT)
-            .await
-            .map_err(|err| invariant_violated(format!("DUR-09 load reminders failed: {err}")))?;
-        check_invariant(
-            reminder_page.records().len() == 1
-                && reminder_page.records()[0].payload() == DUR09_REMINDER_BODY,
-            || {
-                format!(
-                    "DUR-09 reminder did not survive reopen: count={}",
-                    reminder_page.records().len()
-                )
-            },
-        )
+        dur09_verify_survived_effects::<Instance>(&outbox, &reminders, phase_one, due_time).await
     })
     .await
+}
+
+async fn dur09_verify_survived_effects<Instance: DurableInstance>(
+    outbox: &crate::durable::MnesisOutbox<Instance::Backend>,
+    reminders: &crate::durable::MnesisReminders<Instance::Backend>,
+    phase_one: &Dur09PhaseOne,
+    due_time: PersistentTimestamp,
+) -> LawResult<Instance> {
+    let outbox_page = outbox
+        .load_actionable(
+            &phase_one.outbox_scope,
+            OutboxTime::from_unix_millis(10_000),
+            None,
+            BATCH_LIMIT,
+        )
+        .await
+        .map_err(|err| map_outbox_error("DUR-09 load outbox failed", err))?;
+    check_invariant(
+        outbox_page.records().len() == 1
+            && outbox_page.records()[0].intent().payload() == DUR09_OUTBOX_PAYLOAD,
+        || {
+            format!(
+                "DUR-09 outbox intent did not survive reopen: count={}",
+                outbox_page.records().len()
+            )
+        },
+    )?;
+
+    let reminder_page = reminders
+        .load_actionable(&phase_one.reminder_scope, due_time, None, BATCH_LIMIT)
+        .await
+        .map_err(|err| map_reminder_error("DUR-09 load reminders failed", err))?;
+    check_invariant(
+        reminder_page.records().len() == 1
+            && reminder_page.records()[0].payload() == DUR09_REMINDER_BODY,
+        || {
+            format!(
+                "DUR-09 reminder did not survive reopen: count={}",
+                reminder_page.records().len()
+            )
+        },
+    )
 }
 
 // =============================================================================
@@ -920,7 +1031,7 @@ async fn dur10_verify_upcast<Instance: DurableInstance>(
             let decision = entity
                 .handle(LegacyDeposit(42))
                 .await
-                .map_err(|err| unexpected_outcome("DUR-10 commit LegacyDeposit(42)", err))?;
+                .map_err(|err| extract_entity_error("DUR-10 commit LegacyDeposit(42)", err))?;
             if !matches!(decision, Decision::Changed(ref state) if state.balance == 42) {
                 return Err(unexpected_outcome(
                     "Decision::Changed(balance=42)",
@@ -941,7 +1052,7 @@ async fn dur10_verify_upcast<Instance: DurableInstance>(
             let hydrated = entity
                 .state()
                 .await
-                .map_err(|err| map_entity_error("DUR-10 upcasted state read", err))?;
+                .map_err(|err| extract_entity_error("DUR-10 upcasted state read", err))?;
             check_invariant(
                 hydrated
                     == (AccountState {
@@ -953,7 +1064,7 @@ async fn dur10_verify_upcast<Instance: DurableInstance>(
             let follow = entity
                 .handle(Credit(8))
                 .await
-                .map_err(|err| map_entity_error("DUR-10 post-upcast Credit(8)", err))?;
+                .map_err(|err| extract_entity_error("DUR-10 post-upcast Credit(8)", err))?;
             check_outcome_eq(
                 &follow,
                 &Decision::Changed(AccountState {
@@ -977,7 +1088,7 @@ async fn dur10_verify_quarantines<Instance: DurableInstance>(
         future_entity
             .advance_window(FIRST_GENERATION, None)
             .await
-            .map_err(|err| map_entity_error("DUR-10 open future window", err))?;
+            .map_err(|err| extract_entity_error("DUR-10 open future window", err))?;
 
         let valid_json = encode_credit_bytes(99)?;
         let expected_future_bytes = valid_json.clone();
@@ -1009,7 +1120,7 @@ async fn dur10_verify_quarantines<Instance: DurableInstance>(
         corrupt_entity
             .advance_window(FIRST_GENERATION, None)
             .await
-            .map_err(|err| map_entity_error("DUR-10 open corrupt window", err))?;
+            .map_err(|err| extract_entity_error("DUR-10 open corrupt window", err))?;
 
         let corrupt_bytes = b"{not valid json";
         let corrupt_env = pending_envelope(Version::INITIAL)
@@ -1047,38 +1158,38 @@ where
     Backend: RawEventStore<Error = StoreError>,
 {
     match result {
-        Err(EntityError::Store(resolution)) => match *resolution {
-            Resolution::Quarantined(quarantine) => {
-                if !matches!(quarantine.cause(), IncompatibleEvent::FutureSchema) {
-                    return Err(unexpected_outcome(
-                        "IncompatibleEvent::FutureSchema",
-                        quarantine.cause(),
-                    ));
-                }
-                check_invariant(
-                    quarantine.original().schema_version() == SCHEMA_V2.get(),
-                    || {
-                        format!(
-                            "DUR-10 expected quarantined schema_version=2, observed {}",
-                            quarantine.original().schema_version()
-                        )
-                    },
-                )?;
-                check_invariant(quarantine.original().payload() == expected_payload, || {
-                    String::from("DUR-10 future-schema quarantine altered original payload bytes")
-                })
+        Err(EntityError::Store(resolution))
+            if matches!(resolution.as_ref(), Resolution::Quarantined(_)) =>
+        {
+            let Resolution::Quarantined(quarantine) = *resolution else {
+                return Err(invariant_violated("DUR-10 quarantine match invariant"));
+            };
+            if !matches!(quarantine.cause(), IncompatibleEvent::FutureSchema) {
+                return Err(unexpected_outcome(
+                    "IncompatibleEvent::FutureSchema",
+                    quarantine.cause(),
+                ));
             }
-            Resolution::Read(cause) | Resolution::ReplayRead { cause, .. } => {
-                Err(DurableConformanceFailure::Store(Box::new(cause)))
-            }
-            other => Err(unexpected_outcome(
-                "Resolution::Quarantined(IncompatibleEvent::FutureSchema)",
-                other.variant_label(),
-            )),
-        },
-        other => Err(unexpected_outcome(
+            check_invariant(
+                quarantine.original().schema_version() == SCHEMA_V2.get(),
+                || {
+                    format!(
+                        "DUR-10 expected quarantined schema_version=2, observed {}",
+                        quarantine.original().schema_version()
+                    )
+                },
+            )?;
+            check_invariant(quarantine.original().payload() == expected_payload, || {
+                String::from("DUR-10 future-schema quarantine altered original payload bytes")
+            })
+        }
+        Err(err) => Err(extract_entity_error(
             "Err(EntityError::Store(Resolution::Quarantined(FutureSchema)))",
-            other,
+            err,
+        )),
+        Ok(ok) => Err(unexpected_outcome(
+            "Err(EntityError::Store(Resolution::Quarantined(FutureSchema)))",
+            ok,
         )),
     }
 }
@@ -1095,37 +1206,29 @@ where
     Backend: RawEventStore<Error = StoreError>,
 {
     match result {
-        Err(EntityError::Store(resolution)) => match *resolution {
-            Resolution::Quarantined(quarantine) => {
-                if !matches!(quarantine.cause(), IncompatibleEvent::Decode(_)) {
-                    return Err(unexpected_outcome(
-                        "IncompatibleEvent::Decode",
-                        quarantine.cause(),
-                    ));
-                }
-                check_invariant(quarantine.original().payload() == expected_payload, || {
-                    String::from("DUR-10 decode quarantine altered original payload bytes")
-                })
+        Err(EntityError::Store(resolution))
+            if matches!(resolution.as_ref(), Resolution::Quarantined(_)) =>
+        {
+            let Resolution::Quarantined(quarantine) = *resolution else {
+                return Err(invariant_violated("DUR-10 quarantine match invariant"));
+            };
+            if !matches!(quarantine.cause(), IncompatibleEvent::Decode(_)) {
+                return Err(unexpected_outcome(
+                    "IncompatibleEvent::Decode",
+                    quarantine.cause(),
+                ));
             }
-            Resolution::Read(cause) | Resolution::ReplayRead { cause, .. } => {
-                Err(DurableConformanceFailure::Store(Box::new(cause)))
-            }
-            other => Err(unexpected_outcome(
-                "Resolution::Quarantined(IncompatibleEvent::Decode)",
-                other.variant_label(),
-            )),
-        },
-        other => Err(unexpected_outcome(
+            check_invariant(quarantine.original().payload() == expected_payload, || {
+                String::from("DUR-10 decode quarantine altered original payload bytes")
+            })
+        }
+        Err(err) => Err(extract_entity_error(
             "Err(EntityError::Store(Resolution::Quarantined(Decode)))",
-            other,
+            err,
+        )),
+        Ok(ok) => Err(unexpected_outcome(
+            "Err(EntityError::Store(Resolution::Quarantined(Decode)))",
+            ok,
         )),
     }
-}
-
-fn encode_credit_bytes<SetupError, StoreError>(
-    amount: u64,
-) -> Result<Bytes, DurableConformanceFailure<SetupError, StoreError>> {
-    JsonCodec::default()
-        .encode(&LedgerEvent::Credited(amount))
-        .map_err(|err| invariant_violated(format!("encode credit failed: {err}")))
 }

@@ -31,8 +31,8 @@ use crate::durable::HostingEpoch;
 use crate::durable::placement::{
     Affinity, Assignment, AssignmentRequest, Assignments, AuthorityTime, AuthorityView, Candidacy,
     Candidate, Durability, FamilyPolicy, Holder, Ownership, PlacementClaim, PlacementMode,
-    PlacementPolicy, PlacementRead, PlacementRequest, PlacementRow, PlacementScope,
-    ReplicationMode, Resources, SourceFreeze,
+    PlacementPolicy, PlacementRead, PlacementReadError, PlacementRequest, PlacementRow,
+    PlacementScope, ReplicationMode, Resources, SourceFreeze,
 };
 use crate::ports::identity::{
     DeploymentId, PrincipalAid, ProtocolName, RuntimeSessionId, ScopedActorId, TenantId,
@@ -309,10 +309,15 @@ pub(super) enum PlacementAuthorityError {
     FrozenForOtherSuccessor,
     #[error("placement candidacy refused: {0}")]
     CandidacyRefused(String),
-    #[error("confirmation does not match the saved reservation")]
-    ConfirmationMismatch,
-    #[error("placement read construction failed")]
-    ReadConstruction,
+    #[error(
+        "confirmation does not match the saved reservation (expected {expected:?}, offered {offered:?})"
+    )]
+    ConfirmationMismatch {
+        expected: Option<HostingEpoch>,
+        offered: HostingEpoch,
+    },
+    #[error("placement read construction failed: {0:?}")]
+    ReadConstruction(PlacementReadError),
 }
 
 #[derive(Clone)]
@@ -486,7 +491,7 @@ impl ConformancePlacementAuthority {
                 now: stale.row_now,
             };
             return PlacementRead::open(row, stale.source_claim.clone())
-                .map_err(|_err| PlacementAuthorityError::ReadConstruction);
+                .map_err(PlacementAuthorityError::ReadConstruction);
         }
         let row = PlacementRow {
             scope: state.row.scope.clone(),
@@ -495,12 +500,12 @@ impl ConformancePlacementAuthority {
         };
         match &state.gate {
             AuthorityGate::Open => PlacementRead::open(row, claim.clone())
-                .map_err(|_err| PlacementAuthorityError::ReadConstruction),
+                .map_err(PlacementAuthorityError::ReadConstruction),
             AuthorityGate::Frozen { successor } => {
                 let freeze = SourceFreeze::new(NonZeroU64::MIN, claim.clone(), successor.clone())
-                    .map_err(|_err| PlacementAuthorityError::ReadConstruction)?;
+                    .map_err(PlacementAuthorityError::ReadConstruction)?;
                 PlacementRead::frozen(row, freeze)
-                    .map_err(|_err| PlacementAuthorityError::ReadConstruction)
+                    .map_err(PlacementAuthorityError::ReadConstruction)
             }
         }
     }
@@ -511,17 +516,26 @@ impl ConformancePlacementAuthority {
         epoch: HostingEpoch,
     ) -> Result<PlacementClaim, PlacementAuthorityError> {
         let mut state = self.state.lock();
-        let saved = state
-            .pending
-            .as_ref()
-            .ok_or(PlacementAuthorityError::ConfirmationMismatch)?;
+        let saved =
+            state
+                .pending
+                .as_ref()
+                .ok_or(PlacementAuthorityError::ConfirmationMismatch {
+                    expected: None,
+                    offered: epoch,
+                })?;
         if saved.target() != assignment.target() || saved.prior() != assignment.prior() {
-            return Err(PlacementAuthorityError::ConfirmationMismatch);
+            return Err(PlacementAuthorityError::ConfirmationMismatch {
+                expected: Some(saved.target().epoch),
+                offered: epoch,
+            });
         }
-        let confirmed = saved
-            .clone()
-            .confirm(epoch)
-            .map_err(|_reserved| PlacementAuthorityError::ConfirmationMismatch)?;
+        let confirmed = saved.clone().confirm(epoch).map_err(|reserved| {
+            PlacementAuthorityError::ConfirmationMismatch {
+                expected: Some(reserved.target().epoch),
+                offered: epoch,
+            }
+        })?;
         state.row.ownership = confirmed.ownership;
         state.pending = None;
         if matches!(&state.gate, AuthorityGate::Frozen { successor } if successor == &confirmed.claim.holder)
@@ -608,8 +622,12 @@ pub(super) enum CommitFaultError<StoreError> {
     Inner(#[source] Box<StoreError>),
     #[error("injected uncertain store failure")]
     InjectedUncertainty,
+    #[error("fault store failed to encode external event")]
+    Encode(#[source] serde_json::Error),
     #[error("fault store failed to build envelope")]
     Envelope(#[source] EnvelopeError),
+    #[error("internal fault store setup error: {0}")]
+    Internal(String),
     #[error("unexpected append error from inner store: {0}")]
     OtherAppend(String),
 }
@@ -622,10 +640,13 @@ pub(super) fn extract_commit_fault_error<SetupError, StoreError>(
         CommitFaultError::InjectedUncertainty => DurableConformanceFailure::InvariantViolated {
             detail: String::from("unexpected injected uncertainty surfaced outside fault probe"),
         },
+        CommitFaultError::Encode(err) => DurableConformanceFailure::InvariantViolated {
+            detail: format!("internal commit fault event encoding failed: {err}"),
+        },
         CommitFaultError::Envelope(err) => DurableConformanceFailure::InvariantViolated {
             detail: format!("internal commit fault envelope encoding failed: {err}"),
         },
-        CommitFaultError::OtherAppend(detail) => {
+        CommitFaultError::Internal(detail) | CommitFaultError::OtherAppend(detail) => {
             DurableConformanceFailure::InvariantViolated { detail }
         }
     }
@@ -885,22 +906,28 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for CommitFaultStore<Backend> {
             }
             CommitFaultMode::InjectExternalConflict { amount } => {
                 let next_version = match write.expected {
-                    Some(prev) => prev
-                        .next()
-                        .ok_or(AppendError::Store(CommitFaultError::InjectedUncertainty))?,
+                    Some(prev) => prev.next().ok_or_else(|| {
+                        AppendError::Store(CommitFaultError::Internal(String::from(
+                            "external conflict probe version overflowed",
+                        )))
+                    })?,
                     None => Version::INITIAL,
                 };
                 let encoded = JsonCodec::default()
                     .encode(&LedgerEvent::Credited(amount))
-                    .map_err(|_err| AppendError::Store(CommitFaultError::InjectedUncertainty))?;
+                    .map_err(|err| AppendError::Store(CommitFaultError::Encode(err)))?;
                 let external_env = pending_envelope(next_version)
                     .event_type("Credited")
                     .payload(encoded)
                     .schema_version(SchemaVersion::INITIAL)
                     .build()
                     .map_err(|err| AppendError::Store(CommitFaultError::Envelope(err)))?;
-                let batch = PendingBatch::new(core::slice::from_ref(&external_env))
-                    .ok_or(AppendError::Store(CommitFaultError::InjectedUncertainty))?;
+                let batch =
+                    PendingBatch::new(core::slice::from_ref(&external_env)).ok_or_else(|| {
+                        AppendError::Store(CommitFaultError::Internal(String::from(
+                            "external conflict probe single-envelope batch was empty",
+                        )))
+                    })?;
                 let _ = self
                     .inner
                     .raw()

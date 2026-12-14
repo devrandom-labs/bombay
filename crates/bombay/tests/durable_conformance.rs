@@ -7,7 +7,6 @@ use core::convert::Infallible;
 use core::future::{Future, ready};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 
 use bombay::testing::conformance::durable::{
     DurableFixture, DurableInstance, DurableLaw, SharedPolicyInbox, run_durable_conformance,
@@ -142,13 +141,11 @@ async fn fjall_disk_store_passes_all_twelve_durable_conformance_laws() {
 
 #[tokio::test]
 async fn run_durable_law_executes_every_law_independently_on_in_memory_and_fjall() {
-    let memory = Arc::new(InMemoryFixture);
-    let fjall = Arc::new(FjallFixture);
     for law in DurableLaw::ALL {
-        run_durable_law(memory.as_ref(), law)
+        run_durable_law(&InMemoryFixture, law)
             .await
             .unwrap_or_else(|err| panic!("InMemoryStore failed {law}: {err}"));
-        run_durable_law(fjall.as_ref(), law)
+        run_durable_law(&FjallFixture, law)
             .await
             .unwrap_or_else(|err| panic!("FjallStore failed {law}: {err}"));
     }

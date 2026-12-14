@@ -71,10 +71,13 @@ use mnesis_store::inbox::{
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
 
 use crate::application::{App, RunningApp};
-use crate::durable::{ConfiguredStore, EventCodec, Hosted, StoreConfig};
+use crate::durable::{
+    AdvanceError, AuthorityError, ConfiguredStore, EntityError, EventCodec, Hosted, IssueError,
+    MnesisOutboxError, MnesisRemindersError, Resolution, StoreConfig, TransferError, Uncertainty,
+};
 use crate::{ShutdownError, StartupError};
 
-use model::{CommitFaultController, CommitFaultStore, LedgerAccount};
+use model::{CommitFaultController, CommitFaultStore, LedgerAccount, extract_commit_fault_error};
 
 /// The twelve durable storage and runtime laws verified by the portable conformance suite.
 #[must_use]
@@ -466,6 +469,21 @@ type LawFailure<Instance> = DurableConformanceFailure<
 
 type LawResult<Instance, Output = ()> = Result<Output, LawFailure<Instance>>;
 
+type GuardedCommitResult<Instance> = Result<
+    GuardedCommit<<<Instance as DurableInstance>::Backend as RawEventStore>::AllPosition>,
+    AppendError<<<Instance as DurableInstance>::Backend as RawEventStore>::Error>,
+>;
+
+type FaultEntityResult<Instance, Output> = Result<
+    Output,
+    EntityError<
+        CommitFaultStore<<Instance as DurableInstance>::Backend>,
+        LedgerAccount,
+        mnesis_store::JsonCodec,
+        core::convert::Infallible,
+    >,
+>;
+
 fn setup_failure<SetupError, StoreError>(
     cause: SetupError,
 ) -> DurableConformanceFailure<SetupError, StoreError> {
@@ -519,6 +537,178 @@ fn check_invariant<SetupError, StoreError>(
         Ok(())
     } else {
         Err(invariant_violated(detail()))
+    }
+}
+
+trait ResolutionLabel {
+    fn variant_label(&self) -> &'static str;
+}
+
+impl<Backend, A, Codec, AuthorityCause> ResolutionLabel
+    for Resolution<Backend, A, Codec, AuthorityCause>
+where
+    Backend: RawEventStore,
+    A: Hosted,
+    Codec: EventCodec<A>,
+{
+    fn variant_label(&self) -> &'static str {
+        match self {
+            Self::Committed { .. } => "Resolution::Committed",
+            Self::Rejected(_) => "Resolution::Rejected",
+            Self::Current(_) => "Resolution::Current",
+            Self::HostingEpoch(_) => "Resolution::HostingEpoch",
+            Self::Activated(_) => "Resolution::Activated",
+            Self::WriterNotActive { .. } => "Resolution::WriterNotActive",
+            Self::ReminderRefused(_) => "Resolution::ReminderRefused",
+            Self::ReminderStore(_) => "Resolution::ReminderStore",
+            Self::Recovered(_) => "Resolution::Recovered",
+            Self::Missing => "Resolution::Missing",
+            Self::Advance(_) => "Resolution::Advance",
+            Self::Retention(_) => "Resolution::Retention",
+            Self::Unreadable(_) => "Resolution::Unreadable",
+            Self::Read(_) => "Resolution::Read",
+            Self::Policy { .. } => "Resolution::Policy",
+            Self::PolicyChanged { .. } => "Resolution::PolicyChanged",
+            Self::Inbox(_) => "Resolution::Inbox",
+            Self::Authority(_) => "Resolution::Authority",
+            Self::Conflict { .. } => "Resolution::Conflict",
+            Self::Regressed { .. } => "Resolution::Regressed",
+            Self::ReplayRead { .. } => "Resolution::ReplayRead",
+            Self::Quarantined(_) => "Resolution::Quarantined",
+            Self::Prepare(_) => "Resolution::Prepare",
+            Self::Uncertain(_) => "Resolution::Uncertain",
+        }
+    }
+}
+
+fn map_outbox_error<SetupError, StoreError>(
+    context: &'static str,
+    err: MnesisOutboxError<StoreError>,
+) -> DurableConformanceFailure<SetupError, StoreError> {
+    match err {
+        MnesisOutboxError::Read(cause) | MnesisOutboxError::Commit(AppendError::Store(cause)) => {
+            DurableConformanceFailure::Store(Box::new(cause))
+        }
+        other => invariant_violated(format!("{context}: {other}")),
+    }
+}
+
+fn map_reminder_error<SetupError, StoreError>(
+    context: &'static str,
+    err: MnesisRemindersError<StoreError>,
+) -> DurableConformanceFailure<SetupError, StoreError> {
+    match err {
+        MnesisRemindersError::Read(cause)
+        | MnesisRemindersError::Commit(AppendError::Store(cause)) => {
+            DurableConformanceFailure::Store(Box::new(cause))
+        }
+        other => invariant_violated(format!("{context}: {other}")),
+    }
+}
+
+fn map_repository_error<SetupError, StoreError, EncErr, DecErr>(
+    context: &'static str,
+    err: mnesis_store::StoreError<StoreError, EncErr, DecErr>,
+) -> DurableConformanceFailure<SetupError, StoreError>
+where
+    StoreError: fmt::Display,
+    EncErr: fmt::Display,
+    DecErr: fmt::Display,
+{
+    match err {
+        mnesis_store::StoreError::Adapter(cause) => {
+            DurableConformanceFailure::Store(Box::new(cause))
+        }
+        other => invariant_violated(format!("{context}: {other}")),
+    }
+}
+
+fn extract_entity_error<SetupError, StoreError, Agg, Codec, Authority>(
+    context: &'static str,
+    err: EntityError<impl RawEventStore<Error = StoreError>, Agg, Codec, Authority>,
+) -> DurableConformanceFailure<SetupError, StoreError>
+where
+    Agg: Hosted,
+    Codec: EventCodec<Agg>,
+    Authority: crate::durable::placement::Assignments<Agg::Id>,
+{
+    match err {
+        EntityError::Uncertain {
+            cause: Uncertainty::Store(AppendError::Store(cause)),
+            ..
+        }
+        | EntityError::UncertainDelivery {
+            cause: Uncertainty::Store(AppendError::Store(cause)),
+            ..
+        }
+        | EntityError::UncertainReminder {
+            cause: Uncertainty::Store(AppendError::Store(cause)),
+            ..
+        }
+        | EntityError::Issue(IssueError::Read(cause))
+        | EntityError::Advance(AdvanceError::Read(cause) | AdvanceError::Uncertain(cause)) => {
+            DurableConformanceFailure::Store(Box::new(cause))
+        }
+        EntityError::Store(resolution) => match *resolution {
+            Resolution::Read(cause)
+            | Resolution::ReplayRead { cause, .. }
+            | Resolution::Advance(AdvanceError::Read(cause) | AdvanceError::Uncertain(cause))
+            | Resolution::Authority(AuthorityError::Transfer {
+                cause: TransferError::Uncertain(cause),
+                ..
+            })
+            | Resolution::Uncertain(AppendError::Store(cause)) => {
+                DurableConformanceFailure::Store(Box::new(cause))
+            }
+            Resolution::ReminderStore(cause) => map_reminder_error(context, cause),
+            other => unexpected_outcome(context, other.variant_label()),
+        },
+        other => unexpected_outcome(context, other),
+    }
+}
+
+fn extract_fault_entity_error<SetupError, StoreError>(
+    context: &'static str,
+    err: EntityError<
+        CommitFaultStore<impl PolicyInbox<Error = StoreError> + 'static>,
+        LedgerAccount,
+        mnesis_store::JsonCodec,
+        core::convert::Infallible,
+    >,
+) -> DurableConformanceFailure<SetupError, StoreError> {
+    match err {
+        EntityError::Uncertain {
+            cause: Uncertainty::Store(AppendError::Store(cause)),
+            ..
+        }
+        | EntityError::UncertainDelivery {
+            cause: Uncertainty::Store(AppendError::Store(cause)),
+            ..
+        }
+        | EntityError::UncertainReminder {
+            cause: Uncertainty::Store(AppendError::Store(cause)),
+            ..
+        }
+        | EntityError::Issue(IssueError::Read(cause))
+        | EntityError::Advance(AdvanceError::Read(cause) | AdvanceError::Uncertain(cause)) => {
+            extract_commit_fault_error(cause)
+        }
+        EntityError::Store(resolution) => match *resolution {
+            Resolution::Read(cause)
+            | Resolution::ReplayRead { cause, .. }
+            | Resolution::Advance(AdvanceError::Read(cause) | AdvanceError::Uncertain(cause))
+            | Resolution::Authority(AuthorityError::Transfer {
+                cause: TransferError::Uncertain(cause),
+                ..
+            })
+            | Resolution::Uncertain(AppendError::Store(cause))
+            | Resolution::ReminderStore(
+                MnesisRemindersError::Read(cause)
+                | MnesisRemindersError::Commit(AppendError::Store(cause)),
+            ) => extract_commit_fault_error(cause),
+            other => unexpected_outcome(context, other.variant_label()),
+        },
+        other => unexpected_outcome(context, other),
     }
 }
 
@@ -718,17 +908,26 @@ where
     Ok(value)
 }
 
-const fn assert_boundary_type<Target: Send + Sync + 'static>() {}
+const fn assert_send_sync_unpin_static<Target: Send + Sync + Unpin + 'static>() {}
+const fn assert_send_unpin_static<Target: Send + Unpin + 'static>() {}
 
 const _: () = {
-    assert_boundary_type::<DurableLaw>();
-    assert_boundary_type::<DurableConformanceReport>();
+    assert_send_sync_unpin_static::<DurableLaw>();
+    assert_send_sync_unpin_static::<DurableConformanceReport>();
 };
 
 #[expect(
     dead_code,
-    reason = "compile-time Send + Sync + 'static boundary assertion for generic SharedPolicyInbox"
+    reason = "compile-time Send/Sync/Unpin/'static contract assertions for generic public types"
 )]
-const fn assert_shared_policy_inbox_boundary<Backend: PolicyInbox + 'static>() {
-    assert_boundary_type::<SharedPolicyInbox<Backend>>();
+const fn assert_generic_public_contract_traits<
+    Backend: PolicyInbox + 'static,
+    SetupError: Send + Sync + 'static,
+    StoreError: Send + Sync + 'static,
+>() {
+    assert_send_sync_unpin_static::<SharedPolicyInbox<Backend>>();
+    // StartupError and ShutdownError retain `Box<dyn Any + Send>` panic payloads, so the
+    // error envelope is `Send + Unpin + 'static` rather than `Sync`.
+    assert_send_unpin_static::<DurableConformanceError<SetupError, StoreError>>();
+    assert_send_unpin_static::<DurableConformanceFailure<SetupError, StoreError>>();
 }

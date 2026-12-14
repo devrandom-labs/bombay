@@ -4,12 +4,12 @@
 use core::num::NonZeroUsize;
 
 use mnesis::Version;
-use mnesis_store::inbox::{AuthorityChange, CommandInbox};
-use mnesis_store::{RawEventStore, StreamKey};
+use mnesis_store::StreamKey;
+use mnesis_store::inbox::{AuthorityChange, CommandInbox, PolicyInbox};
 
 use crate::durable::{
-    Accepted, Decision, DeduplicationStop, EntityError, Handled, HostingEpoch, MnesisOutboxError,
-    MnesisRemindersError, OutboxDelivery, PrepareError, Recorded, Resolution,
+    Accepted, Decision, DeduplicationStop, EntityError, Handled, HostingEpoch, OutboxDelivery,
+    PrepareError, Recorded, Resolution,
 };
 use crate::ports::outbox::{
     OutboxAuthority, OutboxClaimWrite, OutboxCommit, OutboxDecision, OutboxDraft, OutboxEvent,
@@ -22,11 +22,11 @@ use crate::ports::reminder::{
     ReminderSchedule,
 };
 
-use super::laws_core::ResolutionLabel;
 use super::model::{AccountState, Credit, Debit, InsufficientBalance, LedgerAccount, NoOpCommand};
 use super::{
-    DurableConformanceFailure, DurableInstance, LawResult, check_invariant, check_outcome_eq,
-    invariant_violated, store_failure, unexpected_outcome, with_app,
+    DurableInstance, LawResult, check_invariant, check_outcome_eq, extract_entity_error,
+    invariant_violated, map_outbox_error, map_reminder_error, store_failure, unexpected_outcome,
+    with_app,
 };
 
 const BATCH_LIMIT: NonZeroUsize = const { NonZeroUsize::MIN.saturating_add(7) };
@@ -39,53 +39,6 @@ fn durable_draft(recipient: OwnedStreamScope, payload: &[u8]) -> OutboxDraft {
         },
         payload,
     )
-}
-
-fn map_outbox_error<SetupError, StoreError>(
-    context: &'static str,
-    err: MnesisOutboxError<StoreError>,
-) -> DurableConformanceFailure<SetupError, StoreError> {
-    match err {
-        MnesisOutboxError::Read(cause)
-        | MnesisOutboxError::Commit(mnesis_store::AppendError::Store(cause)) => {
-            DurableConformanceFailure::Store(Box::new(cause))
-        }
-        other => invariant_violated(format!("{context}: {other}")),
-    }
-}
-
-fn map_reminder_error<SetupError, StoreError>(
-    context: &'static str,
-    err: MnesisRemindersError<StoreError>,
-) -> DurableConformanceFailure<SetupError, StoreError> {
-    match err {
-        MnesisRemindersError::Read(cause)
-        | MnesisRemindersError::Commit(mnesis_store::AppendError::Store(cause)) => {
-            DurableConformanceFailure::Store(Box::new(cause))
-        }
-        other => invariant_violated(format!("{context}: {other}")),
-    }
-}
-
-fn map_entity_error<SetupError, StoreError>(
-    context: &'static str,
-    err: EntityError<
-        impl RawEventStore<Error = StoreError>,
-        LedgerAccount,
-        mnesis_store::JsonCodec,
-        core::convert::Infallible,
-    >,
-) -> DurableConformanceFailure<SetupError, StoreError> {
-    match err {
-        EntityError::Store(resolution) => match *resolution {
-            Resolution::Read(cause) | Resolution::ReplayRead { cause, .. } => {
-                DurableConformanceFailure::Store(Box::new(cause))
-            }
-            Resolution::ReminderStore(cause) => map_reminder_error(context, cause),
-            other => unexpected_outcome(context, other.variant_label()),
-        },
-        other => unexpected_outcome(context, other),
-    }
 }
 
 // =============================================================================
@@ -123,10 +76,16 @@ async fn out01_assert_refusals<Instance: DurableInstance>(
                 resolution.as_ref(),
                 Resolution::Prepare(PrepareError::OutboxRequiresEvents)
             ) => {}
-        other => {
+        Err(err) => {
+            return Err(extract_entity_error(
+                "Err(EntityError::Store(Resolution::Prepare(PrepareError::OutboxRequiresEvents)))",
+                err,
+            ));
+        }
+        Ok(ok) => {
             return Err(unexpected_outcome(
                 "Err(EntityError::Store(Resolution::Prepare(PrepareError::OutboxRequiresEvents)))",
-                other,
+                ok,
             ));
         }
     }
@@ -134,7 +93,7 @@ async fn out01_assert_refusals<Instance: DurableInstance>(
     let rejected = entity
         .handle_with_outbox(Debit(999), drafts)
         .await
-        .map_err(|err| map_entity_error("OUT-01 rejected Debit(999)", err))?;
+        .map_err(|err| extract_entity_error("OUT-01 rejected Debit(999)", err))?;
     check_outcome_eq(
         &rejected,
         &Decision::Rejected(InsufficientBalance {
@@ -176,12 +135,12 @@ async fn out01_seed_intents<Instance: DurableInstance>(
         let cmd_id = entity
             .issue_command_id()
             .await
-            .map_err(|err| map_entity_error("OUT-01 issue cmd id", err))?;
+            .map_err(|err| extract_entity_error("OUT-01 issue cmd id", err))?;
         let cmd_payload = b"out-01-credit-50";
         let committed = entity
             .handle_with_id_and_outbox(cmd_id, cmd_payload, Credit(50), &drafts)
             .await
-            .map_err(|err| map_entity_error("OUT-01 commit with outbox", err))?;
+            .map_err(|err| extract_entity_error("OUT-01 commit with outbox", err))?;
         check_outcome_eq(
             &committed,
             &Handled::Decided(Decision::Changed(AccountState {
@@ -193,7 +152,7 @@ async fn out01_seed_intents<Instance: DurableInstance>(
         let origin_epoch = entity
             .hosting_epoch()
             .await
-            .map_err(|err| map_entity_error("OUT-01 hosting epoch", err))?
+            .map_err(|err| extract_entity_error("OUT-01 hosting epoch", err))?
             .ok_or_else(|| invariant_violated("OUT-01 active writer missing epoch"))?;
 
         let altered_drafts = [durable_draft(recipient_a.clone(), b"out-01-altered")];
@@ -206,10 +165,16 @@ async fn out01_seed_intents<Instance: DurableInstance>(
                     resolution.as_ref(),
                     Resolution::Retention(DeduplicationStop::ConflictingPayload)
                 ) => {}
-            other => {
+            Err(err) => {
+                return Err(extract_entity_error(
+                    "Err(EntityError::Store(Resolution::Retention(DeduplicationStop::ConflictingPayload)))",
+                    err,
+                ));
+            }
+            Ok(ok) => {
                 return Err(unexpected_outcome(
                     "Err(EntityError::Store(Resolution::Retention(DeduplicationStop::ConflictingPayload)))",
-                    other,
+                    ok,
                 ));
             }
         }
@@ -217,7 +182,7 @@ async fn out01_seed_intents<Instance: DurableInstance>(
         let retry = entity
             .handle_with_id_and_outbox(cmd_id, cmd_payload, Credit(50), &drafts)
             .await
-            .map_err(|err| map_entity_error("OUT-01 retry identical drafts", err))?;
+            .map_err(|err| extract_entity_error("OUT-01 retry identical drafts", err))?;
         check_outcome_eq(
             &retry,
             &Handled::Recorded(Recorded {
@@ -344,11 +309,11 @@ async fn out04_seed_and_claim<Instance: DurableInstance>(
         let _ = entity
             .handle_with_outbox(Credit(100), &drafts)
             .await
-            .map_err(|err| map_entity_error("OUT-04 commit 2 intents", err))?;
+            .map_err(|err| extract_entity_error("OUT-04 commit 2 intents", err))?;
         let origin_epoch = entity
             .hosting_epoch()
             .await
-            .map_err(|err| map_entity_error("OUT-04 origin epoch", err))?
+            .map_err(|err| extract_entity_error("OUT-04 origin epoch", err))?
             .ok_or_else(|| invariant_violated("OUT-04 missing origin epoch"))?;
 
         let outbox = app.outbox_for::<LedgerAccount, _>();
@@ -587,16 +552,17 @@ async fn out05_deliver_warm<Instance: DurableInstance>(
     origin_id: &str,
     recipient_id: &str,
 ) -> LawResult<Instance, OwnedDeliveryToken> {
-    with_app(instance, async |app, _store| {
+    with_app(instance, async |app, store| {
         let origin = app.entity::<LedgerAccount, _>(origin_id.to_owned());
         let recipient = app.entity::<LedgerAccount, _>(recipient_id.to_owned());
+        let recipient_stream = StreamKey::from_slice(recipient_id.as_bytes());
         let origin_scope = origin.outbox_scope();
         let draft = durable_draft(recipient.outbox_scope(), OUT05_DELIVERY_PAYLOAD);
 
         let _ = origin
             .handle_with_outbox(Credit(100), &[draft])
             .await
-            .map_err(|err| map_entity_error("OUT-05 origin emit intent", err))?;
+            .map_err(|err| extract_entity_error("OUT-05 origin emit intent", err))?;
 
         let outbox = app.outbox_for::<LedgerAccount, _>();
         let page = outbox
@@ -623,10 +589,28 @@ async fn out05_deliver_warm<Instance: DurableInstance>(
         let pristine = recipient
             .recover_outbox_delivery(delivery)
             .await
-            .map_err(|err| map_entity_error("OUT-05 pristine recover", err))?;
+            .map_err(|err| extract_entity_error("OUT-05 pristine recover", err))?;
         check_invariant(pristine.is_none(), || {
             format!("OUT-05 pristine recipient returned Some({pristine:?})")
         })?;
+        let pristine_policy = store
+            .raw()
+            .read_policy(&recipient_stream, None)
+            .await
+            .map_err(store_failure)?;
+        check_invariant(
+            pristine_policy.policy.is_none()
+                && pristine_policy.epoch.is_none()
+                && pristine_policy.head.is_none(),
+            || {
+                format!(
+                    "OUT-05 recover_outbox_delivery mutated pristine recipient stream: policy_present={}, epoch={:?}, head={:?}",
+                    pristine_policy.policy.is_some(),
+                    pristine_policy.epoch,
+                    pristine_policy.head
+                )
+            },
+        )?;
 
         let expected_state = AccountState {
             balance: 25,
@@ -635,7 +619,7 @@ async fn out05_deliver_warm<Instance: DurableInstance>(
         let first = recipient
             .deliver_outbox(delivery, Credit(25))
             .await
-            .map_err(|err| map_entity_error("OUT-05 first delivery", err))?;
+            .map_err(|err| extract_entity_error("OUT-05 first delivery", err))?;
         check_outcome_eq(
             &first,
             &Handled::Decided(Decision::Changed(expected_state.clone())),
@@ -645,7 +629,7 @@ async fn out05_deliver_warm<Instance: DurableInstance>(
         let warm_dup = recipient
             .deliver_outbox(delivery, Credit(25))
             .await
-            .map_err(|err| map_entity_error("OUT-05 warm duplicate delivery", err))?;
+            .map_err(|err| extract_entity_error("OUT-05 warm duplicate delivery", err))?;
         check_outcome_eq(
             &warm_dup,
             &Handled::Recorded(Recorded {
@@ -657,7 +641,7 @@ async fn out05_deliver_warm<Instance: DurableInstance>(
         let warm_state = recipient
             .state()
             .await
-            .map_err(|err| map_entity_error("OUT-05 warm state after dup", err))?;
+            .map_err(|err| extract_entity_error("OUT-05 warm state after dup", err))?;
         check_invariant(warm_state == expected_state, || {
             format!("OUT-05 warm duplicate re-applied: {warm_state:?}")
         })?;
@@ -680,7 +664,7 @@ async fn out05_verify_reopen<Instance: DurableInstance>(
         let cold_dup = recipient
             .deliver_outbox(delivery, Credit(25))
             .await
-            .map_err(|err| map_entity_error("OUT-05 cold duplicate delivery", err))?;
+            .map_err(|err| extract_entity_error("OUT-05 cold duplicate delivery", err))?;
         check_outcome_eq(
             &cold_dup,
             &Handled::Recorded(Recorded {
@@ -700,10 +684,16 @@ async fn out05_verify_reopen<Instance: DurableInstance>(
                     resolution.as_ref(),
                     Resolution::Retention(DeduplicationStop::ConflictingPayload)
                 ) => {}
-            other => {
+            Err(err) => {
+                return Err(extract_entity_error(
+                    "Err(EntityError::Store(Resolution::Retention(DeduplicationStop::ConflictingPayload)))",
+                    err,
+                ));
+            }
+            Ok(ok) => {
                 return Err(unexpected_outcome(
                     "Err(EntityError::Store(Resolution::Retention(DeduplicationStop::ConflictingPayload)))",
-                    other,
+                    ok,
                 ));
             }
         }
@@ -711,10 +701,14 @@ async fn out05_verify_reopen<Instance: DurableInstance>(
         let final_state = recipient
             .state()
             .await
-            .map_err(|err| map_entity_error("OUT-05 final state", err))?;
+            .map_err(|err| extract_entity_error("OUT-05 final state", err))?;
         check_invariant(
             final_state == (AccountState { balance: 25, applied: 1 }),
-            || format!("OUT-05 recipient applied count mutated: expected (25, 1), observed {final_state:?}"),
+            || {
+                format!(
+                    "OUT-05 recipient applied count mutated: expected (25, 1), observed {final_state:?}"
+                )
+            },
         )
     })
     .await
@@ -761,10 +755,16 @@ async fn rem02_assert_refusals<Instance: DurableInstance>(
                 resolution.as_ref(),
                 Resolution::Prepare(PrepareError::ReminderRequiresEvents)
             ) => {}
-        other => {
+        Err(err) => {
+            return Err(extract_entity_error(
+                "Err(EntityError::Store(Resolution::Prepare(PrepareError::ReminderRequiresEvents)))",
+                err,
+            ));
+        }
+        Ok(ok) => {
             return Err(unexpected_outcome(
                 "Err(EntityError::Store(Resolution::Prepare(PrepareError::ReminderRequiresEvents)))",
-                other,
+                ok,
             ));
         }
     }
@@ -772,7 +772,7 @@ async fn rem02_assert_refusals<Instance: DurableInstance>(
     let rejected = entity
         .handle_with_reminders(Debit(999), core::slice::from_ref(draft))
         .await
-        .map_err(|err| map_entity_error("REM-02 rejected Debit(999)", err))?;
+        .map_err(|err| extract_entity_error("REM-02 rejected Debit(999)", err))?;
     check_outcome_eq(
         &rejected,
         &Decision::Rejected(InsufficientBalance {
@@ -808,7 +808,7 @@ async fn rem02_upsert_and_dedup<Instance: DurableInstance>(
         let cmd_id = entity
             .issue_command_id()
             .await
-            .map_err(|err| map_entity_error("REM-02 issue cmd id", err))?;
+            .map_err(|err| extract_entity_error("REM-02 issue cmd id", err))?;
         let cmd_payload = b"rem-02-upsert";
         let committed = entity
             .handle_with_id_and_reminders(
@@ -818,7 +818,7 @@ async fn rem02_upsert_and_dedup<Instance: DurableInstance>(
                 core::slice::from_ref(&draft),
             )
             .await
-            .map_err(|err| map_entity_error("REM-02 commit upsert reminder", err))?;
+            .map_err(|err| extract_entity_error("REM-02 commit upsert reminder", err))?;
         check_outcome_eq(
             &committed,
             &Handled::Decided(Decision::Changed(AccountState {
@@ -846,10 +846,16 @@ async fn rem02_upsert_and_dedup<Instance: DurableInstance>(
                     resolution.as_ref(),
                     Resolution::Retention(DeduplicationStop::ConflictingPayload)
                 ) => {}
-            other => {
+            Err(err) => {
+                return Err(extract_entity_error(
+                    "Err(EntityError::Store(Resolution::Retention(DeduplicationStop::ConflictingPayload)))",
+                    err,
+                ));
+            }
+            Ok(ok) => {
                 return Err(unexpected_outcome(
                     "Err(EntityError::Store(Resolution::Retention(DeduplicationStop::ConflictingPayload)))",
-                    other,
+                    ok,
                 ));
             }
         }
@@ -862,7 +868,7 @@ async fn rem02_upsert_and_dedup<Instance: DurableInstance>(
                 core::slice::from_ref(&draft),
             )
             .await
-            .map_err(|err| map_entity_error("REM-02 retry identical reminder draft", err))?;
+            .map_err(|err| extract_entity_error("REM-02 retry identical reminder draft", err))?;
         check_outcome_eq(
             &retry,
             &Handled::Recorded(Recorded {
@@ -876,24 +882,31 @@ async fn rem02_upsert_and_dedup<Instance: DurableInstance>(
             .load_actionable(&scope, due_time, None, BATCH_LIMIT)
             .await
             .map_err(|err| map_reminder_error("REM-02 load after upsert failed", err))?;
-        check_invariant(loaded.records().len() == 1, || {
-            format!(
-                "REM-02 expected 1 reminder after retry, observed {}",
-                loaded.records().len()
-            )
-        })?;
-        let record = &loaded.records()[0];
-        let generation = record.head().generation();
-        check_invariant(generation == ReminderGeneration::FIRST, || {
-            format!("REM-02 retry bumped ReminderGeneration: observed {generation:?}")
-        })?;
-        Ok(Rem02PhaseOne {
-            scope,
-            key: record.head().key().clone(),
-            generation,
-        })
+        rem02_extract_initial_record(scope, loaded.records())
     })
     .await
+}
+
+fn rem02_extract_initial_record<SetupError, StoreError>(
+    scope: OwnedStreamScope,
+    records: &[crate::ports::reminder::ReminderRecord],
+) -> Result<Rem02PhaseOne, super::DurableConformanceFailure<SetupError, StoreError>> {
+    check_invariant(records.len() == 1, || {
+        format!(
+            "REM-02 expected 1 reminder after retry, observed {}",
+            records.len()
+        )
+    })?;
+    let record = &records[0];
+    let generation = record.head().generation();
+    check_invariant(generation == ReminderGeneration::FIRST, || {
+        format!("REM-02 retry bumped ReminderGeneration: observed {generation:?}")
+    })?;
+    Ok(Rem02PhaseOne {
+        scope,
+        key: record.head().key().clone(),
+        generation,
+    })
 }
 
 async fn rem02_verify_and_cancel<Instance: DurableInstance>(
@@ -934,7 +947,7 @@ async fn rem02_verify_and_cancel<Instance: DurableInstance>(
         let canceled = entity
             .handle_with_reminders(Credit(5), &[cancel_draft])
             .await
-            .map_err(|err| map_entity_error("REM-02 atomic cancel commit", err))?;
+            .map_err(|err| extract_entity_error("REM-02 atomic cancel commit", err))?;
         check_outcome_eq(
             &canceled,
             &Decision::Changed(AccountState {

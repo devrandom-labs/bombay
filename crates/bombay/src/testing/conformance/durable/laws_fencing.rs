@@ -14,7 +14,8 @@ use mnesis_store::inbox::{
 };
 use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::{
-    AppendError, JsonCodec, PersistedEnvelope, RawEventStore, Repository, Store, StreamKey,
+    AppendError, JsonCodec, PendingBatch, PersistedEnvelope, RawEventStore, Repository,
+    SchemaVersion, Store, StreamKey, pending_envelope,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
@@ -31,21 +32,26 @@ use crate::entity::durable::DurableEntity;
 use crate::entity::{
     DirectoryConfig, EntityCapacity, EntityHost, EntityId, HostIdentity, InstalledEntityFamily,
 };
+use crate::terminal::{
+    ActorFailureAssessment, RetiredFamily, RetirementAssessment, ShutdownReport,
+};
 use crate::topology::AppSpaces;
+use crate::{ShutdownError, StartupError};
 
 use super::laws_core::{
-    ResolutionLabel, command_lookup_label, guarded_commit_label, map_entity_error,
-    map_fault_entity_error, read_stream_envelopes, version_two,
+    command_lookup_label, encode_credit_bytes, guarded_commit_label, probe_outcome,
+    read_stream_envelopes, version_two,
 };
 use super::model::{
     AccountState, CommitFaultController, CommitFaultMode, CommitFaultStore,
     ConformancePlacementAuthority, Credit, FailingSnapshotStore, LedgerAccount, NoOpCommand,
-    SnapshotFault, conformance_holder, conformance_namespace, extract_commit_fault_error,
+    SnapshotFault, conformance_holder, conformance_namespace,
 };
 use super::{
-    DurableConformanceFailure, DurableInstance, LawResult, check_invariant, check_outcome_eq,
-    invariant_violated, setup_failure, store_failure, unexpected_outcome, with_app,
-    with_commit_fault_apps, with_two_apps,
+    DurableConformanceFailure, DurableInstance, FaultEntityResult, GuardedCommitResult, LawResult,
+    check_invariant, check_outcome_eq, extract_entity_error, extract_fault_entity_error,
+    invariant_violated, map_repository_error, setup_failure, store_failure, unexpected_outcome,
+    with_app, with_commit_fault_apps, with_two_apps,
 };
 
 // =============================================================================
@@ -89,21 +95,21 @@ async fn dur13_fence_mutating_writer<Instance: DurableInstance>(
     let _ = entity_a
         .handle(Credit(10))
         .await
-        .map_err(|err| map_entity_error("DUR-13 host A Credit(10)", err))?;
+        .map_err(|err| extract_entity_error("DUR-13 host A Credit(10)", err))?;
     let epoch_a = entity_a
         .hosting_epoch()
         .await
-        .map_err(|err| map_entity_error("DUR-13 epoch_a", err))?
+        .map_err(|err| extract_entity_error("DUR-13 epoch_a", err))?
         .ok_or_else(|| invariant_violated("DUR-13 host A missing epoch"))?;
 
     let _ = entity_b
         .handle(Credit(20))
         .await
-        .map_err(|err| map_entity_error("DUR-13 host B Credit(20)", err))?;
+        .map_err(|err| extract_entity_error("DUR-13 host B Credit(20)", err))?;
     let epoch_b = entity_b
         .hosting_epoch()
         .await
-        .map_err(|err| map_entity_error("DUR-13 epoch_b", err))?
+        .map_err(|err| extract_entity_error("DUR-13 epoch_b", err))?
         .ok_or_else(|| invariant_violated("DUR-13 host B missing epoch"))?;
     check_invariant(epoch_b > epoch_a, || {
         format!("DUR-13 takeover epoch did not advance: {epoch_b:?} <= {epoch_a:?}")
@@ -112,7 +118,7 @@ async fn dur13_fence_mutating_writer<Instance: DurableInstance>(
     let stale_cmd_id = entity_a
         .issue_command_id()
         .await
-        .map_err(|err| map_entity_error("DUR-13 issue stale cmd id", err))?;
+        .map_err(|err| extract_entity_error("DUR-13 issue stale cmd id", err))?;
     let stale_write = entity_a
         .handle_with_id(stale_cmd_id, DUR13_STALE_PAYLOAD, Credit(30))
         .await;
@@ -133,20 +139,20 @@ async fn dur13_fence_noop_writer<Instance: DurableInstance>(
     let _ = noop_writer_a
         .handle(Credit(10))
         .await
-        .map_err(|err| map_entity_error("DUR-13 noop host A Credit(10)", err))?;
+        .map_err(|err| extract_entity_error("DUR-13 noop host A Credit(10)", err))?;
     let noop_epoch_a = noop_writer_a
         .hosting_epoch()
         .await
-        .map_err(|err| map_entity_error("DUR-13 noop_epoch_a", err))?
+        .map_err(|err| extract_entity_error("DUR-13 noop_epoch_a", err))?
         .ok_or_else(|| invariant_violated("DUR-13 noop host A missing epoch"))?;
     let _ = noop_writer_b
         .handle(Credit(20))
         .await
-        .map_err(|err| map_entity_error("DUR-13 noop host B Credit(20)", err))?;
+        .map_err(|err| extract_entity_error("DUR-13 noop host B Credit(20)", err))?;
     let noop_epoch_b = noop_writer_b
         .hosting_epoch()
         .await
-        .map_err(|err| map_entity_error("DUR-13 noop_epoch_b", err))?
+        .map_err(|err| extract_entity_error("DUR-13 noop_epoch_b", err))?
         .ok_or_else(|| invariant_violated("DUR-13 noop host B missing epoch"))?;
     check_invariant(noop_epoch_b > noop_epoch_a, || {
         format!("DUR-13 second entity epoch did not advance: {noop_epoch_b:?} <= {noop_epoch_a:?}")
@@ -184,10 +190,15 @@ async fn dur13_verify_storage_probes<Instance: DurableInstance>(
         "AuthorityChange::Mismatch { current: Some(epoch_b) } on stale CAS",
     )?;
 
+    let second_probe_id = entity_b
+        .issue_command_id()
+        .await
+        .map_err(|err| extract_entity_error("DUR-13 issue second stale probe id", err))?;
     probe_direct_stale_guarded_commit::<Instance>(
         store,
         &fenced.stream,
         fenced.stale_cmd_id,
+        second_probe_id,
         fenced.epoch_a,
         fenced.epoch_b,
     )
@@ -196,7 +207,7 @@ async fn dur13_verify_storage_probes<Instance: DurableInstance>(
     let current_b = entity_b
         .state()
         .await
-        .map_err(|err| map_entity_error("DUR-13 entity_b state", err))?;
+        .map_err(|err| extract_entity_error("DUR-13 entity_b state", err))?;
     check_invariant(
         current_b
             == (AccountState {
@@ -208,7 +219,7 @@ async fn dur13_verify_storage_probes<Instance: DurableInstance>(
     let stale_rec = entity_b
         .recover(fenced.stale_cmd_id, DUR13_STALE_PAYLOAD)
         .await
-        .map_err(|err| map_entity_error("DUR-13 recover stale cmd", err))?;
+        .map_err(|err| extract_entity_error("DUR-13 recover stale cmd", err))?;
     check_invariant(stale_rec.is_none(), || {
         format!("DUR-13 stale write left receipt: {stale_rec:?}")
     })
@@ -225,31 +236,40 @@ where
     Authority: crate::durable::placement::Assignments<String>,
 {
     match result {
-        Err(EntityError::Store(resolution)) => match resolution.as_ref() {
-            Resolution::Authority(AuthorityError::Stale { offered, current })
-                if *offered == expected_offered && *current == Some(expected_current) =>
-            {
-                Ok(())
-            }
-            other => Err(unexpected_outcome(
-                "Resolution::Authority(AuthorityError::Stale { offered: epoch_a, current: Some(epoch_b) })",
-                other.variant_label(),
-            )),
-        },
-        other => Err(unexpected_outcome(
+        Err(EntityError::Store(resolution))
+            if matches!(
+                resolution.as_ref(),
+                Resolution::Authority(AuthorityError::Stale { offered, current })
+                    if *offered == expected_offered && *current == Some(expected_current)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(extract_entity_error(
             "Err(EntityError::Store(Resolution::Authority(AuthorityError::Stale)))",
-            other,
+            err,
+        )),
+        Ok(ok) => Err(unexpected_outcome(
+            "Err(EntityError::Store(Resolution::Authority(AuthorityError::Stale)))",
+            ok,
         )),
     }
 }
 
+/// Directly probes `Backend::commit_guarded` at `stale_epoch` with BOTH an event-bearing +
+/// record-bearing write AND an eventless record-bearing write, verifying `StaleAuthority`
+/// and zero stream or command-inbox mutation.
 async fn probe_direct_stale_guarded_commit<Instance: DurableInstance>(
     store: &Store<Instance::Backend>,
     stream: &StreamKey,
-    cmd_id: OrdinaryCommandId,
+    event_cmd_id: OrdinaryCommandId,
+    noop_cmd_id: OrdinaryCommandId,
     stale_epoch: HostingEpoch,
     current_epoch: HostingEpoch,
 ) -> LawResult<Instance> {
+    let before_count = read_stream_envelopes::<Instance>(store, stream)
+        .await?
+        .len();
     let policy_read = store
         .raw()
         .read_policy(stream, None)
@@ -260,20 +280,84 @@ async fn probe_direct_stale_guarded_commit<Instance: DurableInstance>(
         .as_ref()
         .map(|policy| policy.revision)
         .ok_or_else(|| invariant_violated("missing stream policy for stale commit probe"))?;
-    let offer = CommandOffer::new(cmd_id, Bytes::from_static(b"direct-stale-probe"));
-    let key = ledger::key(stream, &offer);
-    let write = GuardedWrite {
-        key,
+
+    let next_version = match policy_read.head {
+        Some(prev) => prev
+            .next()
+            .ok_or_else(|| invariant_violated("stale commit probe version overflowed"))?,
+        None => Version::INITIAL,
+    };
+    let event_offer = CommandOffer::new(event_cmd_id, Bytes::from_static(b"direct-stale-event"));
+    let event_key = ledger::key(stream, &event_offer);
+    let stale_env = pending_envelope(next_version)
+        .event_type("Credited")
+        .payload(encode_credit_bytes(77)?)
+        .schema_version(SchemaVersion::INITIAL)
+        .build()
+        .map_err(|err| invariant_violated(format!("stale probe envelope failed: {err}")))?;
+    let stale_batch = PendingBatch::new(core::slice::from_ref(&stale_env))
+        .ok_or_else(|| invariant_violated("stale probe single-envelope batch was empty"))?;
+    let event_write = GuardedWrite {
+        key: event_key,
+        epoch: stale_epoch.get(),
+        expected: policy_read.head,
+        events: Some(stale_batch),
+        record: Some(probe_outcome(b"stale-event-outcome")?),
+    };
+    assert_stale_guarded_commit::<Instance>(
+        store
+            .raw()
+            .commit_guarded(stream, Some(policy_rev), event_write)
+            .await,
+        current_epoch,
+    )?;
+
+    let noop_offer = CommandOffer::new(noop_cmd_id, Bytes::from_static(b"direct-stale-noop"));
+    let noop_key = ledger::key(stream, &noop_offer);
+    let noop_write = GuardedWrite {
+        key: noop_key,
         epoch: stale_epoch.get(),
         expected: policy_read.head,
         events: None,
-        record: None,
+        record: Some(probe_outcome(b"stale-noop-outcome")?),
     };
-    match store
-        .raw()
-        .commit_guarded(stream, Some(policy_rev), write)
-        .await
-    {
+    assert_stale_guarded_commit::<Instance>(
+        store
+            .raw()
+            .commit_guarded(stream, Some(policy_rev), noop_write)
+            .await,
+        current_epoch,
+    )?;
+
+    let after_count = read_stream_envelopes::<Instance>(store, stream)
+        .await?
+        .len();
+    check_invariant(after_count == before_count, || {
+        format!(
+            "stale commit_guarded probe mutated stream length: before={before_count}, after={after_count}"
+        )
+    })?;
+    for key in [event_key, noop_key] {
+        let lookup = store
+            .raw()
+            .lookup_command(stream, key)
+            .await
+            .map_err(store_failure)?;
+        if !matches!(lookup, CommandLookup::Missing) {
+            return Err(unexpected_outcome(
+                "CommandLookup::Missing after stale commit_guarded refusal",
+                command_lookup_label(&lookup),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assert_stale_guarded_commit<Instance: DurableInstance>(
+    result: GuardedCommitResult<Instance>,
+    current_epoch: HostingEpoch,
+) -> LawResult<Instance> {
+    match result {
         Ok(GuardedCommit::Checked(CommandCommit::StaleAuthority { current }))
             if current == Some(current_epoch.get()) =>
         {
@@ -301,6 +385,9 @@ type AssignedEntityRef<Backend> =
 pub(super) async fn verify_place07<Instance: DurableInstance>(
     instance: &Instance,
 ) -> LawResult<Instance> {
+    let executor = TokioHandle::try_current().map_err(|cause| {
+        DurableConformanceFailure::AppStartup(Box::new(StartupError::NoRuntime(cause)))
+    })?;
     let entity_id = String::from("place-07-account");
     let namespace = conformance_namespace().map_err(invariant_violated)?;
     let entity_key = EntityId::new(entity_id.clone());
@@ -329,8 +416,20 @@ pub(super) async fn verify_place07<Instance: DurableInstance>(
         Mnesis::<Instance::Backend, LedgerAccount, JsonCodec, ConformancePlacementAuthority>::hosted(
             Arc::clone(&configured.family),
         );
-    let family_a = install_assigned_family(&port_a, &namespace, holder_a.clone(), &allocations_a);
-    let family_b = install_assigned_family(&port_b, &namespace, holder_b.clone(), &allocations_b);
+    let family_a = install_assigned_family(
+        &port_a,
+        &namespace,
+        holder_a.clone(),
+        &allocations_a,
+        &executor,
+    );
+    let family_b = install_assigned_family(
+        &port_b,
+        &namespace,
+        holder_b.clone(),
+        &allocations_b,
+        &executor,
+    );
 
     let ref_a = EntityRef::new(
         family_a.entities(),
@@ -358,13 +457,34 @@ pub(super) async fn verify_place07<Instance: DurableInstance>(
 
     drop(ref_b);
     drop(ref_a);
-    drop(family_b.retire().await);
-    drop(family_a.retire().await);
+    let retired_b = family_b.retire().await;
+    let retired_a = family_a.retire().await;
     drop(configured);
     drop(store);
     let closed = instance.close().await;
     outcome?;
+    verify_assigned_shutdown(retired_b, retired_a)?;
     closed.map_err(setup_failure)
+}
+
+fn verify_assigned_shutdown<SetupError, StoreError>(
+    retired_b: crate::entity::FamilyRetirement<String>,
+    retired_a: crate::entity::FamilyRetirement<String>,
+) -> Result<(), DurableConformanceFailure<SetupError, StoreError>> {
+    let report = ShutdownReport::new(Vec::new()).with_families(vec![
+        RetiredFamily::new::<LedgerAccount, String>("place-07-host-b", retired_b),
+        RetiredFamily::new::<LedgerAccount, String>("place-07-host-a", retired_a),
+    ]);
+    let assessment = report.assessment();
+    if assessment.retirement() == RetirementAssessment::Established
+        && assessment.failures() == ActorFailureAssessment::NoFailuresFound
+    {
+        Ok(())
+    } else {
+        Err(DurableConformanceFailure::AppShutdown(Box::new(
+            ShutdownError::Unclean { report },
+        )))
+    }
 }
 
 fn install_assigned_family<Backend: PolicyInbox + 'static>(
@@ -372,12 +492,13 @@ fn install_assigned_family<Backend: PolicyInbox + 'static>(
     namespace: &crate::durable::Namespace,
     holder: Holder,
     allocations: &ApplicationAddresses,
+    executor: &TokioHandle,
 ) -> InstalledEntityFamily<
     DurableEntity<Mnesis<Backend, LedgerAccount, JsonCodec, ConformancePlacementAuthority>>,
 > {
     let host = EntityHost {
         allocations: allocations.clone(),
-        executor: TokioHandle::current(),
+        executor: executor.clone(),
         mailbox_capacity: MailboxCapacity::default(),
         identity: Some(Arc::new(HostIdentity {
             deployment: namespace.deployment().clone(),
@@ -405,7 +526,7 @@ async fn place07_exercise_fencing<Instance: DurableInstance>(
     let initial = ref_a
         .handle(Credit(15))
         .await
-        .map_err(|err| map_entity_error("PLACE-07 host A initial Credit(15)", err))?;
+        .map_err(|err| extract_entity_error("PLACE-07 host A initial Credit(15)", err))?;
     check_outcome_eq(
         &initial,
         &Decision::Changed(AccountState {
@@ -417,42 +538,20 @@ async fn place07_exercise_fencing<Instance: DurableInstance>(
     let epoch_a = ref_a
         .hosting_epoch()
         .await
-        .map_err(|err| map_entity_error("PLACE-07 host A epoch", err))?
+        .map_err(|err| extract_entity_error("PLACE-07 host A epoch", err))?
         .ok_or_else(|| invariant_violated("PLACE-07 host A missing active epoch"))?;
     let stale_snapshot = authority
         .capture_stale_observation_for(holder_a.clone())
         .ok_or_else(|| invariant_violated("PLACE-07 failed to capture host A stale snapshot"))?;
 
     // Sub-case A: Frozen placement read BEFORE supersession blocks admission while host A stays warm.
-    authority.freeze_for(holder_b.clone());
-    match ref_a.handle(Credit(99)).await {
-        Err(EntityError::Store(resolution))
-            if matches!(
-                resolution.as_ref(),
-                Resolution::Authority(AuthorityError::Blocked { .. })
-            ) => {}
-        other => {
-            return Err(unexpected_outcome(
-                "Err(EntityError::Store(Resolution::Authority(AuthorityError::Blocked)))",
-                other,
-            ));
-        }
-    }
-    let warm_epoch = ref_a
-        .hosting_epoch()
-        .await
-        .map_err(|err| map_entity_error("PLACE-07 host A warm epoch after freeze", err))?;
-    check_invariant(warm_epoch == Some(epoch_a), || {
-        format!(
-            "PLACE-07 host A lost warm epoch on Blocked: expected {epoch_a:?}, observed {warm_epoch:?}"
-        )
-    })?;
+    place07_verify_frozen_admission::<Instance>(authority, ref_a, holder_b, epoch_a).await?;
 
     // Sub-case B: Authorized successor host B supersedes host A; partitioned host A hits Stale.
     let taken_over = ref_b
         .handle(Credit(25))
         .await
-        .map_err(|err| map_entity_error("PLACE-07 host B superseding Credit(25)", err))?;
+        .map_err(|err| extract_entity_error("PLACE-07 host B superseding Credit(25)", err))?;
     check_outcome_eq(
         &taken_over,
         &Decision::Changed(AccountState {
@@ -464,7 +563,7 @@ async fn place07_exercise_fencing<Instance: DurableInstance>(
     let epoch_b = ref_b
         .hosting_epoch()
         .await
-        .map_err(|err| map_entity_error("PLACE-07 host B epoch", err))?
+        .map_err(|err| extract_entity_error("PLACE-07 host B epoch", err))?
         .ok_or_else(|| invariant_violated("PLACE-07 host B missing active epoch"))?;
     check_invariant(epoch_b > epoch_a, || {
         format!("PLACE-07 supersession epoch did not advance: {epoch_b:?} <= {epoch_a:?}")
@@ -474,17 +573,22 @@ async fn place07_exercise_fencing<Instance: DurableInstance>(
     let stale_cmd_id = ref_a
         .issue_command_id()
         .await
-        .map_err(|err| map_entity_error("PLACE-07 issue stale cmd id", err))?;
+        .map_err(|err| extract_entity_error("PLACE-07 issue stale cmd id", err))?;
     let stale_attempt = ref_a
         .handle_with_id(stale_cmd_id, b"place-07-stale", Credit(99))
         .await;
     assert_stale_authority(stale_attempt, epoch_a, epoch_b)?;
 
-    // Sub-case C: Direct storage TOCTOU probe on the assigned StreamKey.
+    // Sub-case C: Direct storage TOCTOU probes (event-bearing + eventless) on assigned StreamKey.
+    let second_probe_id = ref_b
+        .issue_command_id()
+        .await
+        .map_err(|err| extract_entity_error("PLACE-07 issue second stale probe id", err))?;
     probe_direct_stale_guarded_commit::<Instance>(
         store,
         assigned_stream,
         stale_cmd_id,
+        second_probe_id,
         epoch_a,
         epoch_b,
     )
@@ -493,7 +597,7 @@ async fn place07_exercise_fencing<Instance: DurableInstance>(
     let final_b = ref_b
         .state()
         .await
-        .map_err(|err| map_entity_error("PLACE-07 host B final state", err))?;
+        .map_err(|err| extract_entity_error("PLACE-07 host B final state", err))?;
     check_invariant(
         final_b
             == (AccountState {
@@ -502,6 +606,43 @@ async fn place07_exercise_fencing<Instance: DurableInstance>(
             }),
         || format!("PLACE-07 host B state corrupted after supersession: {final_b:?}"),
     )
+}
+
+async fn place07_verify_frozen_admission<Instance: DurableInstance>(
+    authority: &ConformancePlacementAuthority,
+    ref_a: &AssignedEntityRef<Instance::Backend>,
+    holder_b: &Holder,
+    epoch_a: HostingEpoch,
+) -> LawResult<Instance> {
+    authority.freeze_for(holder_b.clone());
+    match ref_a.handle(Credit(99)).await {
+        Err(EntityError::Store(resolution))
+            if matches!(
+                resolution.as_ref(),
+                Resolution::Authority(AuthorityError::Blocked { .. })
+            ) => {}
+        Err(err) => {
+            return Err(extract_entity_error(
+                "Err(EntityError::Store(Resolution::Authority(AuthorityError::Blocked)))",
+                err,
+            ));
+        }
+        Ok(ok) => {
+            return Err(unexpected_outcome(
+                "Err(EntityError::Store(Resolution::Authority(AuthorityError::Blocked)))",
+                ok,
+            ));
+        }
+    }
+    let warm_epoch = ref_a
+        .hosting_epoch()
+        .await
+        .map_err(|err| extract_entity_error("PLACE-07 host A warm epoch after freeze", err))?;
+    check_invariant(warm_epoch == Some(epoch_a), || {
+        format!(
+            "PLACE-07 host A lost warm epoch on Blocked: expected {epoch_a:?}, observed {warm_epoch:?}"
+        )
+    })
 }
 
 // =============================================================================
@@ -531,7 +672,7 @@ async fn dur17_seed_with_faults<Instance: DurableInstance>(
         let first = entity
             .handle(Credit(10))
             .await
-            .map_err(|err| map_entity_error("DUR-17 Credit(10)", err))?;
+            .map_err(|err| extract_entity_error("DUR-17 Credit(10)", err))?;
         check_outcome_eq(
             &first,
             &Decision::Changed(AccountState {
@@ -543,11 +684,11 @@ async fn dur17_seed_with_faults<Instance: DurableInstance>(
         let cmd2_id = entity
             .issue_command_id()
             .await
-            .map_err(|err| map_entity_error("DUR-17 issue cmd2", err))?;
+            .map_err(|err| extract_entity_error("DUR-17 issue cmd2", err))?;
         let second = entity
             .handle_with_id(cmd2_id, DUR17_CMD2_PAYLOAD, Credit(25))
             .await
-            .map_err(|err| map_entity_error("DUR-17 Credit(25)", err))?;
+            .map_err(|err| extract_entity_error("DUR-17 Credit(25)", err))?;
         let expected = AccountState {
             balance: 35,
             applied: 2,
@@ -597,7 +738,7 @@ async fn dur17_verify_recovery<Instance: DurableInstance>(
         let cold_state = entity
             .state()
             .await
-            .map_err(|err| map_entity_error("DUR-17 cold state after reopen", err))?;
+            .map_err(|err| extract_entity_error("DUR-17 cold state after reopen", err))?;
         check_invariant(cold_state == expected, || {
             format!(
                 "DUR-17 cold state mismatch after snapshot/wake failure: expected {expected:?}, observed {cold_state:?}"
@@ -607,7 +748,7 @@ async fn dur17_verify_recovery<Instance: DurableInstance>(
         let recovered = entity
             .recover(cmd2_id, DUR17_CMD2_PAYLOAD)
             .await
-            .map_err(|err| map_entity_error("DUR-17 recover cmd2", err))?;
+            .map_err(|err| extract_entity_error("DUR-17 recover cmd2", err))?;
         check_outcome_eq(
             &recovered,
             &Some(Recorded {
@@ -629,9 +770,10 @@ async fn dur17_verify_recovery<Instance: DurableInstance>(
                 String::from("DUR-17 FailingSnapshotStore::hydrate unexpectedly returned Found")
             })?;
             let repo = store.repository::<LedgerAccount>().json().build();
-            let root = repo.load(id_owned.clone()).await.map_err(|err| {
-                invariant_violated(format!("DUR-17 repository fallback load failed: {err}"))
-            })?;
+            let root = repo
+                .load(id_owned.clone())
+                .await
+                .map_err(|err| map_repository_error("DUR-17 repository fallback load failed", err))?;
             let replayed = root.state().map_err(|err| {
                 invariant_violated(format!("DUR-17 repository root state failed: {err}"))
             })?;
@@ -646,7 +788,7 @@ async fn dur17_verify_recovery<Instance: DurableInstance>(
         let follow = entity
             .handle(Credit(5))
             .await
-            .map_err(|err| map_entity_error("DUR-17 follow-up Credit(5)", err))?;
+            .map_err(|err| extract_entity_error("DUR-17 follow-up Credit(5)", err))?;
         check_outcome_eq(
             &follow,
             &Decision::Changed(AccountState {
@@ -696,16 +838,16 @@ async fn dur18_verify_ryw<Instance: DurableInstance>(
     let _ = primary
         .handle(Credit(10))
         .await
-        .map_err(|err| map_fault_entity_error("DUR-18 Credit(10)", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-18 Credit(10)", err))?;
     let cmd2_id = primary
         .issue_command_id()
         .await
-        .map_err(|err| map_fault_entity_error("DUR-18 issue cmd2", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-18 issue cmd2", err))?;
     let payload2 = b"dur-18-second";
     let second = primary
         .handle_with_id(cmd2_id, payload2, Credit(20))
         .await
-        .map_err(|err| map_fault_entity_error("DUR-18 Credit(20)", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-18 Credit(20)", err))?;
     let expected = AccountState {
         balance: 30,
         applied: 2,
@@ -719,7 +861,7 @@ async fn dur18_verify_ryw<Instance: DurableInstance>(
     let warm_state = primary
         .state()
         .await
-        .map_err(|err| map_fault_entity_error("DUR-18 warm state", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-18 warm state", err))?;
     check_invariant(warm_state == expected, || {
         format!("DUR-18 warm state mismatch: expected {expected:?}, observed {warm_state:?}")
     })?;
@@ -727,7 +869,7 @@ async fn dur18_verify_ryw<Instance: DurableInstance>(
     let cold_state = cold
         .state()
         .await
-        .map_err(|err| map_entity_error("DUR-18 cold state", err))?;
+        .map_err(|err| extract_entity_error("DUR-18 cold state", err))?;
     check_invariant(cold_state == expected, || {
         format!(
             "DUR-18 cold state lagged behind commit: expected {expected:?}, observed {cold_state:?}"
@@ -791,7 +933,7 @@ async fn dur18_verify_all_stream_ryw<Instance: DurableInstance>(
     let _ = follow
         .handle(Credit(5))
         .await
-        .map_err(|err| map_entity_error("DUR-18 follow stream Credit(5)", err))?;
+        .map_err(|err| extract_entity_error("DUR-18 follow stream Credit(5)", err))?;
 
     let mut seen_follow = false;
     let all_after = raw_store
@@ -801,6 +943,11 @@ async fn dur18_verify_all_stream_ryw<Instance: DurableInstance>(
         .map_err(store_failure)?;
     let mut all_after = pin!(all_after);
     while let Some((pos, stream, _env)) = all_after.try_next().await.map_err(store_failure)? {
+        check_invariant(pos >= commit_pos, || {
+            format!(
+                "DUR-18 read_all(Some(commit_pos)) ignored cursor and yielded {pos:?} < {commit_pos:?}"
+            )
+        })?;
         if stream == follow_stream && pos > commit_pos {
             seen_follow = true;
             break;
@@ -823,50 +970,42 @@ async fn dur18_verify_regression_probes<Instance: DurableInstance>(
     });
     let lagged_read = primary.state().await;
     controller.disarm();
-    assert_regressed(lagged_read, v2, v1)?;
+    assert_regressed::<Instance, _>(lagged_read, v2, v1)?;
 
     let cmd3_id = primary
         .issue_command_id()
         .await
-        .map_err(|err| map_fault_entity_error("DUR-18 issue cmd3", err))?;
+        .map_err(|err| extract_fault_entity_error("DUR-18 issue cmd3", err))?;
     controller.arm(CommitFaultMode::ReturnCommitHeadRegressed { actual: Some(v1) });
     let lagged_commit = primary
         .handle_with_id(cmd3_id, b"dur-18-regressed-commit", Credit(1))
         .await;
     controller.disarm();
-    assert_regressed(lagged_commit, v2, v1)
+    assert_regressed::<Instance, _>(lagged_commit, v2, v1)
 }
 
-fn assert_regressed<SetupError, StoreError, Output, Backend>(
-    result: Result<
-        Output,
-        EntityError<CommitFaultStore<Backend>, LedgerAccount, JsonCodec, core::convert::Infallible>,
-    >,
+fn assert_regressed<Instance: DurableInstance, Output: core::fmt::Debug>(
+    result: FaultEntityResult<Instance, Output>,
     expected_floor: Version,
     expected_actual: Version,
-) -> Result<(), DurableConformanceFailure<SetupError, StoreError>>
-where
-    Output: core::fmt::Debug,
-    Backend: RawEventStore<Error = StoreError> + 'static,
-{
+) -> LawResult<Instance> {
     match result {
-        Err(EntityError::Store(resolution)) => match *resolution {
-            Resolution::Regressed { floor, actual }
-                if floor == Some(expected_floor) && actual == Some(expected_actual) =>
-            {
-                Ok(())
-            }
-            Resolution::Read(cause) | Resolution::ReplayRead { cause, .. } => {
-                Err(extract_commit_fault_error(cause))
-            }
-            other => Err(unexpected_outcome(
-                "Resolution::Regressed { floor: Some(2), actual: Some(1) }",
-                other.variant_label(),
-            )),
-        },
-        other => Err(unexpected_outcome(
-            "Err(EntityError::Store(Resolution::Regressed))",
-            other,
+        Err(EntityError::Store(resolution))
+            if matches!(
+                resolution.as_ref(),
+                Resolution::Regressed { floor, actual }
+                    if *floor == Some(expected_floor) && *actual == Some(expected_actual)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(extract_fault_entity_error(
+            "Err(EntityError::Store(Resolution::Regressed { floor: Some(2), actual: Some(1) }))",
+            err,
+        )),
+        Ok(ok) => Err(unexpected_outcome(
+            "Err(EntityError::Store(Resolution::Regressed { floor: Some(2), actual: Some(1) }))",
+            ok,
         )),
     }
 }
