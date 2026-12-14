@@ -14,7 +14,7 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildShutdownRejected, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildStopped<<E as UserEvent>::Addr>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ShutdownRequested, Here>`
-             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as Protocol>::Addr, StopOnShutdown<W>>, Here>`
+             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as behavior::Protocol>::Addr, StopOnShutdown<W>>, Here>`
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`
@@ -41,7 +41,7 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildShutdownRejected, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildStopped<<E as UserEvent>::Addr>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ShutdownRequested, Here>`
-             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as Protocol>::Addr, StopOnShutdown<W>>, Here>`
+             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as behavior::Protocol>::Addr, StopOnShutdown<W>>, Here>`
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`
@@ -68,7 +68,7 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildShutdownRejected, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildStopped<<E as UserEvent>::Addr>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ShutdownRequested, Here>`
-             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as Protocol>::Addr, StopOnShutdown<W>>, Here>`
+             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as behavior::Protocol>::Addr, StopOnShutdown<W>>, Here>`
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`

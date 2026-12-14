@@ -17,6 +17,7 @@ pub(crate) mod durable;
 #[cfg(feature = "durable")]
 mod family;
 mod lifecycle;
+pub mod placement;
 mod retirement;
 mod runtime;
 mod task_group;
@@ -46,6 +47,11 @@ pub(crate) use lifecycle::SlotEffect;
 pub use lifecycle::{
     ActivationId, DispatchId, DrainFailure, DrainStage, EntitySlot, FailedDelivery, LifecycleEdge,
     LifecyclePhase, Refusal, RetirementMode, SlotEvent, TransitionEvidence,
+};
+pub use placement::{
+    GrantGatedActivationError, GrantGatedEndpoint, GrantGatedEntityRuntime, GrantGatedLease,
+    GrantGatedRetirementFailure, NoopPlacementObserver, PlacementActivationObserver,
+    PlacementScopeResolver,
 };
 pub use retirement::{
     EntityShutdown, EntityShutdownDisposition, FailedRetirement, UnsettledEntity,

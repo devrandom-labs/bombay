@@ -4,3 +4,5 @@
 pub mod durable;
 #[cfg(feature = "conformance")]
 pub mod identity;
+#[cfg(feature = "conformance")]
+pub mod placement;

@@ -957,6 +957,18 @@ impl RouteCache {
         self.slots.contains_key(node)
     }
 
+    /// Return the currently active runtime session cached for `node`, if the
+    /// slot is in the `Active` state (returning `None` for absent, invalidated,
+    /// or withdrawn slots).
+    #[must_use]
+    pub fn active_runtime(&self, node: &NodeAid) -> Option<&RuntimeSessionId> {
+        let slot = self.slots.get(node)?;
+        match &slot.state {
+            NodeSlotState::Active { advertisement, .. } => Some(advertisement.runtime()),
+            NodeSlotState::Invalidated { .. } | NodeSlotState::Withdrawn { .. } => None,
+        }
+    }
+
     /// Resolve a target node, following cached `Redirect` hints up to
     /// `config.max_redirects` hops while checking header compatibility on every
     /// hop and full compatibility on the direct target.

@@ -1,0 +1,832 @@
+//! Bounded in-memory [`PlacementAuthorityPort`] + [`AuthorityClock`] reference implementation.
+
+use core::convert::Infallible;
+use core::fmt;
+use core::future::{Future, ready};
+use core::num::{NonZeroU64, NonZeroUsize};
+use std::collections::BTreeMap;
+#[cfg(all(feature = "durable", not(bombay_layer_check)))]
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use crate::domain::auth::{AuthorityTime, DeploymentId};
+#[cfg(all(feature = "durable", not(bombay_layer_check)))]
+use crate::domain::placement::{
+    Affinity, Candidacy, Candidate, Durability, FamilyPolicy, PlacementMode, PlacementPolicy,
+    ReplicationMode,
+};
+use crate::domain::placement::{
+    AuthorityView, Holder, Ownership, OwnershipEpoch, PlacementClaim, PlacementGrant,
+    PlacementRefusal, PlacementRequest, PlacementScope, Resources,
+};
+#[cfg(all(feature = "durable", not(bombay_layer_check)))]
+use crate::durable::placement::{Assignment, AssignmentRequest, InMemoryAssignmentError};
+
+use super::membership::{MemberEligibility, MembershipPolicy, StaticMembership};
+use super::snapshot::{PlacementRead, PlacementReadError, PlacementRow, SourceFreeze};
+use super::{
+    AuthorityClock, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, OwnedPlacementRefusal,
+    PlacementAuthorityPort, PlacementPortError,
+};
+
+/// Validated bounds for [`InMemoryPlacementAuthority`].
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InMemoryPlacementConfig {
+    max_scopes: NonZeroUsize,
+}
+
+impl InMemoryPlacementConfig {
+    /// Default ceiling on tracked placement scopes (tombstones are never evicted).
+    pub const DEFAULT_MAX_SCOPES: NonZeroUsize =
+        const { NonZeroUsize::new(1_024).expect("positive default scope limit") };
+
+    /// Standard in-memory placement authority bounds.
+    pub const fn standard() -> Self {
+        Self {
+            max_scopes: Self::DEFAULT_MAX_SCOPES,
+        }
+    }
+
+    /// Override the maximum tracked scope count.
+    pub const fn with_max_scopes(mut self, max_scopes: NonZeroUsize) -> Self {
+        self.max_scopes = max_scopes;
+        self
+    }
+
+    /// Maximum tracked scope count (including `Vacant` epoch tombstones).
+    #[must_use]
+    pub const fn max_scopes(self) -> NonZeroUsize {
+        self.max_scopes
+    }
+}
+
+impl Default for InMemoryPlacementConfig {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+/// Validated default family policy used when [`InMemoryPlacementAuthority`] serves
+/// durable `Assignments::reserve` (`PLACE-07`).
+#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableAssignmentConfig {
+    lease_term: NonZeroU64,
+    resources: Resources,
+}
+
+impl DurableAssignmentConfig {
+    /// Default durable lease term in authority-clock ticks.
+    pub const DEFAULT_LEASE_TERM: NonZeroU64 =
+        const { NonZeroU64::new(10).expect("positive default durable lease term") };
+
+    /// Standard durable assignment configuration.
+    pub const fn standard() -> Self {
+        Self {
+            lease_term: Self::DEFAULT_LEASE_TERM,
+            resources: Resources {
+                cpu_millis: 1,
+                memory_bytes: 1,
+            },
+        }
+    }
+
+    /// Override the lease term granted for durable assignments.
+    pub const fn with_lease_term(mut self, lease_term: NonZeroU64) -> Self {
+        self.lease_term = lease_term;
+        self
+    }
+
+    /// Override the resource budget advertised for durable assignments.
+    pub const fn with_resources(mut self, resources: Resources) -> Self {
+        self.resources = resources;
+        self
+    }
+
+    /// Configured durable lease term.
+    #[must_use]
+    pub const fn lease_term(&self) -> NonZeroU64 {
+        self.lease_term
+    }
+
+    /// Configured durable candidate resource budget.
+    #[must_use]
+    pub const fn resources(&self) -> Resources {
+        self.resources
+    }
+}
+
+impl Default for DurableAssignmentConfig {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+/// Failure advancing the monotonic authority clock on [`InMemoryPlacementAuthority`].
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum AuthorityClockError {
+    #[error("authority clock cannot regress from {current:?} to {proposed:?}")]
+    Regressed {
+        current: AuthorityTime,
+        proposed: AuthorityTime,
+    },
+    #[error("authority clock overflowed advancing {current:?} by {delta}")]
+    Overflow {
+        current: AuthorityTime,
+        delta: NonZeroU64,
+    },
+}
+
+#[derive(Debug)]
+enum TransferSlotState {
+    Idle,
+    #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+    Pending {
+        prior: Option<OwnershipEpoch>,
+        target: Box<PlacementClaim>,
+    },
+}
+
+#[derive(Debug)]
+struct ScopeSlot {
+    ownership: Ownership,
+    freeze: Option<SourceFreeze>,
+    transfer: TransferSlotState,
+}
+
+impl ScopeSlot {
+    const fn unassigned() -> Self {
+        Self {
+            ownership: Ownership::Unassigned,
+            freeze: None,
+            transfer: TransferSlotState::Idle,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct InMemoryState {
+    config: InMemoryPlacementConfig,
+    durable_config: DurableAssignmentConfig,
+    now: AuthorityTime,
+    scopes: BTreeMap<PlacementScope, ScopeSlot>,
+}
+
+/// Deterministic bounded in-memory [`PlacementAuthorityPort`] + [`AuthorityClock`]
+/// delegating 100% of lease, eligibility, renewal, and fencing transitions to
+/// Layer 2a [`AuthorityView`].
+///
+/// Tombstones (`Ownership::Vacant(epoch)`) are never evicted under `max_scopes`,
+/// guaranteeing monotonic [`OwnershipEpoch`] conservation (`PLACE-03`).
+pub struct InMemoryPlacementAuthority<Membership: MembershipPolicy = StaticMembership> {
+    state: Arc<Mutex<InMemoryState>>,
+    membership: Arc<Membership>,
+}
+
+impl<Membership: MembershipPolicy> Clone for InMemoryPlacementAuthority<Membership> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            membership: Arc::clone(&self.membership),
+        }
+    }
+}
+
+impl<Membership: MembershipPolicy + fmt::Debug> fmt::Debug
+    for InMemoryPlacementAuthority<Membership>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InMemoryPlacementAuthority")
+            .field("membership", &self.membership)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InMemoryPlacementAuthority<StaticMembership> {
+    /// Construct a fail-closed single-node placement authority starting at
+    /// `AuthorityTime(1)` with [`StaticMembership::local`].
+    #[must_use]
+    pub fn local(deployment: DeploymentId, holder: Holder) -> Self {
+        Self::standard(StaticMembership::local(deployment, holder))
+    }
+}
+
+impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
+    /// Construct an in-memory placement authority with explicit membership policy and bounds.
+    #[must_use]
+    pub fn new(membership: Membership, config: InMemoryPlacementConfig) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(InMemoryState {
+                config,
+                durable_config: DurableAssignmentConfig::standard(),
+                now: AuthorityTime(1),
+                scopes: BTreeMap::new(),
+            })),
+            membership: Arc::new(membership),
+        }
+    }
+
+    /// Construct an in-memory placement authority with standard bounds.
+    #[must_use]
+    pub fn standard(membership: Membership) -> Self {
+        Self::new(membership, InMemoryPlacementConfig::standard())
+    }
+
+    /// Set the initial authority clock timestamp before leases are issued.
+    ///
+    /// If any scope has already been recorded on a shared clone of this authority,
+    /// the clock is clamped monotonically (`state.now.max(now)`) so existing leases
+    /// cannot be revived by time regression.
+    #[must_use]
+    pub fn with_initial_time(self, now: AuthorityTime) -> Self {
+        {
+            let mut state = self.state.lock();
+            state.now = if state.scopes.is_empty() {
+                now
+            } else {
+                state.now.max(now)
+            };
+        }
+        self
+    }
+
+    /// Override the durable assignment policy used by `Assignments::reserve`.
+    #[must_use]
+    pub fn with_durable_config(self, config: DurableAssignmentConfig) -> Self {
+        {
+            let mut state = self.state.lock();
+            state.durable_config = config;
+        }
+        self
+    }
+
+    /// Borrow the membership policy enforced by this authority.
+    #[must_use]
+    pub fn membership(&self) -> &Membership {
+        &self.membership
+    }
+
+    /// Sample the current monotonic authority clock.
+    #[must_use]
+    pub fn clock_now(&self) -> AuthorityTime {
+        let state = self.state.lock();
+        state.now
+    }
+
+    /// Advance the monotonic authority clock to `now`.
+    ///
+    /// # Errors
+    /// Returns [`AuthorityClockError::Regressed`] if `now < current`.
+    pub fn advance_clock(&self, now: AuthorityTime) -> Result<(), AuthorityClockError> {
+        let mut state = self.state.lock();
+        if now < state.now {
+            return Err(AuthorityClockError::Regressed {
+                current: state.now,
+                proposed: now,
+            });
+        }
+        state.now = now;
+        Ok(())
+    }
+
+    /// Advance the monotonic authority clock by `delta` ticks.
+    ///
+    /// # Errors
+    /// Returns [`AuthorityClockError::Overflow`] if adding `delta` exceeds `u64::MAX`.
+    pub fn advance_clock_by(
+        &self,
+        delta: NonZeroU64,
+    ) -> Result<AuthorityTime, AuthorityClockError> {
+        let mut state = self.state.lock();
+        let next = state
+            .now
+            .0
+            .checked_add(delta.get())
+            .map(AuthorityTime)
+            .ok_or(AuthorityClockError::Overflow {
+                current: state.now,
+                delta,
+            })?;
+        state.now = next;
+        Ok(next)
+    }
+
+    /// Install a migration freeze on `freeze.source().scope`, validating that the
+    /// scope currently holds a live lease matching `freeze.source()` and has no
+    /// pending two-phase transfer.
+    ///
+    /// # Errors
+    /// Returns [`PlacementReadError::WrongScope`] if no matching live lease exists,
+    /// or [`PlacementReadError::TransferPending`] if a two-phase transfer is pending.
+    pub fn freeze_scope(&self, freeze: SourceFreeze) -> Result<(), PlacementReadError> {
+        let mut state = self.state.lock();
+        let now = state.now;
+        let scope = freeze.source().scope.clone();
+        let Some(slot) = state.scopes.get_mut(&scope) else {
+            return Err(PlacementReadError::WrongScope);
+        };
+        if !matches!(slot.transfer, TransferSlotState::Idle) {
+            return Err(PlacementReadError::TransferPending);
+        }
+        let view = AuthorityView::Current {
+            scope: &scope,
+            ownership: &slot.ownership,
+            now,
+        };
+        if view.check(freeze.source()).is_err() {
+            return Err(PlacementReadError::WrongScope);
+        }
+        slot.freeze = Some(freeze);
+        Ok(())
+    }
+
+    /// Remove any migration freeze stored on `scope`.
+    pub fn unfreeze_scope(&self, scope: &PlacementScope) {
+        let mut state = self.state.lock();
+        if let Some(slot) = state.scopes.get_mut(scope) {
+            slot.freeze = None;
+        }
+    }
+
+    /// Abort a pending two-phase durable transfer matching `expected_epoch`.
+    ///
+    /// Returns `true` if a matching pending transfer was cleared, `false` otherwise.
+    #[must_use]
+    pub fn abort_pending_transfer(
+        &self,
+        #[cfg_attr(
+            not(all(feature = "durable", not(bombay_layer_check))),
+            expect(
+                unused_variables,
+                reason = "two-phase durable transfer tracking is compiled only under durable"
+            )
+        )]
+        scope: &PlacementScope,
+        #[cfg_attr(
+            not(all(feature = "durable", not(bombay_layer_check))),
+            expect(
+                unused_variables,
+                reason = "two-phase durable transfer tracking is compiled only under durable"
+            )
+        )]
+        expected_epoch: OwnershipEpoch,
+    ) -> bool {
+        #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+        {
+            let mut state = self.state.lock();
+            let mut remove_unassigned = false;
+            let cleared = if let Some(slot) = state.scopes.get_mut(scope)
+                && matches!(
+                    &slot.transfer,
+                    TransferSlotState::Pending { target, .. } if target.epoch == expected_epoch
+                ) {
+                slot.transfer = TransferSlotState::Idle;
+                remove_unassigned =
+                    matches!(slot.ownership, Ownership::Unassigned) && slot.freeze.is_none();
+                true
+            } else {
+                false
+            };
+            if remove_unassigned {
+                state.scopes.remove(scope);
+            }
+            cleared
+        }
+        #[cfg(not(all(feature = "durable", not(bombay_layer_check))))]
+        {
+            false
+        }
+    }
+
+    fn acquire_sync(
+        &self,
+        request: GrantAcquisition,
+    ) -> Result<PlacementGrant, PlacementPortError<Infallible>> {
+        if let MemberEligibility::Refused(refusal) = self
+            .membership
+            .check_member(&request.scope.deployment, &request.candidate.holder)
+        {
+            return Err(PlacementPortError::Membership(refusal));
+        }
+
+        let mut state = self.state.lock();
+        if !state.scopes.contains_key(&request.scope)
+            && state.scopes.len() >= state.config.max_scopes.get()
+        {
+            return Err(PlacementPortError::CapacityExhausted);
+        }
+        let now = state.now;
+        if let Some(slot) = state.scopes.get(&request.scope) {
+            if !matches!(slot.transfer, TransferSlotState::Idle) {
+                return Err(PlacementPortError::Refused(
+                    OwnedPlacementRefusal::TransferPending,
+                ));
+            }
+            if let GrantAcquisitionMode::Supersede { expected } = &request.mode
+                && let Some(freeze) = &slot.freeze
+                && let Ownership::Held(lease) = &slot.ownership
+                && now < lease.expires_at()
+                && freeze.source().epoch == lease.epoch()
+                && freeze.source().holder == *lease.holder()
+                && freeze.source() == expected
+                && freeze.target() != &request.candidate.holder
+            {
+                return Err(PlacementPortError::Refused(OwnedPlacementRefusal::Frozen(
+                    freeze.id(),
+                )));
+            }
+        }
+
+        let unassigned = Ownership::Unassigned;
+        let current_ownership = state
+            .scopes
+            .get(&request.scope)
+            .map_or(&unassigned, |slot| &slot.ownership);
+        let view = AuthorityView::Current {
+            scope: &request.scope,
+            ownership: current_ownership,
+            now,
+        };
+        let policy = request.policy.to_policy();
+        let candidacy = crate::domain::placement::Candidacy {
+            policy: &policy,
+            candidate: request.candidate.as_candidate(),
+        };
+        let placement_request = match &request.mode {
+            GrantAcquisitionMode::Acquire => PlacementRequest::Acquire(candidacy),
+            GrantAcquisitionMode::Supersede { expected } => PlacementRequest::Supersede {
+                expected,
+                replacement: candidacy,
+            },
+        };
+        let next_ownership = view.decide(placement_request).map_err(map_refusal)?;
+        let grant = AuthorityView::Current {
+            scope: &request.scope,
+            ownership: &next_ownership,
+            now,
+        }
+        .grant()
+        .map_err(PlacementPortError::Fence)?;
+
+        let slot = state
+            .scopes
+            .entry(request.scope)
+            .or_insert_with(ScopeSlot::unassigned);
+        slot.ownership = next_ownership;
+        slot.freeze = None;
+        Ok(grant)
+    }
+
+    fn renew_sync(
+        &self,
+        request: &GrantRenewal,
+    ) -> Result<PlacementGrant, PlacementPortError<Infallible>> {
+        if let MemberEligibility::Refused(refusal) = self
+            .membership
+            .check_member(&request.claim.scope.deployment, &request.claim.holder)
+        {
+            return Err(PlacementPortError::Membership(refusal));
+        }
+        let mut state = self.state.lock();
+        let now = state.now;
+        if let Some(slot) = state.scopes.get(&request.claim.scope)
+            && !matches!(slot.transfer, TransferSlotState::Idle)
+        {
+            return Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::TransferPending,
+            ));
+        }
+        let unassigned = Ownership::Unassigned;
+        let current_ownership = state
+            .scopes
+            .get(&request.claim.scope)
+            .map_or(&unassigned, |slot| &slot.ownership);
+        let view = AuthorityView::Current {
+            scope: &request.claim.scope,
+            ownership: current_ownership,
+            now,
+        };
+        let next_ownership = view
+            .decide(PlacementRequest::Renew {
+                claim: &request.claim,
+                term: request.term,
+            })
+            .map_err(map_refusal)?;
+        let grant = AuthorityView::Current {
+            scope: &request.claim.scope,
+            ownership: &next_ownership,
+            now,
+        }
+        .grant()
+        .map_err(PlacementPortError::Fence)?;
+
+        if let Some(slot) = state.scopes.get_mut(&request.claim.scope) {
+            slot.ownership = next_ownership;
+        }
+        Ok(grant)
+    }
+
+    fn release_sync(
+        &self,
+        claim: &PlacementClaim,
+    ) -> Result<OwnershipEpoch, PlacementPortError<Infallible>> {
+        // Voluntary release of a holder's own exact claim succeeds even while
+        // `Draining` or `SessionRetired` so failover never stalls on TTL expiry.
+        let mut state = self.state.lock();
+        let now = state.now;
+        if let Some(slot) = state.scopes.get(&claim.scope)
+            && !matches!(slot.transfer, TransferSlotState::Idle)
+        {
+            return Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::TransferPending,
+            ));
+        }
+        let unassigned = Ownership::Unassigned;
+        let current_ownership = state
+            .scopes
+            .get(&claim.scope)
+            .map_or(&unassigned, |slot| &slot.ownership);
+        let view = AuthorityView::Current {
+            scope: &claim.scope,
+            ownership: current_ownership,
+            now,
+        };
+        let next_ownership = view
+            .decide(PlacementRequest::Release(claim))
+            .map_err(map_refusal)?;
+        let released_epoch = match next_ownership {
+            Ownership::Vacant(epoch) => epoch,
+            Ownership::Unassigned | Ownership::Held(_) => claim.epoch,
+        };
+        if let Some(slot) = state.scopes.get_mut(&claim.scope) {
+            slot.ownership = next_ownership;
+            slot.freeze = None;
+        }
+        Ok(released_epoch)
+    }
+
+    fn observe_sync(&self, scope: &PlacementScope) -> Result<PlacementRead, PlacementReadError> {
+        let state = self.state.lock();
+        let now = state.now;
+        let (ownership, freeze) = match state.scopes.get(scope) {
+            Some(slot) => (slot.ownership.clone(), slot.freeze.clone()),
+            None => (Ownership::Unassigned, None),
+        };
+        let row = PlacementRow {
+            scope: scope.clone(),
+            ownership: ownership.clone(),
+            now,
+        };
+        match ownership {
+            Ownership::Held(lease) => {
+                let current_claim = PlacementClaim {
+                    scope: scope.clone(),
+                    holder: lease.holder().clone(),
+                    epoch: lease.epoch(),
+                };
+                if let Some(active_freeze) = freeze
+                    && active_freeze.source() == &current_claim
+                {
+                    return PlacementRead::frozen(row, active_freeze);
+                }
+                PlacementRead::open(row, current_claim)
+            }
+            Ownership::Unassigned | Ownership::Vacant(_) => {
+                Ok(PlacementRead::source_unavailable(row))
+            }
+        }
+    }
+
+    #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+    pub(crate) fn reserve_durable(
+        &self,
+        request: &AssignmentRequest<'_, String>,
+    ) -> Result<Assignment, InMemoryAssignmentError> {
+        if let MemberEligibility::Refused(refusal) = self
+            .membership
+            .check_member(&request.scope.deployment, request.holder)
+        {
+            return Err(InMemoryAssignmentError::Membership(refusal));
+        }
+        let mut state = self.state.lock();
+        if !state.scopes.contains_key(request.scope)
+            && state.scopes.len() >= state.config.max_scopes.get()
+        {
+            return Err(InMemoryAssignmentError::CapacityExhausted);
+        }
+        let now = state.now;
+        let durable_config = state.durable_config.clone();
+        if let Some(slot) = state.scopes.get(request.scope) {
+            if !matches!(slot.transfer, TransferSlotState::Idle) {
+                return Err(InMemoryAssignmentError::TransferPending);
+            }
+            if let Some(freeze) = &slot.freeze
+                && freeze.target() != request.holder
+                && let Ownership::Held(lease) = &slot.ownership
+                && now < lease.expires_at()
+                && freeze.source().epoch == lease.epoch()
+                && freeze.source().holder == *lease.holder()
+            {
+                return Err(InMemoryAssignmentError::FrozenForOtherSuccessor(
+                    freeze.id(),
+                ));
+            }
+        }
+
+        let unassigned = Ownership::Unassigned;
+        let current_ownership = state
+            .scopes
+            .get(request.scope)
+            .map_or(&unassigned, |slot| &slot.ownership);
+        let view = AuthorityView::Current {
+            scope: request.scope,
+            ownership: current_ownership,
+            now,
+        };
+        let family = FamilyPolicy {
+            protocol: request.family.clone(),
+            durability: Durability::Durable,
+            resources: durable_config.resources(),
+            lease_term: durable_config.lease_term(),
+            replication: ReplicationMode::SingleWriter,
+        };
+        let policy = PlacementPolicy {
+            mode: PlacementMode::Automatic,
+            family: &family,
+            affinity: Affinity::default(),
+        };
+        let protocols = BTreeSet::from([request.family.clone()]);
+        let occupants = BTreeMap::new();
+        let candidacy = Candidacy {
+            policy: &policy,
+            candidate: Candidate {
+                holder: request.holder,
+                protocols: &protocols,
+                durability: Durability::Durable,
+                available: durable_config.resources(),
+                occupants: &occupants,
+            },
+        };
+        let (expected_claim, observed_prior) = match current_ownership {
+            Ownership::Unassigned => (None, None),
+            Ownership::Vacant(epoch) => (None, Some(*epoch)),
+            Ownership::Held(lease) => {
+                let claim = if now < lease.expires_at() {
+                    Some(PlacementClaim {
+                        scope: request.scope.clone(),
+                        holder: lease.holder().clone(),
+                        epoch: lease.epoch(),
+                    })
+                } else {
+                    None
+                };
+                (claim, Some(lease.epoch()))
+            }
+        };
+        let placement_request = match &expected_claim {
+            Some(expected) => PlacementRequest::Supersede {
+                expected,
+                replacement: candidacy,
+            },
+            None => PlacementRequest::Acquire(candidacy),
+        };
+        let assignment = Assignment::new(&view, placement_request, observed_prior)
+            .map_err(|err| InMemoryAssignmentError::CandidacyRefused(format!("{err:?}")))?;
+        let slot = state
+            .scopes
+            .entry(request.scope.clone())
+            .or_insert_with(ScopeSlot::unassigned);
+        slot.transfer = TransferSlotState::Pending {
+            prior: assignment.prior(),
+            target: Box::new(assignment.target().clone()),
+        };
+        Ok(assignment)
+    }
+
+    #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+    pub(crate) fn confirm_durable(
+        &self,
+        assignment: Assignment,
+        epoch: OwnershipEpoch,
+    ) -> Result<PlacementClaim, InMemoryAssignmentError> {
+        let mut state = self.state.lock();
+        let scope = assignment.target().scope.clone();
+        let Some(slot) = state.scopes.get_mut(&scope) else {
+            return Err(InMemoryAssignmentError::ConfirmationMismatch {
+                expected: None,
+                offered: epoch,
+            });
+        };
+        match &slot.transfer {
+            TransferSlotState::Pending { prior, target }
+                if *prior == assignment.prior()
+                    && target.as_ref() == assignment.target()
+                    && target.epoch == epoch => {}
+            TransferSlotState::Pending { target, .. } => {
+                return Err(InMemoryAssignmentError::ConfirmationMismatch {
+                    expected: Some(target.epoch),
+                    offered: epoch,
+                });
+            }
+            TransferSlotState::Idle => {
+                // Idempotent recovery of a lost confirmation acknowledgement.
+                if let Ownership::Held(lease) = &slot.ownership
+                    && lease.epoch() == epoch
+                    && lease.holder() == &assignment.target().holder
+                    && assignment.target().epoch == epoch
+                {
+                    return Ok(assignment.target().clone());
+                }
+                return Err(InMemoryAssignmentError::ConfirmationMismatch {
+                    expected: None,
+                    offered: epoch,
+                });
+            }
+        }
+        let confirmed = assignment.confirm(epoch).map_err(|returned| {
+            InMemoryAssignmentError::ConfirmationMismatch {
+                expected: Some(returned.target().epoch),
+                offered: epoch,
+            }
+        })?;
+        slot.ownership = confirmed.ownership;
+        slot.freeze = None;
+        slot.transfer = TransferSlotState::Idle;
+        Ok(confirmed.claim)
+    }
+
+    #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+    pub(crate) fn observe_durable(
+        &self,
+        claim: &PlacementClaim,
+    ) -> Result<PlacementRead, InMemoryAssignmentError> {
+        self.observe_sync(&claim.scope)
+            .map_err(InMemoryAssignmentError::ReadConstruction)
+    }
+}
+
+impl<Membership: MembershipPolicy> AuthorityClock for InMemoryPlacementAuthority<Membership> {
+    fn now(&self) -> AuthorityTime {
+        self.clock_now()
+    }
+}
+
+impl<Membership: MembershipPolicy> PlacementAuthorityPort
+    for InMemoryPlacementAuthority<Membership>
+{
+    type Error = Infallible;
+
+    fn acquire(
+        &self,
+        request: GrantAcquisition,
+    ) -> impl Future<Output = Result<PlacementGrant, PlacementPortError<Self::Error>>> + Send + '_
+    {
+        ready(self.acquire_sync(request))
+    }
+
+    fn renew(
+        &self,
+        request: GrantRenewal,
+    ) -> impl Future<Output = Result<PlacementGrant, PlacementPortError<Self::Error>>> + Send + '_
+    {
+        ready(self.renew_sync(&request))
+    }
+
+    fn release<'a>(
+        &'a self,
+        claim: &'a PlacementClaim,
+    ) -> impl Future<Output = Result<OwnershipEpoch, PlacementPortError<Self::Error>>> + Send + 'a
+    {
+        ready(self.release_sync(claim))
+    }
+
+    fn observe<'a>(
+        &'a self,
+        scope: &'a PlacementScope,
+    ) -> impl Future<Output = Result<PlacementRead, PlacementPortError<Self::Error>>> + Send + 'a
+    {
+        ready(match self.observe_sync(scope) {
+            Ok(read) => Ok(read),
+            Err(PlacementReadError::WrongScope) => Err(PlacementPortError::Fence(
+                crate::domain::placement::FenceRefusal::WrongScope,
+            )),
+            Err(PlacementReadError::SameHolder) => Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::SameHolder,
+            )),
+            Err(PlacementReadError::TransferPending) => Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::TransferPending,
+            )),
+        })
+    }
+}
+
+fn map_refusal<Cause: core::error::Error + Send + Sync + 'static>(
+    refusal: PlacementRefusal<'_>,
+) -> PlacementPortError<Cause> {
+    PlacementPortError::from_refusal(refusal)
+}

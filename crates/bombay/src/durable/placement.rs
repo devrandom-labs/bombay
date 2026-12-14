@@ -3,11 +3,12 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::future::{Future, ready};
-use core::num::NonZeroU64;
 
-use crate::domain::placement::PeerOwnershipObservation;
-use crate::domain::placement::{MigrationAttempt, PeerHealth, SourceGate};
+use crate::domain::placement::{PeerHealth, SourceGate};
 use crate::ports::identity::ProtocolName;
+use crate::ports::placement::{
+    InMemoryPlacementAuthority, MembershipPolicy, MembershipRefusal, OwnershipEpoch,
+};
 
 use super::HostingEpoch;
 
@@ -18,6 +19,7 @@ pub use crate::domain::placement::{
     PlacementRequest, PlacementScope, ReplicationMode, Resources,
 };
 pub use crate::ports::identity::AuthorityTime;
+pub use crate::ports::placement::{PlacementRead, PlacementReadError, PlacementRow, SourceFreeze};
 
 #[cfg(test)]
 #[path = "../../tests/durable_whitebox/placement.rs"]
@@ -237,112 +239,54 @@ pub struct ConfirmedAssignment {
     pub ownership: Ownership,
 }
 
-/// One coherent authority observation for an exact placement scope.
-pub struct PlacementRow {
-    pub scope: PlacementScope,
-    pub ownership: Ownership,
-    pub now: AuthorityTime,
+/// Typed error returned by [`InMemoryPlacementAuthority`] when serving
+/// durable two-phase [`Assignments`] (`PLACE-07`).
+#[must_use]
+#[derive(Debug, thiserror::Error)]
+pub enum InMemoryAssignmentError {
+    #[error("node session refused by cluster membership policy: {0:?}")]
+    Membership(MembershipRefusal),
+    #[error("placement authority capacity exhausted")]
+    CapacityExhausted,
+    #[error("another durable placement transfer is already pending for this scope")]
+    TransferPending,
+    #[error("source holder is frozen for a different migration successor ({0:?})")]
+    FrozenForOtherSuccessor(MigrationId),
+    #[error("placement candidacy refused: {0}")]
+    CandidacyRefused(String),
+    #[error(
+        "confirmation did not match pending reservation (expected {expected:?}, offered {offered:?})"
+    )]
+    ConfirmationMismatch {
+        expected: Option<OwnershipEpoch>,
+        offered: OwnershipEpoch,
+    },
+    #[error("placement read construction failed")]
+    ReadConstruction(#[source] PlacementReadError),
 }
 
-enum Source {
-    Open(PlacementClaim),
-    Frozen(SourceFreeze),
-    Unavailable,
-}
+impl<Membership: MembershipPolicy> Assignments<String> for InMemoryPlacementAuthority<Membership> {
+    type Error = InMemoryAssignmentError;
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the current row stays owned without an allocation for each admission observation"
-)]
-enum Read {
-    Current { row: PlacementRow, source: Source },
-    Unavailable,
-}
-
-/// An owned placement observation. It grants no authority.
-pub struct PlacementRead(Read);
-
-#[derive(Debug, Eq, PartialEq)]
-pub enum PlacementReadError {
-    WrongScope,
-    SameHolder,
-}
-
-/// One migration freezing the exact source while a target is prepared.
-pub struct SourceFreeze(MigrationAttempt);
-
-impl SourceFreeze {
-    /// # Errors
-    /// Returns an error if the target is the source holder.
-    pub fn new(
-        id: NonZeroU64,
-        source: PlacementClaim,
-        target: Holder,
-    ) -> Result<Self, PlacementReadError> {
-        if source.holder == target {
-            return Err(PlacementReadError::SameHolder);
-        }
-        Ok(Self(MigrationAttempt {
-            id: MigrationId::new(id),
-            source,
-            target,
-        }))
-    }
-}
-
-impl PlacementRead {
-    /// # Errors
-    /// Returns an error if the source belongs to another scope.
-    pub fn open(row: PlacementRow, source: PlacementClaim) -> Result<Self, PlacementReadError> {
-        if row.scope != source.scope {
-            return Err(PlacementReadError::WrongScope);
-        }
-        Ok(Self(Read::Current {
-            row,
-            source: Source::Open(source),
-        }))
+    fn reserve(
+        &self,
+        request: AssignmentRequest<'_, String>,
+    ) -> impl Future<Output = Result<Assignment, Self::Error>> + Send {
+        ready(self.reserve_durable(&request))
     }
 
-    /// # Errors
-    /// Returns an error if the freeze belongs to another scope.
-    pub fn frozen(row: PlacementRow, freeze: SourceFreeze) -> Result<Self, PlacementReadError> {
-        if row.scope != freeze.0.source.scope {
-            return Err(PlacementReadError::WrongScope);
-        }
-        Ok(Self(Read::Current {
-            row,
-            source: Source::Frozen(freeze),
-        }))
+    fn observe(
+        &self,
+        claim: &PlacementClaim,
+    ) -> impl Future<Output = Result<PlacementRead, Self::Error>> + Send {
+        ready(self.observe_durable(claim))
     }
 
-    #[must_use]
-    pub const fn source_unavailable(row: PlacementRow) -> Self {
-        Self(Read::Current {
-            row,
-            source: Source::Unavailable,
-        })
-    }
-
-    #[must_use]
-    pub const fn unavailable() -> Self {
-        Self(Read::Unavailable)
-    }
-
-    /// Check this read against the writer's retained continuity at admission or submission.
-    pub(super) fn check(&self, health: PeerHealth) -> PeerOwnershipObservation {
-        let Read::Current { row, source } = &self.0 else {
-            return health.observe_ownership(&AuthorityView::Unavailable, SourceGate::Unavailable);
-        };
-        let authority = AuthorityView::Current {
-            scope: &row.scope,
-            ownership: &row.ownership,
-            now: row.now,
-        };
-        let source = match source {
-            Source::Open(claim) => SourceGate::Open(claim),
-            Source::Frozen(freeze) => SourceGate::Frozen(&freeze.0),
-            Source::Unavailable => SourceGate::Unavailable,
-        };
-        health.observe_ownership(&authority, source)
+    fn confirm(
+        &self,
+        assignment: Assignment,
+        epoch: HostingEpoch,
+    ) -> impl Future<Output = Result<PlacementClaim, Self::Error>> + Send {
+        ready(self.confirm_durable(assignment, epoch))
     }
 }

@@ -20,6 +20,7 @@
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery.rs::NodeSlot::is_expired_active": 2,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery.rs::NodeSlot::is_live_active": 3,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery.rs::NodeSlot::retire_runtime": 2,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery.rs::RouteCache::active_runtime": 1,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery.rs::RouteCache::apply_withdrawal": 1,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery.rs::RouteCache::check_namespace_and_expiry": 4,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery.rs::RouteCache::contains_node": 2,

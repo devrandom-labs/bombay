@@ -1,0 +1,1364 @@
+//! Feature-unconditional Layer 2b unit and regression tests for `ports::placement`
+//! and `entity::placement` covering reconciliation, high-water enforcement,
+//! pre/post-hydration expiry guards, rollback error conservation, freeze/clock
+//! edge cases, and storm saturation.
+
+use core::convert::Infallible;
+use core::future::{Future, ready};
+use core::num::{NonZeroU64, NonZeroUsize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+#[cfg(feature = "durable")]
+use bombay::durable::placement::{AssignmentRequest, Assignments, InMemoryAssignmentError};
+
+use bombay::entity::{
+    Activated, ActivationId, EntityId, FenceFailure, GrantGatedActivationError,
+    GrantGatedEntityRuntime, GrantGatedRetirementFailure, LocalEntityRuntime,
+    PlacementScopeResolver, RetirementMode,
+};
+use bombay::ports::identity::{ActorName, PrincipalAid};
+use bombay::ports::placement::{
+    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck, Affinity,
+    AuthorityClock, AuthorityClockError, AuthorityTime, DeploymentId, DiscoveryEpoch, Durability,
+    FamilyPolicy, FenceRefusal, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder,
+    InMemoryPlacementAuthority, InMemoryPlacementConfig, Lease, MemberEligibility, MigrationId,
+    OwnedCandidate, OwnedPlacementPolicy, OwnedPlacementRefusal, Ownership, OwnershipEpoch,
+    PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim, PlacementEpochFence,
+    PlacementGrant, PlacementMode, PlacementPortError, PlacementRead, PlacementReadError,
+    PlacementRefusal, PlacementRow, PlacementScope, PlacementStormConfig, PlacementStormLimiter,
+    ProtocolName, ReconcileOutcome, ReplicationMode, Resources, RuntimeSessionId, ScopedActorId,
+    SharedStormLimiter, SourceFreeze, StaticMembership, StormRefusal, TenantId,
+};
+use parking_lot::Mutex;
+use tokio::task::JoinHandle;
+
+const NODE_A: &str = "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const NODE_B: &str = "EC5vZGViAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const NODE_C: &str = "ED5vZGVjAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const CONTROLLER: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn nz64(value: u64) -> NonZeroU64 {
+    NonZeroU64::new(value).expect("positive constant")
+}
+
+fn nzu(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).expect("positive constant")
+}
+
+fn dep(name: &str) -> DeploymentId {
+    DeploymentId::try_from(Box::<str>::from(name)).expect("deployment")
+}
+
+fn scope(deployment: &DeploymentId, name: &str) -> PlacementScope {
+    let actor = ActorName::try_from(Box::<str>::from(name)).expect("actor");
+    let controller: PrincipalAid = CONTROLLER.parse().expect("controller");
+    PlacementScope {
+        deployment: deployment.clone(),
+        tenant: TenantId::try_from(Box::<str>::from("unit-tenant")).expect("tenant"),
+        actor: ScopedActorId {
+            controller,
+            name: actor,
+        },
+    }
+}
+
+fn holder(node_aid: &str, session: &str) -> Holder {
+    Holder {
+        node: node_aid.parse().expect("node aid"),
+        runtime: RuntimeSessionId::try_from(Box::<str>::from(session)).expect("session"),
+    }
+}
+
+fn protocol() -> ProtocolName {
+    ProtocolName::try_from(Box::<str>::from("account")).expect("protocol")
+}
+
+fn sample_acquisition(
+    target_scope: PlacementScope,
+    target_holder: Holder,
+    term: u64,
+    mode: GrantAcquisitionMode,
+) -> GrantAcquisition {
+    let resources = Resources {
+        cpu_millis: 100,
+        memory_bytes: 64 * 1_024 * 1_024,
+    };
+    GrantAcquisition {
+        scope: target_scope,
+        mode,
+        policy: OwnedPlacementPolicy {
+            mode: PlacementMode::Automatic,
+            family: FamilyPolicy {
+                protocol: protocol(),
+                durability: Durability::Volatile,
+                resources,
+                lease_term: nz64(term),
+                replication: ReplicationMode::SingleWriter,
+            },
+            affinity: Affinity::default(),
+        },
+        candidate: OwnedCandidate {
+            holder: target_holder,
+            protocols: BTreeSet::from([protocol()]),
+            durability: Durability::Volatile,
+            available: resources,
+            occupants: BTreeMap::new(),
+        },
+    }
+}
+
+fn make_grant(
+    target_scope: &PlacementScope,
+    target_holder: &Holder,
+    epoch: u64,
+    expires_at: u64,
+    now: u64,
+) -> PlacementGrant {
+    let row = PlacementRow {
+        scope: target_scope.clone(),
+        ownership: Ownership::Held(Lease::from_stored(
+            target_holder.clone(),
+            OwnershipEpoch::new(nz64(epoch)),
+            nz64(expires_at),
+        )),
+        now: AuthorityTime(now),
+    };
+    PlacementRead::source_unavailable(row)
+        .grant()
+        .expect("live grant")
+}
+
+// =============================================================================
+// ActiveGrantTable: Monotonic Expiry, High-Water Floor, Reconcile & Renewal
+// =============================================================================
+
+#[test]
+fn active_grant_table_reconcile_never_regresses_or_evicts_renewed_grant() {
+    let d = dep("reconcile-monotone");
+    let h_a = holder(NODE_A, "rt-a");
+    let h_b = holder(NODE_B, "rt-b");
+    let sc = scope(&d, "ent-1");
+    let table = ActiveGrantTable::standard(h_a.clone());
+
+    let initial = make_grant(&sc, &h_a, 1, 20, 1);
+    table.install_live(initial.clone()).expect("install live");
+
+    // Renew to expires_at = 50.
+    let renewed = make_grant(&sc, &h_a, 1, 50, 10);
+    table.renew_live(renewed.clone()).expect("renew live");
+    assert_eq!(table.live_grant(&sc), Some(renewed.clone()));
+
+    // Non-extending renewal and wrong-holder renewal are rejected.
+    assert_eq!(
+        table.renew_live(make_grant(&sc, &h_a, 1, 50, 10)),
+        Err(ActiveGrantError::InvalidRenewal)
+    );
+    assert_eq!(
+        table.renew_live(make_grant(&sc, &h_b, 1, 80, 10)),
+        Err(ActiveGrantError::WrongHolder)
+    );
+
+    // Delayed pre-renewal read (expires_at = 20, now = 15): MUST NOT shorten expiry.
+    let stale_before_old_exp = PlacementRead::open(
+        PlacementRow {
+            scope: sc.clone(),
+            ownership: Ownership::Held(Lease::from_stored(
+                h_a.clone(),
+                OwnershipEpoch::new(nz64(1)),
+                nz64(20),
+            )),
+            now: AuthorityTime(15),
+        },
+        initial.claim().clone(),
+    )
+    .expect("open");
+    assert_eq!(
+        table.reconcile_read(&sc, &stale_before_old_exp),
+        ReconcileOutcome::Unchanged
+    );
+    assert_eq!(
+        table.live_grant(&sc).expect("still live").expires_at(),
+        AuthorityTime(50)
+    );
+
+    // Delayed pre-renewal read where row.now (25) >= old expires_at (20) but < renewed (50):
+    // MUST NOT falsely evict the validly renewed grant!
+    let stale_past_old_exp = PlacementRead::open(
+        PlacementRow {
+            scope: sc.clone(),
+            ownership: Ownership::Held(Lease::from_stored(
+                h_a.clone(),
+                OwnershipEpoch::new(nz64(1)),
+                nz64(20),
+            )),
+            now: AuthorityTime(25),
+        },
+        initial.claim().clone(),
+    )
+    .expect("open");
+    assert_eq!(
+        table.reconcile_read(&sc, &stale_past_old_exp),
+        ReconcileOutcome::Unchanged
+    );
+    assert_eq!(
+        table.live_grant(&sc).expect("still live").expires_at(),
+        AuthorityTime(50)
+    );
+    assert_reconcile_freeze_unavailable_and_open(&table, &sc, &h_a, &h_b, &initial, &renewed);
+}
+
+fn assert_reconcile_freeze_unavailable_and_open(
+    table: &ActiveGrantTable,
+    sc: &PlacementScope,
+    h_a: &Holder,
+    h_b: &Holder,
+    initial: &PlacementGrant,
+    renewed: &PlacementGrant,
+) {
+    // Delayed pre-renewal read WITH a freeze: freezes local admission while keeping expires_at = 50.
+    let freeze = SourceFreeze::new(nz64(7), initial.claim().clone(), h_b.clone()).expect("freeze");
+    let frozen_stale = PlacementRead::frozen(
+        PlacementRow {
+            scope: sc.clone(),
+            ownership: Ownership::Held(Lease::from_stored(
+                h_a.clone(),
+                OwnershipEpoch::new(nz64(1)),
+                nz64(20),
+            )),
+            now: AuthorityTime(25),
+        },
+        freeze,
+    )
+    .expect("frozen");
+    assert_eq!(
+        table.reconcile_read(sc, &frozen_stale),
+        ReconcileOutcome::Frozen {
+            grant: renewed.clone(),
+            migration: MigrationId::new(nz64(7)),
+        }
+    );
+    assert_eq!(
+        table.check_live(sc, AuthorityTime(25), PlacementEpochFence::Any),
+        Err(PlacementAdmissionRefusal::Frozen(MigrationId::new(nz64(7))))
+    );
+
+    // Unavailable read restricts admission without losing the grant.
+    assert_eq!(
+        table.reconcile_read(sc, &PlacementRead::unavailable()),
+        ReconcileOutcome::RestrictedUnavailable
+    );
+    assert_eq!(
+        table.check_live(sc, AuthorityTime(25), PlacementEpochFence::Any),
+        Err(PlacementAdmissionRefusal::Unavailable)
+    );
+
+    // Fresh open read restores Open admission and extends expiry to 80.
+    let extended = make_grant(sc, h_a, 1, 80, 26);
+    let open_extended = PlacementRead::open(
+        PlacementRow {
+            scope: sc.clone(),
+            ownership: Ownership::Held(Lease::from_stored(
+                h_a.clone(),
+                OwnershipEpoch::new(nz64(1)),
+                nz64(80),
+            )),
+            now: AuthorityTime(26),
+        },
+        extended.claim().clone(),
+    )
+    .expect("open");
+    assert_eq!(
+        table.reconcile_read(sc, &open_extended),
+        ReconcileOutcome::Updated(extended.clone())
+    );
+    assert_eq!(
+        table.check_live(sc, AuthorityTime(26), PlacementEpochFence::Any),
+        Ok(extended)
+    );
+}
+
+#[test]
+fn active_grant_table_enforces_high_water_floor_on_install_promote_and_advertisement() {
+    let d = dep("hw-floor");
+    let h_a = holder(NODE_A, "rt-a");
+    let h_b = holder(NODE_B, "rt-b");
+    let sc = scope(&d, "ent-hw");
+    let table = ActiveGrantTable::new(
+        h_a.clone(),
+        ActiveGrantConfig::standard().with_max_active_grants(nzu(8)),
+    );
+
+    let g2 = make_grant(&sc, &h_a, 2, 40, 1);
+    table.install_live(g2.clone()).expect("install epoch 2");
+
+    // Stale epoch-1 read is ignored with IgnoredStaleEpoch.
+    let stale_read = PlacementRead::source_unavailable(PlacementRow {
+        scope: sc.clone(),
+        ownership: Ownership::Vacant(OwnershipEpoch::new(nz64(1))),
+        now: AuthorityTime(5),
+    });
+    assert_eq!(
+        table.reconcile_read(&sc, &stale_read),
+        ReconcileOutcome::IgnoredStaleEpoch {
+            observed: OwnershipEpoch::new(nz64(1)),
+            high_water: OwnershipEpoch::new(nz64(2)),
+        }
+    );
+
+    // Foreign holder at epoch 3 evicts live grant and sets SupersededThrough(3).
+    let foreign_read = PlacementRead::source_unavailable(PlacementRow {
+        scope: sc.clone(),
+        ownership: Ownership::Held(Lease::from_stored(
+            h_b,
+            OwnershipEpoch::new(nz64(3)),
+            nz64(60),
+        )),
+        now: AuthorityTime(10),
+    });
+    assert_eq!(
+        table.reconcile_read(&sc, &foreign_read),
+        ReconcileOutcome::Evicted(g2)
+    );
+    assert_eq!(
+        table.scope_high_water(&sc),
+        Some(OwnershipEpoch::new(nz64(3)))
+    );
+
+    // Installing epoch 2 or epoch 3 for local holder is rejected as StaleEpoch.
+    assert_eq!(
+        table.install_live(make_grant(&sc, &h_a, 2, 80, 11)),
+        Err(ActiveGrantError::StaleEpoch {
+            observed: OwnershipEpoch::new(nz64(2)),
+            high_water: OwnershipEpoch::new(nz64(3)),
+        })
+    );
+    assert_eq!(
+        table.install_live(make_grant(&sc, &h_a, 3, 80, 11)),
+        Err(ActiveGrantError::StaleEpoch {
+            observed: OwnershipEpoch::new(nz64(3)),
+            high_water: OwnershipEpoch::new(nz64(3)),
+        })
+    );
+
+    // ReservedScopeSlot::promote_live also rejects stale epoch and retains reservation until released.
+    let slot = table.reserve_scope(sc.clone()).expect("reserve");
+    let promo_err = slot
+        .promote_live(make_grant(&sc, &h_a, 3, 80, 11))
+        .expect_err("stale promotion must fail");
+    assert_eq!(
+        promo_err.error(),
+        ActiveGrantError::StaleEpoch {
+            observed: OwnershipEpoch::new(nz64(3)),
+            high_water: OwnershipEpoch::new(nz64(3)),
+        }
+    );
+    // While promo_err holds the reservation, a second reserve_scope is still blocked (AlreadyPresent).
+    assert!(matches!(
+        table.reserve_scope(sc.clone()),
+        Err(ActiveGrantError::AlreadyPresent)
+    ));
+    assert_eq!(
+        promo_err.release_reservation(),
+        ActiveGrantError::StaleEpoch {
+            observed: OwnershipEpoch::new(nz64(3)),
+            high_water: OwnershipEpoch::new(nz64(3)),
+        }
+    );
+    // After releasing the reservation, epoch 4 succeeds.
+    table
+        .install_live(make_grant(&sc, &h_a, 4, 80, 11))
+        .expect("epoch 4 succeeds");
+    assert_post_eviction_node_high_water_advertisement(&table, &sc, &h_a);
+}
+
+fn assert_post_eviction_node_high_water_advertisement(
+    table: &ActiveGrantTable,
+    sc: &PlacementScope,
+    h_a: &Holder,
+) {
+    // Removing the live claim advances SupersededThrough(4), and post-eviction node_high_water
+    // continues rejecting Volatile or lower-epoch advertisements even with empty scopes.
+    let removed = table.remove_claim(&PlacementClaim {
+        scope: sc.clone(),
+        holder: h_a.clone(),
+        epoch: OwnershipEpoch::new(nz64(4)),
+    });
+    assert!(removed.is_some());
+    assert_eq!(
+        table.check_advertisement(AdvertisementGrantCheck {
+            node: &h_a.node,
+            runtime: &h_a.runtime,
+            advertised_epoch: DiscoveryEpoch::Volatile,
+            scopes: &[],
+            now: AuthorityTime(12),
+        }),
+        Err(PlacementAdmissionRefusal::MissingEpoch)
+    );
+    assert_eq!(
+        table.check_advertisement(AdvertisementGrantCheck {
+            node: &h_a.node,
+            runtime: &h_a.runtime,
+            advertised_epoch: DiscoveryEpoch::Fenced(nz64(3)),
+            scopes: &[],
+            now: AuthorityTime(12),
+        }),
+        Err(PlacementAdmissionRefusal::StaleEpoch {
+            expected: PlacementEpochFence::AtLeast(OwnershipEpoch::new(nz64(4))),
+            offered: OwnershipEpoch::new(nz64(3)),
+        })
+    );
+    assert_eq!(
+        table.check_advertisement(AdvertisementGrantCheck {
+            node: &h_a.node,
+            runtime: &h_a.runtime,
+            advertised_epoch: DiscoveryEpoch::Fenced(nz64(4)),
+            scopes: &[],
+            now: AuthorityTime(12),
+        }),
+        Ok(Some(OwnershipEpoch::new(nz64(4))))
+    );
+}
+
+// =============================================================================
+// PlacementRead & PlacementPortError Canonical Mapping
+// =============================================================================
+
+#[test]
+fn placement_read_check_admission_reports_expired_before_wrong_host() {
+    let d = dep("expired-order");
+    let h_a = holder(NODE_A, "rt-a");
+    let h_b = holder(NODE_B, "rt-b");
+    let sc = scope(&d, "ent-exp");
+    let claim_a = PlacementClaim {
+        scope: sc.clone(),
+        holder: h_a.clone(),
+        epoch: OwnershipEpoch::new(nz64(1)),
+    };
+    let expired_row = PlacementRow {
+        scope: sc.clone(),
+        ownership: Ownership::Held(Lease::from_stored(
+            h_a,
+            OwnershipEpoch::new(nz64(1)),
+            nz64(10),
+        )),
+        now: AuthorityTime(10),
+    };
+    let read = PlacementRead::open(expired_row, claim_a).expect("open");
+    assert_eq!(
+        read.check_admission(&sc, &h_b, PlacementEpochFence::Any),
+        Err(PlacementAdmissionRefusal::Expired {
+            at: AuthorityTime(10),
+        })
+    );
+
+    // Canonical PlacementPortError::from(PlacementRefusal::Fence(_)) lifts into Fence.
+    let err: PlacementPortError<Infallible> =
+        PlacementPortError::from(PlacementRefusal::Fence(FenceRefusal::WrongHolder));
+    assert!(matches!(
+        err,
+        PlacementPortError::Fence(FenceRefusal::WrongHolder)
+    ));
+    assert_eq!(err.as_fence(), Some(FenceRefusal::WrongHolder));
+
+    let wrapped: PlacementPortError<Infallible> =
+        PlacementPortError::Refused(OwnedPlacementRefusal::Fence(FenceRefusal::Vacant {
+            last_issued: Some(OwnershipEpoch::new(nz64(2))),
+        }));
+    assert_eq!(
+        wrapped.as_fence(),
+        Some(FenceRefusal::Vacant {
+            last_issued: Some(OwnershipEpoch::new(nz64(2))),
+        })
+    );
+}
+
+// =============================================================================
+// InMemoryPlacementAuthority: Freeze, Expired Freeze, Clock & Abort Cleanup
+// =============================================================================
+
+#[tokio::test]
+async fn in_memory_authority_freeze_clock_and_expired_freeze_behavior() {
+    let d = dep("mem-edge");
+    let h_a = holder(NODE_A, "rt-a");
+    let h_b = holder(NODE_B, "rt-b");
+    let h_c = holder(NODE_C, "rt-c");
+    let sc = scope(&d, "ent-1");
+
+    let membership = StaticMembership::standard();
+    for h in [&h_a, &h_b, &h_c] {
+        membership
+            .set_member(d.clone(), h.clone(), MemberEligibility::Eligible)
+            .expect("admit");
+    }
+    let authority =
+        InMemoryPlacementAuthority::new(membership, InMemoryPlacementConfig::standard())
+            .with_initial_time(AuthorityTime(10));
+
+    // Clock regression and overflow errors.
+    assert_eq!(
+        authority.advance_clock(AuthorityTime(5)),
+        Err(AuthorityClockError::Regressed {
+            current: AuthorityTime(10),
+            proposed: AuthorityTime(5),
+        })
+    );
+    assert_eq!(
+        authority.advance_clock_by(nz64(u64::MAX)),
+        Err(AuthorityClockError::Overflow {
+            current: AuthorityTime(10),
+            delta: nz64(u64::MAX),
+        })
+    );
+
+    // Freeze on unassigned scope fails with WrongScope.
+    let bad_freeze = SourceFreeze::new(
+        nz64(1),
+        PlacementClaim {
+            scope: sc.clone(),
+            holder: h_a.clone(),
+            epoch: OwnershipEpoch::new(nz64(1)),
+        },
+        h_b.clone(),
+    )
+    .expect("valid freeze");
+    assert_eq!(
+        authority.freeze_scope(bad_freeze),
+        Err(PlacementReadError::WrongScope)
+    );
+
+    let grant_a = authority
+        .acquire(sample_acquisition(
+            sc.clone(),
+            h_a.clone(),
+            10,
+            GrantAcquisitionMode::Acquire,
+        ))
+        .await
+        .expect("acquire a");
+
+    // with_initial_time on a clone after scopes exist clamps monotonically.
+    let cloned = authority.clone().with_initial_time(AuthorityTime(1));
+    assert_eq!(cloned.clock_now(), AuthorityTime(10));
+
+    // Install freeze designating h_b as successor; h_c cannot supersede while live.
+    let freeze = SourceFreeze::new(nz64(9), grant_a.claim().clone(), h_b.clone()).expect("freeze");
+    authority.freeze_scope(freeze).expect("freeze live lease");
+    let blocked_c = authority
+        .acquire(sample_acquisition(
+            sc.clone(),
+            h_c.clone(),
+            10,
+            GrantAcquisitionMode::Supersede {
+                expected: grant_a.claim().clone(),
+            },
+        ))
+        .await;
+    assert!(matches!(
+        blocked_c,
+        Err(PlacementPortError::Refused(OwnedPlacementRefusal::Frozen(id)))
+            if id == MigrationId::new(nz64(9))
+    ));
+
+    // Once the frozen source lease expires (t = 20), Supersede reports Fence(Expired), NOT Frozen.
+    authority
+        .advance_clock(AuthorityTime(20))
+        .expect("advance to expiry");
+    let expired_supersede = authority
+        .acquire(sample_acquisition(
+            sc,
+            h_c,
+            10,
+            GrantAcquisitionMode::Supersede {
+                expected: grant_a.claim().clone(),
+            },
+        ))
+        .await;
+    assert!(matches!(
+        expired_supersede,
+        Err(PlacementPortError::Fence(FenceRefusal::Expired {
+            at: AuthorityTime(20)
+        }))
+    ));
+}
+
+#[cfg(feature = "durable")]
+#[tokio::test]
+async fn in_memory_authority_abort_reclaims_unassigned_slot_and_blocks_freeze_during_transfer() {
+    let d = dep("mem-durable-edge");
+    let h_a = holder(NODE_A, "rt-a");
+    let h_b = holder(NODE_B, "rt-b");
+    let h_c = holder(NODE_C, "rt-c");
+    let sc1 = scope(&d, "ent-1");
+    let sc2 = scope(&d, "ent-2");
+
+    let membership = StaticMembership::standard();
+    for h in [&h_a, &h_b, &h_c] {
+        membership
+            .set_member(d.clone(), h.clone(), MemberEligibility::Eligible)
+            .expect("admit");
+    }
+    let authority = InMemoryPlacementAuthority::new(
+        membership,
+        InMemoryPlacementConfig::standard().with_max_scopes(nzu(1)),
+    );
+
+    // Reserve first-time Unassigned scope sc1, then abort -> slot is reclaimed for sc2.
+    let proto = protocol();
+    let id1 = String::from("ent-1");
+    let id2 = String::from("ent-2");
+    let pending = authority
+        .reserve(AssignmentRequest {
+            id: &id1,
+            scope: &sc1,
+            family: &proto,
+            holder: &h_a,
+        })
+        .await
+        .expect("reserve sc1");
+    assert!(authority.abort_pending_transfer(&sc1, pending.target().epoch));
+
+    // sc2 now fits within max_scopes = 1 because Unassigned slot was cleaned up.
+    let grant_sc2 = authority
+        .acquire(sample_acquisition(
+            sc2.clone(),
+            h_a.clone(),
+            20,
+            GrantAcquisitionMode::Acquire,
+        ))
+        .await
+        .expect("sc2 fits after unassigned abort");
+
+    // Start a durable transfer on sc2: freeze_scope must reject with TransferPending.
+    let pending_sc2 = authority
+        .reserve(AssignmentRequest {
+            id: &id2,
+            scope: &sc2,
+            family: &proto,
+            holder: &h_b,
+        })
+        .await
+        .expect("reserve sc2 transfer");
+    let freeze = SourceFreeze::new(nz64(4), grant_sc2.claim().clone(), h_b).expect("freeze");
+    assert_eq!(
+        authority.freeze_scope(freeze.clone()),
+        Err(PlacementReadError::TransferPending)
+    );
+    assert!(authority.abort_pending_transfer(&sc2, pending_sc2.target().epoch));
+
+    // After aborting pending transfer, freeze succeeds and durable reserve by non-target h_c
+    // returns FrozenForOtherSuccessor.
+    authority.freeze_scope(freeze).expect("freeze after abort");
+    let frozen_other = authority
+        .reserve(AssignmentRequest {
+            id: &id2,
+            scope: &sc2,
+            family: &proto,
+            holder: &h_c,
+        })
+        .await;
+    assert!(matches!(
+        frozen_other,
+        Err(InMemoryAssignmentError::FrozenForOtherSuccessor(id)) if id == MigrationId::new(nz64(4))
+    ));
+}
+
+// =============================================================================
+// GrantGatedEntityRuntime: Pre/Post Hydration Expiry, Inner Failure, Retire
+// =============================================================================
+
+#[derive(Clone)]
+struct StepClock {
+    now: Arc<AtomicU64>,
+}
+
+impl StepClock {
+    fn new(initial: u64) -> Self {
+        Self {
+            now: Arc::new(AtomicU64::new(initial)),
+        }
+    }
+
+    fn set(&self, next: u64) {
+        self.now.store(next, Ordering::Release);
+    }
+}
+
+impl AuthorityClock for StepClock {
+    fn now(&self) -> AuthorityTime {
+        AuthorityTime(self.now.load(Ordering::Acquire))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("synthetic runtime failure")]
+struct SyntheticError;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InnerBehavior {
+    Succeed,
+    FailActivate,
+    AdvanceClockDuringActivateThenFailRetire { next_time: u64 },
+    FailRetire,
+}
+
+#[derive(Clone)]
+struct ScriptedInnerRuntime {
+    behavior: Arc<Mutex<InnerBehavior>>,
+    clock: StepClock,
+    activations: Arc<AtomicUsize>,
+    retirements: Arc<AtomicUsize>,
+}
+
+impl LocalEntityRuntime<String, String> for ScriptedInnerRuntime {
+    type Origin = ();
+    type Endpoint = String;
+    type Lease = String;
+    type ActivationError = SyntheticError;
+    type Task = JoinHandle<()>;
+    type TaskFailure = tokio::task::JoinError;
+    type RetirementFailure = SyntheticError;
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Self::Task {
+        tokio::spawn(task)
+    }
+
+    async fn join(task: &mut Self::Task) -> Result<(), Self::TaskFailure> {
+        task.await
+    }
+
+    fn activate(
+        &self,
+        entity_id: EntityId<String>,
+        _activation_id: ActivationId,
+    ) -> impl Future<Output = Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError>> + Send
+    {
+        self.activations.fetch_add(1, Ordering::AcqRel);
+        let behavior = *self.behavior.lock();
+        ready(match behavior {
+            InnerBehavior::FailActivate => Err(SyntheticError),
+            InnerBehavior::AdvanceClockDuringActivateThenFailRetire { next_time } => {
+                self.clock.set(next_time);
+                let key = entity_id.into_inner();
+                Ok(Activated {
+                    endpoint: key.clone(),
+                    lease: key,
+                })
+            }
+            InnerBehavior::Succeed | InnerBehavior::FailRetire => {
+                let key = entity_id.into_inner();
+                Ok(Activated {
+                    endpoint: key.clone(),
+                    lease: key,
+                })
+            }
+        })
+    }
+
+    fn activation_failed(
+        &self,
+        _entity_id: EntityId<String>,
+        _activation_id: ActivationId,
+        _error: Self::ActivationError,
+    ) {
+    }
+
+    fn deliver(
+        &self,
+        _endpoint: Self::Endpoint,
+        _origin: Self::Origin,
+        _command: String,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        ready(Ok(()))
+    }
+
+    fn fence(
+        &self,
+        _endpoint: Self::Endpoint,
+    ) -> impl Future<Output = Result<(), FenceFailure>> + Send {
+        ready(Ok(()))
+    }
+
+    fn retire(
+        &self,
+        _entity_id: &EntityId<String>,
+        _activation_id: ActivationId,
+        _lease: Self::Lease,
+        _retirement: RetirementMode,
+    ) -> impl Future<Output = Result<(), Self::RetirementFailure>> + Send {
+        self.retirements.fetch_add(1, Ordering::AcqRel);
+        let behavior = *self.behavior.lock();
+        ready(match behavior {
+            InnerBehavior::FailRetire
+            | InnerBehavior::AdvanceClockDuringActivateThenFailRetire { .. } => Err(SyntheticError),
+            InnerBehavior::Succeed | InnerBehavior::FailActivate => Ok(()),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseMode {
+    Delegate,
+    Uncertain,
+    RefusedFenceExpired,
+}
+
+#[derive(Clone)]
+struct ScriptedAuthority {
+    inner: InMemoryPlacementAuthority<StaticMembership>,
+    clock_advance_on_acquire: Arc<AtomicU64>,
+    step_clock: StepClock,
+    release_mode: Arc<Mutex<ReleaseMode>>,
+}
+
+impl PlacementAuthorityPort for ScriptedAuthority {
+    type Error = SyntheticError;
+
+    async fn acquire(
+        &self,
+        request: GrantAcquisition,
+    ) -> Result<PlacementGrant, PlacementPortError<Self::Error>> {
+        let grant = self.inner.acquire(request).await.map_err(|err| match err {
+            PlacementPortError::Membership(m) => PlacementPortError::Membership(m),
+            PlacementPortError::Refused(r) => PlacementPortError::Refused(r),
+            PlacementPortError::Fence(f) => PlacementPortError::Fence(f),
+            PlacementPortError::CapacityExhausted => PlacementPortError::CapacityExhausted,
+            PlacementPortError::Unavailable(n) | PlacementPortError::Uncertain(n) => match n {},
+        })?;
+        let jump = self.clock_advance_on_acquire.load(Ordering::Acquire);
+        if jump > 0 {
+            self.step_clock.set(jump);
+        }
+        Ok(grant)
+    }
+
+    async fn renew(
+        &self,
+        request: GrantRenewal,
+    ) -> Result<PlacementGrant, PlacementPortError<Self::Error>> {
+        self.inner.renew(request).await.map_err(|err| match err {
+            PlacementPortError::Membership(m) => PlacementPortError::Membership(m),
+            PlacementPortError::Refused(r) => PlacementPortError::Refused(r),
+            PlacementPortError::Fence(f) => PlacementPortError::Fence(f),
+            PlacementPortError::CapacityExhausted => PlacementPortError::CapacityExhausted,
+            PlacementPortError::Unavailable(n) | PlacementPortError::Uncertain(n) => match n {},
+        })
+    }
+
+    async fn release<'a>(
+        &'a self,
+        claim: &'a PlacementClaim,
+    ) -> Result<OwnershipEpoch, PlacementPortError<Self::Error>> {
+        let mode = *self.release_mode.lock();
+        match mode {
+            ReleaseMode::Delegate => self.inner.release(claim).await.map_err(|err| match err {
+                PlacementPortError::Membership(m) => PlacementPortError::Membership(m),
+                PlacementPortError::Refused(r) => PlacementPortError::Refused(r),
+                PlacementPortError::Fence(f) => PlacementPortError::Fence(f),
+                PlacementPortError::CapacityExhausted => PlacementPortError::CapacityExhausted,
+                PlacementPortError::Unavailable(n) | PlacementPortError::Uncertain(n) => match n {},
+            }),
+            ReleaseMode::Uncertain => Err(PlacementPortError::Uncertain(SyntheticError)),
+            ReleaseMode::RefusedFenceExpired => Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::Fence(FenceRefusal::Expired {
+                    at: AuthorityTime(10),
+                }),
+            )),
+        }
+    }
+
+    async fn observe<'a>(
+        &'a self,
+        scope: &'a PlacementScope,
+    ) -> Result<PlacementRead, PlacementPortError<Self::Error>> {
+        PlacementAuthorityPort::observe(&self.inner, scope)
+            .await
+            .map_err(|err| match err {
+                PlacementPortError::Membership(m) => PlacementPortError::Membership(m),
+                PlacementPortError::Refused(r) => PlacementPortError::Refused(r),
+                PlacementPortError::Fence(f) => PlacementPortError::Fence(f),
+                PlacementPortError::CapacityExhausted => PlacementPortError::CapacityExhausted,
+                PlacementPortError::Unavailable(n) | PlacementPortError::Uncertain(n) => match n {},
+            })
+    }
+}
+
+#[derive(Clone)]
+struct UnitResolver {
+    deployment: DeploymentId,
+    holder: Holder,
+}
+
+impl PlacementScopeResolver<String> for UnitResolver {
+    type Error = Infallible;
+
+    fn resolve(&self, entity_id: &EntityId<String>) -> Result<GrantAcquisition, Self::Error> {
+        Ok(sample_acquisition(
+            scope(&self.deployment, entity_id.get()),
+            self.holder.clone(),
+            10,
+            GrantAcquisitionMode::Acquire,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn grant_gated_runtime_pre_and_post_hydration_expiry_inner_fail_and_retire_conservation() {
+    let d = dep("gated-unit");
+    let h_a = holder(NODE_A, "rt-a");
+    let step_clock = StepClock::new(1);
+    let mem = StaticMembership::local(d.clone(), h_a.clone());
+    let mem_auth = InMemoryPlacementAuthority::standard(mem);
+    let authority = ScriptedAuthority {
+        inner: mem_auth.clone(),
+        clock_advance_on_acquire: Arc::new(AtomicU64::new(0)),
+        step_clock: step_clock.clone(),
+        release_mode: Arc::new(Mutex::new(ReleaseMode::Delegate)),
+    };
+    let inner = ScriptedInnerRuntime {
+        behavior: Arc::new(Mutex::new(InnerBehavior::Succeed)),
+        clock: step_clock.clone(),
+        activations: Arc::new(AtomicUsize::new(0)),
+        retirements: Arc::new(AtomicUsize::new(0)),
+    };
+    let table = ActiveGrantTable::standard(h_a.clone());
+    let storm = SharedStormLimiter::new(
+        PlacementStormConfig::standard()
+            .with_refusal_cooldown_ticks(nz64(1))
+            .with_max_burst_acquisitions(nzu(32)),
+    );
+    let gated = GrantGatedEntityRuntime::new(
+        inner.clone(),
+        authority.clone(),
+        UnitResolver {
+            deployment: d.clone(),
+            holder: h_a.clone(),
+        },
+        table.clone(),
+        step_clock.clone(),
+    )
+    .with_storm_limiter(storm);
+
+    // 1. Pre-hydration expiry: acquire returns a grant already expired at clock (t=20 >= 11).
+    //    inner.activate MUST NOT be called (zero hydration!).
+    authority
+        .clock_advance_on_acquire
+        .store(20, Ordering::Release);
+    let pre_exp = gated
+        .activate(
+            EntityId::new(String::from("e-pre")),
+            ActivationId::new(nz64(1)),
+        )
+        .await;
+    assert!(matches!(
+        pre_exp,
+        Err(GrantGatedActivationError::GrantExpiredDuringActivation {
+            observed_now: AuthorityTime(20),
+            retirement_failure: None,
+            ..
+        })
+    ));
+    assert_eq!(inner.activations.load(Ordering::Acquire), 0);
+    assert_eq!(inner.retirements.load(Ordering::Acquire), 0);
+
+    // 2. Post-hydration expiry TOCTOU: clock advances DURING inner.activate -> force-retires
+    //    and preserves inner retirement_failure.
+    authority
+        .clock_advance_on_acquire
+        .store(0, Ordering::Release);
+    mem_auth.advance_clock(AuthorityTime(25)).expect("t=25");
+    step_clock.set(25);
+    *inner.behavior.lock() =
+        InnerBehavior::AdvanceClockDuringActivateThenFailRetire { next_time: 50 };
+    let post_exp = gated
+        .activate(
+            EntityId::new(String::from("e-post")),
+            ActivationId::new(nz64(2)),
+        )
+        .await;
+    assert!(matches!(
+        post_exp,
+        Err(GrantGatedActivationError::GrantExpiredDuringActivation {
+            observed_now: AuthorityTime(50),
+            retirement_failure: Some(SyntheticError),
+            ..
+        })
+    ));
+    assert_eq!(inner.activations.load(Ordering::Acquire), 1);
+    assert_eq!(inner.retirements.load(Ordering::Acquire), 1);
+
+    // 3. Inner activation failure releases the grant and conserves Uncertain release error.
+    mem_auth.advance_clock(AuthorityTime(60)).expect("t=60");
+    step_clock.set(60);
+    *inner.behavior.lock() = InnerBehavior::FailActivate;
+    *authority.release_mode.lock() = ReleaseMode::Uncertain;
+    let inner_fail = gated
+        .activate(
+            EntityId::new(String::from("e-inner")),
+            ActivationId::new(nz64(3)),
+        )
+        .await;
+    assert!(matches!(
+        inner_fail,
+        Err(GrantGatedActivationError::Inner {
+            error: SyntheticError,
+            grant_release: Some(PlacementPortError::Uncertain(SyntheticError)),
+        })
+    ));
+
+    assert_retire_error_conservation(&gated, &mem_auth, &step_clock, &inner, &authority).await;
+}
+
+async fn assert_retire_error_conservation(
+    gated: &GrantGatedEntityRuntime<
+        ScriptedInnerRuntime,
+        ScriptedAuthority,
+        UnitResolver,
+        StepClock,
+    >,
+    mem_auth: &InMemoryPlacementAuthority<StaticMembership>,
+    step_clock: &StepClock,
+    inner: &ScriptedInnerRuntime,
+    authority: &ScriptedAuthority,
+) {
+    // 4. Retire conserves Release, Both, and treats Refused(Fence(Expired)) as relinquished.
+    mem_auth.advance_clock(AuthorityTime(80)).expect("t=80");
+    step_clock.set(80);
+    *inner.behavior.lock() = InnerBehavior::Succeed;
+    *authority.release_mode.lock() = ReleaseMode::Uncertain;
+    let act1 = gated
+        .activate(
+            EntityId::new(String::from("e-ret-1")),
+            ActivationId::new(nz64(4)),
+        )
+        .await
+        .expect("activate e-ret-1");
+    let ret_release = gated
+        .retire(
+            &EntityId::new(String::from("e-ret-1")),
+            ActivationId::new(nz64(4)),
+            act1.lease,
+            RetirementMode::Graceful,
+        )
+        .await;
+    assert!(matches!(
+        ret_release,
+        Err(GrantGatedRetirementFailure::Release(
+            PlacementPortError::Uncertain(SyntheticError)
+        ))
+    ));
+
+    let act2 = gated
+        .activate(
+            EntityId::new(String::from("e-ret-2")),
+            ActivationId::new(nz64(5)),
+        )
+        .await
+        .expect("activate e-ret-2");
+    *inner.behavior.lock() = InnerBehavior::FailRetire;
+    let ret_both = gated
+        .retire(
+            &EntityId::new(String::from("e-ret-2")),
+            ActivationId::new(nz64(5)),
+            act2.lease,
+            RetirementMode::Graceful,
+        )
+        .await;
+    assert!(matches!(
+        ret_both,
+        Err(GrantGatedRetirementFailure::Both {
+            inner: SyntheticError,
+            release: PlacementPortError::Uncertain(SyntheticError),
+        })
+    ));
+
+    *inner.behavior.lock() = InnerBehavior::Succeed;
+    *authority.release_mode.lock() = ReleaseMode::RefusedFenceExpired;
+    let act3 = gated
+        .activate(
+            EntityId::new(String::from("e-ret-3")),
+            ActivationId::new(nz64(6)),
+        )
+        .await
+        .expect("activate e-ret-3");
+    let ret_relinquished = gated
+        .retire(
+            &EntityId::new(String::from("e-ret-3")),
+            ActivationId::new(nz64(6)),
+            act3.lease,
+            RetirementMode::Graceful,
+        )
+        .await;
+    assert!(
+        ret_relinquished.is_ok(),
+        "Refused(Fence(Expired)) must be treated as already relinquished: {ret_relinquished:?}"
+    );
+}
+
+// =============================================================================
+// PlacementStormLimiter: u64::MAX Saturation & Expired-First Eviction
+// =============================================================================
+
+#[test]
+fn storm_limiter_saturates_u64_max_and_evicts_expired_cooldowns_first() {
+    let d = dep("storm-edge");
+    let s1 = scope(&d, "s1");
+    let s2 = scope(&d, "s2");
+    let s3 = scope(&d, "s3");
+
+    let cfg = PlacementStormConfig::standard()
+        .with_max_in_flight_acquisitions(nzu(2))
+        .with_max_burst_acquisitions(nzu(2))
+        .with_window_ticks(nz64(10))
+        .with_refusal_cooldown_ticks(nz64(10))
+        .with_max_negative_scopes(nzu(2));
+    let mut limiter = PlacementStormLimiter::new(cfg);
+
+    // Near u64::MAX: deadlines saturate cleanly without overflow/panic.
+    let near_max = AuthorityTime(u64::MAX - 2);
+    limiter.try_begin(&s1, near_max).expect("slot 1");
+    limiter.finish_refused(s1.clone(), near_max);
+    assert_eq!(
+        limiter.try_begin(&s1, near_max),
+        Err(StormRefusal::ScopeCooldown {
+            retry_after: AuthorityTime(u64::MAX),
+        })
+    );
+    limiter.try_begin(&s2, near_max).expect("slot 2");
+    limiter.finish_refused(s2.clone(), near_max);
+    assert_eq!(
+        limiter.try_begin(&s3, near_max),
+        Err(StormRefusal::BurstBudgetExceeded {
+            window_resets_at: AuthorityTime(u64::MAX),
+        })
+    );
+
+    // Expired-first eviction: s1 expires at t=15, s2 expires at t=25; inserting s3 at t=20
+    // MUST evict expired s1 rather than live s2!
+    let mut evict_limiter = PlacementStormLimiter::new(
+        PlacementStormConfig::standard()
+            .with_max_in_flight_acquisitions(nzu(4))
+            .with_max_burst_acquisitions(nzu(10))
+            .with_window_ticks(nz64(100))
+            .with_refusal_cooldown_ticks(nz64(10))
+            .with_max_negative_scopes(nzu(2)),
+    );
+    // Insert s2 FIRST (at t=15 -> expires at 25), then s1 SECOND (at t=5 -> expires at 15).
+    // LRU order is [s2 (live), s1 (expired at t=20)]. Expired-first must evict s1, keeping s2!
+    evict_limiter.try_begin(&s2, AuthorityTime(15)).expect("s2");
+    evict_limiter.finish_refused(s2.clone(), AuthorityTime(15));
+    evict_limiter.try_begin(&s1, AuthorityTime(5)).expect("s1");
+    evict_limiter.finish_refused(s1, AuthorityTime(5));
+    evict_limiter.try_begin(&s3, AuthorityTime(20)).expect("s3");
+    evict_limiter.finish_refused(s3, AuthorityTime(20));
+
+    // s2 MUST still be in cooldown at t=20!
+    assert_eq!(
+        evict_limiter.try_begin(&s2, AuthorityTime(20)),
+        Err(StormRefusal::ScopeCooldown {
+            retry_after: AuthorityTime(25),
+        })
+    );
+}
+
+#[derive(Clone)]
+struct SupersedingInnerRuntime {
+    table: ActiveGrantTable,
+    target_scope: PlacementScope,
+    foreign_holder: Holder,
+    activations: Arc<AtomicUsize>,
+    saw_slot_occupied_during_retire: Arc<AtomicUsize>,
+}
+
+impl LocalEntityRuntime<String, String> for SupersedingInnerRuntime {
+    type Origin = ();
+    type Endpoint = String;
+    type Lease = String;
+    type ActivationError = SyntheticError;
+    type Task = JoinHandle<()>;
+    type TaskFailure = tokio::task::JoinError;
+    type RetirementFailure = SyntheticError;
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Self::Task {
+        tokio::spawn(task)
+    }
+
+    async fn join(task: &mut Self::Task) -> Result<(), Self::TaskFailure> {
+        task.await
+    }
+
+    fn activate(
+        &self,
+        entity_id: EntityId<String>,
+        _activation_id: ActivationId,
+    ) -> impl Future<Output = Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError>> + Send
+    {
+        self.activations.fetch_add(1, Ordering::AcqRel);
+        // Simulate a concurrent authoritative read arriving mid-hydration proving epoch 2
+        // belongs to a foreign holder, so promote_live must fail with StaleEpoch.
+        let foreign_read = PlacementRead::source_unavailable(PlacementRow {
+            scope: self.target_scope.clone(),
+            ownership: Ownership::Held(Lease::from_stored(
+                self.foreign_holder.clone(),
+                OwnershipEpoch::new(nz64(2)),
+                nz64(100),
+            )),
+            now: AuthorityTime(5),
+        });
+        let _outcome = self.table.reconcile_read(&self.target_scope, &foreign_read);
+        let key = entity_id.into_inner();
+        ready(Ok(Activated {
+            endpoint: key.clone(),
+            lease: key,
+        }))
+    }
+
+    fn activation_failed(
+        &self,
+        _entity_id: EntityId<String>,
+        _activation_id: ActivationId,
+        _error: Self::ActivationError,
+    ) {
+    }
+
+    fn deliver(
+        &self,
+        _endpoint: Self::Endpoint,
+        _origin: Self::Origin,
+        _command: String,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        ready(Ok(()))
+    }
+
+    fn fence(
+        &self,
+        _endpoint: Self::Endpoint,
+    ) -> impl Future<Output = Result<(), FenceFailure>> + Send {
+        ready(Ok(()))
+    }
+
+    fn retire(
+        &self,
+        _entity_id: &EntityId<String>,
+        _activation_id: ActivationId,
+        _lease: Self::Lease,
+        _retirement: RetirementMode,
+    ) -> impl Future<Output = Result<(), Self::RetirementFailure>> + Send {
+        if matches!(
+            self.table.reserve_scope(self.target_scope.clone()),
+            Err(ActiveGrantError::AlreadyPresent)
+        ) {
+            self.saw_slot_occupied_during_retire
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        ready(Err(SyntheticError))
+    }
+}
+
+#[tokio::test]
+async fn grant_gated_runtime_rejects_pre_hydration_stale_epoch_and_conserves_promotion_rollback() {
+    let d = dep("gated-stale-promo");
+    let h_a = holder(NODE_A, "rt-a");
+    let h_b = holder(NODE_B, "rt-b");
+    let sc_pre = scope(&d, "e-pre-stale");
+    let sc_mid = scope(&d, "e-mid-stale");
+    let step_clock = StepClock::new(1);
+    let mem_auth =
+        InMemoryPlacementAuthority::standard(StaticMembership::local(d.clone(), h_a.clone()));
+    let authority = ScriptedAuthority {
+        inner: mem_auth,
+        clock_advance_on_acquire: Arc::new(AtomicU64::new(0)),
+        step_clock: step_clock.clone(),
+        release_mode: Arc::new(Mutex::new(ReleaseMode::Uncertain)),
+    };
+    let table = ActiveGrantTable::standard(h_a.clone());
+
+    // Advance sc_pre high-water to SupersededThrough(3) BEFORE activate: acquire yields epoch 1,
+    // which must be rejected BEFORE inner.activate is called (zero hydration!).
+    let pre_foreign = PlacementRead::source_unavailable(PlacementRow {
+        scope: sc_pre.clone(),
+        ownership: Ownership::Held(Lease::from_stored(
+            h_b.clone(),
+            OwnershipEpoch::new(nz64(3)),
+            nz64(100),
+        )),
+        now: AuthorityTime(5),
+    });
+    assert_eq!(
+        table.reconcile_read(&sc_pre, &pre_foreign),
+        ReconcileOutcome::Unchanged
+    );
+
+    let inner = SupersedingInnerRuntime {
+        table: table.clone(),
+        target_scope: sc_mid.clone(),
+        foreign_holder: h_b,
+        activations: Arc::new(AtomicUsize::new(0)),
+        saw_slot_occupied_during_retire: Arc::new(AtomicUsize::new(0)),
+    };
+    let gated = GrantGatedEntityRuntime::new(
+        inner.clone(),
+        authority,
+        UnitResolver {
+            deployment: d,
+            holder: h_a,
+        },
+        table.clone(),
+        step_clock,
+    );
+
+    let pre_err = gated
+        .activate(
+            EntityId::new(String::from("e-pre-stale")),
+            ActivationId::new(nz64(1)),
+        )
+        .await;
+    assert!(matches!(
+        pre_err,
+        Err(GrantGatedActivationError::ActiveGrant(
+            ActiveGrantError::StaleEpoch {
+                observed,
+                high_water,
+            }
+        )) if observed == OwnershipEpoch::new(nz64(1)) && high_water == OwnershipEpoch::new(nz64(3))
+    ));
+    assert_eq!(inner.activations.load(Ordering::Acquire), 0);
+
+    // Mid-hydration supersession: promote_live fails with StaleEpoch, keeps Acquiring slot
+    // occupied during inner.retire + authority.release, conserves Both cleanup errors, and
+    // releases the slot afterward.
+    let mid_err = gated
+        .activate(
+            EntityId::new(String::from("e-mid-stale")),
+            ActivationId::new(nz64(2)),
+        )
+        .await;
+    assert!(matches!(
+        mid_err,
+        Err(GrantGatedActivationError::PromotionFailed {
+            error: ActiveGrantError::StaleEpoch { observed, high_water },
+            cleanup_failure: Some(ref failure),
+        }) if observed == OwnershipEpoch::new(nz64(1))
+            && high_water == OwnershipEpoch::new(nz64(2))
+            && matches!(
+                failure.as_ref(),
+                GrantGatedRetirementFailure::Both {
+                    inner: SyntheticError,
+                    release: PlacementPortError::Uncertain(SyntheticError),
+                }
+            )
+    ));
+    assert_eq!(inner.activations.load(Ordering::Acquire), 1);
+    assert_eq!(
+        inner
+            .saw_slot_occupied_during_retire
+            .load(Ordering::Acquire),
+        1
+    );
+    // After activate returns, the Acquiring reservation has been released.
+    let slot_after = table
+        .reserve_scope(sc_mid)
+        .expect("Acquiring slot released after PromotionFailed rollback");
+    drop(slot_after);
+}
