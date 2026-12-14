@@ -50,6 +50,9 @@ matching subscriber, then publishes readings `1..=COUNT`.
 | Uncertain: the subscriber's wait elapsed, or a publication may not have left | `topic uncertain: ...` | 2 |
 | The run finished, but local shutdown failed | `topic shutdown refused: ...` | 3 |
 
+A failed shutdown is always printed. It sets exit 3 only when the run itself
+succeeded; a refused or uncertain run keeps its exit 1 or 2.
+
 A publisher with a foreign certificate never joins the mesh, so it finds no
 matching subscriber and publishes nothing. A publisher proving with the wrong
 secret does publish, and exits 0, because a publication has no reply. The

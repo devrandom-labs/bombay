@@ -64,14 +64,11 @@ fn readings() -> TopicName {
 }
 
 /// Print the first `count` verified readings delivered within `wait`.
-async fn subscribe(app: &Node, count: u64, wait: Duration) -> ExitCode {
+async fn subscribe(app: &Node, count: u64, wait: Duration) -> Result<(), ExitCode> {
     let node: ActorRef<TopicNode> = app.actor();
     let config = TopicSubscriberConfig::standard();
     let opened = app.topic_subscriber::<TopicNode, Reading, _>(readings(), config);
-    let mut subscriber = match opened.await {
-        Ok(subscriber) => subscriber,
-        Err(refused) => return refused_with(&refused),
-    };
+    let mut subscriber = opened.await.map_err(|refused| refused_with(&refused))?;
     eprintln!("topic subscribed");
     let received = timeout(wait, async {
         for _ in 0..count {
@@ -83,38 +80,37 @@ async fn subscribe(app: &Node, count: u64, wait: Duration) -> ExitCode {
                         reading.binding().publisher.node,
                         reading.provenance()
                     ),
-                    Ok(None) => return refused_with(&"the tally overflowed"),
-                    Err(refused) => return refused_with(&refused),
+                    Ok(None) => return Err(refused_with(&"the tally overflowed")),
+                    Err(refused) => return Err(refused_with(&refused)),
                 },
-                stopped => return refused_with(&format!("{stopped:?}")),
+                stopped => return Err(refused_with(&format!("{stopped:?}"))),
             }
         }
-        ExitCode::SUCCESS
+        Ok(())
     });
-    received.await.unwrap_or_else(|elapsed| uncertain(&elapsed))
+    received
+        .await
+        .unwrap_or_else(|elapsed| Err(uncertain(&elapsed)))
 }
 
 /// Publish readings `1..=count` once a subscriber matches within `wait`.
-async fn publish(app: &Node, count: u64, wait: Duration) -> ExitCode {
+async fn publish(app: &Node, count: u64, wait: Duration) -> Result<(), ExitCode> {
     let config = TopicPublisherConfig::ephemeral();
     let opened = app.topic_publisher::<TopicNode, Reading, _>(readings(), config);
-    let publisher = match opened.await {
-        Ok(publisher) => publisher,
-        Err(refused) => return refused_with(&refused),
-    };
-    match publisher.wait_for_subscribers(wait).await {
-        Ok(TopicSubscriberMatch::Matched) => {}
-        Ok(TopicSubscriberMatch::TimedOut) => return refused_with(&"no subscriber matched"),
-        Err(refused) => return refused_with(&refused),
+    let publisher = opened.await.map_err(|refused| refused_with(&refused))?;
+    let matched = publisher.wait_for_subscribers(wait).await;
+    match matched.map_err(|refused| refused_with(&refused))? {
+        TopicSubscriberMatch::Matched => {}
+        TopicSubscriberMatch::TimedOut => return Err(refused_with(&"no subscriber matched")),
     }
     for id in 1..=count {
         match publisher.publish(&Reading { id }).await {
             Ok(receipt) => println!("published reading {id} as sequence {}", receipt.sequence),
-            Err(TopicPublishError::Uncertain(cause)) => return uncertain(&cause),
-            Err(refused) => return refused_with(&refused),
+            Err(TopicPublishError::Uncertain(cause)) => return Err(uncertain(&cause)),
+            Err(refused) => return Err(refused_with(&refused)),
         }
     }
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 fn refused_with(cause: &dyn Display) -> ExitCode {
@@ -148,13 +144,13 @@ async fn main() -> ExitCode {
         Ok(app) => app,
         Err(refused) => return refused_with(&refused),
     };
-    let code = match role {
+    let ran = match role {
         Role::Subscribe => subscribe(&app, count, Duration::from_millis(wait)).await,
         Role::Publish => publish(&app, count, Duration::from_millis(wait)).await,
     };
     if let Err(failed) = app.shutdown().await {
         eprintln!("topic shutdown refused: {failed}");
-        return ExitCode::from(3);
+        return ran.err().unwrap_or_else(|| ExitCode::from(3));
     }
-    code
+    ran.err().unwrap_or(ExitCode::SUCCESS)
 }

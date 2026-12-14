@@ -46,7 +46,7 @@ impl Subscriber {
         let reserved = TcpListener::bind(("localhost", 0)).expect("a free local port");
         let address = format!("localhost:{}", reserved.local_addr().expect("bound").port());
         drop(reserved);
-        let mut child = Command::new(PROGRAM)
+        let child = Command::new(PROGRAM)
             .args(["subscribe", &count.to_string(), RECEIVE_MS, &address])
             .arg(certificates())
             .arg(SECRET)
@@ -54,15 +54,19 @@ impl Subscriber {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the subscriber starts");
+        let mut subscriber = Self {
+            child: Some(child),
+            address,
+        };
+        let running = subscriber.child.as_mut().expect("a running subscriber");
+        let diagnostics = running.stderr.as_mut().expect("piped diagnostics");
+        // One-byte buffer: later diagnostics stay in the pipe for `received`.
         let mut line = String::new();
-        BufReader::new(child.stderr.as_mut().expect("piped diagnostics"))
+        BufReader::with_capacity(1, diagnostics)
             .read_line(&mut line)
             .expect("a diagnostic line");
         assert_eq!(line, "topic subscribed\n");
-        Self {
-            child: Some(child),
-            address,
-        }
+        subscriber
     }
 
     fn publish(&self, count: u64, certificates: &Path, secret: &str) -> Output {
