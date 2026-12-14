@@ -119,9 +119,9 @@ async fn disc03_gateway_discovery_preserves_schema_version_mismatch() {
         )
         .await;
         let gw_addr = bound_locator(&gateway).await;
-        let gw_signed = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
+        let _gw_signed = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
         let gw_exposures = gateway
-            .expose_gateway(ForwardingConfig::standard(), gw_signed)
+            .expose_gateway(ForwardingConfig::standard())
             .await
             .unwrap();
         let caller = open(CALLER, connecting_to(gw_addr), |d| d).await;
@@ -1392,10 +1392,9 @@ async fn disc07_gateway_skips_expired_and_redirect_target_advertisements() {
             )
             .await
             .unwrap();
-        let gw_signed = gw_prepared.signed.clone();
         gateway.publish_discovery(gw_prepared).await.unwrap();
         let gw_exposures = gateway
-            .expose_gateway(ForwardingConfig::standard(), gw_signed)
+            .expose_gateway(ForwardingConfig::standard())
             .await
             .unwrap();
         let caller = open(CALLER, connecting_to(gw_addr), |d| d).await;

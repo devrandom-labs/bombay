@@ -900,6 +900,12 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             }
             CallRoute::Forwarded { gateway } => {
                 self.check_gateway_distinct(gateway)?;
+                let _validated_actor_key = actor_key(
+                    self.mesh.identity_ref().deployment(),
+                    &self.target,
+                    self.protocol,
+                )
+                .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
                 let discovered = self
                     .mesh
                     .resolve_forwarded_target(gateway, &self.target, &requirement, self.timeout)

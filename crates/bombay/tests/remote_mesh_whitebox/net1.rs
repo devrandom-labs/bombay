@@ -2813,6 +2813,7 @@ async fn r18_live_mesh_close_discovery_failure(meshes: &Meshes) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = DiscoveryPublication::Published {
         advertisement: Box::new(prepared.advertisement),
+        signed: Arc::new(Mutex::new(prepared.signed)),
         exposure: failing_discovery,
     };
 

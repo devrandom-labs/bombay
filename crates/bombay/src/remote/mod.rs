@@ -5,14 +5,18 @@
 //! outcome, keeping uncertainty explicit.
 
 mod envelope;
+mod exposure;
 mod forwarding;
 mod ingress;
 mod mesh;
 mod network;
+mod outbox;
 mod peer_discovery;
+mod peer_subscriptions;
 mod query_execution;
 mod session;
 mod startup;
+mod topic;
 
 pub use envelope::{EnvelopeError, request_binding};
 pub(crate) use forwarding::ForwardingMode;
@@ -21,10 +25,15 @@ pub use mesh::{
     CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, InboundCall, MeshCloseError,
     MeshIdentity, MeshStartupError, RemoteCallError, RemoteRefusal, RemoteUncertainty,
 };
-pub(crate) use mesh::{Exposure, Mesh, Responder};
+pub(crate) use mesh::{Exposure, Mesh, Responder, actor_key};
 #[cfg(all(test, not(bombay_layer_check)))]
-pub(crate) use mesh::{Retaining, RouteCompleteness, actor_key, retaining};
+pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
+pub use outbox::{
+    InboundOutboxDelivery, OUTBOX_WIRE_SCHEMA_VERSION, OutboxDeliveryOutcome, OutboxExposure,
+    OutboxPeerResolver, OutboxResponder, OutboxRouteError, OutboxTransportConfigError,
+    ResolvedOutboxPeer, ZenohOutboxError, ZenohOutboxTransport, outbox_key, outbox_protocol_name,
+};
 pub use peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use peer_discovery::DiscoveryPublication;
@@ -35,6 +44,12 @@ pub use query_execution::{
 };
 pub(crate) use session::TransportSession;
 pub use startup::TransportStartupError;
+pub(crate) use topic::TopicSubscriberOpenRequest;
+pub use topic::{
+    NoCheckpoint, TopicCapabilityService, TopicCheckpointCommitError, TopicDelivery,
+    TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicSubscribeError,
+    TopicSubscriber, TopicSubscriberMatch,
+};
 
 pub use crate::domain::wire::query::{
     AcceptedMilestone, AcceptedReplyFrame, CollectedCommand, CollectedFanOut, CollectedQuery,
@@ -51,7 +66,7 @@ pub use crate::domain::wire::query::{
     encode_query_directive, encode_responder_grant, verify_denial_responder_grant,
     verify_responder_grant,
 };
-pub use crate::domain::wire::{discovery, json, key, query};
+pub use crate::domain::wire::{discovery, json, key, query, topic as topic_wire};
 pub use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
     AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
@@ -60,6 +75,19 @@ pub use crate::ports::identity::{
     ForwardingRefusal, ForwardingSupport, HostingGrant, IdentityStartupError, IssuerAuthority,
     NodeAdvertisement, NodeAid, OperationPermission, RouteCache, RouteCacheConfig, RouteResolution,
     RouteTime, RouteUpdate, WithdrawalUpdate,
+};
+pub use crate::ports::topic::{
+    InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig, MAX_TOPIC_NAME_BYTES,
+    PublishTopicEffect, PublisherKey, SubscribeTopicEffect, SubscriberOverflowNotice,
+    SubscriberOverflowPolicy, TopicAuthorityRequest, TopicCheckpoint, TopicCheckpointAdvance,
+    TopicCheckpointError, TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort,
+    TopicCheckpointRevisionState, TopicCheckpointScope, TopicConfigError, TopicContract,
+    TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation, TopicProvenanceConfig,
+    TopicProvenanceTracker, TopicPublicationBinding, TopicPublishReceipt, TopicPublishRefusal,
+    TopicPublishUncertainty, TopicPublisherConfig, TopicPublisherId, TopicSequenceProvenance,
+    TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriptionEnd,
+    TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
+    TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, UnsubscribeTopicEffect,
 };
 
 #[cfg(all(test, not(bombay_layer_check)))]
