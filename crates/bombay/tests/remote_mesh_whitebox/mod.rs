@@ -2888,5 +2888,6 @@ async fn remote_caller_refuses_topic_permissions_before_route_resolution_or_sequ
 #[path = "discovery.rs"]
 mod discovery_tests;
 mod net1;
+mod placement;
 mod query;
 mod query_fan_out;

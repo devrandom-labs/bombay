@@ -394,8 +394,10 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test actor_interface --test fixed_supervisor_recovery -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test actor_interface --test fixed_supervisor_recovery -- --nocapture
                 ${remoteTests} --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
                 cargo clippy --locked -p bombay-rs --features remote --all-targets -- --deny warnings
                 cargo clippy --locked -p bombay-rs --all-features --all-targets -- --deny warnings
                 cargo doc --locked -p bombay-rs --features remote --no-deps
@@ -407,8 +409,10 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test actor_interface --test fixed_supervisor_recovery
+                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test actor_interface --test fixed_supervisor_recovery
                 ${remoteTests} --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
+                ${remoteTests} --locked --release -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
+                ${remoteTests} --locked --release -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
               '';
             }
           );

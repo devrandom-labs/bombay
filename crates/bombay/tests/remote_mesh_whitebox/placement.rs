@@ -1,0 +1,289 @@
+//! Layer 3 live mTLS Zenoh `PLACE-11` witness: a placed caller invalidates its stale cached
+//! target and every cached redirect hop before re-resolving, and no cached route ever
+//! overrides the authority's placement grant.
+//!
+//! Production meshes only publish direct advertisements, so the redirect `NODE -> OTHER`
+//! is served from raw queryables on a live mesh session, which also count every pull.
+#![allow(
+    clippy::unwrap_used,
+    reason = "whitebox placement tests assert setup and acquired live outcomes"
+)]
+
+use core::error::Error;
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use zenoh::handlers::FifoChannelHandler;
+use zenoh::query::{Query, Queryable};
+
+use super::super::{
+    DeploymentMode, Mesh, RemoteCallError, RemoteCaller, RemoteRefusal, actor_key, node_key,
+};
+use super::discovery_tests::sign_redirect_advertisement;
+use super::{
+    BOUND, CALLER, GATEWAY, NODE, OTHER, PROTOCOL, await_route_ready, bound_locator, connecting_to,
+    deployment, listening, open, protocol, runtime, sign_advertisement_for,
+};
+use crate::domain::wire::query::ResponderGrantRefusal;
+use crate::ports::identity::{
+    ActorName, AdvertisementVersion, DiscoveryEpoch, ForwardingSupport, NodeAid, PrincipalAid,
+    ScopedActorId, TenantId,
+};
+use crate::ports::placement::{
+    Affinity, Durability, FamilyPolicy, GrantAcquisition, GrantAcquisitionMode, Holder,
+    InMemoryPlacementAuthority, MemberEligibility, OwnedCandidate, OwnedPlacementPolicy,
+    PlacementAuthorityPort, PlacementMode, PlacementScope, ReplicationMode, Resources,
+    StaticMembership,
+};
+use crate::remote::{
+    ControllerAuthorityFallback, PlacedMeshConfig, PlacedMeshIdentity, PlacedProtocolBinding,
+};
+use crate::remote_adapter::envelope::SignedDiscovery;
+use crate::testing::SimulatedMeshIdentity;
+
+const CONTROLLER: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const VOLATILE_V0: AdvertisementVersion = AdvertisementVersion {
+    epoch: DiscoveryEpoch::Volatile,
+    sequence: 0,
+};
+
+type PlacedCaller =
+    Arc<Mesh<PlacedMeshIdentity<SimulatedMeshIdentity, InMemoryPlacementAuthority>>>;
+
+fn counter_scope() -> PlacementScope {
+    PlacementScope {
+        deployment: deployment(),
+        tenant: TenantId::default(),
+        actor: ScopedActorId {
+            controller: CONTROLLER.parse::<PrincipalAid>().unwrap(),
+            name: ActorName::try_from(Box::<str>::from(PROTOCOL)).unwrap(),
+        },
+    }
+}
+
+fn counter_policy() -> OwnedPlacementPolicy {
+    OwnedPlacementPolicy {
+        mode: PlacementMode::Automatic,
+        family: FamilyPolicy {
+            protocol: protocol(),
+            durability: Durability::Durable,
+            resources: resources(),
+            lease_term: NonZeroU64::new(1_000).unwrap(),
+            replication: ReplicationMode::SingleWriter,
+        },
+        affinity: Affinity::default(),
+    }
+}
+
+const fn resources() -> Resources {
+    Resources {
+        cpu_millis: 100,
+        memory_bytes: 1_024,
+    }
+}
+
+/// An authority whose only grant names `GATEWAY`, a node neither cached route reaches.
+async fn grant_elsewhere() -> Arc<InMemoryPlacementAuthority> {
+    let membership = StaticMembership::standard();
+    membership
+        .set_node_member(
+            deployment(),
+            GATEWAY.parse().unwrap(),
+            MemberEligibility::Eligible,
+        )
+        .unwrap();
+    let authority = Arc::new(InMemoryPlacementAuthority::standard(membership));
+    let _grant = authority
+        .acquire(GrantAcquisition {
+            scope: counter_scope(),
+            mode: GrantAcquisitionMode::Acquire,
+            policy: counter_policy(),
+            candidate: OwnedCandidate {
+                holder: Holder {
+                    node: GATEWAY.parse().unwrap(),
+                    runtime: runtime("granted-rt"),
+                },
+                protocols: [protocol()].into(),
+                durability: Durability::Durable,
+                available: resources(),
+                occupants: BTreeMap::new(),
+            },
+        })
+        .await
+        .unwrap();
+    authority
+}
+
+async fn open_placed_caller(
+    address: String,
+    authority: &Arc<InMemoryPlacementAuthority>,
+    synced: bool,
+) -> PlacedCaller {
+    let identity = PlacedMeshIdentity::new(
+        SimulatedMeshIdentity::new(
+            CALLER.parse().unwrap(),
+            deployment(),
+            connecting_to(address),
+            7,
+        )
+        .allow_redirect(NODE.parse().unwrap(), OTHER.parse().unwrap()),
+        Arc::clone(authority),
+        PlacedMeshConfig::standard()
+            .with_binding(PlacedProtocolBinding {
+                protocol: protocol(),
+                scope: counter_scope(),
+                policy: counter_policy(),
+                acquisition_mode: GrantAcquisitionMode::Acquire,
+                candidate_durability: Durability::Durable,
+                candidate_resources: resources(),
+            })
+            .with_controller_fallback(ControllerAuthorityFallback::ExplicitTestRevision(0)),
+    );
+    if synced {
+        let _read = identity
+            .control()
+            .sync_peer_grant(&counter_scope())
+            .await
+            .unwrap();
+    }
+    Arc::new(
+        Mesh::open(identity, DeploymentMode::ExplicitTest)
+            .await
+            .unwrap(),
+    )
+}
+
+/// Answer every query on `queryable` with `signed`, counting each one.
+fn serve_counting(
+    queryable: Queryable<FifoChannelHandler<Query>>,
+    signed: Option<SignedDiscovery>,
+    hits: Arc<AtomicUsize>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(query) = queryable.recv_async().await {
+            hits.fetch_add(1, Ordering::AcqRel);
+            if let Some(signed) = &signed {
+                query
+                    .reply(query.key_expr().clone(), signed.protected.as_ref())
+                    .attachment(signed.proof.as_ref())
+                    .await
+                    .unwrap();
+            }
+        }
+    })
+}
+
+fn assert_unauthorized_host(outcome: &Result<u64, RemoteCallError<impl Error>>) {
+    assert!(
+        matches!(
+            outcome,
+            Err(RemoteCallError::Refused(RemoteRefusal::ResponderGrant(
+                ResponderGrantRefusal::UnauthorizedHost
+            )))
+        ),
+        "a cached route the grant does not name is refused pre-send: {outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_override_the_grant()
+{
+    timeout(BOUND, async {
+        let source: NodeAid = NODE.parse().unwrap();
+        let target: NodeAid = OTHER.parse().unwrap();
+        let host = open(OTHER, listening(), |d| d).await;
+        let address = bound_locator(&host).await;
+        let native = host.session.native();
+
+        let source_key = String::from(node_key(&deployment(), &source).unwrap());
+        let target_key = String::from(node_key(&deployment(), &target).unwrap());
+        let actor = String::from(actor_key(&deployment(), &target, PROTOCOL).unwrap());
+        let source_pulls = Arc::new(AtomicUsize::new(0));
+        let target_pulls = Arc::new(AtomicUsize::new(0));
+        let executions = Arc::new(AtomicUsize::new(0));
+        let serving = [
+            serve_counting(
+                native.declare_queryable(source_key.clone()).await.unwrap(),
+                Some(
+                    sign_redirect_advertisement(
+                        &source,
+                        &target,
+                        &runtime("source-rt"),
+                        VOLATILE_V0,
+                    )
+                    .await,
+                ),
+                Arc::clone(&source_pulls),
+            ),
+            serve_counting(
+                native.declare_queryable(target_key.clone()).await.unwrap(),
+                Some(
+                    sign_advertisement_for(
+                        &target,
+                        &host.runtime,
+                        ForwardingSupport::Disabled,
+                        VOLATILE_V0,
+                    )
+                    .await,
+                ),
+                Arc::clone(&target_pulls),
+            ),
+            serve_counting(
+                native.declare_queryable(actor.clone()).await.unwrap(),
+                None,
+                Arc::clone(&executions),
+            ),
+        ];
+
+        let authority = grant_elsewhere().await;
+        let synced = open_placed_caller(address.clone(), &authority, true).await;
+        for key in [&source_key, &target_key, &actor] {
+            await_route_ready(synced.session.native(), key).await;
+        }
+
+        // Addressing the redirecting node: the first resolve pulls both hops, the stale
+        // target forces invalidation of the target AND the redirecting hop, and the bounded
+        // re-resolve pulls both again before the grant refuses the target.
+        let redirected = RemoteCaller::new(Arc::clone(&synced), source.clone(), PROTOCOL)
+            .call::<_, u64>("increment", ())
+            .await;
+        assert_unauthorized_host(&redirected);
+        assert_eq!(source_pulls.load(Ordering::Acquire), 2);
+        assert_eq!(target_pulls.load(Ordering::Acquire), 2);
+
+        // Addressing the cached target directly invalidates and re-pulls only that entry.
+        let direct = RemoteCaller::new(Arc::clone(&synced), target.clone(), PROTOCOL)
+            .call::<_, u64>("increment", ())
+            .await;
+        assert_unauthorized_host(&direct);
+        assert_eq!(source_pulls.load(Ordering::Acquire), 2);
+        assert_eq!(target_pulls.load(Ordering::Acquire), 3);
+
+        // Without any cached grant the caller fails closed on its own target, with no
+        // invalidation: a fresh cache pulls each hop exactly once.
+        let unsynced = open_placed_caller(address, &authority, false).await;
+        for key in [&source_key, &target_key] {
+            await_route_ready(unsynced.session.native(), key).await;
+        }
+        let ungranted = RemoteCaller::new(Arc::clone(&unsynced), source, PROTOCOL)
+            .call::<_, u64>("increment", ())
+            .await;
+        assert_unauthorized_host(&ungranted);
+        assert_eq!(source_pulls.load(Ordering::Acquire), 3);
+        assert_eq!(target_pulls.load(Ordering::Acquire), 4);
+
+        assert_eq!(executions.load(Ordering::Acquire), 0);
+        unsynced.close().await.unwrap();
+        synced.close().await.unwrap();
+        for task in serving {
+            task.abort();
+        }
+        host.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
