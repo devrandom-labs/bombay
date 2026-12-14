@@ -111,7 +111,7 @@ pub enum ZenohOutboxError<ProviderError: Error + 'static, ResolverError: Error +
 }
 
 /// Layer 3 Zenoh [`OutboxTransportPort`] adapter delivering claimed durable outbox intents
-/// over the authenticated mTLS [`Mesh`].
+/// over the authenticated mTLS mesh.
 ///
 /// # Operational Ceilings
 /// - Binary `payload` travels as a JSON byte array under [`MeshIdentity::wire_limits`]
@@ -480,7 +480,7 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> OutboxTransportPort
     }
 }
 
-/// One verified, replay-checked, authorized inbound outbox delivery admitted by [`Mesh`].
+/// One verified, replay-checked, authorized inbound outbox delivery admitted by the mesh.
 #[must_use]
 pub struct InboundOutboxDelivery {
     caller: CallerSession,
