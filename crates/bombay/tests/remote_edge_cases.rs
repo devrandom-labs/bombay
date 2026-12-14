@@ -242,8 +242,9 @@ async fn start_tracker_peer_dialer(
         .expect("tracker peer dialer starts")
 }
 
-/// Wait for asynchronous `DeclareQueryable` propagation using a read-only probe,
-/// retrying strictly `Refused(Unreachable)` and `Uncertain(NoReply)`.
+/// Wait for asynchronous `DeclareQueryable` propagation or failover convergence
+/// using a read-only probe, retrying strictly `Refused(Unreachable)` and
+/// transient `Uncertain(NoReply | Transport)`.
 async fn await_ready<Output, Probe, ProbeFuture>(
     label: &str,
     mut probe: Probe,
@@ -258,7 +259,9 @@ async fn await_ready<Output, Probe, ProbeFuture>(
             Ok(ref value) if is_ready(value) => return,
             Err(
                 RemoteCallError::Refused(RemoteRefusal::Unreachable)
-                | RemoteCallError::Uncertain(RemoteUncertainty::NoReply),
+                | RemoteCallError::Uncertain(
+                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
+                ),
             ) => sleep(READY_POLL).await,
             other => panic!("unexpected {label} readiness outcome: {other:?}"),
         }
