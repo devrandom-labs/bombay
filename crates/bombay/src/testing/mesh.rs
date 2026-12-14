@@ -10,11 +10,12 @@ use sha2::{Digest, Sha256};
 
 use crate::ports::identity::{
     AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
-    AuthorizationDenial, DelegationChain, DelegationGrant, DelegationLimits, DeploymentId,
-    DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId, GrantParent, GrantRefusal,
-    IdentifierError, IdentityAssurance, InvalidEvidence, NodeAdvertisement, NodeAid, PrincipalAid,
-    ProofEvidence, ProofPurpose, ProofSubject, ProtectionInput, RequestBinding, TenantId,
-    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    AuthorizationDenial, AuthorizationRefusal, DelegationChain, DelegationGrant, DelegationLimits,
+    DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId, GrantParent,
+    GrantRefusal, IdentifierError, IdentityAssurance, InvalidEvidence, NodeAdvertisement, NodeAid,
+    PrincipalAid, ProofEvidence, ProofPurpose, ProofSubject, ProtectionInput, RequestBinding,
+    RouteCacheConfig, TenantId, VerificationContext, VerificationEpoch, VerificationFailure,
+    VerificationInput,
 };
 use crate::remote::{EnvelopeError, MeshIdentity, Network, discovery, request_binding};
 
@@ -22,6 +23,19 @@ use crate::remote::{EnvelopeError, MeshIdentity, Network, discovery, request_bin
 const SIMULATED_GRANT: &str = "EHJvb3QtZ3JhbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 /// The issuer of a node's delegation to itself, which cannot issue its own grant.
 const SIMULATED_ROOT: &str = "EHJvb3QtYXV0aG9yaXR5AAAAAAAAAAAAAAAAAAAAAAAA";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum AdvertisementPolicy {
+    #[default]
+    Permit,
+    Deny,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct RedirectEdge {
+    from: NodeAid,
+    to: NodeAid,
+}
 
 /// A mesh identity whose proofs are keyed SHA-256 digests of one shared secret.
 ///
@@ -39,6 +53,12 @@ pub struct SimulatedMeshIdentity {
     network: Network,
     secret: u64,
     denied: BTreeSet<Box<str>>,
+    discovery_epoch: DiscoveryEpoch,
+    authority_time: AuthorityTime,
+    advertisement_expires_at: AuthorityTime,
+    advertisement_policy: AdvertisementPolicy,
+    allowed_redirects: BTreeSet<RedirectEdge>,
+    route_cache_config: RouteCacheConfig,
 }
 
 /// Why a simulated proof was not issued or did not verify.
@@ -78,6 +98,12 @@ impl SimulatedMeshIdentity {
             network,
             secret,
             denied: BTreeSet::new(),
+            discovery_epoch: DiscoveryEpoch::Volatile,
+            authority_time: AuthorityTime(0),
+            advertisement_expires_at: AuthorityTime(u64::MAX),
+            advertisement_policy: AdvertisementPolicy::Permit,
+            allowed_redirects: BTreeSet::new(),
+            route_cache_config: RouteCacheConfig::standard(),
         }
     }
 
@@ -85,6 +111,48 @@ impl SimulatedMeshIdentity {
     #[must_use]
     pub fn deny(mut self, method: &str) -> Self {
         self.denied.insert(method.into());
+        self
+    }
+
+    /// Configure the monotonic discovery epoch published by this simulated node.
+    #[must_use]
+    pub const fn with_discovery_epoch(mut self, epoch: DiscoveryEpoch) -> Self {
+        self.discovery_epoch = epoch;
+        self
+    }
+
+    /// Configure the authority clock reading used when verifying discovery expiry.
+    #[must_use]
+    pub const fn with_authority_time(mut self, authority_time: AuthorityTime) -> Self {
+        self.authority_time = authority_time;
+        self
+    }
+
+    /// Configure the expiry bound embedded in this node's advertisements and withdrawals.
+    #[must_use]
+    pub const fn with_advertisement_expires_at(mut self, expires_at: AuthorityTime) -> Self {
+        self.advertisement_expires_at = expires_at;
+        self
+    }
+
+    /// Refuse local advertisement authorization during startup (`DISC-02`).
+    #[must_use]
+    pub const fn deny_advertisement(mut self) -> Self {
+        self.advertisement_policy = AdvertisementPolicy::Deny;
+        self
+    }
+
+    /// Authorize cross-AID redirect traversal along the directed edge `(from, to)`.
+    #[must_use]
+    pub fn allow_redirect(mut self, from: NodeAid, to: NodeAid) -> Self {
+        self.allowed_redirects.insert(RedirectEdge { from, to });
+        self
+    }
+
+    /// Override the bounded [`RouteCacheConfig`] used by this node's mesh.
+    #[must_use]
+    pub const fn with_route_cache_config(mut self, config: RouteCacheConfig) -> Self {
+        self.route_cache_config = config;
         self
     }
 
@@ -360,6 +428,9 @@ impl SimulatedMeshIdentity {
             ))));
         }
         let expires_at = advertisement.expires_at();
+        if self.authority_time.0 >= expires_at.0 {
+            return Err(VerificationFailure::Stale(None));
+        }
         Ok(Arc::new(EvidenceClaims {
             epoch: VerificationEpoch(0),
             expires_at,
@@ -379,6 +450,9 @@ impl SimulatedMeshIdentity {
             ))));
         }
         let expires_at = withdrawal.expires_at;
+        if self.authority_time.0 >= expires_at.0 {
+            return Err(VerificationFailure::Stale(None));
+        }
         Ok(Arc::new(EvidenceClaims {
             epoch: VerificationEpoch(0),
             expires_at,
@@ -497,6 +571,43 @@ impl MeshIdentity for SimulatedMeshIdentity {
             Err(AuthorizationDenial::Forbidden)
         } else {
             Ok(())
+        }
+    }
+
+    fn discovery_epoch(&self) -> DiscoveryEpoch {
+        self.discovery_epoch
+    }
+
+    fn authority_time(&self) -> AuthorityTime {
+        self.authority_time
+    }
+
+    fn advertisement_expires_at(&self) -> AuthorityTime {
+        self.advertisement_expires_at
+    }
+
+    fn route_cache_config(&self) -> RouteCacheConfig {
+        self.route_cache_config
+    }
+
+    fn authorize_advertisement(
+        &self,
+        _advertisement: &NodeAdvertisement,
+    ) -> Result<(), AuthorizationRefusal> {
+        match self.advertisement_policy {
+            AdvertisementPolicy::Permit => Ok(()),
+            AdvertisementPolicy::Deny => Err(AuthorizationRefusal::Hosting),
+        }
+    }
+
+    fn authorize_redirect(&self, from: &NodeAid, to: &NodeAid) -> Result<(), AuthorizationRefusal> {
+        if self.allowed_redirects.contains(&RedirectEdge {
+            from: from.clone(),
+            to: to.clone(),
+        }) {
+            Ok(())
+        } else {
+            Err(AuthorizationRefusal::Hosting)
         }
     }
 }
@@ -993,5 +1104,102 @@ mod tests {
                 ))))
             ));
         }
+    }
+
+    #[test]
+    fn expired_advertisement_and_withdrawal_fail_verification_as_stale() {
+        let host = sample_identity()
+            .with_authority_time(AuthorityTime(100))
+            .with_advertisement_expires_at(AuthorityTime(100));
+        let fresh_verifier = sample_identity().with_authority_time(AuthorityTime(99));
+        let adv = NodeAdvertisement::new(
+            crate::ports::identity::NodeAdvertisementInput {
+                deployment: host.deployment.clone(),
+                tenant: host.tenant.clone(),
+                node: host.node.clone(),
+                runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 0,
+                },
+                wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+                route: crate::ports::identity::AdvertisementRouteInput::Redirect {
+                    target: GATEWAY_AID.parse().expect("valid target"),
+                },
+                ttl_millis: core::num::NonZeroU64::new(30_000).expect("positive ttl"),
+                expires_at: host.advertisement_expires_at(),
+            },
+            AdvertisementLimits::standard(),
+        )
+        .expect("valid adv");
+        let adv_bytes = discovery::encode_advertisement(&adv).expect("encode adv");
+        let adv_proof = host
+            .proof_subject(ProofSubject::NodeAdvertisement(&adv), &adv_bytes)
+            .expect("sign adv");
+
+        assert!(
+            fresh_verifier
+                .check(VerificationInput {
+                    protected: &adv_bytes,
+                    proof: &adv_proof,
+                    context: VerificationContext::InboundAdvertisement {
+                        deployment: &host.deployment,
+                        expected_node: Some(&host.node),
+                    },
+                })
+                .is_ok(),
+            "fresh advertisement before authority_time == expires_at must verify"
+        );
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &adv_bytes,
+                proof: &adv_proof,
+                context: VerificationContext::InboundAdvertisement {
+                    deployment: &host.deployment,
+                    expected_node: Some(&host.node),
+                },
+            }),
+            Err(VerificationFailure::Stale(None))
+        ));
+
+        let wd = AdvertisementWithdrawal {
+            deployment: host.deployment.clone(),
+            tenant: host.tenant.clone(),
+            node: host.node.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+            version: crate::ports::identity::AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 1,
+            },
+            expires_at: AuthorityTime(100),
+        };
+        let wd_bytes = discovery::encode_withdrawal(&wd).expect("encode wd");
+        let wd_proof = host
+            .proof_subject(ProofSubject::AdvertisementWithdrawal(&wd), &wd_bytes)
+            .expect("sign wd");
+        assert!(
+            fresh_verifier
+                .check(VerificationInput {
+                    protected: &wd_bytes,
+                    proof: &wd_proof,
+                    context: VerificationContext::InboundWithdrawal {
+                        deployment: &host.deployment,
+                        expected_node: Some(&host.node),
+                    },
+                })
+                .is_ok(),
+            "fresh withdrawal before authority_time == expires_at must verify"
+        );
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &wd_bytes,
+                proof: &wd_proof,
+                context: VerificationContext::InboundWithdrawal {
+                    deployment: &host.deployment,
+                    expected_node: Some(&host.node),
+                },
+            }),
+            Err(VerificationFailure::Stale(None))
+        ));
     }
 }

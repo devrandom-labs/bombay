@@ -9,6 +9,7 @@ mod forwarding;
 mod ingress;
 mod mesh;
 mod network;
+mod peer_discovery;
 mod session;
 mod startup;
 
@@ -24,6 +25,9 @@ pub(crate) use mesh::{Exposure, Mesh, Responder};
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use mesh::{Retaining, actor_key, retaining};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
+pub use peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
+#[cfg(all(test, not(bombay_layer_check)))]
+pub(crate) use peer_discovery::DiscoveryPublication;
 pub(crate) use session::TransportSession;
 pub use startup::TransportStartupError;
 
@@ -31,10 +35,11 @@ pub use crate::domain::wire::{discovery, json, key};
 pub use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
     AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
-    CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DirectRoute, DiscoveryEpoch,
-    ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
-    IdentityStartupError, NodeAdvertisement, NodeAid, OperationPermission, RouteCache,
-    RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate, WithdrawalUpdate,
+    AuthorizationRefusal, CompatibilityRefusal, CompatibilityRequirement, DeploymentId,
+    DirectRoute, DiscoveryEpoch, ForwardingHop, ForwardingLimits, ForwardingProvenance,
+    ForwardingRefusal, ForwardingSupport, IdentityStartupError, NodeAdvertisement, NodeAid,
+    OperationPermission, RouteCache, RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate,
+    WithdrawalUpdate,
 };
 
 #[cfg(all(test, not(bombay_layer_check)))]

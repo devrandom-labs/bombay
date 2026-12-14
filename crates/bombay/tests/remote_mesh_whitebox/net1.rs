@@ -38,6 +38,7 @@ use tokio::time::{sleep, timeout};
 use zenoh::query::{ConsolidationMode, QueryTarget};
 
 use super::super::super::forwarding::{gateway_discover_key, gateway_forward_key};
+use super::super::super::peer_discovery::{DiscoveryPublication, encode_gateway_discovery_bundle};
 use super::super::{
     Admission, CallOutput, Exposure, InboundCall, InboundRefusal, Mesh, MeshCloseError,
     MeshIdentity, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder,
@@ -48,7 +49,8 @@ use super::network_support::network::reserve_listener;
 use super::{
     BOUND, CALLER, Counting, Double, GATEWAY, Gated, Meshes, NODE, Node, OTHER, OTHER_GATEWAY,
     PROTOCOL, ROOT_ISSUER, await_route_ready, bound_locator, connecting_to, counter_permission,
-    deployment, listening, open, protocol, runtime,
+    deployment, listening, open, protocol, publish_counter_discovery, publish_protocols_discovery,
+    runtime, sign_advertisement_for,
 };
 use crate::actors::ActorExt as _;
 use crate::behavior::{
@@ -56,7 +58,10 @@ use crate::behavior::{
     Never,
 };
 use crate::composition::replies::ExactReplies;
-use crate::domain::auth::{ReplayRefusal, RequestSequence, SequenceExhausted};
+use crate::domain::auth::{
+    AdvertisementVersion, DiscoveryEpoch, ForwardingSupport, ReplayRefusal, RequestSequence,
+    SequenceExhausted,
+};
 use crate::domain::wire::key::{self, QueryKey};
 use crate::local::endpoint::ActorRef;
 use crate::ports::identity::{
@@ -728,6 +733,7 @@ async fn r04_direct_field_substitutions() {
         .declare_queryable(route.clone())
         .await
         .unwrap();
+    let _signed = publish_counter_discovery(&host, ForwardingSupport::Disabled).await;
     r04_await_direct_routes(&honest_caller, &bypass_caller, &node_disc, &route).await;
 
     let responder_host = Arc::clone(&host);
@@ -767,12 +773,31 @@ fn spawn_forwarded_substitution_responders(
 ) -> ForwardedResponders {
     let gw_runtime = gw_host.runtime.clone();
     let discover = tokio::spawn(async move {
+        let gw_signed = sign_advertisement_for(
+            &GATEWAY.parse().unwrap(),
+            &gw_runtime,
+            ForwardingSupport::Enabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 0,
+            },
+        )
+        .await;
+        let tgt_signed = sign_advertisement_for(
+            &NODE.parse().unwrap(),
+            &runtime("fwd-target-rt"),
+            ForwardingSupport::Disabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 0,
+            },
+        )
+        .await;
+        let encoded = encode_gateway_discovery_bundle(&gw_signed, &tgt_signed).unwrap();
         for _ in 0..CorrelationField::FORWARDED.len().checked_mul(2).unwrap() {
             let query = discover_q.recv_async().await.unwrap();
-            let encoded =
-                envelope::encode_gateway_discovery(&gw_runtime, &runtime("fwd-target-rt")).unwrap();
             query
-                .reply(query.key_expr().clone(), encoded)
+                .reply(query.key_expr().clone(), encoded.clone())
                 .await
                 .unwrap();
         }
@@ -932,6 +957,7 @@ async fn r04_overlapping_reply_isolation() {
         .declare_queryable(overlap_route.clone())
         .await
         .unwrap();
+    let _signed = publish_counter_discovery(&overlap_host, ForwardingSupport::Disabled).await;
     await_route_ready(overlap_caller.session.native(), &overlap_node_disc).await;
     await_route_ready(overlap_caller.session.native(), &overlap_route).await;
 
@@ -1198,6 +1224,7 @@ async fn r06_stage_separation() {
         queryable,
         mut queue,
     } = retaining(&meshes.host.session, route).await.unwrap();
+    let _signed = publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
     await_route_ready(meshes.caller.session.native(), &node_disc).await;
     await_route_ready(meshes.caller.session.native(), &route_str).await;
 
@@ -1266,6 +1293,24 @@ async fn r06_stage_separation() {
     meshes.close().await;
 }
 
+async fn assert_raw_secret_error_no_leak(err_meshes: &Meshes, err_route: &str) {
+    let raw_binding = err_meshes.binding(NODE, "increment");
+    let raw_sealed = err_meshes.sealed(&raw_binding).await;
+    let raw_replies = err_meshes
+        .caller
+        .session
+        .native()
+        .get(err_route)
+        .payload(raw_sealed.protected)
+        .attachment(raw_sealed.proof.into_vec())
+        .target(QueryTarget::BestMatching)
+        .consolidation(ConsolidationMode::None)
+        .timeout(SHORT_WAIT)
+        .await
+        .unwrap();
+    assert_zero_leak_samples(raw_replies, "private responder error").await;
+}
+
 async fn r06_responder_error_no_leak() {
     let err_meshes = Meshes::linked(|double| double, |double| double).await;
     let responder_calls = Arc::new(AtomicUsize::new(0));
@@ -1282,24 +1327,11 @@ async fn r06_responder_error_no_leak() {
     let err_route =
         String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
     let err_node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let _signed = publish_counter_discovery(&err_meshes.host, ForwardingSupport::Disabled).await;
     await_route_ready(err_meshes.caller.session.native(), &err_node_disc).await;
     await_route_ready(err_meshes.caller.session.native(), &err_route).await;
 
-    let raw_binding = err_meshes.binding(NODE, "increment");
-    let raw_sealed = err_meshes.sealed(&raw_binding).await;
-    let raw_replies = err_meshes
-        .caller
-        .session
-        .native()
-        .get(&err_route)
-        .payload(raw_sealed.protected)
-        .attachment(raw_sealed.proof.into_vec())
-        .target(QueryTarget::BestMatching)
-        .consolidation(ConsolidationMode::None)
-        .timeout(SHORT_WAIT)
-        .await
-        .unwrap();
-    assert_zero_leak_samples(raw_replies, "private responder error").await;
+    assert_raw_secret_error_no_leak(&err_meshes, &err_route).await;
     assert_eq!(responder_calls.load(Ordering::Acquire), 1);
 
     let caller_err = RemoteCaller::new(
@@ -1329,7 +1361,13 @@ async fn r06_send_raw_panic_query(
 ) {
     let panic_host_runtime = panic_caller_ref.resolve_route().await.unwrap().host_runtime;
     let panic_binding = panic_caller_ref
-        .binding("fail", OperationPermission::Send, panic_host_runtime, None)
+        .binding(
+            "fail",
+            OperationPermission::Send,
+            NODE.parse().unwrap(),
+            panic_host_runtime,
+            None,
+        )
         .unwrap();
     let panic_sealed = raw_caller
         .seal(
@@ -1834,7 +1872,13 @@ async fn r11_assert_whitebox_misrouted(
         NODE.parse().unwrap(),
         protocol_str,
     )
-    .binding("stop", permission, host.runtime.clone(), None)
+    .binding(
+        "stop",
+        permission,
+        NODE.parse().unwrap(),
+        host.runtime.clone(),
+        None,
+    )
     .unwrap();
     let sealed = admin_caller
         .seal(
@@ -1980,6 +2024,12 @@ async fn r11_open_stop_policy_host() -> (Arc<Mesh<StopPolicyIdentity>>, String) 
         .await
         .unwrap(),
     );
+    let _signed = publish_protocols_discovery(
+        &host,
+        &[TARGET_LIFECYCLE_PROTOCOL, SIBLING_PROTOCOL],
+        ForwardingSupport::Disabled,
+    )
+    .await;
     let [locator]: [_; 1] = host
         .session
         .native()
@@ -2395,6 +2445,12 @@ async fn r12_open_routed_fixture() -> RoutedReplayFixture {
     let route_key =
         String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
     let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let _signed = publish_protocols_discovery(
+        &host,
+        &[PROTOCOL, "UnexposedRoute"],
+        ForwardingSupport::Disabled,
+    )
+    .await;
     await_route_ready(caller.session.native(), &node_disc).await;
     await_route_ready(caller.session.native(), &route_key).await;
 
@@ -2667,6 +2723,12 @@ async fn r18_assert_sibling_live_and_new_primary_rejected(
 }
 
 async fn r18_sibling_progress_during_withdraw(meshes: &Meshes) {
+    let _signed = publish_protocols_discovery(
+        &meshes.host,
+        &[PROTOCOL, SIBLING_PROTOCOL],
+        ForwardingSupport::Disabled,
+    )
+    .await;
     let (entered, accepted) = oneshot::channel();
     let release = Arc::new(Notify::new());
     let primary_exposure = meshes
@@ -2732,22 +2794,21 @@ async fn r18_make_failing_exposure(
 
 async fn r18_live_mesh_close_discovery_failure(meshes: &Meshes) {
     let joined_tasks = Arc::new(AtomicUsize::new(0));
-    let prior_discovery = meshes
+    let prepared = meshes
         .host
-        .discovery
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some(discovery) = prior_discovery {
-        discovery.withdraw().await.unwrap();
-    }
+        .prepare_advertisement(Vec::new(), ForwardingSupport::Disabled)
+        .await
+        .unwrap();
     let failing_discovery =
         r18_make_failing_exposure(&meshes.host, "FailingDiscovery", &joined_tasks).await;
     *meshes
         .host
         .discovery
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(failing_discovery);
+        .unwrap_or_else(PoisonError::into_inner) = DiscoveryPublication::Published {
+        advertisement: Box::new(prepared.advertisement),
+        exposure: failing_discovery,
+    };
 
     let close_err = meshes
         .host
@@ -2821,6 +2882,7 @@ async fn c04_old_generation_sealed_replay_and_stale_reply_cannot_mutate_new_gene
             .declare_queryable(route.clone())
             .await
             .unwrap();
+        let _signed = publish_counter_discovery(&gen2_host, ForwardingSupport::Disabled).await;
         await_route_ready(gen2_caller.session.native(), &node_disc).await;
         await_route_ready(gen2_caller.session.native(), &route).await;
 

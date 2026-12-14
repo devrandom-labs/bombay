@@ -2,6 +2,7 @@
 
 use core::fmt;
 use core::future::Future;
+use core::num::NonZeroU64;
 use core::ops::Deref;
 use core::time::Duration;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use super::{App, Custody, Pooled, Registrations, RunningApp, Supervised};
 use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
 use crate::entity::HostIdentity;
-use crate::ports::identity::{DeploymentMode, NodeAid, OperationPermission};
+use crate::ports::identity::{DeploymentMode, ForwardingSupport, NodeAid, OperationPermission};
 use crate::remote_adapter::{
     CallOutput, Exposure, ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError,
     MeshIdentity, MeshStartupError, RemoteCaller, Responder,
@@ -36,6 +37,7 @@ pub struct ConfiguredIdentity<Id> {
 pub(crate) struct MeshNode<Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
     exposures: Vec<Exposure>,
+    forwarding: ForwardingMode,
 }
 
 impl<Actors, Store> App<Actors, Store, ()> {
@@ -114,20 +116,11 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
                 });
             }
         };
-        let exposures = match self.forwarding {
-            ForwardingMode::Disabled => Vec::new(),
-            ForwardingMode::Enabled(config) => match mesh.expose_gateway(config).await {
-                Ok(exposures) => exposures,
-                Err(error) => {
-                    let _closed = mesh.close().await;
-                    return Err(StartupError::Mesh {
-                        error,
-                        started: ShutdownReport::new(Vec::new()),
-                    });
-                }
-            },
-        };
-        Ok(MeshNode { mesh, exposures })
+        Ok(MeshNode {
+            mesh,
+            exposures: Vec::new(),
+            forwarding: self.forwarding,
+        })
     }
 
     #[cfg(feature = "durable")]
@@ -146,11 +139,37 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
         running: &'a mut MeshNode<Id>,
         actors: &'a Actors::Running,
     ) -> Result<(), ExposeFailure> {
-        Actors::expose(actors, &running.mesh, &mut running.exposures).await
+        let mut advertised_protocols = Vec::new();
+        Actors::advertised_protocols(&mut advertised_protocols)?;
+        let forwarding_support = match running.forwarding {
+            ForwardingMode::Disabled => ForwardingSupport::Disabled,
+            ForwardingMode::Enabled(_) => ForwardingSupport::Enabled,
+        };
+        if advertised_protocols.is_empty() && matches!(running.forwarding, ForwardingMode::Disabled)
+        {
+            return Ok(());
+        }
+        // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
+        let prepared = running
+            .mesh
+            .prepare_advertisement(advertised_protocols, forwarding_support)
+            .await?;
+        let signed_gateway = prepared.signed.clone();
+        // Phase B: declare all actor routes and any configured gateway routes.
+        Actors::expose(actors, &running.mesh, &mut running.exposures).await?;
+        if let ForwardingMode::Enabled(config) = running.forwarding {
+            let gateway_exposures = running.mesh.expose_gateway(config, signed_gateway).await?;
+            running.exposures.extend(gateway_exposures);
+        }
+        // Phase C: publish pull + push discovery only after every route is ready.
+        running.mesh.publish_discovery(prepared).await
     }
 
     async fn close(running: MeshNode<Id>) -> Result<(), CloseFailure> {
         let mut failure = None;
+        if let Err(error) = running.mesh.withdraw_discovery().await {
+            MeshCloseError::combine(&mut failure, error);
+        }
         for exposure in running.exposures.into_iter().rev() {
             if let Err(error) = exposure.withdraw().await {
                 MeshCloseError::combine(&mut failure, error);
@@ -229,6 +248,9 @@ pub enum DispatchError {
 pub trait RemoteActor: RegisteredActor {
     /// The protocol name peers address this actor by on a node.
     const PROTOCOL: &'static str;
+
+    /// The non-zero wire schema version advertised for this actor protocol (`DISC-03`).
+    const SCHEMA_VERSION: NonZeroU64 = NonZeroU64::MIN;
 
     /// The typed client projected by [`RemoteRef`].
     type RemoteClient<Id: MeshIdentity>: From<RemoteCaller<Id>> + Clone + Send + Sync + 'static;
@@ -327,6 +349,10 @@ where
         Some(<R::Actor as RemoteActor>::PROTOCOL)
     }
 
+    fn exposed_schema_version() -> NonZeroU64 {
+        <R::Actor as RemoteActor>::SCHEMA_VERSION
+    }
+
     fn start(
         self,
         custody: &mut Custody,
@@ -373,11 +399,14 @@ impl<A: RemoteActor, Id: MeshIdentity> RemoteRef<A, Id> {
         Self::new(self.caller.with_timeout(timeout))
     }
 
+    /// Require `schema_version` when validating the peer's discovery advertisement (`DISC-03`).
+    #[must_use]
+    pub fn with_schema_version(self, schema_version: NonZeroU64) -> Self {
+        Self::new(self.caller.with_schema_version(schema_version))
+    }
+
     /// Route every call on this reference through the authenticated forwarding
     /// gateway `gateway` (`C -> G -> T`).
-    ///
-    /// Allocates a fresh target runtime cache so switching routes never reuses
-    /// another route's cached runtime.
     #[must_use]
     pub fn via(self, gateway: NodeAid) -> Self {
         Self::new(self.caller.via(gateway))
@@ -425,11 +454,10 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Sto
     where
         Identity: Meshed,
     {
-        RemoteRef::new(RemoteCaller::new(
-            Arc::clone(Identity::mesh(&self.mesh)),
-            peer,
-            A::PROTOCOL,
-        ))
+        RemoteRef::new(
+            RemoteCaller::new(Arc::clone(Identity::mesh(&self.mesh)), peer, A::PROTOCOL)
+                .with_schema_version(A::SCHEMA_VERSION),
+        )
     }
 }
 

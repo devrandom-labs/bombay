@@ -1,4 +1,4 @@
-//! Two real programs on one mTLS mesh: a call, a foreign certificate and a forged proof.
+//! Two real programs on one mTLS mesh: a call, a foreign certificate and a wrong-secret peer.
 #![allow(
     clippy::expect_used,
     reason = "test fixtures assert successful setup and acquired results"
@@ -114,11 +114,17 @@ fn a_foreign_certificate_is_refused_and_the_counter_never_moves() {
 }
 
 #[test]
-fn a_forged_proof_leaves_the_customer_uncertain_and_the_counter_unmoved() {
+fn a_wrong_secret_peer_is_refused_during_discovery_and_the_counter_never_moves() {
     let server = Server::start();
-    let forged = server.call(&certificates(), "7");
-    assert_eq!(forged.status.code(), Some(2), "{forged:?}");
-    assert_eq!(printed(&forged), "");
+    let refused = server.call(&certificates(), "7");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(printed(&refused), "");
+    assert!(
+        std::str::from_utf8(&refused.stderr)
+            .expect("UTF-8 stderr")
+            .contains("counter refused:"),
+        "{refused:?}"
+    );
 
     let called = server.call(&certificates(), SECRET);
     assert_eq!(printed(&called), "counter value: 1\n", "{called:?}");

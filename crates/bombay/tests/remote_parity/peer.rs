@@ -20,7 +20,7 @@ use bombay::behavior::{
 use bombay::ports::identity::{
     AuthorizationDenial, DeploymentId, EvidenceClaims, IdentityAssurance, NodeAid,
     OperationPermission, PrincipalAid, ProtectionInput, RequestBinding, TenantId,
-    VerificationFailure, VerificationInput,
+    VerificationContext, VerificationFailure, VerificationInput,
 };
 use bombay::prelude::*;
 use bombay::remote::{
@@ -249,6 +249,7 @@ impl MeshIdentity for ParityHostIdentity {
 enum ProofMode {
     Authentic = 0,
     Forged = 1,
+    FrozenDiscovery = 2,
 }
 
 struct ParityCallerIdentity {
@@ -316,6 +317,15 @@ impl MeshIdentity for ParityCallerIdentity {
         &'a self,
         input: VerificationInput<'a>,
     ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        if self.mode.load(Ordering::Acquire) == ProofMode::FrozenDiscovery as u8
+            && matches!(
+                input.context,
+                VerificationContext::InboundAdvertisement { .. }
+                    | VerificationContext::InboundWithdrawal { .. }
+            )
+        {
+            return Err(VerificationFailure::Stale(None));
+        }
         self.authentic.verify(input).await
     }
 }
@@ -1418,7 +1428,7 @@ async fn dispatch_caller_case(
             (settlements, RuntimeEpochTransition::Stable)
         }
         ParityCase::VolatileRestartAdvancesRuntimeAndFencesStaleTraffic => (
-            caller_volatile_restart(caller, lines).await,
+            caller_volatile_restart(caller, addr, certs, lines).await,
             RuntimeEpochTransition::Advanced,
         ),
         ParityCase::AuthorizedStopAndDeniedStopWithSiblingProgress => (
@@ -1430,7 +1440,7 @@ async fn dispatch_caller_case(
             RuntimeEpochTransition::Stable,
         ),
         ParityCase::SaturatedShutdownAndStaleReplayIsolation => (
-            caller_saturated_shutdown(caller, lines).await,
+            caller_saturated_shutdown(caller, addr, certs, lines).await,
             RuntimeEpochTransition::Advanced,
         ),
     }
@@ -1505,18 +1515,44 @@ async fn caller_forged_proof(
     vec![s1, s2]
 }
 
+async fn start_stale_caller(
+    addr: &str,
+    certs: &Path,
+) -> (
+    RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
+    Arc<AtomicU8>,
+) {
+    let stale_mode = Arc::new(AtomicU8::new(ProofMode::Authentic as u8));
+    let network = Network::client(endpoints_for(certs, "caller", addr), roots_for(certs));
+    let identity =
+        ParityCallerIdentity::new(parse_aid(ADMIN_AID), network, Arc::clone(&stale_mode));
+    let app = App::new()
+        .test_identity(identity)
+        .start()
+        .await
+        .expect("stale caller starts");
+    (app, stale_mode)
+}
+
 async fn caller_volatile_restart(
     caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
+    addr: &str,
+    certs: &Path,
     lines: &mut mpsc::Receiver<String>,
 ) -> Vec<CallSettlement> {
     let first_cmd: CallerCommand = read_command(lines).await;
     let CallerCommand::CacheAndIncrement { by } = first_cmd else {
         panic!("expected CacheAndIncrement, got {first_cmd:?}");
     };
+    let (stale_caller, stale_mode) = start_stale_caller(addr, certs).await;
     let live_ref = caller.remote::<ParityCounter>(parse_aid(HOST_AID));
+    let stale_ref = stale_caller
+        .remote::<ParityCounter>(parse_aid(HOST_AID))
+        .with_timeout(SHORT_TIMEOUT);
     await_counter_ready(&live_ref).await;
+    await_counter_ready(&stale_ref).await;
+    stale_mode.store(ProofMode::FrozenDiscovery as u8, Ordering::Release);
     let s1 = classify_outcome(live_ref.increment(by).await);
-    let stale_ref = live_ref.clone().with_timeout(SHORT_TIMEOUT);
     emit_line(
         EVENT_PREFIX,
         &PeerEvent {
@@ -1531,6 +1567,10 @@ async fn caller_volatile_restart(
     await_counter_ready(&fresh_ref).await;
     let s2 = classify_outcome(stale_ref.increment(stale_by).await);
     let s3 = classify_outcome(fresh_ref.increment(fresh_by).await);
+    stale_caller
+        .shutdown()
+        .await
+        .expect("stale caller shuts down cleanly");
     vec![s1, s2, s3]
 }
 
@@ -1612,19 +1652,22 @@ async fn caller_lost_link(
 
 async fn caller_saturated_shutdown(
     caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
+    addr: &str,
+    certs: &Path,
     lines: &mut mpsc::Receiver<String>,
 ) -> Vec<CallSettlement> {
     let sat_cmd: CallerCommand = read_command(lines).await;
     assert_eq!(sat_cmd, CallerCommand::SaturateFour);
+    let (stale_caller, stale_mode) = start_stale_caller(addr, certs).await;
     let live_ref = caller
         .remote::<HostedGatedParity>(parse_aid(HOST_AID))
         .with_timeout(Duration::from_secs(10));
     await_gated_ready(&live_ref).await;
-    let stale_ref = caller
+    let stale_ref = stale_caller
         .remote::<HostedGatedParity>(parse_aid(HOST_AID))
         .with_timeout(SHORT_TIMEOUT);
-    let cached = stale_ref.value().await.expect("cache gen-1 endpoint");
-    assert_eq!(cached, 0);
+    await_gated_ready(&stale_ref).await;
+    stale_mode.store(ProofMode::FrozenDiscovery as u8, Ordering::Release);
 
     let mut in_flight = JoinSet::new();
     for call_id in 1_u64..=4 {
@@ -1649,6 +1692,10 @@ async fn caller_saturated_shutdown(
     await_gated_ready(&fresh_ref).await;
     let stale_outcome = classify_outcome(stale_ref.hold(99, 50).await);
     let fresh_value = classify_outcome(fresh_ref.value().await);
+    stale_caller
+        .shutdown()
+        .await
+        .expect("stale caller shuts down cleanly");
     settlements.push(stale_outcome);
     settlements.push(fresh_value);
     settlements

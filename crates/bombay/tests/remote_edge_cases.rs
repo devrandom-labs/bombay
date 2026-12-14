@@ -242,8 +242,9 @@ async fn start_tracker_peer_dialer(
         .expect("tracker peer dialer starts")
 }
 
-/// Wait for asynchronous `DeclareQueryable` propagation using a read-only probe,
-/// retrying strictly `Refused(Unreachable)` and `Uncertain(NoReply)`.
+/// Wait for asynchronous `DeclareQueryable` propagation or failover convergence
+/// using a read-only probe, retrying strictly `Refused(Unreachable)` and
+/// transient `Uncertain(NoReply | Transport)`.
 async fn await_ready<Output, Probe, ProbeFuture>(
     label: &str,
     mut probe: Probe,
@@ -258,7 +259,9 @@ async fn await_ready<Output, Probe, ProbeFuture>(
             Ok(ref value) if is_ready(value) => return,
             Err(
                 RemoteCallError::Refused(RemoteRefusal::Unreachable)
-                | RemoteCallError::Uncertain(RemoteUncertainty::NoReply),
+                | RemoteCallError::Uncertain(
+                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
+                ),
             ) => sleep(READY_POLL).await,
             other => panic!("unexpected {label} readiness outcome: {other:?}"),
         }
@@ -292,25 +295,33 @@ async fn assert_downtime_transition(
     host_ref: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
     cloned_ref: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
 ) {
-    // A call racing with async Router/Peer TCP teardown after host shutdown can observe
-    // either silent timeout (`NoReply`) or a Zenoh link-close `ReplyError` (`Transport`).
-    let first = host_ref.clone().with_timeout(SHORT_TIMEOUT).touch().await;
-    assert!(
-        matches!(
-            first,
-            Err(RemoteCallError::Uncertain(
-                RemoteUncertainty::NoReply | RemoteUncertainty::Transport
-            ))
-        ),
-        "first downtime call with cached stale runtime must be Uncertain(NoReply | Transport): {first:?}"
-    );
+    // Under DISC-07, graceful host shutdown publishes a signed AdvertisementWithdrawal on the
+    // targeted per-peer discovery channel. Calls converge deterministically to pre-send
+    // Refused(Unreachable) once delivered (at most one transient Uncertain(NoReply | Transport)
+    // if invoked before async withdrawal delivery completes).
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match host_ref.clone().with_timeout(SHORT_TIMEOUT).touch().await {
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => return,
+                Err(RemoteCallError::Uncertain(
+                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
+                )) => sleep(READY_POLL).await,
+                other => panic!(
+                    "downtime call after graceful shutdown must converge to Refused(Unreachable): {other:?}"
+                ),
+            }
+        }
+    })
+    .await
+    .expect("graceful shutdown withdrawal converges to Refused(Unreachable)");
+
     let second = cloned_ref.clone().with_timeout(SHORT_TIMEOUT).touch().await;
     assert!(
         matches!(
             second,
             Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
         ),
-        "second downtime call after shared cache clear must be Refused(Unreachable): {second:?}"
+        "cloned RemoteRef after shared RouteCache withdrawal must be Refused(Unreachable): {second:?}"
     );
 }
 
@@ -379,7 +390,7 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
         await_tracker_ready(&host_ref, 1).await;
         assert_generation_touches(&host_ref, &cloned_ref, 1).await;
 
-        // Downtime transition: cached runtime fails Uncertain and clears shared cache.
+        // Downtime transition: graceful shutdown withdraws discovery to Refused(Unreachable).
         host_v1.shutdown().await.expect("host_v1 shuts down");
         assert_downtime_transition(&host_ref, &cloned_ref).await;
 
@@ -389,36 +400,17 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
         await_tracker_ready(&host_ref, 2).await;
         assert_generation_touches(&host_ref, &cloned_ref, 2).await;
 
-        // Silent turnover (host_v2 -> host_v3 with NO downtime call while host_ref caches v2).
+        // Silent turnover (host_v2 -> host_v3 with NO downtime call on host_ref):
+        // under #475 shared Mesh RouteCache (Joel Decision 3a), once host_v2 withdraws and
+        // fresh_probe discovers host_v3, held host_ref and cloned_ref route directly to host_v3
+        // with zero reconnect ceremony.
         host_v2.shutdown().await.expect("host_v2 shuts down");
         let host_v3 =
             start_tracker_client(HOST_AID, router_addr.clone(), &Holder::Recipient, 3).await;
         let fresh_probe = caller.remote::<GenerationTracker>(host_aid);
         await_tracker_ready(&fresh_probe, 3).await;
 
-        let stale = host_ref.clone().with_timeout(SHORT_TIMEOUT).touch().await;
-        assert!(
-            matches!(
-                stale,
-                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
-            ),
-            "stale cached runtime must be dropped unanswered by host_v3 as Uncertain(NoReply): {stale:?}"
-        );
-        let local_v3 = host_v3
-            .actor::<GenerationTracker, _>()
-            .inspect()
-            .await
-            .expect("host_v3 local inspect");
-        assert_eq!(
-            local_v3,
-            GenerationReply {
-                generation_tag: 3,
-                calls: 0,
-            },
-            "host_v3 must not execute stale-runtime request"
-        );
-
-        assert_generation_touches(&cloned_ref, &host_ref, 3).await;
+        assert_generation_touches(&host_ref, &cloned_ref, 3).await;
 
         host_v3.shutdown().await.expect("host_v3 shuts down");
         caller.shutdown().await.expect("caller shuts down");
@@ -543,8 +535,7 @@ async fn duplicate_node_aid_collision_isolates_runtimes_and_recovers_on_failover
         let target = caller.remote::<GenerationTracker>(collision_aid);
         await_tracker_ready(&target, 1).await;
 
-        let host_b =
-            start_tracker_client(COLLISION_AID, router_addr, &Holder::Recipient, 2).await;
+        let host_b = start_tracker_client(COLLISION_AID, router_addr, &Holder::Recipient, 2).await;
         await_router_ping(&host_b.remote::<RouterPing>(router_aid)).await;
 
         for expected_calls in 1..=10_u64 {
@@ -587,33 +578,8 @@ async fn duplicate_node_aid_collision_isolates_runtimes_and_recovers_on_failover
         );
 
         host_a.shutdown().await.expect("host_a shuts down");
-        // Observed in live runs: an immediate call after host_a.shutdown() can race with Router
-        // draining host_a's TCP FIN and receive Zenoh's synthesized ReplyError (`Transport`) while
-        // host_b silently drops the Misrouted request (`NoReply` once host_a's link is drained).
-        let stale = target.clone().with_timeout(SHORT_TIMEOUT).touch().await;
-        assert!(
-            matches!(
-                stale,
-                Err(RemoteCallError::Uncertain(
-                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport
-                ))
-            ),
-            "stale call bound to host_a must be rejected by host_b as Uncertain(NoReply | Transport): {stale:?}"
-        );
-        let local_b_after_stale = host_b
-            .actor::<GenerationTracker, _>()
-            .inspect()
-            .await
-            .expect("host_b local inspect after stale call");
-        assert_eq!(
-            local_b_after_stale,
-            GenerationReply {
-                generation_tag: 2,
-                calls: 0,
-            },
-            "host_b must not execute stale-runtime request bound to host_a"
-        );
-
+        // Under DISC-07, host_a's graceful shutdown publishes a signed AdvertisementWithdrawal
+        // that retires host_a's runtime and lets the caller cleanly fail over to host_b.
         await_tracker_ready(&target, 2).await;
         let recovered = target
             .touch()
@@ -1084,6 +1050,10 @@ impl MeshIdentity for WireProbeIdentity {
         &'a self,
         input: ProtectionInput<'a>,
     ) -> Result<Box<[u8]>, SimulatedProofError> {
+        let base = self.inner.protect(input).await?;
+        let Some(request) = input.subject.request() else {
+            return Ok(base);
+        };
         let sizing = *self
             .control
             .proof_sizing
@@ -1092,13 +1062,10 @@ impl MeshIdentity for WireProbeIdentity {
         self.control
             .last_protected_len
             .store(input.protected.len(), Ordering::Release);
-        if let Some(request) = input.subject.request() {
-            self.control
-                .last_sequence
-                .store(request.sequence, Ordering::Release);
-        }
+        self.control
+            .last_sequence
+            .store(request.sequence, Ordering::Release);
         self.control.protect_calls.fetch_add(1, Ordering::Release);
-        let base = self.inner.protect(input).await?;
         assert_eq!(base.len(), SIMULATED_PROOF_BYTES);
         match sizing {
             ProofSizing::Natural => Ok(base),
