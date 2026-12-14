@@ -167,7 +167,7 @@ pub(crate) enum LeaseLossRestriction {
     },
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionRefusal {
     AuthorityRegression,
     LeaseEnded,
@@ -345,7 +345,8 @@ impl PeerHealth {
 pub struct MigrationId(NonZeroU64);
 
 impl MigrationId {
-    pub(crate) fn new(id: NonZeroU64) -> Self {
+    #[must_use]
+    pub const fn new(id: NonZeroU64) -> Self {
         Self(id)
     }
 
@@ -355,7 +356,7 @@ impl MigrationId {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MigrationAttempt {
     pub id: MigrationId,
     pub source: PlacementClaim,

@@ -5,7 +5,7 @@ use crate::domain::auth::{NodeAid, ProtocolName, ScopedActorId};
 
 use super::Holder;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlacementMode {
     Static { node: NodeAid },
     Automatic,
@@ -30,7 +30,7 @@ pub struct Resources {
     pub memory_bytes: u64,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FamilyPolicy {
     pub protocol: ProtocolName,
     pub durability: Durability,
@@ -39,7 +39,7 @@ pub struct FamilyPolicy {
     pub replication: ReplicationMode,
 }
 
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Affinity {
     pub with: BTreeSet<ScopedActorId>,
     pub apart: BTreeSet<ScopedActorId>,

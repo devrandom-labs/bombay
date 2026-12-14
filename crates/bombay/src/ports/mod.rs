@@ -6,6 +6,9 @@ pub mod identity;
 /// Durable outbox persistence, transport, and bounded relay ports.
 pub mod outbox;
 
+/// Placement authority, cluster membership, storm limiter, and active grant ports.
+pub mod placement;
+
 /// Durable reminder persistence, clock, delivery, and bounded dispatcher ports.
 pub mod reminder;
 

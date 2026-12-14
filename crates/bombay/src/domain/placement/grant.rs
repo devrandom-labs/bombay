@@ -8,7 +8,7 @@ use crate::domain::durable::EpochMismatch;
 use super::{Candidacy, EligibilityRefusal, OwnershipEpoch};
 
 /// The storage key for one actor's writer slot.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PlacementScope {
     pub deployment: DeploymentId,
     pub tenant: TenantId,
@@ -16,7 +16,7 @@ pub struct PlacementScope {
 }
 
 /// A node and the exact runtime session that holds or requests its lease.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Holder {
     pub node: NodeAid,
     pub runtime: RuntimeSessionId,
@@ -160,7 +160,7 @@ pub enum PlacementRequest<'input> {
 }
 
 #[must_use]
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FenceRefusal {
     Unavailable,
     WrongScope,

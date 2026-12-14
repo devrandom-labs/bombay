@@ -1676,6 +1676,74 @@ fn route_cache_resolve_detects_stale_hops_incompatibility_loops_and_hop_limits()
 }
 
 #[test]
+fn route_cache_active_runtime_returns_some_only_for_active_slots() {
+    let d_main = dep("dep-main");
+    let t_main = tenant("tenant-main");
+    let mut cache = RouteCache::new(d_main.clone(), t_main.clone(), RouteCacheConfig::standard());
+    let node_a = aid(NODE_A);
+    let node_b = aid(NODE_B);
+    let node_c = aid(NODE_C);
+
+    assert_eq!(cache.active_runtime(&node_a), None);
+
+    assert_eq!(
+        apply_adv(
+            &mut cache,
+            v_redir(NODE_A, NODE_B, "rt-a1", 0),
+            500,
+            time(0, 1)
+        ),
+        RouteUpdateOutcome::Accepted
+    );
+    assert_eq!(cache.active_runtime(&node_a), Some(&rt("rt-a1")));
+    assert_eq!(cache.active_runtime(&node_b), None);
+
+    assert_eq!(
+        apply_adv(&mut cache, v_adv(NODE_B, "rt-b1", 0), 500, time(0, 1)),
+        RouteUpdateOutcome::Accepted
+    );
+    assert_eq!(cache.active_runtime(&node_b), Some(&rt("rt-b1")));
+
+    // Invalidated slot returns None, then refreshing restores Some.
+    cache.invalidate(&node_a, &rt("rt-a1"));
+    assert_eq!(cache.active_runtime(&node_a), None);
+    assert_eq!(
+        apply_adv(
+            &mut cache,
+            v_redir(NODE_A, NODE_B, "rt-a1", 0),
+            500,
+            time(1, 2)
+        ),
+        RouteUpdateOutcome::Refreshed
+    );
+    assert_eq!(cache.active_runtime(&node_a), Some(&rt("rt-a1")));
+
+    // Withdrawn slot returns None.
+    assert_eq!(
+        cache
+            .apply_withdrawal(
+                AdvertisementWithdrawal {
+                    deployment: d_main,
+                    tenant: t_main,
+                    node: node_b.clone(),
+                    runtime: rt("rt-b1"),
+                    version: AdvertisementVersion {
+                        epoch: DiscoveryEpoch::Volatile,
+                        sequence: 1,
+                    },
+                    expires_at: AuthorityTime(500),
+                },
+                AuthorityTime(500),
+                time(2, 3),
+            )
+            .outcome,
+        WithdrawalOutcome::Withdrawn
+    );
+    assert_eq!(cache.active_runtime(&node_b), None);
+    assert_eq!(cache.active_runtime(&node_c), None);
+}
+
+#[test]
 fn route_cache_resolve_detects_redirect_hop_limit_and_cycles() {
     let d_main = dep("dep-main");
     let t_main = tenant("tenant-main");
