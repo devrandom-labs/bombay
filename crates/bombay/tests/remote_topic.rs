@@ -39,7 +39,7 @@ use bombay::remote::{
     TopicRecv, TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch, topic_wire,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
-use bombay::{MailboxCapacity, RunningApp};
+use bombay::{MailboxCapacity, RunningApp, TrySendError};
 use network_support::certificates::{Holder, endpoints};
 use network_support::network::{EndpointRole, configuration, network, reserve_localhost_addresses};
 use serde::{Deserialize, Serialize};
@@ -1894,14 +1894,39 @@ async fn verify_capability_regrant_and_payload_refusals(
     ));
 }
 
-async fn assert_sink_buffered_delivery(sink: &mut ExternalActor<TopicActorProtocol>) {
-    let buffered_first = within(sink.receive()).await.expect("buffered event");
-    let is_delivered = matches!(
-        buffered_first.message,
-        TopicActorCommand::TopicEvent(event)
-            if matches!(*event, TopicEffectEvent::Delivered(_))
+async fn publish_fill(pub_actor: &mut LaunchedTopicActor, t: &TopicName, fill: u64) {
+    send_cmd(
+        &pub_actor.cmd,
+        &pub_actor.recipient,
+        TopicActorCommand::Publish {
+            topic: t.clone(),
+            payload: Arc::from(format!(r#"{{"id":{fill},"label":"fill"}}"#).into_bytes()),
+        },
+    )
+    .await;
+    let receipt = next_report(&mut pub_actor.reports).await;
+    assert!(
+        matches!(receipt, TopicActorReport::PublishCompleted(_)),
+        "fill publish {fill} must succeed, got {receipt:?}"
     );
-    assert!(is_delivered, "forwarded delivery must have occupied sink");
+}
+
+async fn assert_sink_buffered_deliveries(
+    sink: &mut ExternalActor<TopicActorProtocol>,
+    expected_count: usize,
+) {
+    for slot in 0..expected_count {
+        let buffered = within(sink.receive()).await.expect("buffered event");
+        let is_delivered = matches!(
+            buffered.message,
+            TopicActorCommand::TopicEvent(event)
+                if matches!(*event, TopicEffectEvent::Delivered(_))
+        );
+        assert!(
+            is_delivered,
+            "forwarded delivery must have occupied sink slot {slot}"
+        );
+    }
 }
 
 async fn saturate_sink_and_unsubscribe(
@@ -1910,38 +1935,55 @@ async fn saturate_sink_and_unsubscribe(
     t: &TopicName,
     sub_id: TopicSubscriptionId,
 ) {
-    // Saturate the 2-slot `sink` mailbox and PROVE it is blocked on backpressure
-    // before issuing `UnsubscribeTopicEffect`, verifying forwarder does not deadlock.
-    for fill in 0..8_u64 {
-        send_cmd(
-            &pub_actor.cmd,
-            &pub_actor.recipient,
-            TopicActorCommand::Publish {
-                topic: t.clone(),
-                payload: Arc::from(format!(r#"{{"id":{fill},"label":"fill"}}"#).into_bytes()),
-            },
-        )
-        .await;
-        let _receipt = next_report(&mut pub_actor.reports).await;
+    // Saturate the 2-slot `sink` mailbox exclusively with forwarded deliveries
+    // and PROVE it is full before issuing `UnsubscribeTopicEffect`, verifying
+    // the forwarder does not deadlock on a full recipient mailbox.
+    let mut next_fill = 0_u64;
+    for _ in 0..8 {
+        publish_fill(pub_actor, t, next_fill).await;
+        next_fill += 1;
     }
     let sink_recipient = sub.sink.recipient();
-    let probe_blocked = within(async {
+    // Maintain the invariant that 0 probe messages remain in `sub.sink` before
+    // every `try_send`. `TrySendError::Full` then proves all 2 mailbox slots
+    // hold real forwarded deliveries rather than probe messages.
+    within(async {
         loop {
-            let attempt = timeout(
-                Duration::from_millis(40),
-                sub.cmd
-                    .send(&sink_recipient, TopicActorCommand::Unsubscribe(sub_id)),
-            )
-            .await;
-            if attempt.is_err() {
-                return true;
+            match sub
+                .cmd
+                .try_send(&sink_recipient, TopicActorCommand::Unsubscribe(sub_id))
+            {
+                Err(TrySendError::Full(_)) => return,
+                Err(TrySendError::Closed(_)) => panic!("sink mailbox closed unexpectedly"),
+                Ok(()) => {
+                    loop {
+                        let drained = sub.sink.receive().await.expect("sink open");
+                        match drained.message {
+                            TopicActorCommand::Unsubscribe(id) if id == sub_id => break,
+                            TopicActorCommand::TopicEvent(event)
+                                if matches!(*event, TopicEffectEvent::Delivered(_)) =>
+                            {
+                                publish_fill(pub_actor, t, next_fill).await;
+                                next_fill += 1;
+                            }
+                            other => panic!("unexpected message while draining probe: {other:?}"),
+                        }
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
             }
         }
     })
     .await;
+    // Allow the forwarder to advance onto the blocked `send_from` for the next
+    // queued delivery while `sink` stays full and unconsumed.
+    sleep(Duration::from_millis(20)).await;
+    let still_full = sub
+        .cmd
+        .try_send(&sink_recipient, TopicActorCommand::Unsubscribe(sub_id));
     assert!(
-        probe_blocked,
-        "sink mailbox must reach full-backpressure boundary"
+        matches!(still_full, Err(TrySendError::Full(_))),
+        "sink mailbox must remain at full-backpressure boundary"
     );
 
     send_cmd(
@@ -1956,7 +1998,7 @@ async fn saturate_sink_and_unsubscribe(
         TopicActorReport::UnsubscribeCompleted(TopicUnsubscribeReceipt { subscription_id })
             if subscription_id == sub_id
     ));
-    assert_sink_buffered_delivery(&mut sub.sink).await;
+    assert_sink_buffered_deliveries(&mut sub.sink, 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2000,7 +2042,19 @@ async fn pure_behavior_ephemeral_capability_service_and_full_mailbox_unsubscribe
         TopicActorReport::SubscribeCompleted(r) => r.subscription_id,
         other => panic!("expected SubscribeCompleted, got {other:?}"),
     };
-    sleep(Duration::from_millis(120)).await;
+    let match_probe = within(
+        pair.publisher_app
+            .topic_publisher::<TopicOwner, OrderEvent, _>(
+                t.clone(),
+                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("match-probe")),
+            ),
+    )
+    .await
+    .expect("match probe publisher opens");
+    expect_matched(&match_probe).await;
+    within(match_probe.close())
+        .await
+        .expect("match probe closes");
 
     send_cmd(
         &pub_actor.cmd,
