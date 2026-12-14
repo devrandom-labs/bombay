@@ -2118,6 +2118,103 @@ async fn sub_millisecond_ack_timeout_rounds_up_to_one_millisecond() {
 }
 
 #[tokio::test]
+async fn stale_epoch_fence_preserves_newer_epoch_awaiting_ack_on_shared_relay() {
+    let origin = origin_scope(b"order-shared-epoch-fence");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(2)));
+    let intent = durable_intent(&origin, 0, PublicationAck::RecipientCommitted);
+    store.insert_ready(intent.clone(), epoch(2));
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::TransportAccepted,
+    ));
+    let config = OutboxRelayConfig::standard()
+        .with_ack_timeout(Duration::from_secs(60))
+        .expect("non-zero ack timeout");
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+
+    // Authoritative epoch 2 places token 0 into AwaitingAck.
+    let initial = relay
+        .drain_origin(&origin, epoch(2), OutboxTime::from_unix_millis(1_000))
+        .await
+        .expect("epoch 2 enters awaiting ack");
+    assert_eq!(initial.awaiting, 1);
+
+    // Overlapping stale epoch 1 pre-batch fence must NOT erase epoch 2's live AwaitingAck.
+    let pre_fenced = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_050))
+        .await
+        .expect("stale epoch 1 pre-batch fenced");
+    assert_eq!(pre_fenced.fenced, 1);
+    assert_eq!(pre_fenced.fenced_by, Some(Some(epoch(2))));
+
+    // Epoch 2 still sees token 0 protected in AwaitingAck before ack_timeout.
+    let still_protected = relay
+        .drain_origin(&origin, epoch(2), OutboxTime::from_unix_millis(1_100))
+        .await
+        .expect("epoch 2 awaiting ack survives stale fence");
+    assert_eq!(still_protected.awaiting, 1);
+    assert_eq!(still_protected.retried, 0);
+    assert_eq!(transport.publish_calls(), 1);
+}
+
+#[tokio::test]
+async fn confirm_publication_missing_and_mismatched_stamp_report_superseded() {
+    let origin = origin_scope(b"order-confirm-superseded");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::TransportAccepted,
+    ));
+    let relay = OutboxRelay::standard(Arc::clone(&store), Arc::clone(&transport));
+
+    // Missing record reports superseded == 1.
+    let missing_stamp = OwnedOutboxStamp::new(token_for(&origin, 99), epoch(1), 1);
+    let missing = relay
+        .confirm_publication(
+            &missing_stamp,
+            PublicationOutcome::Confirmed(PublicationConfirmation::RecipientCommitted),
+            epoch(1),
+            OutboxTime::from_unix_millis(100),
+        )
+        .await
+        .expect("missing record returns superseded");
+    assert_eq!(missing.superseded, 1);
+    assert_eq!(missing.published, 0);
+
+    // Mismatched revision reports superseded == 1 without mutating the record.
+    let intent = durable_intent(&origin, 0, PublicationAck::RecipientCommitted);
+    store.insert_ready(intent.clone(), epoch(1));
+    let first = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(200))
+        .await
+        .expect("enters awaiting ack at revision 1");
+    assert_eq!(first.awaiting, 1);
+
+    let stale_stamp = OwnedOutboxStamp::new(intent.token().clone(), epoch(1), 99);
+    let mismatched = relay
+        .confirm_publication(
+            &stale_stamp,
+            PublicationOutcome::Confirmed(PublicationConfirmation::RecipientCommitted),
+            epoch(1),
+            OutboxTime::from_unix_millis(210),
+        )
+        .await
+        .expect("mismatched stamp returns superseded");
+    assert_eq!(mismatched.superseded, 1);
+    assert_eq!(mismatched.published, 0);
+    assert_eq!(
+        store
+            .record(intent.token())
+            .expect("record unchanged")
+            .head()
+            .progress(),
+        OutboxProgress::Publishing(PriorPublication::NoUnresolvedAttempt)
+    );
+}
+
+#[tokio::test]
 async fn defect_inversion_premature_published_on_transport_accepted_violates_out04() {
     let origin = origin_scope(b"order-invert-ack");
     let store = Arc::new(SimOutboxStore::new());
