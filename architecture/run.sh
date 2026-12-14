@@ -57,6 +57,8 @@
 # RUN_MAX_CHECKS_WAITS consecutive STEP later checks waits per card before parking; 0 = unbounded (2)
 # RUN_REVIEW    1 enables the weekly design review; 0 turns it off; the Nix lane has none (0)
 # HARNESS_MAX_ACTIVE_LANES max concurrent active lead sessions across lanes; 0 disables (2)
+# HARNESS_GLOBAL_STATE folder of the slots and the budget that every checkout on the host shares
+#               (~/.local/state/harness/global; HARNESS_STATE when only that is set)
 # RUN_SLOT_POLL seconds between multi-slot lock polls       (5)
 # RUN_NOTIFY    command that tells Joel one line; a macOS notification by default
 # The test also sets RUN_ITEMS, RUN_SYNC, RUN_QUICK, RUN_CLOCK, RUN_CLEAN,
@@ -141,10 +143,17 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-${HARNESS_CARGO_JOBS:-2}}
 export RUST_TEST_THREADS=${RUST_TEST_THREADS:-${HARNESS_RUST_TEST_THREADS:-2}}
 export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
 export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
-if [ "$lane" != turn ] && [ -z "${HARNESS_STATE:-}" ] && [ -f "$root/architecture/owner/where.sh" ]; then
-  harness_state_resolved=$(architecture="$root/architecture"; . "$root/architecture/owner/where.sh" 2>/dev/null && printf '%s' "$harness_state") || harness_state_resolved=""
-  if [ -n "$harness_state_resolved" ]; then HARNESS_STATE=$harness_state_resolved; fi
+# The active-lane slots and the budget are shared by every checkout on this
+# host (#862); owner/where.sh names both folders. Without it, a run given
+# HARNESS_STATE alone keeps them in that folder.
+if [ "$lane" != turn ] && { [ -z "${HARNESS_STATE:-}" ] || [ -z "${HARNESS_GLOBAL_STATE:-}" ]; } &&
+   [ -f "$root/architecture/owner/where.sh" ] &&
+   harness_resolved=$(architecture="$root/architecture"; . "$root/architecture/owner/where.sh" 2>/dev/null &&
+     printf '%s\n%s' "$harness_state" "$harness_global_state"); then
+  HARNESS_STATE=${HARNESS_STATE:-${harness_resolved%%$'\n'*}}
+  HARNESS_GLOBAL_STATE=${HARNESS_GLOBAL_STATE:-${harness_resolved#*$'\n'}}
 fi
+HARNESS_GLOBAL_STATE=${HARNESS_GLOBAL_STATE:-${HARNESS_STATE:-}}
 retry_wait=${RUN_RETRY_WAIT:-600} full_at=${RUN_FULL:-2}
 quick=${RUN_QUICK:-120} sync=${RUN_SYNC:-1} unit=${RUN_CLOCK:-60}
 turn=${RUN_TURN:-${XDG_CACHE_HOME:-$HOME/.cache}/${HARNESS_CACHE_NAME:-bombay}/turn.lock}
@@ -758,7 +767,7 @@ lead_provider() {
 
 try_lock_active_slot() {
   local slot=$1 rc=0
-  exec 7>> "$HARNESS_STATE/active-lane.$slot.control" 2>/dev/null || return 2
+  exec 7>> "$HARNESS_GLOBAL_STATE/active-lane.$slot.control" 2>/dev/null || return 2
   if [[ ${OSTYPE:-} == darwin* ]]; then
     /usr/bin/lockf -s -t 0 7 2>/dev/null || rc=$?
     if [ "$rc" = 0 ]; then
@@ -786,14 +795,14 @@ acquire_active_lane() {
   local slot rc waited=0
   [ "${active_lane_held:-0}" = 0 ] || return 0
   [ "${max_active_lanes:-0}" -gt 0 ] || return 0
-  [ -n "${HARNESS_STATE:-}" ] || return 0
-  (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
+  [ -n "${HARNESS_GLOBAL_STATE:-}" ] || return 0
+  (umask 077; mkdir -p -- "$HARNESS_GLOBAL_STATE") 2>/dev/null || return 0
   if [ "$max_active_lanes" = 1 ]; then
     rc=0
     try_lock_active_slot 1 || rc=$?
     [ "$rc" = 0 ] && return 0
     [ "$rc" = 2 ] && { say "active-lane lock unavailable; continuing unlocked"; return 0; }
-    exec 7>> "$HARNESS_STATE/active-lane.1.control" 2>/dev/null || return 0
+    exec 7>> "$HARNESS_GLOBAL_STATE/active-lane.1.control" 2>/dev/null || return 0
     active_lane_held=1 slot_waited=1
     say "waiting for the active-lane slot"
     echo "waiting for the active-lane slot" > "$status"

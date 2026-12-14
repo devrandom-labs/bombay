@@ -25,7 +25,7 @@ worktrees=$(cd -- "$worktrees" > /dev/null && pwd) || exit 1
 if [ -f "$here/project.env" ]; then . "$here/project.env"; fi
 # shellcheck source=architecture/read-retry.sh
 . "$here/read-retry.sh"
-repo=${HARNESS_REPO:-devrandom-labs/bombay}
+repo=${HARNESS_REPO:?measure: set HARNESS_REPO in architecture/project.env}
 main=${HARNESS_MAIN:-main}
 format_time() { # epoch, format, optional -u
   local epoch=$1 format=$2

@@ -46,6 +46,21 @@ _harness_default_state() (
 )
 harness_state=${HARNESS_STATE:-$(_harness_default_state)} || return 1
 harness_state=$(_harness_path "$harness_state") || return 1
+# The host's shared state: the active-lane slots and the provider budget, which
+# every checkout on this host shares (#862). A caller that sets HARNESS_STATE
+# alone to another folder than the default, as a test does, keeps it in that
+# folder, apart from the live host. A supervisor started before #862 exports
+# the default folder as HARNESS_STATE; it is a live run and shares the host's.
+# When the default folder cannot be named (no hash tool), HARNESS_STATE is not it.
+if [ -n "${HARNESS_GLOBAL_STATE:-}" ]; then
+  harness_global_state=$HARNESS_GLOBAL_STATE
+elif [ -n "${HARNESS_STATE:-}" ] &&
+     [ "$harness_state" != "$(_harness_path "$(_harness_default_state 2>/dev/null)" 2>/dev/null)" ]; then
+  harness_global_state=$harness_state
+else
+  harness_global_state=${XDG_STATE_HOME:-$HOME/.local/state}/harness/global
+fi
+harness_global_state=$(_harness_path "$harness_global_state") || return 1
 unset -f _harness_path
 unset -f _harness_default_state
 
