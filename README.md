@@ -251,6 +251,7 @@ describes them and how to run them.
 | [`axum`](examples/axum/src/main.rs) | `App::serve` | `axum` |
 | [`durable-entity`](examples/durable-entity/src/main.rs) | An `mnesis` aggregate over embedded Fjall, surviving `SIGKILL` | `durable` |
 | [`remote-counter`](examples/remote-counter/README.md) | Two processes over the mTLS mesh | `remote` |
+| [`remote-topic`](examples/remote-topic/README.md) | Verified pub/sub readings between two processes | `remote` |
 
 ## Cargo features
 

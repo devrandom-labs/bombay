@@ -13,6 +13,7 @@ Every example is a separate Cargo package that depends on `bombay-rs`. The
 | [`axum`](axum/src/main.rs) | `App::serve` | `axum` |
 | [`durable-entity`](durable-entity/src/main.rs) | `App::store` and an `#[mnesis::aggregate]` over `mnesis-fjall` | `durable` |
 | [`remote-counter`](remote-counter/README.md) | Two programs over a remote node | `remote` |
+| [`remote-topic`](remote-topic/README.md) | Verified readings published between two programs | `remote` |
 
 ## `counter`
 
@@ -119,6 +120,20 @@ registers `Counter::default().expose()` on an `App` joined with
 serves until standard input closes. `call` starts an `App` with its own
 identity and calls `app.remote::<Counter>(server).increment()`.
 
+## `remote-topic`
+
+The package builds one binary with two roles, `subscribe` and `publish`, and
+enables the `remote` feature. Its [README](remote-topic/README.md) documents
+the command line, the printed provenance and the exit codes.
+
+Both roles register a `TopicNode` method actor on an `App` joined with
+`.test_identity(..)`. `subscribe` opens
+`app.topic_subscriber::<TopicNode, Reading, _>(topic, TopicSubscriberConfig::standard())`
+and records every verified reading with its actor. `publish` opens
+`app.topic_publisher::<TopicNode, Reading, _>(topic, TopicPublisherConfig::ephemeral())`,
+waits for a matching subscriber and publishes numbered readings. Each handle
+lives no longer than its `TopicNode`.
+
 ## Running
 
 ```text
@@ -130,6 +145,7 @@ nix develop -c cargo run --locked -p bombay-example-actor-templates
 nix develop -c cargo run --locked -p bombay-example-axum
 nix develop -c cargo test --locked --manifest-path examples/durable-entity/Cargo.toml
 nix develop -c cargo test --locked -p bombay-example-remote-counter --test processes
+nix develop -c cargo test --locked -p bombay-example-remote-topic --test processes
 ```
 
 The `axum` command serves until `DELETE /admin/shutdown` is requested.
