@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.6.0...bombay-macros-v0.6.1) - 2026-12-14
+
+### Added
+
+- *(remote)* wire distributed query modes, milestones, fan-out reads, and grant-bound replies ([#476](https://github.com/devrandom-labs/bombay/pull/476)) ([#884](https://github.com/devrandom-labs/bombay/pull/884))
+
 ## [0.6.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.5.0...bombay-macros-v0.6.0) - 2026-12-13
 
 ### Added
