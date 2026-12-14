@@ -10,6 +10,7 @@ mod ingress;
 mod mesh;
 mod network;
 mod peer_discovery;
+mod query_execution;
 mod session;
 mod startup;
 
@@ -18,16 +19,20 @@ pub(crate) use forwarding::ForwardingMode;
 pub use forwarding::{DEFAULT_DISCOVERY_TIMEOUT, ForwardingConfig, ForwardingConfigError};
 pub use mesh::{
     CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, InboundCall, MeshCloseError,
-    MeshIdentity, MeshStartupError, RemoteCallError, RemoteCaller, RemoteRefusal,
-    RemoteUncertainty,
+    MeshIdentity, MeshStartupError, RemoteCallError, RemoteRefusal, RemoteUncertainty,
 };
 pub(crate) use mesh::{Exposure, Mesh, Responder};
 #[cfg(all(test, not(bombay_layer_check)))]
-pub(crate) use mesh::{Retaining, actor_key, retaining};
+pub(crate) use mesh::{Retaining, RouteCompleteness, actor_key, retaining};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 pub use peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use peer_discovery::DiscoveryPublication;
+pub(crate) use query_execution::OperationPolicy;
+pub use query_execution::{
+    FanOutCaller, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome, PeerReadFailure,
+    RemoteCaller,
+};
 pub(crate) use session::TransportSession;
 pub use startup::TransportStartupError;
 
@@ -64,3 +69,7 @@ mod key_cases;
 #[cfg(all(test, not(bombay_layer_check)))]
 #[path = "../../tests/remote_parity/mod.rs"]
 mod parity;
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../../tests/remote_query_sim/mod.rs"]
+mod query_sim;

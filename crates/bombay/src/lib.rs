@@ -80,7 +80,7 @@ mod remote_adapter;
 pub mod remote {
     pub use crate::application::{
         ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor,
-        RemoteRef,
+        RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
     };
     pub use crate::remote_adapter::{
         AcceptedMilestone, AcceptedReplyFrame, AdvertisedProtocol, AdvertisementEndpoint,
@@ -91,23 +91,24 @@ pub mod remote {
         CompatibilityRefusal, CompatibilityRequirement, ConnectionEndpoints, CredentialSource,
         DEFAULT_CALL_TIMEOUT, DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_DISCOVERY_TTL_MILLIS,
         DEFAULT_MESH_WIRE_LIMITS, DecodedReplyFrame, DeploymentId, DirectRoute, DiscoveryEpoch,
-        DuplicateResponderPolicy, EnvelopeError, ExpectedEpoch, FanOutCollector, FanOutDecision,
+        DuplicateResponderPolicy, EnvelopeError, ExpectedEpoch, FanOutCaller, FanOutCollector,
+        FanOutDecision, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome,
         FanOutTargetPolicy, ForwardingConfig, ForwardingConfigError, ForwardingHop,
         ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, HostingGrant,
         IdentityStartupError, InboundCall, IssuerAuthority, MeshCloseError, MeshIdentity,
         MeshStartupError, MilestoneMode, Network, NetworkLayout, NodeAdvertisement, NodeAid,
         OperationMutability, OperationPermission, OwnedResponderAuthority, OwnershipEpoch,
-        PeerFanOutOutcome, QueryCodecError, QueryCollectionError, QueryFinishError, QueryKind,
-        QueryLimits, QueryRefusal, QueryTargetPolicy, QueryWireDirective, QueryWireKind,
-        ReadConsolidation, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty,
-        ReplyCollector, ReplyConsolidationPolicy, ReplyMilestoneKind, ReplyObservation,
-        ResponderDenial, ResponderGrantAuthority, ResponderGrantRefusal, ResponderIdentity,
-        ResponderKey, ResponderReply, RouteCache, RouteCacheConfig, RouteResolution, RouteTime,
-        RouteUpdate, StreamTermination, TransportStartupError, VerifiedReplyFrame,
-        WireExpectedEpoch, WireQueryDirective, WireResponderGrant, WithdrawalUpdate,
-        decode_query_directive, decode_reply_frame, decode_responder_grant, discovery,
-        encode_query_directive, encode_responder_grant, json, key, query, request_binding,
-        verify_denial_responder_grant, verify_responder_grant,
+        PeerFanOutOutcome, PeerReadFailure, QueryCodecError, QueryCollectionError,
+        QueryFinishError, QueryKind, QueryLimits, QueryRefusal, QueryTargetPolicy,
+        QueryWireDirective, QueryWireKind, ReadConsolidation, RemoteCallError, RemoteCaller,
+        RemoteRefusal, RemoteUncertainty, ReplyCollector, ReplyConsolidationPolicy,
+        ReplyMilestoneKind, ReplyObservation, ResponderDenial, ResponderGrantAuthority,
+        ResponderGrantRefusal, ResponderIdentity, ResponderKey, ResponderReply, RouteCache,
+        RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate, StreamTermination,
+        TransportStartupError, VerifiedReplyFrame, WireExpectedEpoch, WireQueryDirective,
+        WireResponderGrant, WithdrawalUpdate, decode_query_directive, decode_reply_frame,
+        decode_responder_grant, discovery, encode_query_directive, encode_responder_grant, json,
+        key, query, request_binding, verify_denial_responder_grant, verify_responder_grant,
     };
 }
 mod retirement;

@@ -2,22 +2,25 @@
 
 use core::fmt::Write as _;
 use core::future::{Future, ready};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
 use crate::ports::identity::{
-    AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
+    ActorName, AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
     AuthorizationDenial, AuthorizationRefusal, DelegationChain, DelegationGrant, DelegationLimits,
     DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId, GrantParent,
-    GrantRefusal, IdentifierError, IdentityAssurance, InvalidEvidence, NodeAdvertisement, NodeAid,
-    PrincipalAid, ProofEvidence, ProofPurpose, ProofSubject, ProtectionInput, RequestBinding,
-    RouteCacheConfig, TenantId, VerificationContext, VerificationEpoch, VerificationFailure,
-    VerificationInput,
+    GrantRefusal, HostingGrant, IdentifierError, IdentityAssurance, InvalidEvidence,
+    IssuerAuthority, NodeAdvertisement, NodeAid, PrincipalAid, ProofEvidence, ProofPurpose,
+    ProofSubject, ProtectionInput, RequestBinding, RouteCacheConfig, TenantId, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput,
 };
-use crate::remote::{EnvelopeError, MeshIdentity, Network, discovery, request_binding};
+use crate::remote::{
+    EnvelopeError, ExpectedEpoch, MeshIdentity, Network, OwnedResponderAuthority, OwnershipEpoch,
+    QueryLimits, ResponderGrantRefusal, discovery, request_binding,
+};
 
 /// The grant every simulated request delegation names.
 const SIMULATED_GRANT: &str = "EHJvb3QtZ3JhbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -35,6 +38,29 @@ enum AdvertisementPolicy {
 struct RedirectEdge {
     from: NodeAid,
     to: NodeAid,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct ResponderGrantKey {
+    node: NodeAid,
+    actor: ActorName,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActorHostingState {
+    Epoch(OwnershipEpoch),
+    Revoked,
+}
+
+/// Simulated responder hosting grant and optional authoritative ownership epoch (`QUERY-06`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SimulatedResponderGrant {
+    /// Local hosting grant authorizing the target actor host.
+    pub hosting: HostingGrant,
+    /// Current controller authority state (active revision or revoked).
+    pub controller: IssuerAuthority,
+    /// Authoritative ownership epoch known to local placement/identity authority, if fenced.
+    pub authoritative_epoch: Option<OwnershipEpoch>,
 }
 
 /// A mesh identity whose proofs are keyed SHA-256 digests of one shared secret.
@@ -59,6 +85,10 @@ pub struct SimulatedMeshIdentity {
     advertisement_policy: AdvertisementPolicy,
     allowed_redirects: BTreeSet<RedirectEdge>,
     route_cache_config: RouteCacheConfig,
+    query_limits: QueryLimits,
+    hosting_epoch: Option<OwnershipEpoch>,
+    actor_hosting: BTreeMap<Box<str>, ActorHostingState>,
+    responder_grants: BTreeMap<ResponderGrantKey, SimulatedResponderGrant>,
 }
 
 /// Why a simulated proof was not issued or did not verify.
@@ -104,6 +134,10 @@ impl SimulatedMeshIdentity {
             advertisement_policy: AdvertisementPolicy::Permit,
             allowed_redirects: BTreeSet::new(),
             route_cache_config: RouteCacheConfig::standard(),
+            query_limits: QueryLimits::standard(),
+            hosting_epoch: None,
+            actor_hosting: BTreeMap::new(),
+            responder_grants: BTreeMap::new(),
         }
     }
 
@@ -153,6 +187,47 @@ impl SimulatedMeshIdentity {
     #[must_use]
     pub const fn with_route_cache_config(mut self, config: RouteCacheConfig) -> Self {
         self.route_cache_config = config;
+        self
+    }
+
+    /// Override the caller [`QueryLimits`] enforced by this node's mesh (`QUERY-04`).
+    #[must_use]
+    pub const fn with_query_limits(mut self, limits: QueryLimits) -> Self {
+        self.query_limits = limits;
+        self
+    }
+
+    /// Configure the node-level fallback hosting epoch for inbound calls (`QUERY-06`).
+    #[must_use]
+    pub const fn with_hosting_epoch(mut self, epoch: OwnershipEpoch) -> Self {
+        self.hosting_epoch = Some(epoch);
+        self
+    }
+
+    /// Configure an actor-scoped hosting epoch for `actor` (`QUERY-06`).
+    #[must_use]
+    pub fn with_actor_hosting_epoch(mut self, actor: &'static str, epoch: OwnershipEpoch) -> Self {
+        self.actor_hosting
+            .insert(Box::from(actor), ActorHostingState::Epoch(epoch));
+        self
+    }
+
+    /// Revoke local hosting authority for `actor` (`QUERY-06`).
+    #[must_use]
+    pub fn revoke_actor_hosting(mut self, actor: &'static str) -> Self {
+        self.actor_hosting
+            .insert(Box::from(actor), ActorHostingState::Revoked);
+        self
+    }
+
+    /// Register a caller-side [`SimulatedResponderGrant`] for verifying replies from `(node, actor)` (`QUERY-06`).
+    #[must_use]
+    pub fn with_responder_grant(mut self, grant: SimulatedResponderGrant) -> Self {
+        let key = ResponderGrantKey {
+            node: grant.hosting.target.placement.node.clone(),
+            actor: grant.hosting.target.actor.name.clone(),
+        };
+        self.responder_grants.insert(key, grant);
         self
     }
 
@@ -609,6 +684,51 @@ impl MeshIdentity for SimulatedMeshIdentity {
         } else {
             Err(AuthorizationRefusal::Hosting)
         }
+    }
+
+    fn query_limits(&self) -> QueryLimits {
+        self.query_limits
+    }
+
+    fn authorize_hosting(
+        &self,
+        binding: &RequestBinding,
+        expected_epoch: ExpectedEpoch,
+    ) -> Result<Option<OwnershipEpoch>, ResponderGrantRefusal> {
+        let hosting_epoch = match self.actor_hosting.get(binding.scope.actor.name.as_str()) {
+            Some(ActorHostingState::Revoked) => {
+                return Err(ResponderGrantRefusal::UnauthorizedHost);
+            }
+            Some(ActorHostingState::Epoch(epoch)) => Some(*epoch),
+            None => self.hosting_epoch.or_else(|| match self.discovery_epoch {
+                DiscoveryEpoch::Volatile => None,
+                DiscoveryEpoch::Fenced(value) => Some(OwnershipEpoch::new(value)),
+            }),
+        };
+        match (expected_epoch, hosting_epoch) {
+            (ExpectedEpoch::Any, current) => Ok(current),
+            (ExpectedEpoch::Exact(_) | ExpectedEpoch::AtLeast(_), None) => {
+                Err(ResponderGrantRefusal::MissingEpoch)
+            }
+            (expected, Some(current)) if expected.matches(current) => Ok(Some(current)),
+            (expected, Some(offered)) => {
+                Err(ResponderGrantRefusal::EpochMismatch { expected, offered })
+            }
+        }
+    }
+
+    fn responder_authority(&self, request: &RequestBinding) -> Option<OwnedResponderAuthority> {
+        let key = ResponderGrantKey {
+            node: request.target.node.clone(),
+            actor: request.scope.actor.name.clone(),
+        };
+        self.responder_grants
+            .get(&key)
+            .map(|grant| OwnedResponderAuthority {
+                hosting: grant.hosting.clone(),
+                controller: grant.controller,
+                authoritative_epoch: grant.authoritative_epoch,
+            })
     }
 }
 

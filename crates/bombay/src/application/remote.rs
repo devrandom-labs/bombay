@@ -20,8 +20,10 @@ use crate::domain::placement::Holder;
 use crate::entity::HostIdentity;
 use crate::ports::identity::{DeploymentMode, ForwardingSupport, NodeAid, OperationPermission};
 use crate::remote_adapter::{
-    CallOutput, Exposure, ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError,
-    MeshIdentity, MeshStartupError, RemoteCaller, Responder,
+    CallOutput, DuplicateResponderPolicy, ExpectedEpoch, Exposure, FanOutCaller, FanOutReadOptions,
+    ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError, MeshIdentity,
+    MeshStartupError, MilestoneMode, OperationMutability, OperationPolicy, ReadConsolidation,
+    RemoteCaller, RemoteRefusal, Responder,
 };
 use crate::terminal::ShutdownReport;
 
@@ -259,6 +261,16 @@ pub trait RemoteActor: RegisteredActor {
     /// `method` is not exposed by this actor.
     fn operation_permission(method: &str) -> Option<OperationPermission>;
 
+    /// Whether `method` is strictly read-only or mutating (`QUERY-01`).
+    ///
+    /// Defaults fail-closed to [`OperationMutability::Mutating`] for every declared
+    /// operation so manual [`RemoteActor`] implementations never accidentally expose
+    /// mutating operations as read-only.
+    #[must_use]
+    fn operation_mutability(method: &str) -> Option<OperationMutability> {
+        Self::operation_permission(method).map(|_permission| OperationMutability::Mutating)
+    }
+
     /// Run one verified call on the local actor and encode its output.
     fn dispatch(
         actor: &ActorRef<Self>,
@@ -269,6 +281,18 @@ pub trait RemoteActor: RegisteredActor {
     fn expose(self) -> Exposed<Self> {
         Exposed { registration: self }
     }
+}
+
+/// A [`RemoteActor`] projecting a compile-time read-only fan-out client (`QUERY-01`).
+///
+/// Implemented automatically by `#[bombay::actor(remote)]`.
+pub trait RemoteFanOutActor: RemoteActor {
+    /// Typed fan-out client containing only `ReadOnly` (`&self` + `Send`) methods.
+    type RemoteFanOutClient<Id: MeshIdentity>: From<FanOutCaller<Id>>
+        + Clone
+        + Send
+        + Sync
+        + 'static;
 }
 
 /// A registration whose actor peers can call; see [`RemoteActor::expose`].
@@ -323,6 +347,10 @@ impl<A: RemoteActor> Responder for Dispatcher<A> {
 
     fn required_permission(&self, method: &str) -> Option<OperationPermission> {
         A::operation_permission(method)
+    }
+
+    fn mutability(&self, method: &str) -> Option<OperationMutability> {
+        A::operation_mutability(method)
     }
 
     fn respond(
@@ -411,6 +439,37 @@ impl<A: RemoteActor, Id: MeshIdentity> RemoteRef<A, Id> {
     pub fn via(self, gateway: NodeAid) -> Self {
         Self::new(self.caller.via(gateway))
     }
+
+    /// Require the responder's authoritative ownership epoch to satisfy `epoch` (`QUERY-06`).
+    #[must_use]
+    pub fn with_expected_epoch(self, epoch: ExpectedEpoch) -> Self {
+        Self::new(self.caller.with_expected_epoch(epoch))
+    }
+
+    /// Configure duplicate responder handling for single-target commands (`QUERY-02`).
+    #[must_use]
+    pub fn with_duplicate_responder_policy(self, policy: DuplicateResponderPolicy) -> Self {
+        Self::new(self.caller.with_duplicate_responder_policy(policy))
+    }
+
+    /// Configure `Accepted -> Committed` milestone streaming for single-target commands (`QUERY-03`).
+    #[must_use]
+    pub fn with_milestones(self, mode: MilestoneMode) -> Self {
+        Self::new(self.caller.with_milestones(mode))
+    }
+
+    /// Configure Bombay-owned post-verification consolidation for `&self` reads (`QUERY-03`).
+    #[must_use]
+    pub fn with_read_consolidation(self, consolidation: ReadConsolidation) -> Self {
+        Self::new(self.caller.with_read_consolidation(consolidation))
+    }
+
+    /// Borrow the underlying [`RemoteCaller`] for explicit milestone commands
+    /// (`call_command_with_milestones`) or full read collection (`query_read`).
+    #[must_use]
+    pub const fn remote_caller(&self) -> &RemoteCaller<Id> {
+        &self.caller
+    }
 }
 
 impl<A: RemoteActor, Id: MeshIdentity> Deref for RemoteRef<A, Id> {
@@ -440,6 +499,124 @@ impl<A: RemoteActor, Id: MeshIdentity> fmt::Debug for RemoteRef<A, Id> {
     }
 }
 
+/// Live typed fan-out read handle across a validated bounded set of peer nodes (`QUERY-01..04`).
+///
+/// Dereferences to `A::RemoteFanOutClient<Id>`, which projects only `ReadOnly`
+/// (`&self` with `OperationPermission::Send`) methods. Mutating (`&mut self`) and
+/// lifecycle (`stop` / `administer`) methods do not exist on the fan-out client:
+///
+/// ```compile_fail,E0599
+/// use bombay::prelude::*;
+/// use bombay::remote::{NodeAid, RemoteFanOutRef};
+///
+/// #[derive(Default)]
+/// struct Counter { value: u64 }
+///
+/// #[bombay::actor(remote)]
+/// impl Counter {
+///     fn increment(&mut self, by: u64) -> u64 {
+///         self.value += by;
+///         self.value
+///     }
+///     const fn value(&self) -> u64 { self.value }
+/// }
+///
+/// async fn cannot_fan_out_mutating<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Counter, Id>) {
+///     let _ = fan_out.increment(1).await;
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use bombay::prelude::*;
+/// use bombay::remote::RemoteFanOutRef;
+///
+/// #[derive(Default)]
+/// struct Guarded { value: u64 }
+///
+/// #[bombay::actor(remote)]
+/// impl Guarded {
+///     #[bombay(permission = "stop")]
+///     const fn halt(&self) -> u64 { self.value }
+///     const fn value(&self) -> u64 { self.value }
+/// }
+///
+/// async fn cannot_fan_out_stop<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Guarded, Id>) {
+///     let _ = fan_out.halt().await;
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use bombay::prelude::*;
+/// use bombay::remote::RemoteFanOutRef;
+///
+/// #[derive(Default)]
+/// struct Admin { value: u64 }
+///
+/// #[bombay::actor(remote)]
+/// impl Admin {
+///     #[bombay(permission = "administer")]
+///     const fn inspect_admin(&self) -> u64 { self.value }
+///     const fn value(&self) -> u64 { self.value }
+/// }
+///
+/// async fn cannot_fan_out_administer<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Admin, Id>) {
+///     let _ = fan_out.inspect_admin().await;
+/// }
+/// ```
+pub struct RemoteFanOutRef<A: RemoteFanOutActor, Id: MeshIdentity> {
+    caller: FanOutCaller<Id>,
+    client: A::RemoteFanOutClient<Id>,
+}
+
+impl<A: RemoteFanOutActor, Id: MeshIdentity> RemoteFanOutRef<A, Id> {
+    fn new(caller: FanOutCaller<Id>) -> Self {
+        Self {
+            client: caller.clone().into(),
+            caller,
+        }
+    }
+
+    /// Apply explicit fan-out target, consolidation, responder bound, epoch, and timeout options.
+    #[must_use]
+    pub fn with_options(self, options: FanOutReadOptions) -> Self {
+        Self::new(self.caller.with_options(options))
+    }
+}
+
+impl<A: RemoteFanOutActor, Id: MeshIdentity> Deref for RemoteFanOutRef<A, Id> {
+    type Target = A::RemoteFanOutClient<Id>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl<A: RemoteFanOutActor, Id: MeshIdentity> Clone for RemoteFanOutRef<A, Id> {
+    fn clone(&self) -> Self {
+        Self {
+            caller: self.caller.clone(),
+            client: self.client.clone(),
+        }
+    }
+}
+
+impl<A: RemoteFanOutActor, Id: MeshIdentity> fmt::Debug for RemoteFanOutRef<A, Id> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RemoteFanOutRef")
+            .field("actor", &core::any::type_name::<A>())
+            .field("caller", &self.caller)
+            .finish_non_exhaustive()
+    }
+}
+
+fn actor_operation_policy<A: RemoteActor>(method: &str) -> Option<OperationPolicy> {
+    Some(OperationPolicy {
+        permission: A::operation_permission(method)?,
+        mutability: A::operation_mutability(method)?,
+    })
+}
+
 #[allow(
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
@@ -458,6 +635,28 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Sto
             RemoteCaller::new(Arc::clone(Identity::mesh(&self.mesh)), peer, A::PROTOCOL)
                 .with_schema_version(A::SCHEMA_VERSION),
         )
+    }
+
+    /// Build a bounded, compile-time read-only fan-out reference across `peers` (`QUERY-01..04`).
+    ///
+    /// # Errors
+    /// Returns [`RemoteRefusal::Query`] if `peers` is empty, contains duplicates, or exceeds
+    /// the local mesh's configured `QueryLimits::max_fan_out_responders`.
+    pub fn remote_fan_out<A: RemoteFanOutActor>(
+        &self,
+        peers: Vec<NodeAid>,
+    ) -> Result<RemoteFanOutRef<A, <Identity as Meshed>::Id>, RemoteRefusal>
+    where
+        Identity: Meshed,
+    {
+        let caller = FanOutCaller::new(
+            Arc::clone(Identity::mesh(&self.mesh)),
+            peers,
+            A::PROTOCOL,
+            A::SCHEMA_VERSION,
+            actor_operation_policy::<A>,
+        )?;
+        Ok(RemoteFanOutRef::new(caller))
     }
 }
 

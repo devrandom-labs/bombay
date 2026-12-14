@@ -6,16 +6,23 @@
 //! encoded bytes; this module never re-encodes received text.
 
 use core::str::FromStr;
+use std::sync::Arc;
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::domain::wire::json;
+use crate::domain::wire::query::{
+    AcceptedReplyFrame, CommittedFraming, CommittedReplyFrame, DecodedReplyFrame, QueryCodecError,
+    QueryWireDirective, ReplyMilestoneKind, ResponderIdentity, WireQueryDirective,
+    decode_reply_frame as decode_domain_reply_frame,
+};
 use crate::ports::identity::{
-    ActorHost, ActorName, CallerSession, DeploymentId, ForwardingHop, ForwardingLimits,
-    ForwardingProvenance, ForwardingRefusal, IdentifierError, IdentityNameError, NodeAid,
-    Operation, OperationName, OperationPermission, PrincipalAid, ProtocolName, RequestBinding,
-    RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
+    ActorHost, ActorName, CallerSession, DeploymentId, DiscoveryEpoch, ForwardingHop,
+    ForwardingLimits, ForwardingProvenance, ForwardingRefusal, IdentifierError, IdentityNameError,
+    NodeAid, Operation, OperationName, OperationPermission, PrincipalAid, ProtocolName,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
 };
 
 /// The only envelope version this build encodes and accepts.
@@ -24,6 +31,8 @@ const WIRE_VERSION: u64 = 1;
 const FORWARD_ATTESTATION_DOMAIN: &[u8] = b"bombay/forward/v1\0";
 /// Wire version byte for the Hop 2 `(origin_proof, gateway_proof)` attachment frame.
 const FORWARDED_PROOFS_VERSION: u8 = 1;
+/// Wire version byte for the 4-slice authenticated gateway discovery bundle.
+const GATEWAY_DISCOVERY_BUNDLE_VERSION: u8 = 1;
 
 /// Why protected bytes are not a well-formed Bombay call envelope.
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +72,9 @@ pub enum EnvelopeError {
     /// The forwarded proof frame is malformed.
     #[error("the forwarded proof frame is malformed")]
     ProofFrame,
+    /// The envelope's query directive or reply framing failed validation.
+    #[error("the envelope query framing was refused")]
+    Query(#[source] QueryCodecError),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -107,20 +119,49 @@ struct WireBinding {
 #[serde(deny_unknown_fields)]
 struct CallRequest<Arguments> {
     bombay: WireBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query: Option<WireQueryDirective>,
     arguments: Arguments,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reply<Output> {
+struct CallRequestHead {
     bombay: WireBinding,
-    output: Output,
+    #[serde(default)]
+    query: Option<WireQueryDirective>,
+    #[serde(rename = "arguments")]
+    _arguments: IgnoredAny,
 }
 
-/// One decoded call: its claimed binding and its still-untyped arguments.
+/// One decoded call: its claimed binding, validated query directive, and still-untyped arguments.
 pub(crate) struct DecodedRequest {
     pub(crate) binding: RequestBinding,
+    pub(crate) directive: QueryWireDirective,
     pub(crate) arguments: Value,
+}
+
+/// Header-only decoded call metadata without allocating a `serde_json::Value` for `arguments`.
+pub(crate) struct RequestHead {
+    pub(crate) binding: RequestBinding,
+    pub(crate) directive: QueryWireDirective,
+}
+
+/// Two-step decoded reply frame bound to the expected [`RequestBinding`].
+pub(crate) enum DecodedReply<Output> {
+    Accepted {
+        responder: ResponderIdentity,
+    },
+    Committed {
+        responder: ResponderIdentity,
+        output: Output,
+    },
+}
+
+/// Header-only decoded reply metadata without allocating a `serde_json::Value` for `output`.
+pub(crate) struct ReplyHead {
+    pub(crate) milestone: ReplyMilestoneKind,
+    pub(crate) responder: ResponderIdentity,
 }
 
 impl From<&RequestBinding> for WireBinding {
@@ -239,23 +280,71 @@ impl TryFrom<WireBinding> for RequestBinding {
     }
 }
 
-/// Encode one call's binding and arguments as the bytes a provider protects.
-pub(crate) fn encode_request(
+fn map_query_codec_error(cause: QueryCodecError) -> EnvelopeError {
+    match cause {
+        QueryCodecError::Malformed(serde_error) => EnvelopeError::Malformed(serde_error),
+        other => EnvelopeError::Query(other),
+    }
+}
+
+fn decode_directive(raw: Option<WireQueryDirective>) -> Result<QueryWireDirective, EnvelopeError> {
+    match raw {
+        None => Ok(QueryWireDirective::default_command()),
+        Some(wire) => QueryWireDirective::try_from(wire).map_err(map_query_codec_error),
+    }
+}
+
+/// Encode one call's binding, optional query directive, and arguments as the bytes a provider protects.
+///
+/// Omits `"query"` when `directive == QueryWireDirective::default_command()` so the default
+/// command wire vector remains bit-for-bit identical.
+pub(crate) fn encode_request_with_directive(
     binding: &RequestBinding,
+    directive: QueryWireDirective,
     arguments: &impl Serialize,
 ) -> Result<Vec<u8>, serde_json::Error> {
+    let query = (directive != QueryWireDirective::default_command())
+        .then(|| WireQueryDirective::from(directive));
     serde_json::to_vec(&CallRequest {
         bombay: WireBinding::from(binding),
+        query,
         arguments,
     })
 }
 
+/// Encode one call's binding and arguments with the default command directive.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "retained for default command encoding in whitebox and parity suites"
+    )
+)]
+pub(crate) fn encode_request(
+    binding: &RequestBinding,
+    arguments: &impl Serialize,
+) -> Result<Vec<u8>, serde_json::Error> {
+    encode_request_with_directive(binding, QueryWireDirective::default_command(), arguments)
+}
+
 pub(crate) fn decode_request(protected: &[u8]) -> Result<DecodedRequest, EnvelopeError> {
     let request: CallRequest<Value> = serde_json::from_slice(protected)?;
+    let binding = RequestBinding::try_from(request.bombay)?;
+    let directive = decode_directive(request.query)?;
     Ok(DecodedRequest {
-        binding: request.bombay.try_into()?,
+        binding,
+        directive,
         arguments: request.arguments,
     })
+}
+
+/// Decode one call's binding and query directive without allocating a `serde_json::Value`
+/// for `arguments`, while still enforcing `deny_unknown_fields` and required `arguments`.
+pub(crate) fn decode_request_head(protected: &[u8]) -> Result<RequestHead, EnvelopeError> {
+    let request: CallRequestHead = serde_json::from_slice(protected)?;
+    let binding = RequestBinding::try_from(request.bombay)?;
+    let directive = decode_directive(request.query)?;
+    Ok(RequestHead { binding, directive })
 }
 
 /// The binding a protected call envelope claims, for a provider to verify.
@@ -264,32 +353,121 @@ pub(crate) fn decode_request(protected: &[u8]) -> Result<DecodedRequest, Envelop
 /// receiving node checks the provider's verified claims against it.
 ///
 /// # Errors
-/// Returns the JSON, version, identifier or name refusal.
+/// Returns the JSON, version, identifier, query directive, or name refusal.
 pub fn request_binding(protected: &[u8]) -> Result<RequestBinding, EnvelopeError> {
-    decode_request(protected).map(|request| request.binding)
+    decode_request_head(protected).map(|head| head.binding)
 }
 
-/// Encode one method's output as the reply bytes a provider protects.
+/// Encode an authenticated `Accepted` milestone reply frame (carrying no `output` field).
+pub(crate) fn encode_accepted_reply(
+    binding: &RequestBinding,
+    responder: &ResponderIdentity,
+) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&AcceptedReplyFrame::new(
+        WireBinding::from(binding),
+        responder,
+    ))
+}
+
+/// Encode a `Committed` (or unframed legacy) terminal reply bound to `responder`.
+pub(crate) fn encode_committed_reply(
+    binding: &RequestBinding,
+    responder: &ResponderIdentity,
+    framing: CommittedFraming,
+    output: &Value,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let wire_binding = WireBinding::from(binding);
+    let frame = match framing {
+        CommittedFraming::Legacy => CommittedReplyFrame::legacy(wire_binding, output),
+        CommittedFraming::Explicit => CommittedReplyFrame::framed(wire_binding, responder, output),
+    };
+    serde_json::to_vec(&frame)
+}
+
+/// Encode one method's output as an unframed legacy reply.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "retained for unframed reply encoding in whitebox and parity suites"
+    )
+)]
 pub(crate) fn encode_reply(
     binding: &RequestBinding,
     output: &Value,
 ) -> Result<Vec<u8>, serde_json::Error> {
-    serde_json::to_vec(&Reply {
-        bombay: WireBinding::from(binding),
+    serde_json::to_vec(&CommittedReplyFrame::legacy(
+        WireBinding::from(binding),
         output,
-    })
+    ))
 }
 
-/// Decode a verified reply to exactly `expected`.
+/// Decode a verified `Accepted` or `Committed` reply frame bound to `expected`.
+pub(crate) fn decode_reply_frame<Output: DeserializeOwned>(
+    protected: &[u8],
+    expected: &RequestBinding,
+) -> Result<DecodedReply<Output>, EnvelopeError> {
+    let decoded = decode_domain_reply_frame::<WireBinding, Output>(protected)
+        .map_err(map_query_codec_error)?;
+    match decoded {
+        DecodedReplyFrame::Accepted { bombay, responder } => {
+            if &RequestBinding::try_from(bombay)? != expected {
+                return Err(EnvelopeError::Binding);
+            }
+            Ok(DecodedReply::Accepted { responder })
+        }
+        DecodedReplyFrame::Committed {
+            bombay,
+            responder,
+            output,
+            ..
+        } => {
+            if &RequestBinding::try_from(bombay)? != expected {
+                return Err(EnvelopeError::Binding);
+            }
+            let responder = responder.unwrap_or_else(|| ResponderIdentity {
+                host: expected.target.clone(),
+                epoch: None,
+            });
+            Ok(DecodedReply::Committed { responder, output })
+        }
+    }
+}
+
+/// Decode a verified reply's milestone and responder identity without allocating a
+/// `serde_json::Value` for `output`.
+pub(crate) fn peek_reply_head(
+    protected: &[u8],
+    expected: &RequestBinding,
+) -> Result<ReplyHead, EnvelopeError> {
+    match decode_reply_frame::<IgnoredAny>(protected, expected)? {
+        DecodedReply::Accepted { responder } => Ok(ReplyHead {
+            milestone: ReplyMilestoneKind::Accepted,
+            responder,
+        }),
+        DecodedReply::Committed { responder, .. } => Ok(ReplyHead {
+            milestone: ReplyMilestoneKind::Committed,
+            responder,
+        }),
+    }
+}
+
+/// Decode a verified terminal reply to exactly `expected`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "retained for terminal reply decoding in parity suites"
+    )
+)]
 pub(crate) fn decode_reply<Output: DeserializeOwned>(
     protected: &[u8],
     expected: &RequestBinding,
 ) -> Result<Output, EnvelopeError> {
-    let reply: Reply<Output> = serde_json::from_slice(protected)?;
-    if &RequestBinding::try_from(reply.bombay)? != expected {
-        return Err(EnvelopeError::Binding);
+    match decode_reply_frame::<Output>(protected, expected)? {
+        DecodedReply::Committed { output, .. } => Ok(output),
+        DecodedReply::Accepted { .. } => Err(EnvelopeError::Binding),
     }
-    Ok(reply.output)
 }
 
 /// Borrowed `(origin, gateway)` proofs decoded from a Hop 2 query attachment.
@@ -390,9 +568,92 @@ pub(crate) fn decode_forwarded_proofs(
     Ok(ForwardedProofs { origin, gateway })
 }
 
-/// Atomic discovery reply returning both gateway and target runtimes in one round trip.
+/// Atomic discovery reply returning gateway runtime, target runtime, and target epoch in one round trip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DiscoveredForwardRoute {
     pub(crate) gateway_runtime: RuntimeSessionId,
     pub(crate) target_runtime: RuntimeSessionId,
+    pub(crate) target_epoch: DiscoveryEpoch,
+}
+
+/// Signed discovery payload and proof pair shared across pull replies, push
+/// publications, and gateway discovery bundles.
+#[derive(Clone, Debug)]
+pub(crate) struct SignedDiscovery {
+    pub(crate) protected: Arc<[u8]>,
+    pub(crate) proof: Arc<[u8]>,
+}
+
+/// Borrowed 4-slice authenticated gateway discovery bundle:
+/// `[1u8, u32_be(gw_adv.len), gw_adv, u32_be(gw_proof.len), gw_proof, u32_be(tgt_adv.len), tgt_adv, u32_be(tgt_proof.len), tgt_proof]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GatewayDiscoveryBundle<'a> {
+    pub(crate) gateway_protected: &'a [u8],
+    pub(crate) gateway_proof: &'a [u8],
+    pub(crate) target_protected: &'a [u8],
+    pub(crate) target_proof: &'a [u8],
+}
+
+/// Pre-copy byte bound for one 4-slice framed [`GatewayDiscoveryBundle`].
+#[must_use]
+pub(crate) const fn max_gateway_discovery_bundle_bytes(limits: &json::Limits) -> usize {
+    17_usize.saturating_add(
+        2_usize.saturating_mul(
+            limits
+                .input_bytes
+                .get()
+                .saturating_add(limits.proof_bytes.get()),
+        ),
+    )
+}
+
+/// Encode two signed advertisements (`gateway`, `target`) into one framed bundle.
+pub(crate) fn encode_gateway_discovery_bundle(
+    gateway: &SignedDiscovery,
+    target: &SignedDiscovery,
+) -> Result<Vec<u8>, EnvelopeError> {
+    let gw_adv_len = frame_length(&gateway.protected)?;
+    let gw_proof_len = frame_length(&gateway.proof)?;
+    let tgt_adv_len = frame_length(&target.protected)?;
+    let tgt_proof_len = frame_length(&target.proof)?;
+    let capacity = 17_usize
+        .checked_add(gateway.protected.len())
+        .and_then(|total| total.checked_add(gateway.proof.len()))
+        .and_then(|total| total.checked_add(target.protected.len()))
+        .and_then(|total| total.checked_add(target.proof.len()))
+        .ok_or(EnvelopeError::ProofFrame)?;
+    let mut out = Vec::with_capacity(capacity);
+    out.push(GATEWAY_DISCOVERY_BUNDLE_VERSION);
+    out.extend_from_slice(&gw_adv_len.to_be_bytes());
+    out.extend_from_slice(&gateway.protected);
+    out.extend_from_slice(&gw_proof_len.to_be_bytes());
+    out.extend_from_slice(&gateway.proof);
+    out.extend_from_slice(&tgt_adv_len.to_be_bytes());
+    out.extend_from_slice(&target.protected);
+    out.extend_from_slice(&tgt_proof_len.to_be_bytes());
+    out.extend_from_slice(&target.proof);
+    Ok(out)
+}
+
+/// Decode a framed [`GatewayDiscoveryBundle`] without copying its four slices.
+pub(crate) fn decode_gateway_discovery_bundle(
+    bytes: &[u8],
+) -> Result<GatewayDiscoveryBundle<'_>, EnvelopeError> {
+    let (version, mut cursor) = bytes.split_at_checked(1).ok_or(EnvelopeError::ProofFrame)?;
+    if version != [GATEWAY_DISCOVERY_BUNDLE_VERSION] {
+        return Err(EnvelopeError::ProofFrame);
+    }
+    let gateway_protected = take_framed_slice(&mut cursor)?;
+    let gateway_proof = take_framed_slice(&mut cursor)?;
+    let target_protected = take_framed_slice(&mut cursor)?;
+    let target_proof = take_framed_slice(&mut cursor)?;
+    if !cursor.is_empty() {
+        return Err(EnvelopeError::ProofFrame);
+    }
+    Ok(GatewayDiscoveryBundle {
+        gateway_protected,
+        gateway_proof,
+        target_protected,
+        target_proof,
+    })
 }

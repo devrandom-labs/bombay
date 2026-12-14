@@ -22,7 +22,8 @@ use crate::application::identity::AppIdentity;
 use crate::ports::identity::{DeploymentId, DeploymentMode, ForwardingSupport, NodeAid};
 use crate::remote::{MeshCloseError, Network};
 use crate::remote_adapter::{
-    DiscoveryPublication, Exposure, ForwardingMode, Mesh, Retaining, actor_key, retaining,
+    DiscoveryPublication, Exposure, ForwardingMode, Mesh, Retaining, RouteCompleteness, actor_key,
+    retaining,
 };
 use crate::testing::SimulatedMeshIdentity;
 
@@ -55,7 +56,9 @@ async fn make_panicking_exposure(
     joined_tasks: &Arc<AtomicUsize>,
 ) -> Exposure {
     let key = actor_key(deployment, node, suffix).unwrap();
-    let Retaining { queryable, .. } = retaining(&mesh.session, key).await.unwrap();
+    let Retaining { queryable, .. } = retaining(&mesh.session, key, RouteCompleteness::Incomplete)
+        .await
+        .unwrap();
     let (stop_tx, stop_rx) = oneshot::channel();
     let joined = Arc::clone(joined_tasks);
     let serving = tokio::spawn(async move {
