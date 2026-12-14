@@ -18,7 +18,7 @@ use super::{AppIdentity, Custody, Registrations, RunningApp};
 use crate::domain::auth::ProtocolName;
 use crate::durable::mnesis_port::{IdOf, Mnesis};
 use crate::durable::placement::Assignments;
-use crate::durable::{ConfiguredStore, EntityRef, EventCodec, Hosted, Namespace};
+use crate::durable::{ConfiguredStore, EntityRef, EventCodec, Hosted, MnesisOutbox, Namespace};
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, Entities, EntityCapacity, EntityId, InstalledEntityFamily};
 use crate::terminal::RetiredFamily;
@@ -305,5 +305,20 @@ where
             EntityId::new(id.into()),
             self.custody.host().allocations.clone(),
         )
+    }
+
+    /// Obtain a [`MnesisOutbox`] bound to aggregate `A`'s exact store and stream addressing.
+    #[must_use]
+    pub fn outbox_for<A, Index>(&self) -> MnesisOutbox<Backend>
+    where
+        A: Hosted,
+        Backend: PolicyInbox + 'static,
+        Codec: EventCodec<A>,
+        Authority: Assignments<IdOf<A>>,
+        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+    {
+        let family =
+            <Actors as SelectAggregate<A, Backend, Codec, Authority, Index>>::family(&self.actors);
+        family.port.outbox()
     }
 }

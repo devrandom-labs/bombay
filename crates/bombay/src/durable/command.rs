@@ -1,13 +1,20 @@
 //! Prepare a durable command and retain its state update until storage confirms it.
 
 use mnesis::{Aggregate, AggregateRoot, DomainEvent, EventOf, Events, KernelError, Version};
+use mnesis_store::bytes::Bytes;
 use mnesis_store::envelope::EnvelopeError;
 use mnesis_store::inbox::{CommandOutcome, CommandReceipt};
 use mnesis_store::{
     Encode, Payload, PendingBatch, PendingEnvelope, SchemaVersion, pending_envelope,
 };
 
-use super::{Accepted, CommandOffer, ConfirmedAnswer, Decide, Receipts, folded};
+use crate::ports::outbox::OwnedStreamScope;
+
+use super::outbox::{self, OutboxMetadataError};
+use super::{
+    Accepted, CommandIdentity, CommandOffer, ConfirmedAnswer, Decide, HostingEpoch, Receipts,
+    folded,
+};
 
 pub(crate) mod record;
 
@@ -28,6 +35,14 @@ pub enum PrepareError<EventError> {
     Envelope(#[source] EnvelopeError),
     #[error("unable to prepare the command record")]
     Record(#[source] record::EncodeFailure),
+    #[error("outbox draft count exceeds u32 ordinal bounds")]
+    TooManyOutboxIntents,
+    #[error("emitting outbox intents requires the aggregate command to append at least one event")]
+    OutboxRequiresEvents,
+    #[error("unable to encode outbox intent metadata")]
+    OutboxMetadata(#[source] OutboxMetadataError),
+    #[error("outbox drafts require an ordinary command offer with outbox context")]
+    OutboxContextMissing,
 }
 
 /// The nonempty events of one decided change.
@@ -87,29 +102,75 @@ pub(super) struct PreparedWrite<'attempt> {
     pub(super) result: Option<&'attempt CommandOutcome>,
 }
 
-pub(super) fn prepare<'attempt, A, Codec>(
-    root: &'attempt mut AggregateRoot<A>,
-    codec: &Codec,
-    offer: &'attempt CommandOffer,
-    command: Box<dyn Decide<A>>,
-    receipts: Receipts,
-) -> Result<Preparation<'attempt, A>, Failure<Codec, A>>
+/// Origin scope and committed epoch supplied when preparing a command with outbox drafts.
+pub(super) struct OutboxPrepareContext<'attempt> {
+    pub(super) origin_scope: &'attempt OwnedStreamScope,
+    pub(super) epoch: HostingEpoch,
+}
+
+/// Cohesive inputs for [`prepare`] keeping the function arity compact.
+pub(super) struct PrepareInput<'attempt, A: Aggregate, Codec> {
+    pub(super) root: &'attempt mut AggregateRoot<A>,
+    pub(super) codec: &'attempt Codec,
+    pub(super) offer: &'attempt CommandOffer,
+    pub(super) command: Box<dyn Decide<A>>,
+    pub(super) receipts: Receipts,
+    pub(super) outbox: Option<OutboxPrepareContext<'attempt>>,
+}
+
+pub(super) fn prepare<A, Codec>(
+    input: PrepareInput<'_, A, Codec>,
+) -> Result<Preparation<'_, A>, Failure<Codec, A>>
 where
     A: Aggregate<State: Clone>,
     Codec: Encode<EventOf<A>>,
 {
+    let PrepareInput {
+        root,
+        codec,
+        offer,
+        command,
+        receipts,
+        outbox,
+    } = input;
     let prior = root.state().map_err(PrepareError::Kernel)?;
     let decided = match command.decide(prior) {
         Ok(decided) => decided,
         Err(rejection) => return Ok(Err(rejection)),
     };
-    let (accepted, change) = match decided {
-        Some(events) => {
-            let state = folded::<A>(prior, events.iter());
-            let change = encode_change::<A, Codec>(codec, root, events)?;
-            (Accepted::Changed(state), Some(change))
+    let (accepted, change) = if let Some(events) = decided {
+        let outbox_metadata = match (offer.identity(), offer.outbox_drafts(), outbox) {
+            (CommandIdentity::Ordinary(ordinary), Some(drafts), Some(context))
+                if !drafts.is_empty() =>
+            {
+                if u32::try_from(drafts.len()).is_err() {
+                    return Err(PrepareError::TooManyOutboxIntents);
+                }
+                let meta = outbox::encode_outbox_intents_metadata(
+                    context.origin_scope,
+                    ordinary.get(),
+                    context.epoch,
+                    drafts,
+                )
+                .map_err(PrepareError::OutboxMetadata)?;
+                Some(meta.into_bytes())
+            }
+            (CommandIdentity::Ordinary(_), Some(drafts), None) if !drafts.is_empty() => {
+                return Err(PrepareError::OutboxContextMissing);
+            }
+            (CommandIdentity::OutboxDelivery { .. }, Some(drafts), _) if !drafts.is_empty() => {
+                return Err(PrepareError::OutboxContextMissing);
+            }
+            (CommandIdentity::Ordinary(_) | CommandIdentity::OutboxDelivery { .. }, _, _) => None,
+        };
+        let state = folded::<A>(prior, events.iter());
+        let change = encode_change::<A, Codec>(codec, root, events, outbox_metadata)?;
+        (Accepted::Changed(state), Some(change))
+    } else {
+        if offer.has_outbox_drafts() {
+            return Err(PrepareError::OutboxRequiresEvents);
         }
-        None => (Accepted::NoOp(prior.clone()), None),
+        (Accepted::NoOp(prior.clone()), None)
     };
     let result = match receipts {
         Receipts::Record => Some(
@@ -134,6 +195,7 @@ fn encode_change<A: Aggregate, Codec: Encode<EventOf<A>>>(
     codec: &Codec,
     root: &AggregateRoot<A>,
     events: DecidedEvents<EventOf<A>>,
+    outbox_metadata: Option<Bytes>,
 ) -> Result<EventBatch<EventOf<A>>, Failure<Codec, A>> {
     let overflow = || PrepareError::Kernel(KernelError::VersionOverflow);
     root.state().map_err(PrepareError::Kernel)?;
@@ -145,11 +207,26 @@ fn encode_change<A: Aggregate, Codec: Encode<EventOf<A>>>(
     let versions: Vec<Version> = Version::run(start, count).ok_or_else(overflow)?.collect();
     let (&first_version, rest_versions) = versions.split_first().ok_or_else(overflow)?;
     let version = versions.last().copied().ok_or_else(overflow)?;
-    let first = encode_event::<A, Codec>(codec, &events.first, first_version)?;
+    let (first_meta, last_rest_meta) = if events.rest.is_empty() {
+        (outbox_metadata, None)
+    } else {
+        (None, outbox_metadata)
+    };
+    let first = encode_event::<A, Codec>(codec, &events.first, first_version, first_meta)?;
+    let last_rest_index = events.rest.len().saturating_sub(1);
+    let mut last_rest_meta = last_rest_meta;
     let rest = rest_versions
         .iter()
         .zip(&events.rest)
-        .map(|(version, event)| encode_event::<A, Codec>(codec, event, *version))
+        .enumerate()
+        .map(|(index, (version, event))| {
+            let meta = if index == last_rest_index {
+                last_rest_meta.take()
+            } else {
+                None
+            };
+            encode_event::<A, Codec>(codec, event, *version, meta)
+        })
         .collect::<Result<_, _>>()?;
     Ok(EventBatch {
         events,
@@ -163,16 +240,20 @@ fn encode_event<A: Aggregate, Codec: Encode<EventOf<A>>>(
     codec: &Codec,
     event: &EventOf<A>,
     version: Version,
+    metadata: Option<Bytes>,
 ) -> Result<PendingEnvelope, Failure<Codec, A>> {
     let bytes = codec.encode(event).map_err(PrepareError::Event)?;
     let payload =
         Payload::from_bytes(bytes).map_err(|cause| PrepareError::Envelope(cause.into()))?;
-    pending_envelope(version)
+    let builder = pending_envelope(version)
         .event(event)
         .payload(payload.into_bytes())
-        .schema_version(SchemaVersion::INITIAL)
-        .build()
-        .map_err(PrepareError::Envelope)
+        .schema_version(SchemaVersion::INITIAL);
+    let builder = match metadata {
+        Some(meta) => builder.metadata(meta),
+        None => builder,
+    };
+    builder.build().map_err(PrepareError::Envelope)
 }
 
 impl<'attempt, A: Aggregate> Prepared<'attempt, A> {

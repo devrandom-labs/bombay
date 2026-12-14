@@ -5,7 +5,6 @@ use core::fmt;
 use core::num::NonZeroU64;
 
 use mnesis::{Handle, Version};
-use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::{AppendError, JsonCodec, RawEventStore};
 
@@ -17,12 +16,13 @@ use crate::entity::{
 };
 use crate::interface::{ExternalActorError, call_target};
 use crate::local::reply::{ApplicationCallRefusal, CallError};
+use crate::ports::outbox::{OutboxDraft, OwnedDeliveryToken, OwnedStreamScope};
 
 use super::mnesis_port::{IdOf, Mnesis, ResolutionOf};
 use super::placement::Assignments;
 use super::{
     Accepted, AdvanceError, CommandGeneration, CommandOffer, Decision, DurableRequest, EventCodec,
-    Hosted, IssueError, OrdinaryCommandId, PolicyError, Resolution, Typed,
+    Hosted, HostingEpoch, IssueError, OrdinaryCommandId, PolicyError, Resolution, Typed,
 };
 
 /// The first command generation a pristine stream opens.
@@ -48,6 +48,21 @@ where
     port: Mnesis<Backend, A, Codec, Authority>,
     id: EntityId<IdOf<A>>,
     allocations: ApplicationAddresses,
+}
+
+/// Borrowed inbound outbox delivery envelope for recipient transactional deduplication (`OUT-05`).
+#[must_use]
+#[derive(Clone, Copy, Debug)]
+pub struct OutboxDelivery<'a> {
+    /// Immutable delivery token emitted by the origin command.
+    pub token: &'a OwnedDeliveryToken,
+    /// Canonical payload bytes carried by the outbox intent.
+    pub payload: &'a [u8],
+}
+
+enum SubmittedIdentity {
+    Ordinary(OrdinaryCommandId),
+    OutboxDelivery(Box<OwnedDeliveryToken>),
 }
 
 /// The result of a command carrying a caller-chosen identity.
@@ -112,11 +127,23 @@ where
     ///
     /// Resolve with [`EntityRef::recover`]: pass `command` and `&[]` when the
     /// call came from [`EntityRef::handle`], or the canonical payload passed
-    /// to [`EntityRef::handle_with_id`].
+    /// to [`EntityRef::handle_with_id`]. When the call came from
+    /// [`EntityRef::handle_with_outbox`] or [`EntityRef::handle_with_id_and_outbox`],
+    /// resolve with [`EntityRef::recover_with_outbox`].
     #[error("command `{command:?}` may or may not have committed")]
     Uncertain {
         /// The identity under which the write was submitted.
         command: OrdinaryCommandId,
+        /// Why the outcome could not be observed.
+        cause: Uncertainty<Backend::Error>,
+    },
+    /// An inbound outbox delivery write was submitted and its outcome is unknown.
+    ///
+    /// Resolve with [`EntityRef::recover_outbox_delivery`].
+    #[error("outbox delivery `{token:?}` may or may not have committed")]
+    UncertainDelivery {
+        /// The delivery token under which the recipient write was submitted.
+        token: Box<OwnedDeliveryToken>,
         /// Why the outcome could not be observed.
         cause: Uncertainty<Backend::Error>,
     },
@@ -163,6 +190,11 @@ where
                 .field("command", command)
                 .field("cause", cause)
                 .finish(),
+            Self::UncertainDelivery { token, cause } => formatter
+                .debug_struct("UncertainDelivery")
+                .field("token", token)
+                .field("cause", cause)
+                .finish(),
             Self::ReceiptMismatch { accepted, mismatch } => formatter
                 .debug_struct("ReceiptMismatch")
                 .field("accepted", &accepted.kind())
@@ -178,8 +210,10 @@ where
                     Resolution::Committed { .. } => "Committed",
                     Resolution::Rejected(_) => "Rejected",
                     Resolution::Current(_) => "Current",
+                    Resolution::HostingEpoch(_) => "HostingEpoch",
                     Resolution::Recovered(_) => "Recovered",
                     Resolution::Missing => "Missing",
+                    Resolution::Advance(_) => "Advance",
                     Resolution::Retention(_) => "Retention",
                     Resolution::Unreadable(_) => "Unreadable",
                     Resolution::Read(_) => "Read",
@@ -250,6 +284,35 @@ where
         }
     }
 
+    /// Run one command and atomically persist `drafts` as outbox intents on the same stream
+    /// commit (`OUT-01`).
+    ///
+    /// Passing an empty `drafts` slice behaves identically to [`handle`](Self::handle).
+    /// `drafts` is borrowed so the caller retains it intact for [`recover_with_outbox`](Self::recover_with_outbox)
+    /// if the commit returns [`EntityError::Uncertain`].
+    ///
+    /// # Errors
+    /// As [`handle`](Self::handle), plus [`PrepareError::OutboxRequiresEvents`](super::PrepareError::OutboxRequiresEvents)
+    /// if the aggregate accepts a `NoOp` while `drafts` is non-empty.
+    pub async fn handle_with_outbox<Cmd, const EXTRA: usize>(
+        &self,
+        command: Cmd,
+        drafts: &[OutboxDraft],
+    ) -> Result<Decision<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    where
+        A: Handle<Cmd, EXTRA>,
+        Cmd: Send + 'static,
+    {
+        let id = self.issue_command_id().await?;
+        match self
+            .handle_with_id_and_outbox::<Cmd, EXTRA>(id, &[], command, drafts)
+            .await?
+        {
+            Handled::Decided(decision) => Ok(decision),
+            Handled::Recorded(recorded) => Err(EntityError::Duplicate(recorded)),
+        }
+    }
+
     /// Run one command under a caller-chosen identity.
     ///
     /// `payload` is the command's canonical bytes: a retry with the same
@@ -268,11 +331,38 @@ where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
     {
+        self.handle_with_id_and_outbox::<Cmd, EXTRA>(command_id, payload, command, &[])
+            .await
+    }
+
+    /// Run one command under a caller-chosen identity and atomically persist `drafts` as
+    /// outbox intents (`OUT-01`).
+    ///
+    /// When `drafts` is empty, this produces the exact same receipt and fingerprint as
+    /// [`handle_with_id`](Self::handle_with_id). When `drafts` is non-empty, the command
+    /// identity is domain-separated over `(payload, drafts)` so retrying with altered
+    /// `drafts` is refused as `ConflictingPayload`.
+    ///
+    /// # Errors
+    /// As [`handle_with_outbox`](Self::handle_with_outbox).
+    pub async fn handle_with_id_and_outbox<Cmd, const EXTRA: usize>(
+        &self,
+        command_id: OrdinaryCommandId,
+        payload: &[u8],
+        command: Cmd,
+        drafts: &[OutboxDraft],
+    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    where
+        A: Handle<Cmd, EXTRA>,
+        Cmd: Send + 'static,
+    {
+        let offer = CommandOffer::with_outbox(command_id, payload, drafts);
         let request = DurableRequest::Execute {
-            offer: CommandOffer::new(command_id, Bytes::copy_from_slice(payload)),
+            offer,
             command: Box::new(Typed::<Cmd, EXTRA>(command)),
         };
-        match self.request(request, Some(command_id)).await? {
+        let submitted = SubmittedIdentity::Ordinary(command_id);
+        match self.request(request, Some(submitted)).await? {
             Resolution::Committed {
                 answer,
                 receipt_check: Ok(()),
@@ -289,7 +379,10 @@ where
                 accepted: answer.accepted,
                 version: answer.receipt.version,
             })),
-            other => Err(Self::stopped(other, Some(command_id))),
+            other => Err(Self::stopped(
+                other,
+                Some(SubmittedIdentity::Ordinary(command_id)),
+            )),
         }
     }
 
@@ -305,13 +398,114 @@ where
         command_id: OrdinaryCommandId,
         payload: &[u8],
     ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
-        let offer = CommandOffer::new(command_id, Bytes::copy_from_slice(payload));
+        self.recover_with_outbox(command_id, payload, &[]).await
+    }
+
+    /// Read back the recorded answer of an earlier command submitted with `drafts`,
+    /// without running it (`OUT-01`).
+    ///
+    /// # Errors
+    /// Returns the exact refusal or store evidence.
+    pub async fn recover_with_outbox(
+        &self,
+        command_id: OrdinaryCommandId,
+        payload: &[u8],
+        drafts: &[OutboxDraft],
+    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
+        let offer = CommandOffer::with_outbox(command_id, payload, drafts);
         match self.request(DurableRequest::Recover(offer), None).await? {
             Resolution::Recovered(answer) => Ok(Some(Recorded {
                 accepted: answer.accepted,
                 version: answer.receipt.version,
             })),
             Resolution::Missing => Ok(None),
+            other => Err(Self::stopped(other, None)),
+        }
+    }
+
+    /// Execute an inbound outbox delivery inside this Entity's single-writer actor,
+    /// deduplicating transactionally by `delivery.token` in the recipient's `PolicyInbox` (`OUT-05`).
+    ///
+    /// # Errors
+    /// Returns [`EntityError::UncertainDelivery`] carrying `delivery.token` when the
+    /// recipient write was submitted and its outcome is unknown, and the exact refusal otherwise.
+    pub async fn deliver_outbox<Cmd, const EXTRA: usize>(
+        &self,
+        delivery: OutboxDelivery<'_>,
+        command: Cmd,
+    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    where
+        A: Handle<Cmd, EXTRA>,
+        Cmd: Send + 'static,
+    {
+        let token = delivery.token.clone();
+        let offer = CommandOffer::outbox_delivery(token.clone(), delivery.payload);
+        let request = DurableRequest::Execute {
+            offer,
+            command: Box::new(Typed::<Cmd, EXTRA>(command)),
+        };
+        let submitted = SubmittedIdentity::OutboxDelivery(Box::new(token.clone()));
+        match self.request(request, Some(submitted)).await? {
+            Resolution::Committed {
+                answer,
+                receipt_check: Ok(()),
+            } => Ok(Handled::Decided(answer.accepted.into_decision())),
+            Resolution::Committed {
+                answer,
+                receipt_check: Err(mismatch),
+            } => Err(EntityError::ReceiptMismatch {
+                accepted: answer.accepted,
+                mismatch,
+            }),
+            Resolution::Rejected(rejection) => Ok(Handled::Decided(Decision::Rejected(rejection))),
+            Resolution::Recovered(answer) => Ok(Handled::Recorded(Recorded {
+                accepted: answer.accepted,
+                version: answer.receipt.version,
+            })),
+            other => Err(Self::stopped(
+                other,
+                Some(SubmittedIdentity::OutboxDelivery(Box::new(token))),
+            )),
+        }
+    }
+
+    /// Read back the recorded answer of an earlier inbound outbox delivery without running it (`OUT-05`).
+    ///
+    /// Never mutates a pristine recipient stream.
+    ///
+    /// # Errors
+    /// Returns the exact refusal or store evidence.
+    pub async fn recover_outbox_delivery(
+        &self,
+        delivery: OutboxDelivery<'_>,
+    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
+        let offer = CommandOffer::outbox_delivery(delivery.token.clone(), delivery.payload);
+        match self.request(DurableRequest::Recover(offer), None).await? {
+            Resolution::Recovered(answer) => Ok(Some(Recorded {
+                accepted: answer.accepted,
+                version: answer.receipt.version,
+            })),
+            Resolution::Missing => Ok(None),
+            other => Err(Self::stopped(other, None)),
+        }
+    }
+
+    /// Derive the exact [`OwnedStreamScope`] matching this Entity's native `StreamKey`
+    /// for use with [`MnesisOutbox`](super::MnesisOutbox) and `OutboxRelay`.
+    pub fn outbox_scope(&self) -> OwnedStreamScope {
+        self.port.outbox_scope(&self.id)
+    }
+
+    /// Return the [`HostingEpoch`] currently held by this Entity's active writer, or `None`
+    /// if cold or passivated. Never writes and never acquires a new epoch.
+    ///
+    /// # Errors
+    /// Returns the directory/actor call refusal if the Entity cannot be queried.
+    pub async fn hosting_epoch(
+        &self,
+    ) -> Result<Option<HostingEpoch>, Failed<Backend, A, Codec, Authority>> {
+        match self.request(DurableRequest::HostingEpoch, None).await? {
+            Resolution::HostingEpoch(epoch) => Ok(epoch),
             other => Err(Self::stopped(other, None)),
         }
     }
@@ -381,13 +575,22 @@ where
 
     fn stopped(
         resolution: ResolutionOf<Backend, A, Codec, Authority>,
-        command: Option<OrdinaryCommandId>,
+        command: Option<SubmittedIdentity>,
     ) -> Failed<Backend, A, Codec, Authority> {
         match (resolution, command) {
-            (Resolution::Uncertain(cause), Some(command)) => EntityError::Uncertain {
-                command,
-                cause: Uncertainty::Store(cause),
-            },
+            (Resolution::Uncertain(cause), Some(SubmittedIdentity::Ordinary(command))) => {
+                EntityError::Uncertain {
+                    command,
+                    cause: Uncertainty::Store(cause),
+                }
+            }
+            (Resolution::Uncertain(cause), Some(SubmittedIdentity::OutboxDelivery(token))) => {
+                EntityError::UncertainDelivery {
+                    token,
+                    cause: Uncertainty::Store(cause),
+                }
+            }
+            (Resolution::Advance(cause), _) => EntityError::Advance(cause),
             (other, _) => EntityError::Store(Box::new(other)),
         }
     }
@@ -395,7 +598,7 @@ where
     async fn request(
         &self,
         request: DurableRequest<A>,
-        command: Option<OrdinaryCommandId>,
+        command: Option<SubmittedIdentity>,
     ) -> Result<ResolutionOf<Backend, A, Codec, Authority>, Failed<Backend, A, Codec, Authority>>
     {
         let answer = call_target(&self.allocations, &self.slot, |reply| {
@@ -409,8 +612,12 @@ where
                 Err(EntityError::Interrupted(cause))
             }
             Ok(Answer::Interrupted(Interruption::Uncertain(cause))) => Err(match command {
-                Some(command) => EntityError::Uncertain {
+                Some(SubmittedIdentity::Ordinary(command)) => EntityError::Uncertain {
                     command,
+                    cause: Uncertainty::Interrupted(cause),
+                },
+                Some(SubmittedIdentity::OutboxDelivery(token)) => EntityError::UncertainDelivery {
+                    token,
                     cause: Uncertainty::Interrupted(cause),
                 },
                 None => EntityError::Interrupted(cause),

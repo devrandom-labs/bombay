@@ -249,7 +249,7 @@ impl OwnedOutboxRoute {
         )
     }
 
-    const fn supports(&self, progress: OutboxProgress) -> bool {
+    pub(crate) const fn supports(&self, progress: OutboxProgress) -> bool {
         match progress {
             OutboxProgress::Published(confirmation) => self.accepts(confirmation),
             OutboxProgress::Reconciling => self.reconciles(),
