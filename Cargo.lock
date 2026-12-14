@@ -391,6 +391,7 @@ name = "bombay-domain-wire"
 version = "0.0.0"
 dependencies = [
  "bombay-domain-auth",
+ "bombay-domain-durable",
  "json-event-parser",
  "proptest",
  "serde",

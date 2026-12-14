@@ -7,7 +7,7 @@ use super::{
 };
 
 /// A controller's grant to one exact actor host within a deployment.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostingGrant {
     pub deployment: DeploymentId,
     pub target: HostedActor,
@@ -94,7 +94,7 @@ pub struct DelegationRoot {
 }
 
 /// Current authority for one principal.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IssuerAuthority {
     Active { revision: u64 },
     Revoked,

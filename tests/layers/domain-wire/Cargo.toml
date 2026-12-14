@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 bombay-domain-auth = { version = "0.0.0", path = "../domain-auth" }
+bombay-domain-durable = { version = "0.0.0", path = "../domain-durable" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 json-event-parser = { workspace = true }
