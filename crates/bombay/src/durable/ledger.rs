@@ -14,23 +14,47 @@ use sha2::{Digest, Sha256};
 use crate::domain::durable::{Horizon, HorizonError};
 
 use super::command::PreparedWrite;
-use super::{CommandGeneration, CommandId, CommandOffer, HostingEpoch, OrdinaryCommandId};
+use super::outbox::{outbox_delivery_command_id, outbox_delivery_command_key};
+use super::{
+    CommandGeneration, CommandId, CommandIdentity, CommandOffer, HostingEpoch, OrdinaryCommandId,
+};
 
 const POLICY_FORMAT: u8 = 1;
 const POLICY_SIZE: usize = 17;
+const ORDINARY_COMMAND_DOMAIN: &[u8] = b"bombay/durable/command/v1\0";
+const COMMAND_WITH_OUTBOX_DOMAIN: &[u8] = b"bombay/durable/command-with-outbox/v1\0";
 
 pub(crate) fn key(stream: &StreamKey, offer: &CommandOffer) -> CommandKey {
-    let id = command_id(offer.id());
-    let bytes = stream.as_bytes();
-    let mut digest = Sha256::new();
-    digest.update(b"bombay/durable/command/v1\0");
-    digest.update((bytes.len() as u64).to_be_bytes());
-    digest.update(bytes);
-    digest.update(id);
-    digest.update(offer.original());
-    CommandKey {
-        id,
-        fingerprint: digest.finalize().into(),
+    match offer.identity() {
+        CommandIdentity::Ordinary(ordinary) => {
+            let id = command_id(*ordinary);
+            let bytes = stream.as_bytes();
+            let domain = if offer.has_outbox_drafts() {
+                COMMAND_WITH_OUTBOX_DOMAIN
+            } else {
+                ORDINARY_COMMAND_DOMAIN
+            };
+            let mut digest = Sha256::new();
+            digest.update(domain);
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+            digest.update(id);
+            digest.update(offer.original());
+            CommandKey {
+                id,
+                fingerprint: digest.finalize().into(),
+            }
+        }
+        CommandIdentity::OutboxDelivery(token) => {
+            outbox_delivery_command_key(stream, token, offer.delivery_payload())
+        }
+    }
+}
+
+fn identity_bytes(identity: &CommandIdentity) -> [u8; 32] {
+    match identity {
+        CommandIdentity::Ordinary(ordinary) => command_id(*ordinary),
+        CommandIdentity::OutboxDelivery(token) => outbox_delivery_command_id(token),
     }
 }
 
@@ -362,7 +386,7 @@ pub(super) async fn submit<Backend: PolicyInbox>(
         revision,
         epoch,
     } = fence;
-    debug_assert_eq!(key.id, command_id(write.offer.id()));
+    debug_assert_eq!(key.id, identity_bytes(write.offer.identity()));
     let expected = write.expected;
     let guarded = GuardedWrite {
         key,

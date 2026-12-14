@@ -51,7 +51,7 @@ pub(crate) fn encode(
     // before it allocates. That end offset also bounds the outer Payload.
     let frame = wire::encode_frame(
         result.schema,
-        &EventType::from_static_str(TAG),
+        &EventType::from_static_str(offer.record_tag()),
         &result.payload,
         original.as_ref(),
     )
@@ -106,11 +106,13 @@ pub(in crate::durable) fn classify<Position>(
     match lookup {
         CommandLookup::Missing => RecordedLookup::Missing,
         CommandLookup::FingerprintMismatch => RecordedLookup::ConflictingPayload,
-        CommandLookup::Recorded(record) => match inspect(&record.outcome, offer.original()) {
-            Ok(Some(result)) => RecordedLookup::Matching(MatchingRecord { record, result }),
-            Ok(None) => RecordedLookup::ConflictingPayload,
-            Err(cause) => RecordedLookup::Unreadable(UnreadableRecord { record, cause }),
-        },
+        CommandLookup::Recorded(record) => {
+            match inspect_tagged(&record.outcome, offer.original(), offer.record_tag()) {
+                Ok(Some(result)) => RecordedLookup::Matching(MatchingRecord { record, result }),
+                Ok(None) => RecordedLookup::ConflictingPayload,
+                Err(cause) => RecordedLookup::Unreadable(UnreadableRecord { record, cause }),
+            }
+        }
     }
 }
 
@@ -145,16 +147,28 @@ impl<Position> MatchingRecord<Position> {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised by whitebox record inspection tests")
+)]
 pub(in crate::durable) fn inspect(
     outcome: &CommandOutcome,
     original: &[u8],
+) -> Result<Option<CommandOutcome>, MalformedRecord> {
+    inspect_tagged(outcome, original, TAG)
+}
+
+pub(in crate::durable) fn inspect_tagged(
+    outcome: &CommandOutcome,
+    original: &[u8],
+    expected_tag: &str,
 ) -> Result<Option<CommandOutcome>, MalformedRecord> {
     if outcome.schema != FORMAT {
         return Err(MalformedRecord::Format(outcome.schema));
     }
     let value = outcome.payload.as_slice();
     let frame = wire::decode_frame(value).map_err(MalformedRecord::Frame)?;
-    if &value[indices(frame.offsets.event_type)] != TAG.as_bytes() {
+    if &value[indices(frame.offsets.event_type)] != expected_tag.as_bytes() {
         return Err(MalformedRecord::Tag);
     }
     let recorded = match frame.offsets.metadata {

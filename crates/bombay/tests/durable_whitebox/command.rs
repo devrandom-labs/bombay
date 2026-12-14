@@ -27,8 +27,26 @@ use crate::durable::{
 
 use super::record::{self, MalformedRecord, RecordedLookup};
 use super::{
-    Failure, Preparation, PrepareError, Prepared, PreparedWrite, ReceiptMismatch, prepare,
+    Failure, Preparation, PrepareError, PrepareInput, Prepared, PreparedWrite, ReceiptMismatch,
+    prepare as prepare_input,
 };
+
+fn prepare<'attempt, Codec: Encode<Credit>>(
+    root: &'attempt mut AggregateRoot<Wallet>,
+    codec: &'attempt Codec,
+    offer: &'attempt CommandOffer,
+    command: Box<dyn Decide<Wallet>>,
+    receipts: Receipts,
+) -> Result<Preparation<'attempt, Wallet>, Failure<Codec, Wallet>> {
+    prepare_input(PrepareInput {
+        root,
+        codec,
+        offer,
+        command,
+        receipts,
+        outbox: None,
+    })
+}
 
 #[derive(Debug)]
 struct Credit(u8);

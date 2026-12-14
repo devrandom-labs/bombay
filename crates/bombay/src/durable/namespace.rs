@@ -1,0 +1,198 @@
+//! Deployment namespace and stream-key partitioning for hosted Mnesis aggregates.
+
+use core::convert::Infallible;
+use core::str;
+
+use mnesis_store::{Store, StreamKey};
+
+use crate::entity::EntityId;
+use crate::ports::identity::{
+    ActorName, DeploymentId, IdentityNameError, PrincipalAid, ProtocolName, ScopedActorId, TenantId,
+};
+
+use super::DurabilityMode;
+use super::placement::PlacementScope;
+
+/// Trusted deployment configuration shared by issuance, receipt lookup and the writer.
+/// Each family uses its own protocol name within the deployment, tenant and controller.
+/// The aggregate ID's `AsRef<[u8]>` must be its stable, injective canonical representation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Namespace {
+    deployment: DeploymentId,
+    tenant: TenantId,
+    family: ProtocolName,
+    controller: PrincipalAid,
+}
+
+impl Namespace {
+    #[must_use]
+    pub const fn new(
+        deployment: DeploymentId,
+        tenant: TenantId,
+        family: ProtocolName,
+        controller: PrincipalAid,
+    ) -> Self {
+        Self {
+            deployment,
+            tenant,
+            family,
+            controller,
+        }
+    }
+
+    /// Copy this namespace with `family` as its aggregate family name.
+    #[must_use]
+    pub fn with_family(&self, family: ProtocolName) -> Self {
+        Self {
+            deployment: self.deployment.clone(),
+            tenant: self.tenant.clone(),
+            family,
+            controller: self.controller.clone(),
+        }
+    }
+
+    /// Borrow the deployment identifier of this namespace.
+    #[must_use]
+    pub const fn deployment(&self) -> &DeploymentId {
+        &self.deployment
+    }
+
+    /// Borrow the aggregate family protocol name of this namespace.
+    #[must_use]
+    pub const fn family(&self) -> &ProtocolName {
+        &self.family
+    }
+
+    /// Select the native stream key used by this port, including for migrations and backups.
+    #[must_use]
+    pub fn stream<Id: AsRef<[u8]>>(&self, id: &EntityId<Id>) -> StreamKey {
+        self.stream_bytes(id.get().as_ref())
+    }
+
+    pub(crate) fn stream_bytes(&self, entity_id: &[u8]) -> StreamKey {
+        let controller = self.controller.to_qb64();
+        let mut key = b"bombay/durable/stream/v1\0".to_vec();
+        for component in [
+            self.deployment.as_str(),
+            self.tenant.as_str(),
+            self.family.as_str(),
+            &controller,
+        ] {
+            key.extend_from_slice(&(component.len() as u64).to_be_bytes());
+            key.extend_from_slice(component.as_bytes());
+        }
+        key.extend_from_slice(entity_id);
+        StreamKey::from_bytes(key)
+    }
+
+    /// Select the exact placement row for this family's entity.
+    ///
+    /// # Errors
+    /// Assigned IDs must be UTF-8 and fit the family's scoped actor name.
+    pub fn placement<Id: AsRef<[u8]>>(
+        &self,
+        id: &EntityId<Id>,
+    ) -> Result<PlacementScope, ScopeError> {
+        self.textual_placement(id)
+    }
+
+    pub(super) fn textual_placement<Id: AsRef<[u8]>, ProviderError>(
+        &self,
+        id: &EntityId<Id>,
+    ) -> Result<PlacementScope, ScopeError<ProviderError>> {
+        let id = str::from_utf8(id.get().as_ref()).map_err(ScopeError::Utf8)?;
+        let family = self.family.as_str();
+        let name = format!("{}:{family}:{id}", family.len());
+        let name = ActorName::try_from(name.into_boxed_str()).map_err(ScopeError::Actor)?;
+        Ok(PlacementScope {
+            deployment: self.deployment.clone(),
+            tenant: self.tenant.clone(),
+            actor: ScopedActorId {
+                controller: self.controller.clone(),
+                name,
+            },
+        })
+    }
+
+    pub(super) fn mapped<ProviderError>(
+        &self,
+        actor: ScopedActorId,
+    ) -> Result<PlacementScope, ScopeError<ProviderError>> {
+        if actor.controller != self.controller {
+            return Err(ScopeError::Controller {
+                expected: Box::new(self.controller.clone()),
+                observed: Box::new(actor.controller),
+            });
+        }
+        Ok(PlacementScope {
+            deployment: self.deployment.clone(),
+            tenant: self.tenant.clone(),
+            actor,
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScopeError<ProviderError = Infallible> {
+    #[error("the canonical ID is not a textual placement name")]
+    Utf8(#[source] str::Utf8Error),
+    #[error("the selected placement actor name is invalid")]
+    Actor(IdentityNameError),
+    #[error("the store has no configured placement scope")]
+    Unscoped,
+    #[error("the owner has no placement mapping for this ID")]
+    Unmapped,
+    #[error("the mapped actor belongs to another controller")]
+    Controller {
+        expected: Box<PrincipalAid>,
+        observed: Box<PrincipalAid>,
+    },
+    #[error("the placement owner refused to resolve the ID")]
+    PlacementMap(#[source] ProviderError),
+}
+
+/// How a configured assigned family selects its native stream key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssignedKeys {
+    /// The store is shared and uses the namespace's framed keys.
+    Shared,
+    /// Canonical IDs are existing injective keys in this scope's storage.
+    Existing,
+}
+
+/// The writer authority and stable key format of an assigned store.
+pub(crate) struct Assigned<Authority> {
+    pub(super) authority: Authority,
+    pub(super) keys: AssignedKeys,
+}
+
+impl<Authority> Assigned<Authority> {
+    /// Select the authority owner and stable native key format for this store.
+    pub(crate) const fn new(authority: Authority, keys: AssignedKeys) -> Self {
+        Self { authority, keys }
+    }
+}
+
+/// One configured event store, shared by every aggregate hosted on it.
+pub(crate) struct FamilyPort<Backend, Codec, Authority> {
+    pub(crate) store: Store<Backend>,
+    pub(crate) codec: Codec,
+    pub(crate) streams: Streams<Authority>,
+}
+
+/// How a configured store selects each Entity's native stream key.
+pub(crate) enum Streams<Authority> {
+    Dedicated,
+    Shared {
+        namespace: Namespace,
+        mode: DurabilityMode<Assigned<Authority>>,
+    },
+}
+
+/// How one hosted aggregate partitions keys inside its configured event store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StreamScope {
+    Dedicated,
+    DedicatedFamily(ProtocolName),
+    Namespaced(Namespace),
+}
