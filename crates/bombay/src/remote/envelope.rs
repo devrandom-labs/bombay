@@ -75,6 +75,9 @@ pub enum EnvelopeError {
     /// The envelope's query directive or reply framing failed validation.
     #[error("the envelope query framing was refused")]
     Query(#[source] QueryCodecError),
+    /// The operation permission is not valid for RPC call envelopes (e.g. topic pub/sub).
+    #[error("the operation permission is not supported for RPC call envelopes")]
+    UnsupportedPermission,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -164,9 +167,19 @@ pub(crate) struct ReplyHead {
     pub(crate) responder: ResponderIdentity,
 }
 
-impl From<&RequestBinding> for WireBinding {
-    fn from(binding: &RequestBinding) -> Self {
-        Self {
+impl TryFrom<&RequestBinding> for WireBinding {
+    type Error = EnvelopeError;
+
+    fn try_from(binding: &RequestBinding) -> Result<Self, Self::Error> {
+        let permission = match binding.scope.operation.permission {
+            OperationPermission::Send => Permission::Send,
+            OperationPermission::Stop => Permission::Stop,
+            OperationPermission::Administer => Permission::Administer,
+            OperationPermission::Publish | OperationPermission::Subscribe => {
+                return Err(EnvelopeError::UnsupportedPermission);
+            }
+        };
+        Ok(Self {
             version: WIRE_VERSION,
             deployment: binding.deployment.as_str().into(),
             caller: binding.caller.principal.to_qb64().into(),
@@ -176,11 +189,7 @@ impl From<&RequestBinding> for WireBinding {
             actor: binding.scope.actor.name.as_str().into(),
             protocol: binding.scope.protocol.as_str().into(),
             operation: binding.scope.operation.name.as_str().into(),
-            permission: match binding.scope.operation.permission {
-                OperationPermission::Send => Permission::Send,
-                OperationPermission::Stop => Permission::Stop,
-                OperationPermission::Administer => Permission::Administer,
-            },
+            permission,
             host: binding.target.node.to_qb64().into(),
             host_runtime: binding.target.runtime.as_str().into(),
             actor_generation: binding.target.generation,
@@ -197,7 +206,7 @@ impl From<&RequestBinding> for WireBinding {
                     })
                     .collect()
             }),
-        }
+        })
     }
 }
 
@@ -302,14 +311,14 @@ pub(crate) fn encode_request_with_directive(
     binding: &RequestBinding,
     directive: QueryWireDirective,
     arguments: &impl Serialize,
-) -> Result<Vec<u8>, serde_json::Error> {
+) -> Result<Vec<u8>, EnvelopeError> {
     let query = (directive != QueryWireDirective::default_command())
         .then(|| WireQueryDirective::from(directive));
-    serde_json::to_vec(&CallRequest {
-        bombay: WireBinding::from(binding),
+    Ok(serde_json::to_vec(&CallRequest {
+        bombay: WireBinding::try_from(binding)?,
         query,
         arguments,
-    })
+    })?)
 }
 
 /// Encode one call's binding and arguments with the default command directive.
@@ -323,7 +332,7 @@ pub(crate) fn encode_request_with_directive(
 pub(crate) fn encode_request(
     binding: &RequestBinding,
     arguments: &impl Serialize,
-) -> Result<Vec<u8>, serde_json::Error> {
+) -> Result<Vec<u8>, EnvelopeError> {
     encode_request_with_directive(binding, QueryWireDirective::default_command(), arguments)
 }
 
@@ -362,11 +371,11 @@ pub fn request_binding(protected: &[u8]) -> Result<RequestBinding, EnvelopeError
 pub(crate) fn encode_accepted_reply(
     binding: &RequestBinding,
     responder: &ResponderIdentity,
-) -> Result<Vec<u8>, serde_json::Error> {
-    serde_json::to_vec(&AcceptedReplyFrame::new(
-        WireBinding::from(binding),
+) -> Result<Vec<u8>, EnvelopeError> {
+    Ok(serde_json::to_vec(&AcceptedReplyFrame::new(
+        WireBinding::try_from(binding)?,
         responder,
-    ))
+    ))?)
 }
 
 /// Encode a `Committed` (or unframed legacy) terminal reply bound to `responder`.
@@ -375,13 +384,13 @@ pub(crate) fn encode_committed_reply(
     responder: &ResponderIdentity,
     framing: CommittedFraming,
     output: &Value,
-) -> Result<Vec<u8>, serde_json::Error> {
-    let wire_binding = WireBinding::from(binding);
+) -> Result<Vec<u8>, EnvelopeError> {
+    let wire_binding = WireBinding::try_from(binding)?;
     let frame = match framing {
         CommittedFraming::Legacy => CommittedReplyFrame::legacy(wire_binding, output),
         CommittedFraming::Explicit => CommittedReplyFrame::framed(wire_binding, responder, output),
     };
-    serde_json::to_vec(&frame)
+    Ok(serde_json::to_vec(&frame)?)
 }
 
 /// Encode one method's output as an unframed legacy reply.
@@ -395,11 +404,11 @@ pub(crate) fn encode_committed_reply(
 pub(crate) fn encode_reply(
     binding: &RequestBinding,
     output: &Value,
-) -> Result<Vec<u8>, serde_json::Error> {
-    serde_json::to_vec(&CommittedReplyFrame::legacy(
-        WireBinding::from(binding),
+) -> Result<Vec<u8>, EnvelopeError> {
+    Ok(serde_json::to_vec(&CommittedReplyFrame::legacy(
+        WireBinding::try_from(binding)?,
         output,
-    ))
+    ))?)
 }
 
 /// Decode a verified `Accepted` or `Committed` reply frame bound to `expected`.
@@ -656,4 +665,59 @@ pub(crate) fn decode_gateway_discovery_bundle(
         target_protected,
         target_proof,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CALLER_AID: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const HOST_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn sample_binding(permission: OperationPermission) -> RequestBinding {
+        let host: NodeAid = HOST_AID.parse().expect("valid host AID");
+        RequestBinding {
+            caller: CallerSession {
+                principal: CALLER_AID.parse().expect("valid caller AID"),
+                runtime: RuntimeSessionId::try_from(Box::from("caller-rt")).expect("valid"),
+            },
+            deployment: DeploymentId::try_from(Box::from("prod")).expect("valid"),
+            scope: RequestScope {
+                tenant: TenantId::default(),
+                actor: ScopedActorId {
+                    controller: PrincipalAid::from(host.clone()),
+                    name: ActorName::try_from(Box::from("Counter")).expect("valid"),
+                },
+                protocol: ProtocolName::try_from(Box::from("Counter")).expect("valid"),
+                operation: Operation {
+                    name: OperationName::try_from(Box::from("op")).expect("valid"),
+                    permission,
+                },
+            },
+            target: ActorHost {
+                node: host,
+                runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid"),
+                generation: 1,
+            },
+            sequence: 1,
+            grant_issuer: CALLER_AID.parse().expect("valid issuer AID"),
+            authority_revision: 1,
+            forwarding: None,
+        }
+    }
+
+    #[test]
+    fn rpc_envelope_rejects_topic_permissions_fail_closed() {
+        for permission in [OperationPermission::Publish, OperationPermission::Subscribe] {
+            let binding = sample_binding(permission);
+            assert!(matches!(
+                encode_request(&binding, &Value::Null),
+                Err(EnvelopeError::UnsupportedPermission)
+            ));
+            assert!(matches!(
+                encode_reply(&binding, &Value::Null),
+                Err(EnvelopeError::UnsupportedPermission)
+            ));
+        }
+    }
 }

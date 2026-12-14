@@ -19,7 +19,7 @@ pub use fan_out::{
     FanOutCaller, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome, PeerReadFailure,
 };
 
-use super::envelope::{self, DecodedReply};
+use super::envelope::{self, DecodedReply, EnvelopeError};
 use super::forwarding::gateway_forward_key;
 use super::key::QueryKey;
 use super::mesh::{
@@ -696,6 +696,14 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         if !self.mesh.assurance_matches() {
             return Err(RemoteCallError::Refused(RemoteRefusal::Assurance));
         }
+        if matches!(
+            permission,
+            OperationPermission::Publish | OperationPermission::Subscribe
+        ) {
+            return Err(RemoteCallError::Refused(RemoteRefusal::Envelope(
+                EnvelopeError::UnsupportedPermission,
+            )));
+        }
         // Fail-fast pre-permit: commands forbid fuzzy `AtLeast` epoch constraints (`QUERY-06`).
         let _command_epoch = self
             .expected_epoch
@@ -753,7 +761,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
     {
         let protected =
             envelope::encode_request_with_directive(&prepared.binding, directive, arguments)
-                .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Encode(cause)))?;
+                .map_err(map_envelope_encode_error)?;
         if protected.len() > self.mesh.limits_ref().input_bytes.get() {
             return Err(RemoteCallError::Refused(RemoteRefusal::WireLimits(
                 json::Error::InputBytes,
@@ -993,5 +1001,14 @@ impl<Id: MeshIdentity> fmt::Debug for RemoteCaller<Id> {
             debug.field("gateway", gateway);
         }
         debug.finish_non_exhaustive()
+    }
+}
+
+pub(super) fn map_envelope_encode_error<ProviderError>(
+    cause: EnvelopeError,
+) -> RemoteCallError<ProviderError> {
+    match cause {
+        EnvelopeError::Malformed(error) => RemoteCallError::Refused(RemoteRefusal::Encode(error)),
+        other => RemoteCallError::Refused(RemoteRefusal::Envelope(other)),
     }
 }

@@ -358,7 +358,8 @@ impl Provider {
                 expected.purpose()
             }
             VerificationContext::InboundAdvertisement { .. }
-            | VerificationContext::InboundWithdrawal { .. } => {
+            | VerificationContext::InboundWithdrawal { .. }
+            | VerificationContext::InboundTopicPublication { .. } => {
                 return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
             }
         };
@@ -373,7 +374,9 @@ impl Provider {
             ProofPurpose::Forward => ProofEvidence::Forward(request.clone()),
             ProofPurpose::Reply => ProofEvidence::Reply(request.clone()),
             ProofPurpose::Denial => ProofEvidence::Denial(request.clone()),
-            ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+            ProofPurpose::NodeAdvertisement
+            | ProofPurpose::AdvertisementWithdrawal
+            | ProofPurpose::TopicPublication => {
                 return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
             }
         };

@@ -8,14 +8,16 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use crate::domain::wire::topic;
 use crate::ports::identity::{
     ActorName, AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
     AuthorizationDenial, AuthorizationRefusal, DelegationChain, DelegationGrant, DelegationLimits,
     DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId, GrantParent,
     GrantRefusal, HostingGrant, IdentifierError, IdentityAssurance, InvalidEvidence,
     IssuerAuthority, NodeAdvertisement, NodeAid, PrincipalAid, ProofEvidence, ProofPurpose,
-    ProofSubject, ProtectionInput, RequestBinding, RouteCacheConfig, TenantId, VerificationContext,
-    VerificationEpoch, VerificationFailure, VerificationInput,
+    ProofSubject, ProtectionInput, RequestBinding, RouteCacheConfig, TenantId, TopicContract,
+    TopicPublicationBinding, VerificationContext, VerificationEpoch, VerificationFailure,
+    VerificationInput,
 };
 use crate::remote::{
     EnvelopeError, ExpectedEpoch, MeshIdentity, Network, OwnedResponderAuthority, OwnershipEpoch,
@@ -115,6 +117,9 @@ pub enum SimulatedProofError {
     /// The protected bytes are not a valid discovery advertisement or withdrawal.
     #[error("the protected bytes are not a valid discovery message")]
     Discovery(#[source] discovery::DiscoveryCodecError),
+    /// The protected bytes are not a valid topic publication envelope.
+    #[error("the protected bytes are not a valid topic publication")]
+    Topic(#[source] topic::TopicCodecError),
 }
 
 impl SimulatedMeshIdentity {
@@ -255,6 +260,9 @@ impl SimulatedMeshIdentity {
             ProofSubject::AdvertisementWithdrawal(withdrawal) => {
                 Ok(self.withdrawal_proof(withdrawal, &self.node, protected))
             }
+            ProofSubject::TopicPublication(binding) => {
+                Ok(self.topic_publication_proof(binding, &self.node, protected))
+            }
         }
     }
 
@@ -334,6 +342,47 @@ impl SimulatedMeshIdentity {
         finalize_hex(hasher)
     }
 
+    fn topic_publication_proof(
+        &self,
+        binding: &TopicPublicationBinding,
+        signer: &NodeAid,
+        protected: &[u8],
+    ) -> Box<[u8]> {
+        let mut hasher = Sha256::new();
+        hasher.update(self.secret.to_be_bytes());
+        hasher.update([ProofPurpose::TopicPublication as u8]);
+        update_slice(&mut hasher, signer.to_qb64().as_bytes());
+        update_slice(&mut hasher, binding.deployment.as_str().as_bytes());
+        update_slice(&mut hasher, binding.tenant.as_str().as_bytes());
+        update_slice(&mut hasher, binding.topic.as_str().as_bytes());
+        hasher.update([match binding.contract {
+            TopicContract::Ephemeral => 0_u8,
+            TopicContract::ReplayableHistory => 1_u8,
+        }]);
+        hasher.update(binding.schema_version.get().to_be_bytes());
+        update_slice(&mut hasher, binding.publisher.node.to_qb64().as_bytes());
+        update_slice(
+            &mut hasher,
+            binding.publisher.principal.to_qb64().as_bytes(),
+        );
+        update_slice(&mut hasher, binding.publisher.runtime.as_str().as_bytes());
+        update_slice(
+            &mut hasher,
+            binding.publisher.actor.controller.to_qb64().as_bytes(),
+        );
+        update_slice(
+            &mut hasher,
+            binding.publisher.actor.name.as_str().as_bytes(),
+        );
+        update_epoch(&mut hasher, binding.epoch);
+        hasher.update(binding.sequence.to_be_bytes());
+        update_slice(&mut hasher, binding.grant_issuer.to_qb64().as_bytes());
+        hasher.update(binding.authority_revision.to_be_bytes());
+        hasher.update(binding.expires_at.0.to_be_bytes());
+        update_slice(&mut hasher, protected);
+        finalize_hex(hasher)
+    }
+
     fn request_proof(
         &self,
         purpose: ProofPurpose,
@@ -350,7 +399,9 @@ impl SimulatedMeshIdentity {
                 .gateway
                 .to_qb64(),
             ProofPurpose::Reply | ProofPurpose::Denial => binding.target.node.to_qb64(),
-            ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+            ProofPurpose::NodeAdvertisement
+            | ProofPurpose::AdvertisementWithdrawal
+            | ProofPurpose::TopicPublication => {
                 return Err(SimulatedProofError::Mismatch);
             }
         };
@@ -435,6 +486,21 @@ impl SimulatedMeshIdentity {
                 }
                 self.verify_withdrawal_proof(withdrawal, input)
             }
+            VerificationContext::InboundTopicPublication {
+                deployment,
+                tenant,
+                topic,
+            } => {
+                let decoded = topic::decode_topic_publication(input.protected)
+                    .map_err(|cause| invalid(SimulatedProofError::Topic(cause)))?;
+                if &decoded.binding.deployment != deployment
+                    || &decoded.binding.tenant != tenant
+                    || &decoded.binding.topic != topic
+                {
+                    return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+                }
+                self.verify_topic_publication_proof(decoded.binding, input)
+            }
             VerificationContext::Expected(subject) => match subject {
                 ProofSubject::Request(binding) => {
                     self.verify_request_proof(ProofPurpose::Request, binding.clone(), input)
@@ -453,6 +519,9 @@ impl SimulatedMeshIdentity {
                 }
                 ProofSubject::AdvertisementWithdrawal(withdrawal) => {
                     self.verify_withdrawal_proof(withdrawal.clone(), input)
+                }
+                ProofSubject::TopicPublication(binding) => {
+                    self.verify_topic_publication_proof(binding.clone(), input)
                 }
             },
         }
@@ -479,7 +548,9 @@ impl SimulatedMeshIdentity {
             ProofPurpose::Forward => ProofEvidence::Forward(binding),
             ProofPurpose::Reply => ProofEvidence::Reply(binding),
             ProofPurpose::Denial => ProofEvidence::Denial(binding),
-            ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+            ProofPurpose::NodeAdvertisement
+            | ProofPurpose::AdvertisementWithdrawal
+            | ProofPurpose::TopicPublication => {
                 return Err(invalid(SimulatedProofError::Mismatch));
             }
         };
@@ -532,6 +603,35 @@ impl SimulatedMeshIdentity {
             epoch: VerificationEpoch(0),
             expires_at,
             proof: ProofEvidence::AdvertisementWithdrawal(withdrawal),
+        }))
+    }
+
+    fn verify_topic_publication_proof(
+        &self,
+        binding: TopicPublicationBinding,
+        input: VerificationInput<'_>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        let expected =
+            self.topic_publication_proof(&binding, &binding.publisher.node, input.protected);
+        if *expected != *input.proof {
+            return Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                SimulatedProofError::Mismatch,
+            ))));
+        }
+        let node_principal = PrincipalAid::from(binding.publisher.node.clone());
+        if binding.publisher.principal != node_principal
+            || binding.publisher.actor.controller != node_principal
+        {
+            return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+        }
+        let expires_at = binding.expires_at;
+        if self.authority_time.0 >= expires_at.0 {
+            return Err(VerificationFailure::Stale(None));
+        }
+        Ok(Arc::new(EvidenceClaims {
+            epoch: VerificationEpoch(0),
+            expires_at,
+            proof: ProofEvidence::TopicPublication(binding),
         }))
     }
 }
@@ -1318,6 +1418,124 @@ mod tests {
                     deployment: &host.deployment,
                     expected_node: Some(&host.node),
                 },
+            }),
+            Err(VerificationFailure::Stale(None))
+        ));
+    }
+
+    fn sample_topic_binding(
+        host: &SimulatedMeshIdentity,
+        topic: &crate::ports::identity::TopicName,
+    ) -> TopicPublicationBinding {
+        let node_principal = PrincipalAid::from(host.node.clone());
+        TopicPublicationBinding {
+            deployment: host.deployment.clone(),
+            tenant: host.tenant.clone(),
+            topic: topic.clone(),
+            contract: TopicContract::ReplayableHistory,
+            schema_version: core::num::NonZeroU64::MIN,
+            publisher: crate::ports::identity::TopicPublisherId {
+                node: host.node.clone(),
+                principal: node_principal.clone(),
+                runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid"),
+                actor: ScopedActorId {
+                    controller: node_principal.clone(),
+                    name: ActorName::try_from(Box::from("Orders")).expect("valid"),
+                },
+            },
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 3,
+            grant_issuer: node_principal,
+            authority_revision: 1,
+            expires_at: AuthorityTime(100),
+        }
+    }
+
+    #[test]
+    fn topic_publication_proofs_enforce_signer_principal_scope_and_expiry() {
+        let host = sample_identity()
+            .with_authority_time(AuthorityTime(50))
+            .with_advertisement_expires_at(AuthorityTime(100));
+        let foreign = SimulatedMeshIdentity::new(
+            GATEWAY_AID.parse().expect("valid foreign AID"),
+            host.deployment.clone(),
+            Network::peer(None, None, CredentialSource::Base64(Box::from(""))),
+            0x5eed,
+        )
+        .with_authority_time(AuthorityTime(50));
+        let topic_name = crate::ports::identity::TopicName::try_from("orders/v1").expect("valid");
+        let other_topic = crate::ports::identity::TopicName::try_from("orders/v2").expect("valid");
+        let binding = sample_topic_binding(&host, &topic_name);
+        let bytes = topic::encode_topic_publication(&binding, &serde_json::json!({"n": 1}))
+            .expect("encode");
+        let proof = host
+            .proof_subject(ProofSubject::TopicPublication(&binding), &bytes)
+            .expect("sign");
+        let inbound = |topic| VerificationContext::InboundTopicPublication {
+            deployment: &host.deployment,
+            tenant: &host.tenant,
+            topic,
+        };
+
+        let claims = foreign
+            .check(VerificationInput {
+                protected: &bytes,
+                proof: &proof,
+                context: inbound(&topic_name),
+            })
+            .expect("authentic topic publication verifies");
+        assert_eq!(
+            claims.proof,
+            ProofEvidence::TopicPublication(binding.clone())
+        );
+        assert!(matches!(
+            foreign.check(VerificationInput {
+                protected: &bytes,
+                proof: &proof,
+                context: inbound(&other_topic),
+            }),
+            Err(VerificationFailure::Invalid(InvalidEvidence::Binding))
+        ));
+
+        let spoofed_proof = foreign
+            .proof_subject(ProofSubject::TopicPublication(&binding), &bytes)
+            .expect("foreign sign");
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &bytes,
+                proof: &spoofed_proof,
+                context: inbound(&topic_name),
+            }),
+            Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                SimulatedProofError::Mismatch
+            ))))
+        ));
+
+        let mut spoofed_principal = binding;
+        spoofed_principal.publisher.principal = CALLER_AID.parse().expect("valid caller AID");
+        let sp_bytes = topic::encode_topic_publication(&spoofed_principal, &serde_json::json!(1))
+            .expect("encode");
+        let sp_proof = host
+            .proof_subject(
+                ProofSubject::TopicPublication(&spoofed_principal),
+                &sp_bytes,
+            )
+            .expect("sign");
+        assert!(matches!(
+            foreign.check(VerificationInput {
+                protected: &sp_bytes,
+                proof: &sp_proof,
+                context: inbound(&topic_name),
+            }),
+            Err(VerificationFailure::Invalid(InvalidEvidence::Binding))
+        ));
+
+        let expired_verifier = foreign.with_authority_time(AuthorityTime(100));
+        assert!(matches!(
+            expired_verifier.check(VerificationInput {
+                protected: &bytes,
+                proof: &proof,
+                context: inbound(&topic_name),
             }),
             Err(VerificationFailure::Stale(None))
         ));

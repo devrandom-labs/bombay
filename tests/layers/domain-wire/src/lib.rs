@@ -39,4 +39,4 @@ pub(crate) mod domain {
 #[path = "../../../../crates/bombay/src/domain/wire/mod.rs"]
 mod wire;
 
-pub use wire::{discovery, json, key, query};
+pub use wire::{discovery, json, key, query, topic};

@@ -590,11 +590,13 @@ impl MeshIdentity for VerifyBypassDouble {
                 })),
                 ProofSubject::Request(_)
                 | ProofSubject::NodeAdvertisement(_)
-                | ProofSubject::AdvertisementWithdrawal(_) => self.inner.verify(input).await,
+                | ProofSubject::AdvertisementWithdrawal(_)
+                | ProofSubject::TopicPublication(_) => self.inner.verify(input).await,
             },
             VerificationContext::InboundRequest { .. }
             | VerificationContext::InboundAdvertisement { .. }
-            | VerificationContext::InboundWithdrawal { .. } => self.inner.verify(input).await,
+            | VerificationContext::InboundWithdrawal { .. }
+            | VerificationContext::InboundTopicPublication { .. } => self.inner.verify(input).await,
         }
     }
 }

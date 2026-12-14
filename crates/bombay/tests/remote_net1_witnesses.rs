@@ -895,7 +895,8 @@ impl MeshIdentity for ForgingSpooferIdentity {
                     }))
                 }),
             VerificationContext::InboundAdvertisement { .. }
-            | VerificationContext::InboundWithdrawal { .. } => {
+            | VerificationContext::InboundWithdrawal { .. }
+            | VerificationContext::InboundTopicPublication { .. } => {
                 Err(VerificationFailure::Invalid(InvalidEvidence::Purpose))
             }
             VerificationContext::Expected(expected) => match expected {
@@ -935,6 +936,11 @@ impl MeshIdentity for ForgingSpooferIdentity {
                     epoch: VerificationEpoch(0),
                     expires_at: withdrawal.expires_at,
                     proof: ProofEvidence::AdvertisementWithdrawal(withdrawal.clone()),
+                })),
+                ProofSubject::TopicPublication(binding) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: binding.expires_at,
+                    proof: ProofEvidence::TopicPublication(binding.clone()),
                 })),
             },
         };
