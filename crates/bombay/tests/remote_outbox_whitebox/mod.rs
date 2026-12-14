@@ -1341,6 +1341,7 @@ async fn outbox_dropped_exposure_joins_inflight_delivery_before_mesh_close() {
         let close_res = close_task.await.unwrap();
         close_res.unwrap();
         assert_eq!(completed.load(Ordering::Acquire), 1);
+        send_task.abort();
         let _send_joined = send_task.await;
         sender.close().await.unwrap();
     })
@@ -1489,12 +1490,18 @@ async fn verify_anti_eclipse_reply(
         .complete(false)
         .await
         .unwrap();
+    let forged_sent = Arc::new(AtomicUsize::new(0));
+    let forged_sent_clone = Arc::clone(&forged_sent);
+    let release_valid = Arc::new(Notify::new());
+    let release_valid_clone = Arc::clone(&release_valid);
     let forged_task = tokio::spawn(async move {
         if let Ok(query) = forged_queryable.recv_async().await {
             let _forged_reply = query
                 .reply(query.key_expr().clone(), b"forged-garbage".as_slice())
                 .attachment(b"bad-proof".as_slice())
                 .await;
+            forged_sent_clone.fetch_add(1, Ordering::AcqRel);
+            release_valid_clone.notify_one();
         }
     });
     let exp = target
@@ -1503,14 +1510,20 @@ async fn verify_anti_eclipse_reply(
             FixedOutcomeResponder {
                 outcome: OutboxDeliveryOutcome::Committed,
                 calls: Arc::new(AtomicUsize::new(0)),
-                gate: None,
+                gate: Some(DeliveryGate {
+                    trigger_on_call: 1,
+                    entered: Arc::new(Notify::new()),
+                    release: Arc::clone(&release_valid),
+                    completed: Arc::new(AtomicUsize::new(0)),
+                }),
             },
         )
         .await
         .unwrap();
     drain_one_until_published(transport, 901, "eclipse").await;
+    assert_eq!(forged_sent.load(Ordering::Acquire), 1);
     exp.withdraw().await.unwrap();
-    let _forged_done = forged_task.await;
+    forged_task.await.unwrap();
 }
 
 async fn verify_stamp_mismatch_rejected(

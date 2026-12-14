@@ -814,7 +814,7 @@ async fn verify_unresolved_rejected_quarantines(
         .expect("q cycle 1");
     assert_eq!(q_c1.retried, 1);
     assert_eq!(calls.load(Ordering::Acquire), 1);
-    release_stall.notify_waiters();
+    release_stall.notify_one();
     let q_c2 = relay
         .drain_origin(
             &origin_q.outbox_scope(),
@@ -823,9 +823,15 @@ async fn verify_unresolved_rejected_quarantines(
         )
         .await
         .expect("q cycle 2");
-    assert_eq!(calls.load(Ordering::Acquire), 2);
-    assert_eq!(q_c2.quarantined, 1);
-    assert_eq!(q_c2.dead_lettered, 0);
+    assert_eq!(
+        (
+            q_c2.failures.is_empty(),
+            calls.load(Ordering::Acquire),
+            q_c2.quarantined,
+            q_c2.dead_lettered
+        ),
+        (true, 2, 1, 0)
+    );
     assert_quarantined_unresolved_poison(outbox, &token).await;
     stall_then_reject
         .withdraw()
@@ -925,7 +931,7 @@ async fn verify_protocol_not_advertised_quarantines(
         .await
         .expect("pna cycle 1");
     assert_eq!((c1.retried, calls.load(Ordering::Acquire)), (1, 1));
-    release_stall.notify_waiters();
+    release_stall.notify_one();
     ephemeral.withdraw().await.expect("withdraw ephemeral");
     await_family_ready(
         sender_app,
@@ -939,6 +945,7 @@ async fn verify_protocol_not_advertised_quarantines(
         .drain_origin(&origin_scope, ep, OutboxTime::from_unix_millis(200))
         .await
         .expect("pna cycle 2");
+    assert!(c2.failures.is_empty());
     assert_eq!(
         (
             calls.load(Ordering::Acquire),
@@ -1064,6 +1071,51 @@ async fn start_deny_peer_pair(
     (deny_recipient, deny_sender)
 }
 
+async fn verify_fresh_authorization_denial(
+    deny_sender: &InMemoryApp<OriginAccount>,
+    deny_outbox: &Arc<bombay::durable::MnesisOutbox<InMemoryStore>>,
+    deny_relay: &InMemoryRelay,
+    denials_observed: &AtomicUsize,
+    responder_calls: &AtomicUsize,
+) {
+    let (fresh_scope, fresh_epoch) = commit_single_draft(
+        deny_sender,
+        "o-deny-fresh",
+        "outbox-deny",
+        "restricted",
+        b"x-fresh",
+        b"deny-fresh-payload",
+    )
+    .await;
+    let fresh_token = load_first_actionable_token(deny_outbox, &fresh_scope).await;
+    let c_fresh = deny_relay
+        .drain_origin(&fresh_scope, fresh_epoch, OutboxTime::from_unix_millis(300))
+        .await
+        .expect("fresh deny cycle");
+    assert!(c_fresh.failures.is_empty());
+    assert_eq!(
+        (
+            c_fresh.retried,
+            denials_observed.load(Ordering::Acquire),
+            responder_calls.load(Ordering::Acquire)
+        ),
+        (1, 2, 1)
+    );
+    let fresh_record = deny_outbox
+        .load_record(&fresh_token)
+        .await
+        .expect("load fresh denied record")
+        .into_record()
+        .expect("fresh denied record present");
+    assert!(matches!(
+        fresh_record.head().progress(),
+        OutboxProgress::RetryAt {
+            prior: PriorPublication::NoUnresolvedAttempt,
+            ..
+        }
+    ));
+}
+
 async fn verify_authorization_denial_quarantines(recipient_aid: NodeAid, retry: OutboxRetryPolicy) {
     let deny_mode = Arc::new(AtomicU8::new(DENY_ALLOW));
     let denials_observed = Arc::new(AtomicUsize::new(0));
@@ -1132,7 +1184,7 @@ async fn verify_authorization_denial_quarantines(recipient_aid: NodeAid, retry: 
         ),
         (1, 1, 0)
     );
-    release_stall.notify_waiters();
+    release_stall.notify_one();
 
     deny_mode.store(DENY_FORBIDDEN, Ordering::Release);
     let c2 = deny_relay
@@ -1141,14 +1193,23 @@ async fn verify_authorization_denial_quarantines(recipient_aid: NodeAid, retry: 
         .expect("deny cycle 2");
     assert_eq!(
         (
+            c2.failures.is_empty(),
             denials_observed.load(Ordering::Acquire),
             responder_calls.load(Ordering::Acquire),
             c2.quarantined,
             c2.dead_lettered
         ),
-        (1, 1, 1, 0)
+        (true, 1, 1, 1, 0)
     );
     assert_quarantined_unresolved_poison(&deny_outbox, &token).await;
+    verify_fresh_authorization_denial(
+        &deny_sender,
+        &deny_outbox,
+        &deny_relay,
+        &denials_observed,
+        &responder_calls,
+    )
+    .await;
 
     deny_exp.withdraw().await.expect("withdraw deny exp");
     deny_sender.shutdown().await.expect("shutdown deny sender");
@@ -1212,6 +1273,7 @@ async fn verify_reexpose_after_withdraw(
 async fn verify_initial_commit_and_reject_cycle(
     sender_app: &InMemoryApp<OriginAccount>,
     recipient_entity: &bombay::durable::EntityRef<RecipientAccount, InMemoryStore>,
+    outbox: &Arc<bombay::durable::MnesisOutbox<InMemoryStore>>,
     relay: &InMemoryRelay,
 ) {
     let origin = sender_app.entity::<OriginAccount, _>("o-1".to_owned());
@@ -1248,7 +1310,25 @@ async fn verify_initial_commit_and_reject_cycle(
         )
         .await
         .expect("cycle 1");
+    assert!(c1.failures.is_empty());
     assert_eq!((c1.published, c1.retried), (1, 1));
+    let rejected_rows = outbox
+        .load_actionable(
+            &origin.outbox_scope(),
+            OutboxTime::from_unix_millis(10_000),
+            None,
+            NonZeroUsize::new(4).expect("4"),
+        )
+        .await
+        .expect("load rejected row");
+    assert_eq!(rejected_rows.records().len(), 1);
+    assert!(matches!(
+        rejected_rows.records()[0].head().progress(),
+        OutboxProgress::RetryAt {
+            prior: PriorPublication::NoUnresolvedAttempt,
+            ..
+        }
+    ));
     let recipient_state = recipient_entity.state().await.expect("state");
     assert_eq!(
         recipient_state,
@@ -1306,7 +1386,8 @@ async fn end_to_end_mtls_law2_classification_and_exposure_lifecycle() {
             OutboxRelayConfig::standard().with_retry(retry),
         );
 
-        verify_initial_commit_and_reject_cycle(&sender_app, &recipient_entity, &relay).await;
+        verify_initial_commit_and_reject_cycle(&sender_app, &recipient_entity, &outbox, &relay)
+            .await;
         verify_transport_accepted_semantics(dep, &recipient_app, &sender_app, &outbox, &relay)
             .await;
         verify_unresolved_rejected_quarantines(dep, &recipient_app, &sender_app, &outbox, &relay)
@@ -1911,16 +1992,15 @@ fn defect_inversion_omitting_invalidate_route_pins_stale_volatile_runtime() {
     // Defect simulation: WITHOUT `invalidate`, `rt1` remains pinned and `rt2` is refused as collision!
     let mut cache_without_invalidation =
         RouteCache::new(dep.clone(), tenant.clone(), RouteCacheConfig::standard());
-    assert_eq!(
-        cache_without_invalidation
-            .apply_advertisement(make_adv(rt1.clone()), AuthorityTime(u64::MAX), now)
-            .outcome,
-        RouteUpdateOutcome::Accepted
-    );
+    let without_rt1 = cache_without_invalidation
+        .apply_advertisement(make_adv(rt1.clone()), AuthorityTime(u64::MAX), now)
+        .outcome;
+    assert_eq!(without_rt1, RouteUpdateOutcome::Accepted);
+    let without_rt2 = cache_without_invalidation
+        .apply_advertisement(make_adv(rt2.clone()), AuthorityTime(u64::MAX), now)
+        .outcome;
     assert_ne!(
-        cache_without_invalidation
-            .apply_advertisement(make_adv(rt2.clone()), AuthorityTime(u64::MAX), now)
-            .outcome,
+        without_rt2,
         RouteUpdateOutcome::Accepted,
         "defect inversion: without invalidate_route, volatile restart rt2 cannot displace pinned rt1"
     );
@@ -1928,21 +2008,18 @@ fn defect_inversion_omitting_invalidate_route_pins_stale_volatile_runtime() {
     // Real behavior: WITH `invalidate`, `rt2` is admitted immediately after crash/restart.
     let mut cache_with_invalidation =
         RouteCache::new(dep.clone(), tenant.clone(), RouteCacheConfig::standard());
-    assert_eq!(
-        cache_with_invalidation
-            .apply_advertisement(make_adv(rt1.clone()), AuthorityTime(u64::MAX), now)
-            .outcome,
-        RouteUpdateOutcome::Accepted
-    );
+    let with_rt1 = cache_with_invalidation
+        .apply_advertisement(make_adv(rt1.clone()), AuthorityTime(u64::MAX), now)
+        .outcome;
+    assert_eq!(with_rt1, RouteUpdateOutcome::Accepted);
     cache_with_invalidation.invalidate(&target, &rt1);
-    assert_eq!(
-        cache_with_invalidation
-            .apply_advertisement(make_adv(rt2.clone()), AuthorityTime(u64::MAX), now)
-            .outcome,
-        RouteUpdateOutcome::Accepted
-    );
+    let with_rt2 = cache_with_invalidation
+        .apply_advertisement(make_adv(rt2.clone()), AuthorityTime(u64::MAX), now)
+        .outcome;
+    assert_eq!(with_rt2, RouteUpdateOutcome::Accepted);
+    let resolved_after = cache_with_invalidation.resolve(&target, &requirement, now);
     assert!(matches!(
-        cache_with_invalidation.resolve(&target, &requirement, now),
+        resolved_after,
         RouteResolution::Ready { advertisement, .. } if advertisement.runtime() == &rt2
     ));
 }
