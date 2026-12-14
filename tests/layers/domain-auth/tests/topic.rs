@@ -181,7 +181,7 @@ fn topic_operation_maps_to_least_privilege_permissions_and_presets() {
 }
 
 #[test]
-fn provenance_helper_predicates_match_every_variant() {
+fn provenance_predicates_match_every_variant() {
     let cases = [
         (
             TopicSequenceProvenance::Initial { sequence: 0 },
@@ -1036,7 +1036,9 @@ proptest! {
                     if prov.is_rejected() {
                         prop_assert_eq!(tracker.evicted_publishers(), evicted_before);
                     }
-                    if matches!(prov, TopicSequenceProvenance::OutOfOrder { .. }) {
+                    if prov.advances_high_water()
+                        || matches!(prov, TopicSequenceProvenance::OutOfOrder { .. })
+                    {
                         let repeat = tracker
                             .observe(&pub_id, epoch, sequence)
                             .expect("repeat valid");
@@ -1073,6 +1075,19 @@ proptest! {
                 }
             }
             prop_assert!(tracker.len() <= max_global);
+            let effective_per_node = max_per_node.min(max_global);
+            for node_idx in 0_u8..3 {
+                let tracked_for_node = (0_u8..4)
+                    .filter(|actor_idx| {
+                        let key = PublisherKey {
+                            node: aid_node(node_for(node_idx)),
+                            actor: actor(&format!("a-{actor_idx}")),
+                        };
+                        tracker.contains_publisher(&key)
+                    })
+                    .count();
+                prop_assert!(tracked_for_node <= effective_per_node);
+            }
         }
     }
 

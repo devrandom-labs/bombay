@@ -719,5 +719,19 @@ mod tests {
                 Err(EnvelopeError::UnsupportedPermission)
             ));
         }
+
+        // Wire JSON attempting to decode topic permissions into RPC envelopes fails closed.
+        let valid = sample_binding(OperationPermission::Send);
+        let encoded = encode_request(&valid, &Value::Null).expect("valid send encodes");
+        let base: Value = serde_json::from_slice(&encoded).expect("valid json");
+        for wire_permission in ["publish", "subscribe"] {
+            let mut tampered = base.clone();
+            tampered["bombay"]["permission"] = Value::String(wire_permission.to_owned());
+            let bytes = serde_json::to_vec(&tampered).expect("serialize tampered");
+            assert!(matches!(
+                decode_request(&bytes),
+                Err(EnvelopeError::Malformed(_))
+            ));
+        }
     }
 }

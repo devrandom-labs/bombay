@@ -1059,16 +1059,48 @@ mod tests {
             Err(TopicCheckpointError::Regression)
         ));
 
+        let lower_sequence = TopicCheckpointAdvance::new(
+            key.clone(),
+            stored.epoch,
+            rt1.clone(),
+            stored.last_sequence - 1,
+        )
+        .expect("valid advance");
+        assert!(matches!(
+            check_checkpoint_advance::<Infallible>(&stored, &lower_sequence),
+            Err(TopicCheckpointError::Regression)
+        ));
+
         let fenced_conflict =
-            TopicCheckpointAdvance::new(key.clone(), stored.epoch, rt2, 11).expect("valid advance");
+            TopicCheckpointAdvance::new(key.clone(), stored.epoch, rt2.clone(), 11)
+                .expect("valid advance");
         assert!(matches!(
             check_checkpoint_advance::<Infallible>(&stored, &fenced_conflict),
             Err(TopicCheckpointError::Regression)
         ));
 
-        let valid_next =
-            TopicCheckpointAdvance::new(key, stored.epoch, rt1, 11).expect("valid advance");
+        let valid_next = TopicCheckpointAdvance::new(key.clone(), stored.epoch, rt1.clone(), 11)
+            .expect("valid advance");
         assert!(check_checkpoint_advance::<Infallible>(&stored, &valid_next).is_ok());
+
+        let higher_epoch = TopicCheckpointAdvance::new(
+            key.clone(),
+            DiscoveryEpoch::Fenced(NonZeroU64::new(3).expect("non-zero")),
+            rt2.clone(),
+            0,
+        )
+        .expect("valid advance");
+        assert!(check_checkpoint_advance::<Infallible>(&stored, &higher_epoch).is_ok());
+
+        let volatile_stored = TopicCheckpoint {
+            epoch: DiscoveryEpoch::Volatile,
+            ..stored
+        };
+        let volatile_restart =
+            TopicCheckpointAdvance::new(key, DiscoveryEpoch::Volatile, rt2, 0).expect("valid");
+        assert!(
+            check_checkpoint_advance::<Infallible>(&volatile_stored, &volatile_restart).is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1136,11 +1168,80 @@ mod tests {
         let eq_seq = store
             .commit(
                 TopicCheckpointExpectation::Revision(cp1.revision),
-                TopicCheckpointAdvance::new(key_a, DiscoveryEpoch::Volatile, rt1, 5)
-                    .expect("valid"),
+                TopicCheckpointAdvance::new(
+                    key_a.clone(),
+                    DiscoveryEpoch::Volatile,
+                    rt1.clone(),
+                    5,
+                )
+                .expect("valid"),
             )
             .await;
         assert!(matches!(eq_seq, Err(TopicCheckpointError::Regression)));
+
+        // Non-Initial revision mismatch returns Conflict even when sequence also regresses
+        // (CAS checked FIRST, regression checked SECOND).
+        let wrong_rev = NonZeroU64::new(2).expect("non-zero");
+        let stale_rev_and_regressed = store
+            .commit(
+                TopicCheckpointExpectation::Revision(wrong_rev),
+                TopicCheckpointAdvance::new(key_a, DiscoveryEpoch::Volatile, rt1, 4)
+                    .expect("valid"),
+            )
+            .await;
+        assert!(matches!(
+            stale_rev_and_regressed,
+            Err(TopicCheckpointError::Conflict {
+                expected: TopicCheckpointExpectation::Revision(rev),
+                stored: Some(stored_rev),
+            }) if rev == wrong_rev && stored_rev == cp1.revision
+        ));
+    }
+
+    #[tokio::test]
+    async fn in_memory_checkpoints_load_topic_isolates_every_scope_field() {
+        let store = InMemoryTopicCheckpoints::default();
+        let rt1 = RuntimeSessionId::try_from(Box::from("rt-1")).expect("valid runtime");
+        let base = sample_key("pub-a", "orders/created", NODE_AID);
+
+        let mut diff_deployment = base.clone();
+        diff_deployment.deployment = DeploymentId::try_from(Box::from("staging")).expect("valid");
+        let mut diff_tenant = base.clone();
+        diff_tenant.tenant = TenantId::try_from(Box::from("tenant-b")).expect("valid");
+        let mut diff_subscriber = base.clone();
+        diff_subscriber.subscriber.name = ActorName::try_from(Box::from("other-sub")).expect("ok");
+        let mut diff_topic = base.clone();
+        diff_topic.topic = TopicName::try_from("orders/cancelled").expect("valid");
+
+        for key in [
+            base.clone(),
+            diff_deployment,
+            diff_tenant,
+            diff_subscriber,
+            diff_topic,
+        ] {
+            store
+                .commit(
+                    TopicCheckpointExpectation::Initial,
+                    TopicCheckpointAdvance::new(key, DiscoveryEpoch::Volatile, rt1.clone(), 1)
+                        .expect("valid"),
+                )
+                .await
+                .expect("seed distinct scope entry");
+        }
+
+        let scope = TopicCheckpointScope {
+            deployment: &base.deployment,
+            tenant: &base.tenant,
+            subscriber: &base.subscriber,
+            topic: &base.topic,
+        };
+        let loaded = store
+            .load_topic(scope, NonZeroUsize::new(10).expect("non-zero"))
+            .await
+            .expect("load_topic");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].key, base);
     }
 
     #[tokio::test]

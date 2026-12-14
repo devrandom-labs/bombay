@@ -1540,4 +1540,81 @@ mod tests {
             Err(VerificationFailure::Stale(None))
         ));
     }
+
+    #[test]
+    fn topic_publication_proofs_check_controller_deployment_tenant_and_expected() {
+        let host = sample_identity().with_authority_time(AuthorityTime(99));
+        let topic_name = crate::ports::identity::TopicName::try_from("orders/v1").expect("valid");
+        let binding = sample_topic_binding(&host, &topic_name);
+        let bytes = topic::encode_topic_publication(&binding, &serde_json::json!(1)).expect("enc");
+        let proof = host
+            .proof_subject(ProofSubject::TopicPublication(&binding), &bytes)
+            .expect("sign");
+
+        // authority_time == expires_at - 1 (99 < 100) and Expected context accept.
+        assert!(
+            host.check(VerificationInput {
+                protected: &bytes,
+                proof: &proof,
+                context: VerificationContext::Expected(ProofSubject::TopicPublication(&binding)),
+            })
+            .is_ok()
+        );
+
+        // Tampered binding under Expected context fails proof check.
+        let mut altered = binding.clone();
+        altered.sequence = 99;
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &bytes,
+                proof: &proof,
+                context: VerificationContext::Expected(ProofSubject::TopicPublication(&altered)),
+            }),
+            Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                SimulatedProofError::Mismatch
+            ))))
+        ));
+
+        // Wrong deployment or wrong tenant rejected with Binding.
+        let other_dep = DeploymentId::try_from(Box::from("other-dep")).expect("valid");
+        let other_tenant = TenantId::try_from(Box::from("other-tenant")).expect("valid");
+        for (dep, tenant) in [
+            (&other_dep, &host.tenant),
+            (&host.deployment, &other_tenant),
+        ] {
+            assert!(matches!(
+                host.check(VerificationInput {
+                    protected: &bytes,
+                    proof: &proof,
+                    context: VerificationContext::InboundTopicPublication {
+                        deployment: dep,
+                        tenant,
+                        topic: &topic_name,
+                    },
+                }),
+                Err(VerificationFailure::Invalid(InvalidEvidence::Binding))
+            ));
+        }
+
+        // Spoofed actor.controller != publisher.node rejected with Binding.
+        let mut spoofed_ctrl = binding;
+        spoofed_ctrl.publisher.actor.controller = CALLER_AID.parse().expect("valid caller AID");
+        let sc_bytes =
+            topic::encode_topic_publication(&spoofed_ctrl, &serde_json::json!(1)).expect("enc");
+        let sc_proof = host
+            .proof_subject(ProofSubject::TopicPublication(&spoofed_ctrl), &sc_bytes)
+            .expect("sign");
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &sc_bytes,
+                proof: &sc_proof,
+                context: VerificationContext::InboundTopicPublication {
+                    deployment: &host.deployment,
+                    tenant: &host.tenant,
+                    topic: &topic_name,
+                },
+            }),
+            Err(VerificationFailure::Invalid(InvalidEvidence::Binding))
+        ));
+    }
 }

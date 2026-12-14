@@ -8,8 +8,8 @@ use bombay_domain_auth::{
 };
 use bombay_domain_wire::json::{self, Limits};
 use bombay_domain_wire::topic::{
-    TOPIC_ENVELOPE_VERSION, TOPIC_ROUTE_PREFIX, TopicCodecError, TopicKeyError,
-    decode_topic_publication, encode_topic_publication, topic_key,
+    DecodedTopicPublication, TOPIC_ENVELOPE_VERSION, TOPIC_ROUTE_PREFIX, TopicCodecError,
+    TopicKeyError, decode_topic_publication, encode_topic_publication, topic_key,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -18,6 +18,15 @@ const NODE_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const PRINCIPAL_AID: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CONTROLLER_AID: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const ISSUER_AID: &str = "EGdhdGV3YXktMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn assert_boundary_traits<T: Send + Sync + Unpin + 'static>() {}
+
+#[test]
+fn topic_wire_types_satisfy_boundary_traits() {
+    assert_boundary_traits::<TopicKeyError>();
+    assert_boundary_traits::<DecodedTopicPublication>();
+    assert_boundary_traits::<TopicCodecError>();
+}
 
 fn sample_binding(contract: TopicContract, epoch: DiscoveryEpoch) -> TopicPublicationBinding {
     TopicPublicationBinding {
@@ -273,12 +282,30 @@ fn pinned_wire_vectors_reject_unknown_fields() {
         Err(TopicCodecError::Malformed(_))
     ));
 
-    let mut extra_volatile = base;
+    let mut extra_volatile = base.clone();
     extra_volatile["bombay"]["epoch"] = json!({"kind": "volatile", "extra": 1});
     assert!(matches!(
         decode_topic_publication(&encode_json(&extra_volatile)),
         Err(TopicCodecError::Malformed(_))
     ));
+
+    // Missing `payload` fails closed as Malformed, whereas explicit `"payload": null` decodes.
+    let mut missing_payload = base.clone();
+    drop(
+        missing_payload
+            .as_object_mut()
+            .expect("object")
+            .remove("payload"),
+    );
+    assert!(matches!(
+        decode_topic_publication(&encode_json(&missing_payload)),
+        Err(TopicCodecError::Malformed(_))
+    ));
+    let mut null_payload = base;
+    null_payload["payload"] = Value::Null;
+    let decoded_null =
+        decode_topic_publication(&encode_json(&null_payload)).expect("null payload allowed");
+    assert_eq!(decoded_null.payload, Value::Null);
 }
 
 #[test]
@@ -358,7 +385,7 @@ proptest! {
         is_replayable in any::<bool>(),
         fenced_epoch in prop::option::of(1_u64..1_000_000),
         schema_version in 1_u64..100,
-        sequence in 0_u64..(u64::MAX - 1),
+        sequence in 0_u64..u64::MAX,
         authority_revision in any::<u64>(),
         expires_at in any::<u64>(),
         payload_num in any::<i64>(),

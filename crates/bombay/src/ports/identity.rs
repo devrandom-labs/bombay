@@ -1290,6 +1290,27 @@ mod tests {
                 Err(IssuanceRefusal::Binding)
             );
         }
+        // Claims carrying a foreign deployment against this identity's own deployment context.
+        let foreign_claims = EvidenceClaims {
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::TopicPublication(sample_topic_binding(
+                &other_deployment,
+                &tenant,
+                &topic,
+            )),
+        };
+        assert_eq!(
+            identity.check_claims(
+                &foreign_claims,
+                VerificationContext::InboundTopicPublication {
+                    deployment: &deployment,
+                    tenant: &tenant,
+                    topic: &topic,
+                },
+            ),
+            Err(IssuanceRefusal::Binding)
+        );
         let req_claims = EvidenceClaims {
             epoch: VerificationEpoch(1),
             expires_at: AuthorityTime(100),
