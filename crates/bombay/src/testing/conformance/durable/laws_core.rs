@@ -219,6 +219,81 @@ async fn dur05_verify_batch<Instance: DurableInstance>(
             "DUR-05 retry duplicated events: expected 2, observed {}",
             after_retry.len()
         )
+    })?;
+
+    dur05_probe_direct_exact_key_replay::<Instance>(store, stream, cmd_id, payload, v2).await
+}
+
+/// Directly probes `PolicyInbox::commit_guarded` with an already-committed exact `CommandKey`
+/// and a new candidate event, proving the storage layer returns `CommandCommit::Replayed`
+/// without appending a duplicate event (catching write-path deduplication defects).
+async fn dur05_probe_direct_exact_key_replay<Instance: DurableInstance>(
+    store: &Store<Instance::Backend>,
+    stream: &StreamKey,
+    cmd_id: OrdinaryCommandId,
+    payload: &'static [u8],
+    v2: Version,
+) -> LawResult<Instance> {
+    let policy_read = store
+        .raw()
+        .read_policy(stream, None)
+        .await
+        .map_err(store_failure)?;
+    let policy_rev = policy_read
+        .policy
+        .as_ref()
+        .map(|policy| policy.revision)
+        .ok_or_else(|| invariant_violated("DUR-05 missing policy for direct replay probe"))?;
+    let live_epoch = policy_read
+        .epoch
+        .ok_or_else(|| invariant_violated("DUR-05 missing epoch for direct replay probe"))?;
+    let next_version = v2
+        .next()
+        .ok_or_else(|| invariant_violated("DUR-05 version overflowed for direct replay probe"))?;
+    let exact_key = ledger::key(
+        stream,
+        &CommandOffer::new(cmd_id, Bytes::from_static(payload)),
+    );
+    let dup_env = pending_envelope(next_version)
+        .event_type("Credited")
+        .payload(encode_credit_bytes(99)?)
+        .schema_version(SchemaVersion::INITIAL)
+        .build()
+        .map_err(|err| invariant_violated(format!("DUR-05 replay probe envelope failed: {err}")))?;
+    let dup_batch = PendingBatch::of(&dup_env);
+    let replay_write = GuardedWrite {
+        key: exact_key,
+        epoch: live_epoch,
+        expected: policy_read.head,
+        events: Some(dup_batch),
+        record: Some(probe_outcome(b"dur-05-direct-replay-probe")?),
+    };
+    match store
+        .raw()
+        .commit_guarded(stream, Some(policy_rev), replay_write)
+        .await
+    {
+        Ok(GuardedCommit::Checked(CommandCommit::Replayed(_))) => {}
+        Err(AppendError::Store(err)) => return Err(store_failure(err)),
+        Ok(other) => {
+            return Err(unexpected_outcome(
+                "Ok(GuardedCommit::Checked(CommandCommit::Replayed(_)))",
+                guarded_commit_label(&other),
+            ));
+        }
+        Err(other) => {
+            return Err(unexpected_outcome(
+                "Ok(GuardedCommit::Checked(CommandCommit::Replayed(_)))",
+                other,
+            ));
+        }
+    }
+    let after_probe = read_stream_envelopes::<Instance>(store, stream).await?;
+    check_invariant(after_probe.len() == 2, || {
+        format!(
+            "DUR-05 direct exact-key replay probe mutated stream length: expected 2, observed {}",
+            after_probe.len()
+        )
     })
 }
 

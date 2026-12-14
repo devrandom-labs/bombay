@@ -51,10 +51,16 @@
 //! # });
 //! ```
 
+mod faults;
 mod laws_core;
 mod laws_effects;
 mod laws_fencing;
 mod model;
+
+pub use faults::{
+    FaultMode, FaultyAllStream, FaultyDurableFixture, FaultyDurableInstance, FaultyEventStream,
+    FaultyPolicyInbox, FaultyStoreError,
+};
 
 use core::error::Error;
 use core::fmt;
@@ -909,11 +915,13 @@ where
 }
 
 const fn assert_send_sync_unpin_static<Target: Send + Sync + Unpin + 'static>() {}
+const fn assert_send_sync_static<Target: Send + Sync + 'static>() {}
 const fn assert_send_unpin_static<Target: Send + Unpin + 'static>() {}
 
 const _: () = {
     assert_send_sync_unpin_static::<DurableLaw>();
     assert_send_sync_unpin_static::<DurableConformanceReport>();
+    assert_send_sync_unpin_static::<FaultMode>();
 };
 
 #[expect(
@@ -922,10 +930,17 @@ const _: () = {
 )]
 const fn assert_generic_public_contract_traits<
     Backend: PolicyInbox + 'static,
+    Fixture: DurableFixture,
     SetupError: Send + Sync + 'static,
     StoreError: Send + Sync + 'static,
 >() {
     assert_send_sync_unpin_static::<SharedPolicyInbox<Backend>>();
+    assert_send_sync_static::<FaultyPolicyInbox<Backend>>();
+    assert_send_sync_unpin_static::<FaultyStoreError<StoreError>>();
+    assert_send_sync_unpin_static::<FaultyEventStream<StoreError>>();
+    assert_send_sync_unpin_static::<FaultyAllStream<Backend::AllPosition, StoreError>>();
+    assert_send_sync_unpin_static::<FaultyDurableFixture<Fixture>>();
+    assert_send_sync_static::<FaultyDurableInstance<Fixture>>();
     // StartupError and ShutdownError retain `Box<dyn Any + Send>` panic payloads, so the
     // error envelope is `Send + Unpin + 'static` rather than `Sync`.
     assert_send_unpin_static::<DurableConformanceError<SetupError, StoreError>>();
