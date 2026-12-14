@@ -6,5 +6,8 @@ pub mod identity;
 /// Durable outbox persistence, transport, and bounded relay ports.
 pub mod outbox;
 
+/// Durable reminder persistence, clock, delivery, and bounded dispatcher ports.
+pub mod reminder;
+
 /// Bounded submission of protected datagrams between runtime sessions.
 pub mod transport;
