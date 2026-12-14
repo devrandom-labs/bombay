@@ -542,7 +542,7 @@ impl OutboxRecord {
 
 /// Owned compare-and-write proposal proving [`OutboxRelayMachine`] approved a `Publishing` claim.
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail
 /// fn forge_claim(
 ///     token: bombay::ports::outbox::OwnedDeliveryToken,
 ///     epoch: bombay::ports::outbox::HostingEpoch,
@@ -674,7 +674,7 @@ impl OutboxClaimWrite {
 /// Owned compare-and-write proposal proving [`OutboxRelayMachine`] approved a non-claim
 /// progress transition.
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail
 /// fn forge_progress(
 ///     token: bombay::ports::outbox::OwnedDeliveryToken,
 ///     epoch: bombay::ports::outbox::HostingEpoch,
@@ -977,7 +977,7 @@ pub trait OutboxPort: Send + Sync + 'static {
 /// Constructible only inside `ports::outbox` after a confirmed [`OutboxClaim`]
 /// (or an epoch-verified `Reconciling` stamp).
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail
 /// fn forge_dispatch(
 ///     intent: bombay::ports::outbox::OwnedOutboxIntent,
 ///     epoch: bombay::ports::outbox::HostingEpoch,

@@ -518,7 +518,10 @@ impl Drop for OutboxRelayHandle {
 }
 
 pub(super) fn deadline_with(now: OutboxTime, delta: Duration) -> OutboxTime {
-    let millis = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX);
+    if delta.is_zero() {
+        return now;
+    }
+    let millis = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX).max(1);
     OutboxTime::from_unix_millis(now.unix_millis().saturating_add(millis))
 }
 

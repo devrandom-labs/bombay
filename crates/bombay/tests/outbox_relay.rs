@@ -28,7 +28,7 @@ use bombay::testing::{
     ScenarioEvent, ScenarioInput, SimHost,
 };
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 fn epoch(value: u64) -> HostingEpoch {
     HostingEpoch::new(NonZeroU64::new(value).expect("non-zero test epoch"))
@@ -109,9 +109,11 @@ impl std::error::Error for SimTransportError {}
 enum StoreFault {
     None,
     FailNextRead,
+    FailNextLoadRecord,
     FailNextClaim,
     ContendNextClaim,
     FailNextProgress,
+    ContendNextProgress,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,12 +127,14 @@ struct SimOutboxStoreInner {
     records: BTreeMap<OwnedDeliveryToken, OutboxRecord>,
     fault: StoreFault,
     fence_mode: EpochFenceMode,
+    advance_epoch_before_next_claim: Option<(OwnedStreamScope, Option<HostingEpoch>)>,
+    inject_foreign_record_once: Option<OutboxRecord>,
+    load_actionable_gate: Option<Arc<PublishGate>>,
 }
 
 struct SimOutboxStore {
     inner: Mutex<SimOutboxStoreInner>,
-    reads: AtomicUsize,
-    read_notify: Notify,
+    reads: watch::Sender<usize>,
 }
 
 impl SimOutboxStore {
@@ -139,31 +143,55 @@ impl SimOutboxStore {
     }
 
     fn with_fence_mode(fence_mode: EpochFenceMode) -> Self {
+        let (reads, _) = watch::channel(0);
         Self {
             inner: Mutex::new(SimOutboxStoreInner {
                 epochs: BTreeMap::new(),
                 records: BTreeMap::new(),
                 fault: StoreFault::None,
                 fence_mode,
+                advance_epoch_before_next_claim: None,
+                inject_foreign_record_once: None,
+                load_actionable_gate: None,
             }),
-            reads: AtomicUsize::new(0),
-            read_notify: Notify::new(),
+            reads,
         }
     }
 
     fn read_count(&self) -> usize {
-        self.reads.load(Ordering::Acquire)
+        *self.reads.borrow()
     }
 
     async fn wait_reads(&self, target: usize) {
-        while self.reads.load(Ordering::Acquire) < target {
-            self.read_notify.notified().await;
-        }
+        let mut rx = self.reads.subscribe();
+        let _observed = rx
+            .wait_for(|count| *count >= target)
+            .await
+            .expect("reads watch stays open");
     }
 
     fn set_epoch(&self, origin: OwnedStreamScope, authority: Option<HostingEpoch>) {
         let mut inner = self.inner.lock();
         inner.epochs.insert(origin, authority);
+    }
+
+    fn advance_epoch_before_next_claim(
+        &self,
+        origin: OwnedStreamScope,
+        authority: Option<HostingEpoch>,
+    ) {
+        let mut inner = self.inner.lock();
+        inner.advance_epoch_before_next_claim = Some((origin, authority));
+    }
+
+    fn inject_foreign_record_once(&self, record: OutboxRecord) {
+        let mut inner = self.inner.lock();
+        inner.inject_foreign_record_once = Some(record);
+    }
+
+    fn set_load_actionable_gate(&self, gate: Option<Arc<PublishGate>>) {
+        let mut inner = self.inner.lock();
+        inner.load_actionable_gate = gate;
     }
 
     fn insert_ready(&self, intent: OwnedOutboxIntent, initial_epoch: HostingEpoch) {
@@ -206,46 +234,63 @@ fn is_actionable(progress: OutboxProgress, now: OutboxTime) -> bool {
 impl OutboxPort for SimOutboxStore {
     type Error = SimStoreError;
 
-    fn load_actionable(
+    async fn load_actionable(
         &self,
         origin: &OwnedStreamScope,
         now: OutboxTime,
         after: Option<&OwnedDeliveryToken>,
         limit: NonZeroUsize,
-    ) -> impl Future<Output = Result<ActionableOutbox, Self::Error>> + Send {
-        self.reads.fetch_add(1, Ordering::AcqRel);
-        self.read_notify.notify_waiters();
-        let mut inner = self.inner.lock();
-        if inner.fault == StoreFault::FailNextRead {
-            inner.fault = StoreFault::None;
-            return ready(Err(SimStoreError("injected read error")));
-        }
-        let authority = inner.epochs.get(origin).copied().flatten();
-        let matching: Vec<OutboxRecord> = inner
-            .records
-            .iter()
-            .filter(|(token, record)| {
-                token.origin_scope() == origin
-                    && after.is_none_or(|cursor| *token > cursor)
-                    && is_actionable(record.head().progress(), now)
-            })
-            .map(|(_, record)| record.clone())
-            .collect();
-        let has_more = matching.len() > limit.get();
-        let page: Vec<OutboxRecord> = matching.into_iter().take(limit.get()).collect();
-        let next_cursor = if has_more {
-            page.last().map(|record| record.intent().token().clone())
-        } else {
-            None
+    ) -> Result<ActionableOutbox, Self::Error> {
+        let (result, gate) = {
+            let mut inner = self.inner.lock();
+            let gate = inner.load_actionable_gate.take();
+            if inner.fault == StoreFault::FailNextRead {
+                inner.fault = StoreFault::None;
+                (Err(SimStoreError("injected read error")), gate)
+            } else {
+                let authority = inner.epochs.get(origin).copied().flatten();
+                let mut matching: Vec<OutboxRecord> = inner
+                    .records
+                    .iter()
+                    .filter(|(token, record)| {
+                        token.origin_scope() == origin
+                            && after.is_none_or(|cursor| *token > cursor)
+                            && is_actionable(record.head().progress(), now)
+                    })
+                    .map(|(_, record)| record.clone())
+                    .collect();
+                if let Some(foreign) = inner.inject_foreign_record_once.take() {
+                    matching.push(foreign);
+                }
+                let has_more = matching.len() > limit.get();
+                let page: Vec<OutboxRecord> = matching.into_iter().take(limit.get()).collect();
+                let next_cursor = if has_more {
+                    page.last().map(|record| record.intent().token().clone())
+                } else {
+                    None
+                };
+                (
+                    Ok(ActionableOutbox::new(authority, page, next_cursor)),
+                    gate,
+                )
+            }
         };
-        ready(Ok(ActionableOutbox::new(authority, page, next_cursor)))
+        self.reads.send_modify(|count| *count += 1);
+        if let Some(gate) = gate {
+            gate.enter_and_wait().await;
+        }
+        result
     }
 
     fn load_record(
         &self,
         token: &OwnedDeliveryToken,
     ) -> impl Future<Output = Result<OutboxSnapshot, Self::Error>> + Send {
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
+        if inner.fault == StoreFault::FailNextLoadRecord {
+            inner.fault = StoreFault::None;
+            return ready(Err(SimStoreError("injected load_record error")));
+        }
         let authority = inner.epochs.get(token.origin_scope()).copied().flatten();
         let record = inner.records.get(token).cloned();
         ready(Ok(OutboxSnapshot::new(authority, record)))
@@ -256,6 +301,9 @@ impl OutboxPort for SimOutboxStore {
         write: &OutboxClaimWrite,
     ) -> impl Future<Output = Result<OutboxCommit, Self::Error>> + Send {
         let mut inner = self.inner.lock();
+        if let Some((scope, next_epoch)) = inner.advance_epoch_before_next_claim.take() {
+            inner.epochs.insert(scope, next_epoch);
+        }
         match inner.fault {
             StoreFault::FailNextClaim => {
                 inner.fault = StoreFault::None;
@@ -296,11 +344,18 @@ impl OutboxPort for SimOutboxStore {
         write: &OutboxProgressWrite,
     ) -> impl Future<Output = Result<OutboxCommit, Self::Error>> + Send {
         let mut inner = self.inner.lock();
-        if inner.fault == StoreFault::FailNextProgress {
-            inner.fault = StoreFault::None;
-            return ready(Err(SimStoreError(
-                "injected uncertain progress write error",
-            )));
+        match inner.fault {
+            StoreFault::FailNextProgress => {
+                inner.fault = StoreFault::None;
+                return ready(Err(SimStoreError(
+                    "injected uncertain progress write error",
+                )));
+            }
+            StoreFault::ContendNextProgress => {
+                inner.fault = StoreFault::None;
+                return ready(Ok(OutboxCommit::Contended));
+            }
+            _ => {}
         }
         let origin = write.token().origin_scope();
         let authority = inner.epochs.get(origin).copied().flatten();
@@ -327,49 +382,55 @@ impl OutboxPort for SimOutboxStore {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateReleaseState {
+    Held,
+    Released,
+}
+
 struct PublishGate {
-    target_waiters: usize,
-    arrived: AtomicUsize,
-    entered: Notify,
-    release: Notify,
-    auto_release_at_target: bool,
+    arrived: watch::Sender<usize>,
+    release: watch::Sender<GateReleaseState>,
 }
 
 impl PublishGate {
     fn manual() -> Arc<Self> {
-        Arc::new(Self {
-            target_waiters: 1,
-            arrived: AtomicUsize::new(0),
-            entered: Notify::new(),
-            release: Notify::new(),
-            auto_release_at_target: false,
-        })
+        let (arrived, _) = watch::channel(0);
+        let (release, _) = watch::channel(GateReleaseState::Held);
+        Arc::new(Self { arrived, release })
     }
 
-    fn wave(target_waiters: usize) -> Arc<Self> {
-        Arc::new(Self {
-            target_waiters,
-            arrived: AtomicUsize::new(0),
-            entered: Notify::new(),
-            release: Notify::new(),
-            auto_release_at_target: true,
-        })
+    async fn enter_and_wait(&self) {
+        let mut release_rx = self.release.subscribe();
+        self.arrived.send_modify(|count| *count += 1);
+        let _released = release_rx
+            .wait_for(|state| *state == GateReleaseState::Released)
+            .await
+            .expect("gate release watch stays open");
     }
 
-    async fn wait_entered(&self) {
-        while self.arrived.load(Ordering::Acquire) < self.target_waiters {
-            self.entered.notified().await;
-        }
+    async fn wait_arrivals(&self, target: usize) {
+        let mut rx = self.arrived.subscribe();
+        let _arrived = rx
+            .wait_for(|count| *count >= target)
+            .await
+            .expect("gate arrivals watch stays open");
     }
 
     fn release_all(&self) {
-        self.release.notify_waiters();
+        self.release.send_replace(GateReleaseState::Released);
     }
+}
+
+#[derive(Clone, Debug)]
+enum PublishScriptAction {
+    Return(Result<PublicationOutcome, SimTransportError>),
+    Panic(&'static str),
 }
 
 struct SimOutboxTransport {
     publish_default: Mutex<Result<PublicationOutcome, SimTransportError>>,
-    publish_script: Mutex<VecDeque<Result<PublicationOutcome, SimTransportError>>>,
+    publish_script: Mutex<VecDeque<PublishScriptAction>>,
     reconcile_default: Mutex<Result<ReconciliationOutcome, SimTransportError>>,
     reconcile_script: Mutex<VecDeque<Result<ReconciliationOutcome, SimTransportError>>>,
     gate: Mutex<Option<Arc<PublishGate>>>,
@@ -400,7 +461,12 @@ impl SimOutboxTransport {
 
     fn push_publish(&self, outcome: Result<PublicationOutcome, SimTransportError>) {
         let mut script = self.publish_script.lock();
-        script.push_back(outcome);
+        script.push_back(PublishScriptAction::Return(outcome));
+    }
+
+    fn push_publish_panic(&self, message: &'static str) {
+        let mut script = self.publish_script.lock();
+        script.push_back(PublishScriptAction::Panic(message));
     }
 
     fn push_reconcile(&self, outcome: Result<ReconciliationOutcome, SimTransportError>) {
@@ -411,6 +477,10 @@ impl SimOutboxTransport {
     fn set_gate(&self, gate: Option<Arc<PublishGate>>) {
         let mut slot = self.gate.lock();
         *slot = gate;
+    }
+
+    fn current_in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
     }
 
     fn peak_in_flight(&self) -> usize {
@@ -432,11 +502,20 @@ impl SimOutboxTransport {
     }
 }
 
+struct InFlightCounterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl OutboxTransportPort for SimOutboxTransport {
     type Error = SimTransportError;
 
     async fn publish(&self, dispatch: &OutboxDispatch) -> Result<PublicationOutcome, Self::Error> {
         let current = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        let _counter_guard = InFlightCounterGuard(&self.in_flight);
         let _previous =
             self.peak_in_flight
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |peak| {
@@ -453,31 +532,21 @@ impl OutboxTransportPort for SimOutboxTransport {
             slot.clone()
         };
         if let Some(gate) = gate {
-            let release_wait = gate.release.notified();
-            let arrived = gate.arrived.fetch_add(1, Ordering::AcqRel) + 1;
-            gate.entered.notify_waiters();
-            if gate.auto_release_at_target {
-                if arrived >= gate.target_waiters {
-                    gate.release.notify_waiters();
-                } else {
-                    release_wait.await;
-                }
-            } else {
-                release_wait.await;
-            }
+            gate.enter_and_wait().await;
         }
 
-        let outcome = {
+        let action = {
             let mut script = self.publish_script.lock();
-            if let Some(next) = script.pop_front() {
-                next
-            } else {
+            script.pop_front()
+        };
+        match action {
+            Some(PublishScriptAction::Return(outcome)) => outcome,
+            Some(PublishScriptAction::Panic(message)) => panic!("{message}"),
+            None => {
                 let default = self.publish_default.lock();
                 default.clone()
             }
-        };
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        outcome
+        }
     }
 
     fn reconcile(
@@ -502,39 +571,39 @@ impl OutboxTransportPort for SimOutboxTransport {
     }
 }
 
-fn assert_boundary_traits<T: Send + Sync + Unpin + 'static>() {}
+fn assert_port_traits<T: Send + Sync + Unpin + 'static>() {}
 
 #[test]
-fn public_boundary_types_are_send_sync_unpin_static() {
-    assert_boundary_traits::<OwnedStreamScope>();
-    assert_boundary_traits::<OwnedDeliveryToken>();
-    assert_boundary_traits::<OwnedOutboxRoute>();
-    assert_boundary_traits::<OutboxDraft>();
-    assert_boundary_traits::<OwnedOutboxIntent>();
-    assert_boundary_traits::<OwnedOutboxStamp>();
-    assert_boundary_traits::<OwnedOutboxHead>();
-    assert_boundary_traits::<OutboxRecord>();
-    assert_boundary_traits::<OutboxClaimWrite>();
-    assert_boundary_traits::<OutboxProgressWrite>();
-    assert_boundary_traits::<ActionableOutbox>();
-    assert_boundary_traits::<OutboxSnapshot>();
-    assert_boundary_traits::<OutboxCommit>();
-    assert_boundary_traits::<OutboxDispatch>();
-    assert_boundary_traits::<PublicationOutcome>();
-    assert_boundary_traits::<ReconciliationOutcome>();
-    assert_boundary_traits::<SystemOutboxClock>();
-    assert_boundary_traits::<FixedOutboxClock>();
-    assert_boundary_traits::<TerminalPoisonDisposition>();
-    assert_boundary_traits::<OutboxRetryPolicy>();
-    assert_boundary_traits::<OutboxConfigError>();
-    assert_boundary_traits::<OutboxRelayConfig>();
-    assert_boundary_traits::<OutboxItemFailure<io::Error, io::Error>>();
-    assert_boundary_traits::<OutboxCycleReport<io::Error, io::Error>>();
-    assert_boundary_traits::<OutboxRelayError<io::Error>>();
-    assert_boundary_traits::<OutboxShutdownReason>();
-    assert_boundary_traits::<OutboxShutdownReport>();
-    assert_boundary_traits::<OutboxRelayHandle>();
-    assert_boundary_traits::<OutboxRelay<SimOutboxStore, SimOutboxTransport>>();
+fn public_outbox_types_are_send_sync_unpin_static() {
+    assert_port_traits::<OwnedStreamScope>();
+    assert_port_traits::<OwnedDeliveryToken>();
+    assert_port_traits::<OwnedOutboxRoute>();
+    assert_port_traits::<OutboxDraft>();
+    assert_port_traits::<OwnedOutboxIntent>();
+    assert_port_traits::<OwnedOutboxStamp>();
+    assert_port_traits::<OwnedOutboxHead>();
+    assert_port_traits::<OutboxRecord>();
+    assert_port_traits::<OutboxClaimWrite>();
+    assert_port_traits::<OutboxProgressWrite>();
+    assert_port_traits::<ActionableOutbox>();
+    assert_port_traits::<OutboxSnapshot>();
+    assert_port_traits::<OutboxCommit>();
+    assert_port_traits::<OutboxDispatch>();
+    assert_port_traits::<PublicationOutcome>();
+    assert_port_traits::<ReconciliationOutcome>();
+    assert_port_traits::<SystemOutboxClock>();
+    assert_port_traits::<FixedOutboxClock>();
+    assert_port_traits::<TerminalPoisonDisposition>();
+    assert_port_traits::<OutboxRetryPolicy>();
+    assert_port_traits::<OutboxConfigError>();
+    assert_port_traits::<OutboxRelayConfig>();
+    assert_port_traits::<OutboxItemFailure<io::Error, io::Error>>();
+    assert_port_traits::<OutboxCycleReport<io::Error, io::Error>>();
+    assert_port_traits::<OutboxRelayError<io::Error>>();
+    assert_port_traits::<OutboxShutdownReason>();
+    assert_port_traits::<OutboxShutdownReport>();
+    assert_port_traits::<OutboxRelayHandle>();
+    assert_port_traits::<OutboxRelay<SimOutboxStore, SimOutboxTransport>>();
 }
 
 #[test]
@@ -839,18 +908,37 @@ async fn out02_semaphore_bounds_concurrent_in_flight_publications() {
     let transport = Arc::new(SimOutboxTransport::confirming(
         PublicationConfirmation::RecipientCommitted,
     ));
-    transport.set_gate(Some(PublishGate::wave(3)));
+    let gate = PublishGate::manual();
+    transport.set_gate(Some(Arc::clone(&gate)));
 
     let config = OutboxRelayConfig::standard()
         .with_max_in_flight(NonZeroUsize::new(3).expect("non-zero"))
         .with_batch_limit(NonZeroUsize::new(64).expect("non-zero"));
     let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+    let drain_relay = relay.clone();
+    let drain_origin = origin.clone();
+    let drain_task = tokio::spawn(async move {
+        drain_relay
+            .drain_origin(&drain_origin, epoch(1), OutboxTime::from_unix_millis(1_000))
+            .await
+    });
 
-    let report = relay
-        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_000))
+    // All 3 permits enter publish() and stay blocked; yielding proves tasks 4..50 stay gated.
+    gate.wait_arrivals(3).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(transport.current_in_flight(), 3);
+    assert_eq!(transport.publish_calls(), 3);
+    assert_eq!(transport.peak_in_flight(), 3);
+
+    transport.set_gate(None);
+    gate.release_all();
+
+    let report = drain_task
         .await
+        .expect("drain task joins")
         .expect("drain succeeds");
-
     assert_eq!(report.inspected, 50);
     assert_eq!(report.published, 50);
     assert_eq!(report.failures.len(), 0);
@@ -1123,7 +1211,7 @@ async fn out04_early_confirm_during_in_flight_publish_settles_without_leaking_aw
             .await
     });
 
-    gate.wait_entered().await;
+    gate.wait_arrivals(1).await;
     let stamp = store
         .record(&token_for(&origin, 0))
         .expect("claimed record")
@@ -1190,7 +1278,7 @@ async fn out04_overlapping_drain_skips_in_flight_and_cold_restart_recovers_unres
             .await
     });
 
-    gate.wait_entered().await;
+    gate.wait_arrivals(1).await;
     let overlapping = relay
         .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(500))
         .await
@@ -1507,7 +1595,7 @@ async fn spawn_origin_graceful_close_pristine_idle_and_epoch_fencing() {
         epoch(1),
     );
     handle.wake();
-    gate.wait_entered().await;
+    gate.wait_arrivals(1).await;
 
     // Request close while in-flight batch is active; release gate and confirm clean settlement.
     let close_task = tokio::spawn(async move { handle.close().await });
@@ -1549,48 +1637,25 @@ async fn spawn_origin_graceful_close_pristine_idle_and_epoch_fencing() {
 #[tokio::test]
 async fn defect_inversion_store_ignoring_epoch_fence_fails_fencing_check() {
     let origin = origin_scope(b"order-invert-fence");
-    let transport = Arc::new(SimOutboxTransport::confirming(
+    let intent = durable_intent(&origin, 0, PublicationAck::RecipientCommitted);
+
+    // Control: enforced store fences mid-batch epoch advance before transport.publish runs.
+    let enforced = Arc::new(SimOutboxStore::with_fence_mode(EpochFenceMode::Enforced));
+    enforced.set_epoch(origin.clone(), Some(epoch(1)));
+    enforced.insert_ready(intent.clone(), epoch(1));
+    enforced.advance_epoch_before_next_claim(origin.clone(), Some(epoch(2)));
+    let enforced_transport = Arc::new(SimOutboxTransport::confirming(
         PublicationConfirmation::RecipientCommitted,
     ));
-
-    // Control: enforced store fences stale epoch 1 against authoritative epoch 2.
-    let enforced = Arc::new(SimOutboxStore::with_fence_mode(EpochFenceMode::Enforced));
-    enforced.set_epoch(origin.clone(), Some(epoch(2)));
-    let intent = durable_intent(&origin, 0, PublicationAck::RecipientCommitted);
-    enforced.insert_ready(intent.clone(), epoch(1));
-    let head = enforced
-        .record(intent.token())
-        .expect("ready")
-        .head()
-        .clone();
-    let claim = {
-        let intent_view = intent.as_intent();
-        let head_view = head.as_head();
-        let machine = OutboxRelayMachine::new(&intent_view, epoch(1));
-        let stale_auth = OutboxAuthority::new(origin.as_scope(), Some(epoch(1)));
-        let OutboxDecision::Claim(claim) = machine
-            .decide(
-                stale_auth,
-                &head_view,
-                OutboxEvent::Claim {
-                    now: OutboxTime::from_unix_millis(10),
-                },
-            )
-            .expect("stale local machine proposes claim")
-        else {
-            panic!("expected claim");
-        };
-        OutboxClaimWrite::from_claim(claim, 0)
-    };
-    let enforced_commit = enforced
-        .commit_claim(&claim)
+    let enforced_relay =
+        OutboxRelay::standard(Arc::clone(&enforced), Arc::clone(&enforced_transport));
+    let enforced_report = enforced_relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(10))
         .await
-        .expect("enforced commit returns authoritative refusal");
-    assert!(matches!(
-        enforced_commit,
-        OutboxCommit::Refused(OutboxRefusal::EpochFenced(mismatch))
-            if mismatch.current() == Some(epoch(2))
-    ));
+        .expect("enforced relay returns fenced report");
+    assert_eq!(enforced_report.fenced, 1);
+    assert_eq!(enforced_report.fenced_by, Some(Some(epoch(2))));
+    assert_eq!(enforced_transport.publish_calls(), 0);
     assert_eq!(
         enforced
             .record(intent.token())
@@ -1600,26 +1665,456 @@ async fn defect_inversion_store_ignoring_epoch_fence_fails_fencing_check() {
         OutboxProgress::Ready
     );
 
-    // Defect inversion: a broken store ignoring HostingEpoch lets stale epoch 1 mutate state.
+    // Defect inversion: a broken store ignoring HostingEpoch lets stale epoch 1 claim and publish.
     let broken = Arc::new(SimOutboxStore::with_fence_mode(
         EpochFenceMode::BrokenIgnored,
     ));
-    broken.set_epoch(origin.clone(), Some(epoch(2)));
+    broken.set_epoch(origin.clone(), Some(epoch(1)));
     broken.insert_ready(intent.clone(), epoch(1));
-    let broken_commit = broken
-        .commit_claim(&claim)
+    broken.advance_epoch_before_next_claim(origin.clone(), Some(epoch(2)));
+    let broken_transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::RecipientCommitted,
+    ));
+    let broken_relay = OutboxRelay::standard(Arc::clone(&broken), Arc::clone(&broken_transport));
+    let broken_report = broken_relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(10))
         .await
-        .expect("broken store applies stale write");
-    assert_eq!(broken_commit, OutboxCommit::Applied);
-    assert_ne!(
+        .expect("broken store erroneously publishes stale epoch");
+    assert_eq!(broken_report.fenced, 0);
+    assert_eq!(broken_report.published, 1);
+    assert_eq!(broken_transport.publish_calls(), 1);
+    assert_eq!(
         broken
             .record(intent.token())
             .expect("mutated")
             .head()
             .progress(),
+        OutboxProgress::Published(PublicationConfirmation::RecipientCommitted)
+    );
+}
+
+#[tokio::test]
+async fn confirm_publication_preserves_awaiting_ack_on_transient_errors_and_stale_caller_epoch() {
+    let origin = origin_scope(b"order-confirm-guard");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(2)));
+    let intent = durable_intent(&origin, 0, PublicationAck::RecipientCommitted);
+    store.insert_ready(intent.clone(), epoch(2));
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::TransportAccepted,
+    ));
+    let config = OutboxRelayConfig::standard()
+        .with_ack_timeout(Duration::from_millis(500))
+        .expect("non-zero ack timeout");
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+
+    let initial = relay
+        .drain_origin(&origin, epoch(2), OutboxTime::from_unix_millis(1_000))
+        .await
+        .expect("enters awaiting ack");
+    assert_eq!(initial.awaiting, 1);
+    let stamp = store
+        .record(intent.token())
+        .expect("publishing record")
+        .head()
+        .stamp()
+        .clone();
+
+    // 1. Transient load_record error restores AwaitingAck.
+    store.set_fault(StoreFault::FailNextLoadRecord);
+    assert!(
+        relay
+            .confirm_publication(
+                &stamp,
+                PublicationOutcome::Confirmed(PublicationConfirmation::RecipientCommitted),
+                epoch(2),
+                OutboxTime::from_unix_millis(1_100),
+            )
+            .await
+            .is_err()
+    );
+
+    // 2. Non-settling UnexpectedConfirmation restores AwaitingAck.
+    let bad_confirm = relay
+        .confirm_publication(
+            &stamp,
+            PublicationOutcome::Confirmed(PublicationConfirmation::ExternalEffectConfirmed),
+            epoch(2),
+            OutboxTime::from_unix_millis(1_110),
+        )
+        .await
+        .expect("unexpected confirmation conserved");
+    assert!(matches!(
+        bad_confirm.failures.as_slice(),
+        [OutboxItemFailure::Refused {
+            refusal: OutboxRefusal::UnexpectedConfirmation(
+                PublicationConfirmation::ExternalEffectConfirmed
+            ),
+            ..
+        }]
+    ));
+
+    // 3. Stale caller epoch(1) against live attempt epoch(2) does NOT delete live AwaitingAck.
+    let stale_caller = relay
+        .confirm_publication(
+            &stamp,
+            PublicationOutcome::Confirmed(PublicationConfirmation::RecipientCommitted),
+            epoch(1),
+            OutboxTime::from_unix_millis(1_120),
+        )
+        .await
+        .expect("stale caller fenced");
+    assert_eq!(stale_caller.fenced, 1);
+    assert_eq!(stale_caller.fenced_by, Some(Some(epoch(2))));
+
+    // 4. Contended and uncertain commit_progress restore AwaitingAck.
+    store.set_fault(StoreFault::ContendNextProgress);
+    let contended = relay
+        .confirm_publication(
+            &stamp,
+            PublicationOutcome::Confirmed(PublicationConfirmation::RecipientCommitted),
+            epoch(2),
+            OutboxTime::from_unix_millis(1_130),
+        )
+        .await
+        .expect("contended confirm");
+    assert_eq!(contended.contended, 1);
+
+    store.set_fault(StoreFault::FailNextProgress);
+    let uncertain = relay
+        .confirm_publication(
+            &stamp,
+            PublicationOutcome::Confirmed(PublicationConfirmation::RecipientCommitted),
+            epoch(2),
+            OutboxTime::from_unix_millis(1_140),
+        )
+        .await
+        .expect("uncertain confirm");
+    assert_eq!(uncertain.uncertain, 1);
+
+    // Polling before ack_timeout proves AwaitingAck survived every transient/stale failure above.
+    let still_waiting = relay
+        .drain_origin(&origin, epoch(2), OutboxTime::from_unix_millis(1_499))
+        .await
+        .expect("still awaiting ack before deadline");
+    assert_eq!(still_waiting.awaiting, 1);
+    assert_eq!(still_waiting.retried, 0);
+    assert_eq!(transport.publish_calls(), 1);
+}
+
+#[tokio::test]
+async fn mid_batch_epoch_fenced_prunes_stale_awaiting_ack_and_stops_spawn_origin() {
+    let origin = origin_scope(b"order-mid-fence");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+    store.insert_ready(
+        durable_intent(&origin, 0, PublicationAck::RecipientCommitted),
+        epoch(1),
+    );
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::TransportAccepted,
+    ));
+    let config = OutboxRelayConfig::standard()
+        .with_poll_interval(Duration::from_millis(10))
+        .expect("non-zero poll interval")
+        .with_ack_timeout(Duration::from_secs(60))
+        .expect("non-zero ack timeout");
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+
+    // Token 0 enters AwaitingAck under epoch 1.
+    let first = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_000))
+        .await
+        .expect("token 0 enters awaiting ack");
+    assert_eq!(first.awaiting, 1);
+
+    // Enqueue token 1 and advance authority to epoch 2 right before token 1 commits its claim.
+    store.insert_ready(
+        durable_intent(&origin, 1, PublicationAck::RecipientCommitted),
+        epoch(1),
+    );
+    store.advance_epoch_before_next_claim(origin.clone(), Some(epoch(2)));
+
+    let clock = FixedOutboxClock::new(OutboxTime::from_unix_millis(1_050));
+    let reads_before = store.read_count();
+    let handle = relay.spawn_origin(origin.clone(), epoch(1), clock);
+    store.wait_reads(reads_before + 1).await;
+    tokio::task::yield_now().await;
+    let shutdown = handle
+        .close()
+        .await
+        .expect("worker stops on mid-batch fence");
+    assert_eq!(
+        shutdown.reason,
+        OutboxShutdownReason::EpochFenced {
+            observed: Some(epoch(2)),
+        }
+    );
+
+    // Under epoch 2, token 0 is recovered immediately (no stale epoch 1 AwaitingAck leak).
+    let recovered = relay
+        .drain_origin(&origin, epoch(2), OutboxTime::from_unix_millis(1_060))
+        .await
+        .expect("epoch 2 recovers token 0 immediately");
+    assert_eq!(recovered.retried, 1);
+}
+
+#[tokio::test]
+async fn cursor_with_none_authority_fences_instead_of_pinning_cursor() {
+    let origin = origin_scope(b"order-cursor-none");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+    for ordinal in 0..3 {
+        let intent = external_intent(&origin, ordinal, ExternalEffectContract::Reconciled);
+        let head = OwnedOutboxHead::new(
+            OwnedOutboxStamp::new(intent.token().clone(), epoch(1), 2),
+            OutboxProgress::Reconciling,
+        );
+        store.insert_record(OutboxRecord::new(intent, head, 1).expect("valid reconciling"));
+    }
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::ExternalEffectConfirmed,
+    ));
+    let config =
+        OutboxRelayConfig::standard().with_batch_limit(NonZeroUsize::new(2).expect("non-zero"));
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+
+    let page1 = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(100))
+        .await
+        .expect("page 1 succeeds");
+    assert_eq!(page1.inspected, 2);
+    assert_eq!(page1.awaiting, 2);
+
+    let done2 = external_intent(&origin, 2, ExternalEffectContract::Reconciled);
+    store.insert_record(
+        OutboxRecord::new(
+            done2.clone(),
+            OwnedOutboxHead::new(
+                OwnedOutboxStamp::new(done2.token().clone(), epoch(1), 3),
+                OutboxProgress::Published(PublicationConfirmation::ExternalEffectConfirmed),
+            ),
+            1,
+        )
+        .expect("valid published"),
+    );
+    store.set_epoch(origin.clone(), None);
+
+    let fenced = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(110))
+        .await
+        .expect("fences when cursor active and authority None");
+    assert_eq!(fenced.fenced, 1);
+    assert_eq!(fenced.fenced_by, Some(None));
+
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+    let resumed = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(120))
+        .await
+        .expect("resumed drain reads from start");
+    assert_eq!(resumed.inspected, 2);
+}
+
+#[tokio::test]
+async fn wrong_origin_record_from_store_is_refused_with_wrong_authority_scope() {
+    let origin_a = origin_scope(b"order-a");
+    let origin_b = origin_scope(b"order-b");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin_a.clone(), Some(epoch(1)));
+    store.set_epoch(origin_b.clone(), Some(epoch(1)));
+    let foreign = durable_intent(&origin_b, 0, PublicationAck::RecipientCommitted);
+    let foreign_record = OutboxRecord::new(
+        foreign.clone(),
+        OwnedOutboxHead::ready(foreign.token().clone(), epoch(1)),
+        0,
+    )
+    .expect("valid foreign ready record");
+    store.insert_record(foreign_record.clone());
+    store.inject_foreign_record_once(foreign_record);
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::RecipientCommitted,
+    ));
+    let relay = OutboxRelay::standard(Arc::clone(&store), Arc::clone(&transport));
+
+    let report = relay
+        .drain_origin(&origin_a, epoch(1), OutboxTime::from_unix_millis(100))
+        .await
+        .expect("foreign record refused by Layer 2a");
+    assert_eq!(transport.publish_calls(), 0);
+    assert!(matches!(
+        report.failures.as_slice(),
+        [OutboxItemFailure::Refused {
+            token,
+            refusal: OutboxRefusal::WrongAuthorityScope,
+        }] if token == foreign.token()
+    ));
+    assert_eq!(
+        store
+            .record(foreign.token())
+            .expect("foreign untouched")
+            .head()
+            .progress(),
         OutboxProgress::Ready
     );
-    assert_eq!(transport.publish_calls(), 0);
+}
+
+#[tokio::test]
+async fn overlapping_drain_preserves_concurrently_inserted_awaiting_ack() {
+    let origin = origin_scope(b"order-overlap-prune");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::TransportAccepted,
+    ));
+    let config = OutboxRelayConfig::standard()
+        .with_ack_timeout(Duration::from_secs(60))
+        .expect("non-zero ack timeout");
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+
+    let load_gate = PublishGate::manual();
+    store.set_load_actionable_gate(Some(Arc::clone(&load_gate)));
+    let relay_a = relay.clone();
+    let origin_a = origin.clone();
+    let task_a = tokio::spawn(async move {
+        relay_a
+            .drain_origin(&origin_a, epoch(1), OutboxTime::from_unix_millis(1_000))
+            .await
+    });
+    load_gate.wait_arrivals(1).await;
+
+    store.insert_ready(
+        durable_intent(&origin, 0, PublicationAck::RecipientCommitted),
+        epoch(1),
+    );
+    let report_b = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_005))
+        .await
+        .expect("call B inserts awaiting ack");
+    assert_eq!(report_b.awaiting, 1);
+
+    load_gate.release_all();
+    let report_a = task_a
+        .await
+        .expect("task A joins")
+        .expect("task A succeeds");
+    assert_eq!(report_a.inspected, 0);
+
+    let check = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_010))
+        .await
+        .expect("awaiting ack still protected");
+    assert_eq!(check.awaiting, 1);
+    assert_eq!(check.retried, 0);
+}
+
+#[tokio::test]
+async fn panicking_publish_task_is_conserved_and_releases_active_guard_and_permit() {
+    let origin = origin_scope(b"order-panic");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+    store.insert_ready(
+        durable_intent(&origin, 0, PublicationAck::RecipientCommitted),
+        epoch(1),
+    );
+    store.insert_ready(
+        durable_intent(&origin, 1, PublicationAck::RecipientCommitted),
+        epoch(1),
+    );
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::RecipientCommitted,
+    ));
+    transport.push_publish_panic("simulated transport panic");
+    let config =
+        OutboxRelayConfig::standard().with_max_in_flight(NonZeroUsize::new(1).expect("non-zero"));
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+
+    let report = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_000))
+        .await
+        .expect("panicking task is conserved without aborting sibling");
+    assert_eq!(report.published, 1);
+    assert!(matches!(
+        report.failures.as_slice(),
+        [OutboxItemFailure::TaskPanicked { cause }] if cause.is_panic()
+    ));
+
+    let recovered = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_010))
+        .await
+        .expect("panicked token is immediately recoverable");
+    assert_eq!(recovered.retried, 1);
+}
+
+#[tokio::test]
+async fn spawn_origin_survives_store_read_error_and_tallies_store_read_errors() {
+    let origin = origin_scope(b"order-read-err");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+    store.insert_ready(
+        durable_intent(&origin, 0, PublicationAck::RecipientCommitted),
+        epoch(1),
+    );
+    store.set_fault(StoreFault::FailNextRead);
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::RecipientCommitted,
+    ));
+    let config = OutboxRelayConfig::standard()
+        .with_poll_interval(Duration::from_millis(5))
+        .expect("non-zero poll interval");
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+    let clock = FixedOutboxClock::new(OutboxTime::from_unix_millis(1_000));
+
+    let handle = relay.spawn_origin(origin, epoch(1), clock);
+    store.wait_reads(2).await;
+    let shutdown = handle.close().await.expect("worker closes cleanly");
+    assert_eq!(shutdown.reason, OutboxShutdownReason::Closed);
+    assert_eq!(shutdown.store_read_errors, 1);
+    assert_eq!(shutdown.published, 1);
+}
+
+#[tokio::test]
+async fn sub_millisecond_ack_timeout_rounds_up_to_one_millisecond() {
+    let origin = origin_scope(b"order-subms");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+    store.insert_ready(
+        durable_intent(&origin, 0, PublicationAck::RecipientCommitted),
+        epoch(1),
+    );
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::TransportAccepted,
+    ));
+    let config = OutboxRelayConfig::standard()
+        .with_ack_timeout(Duration::from_micros(500))
+        .expect("sub-millisecond non-zero timeout allowed");
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+
+    let initial = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_000))
+        .await
+        .expect("enters awaiting ack");
+    assert_eq!(initial.awaiting, 1);
+
+    let same_ms = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_000))
+        .await
+        .expect("same millisecond stays awaiting");
+    assert_eq!(same_ms.awaiting, 1);
+    assert_eq!(same_ms.retried, 0);
+
+    let expired = relay
+        .drain_origin(&origin, epoch(1), OutboxTime::from_unix_millis(1_001))
+        .await
+        .expect("next millisecond triggers recovery");
+    assert_eq!(expired.retried, 1);
 }
 
 #[tokio::test]
@@ -1700,12 +2195,18 @@ enum SimLocalInput {
     Drain,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimHandoffStatus {
+    Enqueued,
+    Uncertain,
+}
+
 #[derive(Debug)]
 enum SimObservation {
     Dispatched {
         token: OwnedDeliveryToken,
         revision: u64,
-        handoff_enqueued: bool,
+        handoff: SimHandoffStatus,
     },
     Settled {
         token: OwnedDeliveryToken,
@@ -1826,46 +2327,62 @@ impl SimOutboxNode {
                                 write.next_epoch().get().get(),
                                 write.next_revision(),
                             );
-                            let handoff = step.try_send(&peer, datagram);
-                            let enqueued = matches!(handoff, Handoff::Enqueued);
+                            let handoff =
+                                if matches!(step.try_send(&peer, datagram), Handoff::Enqueued) {
+                                    SimHandoffStatus::Enqueued
+                                } else {
+                                    SimHandoffStatus::Uncertain
+                                };
                             step.observe(SimObservation::Dispatched {
                                 token,
                                 revision: write.next_revision(),
-                                handoff_enqueued: enqueued,
+                                handoff,
                             });
                         }
                     }
                 }
                 OutboxProgress::Publishing(_) => {
-                    if let Ok(OutboxDecision::Write(update)) = machine.decide(
-                        auth,
-                        &head_view,
-                        OutboxEvent::Recover {
-                            attempt: *head_view.stamp(),
-                            disposition: UncertainPublication::RetryAt(now),
-                        },
-                    ) {
-                        let write = OutboxProgressWrite::from_update(update, record.attempts());
-                        let mut ledger = self.config.ledger.lock();
-                        if write
-                            .check(&self.config.origin, Some(ledger.authority), record.head())
-                            .is_ok()
-                        {
-                            let next = OutboxRecord::new(
-                                record.intent().clone(),
-                                write.next_head(),
-                                write.attempts(),
-                            )
-                            .expect("valid recovered record");
-                            ledger.records.insert(token.clone(), next);
-                            step.observe(SimObservation::Settled {
-                                token,
-                                progress: write.next_progress(),
-                            });
-                        }
-                    }
+                    self.recover_publishing_sync(authority_epoch, &record, now, step);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn recover_publishing_sync(
+        &self,
+        authority_epoch: HostingEpoch,
+        record: &OutboxRecord,
+        now: OutboxTime,
+        step: &mut HostStep<'_, SimObservation>,
+    ) {
+        let token = record.intent().token().clone();
+        let intent_view = record.intent().as_intent();
+        let head_view = record.head().as_head();
+        let machine = OutboxRelayMachine::new(&intent_view, self.local_epoch);
+        let auth = OutboxAuthority::new(self.config.origin.as_scope(), Some(authority_epoch));
+        if let Ok(OutboxDecision::Write(update)) = machine.decide(
+            auth,
+            &head_view,
+            OutboxEvent::Recover {
+                attempt: *head_view.stamp(),
+                disposition: UncertainPublication::RetryAt(now),
+            },
+        ) {
+            let write = OutboxProgressWrite::from_update(update, record.attempts());
+            let mut ledger = self.config.ledger.lock();
+            if write
+                .check(&self.config.origin, Some(ledger.authority), record.head())
+                .is_ok()
+            {
+                let next =
+                    OutboxRecord::new(record.intent().clone(), write.next_head(), write.attempts())
+                        .expect("valid recovered record");
+                ledger.records.insert(token.clone(), next);
+                step.observe(SimObservation::Settled {
+                    token,
+                    progress: write.next_progress(),
+                });
             }
         }
     }
@@ -2249,7 +2766,7 @@ fn cluster_simulator_outbox_crash_duplication_partition_and_epoch_transfer() {
             observation: SimObservation::Dispatched {
                 token,
                 revision: 1,
-                handoff_enqueued: false,
+                handoff: SimHandoffStatus::Uncertain,
             },
             ..
         } if *token == token_for(&origin, 0)

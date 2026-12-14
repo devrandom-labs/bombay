@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -35,33 +36,48 @@ enum ActiveAttempt {
         epoch: HostingEpoch,
         revision: u64,
         deadline: OutboxTime,
+        inserted_seq: u64,
     },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GuardState {
-    Armed,
+enum GuardDropPolicy {
+    Remove,
+    RestoreAwaiting {
+        deadline: OutboxTime,
+        inserted_seq: u64,
+    },
     Disarmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanWindow {
+    FullOrigin { snapshot_seq: u64 },
+    PartialPage,
 }
 
 struct ActiveGuard {
     active: Arc<Mutex<BTreeMap<OwnedDeliveryToken, ActiveAttempt>>>,
+    active_seq: Arc<AtomicU64>,
     token: OwnedDeliveryToken,
     epoch: HostingEpoch,
-    state: GuardState,
+    drop_policy: GuardDropPolicy,
 }
 
 impl ActiveGuard {
     fn new(
         active: Arc<Mutex<BTreeMap<OwnedDeliveryToken, ActiveAttempt>>>,
+        active_seq: Arc<AtomicU64>,
         token: OwnedDeliveryToken,
         epoch: HostingEpoch,
+        drop_policy: GuardDropPolicy,
     ) -> Self {
         Self {
             active,
+            active_seq,
             token,
             epoch,
-            state: GuardState::Armed,
+            drop_policy,
         }
     }
 
@@ -76,8 +92,20 @@ impl ActiveGuard {
         }
     }
 
+    fn disarm_and_remove(mut self) {
+        self.drop_policy = GuardDropPolicy::Disarmed;
+        let mut map = self.active.lock();
+        if matches!(
+            map.get(&self.token),
+            Some(ActiveAttempt::InFlight { epoch, .. }) if *epoch == self.epoch
+        ) {
+            map.remove(&self.token);
+        }
+    }
+
     fn finish_awaiting(mut self, deadline: OutboxTime) {
-        self.state = GuardState::Disarmed;
+        self.drop_policy = GuardDropPolicy::Disarmed;
+        let inserted_seq = next_active_seq(&self.active_seq);
         let mut map = self.active.lock();
         if let Some(ActiveAttempt::InFlight {
             epoch,
@@ -97,6 +125,7 @@ impl ActiveGuard {
                             epoch,
                             revision,
                             deadline,
+                            inserted_seq,
                         },
                     );
                 }
@@ -107,16 +136,54 @@ impl ActiveGuard {
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        if self.state != GuardState::Armed {
+        let policy = self.drop_policy;
+        if policy == GuardDropPolicy::Disarmed {
             return;
         }
         let mut map = self.active.lock();
-        if matches!(
-            map.get(&self.token),
-            Some(ActiveAttempt::InFlight { epoch, .. }) if *epoch == self.epoch
-        ) {
-            map.remove(&self.token);
+        let Some(ActiveAttempt::InFlight {
+            epoch,
+            revision,
+            settlement,
+        }) = map.get(&self.token).copied()
+        else {
+            return;
+        };
+        if epoch != self.epoch {
+            return;
         }
+        match (policy, settlement) {
+            (GuardDropPolicy::Remove | GuardDropPolicy::Disarmed, _)
+            | (GuardDropPolicy::RestoreAwaiting { .. }, AttemptSettlement::SettledEarly) => {
+                map.remove(&self.token);
+            }
+            (
+                GuardDropPolicy::RestoreAwaiting {
+                    deadline,
+                    inserted_seq,
+                },
+                AttemptSettlement::Pending,
+            ) => {
+                map.insert(
+                    self.token.clone(),
+                    ActiveAttempt::AwaitingAck {
+                        epoch,
+                        revision,
+                        deadline,
+                        inserted_seq,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn next_active_seq(counter: &AtomicU64) -> u64 {
+    match counter.try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |current| {
+        Some(current.saturating_add(1))
+    }) {
+        Ok(previous) => previous.saturating_add(1),
+        Err(observed) => observed,
     }
 }
 
@@ -126,9 +193,17 @@ enum ReserveDecision {
     Reserved(ActiveGuard),
 }
 
-struct ConfirmReservation {
-    guard: Option<ActiveGuard>,
-    prior_deadline: Option<OutboxTime>,
+enum ConfirmReservation {
+    OwnedAwaiting(ActiveGuard),
+    Unowned,
+}
+
+#[derive(Clone, Copy)]
+struct RelayContext<'a> {
+    origin: &'a OwnedStreamScope,
+    epoch: HostingEpoch,
+    now: OutboxTime,
+    retry: OutboxRetryPolicy,
 }
 
 /// Bounded `Semaphore`-controlled outbox relay worker driving Layer 2a [`OutboxRelayMachine`].
@@ -137,6 +212,7 @@ pub struct OutboxRelay<Store, Transport> {
     transport: Arc<Transport>,
     permits: Arc<Semaphore>,
     active: Arc<Mutex<BTreeMap<OwnedDeliveryToken, ActiveAttempt>>>,
+    active_seq: Arc<AtomicU64>,
     cursors: Arc<Mutex<BTreeMap<OwnedStreamScope, OwnedDeliveryToken>>>,
     config: OutboxRelayConfig,
 }
@@ -148,6 +224,7 @@ impl<Store, Transport> Clone for OutboxRelay<Store, Transport> {
             transport: Arc::clone(&self.transport),
             permits: Arc::clone(&self.permits),
             active: Arc::clone(&self.active),
+            active_seq: Arc::clone(&self.active_seq),
             cursors: Arc::clone(&self.cursors),
             config: self.config,
         }
@@ -163,6 +240,7 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
             transport,
             permits: Arc::new(Semaphore::new(config.max_in_flight().get())),
             active: Arc::new(Mutex::new(BTreeMap::new())),
+            active_seq: Arc::new(AtomicU64::new(0)),
             cursors: Arc::new(Mutex::new(BTreeMap::new())),
             config,
         }
@@ -198,6 +276,7 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
             let cursors = self.cursors.lock();
             cursors.get(origin).cloned()
         };
+        let snapshot_seq = self.active_seq.load(AtomicOrdering::Acquire);
         let actionable = self
             .store
             .load_actionable(origin, now, cursor.as_ref(), self.config.batch_limit())
@@ -205,7 +284,7 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
             .map_err(OutboxRelayError::StoreRead)?;
 
         let authority_epoch = actionable.authority_epoch();
-        if authority_epoch.is_none() && actionable.records().is_empty() {
+        if authority_epoch.is_none() && cursor.is_none() && actionable.records().is_empty() {
             return Ok(OutboxCycleReport::default());
         }
         if authority_epoch != Some(epoch) {
@@ -220,12 +299,12 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
         let next_cursor = actionable.next_cursor().cloned();
         let records = actionable.into_records();
         self.rotate_cursor(origin, next_cursor.as_ref());
-        self.prune_awaiting_for_origin(
-            origin,
-            epoch,
-            cursor.is_none() && next_cursor.is_none(),
-            &records,
-        );
+        let scan_window = if cursor.is_none() && next_cursor.is_none() {
+            ScanWindow::FullOrigin { snapshot_seq }
+        } else {
+            ScanWindow::PartialPage
+        };
+        self.prune_awaiting_for_origin(origin, epoch, scan_window, &records);
 
         let mut report = OutboxCycleReport {
             inspected: records.len(),
@@ -244,9 +323,12 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
                         break;
                     };
                     let relay = self.clone();
+                    let task_origin = origin.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        relay.drive_record(record, epoch, now, guard).await
+                        relay
+                            .drive_record(task_origin, record, epoch, now, guard)
+                            .await
                     });
                     yield_now().await;
                 }
@@ -260,6 +342,10 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
                     .failures
                     .push(OutboxItemFailure::TaskPanicked { cause }),
             }
+        }
+
+        if report.fenced_by.is_some() {
+            self.clear_origin_on_fence(origin);
         }
 
         Ok(report)
@@ -281,7 +367,7 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
     ) -> Result<OutboxCycleReport<Store::Error, Transport::Error>, OutboxRelayError<Store::Error>>
     {
         let token = attempt.token();
-        let reservation = self.reserve_for_confirm(attempt);
+        let reservation = self.reserve_for_confirm(attempt, epoch);
 
         let snapshot = self
             .store
@@ -291,7 +377,9 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
         let mut report = OutboxCycleReport::default();
 
         if snapshot.authority_epoch() != Some(epoch) {
-            self.clear_matching_awaiting(attempt);
+            if snapshot.authority_epoch() != Some(attempt.epoch()) {
+                self.disarm_confirm_reservation(attempt, reservation);
+            }
             report.fenced = 1;
             report.fenced_by = Some(snapshot.authority_epoch());
             return Ok(report);
@@ -299,12 +387,12 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
 
         report.inspected = 1;
         let Some(record) = snapshot.into_record() else {
-            self.clear_matching_awaiting(attempt);
+            self.disarm_confirm_reservation(attempt, reservation);
             report.superseded = 1;
             return Ok(report);
         };
         if record.head().stamp() != attempt {
-            self.clear_matching_awaiting(attempt);
+            self.disarm_confirm_reservation(attempt, reservation);
             report.superseded = 1;
             return Ok(report);
         }
@@ -336,7 +424,7 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
         ) {
             Ok(OutboxDecision::AwaitAcknowledgement) => {
                 let deadline = deadline_with(now, self.config.ack_timeout());
-                self.retain_awaiting(attempt, reservation.guard, deadline);
+                self.retain_awaiting(attempt, reservation, deadline);
                 report.awaiting = 1;
             }
             Ok(OutboxDecision::Write(update)) => {
@@ -346,6 +434,7 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
                 report.record_progress_commit(token.clone(), write.next_progress(), result);
             }
             Ok(_) => {
+                self.disarm_confirm_reservation(attempt, reservation);
                 report.record_refusal(
                     token.clone(),
                     OutboxRefusal::WrongPhase {
@@ -354,6 +443,9 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
                 );
             }
             Err(refusal) => {
+                if !matches!(refusal, OutboxRefusal::UnexpectedConfirmation(_)) {
+                    self.disarm_confirm_reservation(attempt, reservation);
+                }
                 report.record_refusal(token.clone(), refusal);
             }
         }
@@ -481,16 +573,15 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
         &self,
         origin: &OwnedStreamScope,
         epoch: HostingEpoch,
-        full_pass: bool,
+        scan_window: ScanWindow,
         records: &[OutboxRecord],
     ) {
-        let present: BTreeSet<&OwnedDeliveryToken> = if full_pass {
-            records
+        let present: BTreeSet<&OwnedDeliveryToken> = match scan_window {
+            ScanWindow::FullOrigin { .. } => records
                 .iter()
                 .map(|record| record.intent().token())
-                .collect()
-        } else {
-            BTreeSet::new()
+                .collect(),
+            ScanWindow::PartialPage => BTreeSet::new(),
         };
         let mut active = self.active.lock();
         active.retain(|token, attempt| {
@@ -501,12 +592,18 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
                 ActiveAttempt::InFlight { .. } => true,
                 ActiveAttempt::AwaitingAck {
                     epoch: awaiting_epoch,
+                    inserted_seq,
                     ..
                 } => {
                     if *awaiting_epoch != epoch {
                         return false;
                     }
-                    !full_pass || present.contains(token)
+                    match scan_window {
+                        ScanWindow::PartialPage => true,
+                        ScanWindow::FullOrigin { snapshot_seq } => {
+                            *inserted_seq > snapshot_seq || present.contains(token)
+                        }
+                    }
                 }
             }
         });
@@ -528,6 +625,7 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
                     epoch: awaiting_epoch,
                     revision,
                     deadline,
+                    ..
                 } if matches!(head.progress(), OutboxProgress::Publishing(_))
                     && head.stamp().epoch() == epoch
                     && awaiting_epoch == epoch
@@ -550,42 +648,62 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
         );
         ReserveDecision::Reserved(ActiveGuard::new(
             Arc::clone(&self.active),
+            Arc::clone(&self.active_seq),
             token.clone(),
             epoch,
+            GuardDropPolicy::Remove,
         ))
     }
 
-    fn reserve_for_confirm(&self, attempt: &OwnedOutboxStamp) -> ConfirmReservation {
+    fn reserve_for_confirm(
+        &self,
+        attempt: &OwnedOutboxStamp,
+        epoch: HostingEpoch,
+    ) -> ConfirmReservation {
+        if attempt.epoch() != epoch {
+            return ConfirmReservation::Unowned;
+        }
         let token = attempt.token();
         let mut active = self.active.lock();
         if let Some(ActiveAttempt::AwaitingAck {
-            epoch,
+            epoch: awaiting_epoch,
             revision,
             deadline,
+            inserted_seq,
         }) = active.get(token).copied()
-            && epoch == attempt.epoch()
+            && awaiting_epoch == epoch
             && revision == attempt.revision()
         {
             active.insert(
                 token.clone(),
                 ActiveAttempt::InFlight {
-                    epoch,
+                    epoch: awaiting_epoch,
                     revision,
                     settlement: AttemptSettlement::Pending,
                 },
             );
-            return ConfirmReservation {
-                guard: Some(ActiveGuard::new(
-                    Arc::clone(&self.active),
-                    token.clone(),
-                    epoch,
-                )),
-                prior_deadline: Some(deadline),
-            };
+            return ConfirmReservation::OwnedAwaiting(ActiveGuard::new(
+                Arc::clone(&self.active),
+                Arc::clone(&self.active_seq),
+                token.clone(),
+                awaiting_epoch,
+                GuardDropPolicy::RestoreAwaiting {
+                    deadline,
+                    inserted_seq,
+                },
+            ));
         }
-        ConfirmReservation {
-            guard: None,
-            prior_deadline: None,
+        ConfirmReservation::Unowned
+    }
+
+    fn disarm_confirm_reservation(
+        &self,
+        attempt: &OwnedOutboxStamp,
+        reservation: ConfirmReservation,
+    ) {
+        match reservation {
+            ConfirmReservation::OwnedAwaiting(guard) => guard.disarm_and_remove(),
+            ConfirmReservation::Unowned => self.clear_matching_awaiting(attempt),
         }
     }
 
@@ -603,26 +721,29 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
     fn retain_awaiting(
         &self,
         attempt: &OwnedOutboxStamp,
-        guard: Option<ActiveGuard>,
+        reservation: ConfirmReservation,
         deadline: OutboxTime,
     ) {
-        if let Some(owned) = guard {
-            owned.finish_awaiting(deadline);
-            return;
-        }
-        let mut active = self.active.lock();
-        if !matches!(
-            active.get(attempt.token()),
-            Some(ActiveAttempt::InFlight { .. })
-        ) {
-            active.insert(
-                attempt.token().clone(),
-                ActiveAttempt::AwaitingAck {
-                    epoch: attempt.epoch(),
-                    revision: attempt.revision(),
-                    deadline,
-                },
-            );
+        match reservation {
+            ConfirmReservation::OwnedAwaiting(guard) => guard.finish_awaiting(deadline),
+            ConfirmReservation::Unowned => {
+                let inserted_seq = next_active_seq(&self.active_seq);
+                let mut active = self.active.lock();
+                if !matches!(
+                    active.get(attempt.token()),
+                    Some(ActiveAttempt::InFlight { .. })
+                ) {
+                    active.insert(
+                        attempt.token().clone(),
+                        ActiveAttempt::AwaitingAck {
+                            epoch: attempt.epoch(),
+                            revision: attempt.revision(),
+                            deadline,
+                            inserted_seq,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -639,47 +760,57 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
                     OutboxRefusal::EpochFenced(_) | OutboxRefusal::SupersededWrite
                 ))
         );
-        if let Some(guard) = reservation.guard {
-            if !settled && let Some(deadline) = reservation.prior_deadline {
-                guard.finish_awaiting(deadline);
+        match reservation {
+            ConfirmReservation::OwnedAwaiting(guard) => {
+                if settled {
+                    guard.disarm_and_remove();
+                }
+                // Otherwise Drop automatically restores the original AwaitingAck deadline.
             }
-            return;
-        }
-        if !settled {
-            return;
-        }
-        let mut active = self.active.lock();
-        match active.get_mut(attempt.token()) {
-            Some(ActiveAttempt::InFlight {
-                epoch,
-                revision,
-                settlement,
-            }) if *epoch == attempt.epoch() && *revision <= attempt.revision() => {
-                *settlement = AttemptSettlement::SettledEarly;
+            ConfirmReservation::Unowned => {
+                if !settled {
+                    return;
+                }
+                let mut active = self.active.lock();
+                match active.get_mut(attempt.token()) {
+                    Some(ActiveAttempt::InFlight {
+                        epoch,
+                        revision,
+                        settlement,
+                    }) if *epoch == attempt.epoch() && *revision <= attempt.revision() => {
+                        *settlement = AttemptSettlement::SettledEarly;
+                    }
+                    Some(ActiveAttempt::AwaitingAck {
+                        epoch, revision, ..
+                    }) if *epoch == attempt.epoch() && *revision == attempt.revision() => {
+                        active.remove(attempt.token());
+                    }
+                    _ => {}
+                }
             }
-            Some(ActiveAttempt::AwaitingAck {
-                epoch, revision, ..
-            }) if *epoch == attempt.epoch() && *revision == attempt.revision() => {
-                active.remove(attempt.token());
-            }
-            _ => {}
         }
     }
 
     async fn drive_record(
         &self,
+        origin: OwnedStreamScope,
         record: OutboxRecord,
         epoch: HostingEpoch,
         now: OutboxTime,
         guard: ActiveGuard,
     ) -> OutboxCycleReport<Store::Error, Transport::Error> {
+        let ctx = RelayContext {
+            origin: &origin,
+            epoch,
+            now,
+            retry: self.config.retry(),
+        };
         match record.head().progress() {
             OutboxProgress::Ready | OutboxProgress::RetryAt { .. } => {
-                self.drive_claim_and_publish(record, epoch, now, guard)
-                    .await
+                self.drive_claim_and_publish(ctx, record, guard).await
             }
-            OutboxProgress::Publishing(_) => self.drive_recover(record, epoch, now).await,
-            OutboxProgress::Reconciling => self.drive_reconcile(record, epoch, now, guard).await,
+            OutboxProgress::Publishing(_) => self.drive_recover(ctx, record).await,
+            OutboxProgress::Reconciling => self.drive_reconcile(ctx, record, guard).await,
             progress @ (OutboxProgress::Published(_)
             | OutboxProgress::Quarantined(_)
             | OutboxProgress::DeadLettered) => {
@@ -695,9 +826,8 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
 
     async fn drive_claim_and_publish(
         &self,
+        ctx: RelayContext<'_>,
         record: OutboxRecord,
-        epoch: HostingEpoch,
-        now: OutboxTime,
         guard: ActiveGuard,
     ) -> OutboxCycleReport<Store::Error, Transport::Error> {
         let mut report = OutboxCycleReport::default();
@@ -709,12 +839,12 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
                 prior: PriorPublication::Unresolved,
                 ..
             }
-        ) && record.attempts() >= self.config.retry().max_attempts().get()
+        ) && record.attempts() >= ctx.retry.max_attempts().get()
         {
-            return self.drive_quarantine_retry(&record, epoch).await;
+            return self.drive_quarantine_retry(ctx, &record).await;
         }
 
-        let claim_write = match evaluate_claim(&record, epoch, now) {
+        let claim_write = match evaluate_claim(ctx, &record) {
             Ok(ClaimOutcome::NotDue) => {
                 report.awaiting = 1;
                 return report;
@@ -750,16 +880,14 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
             }
         }
 
-        self.publish_claimed(record, claim_write, epoch, now, guard)
-            .await
+        self.publish_claimed(ctx, record, claim_write, guard).await
     }
 
     async fn publish_claimed(
         &self,
+        ctx: RelayContext<'_>,
         record: OutboxRecord,
         claim_write: OutboxClaimWrite,
-        epoch: HostingEpoch,
-        now: OutboxTime,
         guard: ActiveGuard,
     ) -> OutboxCycleReport<Store::Error, Transport::Error> {
         let mut report = OutboxCycleReport::default();
@@ -782,20 +910,13 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
             }
         };
 
-        match evaluate_publication(
-            &record,
-            &claim_write,
-            outcome,
-            epoch,
-            now,
-            self.config.retry(),
-        ) {
+        match evaluate_publication(ctx, &record, &claim_write, outcome) {
             Ok(PublicationDecision::Write(write)) => {
                 let result = self.store.commit_progress(&write).await;
                 report.record_progress_commit(token, write.next_progress(), result);
             }
             Ok(PublicationDecision::AwaitAck) => {
-                guard.finish_awaiting(deadline_with(now, self.config.ack_timeout()));
+                guard.finish_awaiting(deadline_with(ctx.now, self.config.ack_timeout()));
                 report.awaiting = 1;
             }
             Err(refusal) => {
@@ -808,16 +929,16 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
 
     async fn drive_quarantine_retry(
         &self,
+        ctx: RelayContext<'_>,
         record: &OutboxRecord,
-        epoch: HostingEpoch,
     ) -> OutboxCycleReport<Store::Error, Transport::Error> {
         let mut report = OutboxCycleReport::default();
         let token = record.intent().token().clone();
         let write_decision = {
             let intent_view = record.intent().as_intent();
             let head_view = record.head().as_head();
-            let authority = OutboxAuthority::new(token.origin_scope().as_scope(), Some(epoch));
-            let machine = OutboxRelayMachine::new(&intent_view, epoch);
+            let authority = OutboxAuthority::new(ctx.origin.as_scope(), Some(ctx.epoch));
+            let machine = OutboxRelayMachine::new(&intent_view, ctx.epoch);
             match machine.decide(authority, &head_view, OutboxEvent::QuarantineRetry) {
                 Ok(OutboxDecision::Write(update)) => {
                     Ok(OutboxProgressWrite::from_update(update, record.attempts()))
@@ -842,16 +963,15 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
 
     async fn drive_recover(
         &self,
+        ctx: RelayContext<'_>,
         record: OutboxRecord,
-        epoch: HostingEpoch,
-        now: OutboxTime,
     ) -> OutboxCycleReport<Store::Error, Transport::Error> {
         let mut report = OutboxCycleReport::default();
         let token = record.intent().token().clone();
         let disposition = if record.intent().route().reconciles() {
             UncertainPublication::Reconcile
-        } else if record.attempts() < self.config.retry().max_attempts().get() {
-            UncertainPublication::RetryAt(now)
+        } else if record.attempts() < ctx.retry.max_attempts().get() {
+            UncertainPublication::RetryAt(ctx.now)
         } else {
             UncertainPublication::Quarantine
         };
@@ -859,8 +979,8 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
         let write_decision = {
             let intent_view = record.intent().as_intent();
             let head_view = record.head().as_head();
-            let authority = OutboxAuthority::new(token.origin_scope().as_scope(), Some(epoch));
-            let machine = OutboxRelayMachine::new(&intent_view, epoch);
+            let authority = OutboxAuthority::new(ctx.origin.as_scope(), Some(ctx.epoch));
+            let machine = OutboxRelayMachine::new(&intent_view, ctx.epoch);
             match machine.decide(
                 authority,
                 &head_view,
@@ -892,15 +1012,14 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
 
     async fn drive_reconcile(
         &self,
+        ctx: RelayContext<'_>,
         record: OutboxRecord,
-        epoch: HostingEpoch,
-        now: OutboxTime,
         guard: ActiveGuard,
     ) -> OutboxCycleReport<Store::Error, Transport::Error> {
         let mut report = OutboxCycleReport::default();
         let token = record.intent().token().clone();
 
-        let active_head: OwnedOutboxHead = match evaluate_take_reconciliation(&record, epoch) {
+        let active_head: OwnedOutboxHead = match evaluate_take_reconciliation(ctx, &record) {
             Ok(TakeReconciliationDecision::Query) => record.head().clone(),
             Ok(TakeReconciliationDecision::Take(write)) => {
                 match self.store.commit_progress(&write).await {
@@ -952,14 +1071,7 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
             }
         };
 
-        match evaluate_reconciliation(
-            &record,
-            &active_head,
-            outcome,
-            epoch,
-            now,
-            self.config.retry(),
-        ) {
+        match evaluate_reconciliation(ctx, &record, &active_head, outcome) {
             Ok(ReconcileDecision::Write(write)) => {
                 let result = self.store.commit_progress(&write).await;
                 report.record_progress_commit(token, write.next_progress(), result);
@@ -975,18 +1087,14 @@ impl<Store: OutboxPort, Transport: OutboxTransportPort> OutboxRelay<Store, Trans
 }
 
 fn evaluate_claim(
+    ctx: RelayContext<'_>,
     record: &OutboxRecord,
-    epoch: HostingEpoch,
-    now: OutboxTime,
 ) -> Result<ClaimOutcome, OutboxRefusal> {
     let intent_view = record.intent().as_intent();
     let head_view = record.head().as_head();
-    let authority = OutboxAuthority::new(
-        record.intent().token().origin_scope().as_scope(),
-        Some(epoch),
-    );
-    let machine = OutboxRelayMachine::new(&intent_view, epoch);
-    match machine.decide(authority, &head_view, OutboxEvent::Claim { now }) {
+    let authority = OutboxAuthority::new(ctx.origin.as_scope(), Some(ctx.epoch));
+    let machine = OutboxRelayMachine::new(&intent_view, ctx.epoch);
+    match machine.decide(authority, &head_view, OutboxEvent::Claim { now: ctx.now }) {
         Ok(OutboxDecision::Claim(claim)) => Ok(ClaimOutcome::Claim(OutboxClaimWrite::from_claim(
             claim,
             record.attempts(),
@@ -1003,12 +1111,10 @@ fn evaluate_claim(
 }
 
 fn evaluate_publication(
+    ctx: RelayContext<'_>,
     record: &OutboxRecord,
     claim_write: &OutboxClaimWrite,
     outcome: PublicationOutcome,
-    epoch: HostingEpoch,
-    now: OutboxTime,
-    retry: OutboxRetryPolicy,
 ) -> Result<PublicationDecision, OutboxRefusal> {
     let claimed_attempts = claim_write.next_attempts();
     let claimed_head = claim_write.next_head();
@@ -1021,16 +1127,13 @@ fn evaluate_publication(
         prior,
         outcome,
         claimed_attempts,
-        now,
-        retry,
+        ctx.now,
+        ctx.retry,
     );
     let intent_view = record.intent().as_intent();
     let head_view = claimed_head.as_head();
-    let authority = OutboxAuthority::new(
-        record.intent().token().origin_scope().as_scope(),
-        Some(epoch),
-    );
-    let machine = OutboxRelayMachine::new(&intent_view, epoch);
+    let authority = OutboxAuthority::new(ctx.origin.as_scope(), Some(ctx.epoch));
+    let machine = OutboxRelayMachine::new(&intent_view, ctx.epoch);
     match machine.decide(
         authority,
         &head_view,
@@ -1051,16 +1154,13 @@ fn evaluate_publication(
 }
 
 fn evaluate_take_reconciliation(
+    ctx: RelayContext<'_>,
     record: &OutboxRecord,
-    epoch: HostingEpoch,
 ) -> Result<TakeReconciliationDecision, OutboxRefusal> {
     let intent_view = record.intent().as_intent();
     let head_view = record.head().as_head();
-    let authority = OutboxAuthority::new(
-        record.intent().token().origin_scope().as_scope(),
-        Some(epoch),
-    );
-    let machine = OutboxRelayMachine::new(&intent_view, epoch);
+    let authority = OutboxAuthority::new(ctx.origin.as_scope(), Some(ctx.epoch));
+    let machine = OutboxRelayMachine::new(&intent_view, ctx.epoch);
     match machine.decide(authority, &head_view, OutboxEvent::TakeReconciliation) {
         Ok(OutboxDecision::Write(update)) => Ok(TakeReconciliationDecision::Take(
             OutboxProgressWrite::from_update(update, record.attempts()),
@@ -1074,19 +1174,17 @@ fn evaluate_take_reconciliation(
 }
 
 fn evaluate_reconciliation(
+    ctx: RelayContext<'_>,
     record: &OutboxRecord,
     active_head: &OwnedOutboxHead,
     outcome: ReconciliationOutcome,
-    epoch: HostingEpoch,
-    now: OutboxTime,
-    retry: OutboxRetryPolicy,
 ) -> Result<ReconcileDecision, OutboxRefusal> {
     let observation = match outcome {
         ReconciliationOutcome::ConfirmedApplied => ReconciliationObservation::ConfirmedApplied,
         ReconciliationOutcome::ProvenNeverApplied => {
-            if record.attempts() < retry.max_attempts().get() {
+            if record.attempts() < ctx.retry.max_attempts().get() {
                 ReconciliationObservation::ProvenNeverApplied {
-                    retry_at: retry.deadline_after(now, record.attempts()),
+                    retry_at: ctx.retry.deadline_after(ctx.now, record.attempts()),
                 }
             } else {
                 ReconciliationObservation::Quarantine
@@ -1097,11 +1195,8 @@ fn evaluate_reconciliation(
     };
     let intent_view = record.intent().as_intent();
     let head_view = active_head.as_head();
-    let authority = OutboxAuthority::new(
-        record.intent().token().origin_scope().as_scope(),
-        Some(epoch),
-    );
-    let machine = OutboxRelayMachine::new(&intent_view, epoch);
+    let authority = OutboxAuthority::new(ctx.origin.as_scope(), Some(ctx.epoch));
+    let machine = OutboxRelayMachine::new(&intent_view, ctx.epoch);
     match machine.decide(
         authority,
         &head_view,
