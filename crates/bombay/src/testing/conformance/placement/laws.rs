@@ -181,18 +181,26 @@ where
     let clock = Arc::new(fixture.clock(authority.as_ref()));
     let outcome = body(Arc::clone(&authority), Arc::clone(&clock)).await;
     drop(clock);
-    let unwrapped = Arc::try_unwrap(authority).map_err(|shared| {
-        violated::<Fixture>(
-            law,
-            format!(
-                "conformance test retained {} Arc clones of fixture authority before close()",
-                Arc::strong_count(&shared)
-            ),
-        )
-    })?;
-    let closed = fixture.close(unwrapped).await;
-    outcome?;
-    closed.map_err(fixture_error::<Fixture>)
+    if let Err(err) = outcome {
+        if let Ok(unwrapped) = Arc::try_unwrap(authority) {
+            drop(fixture.close(unwrapped).await);
+        }
+        Err(err)
+    } else {
+        let unwrapped = Arc::try_unwrap(authority).map_err(|shared| {
+            violated::<Fixture>(
+                law,
+                format!(
+                    "conformance test retained {} Arc clones of fixture authority before close()",
+                    Arc::strong_count(&shared)
+                ),
+            )
+        })?;
+        fixture
+            .close(unwrapped)
+            .await
+            .map_err(fixture_error::<Fixture>)
+    }
 }
 
 // =============================================================================

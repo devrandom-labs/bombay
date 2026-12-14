@@ -238,11 +238,19 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
     }
 
     /// Set the initial authority clock timestamp before leases are issued.
+    ///
+    /// If any scope has already been recorded on a shared clone of this authority,
+    /// the clock is clamped monotonically (`state.now.max(now)`) so existing leases
+    /// cannot be revived by time regression.
     #[must_use]
     pub fn with_initial_time(self, now: AuthorityTime) -> Self {
         {
             let mut state = self.state.lock();
-            state.now = now;
+            state.now = if state.scopes.is_empty() {
+                now
+            } else {
+                state.now.max(now)
+            };
         }
         self
     }
@@ -309,10 +317,12 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
     }
 
     /// Install a migration freeze on `freeze.source().scope`, validating that the
-    /// scope currently holds a live lease matching `freeze.source()`.
+    /// scope currently holds a live lease matching `freeze.source()` and has no
+    /// pending two-phase transfer.
     ///
     /// # Errors
-    /// Returns [`PlacementReadError::WrongScope`] if no matching live lease exists.
+    /// Returns [`PlacementReadError::WrongScope`] if no matching live lease exists,
+    /// or [`PlacementReadError::TransferPending`] if a two-phase transfer is pending.
     pub fn freeze_scope(&self, freeze: SourceFreeze) -> Result<(), PlacementReadError> {
         let mut state = self.state.lock();
         let now = state.now;
@@ -320,6 +330,9 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         let Some(slot) = state.scopes.get_mut(&scope) else {
             return Err(PlacementReadError::WrongScope);
         };
+        if !matches!(slot.transfer, TransferSlotState::Idle) {
+            return Err(PlacementReadError::TransferPending);
+        }
         let view = AuthorityView::Current {
             scope: &scope,
             ownership: &slot.ownership,
@@ -366,16 +379,23 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         #[cfg(all(feature = "durable", not(bombay_layer_check)))]
         {
             let mut state = self.state.lock();
-            if let Some(slot) = state.scopes.get_mut(scope)
+            let mut remove_unassigned = false;
+            let cleared = if let Some(slot) = state.scopes.get_mut(scope)
                 && matches!(
                     &slot.transfer,
                     TransferSlotState::Pending { target, .. } if target.epoch == expected_epoch
-                )
-            {
+                ) {
                 slot.transfer = TransferSlotState::Idle;
-                return true;
+                remove_unassigned =
+                    matches!(slot.ownership, Ownership::Unassigned) && slot.freeze.is_none();
+                true
+            } else {
+                false
+            };
+            if remove_unassigned {
+                state.scopes.remove(scope);
             }
-            false
+            cleared
         }
         #[cfg(not(all(feature = "durable", not(bombay_layer_check))))]
         {
@@ -409,6 +429,10 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             }
             if let GrantAcquisitionMode::Supersede { expected } = &request.mode
                 && let Some(freeze) = &slot.freeze
+                && let Ownership::Held(lease) = &slot.ownership
+                && now < lease.expires_at()
+                && freeze.source().epoch == lease.epoch()
+                && freeze.source().holder == *lease.holder()
                 && freeze.source() == expected
                 && freeze.target() != &request.candidate.holder
             {
@@ -794,6 +818,9 @@ impl<Membership: MembershipPolicy> PlacementAuthorityPort
             Err(PlacementReadError::SameHolder) => Err(PlacementPortError::Refused(
                 OwnedPlacementRefusal::SameHolder,
             )),
+            Err(PlacementReadError::TransferPending) => Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::TransferPending,
+            )),
         })
     }
 }
@@ -801,8 +828,5 @@ impl<Membership: MembershipPolicy> PlacementAuthorityPort
 fn map_refusal<Cause: core::error::Error + Send + Sync + 'static>(
     refusal: PlacementRefusal<'_>,
 ) -> PlacementPortError<Cause> {
-    match refusal {
-        PlacementRefusal::Fence(fence) => PlacementPortError::Fence(fence),
-        other => PlacementPortError::Refused(OwnedPlacementRefusal::from(other)),
-    }
+    PlacementPortError::from_refusal(refusal)
 }

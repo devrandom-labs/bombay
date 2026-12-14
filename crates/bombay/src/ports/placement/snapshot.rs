@@ -18,13 +18,15 @@ pub struct PlacementRow {
     pub now: AuthorityTime,
 }
 
-/// Why a [`SourceFreeze`] or [`PlacementRead`] could not be constructed.
+/// Why a [`SourceFreeze`] or [`PlacementRead`] could not be constructed or installed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PlacementReadError {
     #[error("placement source or freeze belongs to a different scope")]
     WrongScope,
     #[error("migration freeze target cannot be the source holder")]
     SameHolder,
+    #[error("cannot install a migration freeze while a two-phase transfer is pending")]
+    TransferPending,
 }
 
 /// One migration freezing the exact source while a distinct target is prepared.
@@ -279,28 +281,6 @@ impl PlacementRead {
         if &row.scope != scope {
             return Err(PlacementAdmissionRefusal::WrongScope);
         }
-        let lease = match &row.ownership {
-            Ownership::Unassigned => {
-                return Err(PlacementAdmissionRefusal::Vacant { last_issued: None });
-            }
-            Ownership::Vacant(last) => {
-                return Err(PlacementAdmissionRefusal::Vacant {
-                    last_issued: Some(*last),
-                });
-            }
-            Ownership::Held(lease) => lease,
-        };
-        if lease.holder() != holder {
-            return Err(PlacementAdmissionRefusal::WrongHost {
-                expected: Box::new(lease.holder().clone()),
-                actual: Box::new(holder.clone()),
-            });
-        }
-        if row.now >= lease.expires_at() {
-            return Err(PlacementAdmissionRefusal::Expired {
-                at: lease.expires_at(),
-            });
-        }
         let grant = self.grant().map_err(|refusal| match refusal {
             FenceRefusal::Unavailable => PlacementAdmissionRefusal::Unavailable,
             FenceRefusal::WrongScope => PlacementAdmissionRefusal::WrongScope,
@@ -309,14 +289,20 @@ impl PlacementRead {
             }
             FenceRefusal::Expired { at } => PlacementAdmissionRefusal::Expired { at },
             FenceRefusal::WrongHolder => PlacementAdmissionRefusal::WrongHost {
-                expected: Box::new(lease.holder().clone()),
+                expected: Box::new(holder.clone()),
                 actual: Box::new(holder.clone()),
             },
-            FenceRefusal::Epoch(_) => PlacementAdmissionRefusal::StaleEpoch {
+            FenceRefusal::Epoch(mismatch) => PlacementAdmissionRefusal::StaleEpoch {
                 expected: epoch_fence,
-                offered: lease.epoch(),
+                offered: mismatch.offered(),
             },
         })?;
+        if grant.claim().holder != *holder {
+            return Err(PlacementAdmissionRefusal::WrongHost {
+                expected: Box::new(grant.claim().holder.clone()),
+                actual: Box::new(holder.clone()),
+            });
+        }
         match source {
             Source::Open(claim) if claim == grant.claim() => {}
             Source::Frozen(freeze) if freeze.source() == grant.claim() => {

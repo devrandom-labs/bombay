@@ -90,27 +90,27 @@ pub enum MembershipCapacityError {
     CapacityExhausted,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct NodeMemberKey {
-    deployment: DeploymentId,
-    node: NodeAid,
+#[derive(Debug, Default)]
+struct DeploymentMembers {
+    nodes: BTreeMap<NodeAid, MemberEligibility>,
+    holders: BTreeMap<Holder, MemberEligibility>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct HolderMemberKey {
-    deployment: DeploymentId,
-    holder: Holder,
+impl DeploymentMembers {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.holders.is_empty()
+    }
 }
 
 #[derive(Debug, Default)]
 struct StaticMembershipState {
-    nodes: BTreeMap<NodeMemberKey, MemberEligibility>,
-    holders: BTreeMap<HolderMemberKey, MemberEligibility>,
+    deployments: BTreeMap<DeploymentId, DeploymentMembers>,
+    total_entries: usize,
 }
 
 impl StaticMembershipState {
-    fn total_len(&self) -> usize {
-        self.nodes.len().saturating_add(self.holders.len())
+    const fn total_len(&self) -> usize {
+        self.total_entries
     }
 }
 
@@ -146,10 +146,9 @@ impl StaticMembership {
     #[must_use]
     pub fn local(deployment: DeploymentId, holder: Holder) -> Self {
         let mut state = StaticMembershipState::default();
-        state.holders.insert(
-            HolderMemberKey { deployment, holder },
-            MemberEligibility::Eligible,
-        );
+        let entry = state.deployments.entry(deployment).or_default();
+        entry.holders.insert(holder, MemberEligibility::Eligible);
+        state.total_entries = 1;
         Self {
             config: MembershipConfig::standard(),
             state: Mutex::new(state),
@@ -168,12 +167,18 @@ impl StaticMembership {
         node: NodeAid,
         eligibility: MemberEligibility,
     ) -> Result<(), MembershipCapacityError> {
-        let key = NodeMemberKey { deployment, node };
         let mut state = self.state.lock();
-        if !state.nodes.contains_key(&key) && state.total_len() >= self.config.max_members.get() {
+        let exists = state
+            .deployments
+            .get(&deployment)
+            .is_some_and(|members| members.nodes.contains_key(&node));
+        if !exists && state.total_len() >= self.config.max_members.get() {
             return Err(MembershipCapacityError::CapacityExhausted);
         }
-        state.nodes.insert(key, eligibility);
+        let members = state.deployments.entry(deployment).or_default();
+        if members.nodes.insert(node, eligibility).is_none() {
+            state.total_entries = state.total_entries.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -183,12 +188,22 @@ impl StaticMembership {
         deployment: &DeploymentId,
         node: &NodeAid,
     ) -> Option<MemberEligibility> {
-        let key = NodeMemberKey {
-            deployment: deployment.clone(),
-            node: node.clone(),
-        };
         let mut state = self.state.lock();
-        state.nodes.remove(&key)
+        let removed = state
+            .deployments
+            .get_mut(deployment)
+            .and_then(|members| members.nodes.remove(node));
+        if removed.is_some() {
+            state.total_entries = state.total_entries.saturating_sub(1);
+            if state
+                .deployments
+                .get(deployment)
+                .is_some_and(DeploymentMembers::is_empty)
+            {
+                state.deployments.remove(deployment);
+            }
+        }
+        removed
     }
 
     /// Set exact session-level eligibility for `(deployment, holder)`.
@@ -204,12 +219,18 @@ impl StaticMembership {
         holder: Holder,
         eligibility: MemberEligibility,
     ) -> Result<(), MembershipCapacityError> {
-        let key = HolderMemberKey { deployment, holder };
         let mut state = self.state.lock();
-        if !state.holders.contains_key(&key) && state.total_len() >= self.config.max_members.get() {
+        let exists = state
+            .deployments
+            .get(&deployment)
+            .is_some_and(|members| members.holders.contains_key(&holder));
+        if !exists && state.total_len() >= self.config.max_members.get() {
             return Err(MembershipCapacityError::CapacityExhausted);
         }
-        state.holders.insert(key, eligibility);
+        let members = state.deployments.entry(deployment).or_default();
+        if members.holders.insert(holder, eligibility).is_none() {
+            state.total_entries = state.total_entries.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -219,12 +240,22 @@ impl StaticMembership {
         deployment: &DeploymentId,
         holder: &Holder,
     ) -> Option<MemberEligibility> {
-        let key = HolderMemberKey {
-            deployment: deployment.clone(),
-            holder: holder.clone(),
-        };
         let mut state = self.state.lock();
-        state.holders.remove(&key)
+        let removed = state
+            .deployments
+            .get_mut(deployment)
+            .and_then(|members| members.holders.remove(holder));
+        if removed.is_some() {
+            state.total_entries = state.total_entries.saturating_sub(1);
+            if state
+                .deployments
+                .get(deployment)
+                .is_some_and(DeploymentMembers::is_empty)
+            {
+                state.deployments.remove(deployment);
+            }
+        }
+        removed
     }
 }
 
@@ -236,19 +267,14 @@ impl Default for StaticMembership {
 
 impl MembershipPolicy for StaticMembership {
     fn check_member(&self, deployment: &DeploymentId, holder: &Holder) -> MemberEligibility {
-        let holder_key = HolderMemberKey {
-            deployment: deployment.clone(),
-            holder: holder.clone(),
-        };
-        let node_key = NodeMemberKey {
-            deployment: deployment.clone(),
-            node: holder.node.clone(),
-        };
         let state = self.state.lock();
-        if let Some(exact) = state.holders.get(&holder_key) {
+        let Some(members) = state.deployments.get(deployment) else {
+            return MemberEligibility::Refused(MembershipRefusal::NotMember);
+        };
+        if let Some(exact) = members.holders.get(holder) {
             return *exact;
         }
-        if let Some(node_level) = state.nodes.get(&node_key) {
+        if let Some(node_level) = members.nodes.get(&holder.node) {
             return *node_level;
         }
         MemberEligibility::Refused(MembershipRefusal::NotMember)

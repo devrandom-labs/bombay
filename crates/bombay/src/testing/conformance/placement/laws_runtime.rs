@@ -3,10 +3,12 @@
 
 use core::convert::Infallible;
 use core::future::{Future, ready};
+use core::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::domain::auth::DiscoveryEpoch;
@@ -164,12 +166,44 @@ enum ObservedFailureKind {
 #[derive(Clone, Default)]
 struct RecordingObserver {
     kinds: Arc<Mutex<Vec<ObservedFailureKind>>>,
+    notify: Arc<Notify>,
 }
 
 impl RecordingObserver {
-    fn snapshot(&self) -> Vec<ObservedFailureKind> {
-        let guard = self.kinds.lock();
-        guard.clone()
+    async fn wait_for_len<Fixture: PlacementFixture>(
+        &self,
+        law: PlacementLaw,
+        min_len: usize,
+    ) -> Result<
+        Vec<ObservedFailureKind>,
+        super::PlacementConformanceFailure<
+            Fixture::Error,
+            <Fixture::Authority as PlacementAuthorityPort>::Error,
+        >,
+    > {
+        let wait = async {
+            loop {
+                let notified = self.notify.notified();
+                {
+                    let guard = self.kinds.lock();
+                    if guard.len() >= min_len {
+                        return guard.clone();
+                    }
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .map_err(|elapsed| {
+                violated::<Fixture>(
+                    law,
+                    format!(
+                        "timed out ({elapsed}) waiting for {min_len} activation_failed observation(s); observed={:?}",
+                        self.kinds.lock().clone()
+                    ),
+                )
+            })
     }
 }
 
@@ -213,6 +247,8 @@ where
         };
         let mut guard = self.kinds.lock();
         guard.push(kind);
+        drop(guard);
+        self.notify.notify_waiters();
     }
 }
 
@@ -321,36 +357,40 @@ pub(super) async fn verify_place05<Fixture: PlacementFixture>(
             inner: &inner,
             observer: &observer,
         };
-        verify_place05_blocked_activations(fixture, &authority, &harness).await?;
+        let outcome: LawResult<Fixture> = async {
+            verify_place05_blocked_activations(fixture, &authority, &harness).await?;
 
-        let ok = entity_runtime
-            .admit(
-                (),
-                EntityId::new(String::from("entity-p05")),
-                String::from("cmd-3"),
-            )
-            .await;
-        check::<Fixture>(
-            law,
-            ok.is_ok() && inner.activations() == 1 && inner.deliveries() == 1,
-            || {
-                format!(
-                    "granted activation failed: ok={ok:?}, activations={}",
-                    inner.activations()
+            let ok = entity_runtime
+                .admit(
+                    (),
+                    EntityId::new(String::from("entity-p05")),
+                    String::from("cmd-3"),
                 )
-            },
-        )?;
-        verify_place05_advertisement_gate::<Fixture>(
-            &table,
-            &holder_a,
-            &scope,
-            &ungranted_scope,
-            clock.now(),
-        )?;
+                .await;
+            check::<Fixture>(
+                law,
+                ok.is_ok() && inner.activations() == 1 && inner.deliveries() == 1,
+                || {
+                    format!(
+                        "granted activation failed: ok={ok:?}, activations={}",
+                        inner.activations()
+                    )
+                },
+            )?;
+            verify_place05_advertisement_gate::<Fixture>(
+                &table,
+                &holder_a,
+                &scope,
+                &ungranted_scope,
+                clock.now(),
+            )
+        }
+        .await;
 
         let shutdown = entity_runtime.shutdown().await;
         drop(entity_runtime);
         drop(faulty);
+        outcome?;
         check::<Fixture>(
             law,
             matches!(shutdown, EntityShutdown::Settled { .. })
@@ -410,16 +450,21 @@ where
                 reason: Refusal::Unavailable,
                 ..
             })
-        ) && harness.inner.activations() == 0
-            && harness
-                .observer
-                .snapshot()
-                .contains(&ObservedFailureKind::Membership),
+        ) && harness.inner.activations() == 0,
         || {
             format!(
-                "unadmitted activation hydrated or lost error: activations={}, observer={:?}",
+                "unadmitted activation succeeded or hydrated entity: denied={denied:?}, activations={}",
                 harness.inner.activations(),
-                harness.observer.snapshot()
+            )
+        },
+    )?;
+    let observed_after_denied = harness.observer.wait_for_len::<Fixture>(law, 1).await?;
+    check::<Fixture>(
+        law,
+        observed_after_denied.contains(&ObservedFailureKind::Membership),
+        || {
+            format!(
+                "unadmitted activation lost Membership error: observer={observed_after_denied:?}"
             )
         },
     )?;
@@ -450,17 +495,21 @@ where
         .await;
     check::<Fixture>(
         law,
-        uncertain.is_err()
-            && harness.inner.activations() == 0
-            && harness
-                .observer
-                .snapshot()
-                .contains(&ObservedFailureKind::Uncertain),
+        uncertain.is_err() && harness.inner.activations() == 0,
         || {
             format!(
-                "uncertain acquisition hydrated entity: activations={}, observer={:?}",
+                "uncertain acquisition succeeded or hydrated entity: uncertain={uncertain:?}, activations={}",
                 harness.inner.activations(),
-                harness.observer.snapshot()
+            )
+        },
+    )?;
+    let observed_after_uncertain = harness.observer.wait_for_len::<Fixture>(law, 2).await?;
+    check::<Fixture>(
+        law,
+        observed_after_uncertain.contains(&ObservedFailureKind::Uncertain),
+        || {
+            format!(
+                "uncertain acquisition lost Uncertain error: observer={observed_after_uncertain:?}"
             )
         },
     )?;
@@ -571,19 +620,23 @@ pub(super) async fn verify_place06<Fixture: PlacementFixture>(
             entity_runtime: &entity_runtime,
             inner: &inner,
         };
-        verify_place06_supersession::<Fixture, _>(
-            &authority,
-            &scenario,
-            clock.now(),
-            &harness,
-            &scope_1,
-        )
-        .await?;
-        verify_place06_expiry::<Fixture, _>(fixture, &authority, &clock, &harness, &scope_2)
+        let outcome: LawResult<Fixture> = async {
+            verify_place06_supersession::<Fixture, _>(
+                &authority,
+                &scenario,
+                clock.now(),
+                &harness,
+                &scope_1,
+            )
             .await?;
+            verify_place06_expiry::<Fixture, _>(fixture, &authority, &clock, &harness, &scope_2)
+                .await
+        }
+        .await;
 
         let shutdown = entity_runtime.shutdown().await;
         drop(entity_runtime);
+        outcome?;
         check::<Fixture>(
             law,
             matches!(shutdown, EntityShutdown::Settled { .. }),
@@ -775,66 +828,160 @@ pub(super) async fn verify_place10<Fixture: PlacementFixture>(
         .with_observer(observer.clone());
         let entity_runtime = EntityRuntime::new(DirectoryConfig::default(), gated);
 
-        verify_place10_cooldown_and_burst::<Fixture, _>(
-            &entity_runtime,
-            &counting,
-            &storm,
-            &inner,
-            &observer,
-        )
-        .await?;
+        let harness = Place10Harness {
+            authority: &authority,
+            clock: &clock,
+            deployment: &deployment,
+            entity_runtime: &entity_runtime,
+            counting: &counting,
+            storm: &storm,
+            inner: &inner,
+            observer: &observer,
+        };
+        let outcome: LawResult<Fixture> = async {
+            verify_place10_cooldown_and_burst::<Fixture, _>(&harness).await?;
 
-        let _ = fixture
-            .advance_clock_by(authority.as_ref(), nz64(55))
-            .await
-            .map_err(fixture_error::<Fixture>)?;
-        let cancel_scope = sample_scope(&deployment, "cancel-probe");
-        for _ in 0..4 {
-            let reservation = storm
-                .try_reserve(cancel_scope.clone(), clock.now())
-                .map_err(|err| {
-                    violated::<Fixture>(law, format!("expected storm slot after reset: {err:?}"))
-                })?;
-            drop(reservation);
+            // Advance past window_ticks (50) and deterministically verify
+            // StormRefusal::InFlightLimitExceeded + RAII cancel-and-drop release.
+            let _ = fixture
+                .advance_clock_by(authority.as_ref(), nz64(55))
+                .await
+                .map_err(fixture_error::<Fixture>)?;
+            verify_place10_in_flight_and_cancel::<Fixture, _>(fixture, &harness).await
         }
-        let after_cancels = storm.try_reserve(cancel_scope, clock.now());
+        .await;
+
         let shutdown = entity_runtime.shutdown().await;
         drop(entity_runtime);
         drop(counting);
+        outcome?;
         check::<Fixture>(
             law,
-            storm.in_flight() == 0
-                && matches!(after_cancels, Err(StormRefusal::BurstBudgetExceeded { .. }))
-                && matches!(shutdown, EntityShutdown::Settled { .. }),
-            || format!(
-                "cancel-and-drop bypassed burst cap: in_flight={}, after_cancels={after_cancels:?}",
-                storm.in_flight()
-            ),
+            storm.in_flight() == 0 && matches!(shutdown, EntityShutdown::Settled { .. }),
+            || {
+                format!(
+                    "place10 shutdown did not settle or leaked in_flight: in_flight={}, shutdown={shutdown:?}",
+                    storm.in_flight()
+                )
+            },
         )
     })
     .await
 }
 
-async fn verify_place10_cooldown_and_burst<Fixture: PlacementFixture, RuntimePort>(
-    entity_runtime: &EntityRuntime<String, String, RuntimePort>,
-    counting: &CountingAuthority<Arc<Fixture::Authority>>,
-    storm: &SharedStormLimiter,
-    inner: &CountingEntityPort,
-    observer: &RecordingObserver,
+struct Place10Harness<'a, Authority, Clock, RuntimePort>
+where
+    RuntimePort: LocalEntityRuntime<String, String, Origin = ()>,
+{
+    authority: &'a Arc<Authority>,
+    clock: &'a Arc<Clock>,
+    deployment: &'a DeploymentId,
+    entity_runtime: &'a EntityRuntime<String, String, RuntimePort>,
+    counting: &'a CountingAuthority<Arc<Authority>>,
+    storm: &'a SharedStormLimiter,
+    inner: &'a CountingEntityPort,
+    observer: &'a RecordingObserver,
+}
+
+async fn verify_place10_in_flight_and_cancel<Fixture: PlacementFixture, RuntimePort>(
+    fixture: &Fixture,
+    harness: &Place10Harness<'_, Fixture::Authority, Fixture::Clock, RuntimePort>,
 ) -> LawResult<Fixture>
 where
     RuntimePort: LocalEntityRuntime<String, String, Origin = ()>,
 {
     let law = PlacementLaw::Place10ActivationStormBounds;
-    let first = entity_runtime
+    let calls_before = harness.counting.acquire_calls();
+    let probe_a = harness
+        .storm
+        .try_reserve(
+            sample_scope(harness.deployment, "inflight-a"),
+            harness.clock.now(),
+        )
+        .map_err(|err| violated::<Fixture>(law, format!("expected in-flight slot 1: {err:?}")))?;
+    let probe_b = harness
+        .storm
+        .try_reserve(
+            sample_scope(harness.deployment, "inflight-b"),
+            harness.clock.now(),
+        )
+        .map_err(|err| violated::<Fixture>(law, format!("expected in-flight slot 2: {err:?}")))?;
+    let shed = harness
+        .entity_runtime
+        .admit(
+            (),
+            EntityId::new(String::from("storm-inflight-3")),
+            String::from("m"),
+        )
+        .await;
+    drop(probe_a);
+    drop(probe_b);
+    check::<Fixture>(
+        law,
+        shed.is_err()
+            && harness.counting.acquire_calls() == calls_before
+            && harness.inner.activations() == 0
+            && harness.storm.in_flight() == 0,
+        || {
+            format!(
+                "in-flight cap did not shed excess activation: shed={shed:?}, calls={}",
+                harness.counting.acquire_calls(),
+            )
+        },
+    )?;
+    let observed = harness.observer.wait_for_len::<Fixture>(law, 22).await?;
+    check::<Fixture>(
+        law,
+        observed.contains(&ObservedFailureKind::StormInFlight),
+        || format!("in-flight cap lost StormInFlight observation: observer={observed:?}"),
+    )?;
+
+    let _ = fixture
+        .advance_clock_by(harness.authority.as_ref(), nz64(55))
+        .await
+        .map_err(fixture_error::<Fixture>)?;
+    let cancel_scope = sample_scope(harness.deployment, "cancel-probe");
+    for _ in 0..4 {
+        let reservation = harness
+            .storm
+            .try_reserve(cancel_scope.clone(), harness.clock.now())
+            .map_err(|err| {
+                violated::<Fixture>(law, format!("expected storm slot after reset: {err:?}"))
+            })?;
+        drop(reservation);
+    }
+    let after_cancels = harness.storm.try_reserve(cancel_scope, harness.clock.now());
+    check::<Fixture>(
+        law,
+        harness.storm.in_flight() == 0
+            && matches!(after_cancels, Err(StormRefusal::BurstBudgetExceeded { .. })),
+        || {
+            format!(
+                "cancel-and-drop bypassed burst cap: in_flight={}, after_cancels={after_cancels:?}",
+                harness.storm.in_flight()
+            )
+        },
+    )
+}
+
+async fn verify_place10_cooldown_and_burst<Fixture: PlacementFixture, RuntimePort>(
+    harness: &Place10Harness<'_, Fixture::Authority, Fixture::Clock, RuntimePort>,
+) -> LawResult<Fixture>
+where
+    RuntimePort: LocalEntityRuntime<String, String, Origin = ()>,
+{
+    let law = PlacementLaw::Place10ActivationStormBounds;
+    let first = harness
+        .entity_runtime
         .admit(
             (),
             EntityId::new(String::from("storm-s0")),
             String::from("m1"),
         )
         .await;
-    let calls_after_first = counting.acquire_calls();
-    let second = entity_runtime
+    let calls_after_first = harness.counting.acquire_calls();
+    let second = harness
+        .entity_runtime
         .admit(
             (),
             EntityId::new(String::from("storm-s0")),
@@ -846,46 +993,48 @@ where
         first.is_err()
             && second.is_err()
             && calls_after_first == 1
-            && counting.acquire_calls() == 1
-            && observer
-                .snapshot()
-                .contains(&ObservedFailureKind::StormCooldown),
+            && harness.counting.acquire_calls() == 1,
         || {
             format!(
-                "cooldown did not shed repeat attempt: calls={}, observer={:?}",
-                counting.acquire_calls(),
-                observer.snapshot()
+                "cooldown did not shed repeat attempt: first={first:?}, second={second:?}, calls={}",
+                harness.counting.acquire_calls(),
             )
         },
+    )?;
+    let observed_after_second = harness.observer.wait_for_len::<Fixture>(law, 2).await?;
+    check::<Fixture>(
+        law,
+        observed_after_second.contains(&ObservedFailureKind::StormCooldown),
+        || format!("cooldown lost StormCooldown observation: observer={observed_after_second:?}"),
     )?;
 
     for index in 1..20_u32 {
         let id = format!("storm-distinct-{index}");
-        let attempt = entity_runtime
+        let attempt = harness
+            .entity_runtime
             .admit((), EntityId::new(id), String::from("burst"))
             .await;
         check::<Fixture>(law, attempt.is_err(), || {
             format!("unadmitted storm attempt {index} unexpectedly succeeded")
         })?;
-        check::<Fixture>(law, storm.negative_scope_count() <= 3, || {
+        check::<Fixture>(law, harness.storm.negative_scope_count() <= 3, || {
             format!(
                 "negative_scope_count exceeded cap 3: {}",
-                storm.negative_scope_count()
+                harness.storm.negative_scope_count()
             )
         })?;
     }
+    let observed_after_burst = harness.observer.wait_for_len::<Fixture>(law, 21).await?;
     check::<Fixture>(
         law,
-        counting.acquire_calls() == 4
-            && observer
-                .snapshot()
-                .contains(&ObservedFailureKind::StormBurst)
-            && inner.activations() == 0,
+        harness.counting.acquire_calls() == 4
+            && observed_after_burst.contains(&ObservedFailureKind::StormBurst)
+            && harness.inner.activations() == 0,
         || {
             format!(
-                "burst storm not bounded at 4: calls={}, activations={}",
-                counting.acquire_calls(),
-                inner.activations()
+                "burst storm not bounded at 4: calls={}, activations={}, observer={observed_after_burst:?}",
+                harness.counting.acquire_calls(),
+                harness.inner.activations(),
             )
         },
     )

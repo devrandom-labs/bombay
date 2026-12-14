@@ -11,7 +11,9 @@ use crate::domain::placement::{
     Holder, MigrationId, Ownership, OwnershipEpoch, PlacementClaim, PlacementGrant, PlacementScope,
 };
 
-use super::snapshot::{PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead};
+use super::snapshot::{
+    PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementRow,
+};
 
 /// Validated bounds for [`ActiveGrantTable`].
 #[must_use]
@@ -65,6 +67,34 @@ pub enum ActiveGrantError {
     WrongScope,
     #[error("renewal does not match the live grant epoch or fails to extend expiry")]
     InvalidRenewal,
+    #[error("placement grant epoch {observed:?} is stale behind scope high-water {high_water:?}")]
+    StaleEpoch {
+        observed: OwnershipEpoch,
+        high_water: OwnershipEpoch,
+    },
+}
+
+/// Affine promotion failure returning both the retained [`ReservedScopeSlot`]
+/// (keeping the `Acquiring` slot occupied during caller rollback) and the
+/// exact [`ActiveGrantError`].
+#[must_use]
+#[derive(Debug)]
+pub struct SlotPromotionError {
+    reservation: Box<ReservedScopeSlot>,
+    error: ActiveGrantError,
+}
+
+impl SlotPromotionError {
+    /// Borrow the exact [`ActiveGrantError`] that prevented promotion.
+    pub const fn error(&self) -> ActiveGrantError {
+        self.error
+    }
+
+    /// Drop the retained `Acquiring` reservation and return the underlying error.
+    pub fn release_reservation(self) -> ActiveGrantError {
+        drop(self.reservation);
+        self.error
+    }
 }
 
 /// Result of reconciling an authoritative [`PlacementRead`] against [`ActiveGrantTable`].
@@ -111,13 +141,51 @@ enum SlotEntry {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScopeEpochFloor {
+    /// Highest epoch observed as live for the local holder; local grants with
+    /// `epoch < floor` are stale.
+    LocalObserved(OwnershipEpoch),
+    /// Highest epoch observed as vacant, retired, expired, or held by another
+    /// holder; any local grant with `epoch <= floor` is stale.
+    SupersededThrough(OwnershipEpoch),
+}
+
+impl ScopeEpochFloor {
+    const fn epoch(self) -> OwnershipEpoch {
+        match self {
+            Self::LocalObserved(epoch) | Self::SupersededThrough(epoch) => epoch,
+        }
+    }
+
+    fn rejects_local_grant(self, candidate: OwnershipEpoch) -> bool {
+        match self {
+            Self::LocalObserved(high_water) => candidate < high_water,
+            Self::SupersededThrough(high_water) => candidate <= high_water,
+        }
+    }
+
+    fn merge(self, next: Self) -> Self {
+        match self.epoch().cmp(&next.epoch()) {
+            core::cmp::Ordering::Less => next,
+            core::cmp::Ordering::Greater => self,
+            core::cmp::Ordering::Equal => match (self, next) {
+                (Self::SupersededThrough(epoch), _) | (_, Self::SupersededThrough(epoch)) => {
+                    Self::SupersededThrough(epoch)
+                }
+                (Self::LocalObserved(epoch), Self::LocalObserved(_)) => Self::LocalObserved(epoch),
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ActiveGrantState {
     local_holder: Holder,
     config: ActiveGrantConfig,
     entries: BTreeMap<PlacementScope, SlotEntry>,
     node_high_water: Option<OwnershipEpoch>,
-    high_water_by_scope: BTreeMap<PlacementScope, OwnershipEpoch>,
+    high_water_by_scope: BTreeMap<PlacementScope, ScopeEpochFloor>,
     inactive_high_water_lru: VecDeque<PlacementScope>,
 }
 
@@ -139,13 +207,14 @@ impl ActiveGrantState {
         }
     }
 
-    fn record_high_water(&mut self, scope: &PlacementScope, epoch: OwnershipEpoch) {
+    fn record_high_water(&mut self, scope: &PlacementScope, floor: ScopeEpochFloor) {
+        let epoch = floor.epoch();
         self.node_high_water = Some(
             self.node_high_water
                 .map_or(epoch, |previous| previous.max(epoch)),
         );
         if let Some(existing) = self.high_water_by_scope.get_mut(scope) {
-            *existing = (*existing).max(epoch);
+            *existing = existing.merge(floor);
             return;
         }
         let limit = self.config.max_active_grants.get();
@@ -157,10 +226,26 @@ impl ActiveGrantState {
                 self.high_water_by_scope.remove(&candidate);
             }
         }
-        self.high_water_by_scope.insert(scope.clone(), epoch);
+        self.high_water_by_scope.insert(scope.clone(), floor);
         if !self.entries.contains_key(scope) {
             self.inactive_high_water_lru.push_back(scope.clone());
         }
+    }
+
+    fn check_epoch_installable(
+        &self,
+        scope: &PlacementScope,
+        epoch: OwnershipEpoch,
+    ) -> Result<(), ActiveGrantError> {
+        if let Some(floor) = self.high_water_by_scope.get(scope).copied()
+            && floor.rejects_local_grant(epoch)
+        {
+            return Err(ActiveGrantError::StaleEpoch {
+                observed: epoch,
+                high_water: floor.epoch(),
+            });
+        }
+        Ok(())
     }
 
     fn check_live_locked(
@@ -171,7 +256,10 @@ impl ActiveGrantState {
     ) -> Result<PlacementGrant, PlacementAdmissionRefusal> {
         let Some(SlotEntry::Live { grant, restriction }) = self.entries.get(scope) else {
             return Err(PlacementAdmissionRefusal::Vacant {
-                last_issued: self.high_water_by_scope.get(scope).copied(),
+                last_issued: self
+                    .high_water_by_scope
+                    .get(scope)
+                    .map(|floor| floor.epoch()),
             });
         };
         if now >= grant.expires_at() {
@@ -226,18 +314,18 @@ impl ActiveGrantState {
 
     fn reconcile_held_lease(
         &mut self,
-        scope: &PlacementScope,
+        row: &PlacementRow,
         read: &PlacementRead,
         lease: &crate::domain::placement::Lease,
-        now: AuthorityTime,
-        current_grant: PlacementGrant,
+        current_grant: &PlacementGrant,
         current_restriction: ActiveRestriction,
     ) -> ReconcileOutcome {
+        let scope = &row.scope;
+        let now = row.now;
         let scope_hw = self
             .high_water_by_scope
             .get(scope)
-            .copied()
-            .unwrap_or(current_grant.claim().epoch);
+            .map_or(current_grant.claim().epoch, |floor| floor.epoch());
         let observed_epoch = lease.epoch();
         if observed_epoch < scope_hw {
             return ReconcileOutcome::IgnoredStaleEpoch {
@@ -245,28 +333,57 @@ impl ActiveGrantState {
                 high_water: scope_hw,
             };
         }
-        self.record_high_water(scope, observed_epoch);
-        if lease.holder() != &self.local_holder
-            || observed_epoch > current_grant.claim().epoch
-            || now >= lease.expires_at()
-        {
+        if lease.holder() != &self.local_holder {
+            self.record_high_water(scope, ScopeEpochFloor::SupersededThrough(observed_epoch));
             return self
                 .evict_live(scope)
                 .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted);
         }
+        if observed_epoch > current_grant.claim().epoch {
+            self.record_high_water(scope, ScopeEpochFloor::LocalObserved(observed_epoch));
+            return self
+                .evict_live(scope)
+                .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted);
+        }
+        // Same-epoch read for the local holder: an out-of-order pre-renewal
+        // snapshot carries an older `expires_at` than our live grant. Never
+        // regress expiry or falsely evict a validly renewed grant.
+        let effective_expiry = lease.expires_at().max(current_grant.expires_at());
+        if now >= effective_expiry {
+            self.record_high_water(scope, ScopeEpochFloor::SupersededThrough(observed_epoch));
+            return self
+                .evict_live(scope)
+                .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted);
+        }
+        self.record_high_water(scope, ScopeEpochFloor::LocalObserved(observed_epoch));
         if let Some(freeze) = read.freeze() {
-            if freeze.source() == current_grant.claim()
-                && let Ok(updated) = read.grant()
-            {
+            if freeze.source() == current_grant.claim() {
+                let retained_grant = read.grant().map_or_else(
+                    |_| current_grant.clone(),
+                    |updated| {
+                        if updated.expires_at() < current_grant.expires_at() {
+                            current_grant.clone()
+                        } else {
+                            updated
+                        }
+                    },
+                );
                 let migration = freeze.id();
-                self.update_live(scope, updated.clone(), ActiveRestriction::Frozen(migration));
+                self.update_live(
+                    scope,
+                    retained_grant.clone(),
+                    ActiveRestriction::Frozen(migration),
+                );
                 return ReconcileOutcome::Frozen {
-                    grant: updated,
+                    grant: retained_grant,
                     migration,
                 };
             }
             self.set_restriction(scope, ActiveRestriction::Unavailable);
             return ReconcileOutcome::RestrictedUnavailable;
+        }
+        if lease.expires_at() < current_grant.expires_at() {
+            return ReconcileOutcome::Unchanged;
         }
         match read.check_admission(
             scope,
@@ -274,7 +391,7 @@ impl ActiveGrantState {
             PlacementEpochFence::Exact(current_grant.claim().epoch),
         ) {
             Ok(updated) => {
-                if updated == current_grant && current_restriction == ActiveRestriction::Open {
+                if &updated == current_grant && current_restriction == ActiveRestriction::Open {
                     ReconcileOutcome::Unchanged
                 } else {
                     self.update_live(scope, updated.clone(), ActiveRestriction::Open);
@@ -289,16 +406,11 @@ impl ActiveGrantState {
                 self.set_restriction(scope, ActiveRestriction::Unavailable);
                 ReconcileOutcome::RestrictedUnavailable
             }
-            Err(PlacementAdmissionRefusal::Frozen(migration)) => {
-                self.set_restriction(scope, ActiveRestriction::Frozen(migration));
-                ReconcileOutcome::Frozen {
-                    grant: current_grant,
-                    migration,
-                }
+            Err(_) => {
+                self.record_high_water(scope, ScopeEpochFloor::SupersededThrough(observed_epoch));
+                self.evict_live(scope)
+                    .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted)
             }
-            Err(_) => self
-                .evict_live(scope)
-                .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted),
         }
     }
 }
@@ -365,6 +477,29 @@ impl ActiveGrantTable {
         state.node_high_water
     }
 
+    /// Highest [`OwnershipEpoch`] recorded locally for `scope`, if any.
+    #[must_use]
+    pub fn scope_high_water(&self, scope: &PlacementScope) -> Option<OwnershipEpoch> {
+        let state = self.inner.lock();
+        state
+            .high_water_by_scope
+            .get(scope)
+            .map(|floor| floor.epoch())
+    }
+
+    /// Verify that `grant` belongs to `local_holder` and does not regress behind
+    /// `scope`'s recorded high-water floor before hydrating an entity.
+    ///
+    /// # Errors
+    /// Returns [`ActiveGrantError::WrongHolder`] or [`ActiveGrantError::StaleEpoch`].
+    pub fn check_installable(&self, grant: &PlacementGrant) -> Result<(), ActiveGrantError> {
+        let state = self.inner.lock();
+        if grant.claim().holder != state.local_holder {
+            return Err(ActiveGrantError::WrongHolder);
+        }
+        state.check_epoch_installable(&grant.claim().scope, grant.claim().epoch)
+    }
+
     /// Return the currently installed `Live` grant for `scope` regardless of restriction
     /// (`None` when absent or still `Acquiring`).
     #[must_use]
@@ -404,21 +539,22 @@ impl ActiveGrantTable {
     /// Install an already-acquired grant directly into `Live` state.
     ///
     /// # Errors
-    /// Returns [`ActiveGrantError::WrongHolder`], [`ActiveGrantError::AlreadyPresent`],
-    /// or [`ActiveGrantError::CapacityExhausted`].
+    /// Returns [`ActiveGrantError::WrongHolder`], [`ActiveGrantError::StaleEpoch`],
+    /// [`ActiveGrantError::AlreadyPresent`], or [`ActiveGrantError::CapacityExhausted`].
     pub fn install_live(&self, grant: PlacementGrant) -> Result<(), ActiveGrantError> {
         let mut state = self.inner.lock();
         if grant.claim().holder != state.local_holder {
             return Err(ActiveGrantError::WrongHolder);
         }
         let scope = grant.claim().scope.clone();
+        let epoch = grant.claim().epoch;
+        state.check_epoch_installable(&scope, epoch)?;
         if state.entries.contains_key(&scope) {
             return Err(ActiveGrantError::AlreadyPresent);
         }
         if state.entries.len() >= state.config.max_active_grants.get() {
             return Err(ActiveGrantError::CapacityExhausted);
         }
-        let epoch = grant.claim().epoch;
         state.remove_from_inactive_lru(&scope);
         state.entries.insert(
             scope.clone(),
@@ -427,7 +563,7 @@ impl ActiveGrantTable {
                 restriction: ActiveRestriction::Open,
             },
         );
-        state.record_high_water(&scope, epoch);
+        state.record_high_water(&scope, ScopeEpochFloor::LocalObserved(epoch));
         Ok(())
     }
 
@@ -453,7 +589,8 @@ impl ActiveGrantTable {
         Ok(())
     }
 
-    /// Remove the exact live claim, immediately closing local admission and advertisement.
+    /// Remove the exact live claim, immediately closing local admission and advertisement
+    /// and advancing `scope`'s high-water floor past the retired epoch.
     #[must_use]
     pub fn remove_claim(&self, claim: &PlacementClaim) -> Option<PlacementGrant> {
         let mut state = self.inner.lock();
@@ -464,6 +601,10 @@ impl ActiveGrantTable {
         if !matches {
             return None;
         }
+        state.record_high_water(
+            &claim.scope,
+            ScopeEpochFloor::SupersededThrough(claim.epoch),
+        );
         state.evict_live(&claim.scope)
     }
 
@@ -477,13 +618,37 @@ impl ActiveGrantTable {
         let mut state = self.inner.lock();
         let (current_grant, current_restriction) = match state.entries.get(scope) {
             Some(SlotEntry::Live { grant, restriction }) => (grant.as_ref().clone(), *restriction),
-            Some(SlotEntry::Acquiring) | None => return ReconcileOutcome::Unchanged,
+            Some(SlotEntry::Acquiring) | None => {
+                if let Some(row) = read.row()
+                    && &row.scope == scope
+                {
+                    match &row.ownership {
+                        Ownership::Unassigned => {}
+                        Ownership::Vacant(epoch) => {
+                            state.record_high_water(
+                                scope,
+                                ScopeEpochFloor::SupersededThrough(*epoch),
+                            );
+                        }
+                        Ownership::Held(lease) => {
+                            let floor = if lease.holder() == &state.local_holder
+                                && row.now < lease.expires_at()
+                            {
+                                ScopeEpochFloor::LocalObserved(lease.epoch())
+                            } else {
+                                ScopeEpochFloor::SupersededThrough(lease.epoch())
+                            };
+                            state.record_high_water(scope, floor);
+                        }
+                    }
+                }
+                return ReconcileOutcome::Unchanged;
+            }
         };
         let scope_hw = state
             .high_water_by_scope
             .get(scope)
-            .copied()
-            .unwrap_or(current_grant.claim().epoch);
+            .map_or(current_grant.claim().epoch, |floor| floor.epoch());
 
         let Some(row) = read.row() else {
             state.set_restriction(scope, ActiveRestriction::Unavailable);
@@ -504,19 +669,14 @@ impl ActiveGrantTable {
                         high_water: scope_hw,
                     };
                 }
-                state.record_high_water(scope, *epoch);
+                state.record_high_water(scope, ScopeEpochFloor::SupersededThrough(*epoch));
                 state
                     .evict_live(scope)
                     .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted)
             }
-            Ownership::Held(lease) => state.reconcile_held_lease(
-                scope,
-                read,
-                lease,
-                row.now,
-                current_grant,
-                current_restriction,
-            ),
+            Ownership::Held(lease) => {
+                state.reconcile_held_lease(row, read, lease, &current_grant, current_restriction)
+            }
         }
     }
 
@@ -592,29 +752,46 @@ impl ActiveGrantTable {
 impl ReservedScopeSlot {
     /// Promote this `Acquiring` reservation into a live grant.
     ///
-    /// On error, this reservation is dropped and its `Acquiring` slot is released.
+    /// On error, returns [`SlotPromotionError`] carrying both the retained
+    /// `ReservedScopeSlot` (so the `Acquiring` slot remains occupied until the
+    /// caller finishes rolling back) and the exact [`ActiveGrantError`].
     ///
     /// # Errors
-    /// Returns [`ActiveGrantError::WrongScope`] or [`ActiveGrantError::WrongHolder`].
-    pub fn promote_live(mut self, grant: PlacementGrant) -> Result<(), ActiveGrantError> {
-        let mut state = self.table.inner.lock();
-        if grant.claim().scope != self.scope {
-            return Err(ActiveGrantError::WrongScope);
+    /// Returns [`SlotPromotionError`] wrapping [`ActiveGrantError::WrongScope`],
+    /// [`ActiveGrantError::WrongHolder`], or [`ActiveGrantError::StaleEpoch`].
+    pub fn promote_live(mut self, grant: PlacementGrant) -> Result<(), SlotPromotionError> {
+        let check = {
+            let mut state = self.table.inner.lock();
+            if grant.claim().scope != self.scope {
+                Err(ActiveGrantError::WrongScope)
+            } else if grant.claim().holder != state.local_holder {
+                Err(ActiveGrantError::WrongHolder)
+            } else if let Err(err) = state.check_epoch_installable(&self.scope, grant.claim().epoch)
+            {
+                Err(err)
+            } else {
+                let epoch = grant.claim().epoch;
+                state.entries.insert(
+                    self.scope.clone(),
+                    SlotEntry::Live {
+                        grant: Box::new(grant),
+                        restriction: ActiveRestriction::Open,
+                    },
+                );
+                state.record_high_water(&self.scope, ScopeEpochFloor::LocalObserved(epoch));
+                Ok(())
+            }
+        };
+        match check {
+            Ok(()) => {
+                self.state = SlotReservationState::Promoted;
+                Ok(())
+            }
+            Err(error) => Err(SlotPromotionError {
+                reservation: Box::new(self),
+                error,
+            }),
         }
-        if grant.claim().holder != state.local_holder {
-            return Err(ActiveGrantError::WrongHolder);
-        }
-        let epoch = grant.claim().epoch;
-        state.entries.insert(
-            self.scope.clone(),
-            SlotEntry::Live {
-                grant: Box::new(grant),
-                restriction: ActiveRestriction::Open,
-            },
-        );
-        state.record_high_water(&self.scope, epoch);
-        self.state = SlotReservationState::Promoted;
-        Ok(())
     }
 }
 

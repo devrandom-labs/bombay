@@ -27,7 +27,7 @@ pub use crate::domain::placement::{
 
 pub use active::{
     ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck,
-    ReconcileOutcome, ReservedScopeSlot,
+    ReconcileOutcome, ReservedScopeSlot, SlotPromotionError,
 };
 pub use membership::{
     MemberEligibility, MembershipCapacityError, MembershipConfig, MembershipPolicy,
@@ -211,7 +211,44 @@ pub enum PlacementPortError<Cause: Error + Send + Sync + 'static = Infallible> {
     Uncertain(#[source] Cause),
 }
 
+impl<Cause: Error + Send + Sync + 'static> PlacementPortError<Cause> {
+    /// Canonically convert a Layer 2a [`PlacementRefusal`] into [`PlacementPortError`],
+    /// lifting [`PlacementRefusal::Fence`] directly into [`PlacementPortError::Fence`].
+    pub fn from_refusal(refusal: PlacementRefusal<'_>) -> Self {
+        match refusal {
+            PlacementRefusal::Fence(fence) => Self::Fence(fence),
+            other => Self::Refused(OwnedPlacementRefusal::from(other)),
+        }
+    }
+
+    /// Return the underlying [`FenceRefusal`] whether carried in [`Self::Fence`]
+    /// or [`Self::Refused`]`(`[`OwnedPlacementRefusal::Fence`]`)`.
+    #[must_use]
+    pub const fn as_fence(&self) -> Option<FenceRefusal> {
+        match self {
+            Self::Fence(fence) | Self::Refused(OwnedPlacementRefusal::Fence(fence)) => Some(*fence),
+            Self::Membership(_)
+            | Self::Refused(_)
+            | Self::CapacityExhausted
+            | Self::Unavailable(_)
+            | Self::Uncertain(_) => None,
+        }
+    }
+}
+
+impl<Cause: Error + Send + Sync + 'static> From<PlacementRefusal<'_>>
+    for PlacementPortError<Cause>
+{
+    fn from(refusal: PlacementRefusal<'_>) -> Self {
+        Self::from_refusal(refusal)
+    }
+}
+
 /// Narrow Layer 2b placement authority port (`ADR 0001`).
+///
+/// Backends translating Layer 2a [`PlacementRefusal`] decisions should use
+/// [`PlacementPortError::from_refusal`] (or `PlacementPortError::from`) so
+/// fence rejections are canonically lifted into [`PlacementPortError::Fence`].
 pub trait PlacementAuthorityPort: Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
 

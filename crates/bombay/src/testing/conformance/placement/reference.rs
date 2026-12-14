@@ -106,6 +106,10 @@ impl ReferencePlacementAuthority {
     }
 
     /// Set the fault-injection mode on this reference authority.
+    ///
+    /// Fault injection applies to all [`PlacementAuthorityPort`] operations, and
+    /// `Unavailable` also returns [`PlacementRead::unavailable`] from
+    /// `durable::placement::Assignments::observe`.
     pub fn set_fault_mode(&self, mode: PlacementFaultMode) {
         self.inner.set_mode(mode);
     }
@@ -222,7 +226,15 @@ impl Assignments<String> for ReferencePlacementAuthority {
         &self,
         claim: &PlacementClaim,
     ) -> impl Future<Output = Result<PlacementRead, Self::Error>> + Send {
-        Assignments::observe(self.inner.inner(), claim)
+        let mode = self.inner.mode();
+        let inner = self.inner.inner().clone();
+        let claim = claim.clone();
+        async move {
+            if matches!(mode, PlacementFaultMode::Unavailable) {
+                return Ok(PlacementRead::unavailable());
+            }
+            Assignments::observe(&inner, &claim).await
+        }
     }
 
     fn confirm(

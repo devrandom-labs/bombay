@@ -140,14 +140,19 @@ where
     ActiveGrant(ActiveGrantError),
     Placement(PlacementPortError<PortError>),
     GrantMismatch {
-        expected_scope: PlacementScope,
-        expected_holder: Holder,
+        expected_scope: Box<PlacementScope>,
+        expected_holder: Box<Holder>,
         observed: Box<PlacementGrant>,
     },
     GrantExpiredDuringActivation {
         grant: Box<PlacementGrant>,
         observed_now: AuthorityTime,
         retirement_failure: Option<InnerRetirementFailure>,
+    },
+    PromotionFailed {
+        error: ActiveGrantError,
+        cleanup_failure:
+            Option<Box<GrantGatedRetirementFailure<InnerRetirementFailure, PortError>>>,
     },
     Inner {
         error: InnerError,
@@ -189,6 +194,14 @@ where
                 .field("observed_now", observed_now)
                 .field("has_retirement_failure", &retirement_failure.is_some())
                 .finish(),
+            Self::PromotionFailed {
+                error,
+                cleanup_failure,
+            } => formatter
+                .debug_struct("PromotionFailed")
+                .field("error", error)
+                .field("has_cleanup_failure", &cleanup_failure.is_some())
+                .finish(),
             Self::Inner { grant_release, .. } => formatter
                 .debug_struct("Inner")
                 .field("error_type", &core::any::type_name::<InnerError>())
@@ -221,6 +234,16 @@ where
                 formatter,
                 "placement grant expired during activation at {observed_now:?}"
             ),
+            Self::PromotionFailed {
+                error,
+                cleanup_failure,
+            } => match cleanup_failure {
+                Some(_) => write!(
+                    formatter,
+                    "active grant promotion failed ({error}) and rollback cleanup failed"
+                ),
+                None => write!(formatter, "active grant promotion failed: {error}"),
+            },
             Self::Inner { grant_release, .. } => match grant_release {
                 Some(release) => write!(
                     formatter,
@@ -323,6 +346,73 @@ impl<Inner, Authority, Resolver, Clock, Observer>
     pub const fn active_grants(&self) -> &ActiveGrantTable {
         &self.active_grants
     }
+
+    async fn rollback_failed_promotion<Id, Command>(
+        &self,
+        entity_id: &EntityId<Id>,
+        activation_id: ActivationId,
+        lease: Inner::Lease,
+        claim: &PlacementClaim,
+    ) -> Option<Box<GrantGatedRetirementFailure<Inner::RetirementFailure, Authority::Error>>>
+    where
+        Id: Clone + Send + Sync + 'static,
+        Command: Send + 'static,
+        Inner: LocalEntityRuntime<Id, Command>,
+        Authority: PlacementAuthorityPort,
+    {
+        let inner_retire = self
+            .inner
+            .retire(entity_id, activation_id, lease, forced_retirement_mode())
+            .await;
+        let release_result = match self.authority.release(claim).await {
+            Ok(_) => Ok(()),
+            Err(err) if is_already_relinquished(&err) => Ok(()),
+            Err(err) => Err(err),
+        };
+        match (inner_retire, release_result) {
+            (Ok(()), Ok(())) => None,
+            (Err(inner), Ok(())) => Some(Box::new(GrantGatedRetirementFailure::Inner(inner))),
+            (Ok(()), Err(release)) => Some(Box::new(GrantGatedRetirementFailure::Release(release))),
+            (Err(inner), Err(release)) => Some(Box::new(GrantGatedRetirementFailure::Both {
+                inner,
+                release,
+            })),
+        }
+    }
+
+    fn validate_acquired_grant<InnerError, InnerRetirementFailure, PortError, ScopeError>(
+        &self,
+        expected_scope: PlacementScope,
+        expected_holder: Holder,
+        grant: PlacementGrant,
+    ) -> Result<
+        PlacementGrant,
+        GrantGatedActivationError<InnerError, InnerRetirementFailure, PortError, ScopeError>,
+    >
+    where
+        PortError: Error + Send + Sync + 'static,
+        Clock: AuthorityClock,
+    {
+        if grant.claim().scope != expected_scope || grant.claim().holder != expected_holder {
+            return Err(GrantGatedActivationError::GrantMismatch {
+                expected_scope: Box::new(expected_scope),
+                expected_holder: Box::new(expected_holder),
+                observed: Box::new(grant),
+            });
+        }
+        if let Err(err) = self.active_grants.check_installable(&grant) {
+            return Err(GrantGatedActivationError::ActiveGrant(err));
+        }
+        let pre_hydrate_now = self.clock.now();
+        if pre_hydrate_now >= grant.expires_at() {
+            return Err(GrantGatedActivationError::GrantExpiredDuringActivation {
+                grant: Box::new(grant),
+                observed_now: pre_hydrate_now,
+                retirement_failure: None,
+            });
+        }
+        Ok(grant)
+    }
 }
 
 fn forced_retirement_mode() -> RetirementMode {
@@ -336,8 +426,8 @@ fn is_already_relinquished<PortError: Error + Send + Sync + 'static>(
     error: &PlacementPortError<PortError>,
 ) -> bool {
     matches!(
-        error,
-        PlacementPortError::Fence(
+        error.as_fence(),
+        Some(
             FenceRefusal::Epoch(_)
                 | FenceRefusal::Expired { .. }
                 | FenceRefusal::Vacant { .. }
@@ -420,15 +510,14 @@ where
                 return Err(GrantGatedActivationError::Placement(err));
             }
         };
-        if grant.claim().scope != expected_scope || grant.claim().holder != local_holder {
-            drop(reserved_slot);
-            storm_reservation.commit_refused(self.clock.now());
-            return Err(GrantGatedActivationError::GrantMismatch {
-                expected_scope,
-                expected_holder: local_holder,
-                observed: Box::new(grant),
-            });
-        }
+        let grant = match self.validate_acquired_grant(expected_scope, local_holder, grant) {
+            Ok(grant) => grant,
+            Err(err) => {
+                drop(reserved_slot);
+                storm_reservation.commit_refused(self.clock.now());
+                return Err(err);
+            }
+        };
         let activated = match self.inner.activate(entity_id.clone(), activation_id).await {
             Ok(activated) => activated,
             Err(error) => {
@@ -461,20 +550,21 @@ where
                 retirement_failure,
             });
         }
-        if let Err(err) = reserved_slot.promote_live(grant.clone()) {
-            drop(
-                self.inner
-                    .retire(
-                        &entity_id,
-                        activation_id,
-                        activated.lease,
-                        forced_retirement_mode(),
-                    )
-                    .await,
-            );
-            drop(self.authority.release(grant.claim()).await);
+        if let Err(promotion_err) = reserved_slot.promote_live(grant.clone()) {
+            let cleanup_failure = self
+                .rollback_failed_promotion(
+                    &entity_id,
+                    activation_id,
+                    activated.lease,
+                    grant.claim(),
+                )
+                .await;
+            let error = promotion_err.release_reservation();
             storm_reservation.commit_refused(self.clock.now());
-            return Err(GrantGatedActivationError::ActiveGrant(err));
+            return Err(GrantGatedActivationError::PromotionFailed {
+                error,
+                cleanup_failure,
+            });
         }
         storm_reservation.commit_acquired();
         Ok(Activated {

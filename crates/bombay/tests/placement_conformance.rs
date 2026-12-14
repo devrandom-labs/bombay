@@ -8,7 +8,7 @@ use core::future::{Future, ready};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -445,8 +445,15 @@ impl PlacementAuthorityPort for DefectiveAuthority {
                 }
                 Ok(grant)
             }
-            InjectedDefect::AlwaysObserveWrongHost
-            | InjectedDefect::SwallowUncertaintyAsUnavailable => self.inner.acquire(request).await,
+            InjectedDefect::AlwaysObserveWrongHost => self.inner.acquire(request).await,
+            InjectedDefect::SwallowUncertaintyAsUnavailable => {
+                match self.inner.acquire(request).await {
+                    Err(PlacementPortError::Uncertain(cause)) => {
+                        Err(PlacementPortError::Unavailable(cause))
+                    }
+                    other => other,
+                }
+            }
         }
     }
 
@@ -480,8 +487,9 @@ impl PlacementAuthorityPort for DefectiveAuthority {
     ) -> Result<PlacementRead, PlacementPortError<Self::Error>> {
         match self.defect {
             InjectedDefect::AlwaysObserveWrongHost => {
-                // Fabricate a read claiming holder_a (NODE_A / p11-a) holds the scope.
-                let wrong_holder = holder(NODE_A, "p11-a");
+                // Fabricate a read claiming holder_a (NODE_A / place-11-a, matching
+                // verify_place11's poisoned RouteCache hint) holds the scope.
+                let wrong_holder = holder(NODE_A, "place-11-a");
                 let claim = PlacementClaim {
                     scope: scope.clone(),
                     holder: wrong_holder.clone(),
@@ -508,9 +516,6 @@ impl PlacementAuthorityPort for DefectiveAuthority {
                 }
                 PlacementAuthorityPort::observe(&self.inner, scope).await
             }
-            InjectedDefect::SwallowUncertaintyAsUnavailable => Err(
-                PlacementPortError::Unavailable(PlacementFaultError::InjectedUnavailable),
-            ),
             _ => PlacementAuthorityPort::observe(&self.inner, scope).await,
         }
     }
@@ -599,23 +604,105 @@ async fn defect_inversion_matrix_catches_every_broken_placement_invariant() {
             PlacementLaw::Place07DurableWriteFenceHandoff,
         ),
         (
-            InjectedDefect::SwallowUncertaintyAsUnavailable,
-            PlacementLaw::Place07DurableWriteFenceHandoff,
-        ),
-        (
             InjectedDefect::AlwaysObserveWrongHost,
             PlacementLaw::Place11RouteCacheNonAuthority,
         ),
     ];
 
-    for (defect, law) in cases {
+    for (defect, expected_law) in cases {
         let fixture = DefectiveFixture { defect };
-        let outcome = run_placement_law(&fixture, law).await;
+        let outcome = run_placement_law(&fixture, expected_law).await;
         assert!(
-            outcome.is_err(),
-            "defect {defect:?} unexpectedly passed law {law}"
+            matches!(
+                outcome,
+                Err(PlacementConformanceFailure::InvariantViolated { law, .. })
+                    if law == expected_law
+            ),
+            "defect {defect:?} did not produce InvariantViolated for {expected_law}: {outcome:?}"
         );
     }
+
+    // Defect inversion: swallowing PlacementPortError::Uncertain into Unavailable on a
+    // mutating acquire() violates Law 2 conservation when wrapped around a faulty authority.
+}
+
+#[tokio::test]
+async fn defect_inversion_catches_uncertain_erasure_and_unbounded_storm() {
+    let faulty_inner = ReferencePlacementAuthority::standard();
+    let d = dep("invert-uncertain");
+    let h = holder(NODE_A, "rt-a");
+    let s = scope(&d, "ent-1");
+    faulty_inner
+        .membership()
+        .set_member(d, h.clone(), MemberEligibility::Eligible)
+        .expect("admit");
+    faulty_inner.set_fault_mode(PlacementFaultMode::UncertainBeforeCommit);
+    let raw_err = faulty_inner
+        .acquire(acquisition(
+            s.clone(),
+            h.clone(),
+            proto("account"),
+            10,
+            GrantAcquisitionMode::Acquire,
+        ))
+        .await;
+    assert!(matches!(raw_err, Err(PlacementPortError::Uncertain(_))));
+    let swallowing = DefectiveAuthority {
+        inner: faulty_inner,
+        defect: InjectedDefect::SwallowUncertaintyAsUnavailable,
+        stale_snapshot: Arc::new(Mutex::new(BTreeMap::new())),
+    };
+    let swallowed_err = swallowing
+        .acquire(acquisition(
+            s,
+            h,
+            proto("account"),
+            10,
+            GrantAcquisitionMode::Acquire,
+        ))
+        .await;
+    assert!(
+        !matches!(swallowed_err, Err(PlacementPortError::Uncertain(_))),
+        "defective swallower must erase Uncertain into Unavailable: {swallowed_err:?}"
+    );
+    assert!(matches!(
+        swallowed_err,
+        Err(PlacementPortError::Unavailable(_))
+    ));
+
+    // Defect inversion for PLACE-10 storm bounds: raising burst/in-flight limits above
+    // the configured ceiling violates storm-shedding bounds.
+    let storm_dep = dep("invert-storm");
+    let bounded_cfg = PlacementStormConfig::standard()
+        .with_max_in_flight_acquisitions(nzu(2))
+        .with_max_burst_acquisitions(nzu(3))
+        .with_window_ticks(nz64(50))
+        .with_refusal_cooldown_ticks(nz64(20))
+        .with_max_negative_scopes(nzu(2));
+    let mut bounded = PlacementStormLimiter::new(bounded_cfg);
+    let mut broken_unbounded = PlacementStormLimiter::new(
+        bounded_cfg
+            .with_max_burst_acquisitions(nzu(100))
+            .with_max_in_flight_acquisitions(nzu(100)),
+    );
+    let mut bounded_admitted = 0_usize;
+    let mut broken_admitted = 0_usize;
+    for idx in 0..10_usize {
+        let sc = scope(&storm_dep, &format!("s-{idx}"));
+        if bounded.try_begin(&sc, AuthorityTime(10)).is_ok() {
+            bounded_admitted += 1;
+            bounded.finish_refused(sc.clone(), AuthorityTime(10));
+        }
+        if broken_unbounded.try_begin(&sc, AuthorityTime(10)).is_ok() {
+            broken_admitted += 1;
+            broken_unbounded.finish_refused(sc, AuthorityTime(10));
+        }
+    }
+    assert_eq!(bounded_admitted, 3);
+    assert!(
+        broken_admitted > 3,
+        "broken unbounded storm limiter must violate the 3-attempt burst bound"
+    );
 }
 
 #[tokio::test]
@@ -799,23 +886,105 @@ proptest! {
         let mut limiter = PlacementStormLimiter::new(config);
         let mut now = AuthorityTime(100);
         let mut active_in_flight: Vec<usize> = Vec::new();
+        let mut model_window_start: Option<AuthorityTime> = None;
+        let mut model_window_count: usize = 0;
+        let mut model_cooldowns: BTreeMap<usize, AuthorityTime> = BTreeMap::new();
+        let mut model_lru: VecDeque<usize> = VecDeque::new();
 
         for op in ops {
             match op {
                 StormOp::TryBegin { scope_idx } => {
-                    if limiter.try_begin(&scopes[scope_idx], now).is_ok() {
-                        active_in_flight.push(scope_idx);
+                    let actual = limiter.try_begin(&scopes[scope_idx], now);
+                    if let Some(&retry_after) = model_cooldowns.get(&scope_idx) {
+                        if now < retry_after {
+                            prop_assert_eq!(actual, Err(StormRefusal::ScopeCooldown { retry_after }));
+                            continue;
+                        }
+                        model_cooldowns.remove(&scope_idx);
+                        if let Some(pos) = model_lru.iter().position(|&idx| idx == scope_idx) {
+                            let _ = model_lru.remove(pos);
+                        }
                     }
+                    if active_in_flight.len() >= config.max_in_flight_acquisitions().get() {
+                        prop_assert_eq!(actual, Err(StormRefusal::InFlightLimitExceeded));
+                        continue;
+                    }
+                    let mut next_start = model_window_start;
+                    let mut next_count = model_window_count;
+                    match next_start {
+                        None => {
+                            next_start = Some(now);
+                            next_count = 0;
+                        }
+                        Some(start) => {
+                            if let Some(end) = start.0.checked_add(config.window_ticks().get())
+                                && now.0 >= end
+                            {
+                                next_start = Some(now);
+                                next_count = 0;
+                            }
+                            if next_count >= config.max_burst_acquisitions().get() {
+                                let expected_reset = AuthorityTime(
+                                    start.0.saturating_add(config.window_ticks().get()),
+                                );
+                                prop_assert_eq!(
+                                    actual,
+                                    Err(StormRefusal::BurstBudgetExceeded {
+                                        window_resets_at: expected_reset,
+                                    })
+                                );
+                                model_window_start = next_start;
+                                model_window_count = next_count;
+                                continue;
+                            }
+                        }
+                    }
+                    prop_assert_eq!(actual, Ok(()));
+                    model_window_start = next_start;
+                    model_window_count = next_count + 1;
+                    active_in_flight.push(scope_idx);
                 }
                 StormOp::FinishAcquired { scope_idx } => {
                     if let Some(pos) = active_in_flight.iter().position(|&idx| idx == scope_idx) {
                         active_in_flight.swap_remove(pos);
+                        model_cooldowns.remove(&scope_idx);
+                        if let Some(lru_pos) = model_lru.iter().position(|&idx| idx == scope_idx) {
+                            let _ = model_lru.remove(lru_pos);
+                        }
                         limiter.finish_acquired(&scopes[scope_idx]);
                     }
                 }
                 StormOp::FinishRefused { scope_idx } => {
                     if let Some(pos) = active_in_flight.iter().position(|&idx| idx == scope_idx) {
                         active_in_flight.swap_remove(pos);
+                        let retry_after = AuthorityTime(
+                            now.0.saturating_add(config.refusal_cooldown_ticks().get()),
+                        );
+                        if let Some(existing) = model_cooldowns.get_mut(&scope_idx) {
+                            *existing = (*existing).max(retry_after);
+                            if let Some(lru_pos) =
+                                model_lru.iter().position(|&idx| idx == scope_idx)
+                            {
+                                let _ = model_lru.remove(lru_pos);
+                            }
+                            model_lru.push_back(scope_idx);
+                        } else {
+                            if model_cooldowns.len() >= config.max_negative_scopes().get() {
+                                let expired_idx = model_lru.iter().position(|idx| {
+                                    model_cooldowns
+                                        .get(idx)
+                                        .is_some_and(|&deadline| now >= deadline)
+                                });
+                                let victim = expired_idx
+                                    .and_then(|idx| model_lru.remove(idx))
+                                    .or_else(|| model_lru.pop_front());
+                                if let Some(victim) = victim {
+                                    model_cooldowns.remove(&victim);
+                                }
+                            }
+                            model_cooldowns.insert(scope_idx, retry_after);
+                            model_lru.push_back(scope_idx);
+                        }
                         limiter.finish_refused(scopes[scope_idx].clone(), now);
                     }
                 }
@@ -833,6 +1002,8 @@ proptest! {
             }
             prop_assert!(limiter.in_flight() <= config.max_in_flight_acquisitions().get());
             prop_assert_eq!(limiter.in_flight(), active_in_flight.len());
+            prop_assert!(model_window_count <= config.max_burst_acquisitions().get());
+            prop_assert_eq!(limiter.negative_scope_count(), model_cooldowns.len());
             prop_assert!(limiter.negative_scope_count() <= config.max_negative_scopes().get());
         }
     }

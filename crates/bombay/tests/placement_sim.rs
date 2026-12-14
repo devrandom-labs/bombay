@@ -114,6 +114,17 @@ fn block_ready<F: core::future::Future>(future: F) -> F::Output {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SimAcquireFault {
+    Normal,
+    UncertainBeforeCommit,
+    UncertainAfterCommit,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("injected simulated uncertainty")]
+struct SimUncertainError;
+
 #[derive(Clone, Debug)]
 enum SimCommand {
     Activate {
@@ -131,7 +142,7 @@ enum SimCommand {
     },
     AttemptUncertainActivate {
         scope: PlacementScope,
-        commit_before_uncertainty: bool,
+        fault: SimAcquireFault,
     },
 }
 
@@ -160,10 +171,6 @@ enum SimObservation {
         scope: PlacementScope,
         refusal: PlacementAdmissionRefusal,
     },
-    UncertainPreserved {
-        scope: PlacementScope,
-        hydrated: bool,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -171,6 +178,7 @@ enum DenialKind {
     Storm,
     Membership,
     Held,
+    Uncertain,
     Other,
 }
 
@@ -225,7 +233,9 @@ impl SimHost for PlacedSimHost {
                 scope,
                 lease_term,
                 mode,
-            }) => self.handle_activate(scope, lease_term, *mode, now, step),
+            }) => {
+                self.handle_activate(scope, lease_term, *mode, now, SimAcquireFault::Normal, step);
+            }
             HostInput::Local(SimCommand::Reconcile { scope }) => {
                 let read = block_ready(self.authority.observe(&scope)).expect("in-memory observe");
                 let outcome = self.grants.reconcile_read(&scope, &read);
@@ -247,21 +257,8 @@ impl SimHost for PlacedSimHost {
                 let enqueued = matches!(step.try_send(&to, datagram), Handoff::Enqueued);
                 step.observe(SimObservation::CommandSent { enqueued });
             }
-            HostInput::Local(SimCommand::AttemptUncertainActivate {
-                scope,
-                commit_before_uncertainty,
-            }) => {
-                if commit_before_uncertainty {
-                    drop(block_ready(self.authority.acquire(sim_acquisition(
-                        scope.clone(),
-                        self.holder.clone(),
-                        20,
-                        GrantAcquisitionMode::Acquire,
-                    ))));
-                }
-                // On an Uncertain authority mutation, host MUST NOT hydrate locally.
-                let hydrated = self.hydrated_scopes.contains(&scope);
-                step.observe(SimObservation::UncertainPreserved { scope, hydrated });
+            HostInput::Local(SimCommand::AttemptUncertainActivate { scope, fault }) => {
+                self.handle_activate(scope, 20, GrantAcquisitionMode::Acquire, now, fault, step);
             }
             HostInput::Packet { datagram, .. } => {
                 let text = core::str::from_utf8(datagram.protected()).expect("utf8 packet");
@@ -295,6 +292,7 @@ impl PlacedSimHost {
         lease_term: u64,
         mode: GrantAcquisitionMode,
         now: AuthorityTime,
+        fault: SimAcquireFault,
         step: &mut HostStep<'_, SimObservation>,
     ) {
         if self.storm.try_begin(&scope, now).is_err() {
@@ -312,12 +310,36 @@ impl PlacedSimHost {
             });
             return;
         };
-        match block_ready(self.authority.acquire(sim_acquisition(
-            scope.clone(),
-            self.holder.clone(),
-            lease_term,
-            mode,
-        ))) {
+        let acquire_result: Result<_, PlacementPortError<SimUncertainError>> = match fault {
+            SimAcquireFault::Normal => block_ready(self.authority.acquire(sim_acquisition(
+                scope.clone(),
+                self.holder.clone(),
+                lease_term,
+                mode,
+            )))
+            .map_err(|err| match err {
+                PlacementPortError::Membership(m) => PlacementPortError::Membership(m),
+                PlacementPortError::Refused(r) => PlacementPortError::Refused(r),
+                PlacementPortError::Fence(f) => PlacementPortError::Fence(f),
+                PlacementPortError::CapacityExhausted => PlacementPortError::CapacityExhausted,
+                PlacementPortError::Unavailable(never) | PlacementPortError::Uncertain(never) => {
+                    match never {}
+                }
+            }),
+            SimAcquireFault::UncertainBeforeCommit => {
+                Err(PlacementPortError::Uncertain(SimUncertainError))
+            }
+            SimAcquireFault::UncertainAfterCommit => {
+                drop(block_ready(self.authority.acquire(sim_acquisition(
+                    scope.clone(),
+                    self.holder.clone(),
+                    lease_term,
+                    mode,
+                ))));
+                Err(PlacementPortError::Uncertain(SimUncertainError))
+            }
+        };
+        match acquire_result {
             Ok(grant) => {
                 let epoch = grant.claim().epoch;
                 reserved.promote_live(grant).expect("promote reserved slot");
@@ -333,6 +355,7 @@ impl PlacedSimHost {
                     PlacementPortError::Refused(OwnedPlacementRefusal::Held { .. }) => {
                         DenialKind::Held
                     }
+                    PlacementPortError::Uncertain(_) => DenialKind::Uncertain,
                     _ => DenialKind::Other,
                 };
                 step.observe(SimObservation::ActivationDenied { scope, reason });
@@ -776,34 +799,90 @@ fn sim_crash_restart_session_retirement_and_uncertain_conservation() {
         panic!("expected second boot activation");
     };
     assert!(e2 > e1);
+    assert_uncertain_activation_conservation(&mut sim, &authority, &ep_second);
+}
 
+fn assert_uncertain_activation_conservation(
+    sim: &mut ClusterSimulator<PlacedSimHost>,
+    authority: &Arc<InMemoryPlacementAuthority<StaticMembership>>,
+    ep_second: &Endpoint,
+) {
     let unc_scope = sim_scope("uncertain-entity");
     let unc_events = sim
         .advance(ScenarioInput::Local {
             host: HOST_0,
             input: SimCommand::AttemptUncertainActivate {
                 scope: unc_scope.clone(),
-                commit_before_uncertainty: true,
+                fault: SimAcquireFault::UncertainAfterCommit,
             },
         })
         .expect("uncertain attempt");
     assert_eq!(
         first_observation(&unc_events),
-        &SimObservation::UncertainPreserved {
+        &SimObservation::ActivationDenied {
             scope: unc_scope.clone(),
-            hydrated: false,
+            reason: DenialKind::Uncertain,
         }
     );
+    // Verify HOST_0 did NOT hydrate locally despite authority committing: inbound admission is refused as Vacant.
+    let unc_packet = send_command(
+        sim,
+        HOST_0,
+        ep_second,
+        "uncertain-entity",
+        OwnershipEpoch::new(nz64(1)),
+    );
+    let deliver_unc = sim
+        .advance(ScenarioInput::Packet {
+            id: unc_packet,
+            action: PacketAction::Deliver,
+        })
+        .expect("deliver to HOST_0");
+    assert!(matches!(
+        first_observation(&deliver_unc),
+        SimObservation::InboundRefused {
+            refusal: PlacementAdmissionRefusal::Vacant { .. },
+            ..
+        }
+    ));
     let reobserved = block_ready(authority.observe(&unc_scope)).expect("re-observe");
     assert!(
         reobserved
             .check_admission(
                 &unc_scope,
-                &host_holder(&ep_second),
+                &host_holder(ep_second),
                 PlacementEpochFence::Any
             )
             .is_ok()
     );
+
+    // Also verify UncertainBeforeCommit refuses without hydrating and leaves authority vacant.
+    let unc_before_scope = sim_scope("uncertain-before-commit");
+    let unc_before = sim
+        .advance(ScenarioInput::Local {
+            host: HOST_0,
+            input: SimCommand::AttemptUncertainActivate {
+                scope: unc_before_scope.clone(),
+                fault: SimAcquireFault::UncertainBeforeCommit,
+            },
+        })
+        .expect("uncertain before commit");
+    assert_eq!(
+        first_observation(&unc_before),
+        &SimObservation::ActivationDenied {
+            scope: unc_before_scope.clone(),
+            reason: DenialKind::Uncertain,
+        }
+    );
+    let before_obs = block_ready(authority.observe(&unc_before_scope)).expect("observe");
+    assert!(matches!(
+        before_obs.check_admission(
+            &unc_before_scope,
+            &host_holder(ep_second),
+            PlacementEpochFence::Any
+        ),
+        Err(PlacementAdmissionRefusal::Vacant { last_issued: None })
+    ));
 }
 
 #[test]
