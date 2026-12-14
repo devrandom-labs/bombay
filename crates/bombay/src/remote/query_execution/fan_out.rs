@@ -24,7 +24,7 @@ use super::super::mesh::{
 use super::super::{discovery, envelope, json};
 use super::{
     OperationPolicy, PreSendAuthority, QueryOperationKind, ReplyCollectionContext, ResolvedRoute,
-    build_preliminary_binding, collect_replies, finish_error_to_call_error,
+    bounded_deadline, build_preliminary_binding, collect_replies, finish_error_to_call_error,
     is_stale_cached_discovery, map_target_policy, validate_pre_send_authority,
 };
 use crate::domain::wire::query::{
@@ -183,6 +183,7 @@ struct PeerResolveFailure<ProviderError: Error + 'static> {
 
 enum PeerTaskResult<Output, ProviderError: Error + 'static> {
     Outcome {
+        peer: NodeAid,
         outcome: PeerFanOutOutcome<Output>,
         timing: FanOutTiming,
     },
@@ -280,11 +281,11 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
                 .map_err(|_exhausted| RemoteRefusal::QueryCapacity)?,
         );
 
-        let deadline = Instant::now() + self.options.timeout();
+        let deadline = bounded_deadline(self.options.timeout());
         let explicit_peers: Arc<BTreeSet<NodeAid>> = Arc::new(self.peers.iter().cloned().collect());
         let claimed_targets: Arc<Mutex<BTreeSet<NodeAid>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        let in_flight_peers: BTreeSet<NodeAid> = self.peers.iter().cloned().collect();
         let mut join_set = JoinSet::new();
-
         for (index, peer) in self.peers.iter().enumerate() {
             let permit = if index + 1 == self.peers.len() {
                 bulk_permits.take().ok_or(RemoteRefusal::QueryCapacity)?
@@ -310,51 +311,72 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
             join_set.spawn(run_peer_fan_out::<Id, Output>(task, permit));
         }
 
-        let mut collector =
+        let collector =
             FanOutCollector::new(self.options.consolidation(), effective_max, mesh_limits);
-        let mut failures = Vec::new();
-        let mut timing = FanOutTiming::WithinDeadline;
+        Ok(collect_fan_out_tasks(join_set, in_flight_peers, collector).await)
+    }
+}
 
-        while let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok(PeerTaskResult::Outcome {
-                    outcome,
-                    timing: peer_timing,
-                }) => {
-                    if peer_timing == FanOutTiming::AnyPeerTimedOut {
-                        timing = FanOutTiming::AnyPeerTimedOut;
-                    }
-                    if collector.ingest(outcome, join_set.len()) == FanOutDecision::SettleNow {
-                        join_set.abort_all();
-                        while join_set.join_next().await.is_some() {}
-                        break;
-                    }
+async fn collect_fan_out_tasks<Output: Send + 'static, ProviderError: Error + 'static>(
+    mut join_set: JoinSet<PeerTaskResult<Output, ProviderError>>,
+    mut in_flight_peers: BTreeSet<NodeAid>,
+    mut collector: FanOutCollector<Output>,
+) -> FanOutReadOutcome<Output, ProviderError> {
+    let mut failures = Vec::new();
+    let mut timing = FanOutTiming::WithinDeadline;
+    let mut settled_early = FanOutDecision::Continue;
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(PeerTaskResult::Outcome {
+                peer,
+                outcome,
+                timing: peer_timing,
+            }) => {
+                in_flight_peers.remove(&peer);
+                if peer_timing == FanOutTiming::AnyPeerTimedOut {
+                    timing = FanOutTiming::AnyPeerTimedOut;
                 }
-                Ok(PeerTaskResult::Failed {
-                    peer,
-                    error,
-                    timing: peer_timing,
-                }) => {
-                    if peer_timing == FanOutTiming::AnyPeerTimedOut {
-                        timing = FanOutTiming::AnyPeerTimedOut;
-                    }
-                    failures.push(PeerReadFailure { peer, error });
+                if collector.ingest(outcome, join_set.len()) == FanOutDecision::SettleNow {
+                    settled_early = FanOutDecision::SettleNow;
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    break;
                 }
-                Err(_join_error) => {}
             }
+            Ok(PeerTaskResult::Failed {
+                peer,
+                error,
+                timing: peer_timing,
+            }) => {
+                in_flight_peers.remove(&peer);
+                if peer_timing == FanOutTiming::AnyPeerTimedOut {
+                    timing = FanOutTiming::AnyPeerTimedOut;
+                }
+                failures.push(PeerReadFailure { peer, error });
+            }
+            Err(_join_error) => {}
         }
+    }
+    if settled_early == FanOutDecision::Continue {
+        for peer in in_flight_peers {
+            failures.push(PeerReadFailure {
+                peer,
+                error: RemoteCallError::Uncertain(RemoteUncertainty::NoReply),
+            });
+        }
+    }
 
-        let termination = match timing {
-            FanOutTiming::WithinDeadline => StreamTermination::Closed,
-            FanOutTiming::AnyPeerTimedOut => StreamTermination::DeadlineExpired,
-        };
-        let collected = collector.finish(termination);
-        Ok(FanOutReadOutcome {
-            replies: collected.replies,
-            denials: collected.denials,
-            failures,
-            completeness: collected.completeness,
-        })
+    let termination = match timing {
+        FanOutTiming::WithinDeadline => StreamTermination::Closed,
+        FanOutTiming::AnyPeerTimedOut => StreamTermination::DeadlineExpired,
+    };
+    let collected = collector.finish(termination);
+    FanOutReadOutcome {
+        replies: collected.replies,
+        denials: collected.denials,
+        failures,
+        completeness: collected.completeness,
     }
 }
 
@@ -397,10 +419,11 @@ impl<Id: MeshIdentity> PeerFanOutContext<Id> {
             protocol: &protocol,
             schema_version: self.schema_version,
         };
+        let zenoh_timeout = remaining.saturating_add(Duration::from_secs(1));
         let resolved = match timeout_at(
             self.deadline,
             self.mesh
-                .resolve_direct_target(&self.peer, &requirement, remaining),
+                .resolve_direct_target(&self.peer, &requirement, zenoh_timeout),
         )
         .await
         {
@@ -600,6 +623,7 @@ fn map_peer_collection_result<Id: MeshIdentity, Output>(
 ) -> PeerTaskResult<Output, Id::Error> {
     match collected {
         Ok(CollectedQuery::Read(read)) => PeerTaskResult::Outcome {
+            peer,
             timing: if read.completeness == CollectionCompleteness::DeadlineExpired {
                 FanOutTiming::AnyPeerTimedOut
             } else {
@@ -608,6 +632,7 @@ fn map_peer_collection_result<Id: MeshIdentity, Output>(
             outcome: PeerFanOutOutcome::Replied(read.replies),
         },
         Ok(CollectedQuery::Denied { responder, denial }) => PeerTaskResult::Outcome {
+            peer,
             timing: FanOutTiming::WithinDeadline,
             outcome: PeerFanOutOutcome::Denied(ResponderDenial { responder, denial }),
         },

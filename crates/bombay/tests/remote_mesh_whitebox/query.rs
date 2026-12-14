@@ -1456,10 +1456,12 @@ async fn assert_actor_scoped_and_mid_flight_revocation(
         4
     );
 
+    // Unfenced ProviderGrant (`authoritative_epoch: None` + `ExpectedEpoch::Any` in `ExplicitTest`)
+    // withdrawing to `None` mid-flight isolates `PreSendAuthoritySource::ProviderGrant` fail-closed.
     vcaller_control.set_authority(Some(OwnedResponderAuthority {
         hosting: base_grant.hosting.clone(),
         controller: base_grant.controller,
-        authoritative_epoch: Some(epoch(3)),
+        authoritative_epoch: None,
     }));
     let current_calls = vcaller_control
         .responder_authority_calls
@@ -1468,7 +1470,6 @@ async fn assert_actor_scoped_and_mid_flight_revocation(
         .withdraw_after_call
         .store(current_calls + 1, Ordering::Release);
     let withdrawn_reply = RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
-        .with_expected_epoch(ExpectedEpoch::Exact(epoch(3)))
         .call::<_, u64>("increment", (1_u64,))
         .await;
     assert!(
@@ -1478,11 +1479,16 @@ async fn assert_actor_scoped_and_mid_flight_revocation(
                 RemoteUncertainty::ResponderGrant(ResponderGrantRefusal::UnauthorizedHost)
             ))
         ),
-        "mid-flight ProviderGrant -> None must fail closed in ExplicitTest: {withdrawn_reply:?}"
+        "mid-flight unfenced ProviderGrant -> None must fail closed in ExplicitTest: {withdrawn_reply:?}"
     );
     vcaller_control
         .withdraw_after_call
         .store(usize::MAX, Ordering::Release);
+    vcaller_control.set_authority(Some(OwnedResponderAuthority {
+        hosting: base_grant.hosting.clone(),
+        controller: base_grant.controller,
+        authoritative_epoch: Some(epoch(3)),
+    }));
 
     vcaller_control
         .evidence_expires_at

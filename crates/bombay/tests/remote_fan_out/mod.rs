@@ -63,32 +63,47 @@ impl Ledger {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GateState {
+    Blocked,
+    Released,
+}
+
+#[derive(Debug)]
+struct SlowGateInner {
+    state: Mutex<GateState>,
+    ready: Condvar,
+}
+
 #[derive(Clone, Debug)]
 struct SlowGate {
-    inner: Arc<(Mutex<bool>, Condvar)>,
+    inner: Arc<SlowGateInner>,
 }
 
 impl SlowGate {
     fn blocked() -> Self {
         Self {
-            inner: Arc::new((Mutex::new(false), Condvar::new())),
+            inner: Arc::new(SlowGateInner {
+                state: Mutex::new(GateState::Blocked),
+                ready: Condvar::new(),
+            }),
         }
     }
 
     fn wait_until_released(&self, bound: Duration) {
-        let (lock, cvar) = &*self.inner;
-        let guard = lock.lock().expect("gate lock");
-        let (guard, _wait_result) = cvar
-            .wait_timeout_while(guard, bound, |released| !*released)
+        let guard = self.inner.state.lock().expect("gate lock");
+        let (guard, _wait_result) = self
+            .inner
+            .ready
+            .wait_timeout_while(guard, bound, |state| *state == GateState::Blocked)
             .expect("gate wait");
         drop(guard);
     }
 
     fn release(&self) {
-        let (lock, cvar) = &*self.inner;
-        let mut released = lock.lock().expect("gate lock");
-        *released = true;
-        cvar.notify_all();
+        let mut state = self.inner.state.lock().expect("gate lock");
+        *state = GateState::Released;
+        self.inner.ready.notify_all();
     }
 }
 

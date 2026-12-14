@@ -1356,6 +1356,10 @@ async fn seal_committed_reply<Id: MeshIdentity>(
     };
     let reply =
         envelope::encode_committed_reply(binding, responder, framing, &output.value).ok()?;
+    // Outbound `CommittedReply` intentionally skips local `input_bytes`/`json::check` drops so
+    // the caller's ingress `verify_reply_sample` surfaces exact `Uncertain(WireLimits(InputBytes |
+    // ProofBytes))` instead of opaque `NoReply` (preserving pre-#476
+    // `remote_edge_cases::wire_limits_exact_and_plus_one_request_reply_and_proof`).
     mesh.seal(reply, ProofSubject::Reply(binding)).await.ok()
 }
 

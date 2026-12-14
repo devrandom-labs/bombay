@@ -98,6 +98,14 @@ struct ReplyCollectionContext<'a, Id: MeshIdentity> {
     deadline: Instant,
 }
 
+const MAX_DEADLINE_HORIZON: Duration = Duration::from_hours(87_600);
+
+fn bounded_deadline(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + MAX_DEADLINE_HORIZON)
+}
+
 const fn map_target_policy(policy: QueryTargetPolicy) -> QueryTarget {
     match policy {
         QueryTargetPolicy::SingleBestMatching => QueryTarget::BestMatching,
@@ -763,7 +771,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         json::check(&protected, &proof, self.mesh.limits_ref())
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::WireLimits(cause)))?;
 
-        let deadline = Instant::now() + self.timeout;
+        let deadline = bounded_deadline(self.timeout);
         let zenoh_timeout = self.timeout.saturating_add(Duration::from_secs(1));
         let replies = self
             .mesh
