@@ -31,15 +31,29 @@ pub(crate) use peer_discovery::DiscoveryPublication;
 pub(crate) use session::TransportSession;
 pub use startup::TransportStartupError;
 
-pub use crate::domain::wire::{discovery, json, key};
+pub use crate::domain::wire::query::{
+    AcceptedMilestone, AcceptedReplyFrame, CollectedCommand, CollectedFanOut, CollectedQuery,
+    CollectedRead, CollectionCompleteness, CollectorDecision, CommandExpectedEpoch,
+    DecodedReplyFrame, DuplicateResponderPolicy, ExpectedEpoch, FanOutCollector, FanOutDecision,
+    FanOutTargetPolicy, MilestoneMode, OperationMutability, OwnedResponderAuthority,
+    OwnershipEpoch, PeerFanOutOutcome, QueryCodecError, QueryCollectionError, QueryFinishError,
+    QueryKind, QueryLimits, QueryRefusal, QueryTargetPolicy, QueryWireDirective, QueryWireKind,
+    ReadConsolidation, ReplyCollector, ReplyConsolidationPolicy, ReplyMilestoneKind,
+    ReplyObservation, ResponderDenial, ResponderGrantAuthority, ResponderGrantRefusal,
+    ResponderIdentity, ResponderKey, ResponderReply, StreamTermination, VerifiedReplyFrame,
+    WireExpectedEpoch, WireQueryDirective, WireResponderGrant, decode_query_directive,
+    decode_reply_frame, decode_responder_grant, encode_query_directive, encode_responder_grant,
+    verify_denial_responder_grant, verify_responder_grant,
+};
+pub use crate::domain::wire::{discovery, json, key, query};
 pub use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
     AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
     AuthorizationRefusal, CompatibilityRefusal, CompatibilityRequirement, DeploymentId,
     DirectRoute, DiscoveryEpoch, ForwardingHop, ForwardingLimits, ForwardingProvenance,
-    ForwardingRefusal, ForwardingSupport, IdentityStartupError, NodeAdvertisement, NodeAid,
-    OperationPermission, RouteCache, RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate,
-    WithdrawalUpdate,
+    ForwardingRefusal, ForwardingSupport, HostingGrant, IdentityStartupError, IssuerAuthority,
+    NodeAdvertisement, NodeAid, OperationPermission, RouteCache, RouteCacheConfig, RouteResolution,
+    RouteTime, RouteUpdate, WithdrawalUpdate,
 };
 
 #[cfg(all(test, not(bombay_layer_check)))]
