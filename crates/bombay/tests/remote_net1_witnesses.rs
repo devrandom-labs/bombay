@@ -1443,7 +1443,6 @@ async fn c04_verify_gen2_isolation(
     router_addr: &str,
     caller: &RunningApp<(), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>>,
     stale_gen1_cached: &bombay::remote::RemoteRef<C04HostedGated, SimulatedMeshIdentity>,
-    _round_id: u64,
 ) {
     let gen2_builder = App::new().test_identity(SimulatedMeshIdentity::new(
         aid(HOST_A),
@@ -1631,7 +1630,7 @@ async fn c04_saturated_mailbox_shutdown_and_restart_isolation() {
         assert_eq!(round.progress.unread_local.load(Ordering::Acquire), 2);
         assert_eq!(round.progress.closed_local.load(Ordering::Acquire), 1);
 
-        c04_verify_gen2_isolation(&router_addr, &caller, &stale_gen1_cached, round.round_id).await;
+        c04_verify_gen2_isolation(&router_addr, &caller, &stale_gen1_cached).await;
 
         caller.shutdown().await.expect("caller retires");
         router.shutdown().await.expect("router retires");

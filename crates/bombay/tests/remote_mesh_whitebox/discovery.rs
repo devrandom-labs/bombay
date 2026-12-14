@@ -7,6 +7,7 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
@@ -15,12 +16,12 @@ use zenoh::qos::CongestionControl;
 
 use super::super::super::forwarding::{ForwardingConfig, gateway_discover_key};
 use super::super::super::peer_discovery::{
-    DiscoveryPublication, PeerSubscriptions, SignedDiscovery, discovery_push_key,
-    encode_gateway_discovery_bundle,
+    DiscoveryPublication, GatewayBundleAdmission, PeerSubscriptions, SignedDiscovery,
+    discovery_push_key, encode_gateway_discovery_bundle,
 };
 use super::super::{
-    MeshIdentity, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, actor_key,
-    discovery, node_key,
+    DeploymentMode, Mesh, MeshIdentity, RemoteCallError, RemoteCaller, RemoteRefusal,
+    RemoteUncertainty, actor_key, discovery, node_key,
 };
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::{
@@ -31,13 +32,14 @@ use super::{
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput,
     AdvertisementVersion, AdvertisementWithdrawal, AuthorityTime, AuthorizationRefusal,
-    CompatibilityRefusal, DiscoveryEpoch, ForwardingSupport, NodeAdvertisement,
-    NodeAdvertisementInput, NodeAid, ProofSubject, ProtectionInput, RouteCacheConfig,
-    RouteUpdateOutcome, RuntimeSessionId, TenantId,
+    CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DiscoveryEpoch, EvidenceClaims,
+    ForwardingSupport, IdentityAssurance, NodeAdvertisement, NodeAdvertisementInput, NodeAid,
+    PrincipalAid, ProofSubject, ProtectionInput, RouteCacheConfig, RouteUpdateOutcome,
+    RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use crate::remote::{Network, request_binding};
 use crate::remote_adapter::envelope;
-use crate::testing::SimulatedMeshIdentity;
+use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
 
 const SHORT_TIMEOUT: Duration = Duration::from_millis(600);
 const POLL_STEP: Duration = Duration::from_millis(15);
@@ -230,6 +232,71 @@ async fn disc03_gateway_disabled_forwarding_refuses_pre_send() {
     .unwrap();
 }
 
+#[derive(Clone, Debug)]
+struct TargetGrant {
+    issuer: PrincipalAid,
+    revision: u64,
+}
+
+struct PerTargetGrantIdentity {
+    inner: SimulatedMeshIdentity,
+    grants: BTreeMap<NodeAid, TargetGrant>,
+}
+
+impl MeshIdentity for PerTargetGrantIdentity {
+    type Error = SimulatedProofError;
+
+    fn node_aid(&self) -> &NodeAid {
+        self.inner.node_aid()
+    }
+
+    fn grant_issuer(&self, target: &NodeAid) -> PrincipalAid {
+        self.grants
+            .get(target)
+            .map_or_else(|| self.inner.grant_issuer(target), |g| g.issuer.clone())
+    }
+
+    fn authority_revision(&self, target: &NodeAid) -> u64 {
+        self.grants
+            .get(target)
+            .map_or_else(|| self.inner.authority_revision(target), |g| g.revision)
+    }
+
+    fn deployment(&self) -> &DeploymentId {
+        self.inner.deployment()
+    }
+
+    fn tenant(&self) -> &TenantId {
+        self.inner.tenant()
+    }
+
+    fn network(&self) -> &Network {
+        self.inner.network()
+    }
+
+    fn assurance(&self) -> IdentityAssurance {
+        self.inner.assurance()
+    }
+
+    async fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> Result<Box<[u8]>, SimulatedProofError> {
+        self.inner.protect(input).await
+    }
+
+    async fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        self.inner.verify(input).await
+    }
+
+    fn authorize_redirect(&self, from: &NodeAid, to: &NodeAid) -> Result<(), AuthorizationRefusal> {
+        self.inner.authorize_redirect(from, to)
+    }
+}
+
 async fn assert_authorized_redirect_retargets_binding(
     dest_host: super::Node,
     dest_addr: String,
@@ -237,11 +304,39 @@ async fn assert_authorized_redirect_retargets_binding(
     dest_aid: NodeAid,
     dest_actor_q: zenoh::query::Queryable<zenoh::handlers::FifoChannelHandler<zenoh::query::Query>>,
 ) {
-    let allow_caller = open(CALLER, connecting_to(dest_addr), |d| Double {
-        inner: d.inner.allow_redirect(source_aid.clone(), dest_aid.clone()),
-        ..d
-    })
-    .await;
+    let source_issuer: PrincipalAid = PrincipalAid::from(GATEWAY.parse::<NodeAid>().unwrap());
+    let dest_issuer: PrincipalAid = PrincipalAid::from(OTHER_GATEWAY.parse::<NodeAid>().unwrap());
+    let dest_revision = 42_u64;
+    let identity = PerTargetGrantIdentity {
+        inner: SimulatedMeshIdentity::new(
+            CALLER.parse().unwrap(),
+            deployment(),
+            connecting_to(dest_addr),
+            7,
+        )
+        .allow_redirect(source_aid.clone(), dest_aid.clone()),
+        grants: BTreeMap::from([
+            (
+                source_aid.clone(),
+                TargetGrant {
+                    issuer: source_issuer,
+                    revision: 7,
+                },
+            ),
+            (
+                dest_aid.clone(),
+                TargetGrant {
+                    issuer: dest_issuer.clone(),
+                    revision: dest_revision,
+                },
+            ),
+        ]),
+    };
+    let allow_caller = Arc::new(
+        Mesh::open(identity, DeploymentMode::ExplicitTest)
+            .await
+            .unwrap(),
+    );
     await_route_ready(
         allow_caller.session.native(),
         &String::from(node_key(&deployment(), &source_aid).unwrap()),
@@ -265,8 +360,10 @@ async fn assert_authorized_redirect_retargets_binding(
         assert_eq!(binding.target.node, expected_dest);
         assert_eq!(
             binding.scope.actor.controller,
-            crate::ports::identity::PrincipalAid::from(expected_dest)
+            PrincipalAid::from(expected_dest)
         );
+        assert_eq!(binding.grant_issuer, dest_issuer);
+        assert_eq!(binding.authority_revision, dest_revision);
         let reply_bytes = envelope::encode_reply(&binding, &Value::from(123_u64)).unwrap();
         let sealed = dest_host
             .seal(reply_bytes, ProofSubject::Reply(&binding))
@@ -666,7 +763,11 @@ async fn disc07_offline_target_cleanup_eviction_retirement_and_close_fencing() {
         assert_eq!(active_subscription_peers(&caller), vec![second_aid]);
 
         caller.close().await.unwrap();
-        caller.ensure_peer_subscription(&offline_aid).await;
+        caller
+            .acquire_pull_subscription(&offline_aid)
+            .await
+            .finish()
+            .await;
         assert!(matches!(
             &*caller.peer_subscriptions.lock().unwrap(),
             PeerSubscriptions::Closed
@@ -871,6 +972,484 @@ async fn disc03_wire_version_mismatch_refuses_pre_send() {
         );
         responder.await.unwrap();
         meshes.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Custom provider whose `verify` succeeds with a far-future `claims.expires_at`
+/// even when the decoded `NodeAdvertisement.expires_at()` has already passed.
+struct LongClaimExpiryIdentity {
+    inner: SimulatedMeshIdentity,
+    clock: AuthorityTime,
+}
+
+impl MeshIdentity for LongClaimExpiryIdentity {
+    type Error = SimulatedProofError;
+
+    fn node_aid(&self) -> &NodeAid {
+        self.inner.node_aid()
+    }
+
+    fn deployment(&self) -> &DeploymentId {
+        self.inner.deployment()
+    }
+
+    fn tenant(&self) -> &TenantId {
+        self.inner.tenant()
+    }
+
+    fn network(&self) -> &Network {
+        self.inner.network()
+    }
+
+    fn assurance(&self) -> IdentityAssurance {
+        self.inner.assurance()
+    }
+
+    fn authority_time(&self) -> AuthorityTime {
+        self.clock
+    }
+
+    async fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> Result<Box<[u8]>, SimulatedProofError> {
+        self.inner.protect(input).await
+    }
+
+    async fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        let verified = self.inner.verify(input).await?;
+        let mut claims = Arc::try_unwrap(verified).expect("sole owner of test claims");
+        claims.expires_at = AuthorityTime(u64::MAX);
+        Ok(Arc::new(claims))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disc06_transitive_two_hop_redirect_denies_unauthorized_root_edge_pre_pull() {
+    timeout(BOUND, async {
+        let origin_aid: NodeAid = NODE.parse().unwrap();
+        let mid_aid: NodeAid = OTHER.parse().unwrap();
+        let final_aid: NodeAid = OTHER_GATEWAY.parse().unwrap();
+
+        let host = open(OTHER, listening(), |d| d).await;
+        let host_addr = bound_locator(&host).await;
+        let final_hits = Arc::new(AtomicUsize::new(0));
+        let final_key = String::from(node_key(&deployment(), &final_aid).unwrap());
+        let final_q = host
+            .session
+            .native()
+            .declare_queryable(final_key.clone())
+            .await
+            .unwrap();
+        let hits_clone = Arc::clone(&final_hits);
+        let final_task = tokio::spawn(async move {
+            if let Ok(_query) = final_q.recv_async().await {
+                hits_clone.fetch_add(1, Ordering::Release);
+            }
+        });
+
+        // Allow (origin -> mid) and (mid -> final), but DENY transitive (origin -> final).
+        let caller = open(CALLER, connecting_to(host_addr), |d| Double {
+            inner: d
+                .inner
+                .allow_redirect(origin_aid.clone(), mid_aid.clone())
+                .allow_redirect(mid_aid.clone(), final_aid.clone()),
+            ..d
+        })
+        .await;
+        await_route_ready(caller.session.native(), &final_key).await;
+        {
+            let now = caller.route_time();
+            let mut cache = caller.route_cache.lock().unwrap();
+            let hop1 = redirect_advertisement(&origin_aid, &mid_aid, &runtime("rt-a"), VOLATILE_V0);
+            let hop2 = redirect_advertisement(&mid_aid, &final_aid, &runtime("rt-b"), VOLATILE_V0);
+            assert_eq!(
+                cache
+                    .apply_advertisement(hop1, AuthorityTime(u64::MAX), now)
+                    .outcome,
+                RouteUpdateOutcome::Accepted
+            );
+            assert_eq!(
+                cache
+                    .apply_advertisement(hop2, AuthorityTime(u64::MAX), now)
+                    .outcome,
+                RouteUpdateOutcome::Accepted
+            );
+        }
+
+        let refused = RemoteCaller::new(Arc::clone(&caller), origin_aid, PROTOCOL)
+            .with_timeout(SHORT_TIMEOUT)
+            .call::<_, u64>("value", ())
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(RemoteCallError::Refused(RemoteRefusal::RedirectDenied(
+                    AuthorizationRefusal::Hosting
+                )))
+            ),
+            "2-hop redirect lacking transitive (addressed, hop) grant must refuse pre-pull: {refused:?}"
+        );
+        assert_eq!(
+            final_hits.load(Ordering::Acquire),
+            0,
+            "denied transitive hop must never trigger a pull to the final target"
+        );
+        final_task.abort();
+        caller.close().await.unwrap();
+        host.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn direct_adv_with_endpoint_and_expiry(
+    node: &NodeAid,
+    rt: &str,
+    endpoint_str: &str,
+    expires_at: AuthorityTime,
+) -> NodeAdvertisement {
+    NodeAdvertisement::new(
+        NodeAdvertisementInput {
+            deployment: deployment(),
+            tenant: TenantId::default(),
+            node: node.clone(),
+            runtime: runtime(rt),
+            version: VOLATILE_V0,
+            wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+            route: AdvertisementRouteInput::Direct {
+                endpoints: vec![AdvertisementEndpoint::try_from(endpoint_str).unwrap()],
+                protocols: vec![AdvertisedProtocol {
+                    protocol: protocol(),
+                    schema_version: NonZeroU64::MIN,
+                }],
+                forwarding: ForwardingSupport::Disabled,
+            },
+            ttl_millis: NonZeroU64::new(30_000).unwrap(),
+            expires_at,
+        },
+        AdvertisementLimits::standard(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disc07_direct_endpoint_self_binding_and_message_expiry_reject_bad_advertisements() {
+    timeout(BOUND, async {
+        let host_aid: NodeAid = NODE.parse().unwrap();
+        let other_aid: NodeAid = OTHER.parse().unwrap();
+
+        let checker = open(CALLER, listening(), |d| d).await;
+        let foreign_ep = String::from(node_key(&deployment(), &other_aid).unwrap());
+        let bad_ep_adv = direct_adv_with_endpoint_and_expiry(
+            &host_aid,
+            "rt-foreign-ep",
+            &foreign_ep,
+            AuthorityTime(u64::MAX),
+        );
+        let bad_ep_signed = sign_custom_advertisement(&host_aid, &bad_ep_adv).await;
+        assert!(
+            checker
+                .verify_discovery_message(
+                    &host_aid,
+                    &bad_ep_signed.protected,
+                    &bad_ep_signed.proof
+                )
+                .await
+                .is_none(),
+            "Direct advertisement lacking node_key(deployment, adv.node()) must fail verification"
+        );
+        checker.close().await.unwrap();
+
+        let own_ep = String::from(node_key(&deployment(), &host_aid).unwrap());
+        let expired_adv = direct_adv_with_endpoint_and_expiry(
+            &host_aid,
+            "rt-expired",
+            &own_ep,
+            AuthorityTime(50),
+        );
+        let expired_signed = sign_custom_advertisement(&host_aid, &expired_adv).await;
+        let long_claims_mesh = Mesh::open(
+            LongClaimExpiryIdentity {
+                inner: SimulatedMeshIdentity::new(
+                    CALLER.parse().unwrap(),
+                    deployment(),
+                    listening(),
+                    7,
+                )
+                .with_authority_time(AuthorityTime(0)),
+                clock: AuthorityTime(100),
+            },
+            DeploymentMode::ExplicitTest,
+        )
+        .await
+        .unwrap();
+        assert!(
+            long_claims_mesh
+                .verify_discovery_message(
+                    &host_aid,
+                    &expired_signed.protected,
+                    &expired_signed.proof
+                )
+                .await
+                .is_none(),
+            "expired advertisement must fail verify_discovery_message even if claims.expires_at is u64::MAX"
+        );
+        long_claims_mesh.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_full_cache_preserves_fenced_watermark(max_nodes: usize) {
+    let gw_aid: NodeAid = GATEWAY.parse().unwrap();
+    let tgt_aid: NodeAid = NODE.parse().unwrap();
+    let caller = open(CALLER, listening(), |d| Double {
+        inner: d.inner.with_route_cache_config(RouteCacheConfig {
+            max_nodes: NonZeroUsize::new(max_nodes).unwrap(),
+            ..RouteCacheConfig::standard()
+        }),
+        ..d
+    })
+    .await;
+
+    let fenced2_adv = direct_advertisement(
+        &tgt_aid,
+        &runtime("tgt-v2"),
+        ForwardingSupport::Disabled,
+        AdvertisementVersion {
+            epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(2).unwrap()),
+            sequence: 0,
+        },
+    );
+    let past_time = crate::ports::identity::RouteTime {
+        monotonic_millis: 0,
+        authority: AuthorityTime(0),
+    };
+    {
+        let mut cache = caller.route_cache.lock().unwrap();
+        assert_eq!(
+            cache
+                .apply_advertisement(fenced2_adv, AuthorityTime(u64::MAX), past_time)
+                .outcome,
+            RouteUpdateOutcome::Accepted
+        );
+        if max_nodes > 1 {
+            let filler_aid: NodeAid = OTHER.parse().unwrap();
+            let filler = direct_advertisement(
+                &filler_aid,
+                &runtime("filler"),
+                ForwardingSupport::Disabled,
+                VOLATILE_V0,
+            );
+            assert_eq!(
+                cache
+                    .apply_advertisement(filler, AuthorityTime(u64::MAX), caller.route_time())
+                    .outcome,
+                RouteUpdateOutcome::Accepted
+            );
+        }
+    }
+    let sub_guard = caller.acquire_pull_subscription(&tgt_aid).await;
+    sub_guard.finish().await;
+    assert!(active_subscription_peers(&caller).contains(&tgt_aid));
+
+    let gw_stale = sign_advertisement_for(
+        &gw_aid,
+        &runtime("gw-stale"),
+        ForwardingSupport::Disabled,
+        VOLATILE_V0,
+    )
+    .await;
+    let tgt_stale = sign_advertisement_for(
+        &tgt_aid,
+        &runtime("tgt-v1"),
+        ForwardingSupport::Disabled,
+        AdvertisementVersion {
+            epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(1).unwrap()),
+            sequence: 0,
+        },
+    )
+    .await;
+    let bundle = encode_gateway_discovery_bundle(&gw_stale, &tgt_stale).unwrap();
+    let proto = protocol();
+    let req = CompatibilityRequirement {
+        deployment: caller.identity.deployment(),
+        tenant: caller.identity.tenant(),
+        wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+        protocol: &proto,
+        schema_version: NonZeroU64::new(2).unwrap(),
+    };
+    let admission = caller
+        .admit_gateway_discovery_bundle(&gw_aid, &tgt_aid, &req, &bundle)
+        .await;
+    assert!(
+        matches!(admission, GatewayBundleAdmission::Ignore),
+        "stale Fenced(1) gateway bundle must be Ignored (not Ready or Incompatible) for max_nodes={max_nodes}: {admission:?}"
+    );
+    assert!(
+        active_subscription_peers(&caller).contains(&tgt_aid),
+        "rejected stale bundle must never tear down target's active withdrawal subscription"
+    );
+    caller.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disc07_full_cache_gateway_bundle_preserves_fenced_watermark() {
+    timeout(BOUND, async {
+        assert_full_cache_preserves_fenced_watermark(1).await;
+        assert_full_cache_preserves_fenced_watermark(2).await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn open_long_claim_gateway(target_addr: String) -> Arc<Mesh<LongClaimExpiryIdentity>> {
+    let network = Network::peer(
+        Some(endpoints(&Holder::Router, vec!["localhost:0".to_owned()])),
+        Some(endpoints(&Holder::Caller, vec![target_addr])),
+        deployment_roots(),
+    );
+    Arc::new(
+        Mesh::open(
+            LongClaimExpiryIdentity {
+                inner: SimulatedMeshIdentity::new(
+                    GATEWAY.parse().unwrap(),
+                    deployment(),
+                    network,
+                    7,
+                )
+                .with_authority_time(AuthorityTime(0)),
+                clock: AuthorityTime(100),
+            },
+            DeploymentMode::ExplicitTest,
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disc07_gateway_skips_expired_and_redirect_target_advertisements() {
+    timeout(BOUND, async {
+        let target_aid: NodeAid = NODE.parse().unwrap();
+        let redirect_to: NodeAid = OTHER.parse().unwrap();
+        let target_host = open(NODE, listening(), |d| d).await;
+        let target_addr = bound_locator(&target_host).await;
+        let target_disc_key = String::from(node_key(&deployment(), &target_aid).unwrap());
+        let target_q = target_host
+            .session
+            .native()
+            .declare_queryable(target_disc_key.clone())
+            .await
+            .unwrap();
+        let expired_adv = direct_adv_with_endpoint_and_expiry(
+            &target_aid,
+            "tgt-expired",
+            &target_disc_key,
+            AuthorityTime(50),
+        );
+        let expired_signed = sign_custom_advertisement(&target_aid, &expired_adv).await;
+        let redirect_signed = sign_redirect_advertisement(
+            &target_aid,
+            &redirect_to,
+            &runtime("tgt-redir"),
+            VOLATILE_V0,
+        )
+        .await;
+        let direct_signed = sign_advertisement_for(
+            &target_aid,
+            &target_host.runtime,
+            ForwardingSupport::Disabled,
+            VOLATILE_V0,
+        )
+        .await;
+        let target_responder = tokio::spawn(async move {
+            let query = target_q.recv_async().await.unwrap();
+            for reply in [&expired_signed, &redirect_signed, &direct_signed] {
+                query
+                    .reply(query.key_expr().clone(), reply.protected.as_ref())
+                    .attachment(reply.proof.as_ref())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let gateway = open_long_claim_gateway(target_addr).await;
+        let gw_addr = bound_locator(&gateway).await;
+        let gw_prepared = gateway
+            .prepare_advertisement(
+                vec![AdvertisedProtocol {
+                    protocol: protocol(),
+                    schema_version: NonZeroU64::MIN,
+                }],
+                ForwardingSupport::Enabled,
+            )
+            .await
+            .unwrap();
+        let gw_signed = gw_prepared.signed.clone();
+        gateway.publish_discovery(gw_prepared).await.unwrap();
+        let gw_exposures = gateway
+            .expose_gateway(ForwardingConfig::standard(), gw_signed)
+            .await
+            .unwrap();
+        let caller = open(CALLER, connecting_to(gw_addr), |d| d).await;
+        await_route_ready(gateway.session.native(), &target_disc_key).await;
+        await_route_ready(
+            caller.session.native(),
+            &String::from(gateway_discover_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap()),
+        )
+        .await;
+
+        let resolved = RemoteCaller::new(Arc::clone(&caller), target_aid, PROTOCOL)
+            .via(GATEWAY.parse().unwrap())
+            .resolve_route()
+            .await
+            .unwrap();
+        assert_eq!(resolved.host_runtime, target_host.runtime);
+        target_responder.await.unwrap();
+        for exposure in gw_exposures.into_iter().rev() {
+            exposure.withdraw().await.unwrap();
+        }
+        caller.close().await.unwrap();
+        gateway.close().await.unwrap();
+        target_host.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disc07_concurrent_pulls_share_subscription_without_premature_teardown() {
+    timeout(BOUND, async {
+        let caller = open(CALLER, listening(), |d| d).await;
+        let peer_aid: NodeAid = OTHER.parse().unwrap();
+
+        let guard1 = caller.acquire_pull_subscription(&peer_aid).await;
+        let guard2 = caller.acquire_pull_subscription(&peer_aid).await;
+        assert_eq!(active_subscription_peers(&caller), vec![peer_aid.clone()]);
+
+        guard1.finish().await;
+        assert_eq!(
+            active_subscription_peers(&caller),
+            vec![peer_aid.clone()],
+            "first pull exiting while a second pull is still in flight must not retire subscription"
+        );
+
+        guard2.finish().await;
+        assert_eq!(active_subscription_peers(&caller), []);
+
+        let guard3 = caller.acquire_pull_subscription(&peer_aid).await;
+        assert_eq!(active_subscription_peers(&caller), vec![peer_aid]);
+        drop(guard3);
+        assert_eq!(active_subscription_peers(&caller), []);
+
+        caller.close().await.unwrap();
     })
     .await
     .unwrap();

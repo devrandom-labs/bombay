@@ -1105,4 +1105,101 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn expired_advertisement_and_withdrawal_fail_verification_as_stale() {
+        let host = sample_identity()
+            .with_authority_time(AuthorityTime(100))
+            .with_advertisement_expires_at(AuthorityTime(100));
+        let fresh_verifier = sample_identity().with_authority_time(AuthorityTime(99));
+        let adv = NodeAdvertisement::new(
+            crate::ports::identity::NodeAdvertisementInput {
+                deployment: host.deployment.clone(),
+                tenant: host.tenant.clone(),
+                node: host.node.clone(),
+                runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 0,
+                },
+                wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+                route: crate::ports::identity::AdvertisementRouteInput::Redirect {
+                    target: GATEWAY_AID.parse().expect("valid target"),
+                },
+                ttl_millis: core::num::NonZeroU64::new(30_000).expect("positive ttl"),
+                expires_at: host.advertisement_expires_at(),
+            },
+            AdvertisementLimits::standard(),
+        )
+        .expect("valid adv");
+        let adv_bytes = discovery::encode_advertisement(&adv).expect("encode adv");
+        let adv_proof = host
+            .proof_subject(ProofSubject::NodeAdvertisement(&adv), &adv_bytes)
+            .expect("sign adv");
+
+        assert!(
+            fresh_verifier
+                .check(VerificationInput {
+                    protected: &adv_bytes,
+                    proof: &adv_proof,
+                    context: VerificationContext::InboundAdvertisement {
+                        deployment: &host.deployment,
+                        expected_node: Some(&host.node),
+                    },
+                })
+                .is_ok(),
+            "fresh advertisement before authority_time == expires_at must verify"
+        );
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &adv_bytes,
+                proof: &adv_proof,
+                context: VerificationContext::InboundAdvertisement {
+                    deployment: &host.deployment,
+                    expected_node: Some(&host.node),
+                },
+            }),
+            Err(VerificationFailure::Stale(None))
+        ));
+
+        let wd = AdvertisementWithdrawal {
+            deployment: host.deployment.clone(),
+            tenant: host.tenant.clone(),
+            node: host.node.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+            version: crate::ports::identity::AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 1,
+            },
+            expires_at: AuthorityTime(100),
+        };
+        let wd_bytes = discovery::encode_withdrawal(&wd).expect("encode wd");
+        let wd_proof = host
+            .proof_subject(ProofSubject::AdvertisementWithdrawal(&wd), &wd_bytes)
+            .expect("sign wd");
+        assert!(
+            fresh_verifier
+                .check(VerificationInput {
+                    protected: &wd_bytes,
+                    proof: &wd_proof,
+                    context: VerificationContext::InboundWithdrawal {
+                        deployment: &host.deployment,
+                        expected_node: Some(&host.node),
+                    },
+                })
+                .is_ok(),
+            "fresh withdrawal before authority_time == expires_at must verify"
+        );
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &wd_bytes,
+                proof: &wd_proof,
+                context: VerificationContext::InboundWithdrawal {
+                    deployment: &host.deployment,
+                    expected_node: Some(&host.node),
+                },
+            }),
+            Err(VerificationFailure::Stale(None))
+        ));
+    }
 }

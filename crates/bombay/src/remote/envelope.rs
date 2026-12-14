@@ -299,7 +299,7 @@ pub(crate) struct ForwardedProofs<'a> {
     pub(crate) gateway: &'a [u8],
 }
 
-fn frame_length(slice: &[u8]) -> Result<u32, EnvelopeError> {
+pub(super) fn frame_length(slice: &[u8]) -> Result<u32, EnvelopeError> {
     if slice.is_empty() {
         return Err(EnvelopeError::ProofFrame);
     }
@@ -353,7 +353,7 @@ pub(crate) fn encode_forwarded_proofs(
     Ok(encoded)
 }
 
-fn take_framed_slice<'a>(cursor: &mut &'a [u8]) -> Result<&'a [u8], EnvelopeError> {
+pub(super) fn take_framed_slice<'a>(cursor: &mut &'a [u8]) -> Result<&'a [u8], EnvelopeError> {
     let (len_bytes, rest) = cursor
         .split_at_checked(4)
         .ok_or(EnvelopeError::ProofFrame)?;

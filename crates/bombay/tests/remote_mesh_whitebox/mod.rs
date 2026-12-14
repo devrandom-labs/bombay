@@ -232,7 +232,7 @@ fn listening() -> Network {
     )
 }
 
-async fn bound_locator(node: &Node) -> String {
+async fn bound_locator<Id: MeshIdentity>(node: &Mesh<Id>) -> String {
     let [locator]: [_; 1] = node
         .session
         .native()

@@ -76,10 +76,16 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// `verify` must also check that the proof's signer is the one its purpose
 /// names: `binding.caller.principal` for a request,
 /// `binding.forwarding.last_hop().gateway` for a forwarding attestation
-/// (`ProofPurpose::Forward`), and `binding.target.node` for a reply or denial.
-/// The claims carry no signer for the mesh to check, so a provider that
-/// accepts any deployment member's signature lets that member forge replies,
-/// denials, or gateway attestations.
+/// (`ProofPurpose::Forward`), `binding.target.node` for a reply or denial,
+/// `advertisement.node()` for a discovery advertisement
+/// (`ProofPurpose::NodeAdvertisement`), and `withdrawal.node` for a discovery
+/// withdrawal (`ProofPurpose::AdvertisementWithdrawal`). For discovery proofs,
+/// `verify` must bind the exact protected bytes, enforce deployment/key and
+/// hosting authority, and return matching [`ProofEvidence::NodeAdvertisement`]
+/// or [`ProofEvidence::AdvertisementWithdrawal`] claims. The claims carry no
+/// signer for the mesh to check, so a provider that accepts any deployment
+/// member's signature lets that member forge replies, denials, gateway
+/// attestations, or peer advertisements/withdrawals.
 ///
 /// The protected buffer passed to `protect`/`verify` for
 /// [`ProofPurpose::Forward`](crate::ports::identity::ProofPurpose::Forward) is bounded by
@@ -87,7 +93,8 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// must not reject `Forward` inputs solely because they exceed `input_bytes`.
 ///
 /// `verify` must also enforce freshness, epoch, and expiry directly for
-/// `Forward`, `Reply`, and `Denial` proofs (returning
+/// `Forward`, `Reply`, `Denial`, `NodeAdvertisement`, and
+/// `AdvertisementWithdrawal` proofs (returning
 /// [`VerificationFailure::Stale`]), because [`authorize_inbound`](Self::authorize_inbound)
 /// receives only the original caller's `Request` claims.
 ///
@@ -133,7 +140,7 @@ pub trait MeshIdentity: Send + Sync + 'static {
         DEFAULT_MESH_WIRE_LIMITS
     }
 
-    /// Authenticate the exact protected bytes for the bound purpose and request.
+    /// Authenticate the exact protected bytes for the bound [`ProtectionInput::subject`].
     fn protect<'a>(
         &'a self,
         input: ProtectionInput<'a>,

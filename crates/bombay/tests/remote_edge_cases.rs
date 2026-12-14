@@ -387,7 +387,7 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
         await_tracker_ready(&host_ref, 1).await;
         assert_generation_touches(&host_ref, &cloned_ref, 1).await;
 
-        // Downtime transition: cached runtime fails Uncertain and clears shared cache.
+        // Downtime transition: graceful shutdown withdraws discovery to Refused(Unreachable).
         host_v1.shutdown().await.expect("host_v1 shuts down");
         assert_downtime_transition(&host_ref, &cloned_ref).await;
 
