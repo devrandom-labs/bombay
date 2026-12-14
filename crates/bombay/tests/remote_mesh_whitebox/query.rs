@@ -544,9 +544,9 @@ async fn run_gateway_fan_out_rejection_check(
         .await
         .unwrap();
     let _target_disc = publish_counter_discovery(target, ForwardingSupport::Disabled).await;
-    let gw_disc = publish_counter_discovery(gateway, ForwardingSupport::Enabled).await;
+    let _gw_disc = publish_counter_discovery(gateway, ForwardingSupport::Enabled).await;
     let gw_exps = gateway
-        .expose_gateway(ForwardingConfig::standard(), gw_disc)
+        .expose_gateway(ForwardingConfig::standard())
         .await
         .unwrap();
     let gw_fwd_key =
@@ -627,9 +627,9 @@ async fn query03_and_05_milestones_direct_and_gateway_and_caller_deadline_vs_ser
             .await
             .unwrap();
         let _host_disc = publish_counter_discovery(&host, ForwardingSupport::Disabled).await;
-        let gw_disc = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
+        let _gw_disc = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
         let gw_exps = gateway
-            .expose_gateway(ForwardingConfig::standard(), gw_disc)
+            .expose_gateway(ForwardingConfig::standard())
             .await
             .unwrap();
 
@@ -846,9 +846,9 @@ async fn query02_and_04_overlapping_responders_single_stale_law2_reply_flood_and
         .await;
 
         let _host_disc = publish_counter_discovery(&host, ForwardingSupport::Disabled).await;
-        let gw_disc = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
+        let _gw_disc = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
         let gw_exps = gateway
-            .expose_gateway(ForwardingConfig::standard(), gw_disc)
+            .expose_gateway(ForwardingConfig::standard())
             .await
             .unwrap();
 

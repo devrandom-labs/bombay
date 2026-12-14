@@ -10,7 +10,9 @@ mod forwarding;
 mod ingress;
 mod mesh;
 mod network;
+mod outbox;
 mod peer_discovery;
+mod peer_subscriptions;
 mod query_execution;
 mod session;
 mod startup;
@@ -23,10 +25,15 @@ pub use mesh::{
     CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, InboundCall, MeshCloseError,
     MeshIdentity, MeshStartupError, RemoteCallError, RemoteRefusal, RemoteUncertainty,
 };
-pub(crate) use mesh::{Exposure, Mesh, Responder};
+pub(crate) use mesh::{Exposure, Mesh, Responder, actor_key};
 #[cfg(all(test, not(bombay_layer_check)))]
-pub(crate) use mesh::{Retaining, RouteCompleteness, actor_key, retaining};
+pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
+pub use outbox::{
+    InboundOutboxDelivery, OUTBOX_WIRE_SCHEMA_VERSION, OutboxDeliveryOutcome, OutboxExposure,
+    OutboxPeerResolver, OutboxResponder, OutboxRouteError, OutboxTransportConfigError,
+    ResolvedOutboxPeer, ZenohOutboxError, ZenohOutboxTransport, outbox_key, outbox_protocol_name,
+};
 pub use peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use peer_discovery::DiscoveryPublication;

@@ -5,12 +5,10 @@
 use core::fmt;
 use core::num::NonZeroU64;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, PoisonError, Weak};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
-use zenoh::pubsub::Subscriber;
+use tokio::sync::{MutexGuard, mpsc, oneshot};
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget};
 
@@ -24,9 +22,10 @@ use super::forwarding::gateway_discover_key;
 use super::ingress::Charged;
 use super::key::{self, QueryKey};
 use super::mesh::{
-    Exposure, IN_FLIGHT, Mesh, MeshCloseError, MeshIdentity, MeshStartupError, RemoteCallError,
-    RemoteRefusal, Retaining, RouteCompleteness, node_key, retaining,
+    Exposure, Mesh, MeshCloseError, MeshIdentity, MeshStartupError, RemoteCallError, RemoteRefusal,
+    Retaining, RouteCompleteness, node_key, retaining,
 };
+pub(crate) use super::peer_subscriptions::PeerSubscriptions;
 use super::{discovery, json};
 use crate::domain::auth::ConcreteSegmentError;
 use crate::ports::identity::{
@@ -104,80 +103,27 @@ pub(crate) struct PreparedDiscovery {
     pub(crate) signed: SignedDiscovery,
 }
 
+/// Why a discovery publication update was refused after shutdown withdrawal.
+#[derive(Debug)]
+pub(super) struct DiscoveryWithdrawnError;
+
+impl fmt::Display for DiscoveryWithdrawnError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("node discovery has already been withdrawn")
+    }
+}
+
+impl std::error::Error for DiscoveryWithdrawnError {}
+
 /// Lifecycle state of this node's own discovery publication.
 pub(crate) enum DiscoveryPublication {
     Unpublished,
     Published {
         advertisement: Box<NodeAdvertisement>,
+        signed: Arc<Mutex<SignedDiscovery>>,
         exposure: Exposure,
     },
-}
-
-/// One active targeted per-peer discovery subscriber task.
-pub(crate) struct PeerSubscription {
-    stop: oneshot::Sender<()>,
-    serving: JoinHandle<Result<(), MeshCloseError>>,
-    in_flight_pulls: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PullGuardState {
-    Armed,
-    Released,
-}
-
-/// Scoped pull reservation on one targeted peer discovery subscription.
-///
-/// Tracks `in_flight_pulls` so concurrent callers cannot prematurely tear down a
-/// shared subscription while another pull for the same peer is still in flight,
-/// and cleans up unadmitted subscriptions on every normal, error, or cancelled exit.
-pub(super) struct PullSubscriptionGuard<'a, Id: MeshIdentity> {
-    mesh: &'a Mesh<Id>,
-    target: NodeAid,
-    state: PullGuardState,
-}
-
-impl<Id: MeshIdentity> PullSubscriptionGuard<'_, Id> {
-    pub(super) async fn finish(mut self) {
-        if self.state != PullGuardState::Armed {
-            return;
-        }
-        self.state = PullGuardState::Released;
-        let removed = self.mesh.release_pull_subscription_slot(&self.target);
-        if let Some(sub) = removed {
-            let _ended: Result<(), ()> = sub.stop.send(());
-            let _joined = sub.serving.await;
-        }
-    }
-}
-
-impl<Id: MeshIdentity> Drop for PullSubscriptionGuard<'_, Id> {
-    fn drop(&mut self) {
-        if self.state != PullGuardState::Armed {
-            return;
-        }
-        self.state = PullGuardState::Released;
-        self.mesh
-            .release_pull_subscription_nonblocking(&self.target);
-    }
-}
-
-/// Lifecycle state of all targeted per-peer discovery subscriptions owned by one [`Mesh`].
-pub(crate) enum PeerSubscriptions {
-    Open {
-        active: BTreeMap<NodeAid, PeerSubscription>,
-        retiring: Vec<JoinHandle<Result<(), MeshCloseError>>>,
-    },
-    Closed,
-}
-
-impl PeerSubscriptions {
-    pub(crate) const fn open() -> Self {
-        Self::Open {
-            active: BTreeMap::new(),
-            retiring: Vec::new(),
-        }
-    }
+    Withdrawn,
 }
 
 /// Resolved remote call target `(node, runtime, target_epoch)` cloned out of [`RouteCache`].
@@ -192,11 +138,6 @@ pub(super) struct ResolvedTarget {
 pub(super) struct VerifiedDiscovery {
     pub(super) message: discovery::DiscoveryMessage,
     pub(super) proof_expires_at: AuthorityTime,
-}
-
-struct RawDiscoveryPush {
-    payload: Vec<u8>,
-    proof: Vec<u8>,
 }
 
 enum DirectResolveStep {
@@ -268,12 +209,48 @@ impl<Id: MeshIdentity> Mesh<Id> {
         }
     }
 
-    /// Authorize, encode, and sign this node's [`NodeAdvertisement`] before any
+    /// Clone the currently published signed discovery advertisement, if live.
+    pub(super) fn current_signed_discovery(&self) -> Option<SignedDiscovery> {
+        let slot = self
+            .discovery_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &*slot {
+            DiscoveryPublication::Published { signed, .. } => Some(
+                signed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ),
+            DiscoveryPublication::Unpublished | DiscoveryPublication::Withdrawn => None,
+        }
+    }
+
+    /// Authorize, encode, and sign this node's [`NodeAdvertisement`] at sequence `0` before any
     /// actor, gateway, or discovery Zenoh route is declared (`DISC-02`).
     pub(crate) async fn prepare_advertisement(
         &self,
         protocols: Vec<AdvertisedProtocol>,
         forwarding: ForwardingSupport,
+    ) -> Result<PreparedDiscovery, MeshStartupError> {
+        self.prepare_advertisement_with_version(
+            protocols,
+            forwarding,
+            AdvertisementVersion {
+                epoch: self.identity_ref().discovery_epoch(),
+                sequence: 0,
+            },
+        )
+        .await
+    }
+
+    /// Authorize, encode, and sign this node's [`NodeAdvertisement`] at an explicit
+    /// [`AdvertisementVersion`] (`DISC-02`, dynamic outbox exposure/withdrawal).
+    pub(super) async fn prepare_advertisement_with_version(
+        &self,
+        protocols: Vec<AdvertisedProtocol>,
+        forwarding: ForwardingSupport,
+        version: AdvertisementVersion,
     ) -> Result<PreparedDiscovery, MeshStartupError> {
         if !self.assurance_matches() {
             return Err(MeshStartupError::Identity(IdentityStartupError::Assurance));
@@ -290,10 +267,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 tenant: identity.tenant().clone(),
                 node: identity.node_aid().clone(),
                 runtime: self.runtime_ref().clone(),
-                version: AdvertisementVersion {
-                    epoch: identity.discovery_epoch(),
-                    sequence: 0,
-                },
+                version,
                 wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
                 route: AdvertisementRouteInput::Direct {
                     endpoints: vec![endpoint],
@@ -334,32 +308,94 @@ impl<Id: MeshIdentity> Mesh<Id> {
         })
     }
 
-    /// Declare this node's discovery pull queryable and publish its signed
-    /// advertisement once on the targeted push channel (`DISC-02`, `DISC-07`).
+    /// Declare this node's discovery pull queryable (or atomically update it in place) and
+    /// publish its signed advertisement on the targeted push channel (`DISC-02`, `DISC-07`).
     pub(crate) async fn publish_discovery(
         &self,
+        prepared: PreparedDiscovery,
+    ) -> Result<(), MeshStartupError> {
+        let guard = self.discovery_update_ref().lock().await;
+        self.publish_discovery_locked(&guard, prepared).await
+    }
+
+    async fn update_published_discovery(
+        &self,
+        push_route: QueryKey,
+        prepared: PreparedDiscovery,
+    ) -> Result<(), MeshStartupError> {
+        self.session_ref()
+            .native()
+            .put(String::from(push_route), prepared.signed.protected.as_ref())
+            .attachment(prepared.signed.proof.as_ref())
+            .congestion_control(CongestionControl::Drop)
+            .await
+            .map_err(MeshStartupError::Declaration)?;
+        let mut slot = self
+            .discovery_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let DiscoveryPublication::Published {
+            advertisement,
+            signed,
+            ..
+        } = &mut *slot
+        else {
+            return Err(MeshStartupError::Declaration(Box::new(
+                DiscoveryWithdrawnError,
+            )));
+        };
+        *signed.lock().unwrap_or_else(PoisonError::into_inner) = prepared.signed;
+        **advertisement = prepared.advertisement;
+        Ok(())
+    }
+
+    /// Serialized discovery publication under `Mesh::discovery_update`.
+    ///
+    /// When already `Published`, pushes on the targeted channel FIRST and swaps the shared
+    /// `SignedDiscovery` cell in place only after the push succeeds (zero overlapping pull
+    /// queryables, atomic rollback on push error). Refuses `Withdrawn`.
+    pub(super) async fn publish_discovery_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
         prepared: PreparedDiscovery,
     ) -> Result<(), MeshStartupError> {
         if !self.assurance_matches() {
             return Err(MeshStartupError::Identity(IdentityStartupError::Assurance));
         }
+        let already_published = {
+            let slot = self
+                .discovery_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match &*slot {
+                DiscoveryPublication::Unpublished => false,
+                DiscoveryPublication::Published { .. } => true,
+                DiscoveryPublication::Withdrawn => {
+                    return Err(MeshStartupError::Declaration(Box::new(
+                        DiscoveryWithdrawnError,
+                    )));
+                }
+            }
+        };
         let identity = self.identity_ref();
-        let pull_route =
-            node_key(identity.deployment(), identity.node_aid()).map_err(MeshStartupError::Key)?;
         let push_route = discovery_push_key(identity.deployment(), identity.node_aid())
             .map_err(MeshStartupError::Key)?;
+
+        if already_published {
+            return self.update_published_discovery(push_route, prepared).await;
+        }
+
+        let pull_route =
+            node_key(identity.deployment(), identity.node_aid()).map_err(MeshStartupError::Key)?;
         let Retaining { queryable, queue } = retaining(
             self.session_ref(),
             pull_route,
             RouteCompleteness::Incomplete,
         )
         .await?;
+        let signed = Arc::new(Mutex::new(prepared.signed.clone()));
         let (stop, stopped) = oneshot::channel();
-        let serving = tokio::spawn(serve_discovery_pulls(
-            prepared.signed.clone(),
-            queue,
-            stopped,
-        ));
+        let serving = tokio::spawn(serve_discovery_pulls(Arc::clone(&signed), queue, stopped));
         let exposure = Exposure::new(queryable, stop, serving);
 
         if let Err(error) = self
@@ -374,39 +410,62 @@ impl<Id: MeshIdentity> Mesh<Id> {
             return Err(MeshStartupError::Declaration(error));
         }
 
-        let previous = {
+        let installed = {
             let mut slot = self
                 .discovery_ref()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            core::mem::replace(
-                &mut *slot,
-                DiscoveryPublication::Published {
-                    advertisement: Box::new(prepared.advertisement),
-                    exposure,
-                },
-            )
+            if matches!(*slot, DiscoveryPublication::Withdrawn) {
+                Err(exposure)
+            } else {
+                Ok(core::mem::replace(
+                    &mut *slot,
+                    DiscoveryPublication::Published {
+                        advertisement: Box::new(prepared.advertisement),
+                        signed,
+                        exposure,
+                    },
+                ))
+            }
         };
-        if let DiscoveryPublication::Published {
-            exposure: prior, ..
-        } = previous
-        {
-            let _retired = prior.withdraw().await;
+        match installed {
+            Ok(DiscoveryPublication::Published {
+                exposure: prior, ..
+            }) => {
+                let _retired = prior.withdraw().await;
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(uninstalled) => {
+                let _rolled_back = uninstalled.withdraw().await;
+                Err(MeshStartupError::Declaration(Box::new(
+                    DiscoveryWithdrawnError,
+                )))
+            }
         }
-        Ok(())
     }
 
     /// Withdraw this node's discovery pull queryable and publish a signed
     /// [`AdvertisementWithdrawal`] on the targeted per-peer channel (`DISC-07`).
     ///
-    /// Idempotent when discovery was never published or was already withdrawn.
+    /// Idempotent when discovery was never published or was already withdrawn; transitions
+    /// [`DiscoveryPublication`] permanently to `Withdrawn`.
     pub(crate) async fn withdraw_discovery(&self) -> Result<(), MeshCloseError> {
+        let guard = self.discovery_update_ref().lock().await;
+        self.withdraw_discovery_locked(&guard).await
+    }
+
+    /// Serialized discovery withdrawal under `Mesh::discovery_update`.
+    pub(super) async fn withdraw_discovery_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+    ) -> Result<(), MeshCloseError> {
         let publication = {
             let mut slot = self
                 .discovery_ref()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            core::mem::replace(&mut *slot, DiscoveryPublication::Unpublished)
+            core::mem::replace(&mut *slot, DiscoveryPublication::Withdrawn)
         };
         let DiscoveryPublication::Published {
             advertisement,
@@ -568,270 +627,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
             message: decoded,
             proof_expires_at: effective_expires_at,
         })
-    }
-
-    fn pull_guard<'a>(
-        &'a self,
-        target: &NodeAid,
-        state: PullGuardState,
-    ) -> PullSubscriptionGuard<'a, Id> {
-        PullSubscriptionGuard {
-            mesh: self,
-            target: target.clone(),
-            state,
-        }
-    }
-
-    async fn declare_peer_subscriber(
-        self: &Arc<Self>,
-        target: &NodeAid,
-    ) -> Option<PeerSubscription> {
-        let push_route = discovery_push_key(self.identity_ref().deployment(), target).ok()?;
-        let limits = *self.limits_ref();
-        let (ingress, queue) = mpsc::channel(IN_FLIGHT);
-        let subscriber = self
-            .session_ref()
-            .native()
-            .declare_subscriber(String::from(push_route))
-            .callback(move |sample| {
-                let Some(attachment) = sample.attachment() else {
-                    return;
-                };
-                if sample.payload().len() > limits.input_bytes.get()
-                    || attachment.len() > limits.proof_bytes.get()
-                {
-                    return;
-                }
-                let Ok(permit) = ingress.try_reserve() else {
-                    return;
-                };
-                let push = RawDiscoveryPush {
-                    payload: sample.payload().to_bytes().into_owned(),
-                    proof: attachment.to_bytes().into_owned(),
-                };
-                permit.send(push);
-            })
-            .await
-            .ok()?;
-        let (stop, stopped) = oneshot::channel();
-        let serving = tokio::spawn(run_peer_subscription(
-            Arc::downgrade(self),
-            target.clone(),
-            subscriber,
-            queue,
-            stopped,
-        ));
-        Some(PeerSubscription {
-            stop,
-            serving,
-            in_flight_pulls: 1,
-        })
-    }
-
-    /// Acquire a pull reservation on a targeted per-peer Zenoh subscriber for
-    /// `target` while [`PeerSubscriptions`] is open.
-    pub(super) async fn acquire_pull_subscription<'a>(
-        self: &'a Arc<Self>,
-        target: &NodeAid,
-    ) -> PullSubscriptionGuard<'a, Id> {
-        if target == self.identity_ref().node_aid() {
-            return self.pull_guard(target, PullGuardState::Released);
-        }
-        let fast_path = {
-            let mut guard = self
-                .peer_subscriptions_ref()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match &mut *guard {
-                PeerSubscriptions::Open { active, .. } => {
-                    if let Some(sub) = active.get_mut(target) {
-                        sub.in_flight_pulls = sub.in_flight_pulls.saturating_add(1);
-                        Some(PullGuardState::Armed)
-                    } else {
-                        None
-                    }
-                }
-                PeerSubscriptions::Closed => Some(PullGuardState::Released),
-            }
-        };
-        if let Some(state) = fast_path {
-            return self.pull_guard(target, state);
-        }
-        let Some(candidate) = self.declare_peer_subscriber(target).await else {
-            return self.pull_guard(target, PullGuardState::Released);
-        };
-        let (state, redundant) = {
-            let mut guard = self
-                .peer_subscriptions_ref()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match &mut *guard {
-                PeerSubscriptions::Open { active, retiring } => {
-                    retiring.retain(|handle| !handle.is_finished());
-                    if let Some(existing) = active.get_mut(target) {
-                        existing.in_flight_pulls = existing.in_flight_pulls.saturating_add(1);
-                        (PullGuardState::Armed, Some(candidate))
-                    } else {
-                        active.insert(target.clone(), candidate);
-                        (PullGuardState::Armed, None)
-                    }
-                }
-                PeerSubscriptions::Closed => (PullGuardState::Released, Some(candidate)),
-            }
-        };
-        if let Some(sub) = redundant {
-            let _ended: Result<(), ()> = sub.stop.send(());
-            let _joined = sub.serving.await;
-        }
-        self.pull_guard(target, state)
-    }
-
-    /// Release one pull reservation and return the subscriber for awaiting if
-    /// no pulls remain in flight and `target` is absent from [`RouteCache`].
-    ///
-    /// Lock order: `route_cache` -> `peer_subscriptions`.
-    fn release_pull_subscription_slot(&self, target: &NodeAid) -> Option<PeerSubscription> {
-        let cache = self
-            .route_cache_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let in_cache = cache.contains_node(target);
-        let mut guard = self
-            .peer_subscriptions_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let PeerSubscriptions::Open { active, retiring } = &mut *guard else {
-            return None;
-        };
-        retiring.retain(|handle| !handle.is_finished());
-        let should_remove = active.get_mut(target).is_some_and(|sub| {
-            sub.in_flight_pulls = sub.in_flight_pulls.saturating_sub(1);
-            sub.in_flight_pulls == 0 && !in_cache
-        });
-        if should_remove {
-            active.remove(target)
-        } else {
-            None
-        }
-    }
-
-    /// Non-blocking drop fallback for cancelled/early-dropped pulls.
-    ///
-    /// Lock order: `route_cache` -> `peer_subscriptions`.
-    fn release_pull_subscription_nonblocking(&self, target: &NodeAid) {
-        let cache = self
-            .route_cache_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let in_cache = cache.contains_node(target);
-        let mut guard = self
-            .peer_subscriptions_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let PeerSubscriptions::Open { active, retiring } = &mut *guard {
-            retiring.retain(|handle| !handle.is_finished());
-            let should_remove = active.get_mut(target).is_some_and(|sub| {
-                sub.in_flight_pulls = sub.in_flight_pulls.saturating_sub(1);
-                sub.in_flight_pulls == 0 && !in_cache
-            });
-            if should_remove && let Some(sub) = active.remove(target) {
-                let _ended: Result<(), ()> = sub.stop.send(());
-                retiring.push(sub.serving);
-            }
-        }
-    }
-
-    /// Non-blocking eviction retirement safe to invoke from subscriber tasks
-    /// (zero mutual-join AB-BA deadlock). Never retires a peer that is still in
-    /// [`RouteCache`] or has active in-flight pulls.
-    ///
-    /// Lock order: `route_cache` -> `peer_subscriptions`.
-    pub(super) fn retire_peer_subscription_if_evicted_nonblocking(&self, evicted: &NodeAid) {
-        let cache = self
-            .route_cache_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if cache.contains_node(evicted) {
-            return;
-        }
-        let mut guard = self
-            .peer_subscriptions_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let PeerSubscriptions::Open { active, retiring } = &mut *guard {
-            retiring.retain(|handle| !handle.is_finished());
-            let idle = active
-                .get(evicted)
-                .is_some_and(|sub| sub.in_flight_pulls == 0);
-            if idle && let Some(sub) = active.remove(evicted) {
-                let _ended: Result<(), ()> = sub.stop.send(());
-                retiring.push(sub.serving);
-            }
-        }
-    }
-
-    /// Caller-task eviction cleanup that signals and joins the evicted subscriber
-    /// outside the lock iff it is absent from [`RouteCache`] and has no in-flight pulls.
-    ///
-    /// Lock order: `route_cache` -> `peer_subscriptions`.
-    pub(super) async fn retire_peer_subscription_if_evicted_await(&self, evicted: &NodeAid) {
-        let removed = {
-            let cache = self
-                .route_cache_ref()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if cache.contains_node(evicted) {
-                None
-            } else {
-                let mut guard = self
-                    .peer_subscriptions_ref()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match &mut *guard {
-                    PeerSubscriptions::Open { active, retiring } => {
-                        retiring.retain(|handle| !handle.is_finished());
-                        let idle = active
-                            .get(evicted)
-                            .is_some_and(|sub| sub.in_flight_pulls == 0);
-                        if idle { active.remove(evicted) } else { None }
-                    }
-                    PeerSubscriptions::Closed => None,
-                }
-            }
-        };
-        if let Some(sub) = removed {
-            let _ended: Result<(), ()> = sub.stop.send(());
-            let _joined = sub.serving.await;
-        }
-    }
-
-    /// Fence new peer subscriptions and join every active and retiring subscriber.
-    pub(crate) async fn close_peer_subscriptions(&self) -> Result<(), MeshCloseError> {
-        let previous = {
-            let mut guard = self
-                .peer_subscriptions_ref()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            core::mem::replace(&mut *guard, PeerSubscriptions::Closed)
-        };
-        let PeerSubscriptions::Open { active, retiring } = previous else {
-            return Ok(());
-        };
-        let mut handles = Vec::with_capacity(active.len().saturating_add(retiring.len()));
-        for sub in active.into_values() {
-            let _ended: Result<(), ()> = sub.stop.send(());
-            handles.push(sub.serving);
-        }
-        handles.extend(retiring);
-        let mut failure = None;
-        for handle in handles {
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => MeshCloseError::combine(&mut failure, error),
-                Err(error) => MeshCloseError::combine(&mut failure, MeshCloseError::Serving(error)),
-            }
-        }
-        failure.map_or(Ok(()), Err)
     }
 
     /// Invalidate cached routes after an `Uncertain` call outcome.
@@ -1338,7 +1133,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
 }
 
 async fn serve_discovery_pulls(
-    signed: SignedDiscovery,
+    signed: Arc<Mutex<SignedDiscovery>>,
     mut queue: mpsc::Receiver<Charged<Query>>,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -1347,13 +1142,18 @@ async fn serve_discovery_pulls(
             _withdrawn = &mut stopped => break,
             received = queue.recv() => {
                 let Some(retained) = received else { break };
-                reply_signed_discovery(&retained, &signed).await;
+                let current = signed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                reply_signed_discovery(&retained, &current).await;
             }
         }
     }
     queue.close();
     while let Ok(retained) = queue.try_recv() {
-        reply_signed_discovery(&retained, &signed).await;
+        let current = signed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        reply_signed_discovery(&retained, &current).await;
     }
 }
 
@@ -1366,62 +1166,4 @@ async fn reply_signed_discovery(retained: &Charged<Query>, signed: &SignedDiscov
             .attachment(signed.proof.as_ref())
             .await,
     );
-}
-
-async fn run_peer_subscription<Id: MeshIdentity>(
-    mesh: Weak<Mesh<Id>>,
-    target: NodeAid,
-    subscriber: Subscriber<()>,
-    mut queue: mpsc::Receiver<RawDiscoveryPush>,
-    mut stopped: oneshot::Receiver<()>,
-) -> Result<(), MeshCloseError> {
-    'serve: loop {
-        let push = tokio::select! {
-            biased;
-            _stop = &mut stopped => break 'serve,
-            received = queue.recv() => {
-                let Some(push) = received else { break 'serve };
-                push
-            }
-        };
-        let Some(live_mesh) = mesh.upgrade() else {
-            break 'serve;
-        };
-        let verified = tokio::select! {
-            biased;
-            _stop = &mut stopped => break 'serve,
-            outcome = live_mesh.verify_discovery_message(&target, &push.payload, &push.proof) => {
-                outcome
-            }
-        };
-        if let Some(verified) = verified {
-            let now = live_mesh.route_time();
-            let evicted = {
-                let mut cache = live_mesh
-                    .route_cache_ref()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match verified.message {
-                    discovery::DiscoveryMessage::Advertisement(advertisement) => {
-                        cache
-                            .apply_advertisement(advertisement, verified.proof_expires_at, now)
-                            .evicted
-                    }
-                    discovery::DiscoveryMessage::Withdrawal(withdrawal) => {
-                        cache
-                            .apply_withdrawal(withdrawal, verified.proof_expires_at, now)
-                            .evicted
-                    }
-                }
-            };
-            if let Some(evicted_aid) = evicted {
-                live_mesh.retire_peer_subscription_if_evicted_nonblocking(&evicted_aid);
-            }
-        }
-    }
-    queue.close();
-    subscriber
-        .undeclare()
-        .await
-        .map_err(MeshCloseError::Withdraw)
 }
