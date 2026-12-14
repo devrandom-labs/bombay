@@ -42,7 +42,7 @@ use super::super::super::peer_discovery::{DiscoveryPublication, encode_gateway_d
 use super::super::{
     Admission, CallOutput, Exposure, InboundCall, InboundRefusal, Mesh, MeshCloseError,
     MeshIdentity, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder,
-    Retaining, actor_key, node_key, retaining,
+    Retaining, RouteCompleteness, actor_key, node_key, retaining,
 };
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::network_support::network::reserve_listener;
@@ -294,7 +294,7 @@ async fn r02_wire_binding_vectors_whitespace_altered_bytes_and_wildcards() {
             .await
             .unwrap();
         let admitted = meshes.admitted(&fresh_reordered).await;
-        let Ok(Admission::Call { binding, call }) = admitted else {
+        let Ok(Admission::Call { binding, call, .. }) = admitted else {
             panic!("valid whitespace/reordered JSON with fresh proof must admit: {admitted:?}");
         };
         assert_eq!(binding, expected);
@@ -1223,7 +1223,9 @@ async fn r06_stage_separation() {
     let Retaining {
         queryable,
         mut queue,
-    } = retaining(&meshes.host.session, route).await.unwrap();
+    } = retaining(&meshes.host.session, route, RouteCompleteness::Incomplete)
+        .await
+        .unwrap();
     let _signed = publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
     await_route_ready(meshes.caller.session.native(), &node_disc).await;
     await_route_ready(meshes.caller.session.native(), &route_str).await;
@@ -2781,7 +2783,9 @@ async fn r18_make_failing_exposure(
     joined_tasks: &Arc<AtomicUsize>,
 ) -> Exposure {
     let key = actor_key(&deployment(), &NODE.parse().unwrap(), suffix).unwrap();
-    let Retaining { queryable, .. } = retaining(&host.session, key).await.unwrap();
+    let Retaining { queryable, .. } = retaining(&host.session, key, RouteCompleteness::Incomplete)
+        .await
+        .unwrap();
     let (stop_tx, stop_rx) = oneshot::channel();
     let joined_c = Arc::clone(joined_tasks);
     let serving = tokio::spawn(async move {

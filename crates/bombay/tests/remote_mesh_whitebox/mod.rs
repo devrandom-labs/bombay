@@ -25,18 +25,19 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use super::super::discovery;
+use super::super::envelope::{
+    SignedDiscovery, decode_gateway_discovery_bundle, encode_gateway_discovery_bundle,
+};
 use super::super::forwarding::{
     DEFAULT_DISCOVERY_TIMEOUT, ForwardedKey, ForwardingConfig, ForwardingConfigError,
     GatewayReplayGuard, ReplayAdmission, gateway_discover_key, gateway_forward_key,
 };
 use super::super::key_cases::refused_keys;
-use super::super::peer_discovery::{
-    SignedDiscovery, decode_gateway_discovery_bundle, encode_gateway_discovery_bundle,
-};
 use super::{
     Admission, CallOutput, InboundCall, InboundRefusal, Mesh, MeshIdentity, REPLAY_SESSIONS,
     RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder, Sealed, actor_key,
-    discovery, json, node_key,
+    json, node_key,
 };
 use crate::application::{App, DispatchError, RemoteActor};
 use crate::domain::auth::ReplayRefusal;
@@ -218,6 +219,28 @@ impl MeshIdentity for Double {
         to: &NodeAid,
     ) -> Result<(), crate::ports::identity::AuthorizationRefusal> {
         self.inner.authorize_redirect(from, to)
+    }
+
+    fn query_limits(&self) -> crate::domain::wire::query::QueryLimits {
+        self.inner.query_limits()
+    }
+
+    fn authorize_hosting(
+        &self,
+        binding: &RequestBinding,
+        expected_epoch: crate::domain::wire::query::ExpectedEpoch,
+    ) -> Result<
+        Option<crate::domain::wire::query::OwnershipEpoch>,
+        crate::domain::wire::query::ResponderGrantRefusal,
+    > {
+        self.inner.authorize_hosting(binding, expected_epoch)
+    }
+
+    fn responder_authority(
+        &self,
+        request: &RequestBinding,
+    ) -> Option<crate::domain::wire::query::OwnedResponderAuthority> {
+        self.inner.responder_authority(request)
     }
 }
 
@@ -503,7 +526,7 @@ async fn a_request_is_admitted_once_and_its_replay_is_refused() {
     let request = meshes.sealed(&expected).await;
 
     let admitted = meshes.admitted(&request).await;
-    let Ok(Admission::Call { binding, call }) = admitted else {
+    let Ok(Admission::Call { binding, call, .. }) = admitted else {
         panic!("the first request is admitted: {admitted:?}");
     };
     assert_eq!(binding, expected);
@@ -1412,6 +1435,7 @@ async fn two_hop_admit_accepts_valid_forwarded_call_and_rejects_replay() {
     let Ok(Admission::Call {
         binding: admitted_binding,
         call,
+        ..
     }) = admitted
     else {
         panic!("valid two-hop request should admit: {admitted:?}");
@@ -2822,3 +2846,5 @@ async fn remote_actor_dispatch_reports_exact_unknown_method_and_arguments_errors
 #[path = "discovery.rs"]
 mod discovery_tests;
 mod net1;
+mod query;
+mod query_fan_out;

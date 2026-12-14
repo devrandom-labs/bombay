@@ -3,6 +3,7 @@
 #![cfg(feature = "remote")]
 
 mod network_support;
+mod remote_fan_out;
 mod remote_forwarding;
 
 use bombay::ports::identity::{

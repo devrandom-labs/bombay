@@ -14,22 +14,27 @@ use zenoh::pubsub::Subscriber;
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget};
 
-use super::envelope::{DiscoveredForwardRoute, EnvelopeError, frame_length, take_framed_slice};
+pub(crate) use super::envelope::SignedDiscovery;
+#[cfg(all(test, not(bombay_layer_check)))]
+pub(crate) use super::envelope::encode_gateway_discovery_bundle;
+use super::envelope::{
+    DiscoveredForwardRoute, decode_gateway_discovery_bundle, max_gateway_discovery_bundle_bytes,
+};
 use super::forwarding::gateway_discover_key;
 use super::ingress::Charged;
 use super::key::{self, QueryKey};
 use super::mesh::{
     Exposure, IN_FLIGHT, Mesh, MeshCloseError, MeshIdentity, MeshStartupError, RemoteCallError,
-    RemoteRefusal, Retaining, node_key, retaining,
+    RemoteRefusal, Retaining, RouteCompleteness, node_key, retaining,
 };
 use super::{discovery, json};
 use crate::domain::auth::ConcreteSegmentError;
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRoute,
     AdvertisementRouteInput, AdvertisementVersion, AdvertisementWithdrawal, AuthorityTime,
-    CompatibilityRefusal, CompatibilityRequirement, DeploymentId, ForwardingSupport,
-    IdentityStartupError, NodeAdvertisement, NodeAdvertisementInput, NodeAid, ProofEvidence,
-    ProofSubject, ProtectionInput, RouteResolution, RouteTime, RouteUpdateOutcome,
+    CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DiscoveryEpoch,
+    ForwardingSupport, IdentityStartupError, NodeAdvertisement, NodeAdvertisementInput, NodeAid,
+    ProofEvidence, ProofSubject, ProtectionInput, RouteResolution, RouteTime, RouteUpdateOutcome,
     RuntimeSessionId, VerificationContext, VerificationInput, check_compatibility,
     check_gateway_compatibility,
 };
@@ -39,7 +44,6 @@ pub const DEFAULT_DISCOVERY_TTL_MILLIS: NonZeroU64 =
     const { NonZeroU64::new(30_000).expect("positive discovery ttl") };
 
 const DISCOVERY_PUSH_PREFIX: &str = "bombay/v1-disc";
-const GATEWAY_DISCOVERY_BUNDLE_VERSION: u8 = 1;
 
 /// Why a discovery withdrawal could not be prepared or published during teardown.
 #[derive(Debug)]
@@ -91,14 +95,6 @@ pub(crate) fn discovery_push_key(
         deployment.as_str(),
         node.to_qb64()
     ))
-}
-
-/// Signed discovery payload and proof pair shared across pull replies, push
-/// publications, and gateway discovery bundles.
-#[derive(Clone, Debug)]
-pub(crate) struct SignedDiscovery {
-    pub(crate) protected: Arc<[u8]>,
-    pub(crate) proof: Arc<[u8]>,
 }
 
 /// Authorized and signed local node advertisement ready for Phase C publication.
@@ -184,91 +180,18 @@ impl PeerSubscriptions {
     }
 }
 
-/// Resolved remote call target `(node, runtime)` cloned out of [`RouteCache`].
+/// Resolved remote call target `(node, runtime, target_epoch)` cloned out of [`RouteCache`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ResolvedTarget {
     pub(super) node: NodeAid,
     pub(super) runtime: RuntimeSessionId,
+    pub(super) target_epoch: DiscoveryEpoch,
 }
 
 /// Verified discovery message and its proof expiry bound.
 pub(super) struct VerifiedDiscovery {
     pub(super) message: discovery::DiscoveryMessage,
     pub(super) proof_expires_at: AuthorityTime,
-}
-
-/// Borrowed 4-slice authenticated gateway discovery bundle:
-/// `[1u8, u32_be(gw_adv.len), gw_adv, u32_be(gw_proof.len), gw_proof, u32_be(tgt_adv.len), tgt_adv, u32_be(tgt_proof.len), tgt_proof]`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct GatewayDiscoveryBundle<'a> {
-    pub(crate) gateway_protected: &'a [u8],
-    pub(crate) gateway_proof: &'a [u8],
-    pub(crate) target_protected: &'a [u8],
-    pub(crate) target_proof: &'a [u8],
-}
-
-/// Pre-copy byte bound for one 4-slice framed [`GatewayDiscoveryBundle`].
-#[must_use]
-pub(crate) const fn max_gateway_discovery_bundle_bytes(limits: &json::Limits) -> usize {
-    17_usize.saturating_add(
-        2_usize.saturating_mul(
-            limits
-                .input_bytes
-                .get()
-                .saturating_add(limits.proof_bytes.get()),
-        ),
-    )
-}
-
-/// Encode two signed advertisements (`gateway`, `target`) into one framed bundle.
-pub(crate) fn encode_gateway_discovery_bundle(
-    gateway: &SignedDiscovery,
-    target: &SignedDiscovery,
-) -> Result<Vec<u8>, EnvelopeError> {
-    let gw_adv_len = frame_length(&gateway.protected)?;
-    let gw_proof_len = frame_length(&gateway.proof)?;
-    let tgt_adv_len = frame_length(&target.protected)?;
-    let tgt_proof_len = frame_length(&target.proof)?;
-    let capacity = 17_usize
-        .checked_add(gateway.protected.len())
-        .and_then(|total| total.checked_add(gateway.proof.len()))
-        .and_then(|total| total.checked_add(target.protected.len()))
-        .and_then(|total| total.checked_add(target.proof.len()))
-        .ok_or(EnvelopeError::ProofFrame)?;
-    let mut out = Vec::with_capacity(capacity);
-    out.push(GATEWAY_DISCOVERY_BUNDLE_VERSION);
-    out.extend_from_slice(&gw_adv_len.to_be_bytes());
-    out.extend_from_slice(&gateway.protected);
-    out.extend_from_slice(&gw_proof_len.to_be_bytes());
-    out.extend_from_slice(&gateway.proof);
-    out.extend_from_slice(&tgt_adv_len.to_be_bytes());
-    out.extend_from_slice(&target.protected);
-    out.extend_from_slice(&tgt_proof_len.to_be_bytes());
-    out.extend_from_slice(&target.proof);
-    Ok(out)
-}
-
-/// Decode a framed [`GatewayDiscoveryBundle`] without copying its four slices.
-pub(crate) fn decode_gateway_discovery_bundle(
-    bytes: &[u8],
-) -> Result<GatewayDiscoveryBundle<'_>, EnvelopeError> {
-    let (version, mut cursor) = bytes.split_at_checked(1).ok_or(EnvelopeError::ProofFrame)?;
-    if version != [GATEWAY_DISCOVERY_BUNDLE_VERSION] {
-        return Err(EnvelopeError::ProofFrame);
-    }
-    let gateway_protected = take_framed_slice(&mut cursor)?;
-    let gateway_proof = take_framed_slice(&mut cursor)?;
-    let target_protected = take_framed_slice(&mut cursor)?;
-    let target_proof = take_framed_slice(&mut cursor)?;
-    if !cursor.is_empty() {
-        return Err(EnvelopeError::ProofFrame);
-    }
-    Ok(GatewayDiscoveryBundle {
-        gateway_protected,
-        gateway_proof,
-        target_protected,
-        target_proof,
-    })
 }
 
 struct RawDiscoveryPush {
@@ -425,7 +348,12 @@ impl<Id: MeshIdentity> Mesh<Id> {
             node_key(identity.deployment(), identity.node_aid()).map_err(MeshStartupError::Key)?;
         let push_route = discovery_push_key(identity.deployment(), identity.node_aid())
             .map_err(MeshStartupError::Key)?;
-        let Retaining { queryable, queue } = retaining(self.session_ref(), pull_route).await?;
+        let Retaining { queryable, queue } = retaining(
+            self.session_ref(),
+            pull_route,
+            RouteCompleteness::Incomplete,
+        )
+        .await?;
         let (stop, stopped) = oneshot::channel();
         let serving = tokio::spawn(serve_discovery_pulls(
             prepared.signed.clone(),
@@ -955,6 +883,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                         target: ResolvedTarget {
                             node: advertisement.node().clone(),
                             runtime: advertisement.runtime().clone(),
+                            target_epoch: advertisement.version().epoch,
                         },
                         redirect_path,
                     },
@@ -1082,7 +1011,17 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .await
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Transport(cause)))?;
         let limits = *self.limits_ref();
+        let max_replies = self
+            .identity_ref()
+            .query_limits()
+            .max_replies_per_query
+            .get();
+        let mut inspected = 0_usize;
         while let Ok(reply) = replies.recv_async().await {
+            inspected = inspected.saturating_add(1);
+            if inspected > max_replies {
+                return Ok(PullAdmission::NotAdmitted);
+            }
             let Ok(sample) = reply.result() else {
                 continue;
             };
@@ -1181,6 +1120,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                     GatewayBundleAdmission::Ready(DiscoveredForwardRoute {
                         gateway_runtime: gw_adv.runtime().clone(),
                         target_runtime: tgt_adv.runtime().clone(),
+                        target_epoch: tgt_adv.version().epoch,
                     })
                 }
                 _ => GatewayBundleAdmission::Ignore,
@@ -1239,8 +1179,18 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .await
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Transport(cause)))?;
         let max_bundle_bytes = max_gateway_discovery_bundle_bytes(self.limits_ref());
+        let max_replies = self
+            .identity_ref()
+            .query_limits()
+            .max_replies_per_query
+            .get();
+        let mut inspected = 0_usize;
         let mut first_incompatible = None;
         while let Ok(reply) = replies.recv_async().await {
+            inspected = inspected.saturating_add(1);
+            if inspected > max_replies {
+                break;
+            }
             let Ok(sample) = reply.result() else {
                 continue;
             };
@@ -1382,6 +1332,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         GatewayBundleAdmission::Ready(DiscoveredForwardRoute {
             gateway_runtime: gw_verified.advertisement.runtime().clone(),
             target_runtime: tgt_verified.advertisement.runtime().clone(),
+            target_epoch: tgt_verified.advertisement.version().epoch,
         })
     }
 }

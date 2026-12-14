@@ -21,15 +21,18 @@ use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget};
 
 use super::discovery;
-use super::envelope;
+use super::envelope::{self, RequestHead, SignedDiscovery, encode_gateway_discovery_bundle};
 use super::ingress::Charged;
 use super::json;
 use super::key::{self, QueryKey};
 use super::mesh::{
     DEFAULT_CALL_TIMEOUT, Exposure, InboundRefusal, Mesh, MeshIdentity, MeshStartupError,
-    Retaining, actor_key, node_key, retaining,
+    Retaining, RouteCompleteness, VerifiedReplyKind, actor_key, node_key, retaining,
 };
-use super::peer_discovery::{SignedDiscovery, VerifiedDiscovery, encode_gateway_discovery_bundle};
+use super::peer_discovery::VerifiedDiscovery;
+use crate::domain::wire::query::{
+    DuplicateResponderPolicy, ExpectedEpoch, MilestoneMode, QueryWireDirective, ReplyMilestoneKind,
+};
 use crate::ports::identity::{
     AdvertisementRoute, CallerSession, DeploymentId, ForwardingHop, NodeAid, ProofEvidence,
     ProofSubject, ProtectionInput, RequestBinding, RuntimeSessionId, VerificationContext,
@@ -204,9 +207,16 @@ impl GatewayReplayGuard {
 
 struct AdmittedForward {
     binding: RequestBinding,
+    directive: QueryWireDirective,
     upstream_route: QueryKey,
     origin_protected: Vec<u8>,
     origin_proof: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForwardAcceptedState {
+    Pending,
+    Relayed,
 }
 
 impl<Id: MeshIdentity> Mesh<Id> {
@@ -231,7 +241,12 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let Retaining {
             queryable: discover_queryable,
             queue: discover_queue,
-        } = retaining(self.session_ref(), discover_route).await?;
+        } = retaining(
+            self.session_ref(),
+            discover_route,
+            RouteCompleteness::Incomplete,
+        )
+        .await?;
         let (discover_stop, discover_stopped) = oneshot::channel();
         let discover_serving = tokio::spawn(serve_gateway_discover(
             Arc::clone(self),
@@ -245,7 +260,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let Retaining {
             queryable: forward_queryable,
             queue: forward_queue,
-        } = match retaining(self.session_ref(), forward_route).await {
+        } = match retaining(
+            self.session_ref(),
+            forward_route,
+            RouteCompleteness::Incomplete,
+        )
+        .await
+        {
             Ok(retained) => retained,
             Err(error) => {
                 let _rolled_back = discover_exposure.withdraw().await;
@@ -357,7 +378,17 @@ async fn answer_gateway_discover<Id: MeshIdentity>(
         return;
     };
     let limits = *mesh.limits_ref();
+    let max_replies = mesh
+        .identity_ref()
+        .query_limits()
+        .max_replies_per_query
+        .get();
+    let mut inspected = 0_usize;
     while let Ok(reply) = replies.recv_async().await {
+        inspected = inspected.saturating_add(1);
+        if inspected > max_replies {
+            return;
+        }
         let Ok(sample) = reply.result() else {
             continue;
         };
@@ -465,7 +496,11 @@ async fn verify_and_admit_forward<Id: MeshIdentity>(
     let origin_protected = payload.to_bytes().into_owned();
     let origin_proof = proof.to_bytes().into_owned();
     json::check(&origin_protected, &origin_proof, limits).ok()?;
-    let binding = envelope::request_binding(&origin_protected).ok()?;
+    let RequestHead { binding, directive } =
+        envelope::decode_request_head(&origin_protected).ok()?;
+    if matches!(directive, QueryWireDirective::FanOutRead { .. }) {
+        return None;
+    }
     if &binding.deployment != mesh.identity_ref().deployment() {
         return None;
     }
@@ -522,6 +557,7 @@ async fn verify_and_admit_forward<Id: MeshIdentity>(
     }
     Some(AdmittedForward {
         binding,
+        directive,
         upstream_route,
         origin_protected,
         origin_proof,
@@ -551,6 +587,98 @@ async fn seal_forward_attachment<Id: MeshIdentity>(
     Some(framed)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForwardRelayAction {
+    Continue,
+    Stop,
+}
+
+async fn send_relayed_reply(query: &Query, verified: super::mesh::VerifiedReply) {
+    drop(
+        query
+            .reply(query.key_expr().clone(), verified.protected)
+            .attachment(verified.proof.into_vec())
+            .await,
+    );
+}
+
+async fn relay_verified_reply(
+    query: &Query,
+    binding: &RequestBinding,
+    directive: QueryWireDirective,
+    verified: super::mesh::VerifiedReply,
+    accepted_state: &mut ForwardAcceptedState,
+) -> ForwardRelayAction {
+    match verified.kind {
+        VerifiedReplyKind::Denial(_) => {
+            send_relayed_reply(query, verified).await;
+            if matches!(
+                directive,
+                QueryWireDirective::Command {
+                    duplicates: DuplicateResponderPolicy::RefuseConflict,
+                    ..
+                }
+            ) {
+                ForwardRelayAction::Continue
+            } else {
+                ForwardRelayAction::Stop
+            }
+        }
+        VerifiedReplyKind::Reply => {
+            let Ok(head) = envelope::peek_reply_head(&verified.protected, binding) else {
+                return ForwardRelayAction::Continue;
+            };
+            match directive {
+                QueryWireDirective::Command {
+                    duplicates: DuplicateResponderPolicy::RefuseConflict,
+                    ..
+                } => {
+                    send_relayed_reply(query, verified).await;
+                    ForwardRelayAction::Continue
+                }
+                QueryWireDirective::Command {
+                    milestones,
+                    duplicates: DuplicateResponderPolicy::FirstAuthoritative,
+                    expected_epoch,
+                } => {
+                    if head.responder.host != binding.target
+                        || !ExpectedEpoch::from(expected_epoch).matches_option(head.responder.epoch)
+                    {
+                        return ForwardRelayAction::Continue;
+                    }
+                    match (milestones, head.milestone) {
+                        (MilestoneMode::FinalOnly, ReplyMilestoneKind::Accepted) => {
+                            ForwardRelayAction::Continue
+                        }
+                        (MilestoneMode::AcceptedAndCommitted, ReplyMilestoneKind::Accepted) => {
+                            if *accepted_state == ForwardAcceptedState::Pending {
+                                *accepted_state = ForwardAcceptedState::Relayed;
+                                send_relayed_reply(query, verified).await;
+                            }
+                            ForwardRelayAction::Continue
+                        }
+                        (_, ReplyMilestoneKind::Committed) => {
+                            send_relayed_reply(query, verified).await;
+                            ForwardRelayAction::Stop
+                        }
+                    }
+                }
+                QueryWireDirective::Read { expected_epoch } => {
+                    if head.responder.host != binding.target
+                        || !expected_epoch.matches_option(head.responder.epoch)
+                        || head.milestone == ReplyMilestoneKind::Accepted
+                    {
+                        return ForwardRelayAction::Continue;
+                    }
+                    send_relayed_reply(query, verified).await;
+                    ForwardRelayAction::Continue
+                }
+                QueryWireDirective::FanOutRead { .. } => ForwardRelayAction::Stop,
+            }
+        }
+    }
+}
+
 async fn forward_query<Id: MeshIdentity>(
     mesh: Arc<Mesh<Id>>,
     config: ForwardingConfig,
@@ -560,6 +688,7 @@ async fn forward_query<Id: MeshIdentity>(
     let query = &retained.original;
     let Some(AdmittedForward {
         binding,
+        directive,
         upstream_route,
         origin_protected,
         origin_proof,
@@ -587,14 +716,27 @@ async fn forward_query<Id: MeshIdentity>(
     else {
         return;
     };
+    let max_replies = mesh
+        .identity_ref()
+        .query_limits()
+        .max_replies_per_query
+        .get();
+    let mut inspected = 0_usize;
+    let mut accepted_state = ForwardAcceptedState::Pending;
     while let Ok(reply) = replies.recv_async().await {
-        if let Ok(verified) = mesh.verify_reply_sample(&binding, &reply).await {
-            drop(
-                query
-                    .reply(query.key_expr().clone(), verified.protected)
-                    .attachment(verified.proof.into_vec())
-                    .await,
-            );
+        inspected = inspected.saturating_add(1);
+        if inspected > max_replies {
+            return;
+        }
+        let Ok(verified) = mesh.verify_reply_sample(&binding, &reply).await else {
+            continue;
+        };
+        if mesh.identity_ref().authority_time() >= verified.claims.expires_at {
+            continue;
+        }
+        if relay_verified_reply(query, &binding, directive, verified, &mut accepted_state).await
+            == ForwardRelayAction::Stop
+        {
             return;
         }
     }

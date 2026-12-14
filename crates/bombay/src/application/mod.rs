@@ -34,7 +34,8 @@ pub use registration::{
 };
 #[cfg(feature = "remote")]
 pub use remote::{
-    ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor, RemoteRef,
+    ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor,
+    RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
 };
 pub use supervision::Supervised;
 

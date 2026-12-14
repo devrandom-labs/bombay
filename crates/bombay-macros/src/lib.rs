@@ -342,6 +342,22 @@ impl MethodPermission {
     }
 }
 
+/// Native operation mutability derived from receiver and permission (`QUERY-01`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MethodMutability {
+    ReadOnly,
+    Mutating,
+}
+
+impl MethodMutability {
+    fn tokens(self, bombay: &TokenStream2) -> TokenStream2 {
+        match self {
+            Self::ReadOnly => quote!(#bombay::remote::OperationMutability::ReadOnly),
+            Self::Mutating => quote!(#bombay::remote::OperationMutability::Mutating),
+        }
+    }
+}
+
 fn item_attrs(item: &ImplItem) -> Option<&[Attribute]> {
     match item {
         ImplItem::Const(item) => Some(&item.attrs),
@@ -403,6 +419,13 @@ fn is_call_method(method: &ImplItemFn) -> bool {
         .sig
         .receiver()
         .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(..)))
+}
+
+fn is_shared_receiver(method: &ImplItemFn) -> bool {
+    method
+        .sig
+        .receiver()
+        .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(_, _, None)))
 }
 
 fn extract_method_permissions(
@@ -482,6 +505,7 @@ struct CallMethod<'a> {
     argument_types: Vec<Type>,
     output: Type,
     permission: MethodPermission,
+    mutability: MethodMutability,
 }
 
 const NOT_OWNED: &str = "actor call arguments and return values must be owned concrete types";
@@ -648,6 +672,11 @@ fn call_method<'a>(
             without_self(output, actor)
         }
     };
+    let mutability = if is_shared_receiver(method) && matches!(permission, MethodPermission::Send) {
+        MethodMutability::ReadOnly
+    } else {
+        MethodMutability::Mutating
+    };
     Ok(Some(CallMethod {
         method,
         conditions: method
@@ -659,6 +688,7 @@ fn call_method<'a>(
         argument_types,
         output,
         permission,
+        mutability,
     }))
 }
 
@@ -942,7 +972,21 @@ fn remote_client(
         let arguments = &call.arguments;
         let argument_types = &call.argument_types;
         let output = &call.output;
-        let permission = call.permission.tokens(bombay);
+        let invoke = match call.mutability {
+            MethodMutability::ReadOnly => quote! {
+                self.#caller
+                    .call_read(#method, (#(#arguments,)*))
+                    .await
+            },
+            MethodMutability::Mutating => {
+                let permission = call.permission.tokens(bombay);
+                quote! {
+                    self.#caller
+                        .call_with_permission(#method, #permission, (#(#arguments,)*))
+                        .await
+                }
+            }
+        };
         quote! {
             #(#conditions)*
             #(#documentation)*
@@ -960,9 +1004,7 @@ fn remote_client(
                     <#identity as #bombay::remote::MeshIdentity>::Error,
                 >,
             > {
-                self.#caller
-                    .call_with_permission(#method, #permission, (#(#arguments,)*))
-                    .await
+                #invoke
             }
         }
     });
@@ -998,22 +1040,111 @@ fn remote_client(
     }
 }
 
-/// `RemoteActor`: the dispatch of verified calls and the typed remote client.
-fn remote_actor(
+/// The compile-time read-only fan-out client `RemoteFanOutRef` dereferences to (`QUERY-01`).
+fn remote_fan_out_client(
     calls: &[CallMethod<'_>],
-    actor: &Type,
-    remote: &RemoteArg,
     bombay: &TokenStream2,
-) -> Result<TokenStream2> {
+    identity: &Ident,
+    caller: &Ident,
+) -> TokenStream2 {
+    let methods = calls
+        .iter()
+        .filter(|call| call.mutability == MethodMutability::ReadOnly)
+        .map(|call| {
+            let name = &call.method.sig.ident;
+            let method = wire_name(call);
+            let visibility = &call.method.vis;
+            let conditions = &call.conditions;
+            let documentation = documentation(&call.method.attrs);
+            let arguments = &call.arguments;
+            let argument_types = &call.argument_types;
+            let output = &call.output;
+            quote! {
+                #(#conditions)*
+                #(#documentation)*
+                ///
+                /// # Errors
+                /// Returns `RemoteRefusal` when the fan-out read was refused before sending.
+                #[allow(dead_code, reason = "the fan-out client mirrors every read-only actor method")]
+                #visibility async fn #name(
+                    &self
+                    #(, #arguments: #argument_types)*
+                ) -> ::core::result::Result<
+                    #bombay::remote::FanOutReadOutcome<
+                        #output,
+                        <#identity as #bombay::remote::MeshIdentity>::Error,
+                    >,
+                    #bombay::remote::RemoteRefusal,
+                > {
+                    self.#caller
+                        .read_fan_out(#method, (#(#arguments,)*))
+                        .await
+                }
+            }
+        });
+    quote! {
+        #[doc(hidden)]
+        #[allow(missing_docs, reason = "generated read-only fan-out client reached through `RemoteFanOutRef`")]
+        pub struct RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> {
+            #[allow(
+                dead_code,
+                reason = "write-only remote actors project a zero-method fan-out client"
+            )]
+            #caller: #bombay::remote::FanOutCaller<#identity>,
+        }
+
+        impl<#identity: #bombay::remote::MeshIdentity> ::core::clone::Clone
+            for RemoteFanOutClient<#identity>
+        {
+            fn clone(&self) -> Self {
+                Self {
+                    #caller: ::core::clone::Clone::clone(&self.#caller),
+                }
+            }
+        }
+
+        impl<#identity: #bombay::remote::MeshIdentity>
+            ::core::convert::From<#bombay::remote::FanOutCaller<#identity>>
+            for RemoteFanOutClient<#identity>
+        {
+            fn from(#caller: #bombay::remote::FanOutCaller<#identity>) -> Self {
+                Self { #caller }
+            }
+        }
+
+        impl<#identity: #bombay::remote::MeshIdentity> RemoteFanOutClient<#identity> {
+            #(#methods)*
+        }
+    }
+}
+
+fn validate_remote_methods(calls: &[CallMethod<'_>]) -> Result<()> {
     if let Some((call, shadowed)) = calls.iter().find_map(|call| {
         let name = wire_name(call);
-        matches!(name.as_str(), "with_timeout" | "via").then_some((call, name))
+        matches!(
+            name.as_str(),
+            "with_timeout"
+                | "with_schema_version"
+                | "via"
+                | "with_expected_epoch"
+                | "with_duplicate_responder_policy"
+                | "with_milestones"
+                | "with_read_consolidation"
+                | "remote_caller"
+        )
+        .then_some((call, name))
     }) {
         return Err(Error::new_spanned(
             &call.method.sig.ident,
             format!(
                 "`RemoteRef` has its own `{shadowed}`, which would shadow this remote actor method; rename this method"
             ),
+        ));
+    }
+    if let Some(call) = calls.iter().find(|call| wire_name(call) == "with_options") {
+        return Err(Error::new_spanned(
+            &call.method.sig.ident,
+            "`RemoteFanOutRef` has its own `with_options`, which would shadow this remote actor method; rename this method",
         ));
     }
     // A private helper beside public methods would be callable by every peer
@@ -1036,6 +1167,17 @@ fn remote_actor(
             "a remote method name is 1 to 256 ASCII letters, digits or `_`",
         ));
     }
+    Ok(())
+}
+
+/// `RemoteActor` & `RemoteFanOutActor`: dispatch of verified calls and typed remote clients.
+fn remote_actor(
+    calls: &[CallMethod<'_>],
+    actor: &Type,
+    remote: &RemoteArg,
+    bombay: &TokenStream2,
+) -> Result<TokenStream2> {
+    validate_remote_methods(calls)?;
     let protocol = protocol_name(actor, remote)?;
     let identity = Ident::new("__BombayMeshIdentity", Span::mixed_site());
     let caller = Ident::new("__bombay_caller", Span::mixed_site());
@@ -1066,9 +1208,20 @@ fn remote_actor(
             #method => ::core::option::Option::Some(#permission),
         }
     });
+    let mutabilities = calls.iter().map(|call| {
+        let method = wire_name(call);
+        let conditions = &call.conditions;
+        let mutability = call.mutability.tokens(bombay);
+        quote! {
+            #(#conditions)*
+            #method => ::core::option::Option::Some(#mutability),
+        }
+    });
     let client = remote_client(calls, bombay, &identity, &caller);
+    let fan_out_client = remote_fan_out_client(calls, bombay, &identity, &caller);
     Ok(quote! {
         #client
+        #fan_out_client
 
         impl #bombay::remote::RemoteActor for #actor {
             const PROTOCOL: &'static str = #protocol;
@@ -1079,6 +1232,15 @@ fn remote_actor(
             ) -> ::core::option::Option<#bombay::ports::identity::OperationPermission> {
                 match method {
                     #(#permissions)*
+                    _ => ::core::option::Option::None,
+                }
+            }
+
+            fn operation_mutability(
+                method: &str,
+            ) -> ::core::option::Option<#bombay::remote::OperationMutability> {
+                match method {
+                    #(#mutabilities)*
                     _ => ::core::option::Option::None,
                 }
             }
@@ -1098,6 +1260,11 @@ fn remote_actor(
                 }
             }
         }
+
+        impl #bombay::remote::RemoteFanOutActor for #actor {
+            type RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> =
+                RemoteFanOutClient<#identity>;
+        }
     })
 }
 
@@ -1114,6 +1281,132 @@ mod tests {
         assert_eq!(
             crate_path(FoundCrate::Name("actor_runtime".to_owned())).to_string(),
             ":: actor_runtime"
+        );
+    }
+
+    #[test]
+    fn renamed_remote_expansion_projects_mutability_read_routing_and_read_only_fan_out_client() {
+        let mut implementation: ItemImpl = parse_quote! {
+            impl Ledger {
+                pub const fn balance(&self) -> u64 {
+                    self.balance
+                }
+
+                pub fn deposit(&mut self, delta: u64) -> u64 {
+                    self.balance += delta;
+                    self.balance
+                }
+
+                #[bombay(permission = "stop")]
+                pub const fn halt(&self) -> u64 {
+                    self.balance
+                }
+
+                #[bombay(permission = "administer")]
+                pub const fn inspect_admin(&self) -> u64 {
+                    self.balance
+                }
+            }
+        };
+        let remote = RemoteArg {
+            key: Ident::new("remote", Span::call_site()),
+            protocol: None,
+        };
+        let bombay = crate_path(FoundCrate::Name("actor_runtime".to_owned()));
+        let expanded = expand_method_calls(&mut implementation, Some(&remote), &bombay)
+            .expect("renamed remote expansion succeeds")
+            .to_string();
+
+        assert!(
+            !expanded.contains(":: bombay ::"),
+            "renamed expansion must never hardcode `::bombay::`: {expanded}"
+        );
+        assert!(
+            expanded.contains("impl :: actor_runtime :: remote :: RemoteFanOutActor for Ledger")
+        );
+        assert!(expanded.contains("fn operation_mutability"));
+        assert!(expanded.contains("OperationMutability :: ReadOnly"));
+        assert!(expanded.contains("OperationMutability :: Mutating"));
+        assert!(expanded.contains("call_read"));
+        assert!(expanded.contains("call_with_permission"));
+        assert!(expanded.contains("read_fan_out"));
+        // Fan-out client must contain ONLY `balance` (not `deposit`, `halt`, or `inspect_admin`).
+        let fan_out_section = expanded
+            .split("pub struct RemoteFanOutClient")
+            .nth(1)
+            .expect("RemoteFanOutClient emitted")
+            .split("impl :: actor_runtime :: remote :: RemoteActor")
+            .next()
+            .expect("RemoteActor follows RemoteFanOutClient");
+        assert!(fan_out_section.contains("async fn balance"));
+        assert!(!fan_out_section.contains("async fn deposit"));
+        assert!(!fan_out_section.contains("async fn halt"));
+        assert!(!fan_out_section.contains("async fn inspect_admin"));
+    }
+
+    #[test]
+    fn write_only_remote_actor_projects_dead_code_allowed_fan_out_client() {
+        let mut implementation: ItemImpl = parse_quote! {
+            impl WriterOnly {
+                pub fn append(&mut self, value: u64) -> u64 {
+                    value
+                }
+            }
+        };
+        let remote = RemoteArg {
+            key: Ident::new("remote", Span::call_site()),
+            protocol: None,
+        };
+        let bombay = crate_path(FoundCrate::Name("actor_runtime".to_owned()));
+        let expanded = expand_method_calls(&mut implementation, Some(&remote), &bombay)
+            .expect("write-only remote expansion succeeds")
+            .to_string();
+        assert!(expanded.contains("write-only remote actors project a zero-method fan-out client"));
+    }
+
+    #[test]
+    fn reserved_remote_ref_and_fan_out_ref_method_names_are_rejected() {
+        let remote = RemoteArg {
+            key: Ident::new("remote", Span::call_site()),
+            protocol: None,
+        };
+        let bombay = crate_path(FoundCrate::Name("bombay_rs".to_owned()));
+        for name in [
+            "with_timeout",
+            "with_schema_version",
+            "via",
+            "with_expected_epoch",
+            "with_duplicate_responder_policy",
+            "with_milestones",
+            "with_read_consolidation",
+            "remote_caller",
+        ] {
+            let ident = Ident::new(name, Span::call_site());
+            let mut implementation: ItemImpl = parse_quote! {
+                impl Shadowed {
+                    fn #ident(&self) -> u64 { 0 }
+                }
+            };
+            let error = expand_method_calls(&mut implementation, Some(&remote), &bombay)
+                .expect_err("reserved RemoteRef method must be rejected");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "`RemoteRef` has its own `{name}`, which would shadow this remote actor method; rename this method"
+                )
+            );
+        }
+
+        let mut fan_out_shadowed: ItemImpl = parse_quote! {
+            impl ShadowedFanOut {
+                fn with_options(&self) -> u64 { 0 }
+            }
+        };
+        let error = expand_method_calls(&mut fan_out_shadowed, Some(&remote), &bombay)
+            .expect_err("reserved RemoteFanOutRef method must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "`RemoteFanOutRef` has its own `with_options`, which would shadow this remote actor method; rename this method"
         );
     }
 }
