@@ -140,7 +140,7 @@ pub enum ReminderItemFailure<StoreError, DeliveryError> {
         cause: StoreError,
     },
     /// Target entity delivery returned an error (conserved as `Uncertain`).
-    Delivery {
+    DeliveryFailed {
         /// Reminder key whose delivery failed.
         key: OwnedReminderKey,
         /// Underlying delivery error cause.

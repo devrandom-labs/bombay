@@ -710,7 +710,7 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
                 report.uncertain = report.uncertain.saturating_add(1);
                 report
                     .failures
-                    .push(ReminderItemFailure::Delivery { key, cause });
+                    .push(ReminderItemFailure::DeliveryFailed { key, cause });
             }
         }
     }

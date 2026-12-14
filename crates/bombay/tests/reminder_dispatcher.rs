@@ -1537,7 +1537,7 @@ async fn delivery_outcome_matrix_stale_fence_and_uncertain_recovery() {
     assert_eq!(r_err.uncertain, 1);
     assert!(matches!(
         r_err.failures.as_slice(),
-        [ReminderItemFailure::Delivery { .. }]
+        [ReminderItemFailure::DeliveryFailed { .. }]
     ));
 
     // StoreWrite error and Contended on commit_consumption.
