@@ -18,6 +18,7 @@ use std::sync::{Arc, PoisonError, Weak};
 
 use tokio::sync::{MutexGuard, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, timeout_at};
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget, Queryable};
 
@@ -289,6 +290,23 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
         else {
             return Ok(ATTEMPT_REFUSED);
         };
+        let wire_request = WireOutboxRequest::from_dispatch(dispatch, recipient, acknowledgement);
+        let Some(preliminary_binding) = self.build_request_binding(
+            &resolved.node,
+            resolved.runtime.clone(),
+            protocol.clone(),
+            u64::MAX,
+        ) else {
+            return Ok(ATTEMPT_REFUSED);
+        };
+        let Ok(preliminary_protected) =
+            envelope::encode_request(&preliminary_binding, &wire_request)
+        else {
+            return Ok(ATTEMPT_REFUSED);
+        };
+        if json::check(&preliminary_protected, &[], limits).is_err() {
+            return Ok(ATTEMPT_REFUSED);
+        }
         let Ok(sequence) = self.mesh.issue(&resolved.runtime) else {
             return Ok(ATTEMPT_REFUSED);
         };
@@ -297,7 +315,6 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
         else {
             return Ok(ATTEMPT_REFUSED);
         };
-        let wire_request = WireOutboxRequest::from_dispatch(dispatch, recipient, acknowledgement);
         let Ok(protected) = envelope::encode_request(&binding, &wire_request) else {
             return Ok(ATTEMPT_REFUSED);
         };
@@ -327,23 +344,30 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
         dispatch: &OutboxDispatch,
         binding: &RequestBinding,
         replies: zenoh::handlers::FifoChannelHandler<zenoh::query::Reply>,
+        deadline: Instant,
     ) -> Result<PublicationOutcome, ZenohOutboxError<Id::Error, Resolver::Error>> {
         let identity = self.mesh.identity_ref();
         let max_replies = identity.query_limits().max_replies_per_query.get();
         let mut inspected = 0_usize;
         let mut first_uncertainty = None;
-        while let Ok(reply) = replies.recv_async().await {
+        let mut outcome = None;
+        loop {
+            let Ok(Ok(reply)) = timeout_at(deadline, replies.recv_async()).await else {
+                break;
+            };
             inspected = inspected.saturating_add(1);
             if inspected > max_replies {
                 break;
             }
-            let verified = match self.mesh.verify_reply_sample(binding, &reply).await {
-                Ok(verified) => verified,
-                Err(uncertainty) => {
-                    first_uncertainty.get_or_insert(uncertainty);
-                    continue;
-                }
-            };
+            let verified =
+                match timeout_at(deadline, self.mesh.verify_reply_sample(binding, &reply)).await {
+                    Ok(Ok(verified)) => verified,
+                    Ok(Err(uncertainty)) => {
+                        first_uncertainty.get_or_insert(uncertainty);
+                        continue;
+                    }
+                    Err(_elapsed) => break,
+                };
             if identity.authority_time() >= verified.claims.expires_at {
                 first_uncertainty.get_or_insert(RemoteUncertainty::Unverified(
                     VerificationFailure::Stale(None),
@@ -352,7 +376,8 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
             }
             match verified.kind {
                 VerifiedReplyKind::Denial(_) => {
-                    return Ok(PublicationOutcome::Refused(PublicationRefusal::Attempt));
+                    outcome = Some(PublicationOutcome::Refused(PublicationRefusal::Attempt));
+                    break;
                 }
                 VerifiedReplyKind::Reply => {
                     let decoded = match envelope::decode_reply::<WireOutboxReply>(
@@ -370,7 +395,7 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
                             .get_or_insert(RemoteUncertainty::Envelope(EnvelopeError::Binding));
                         continue;
                     }
-                    return Ok(match decoded.outcome {
+                    outcome = Some(match decoded.outcome {
                         WireOutboxReplyOutcome::Committed | WireOutboxReplyOutcome::Recorded => {
                             PublicationOutcome::Confirmed(
                                 PublicationConfirmation::RecipientCommitted,
@@ -384,8 +409,14 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
                         }
                         WireOutboxReplyOutcome::Uncertain => PublicationOutcome::Uncertain,
                     });
+                    break;
                 }
             }
+        }
+        // Drop the Zenoh reply handler strictly before route invalidation and permit release.
+        drop(replies);
+        if let Some(settled) = outcome {
+            return Ok(settled);
         }
         self.mesh
             .invalidate_route(&binding.target.node, &binding.target.runtime, None);
@@ -393,6 +424,13 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
             first_uncertainty.unwrap_or(RemoteUncertainty::NoReply),
         ))
     }
+}
+
+fn bounded_outbox_deadline(timeout: Duration) -> Instant {
+    const MAX_CALLER_WAIT: Duration = Duration::from_hours(720);
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + MAX_CALLER_WAIT)
 }
 
 impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> OutboxTransportPort
@@ -408,6 +446,9 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> OutboxTransportPort
         else {
             return Ok(PublicationOutcome::Refused(PublicationRefusal::Attempt));
         };
+        let Ok(permit) = Arc::clone(self.mesh.outbound_queries_ref()).try_acquire_owned() else {
+            return Ok(PublicationOutcome::Refused(PublicationRefusal::Attempt));
+        };
         let prepared = match self
             .prepare_send(dispatch, recipient, *acknowledgement)
             .await?
@@ -415,6 +456,8 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> OutboxTransportPort
             OutboxPrepareOutcome::Ready(prepared) => prepared,
             OutboxPrepareOutcome::Refused(outcome) => return Ok(outcome),
         };
+        let deadline = bounded_outbox_deadline(self.timeout);
+        let zenoh_timeout = self.timeout.saturating_add(Duration::from_secs(1));
         let replies = self
             .mesh
             .session_ref()
@@ -425,11 +468,15 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> OutboxTransportPort
             .target(QueryTarget::BestMatching)
             .consolidation(ConsolidationMode::None)
             .congestion_control(CongestionControl::Drop)
-            .timeout(self.timeout)
+            .timeout(zenoh_timeout)
             .await
             .map_err(ZenohOutboxError::Transport)?;
-        self.settle_replies(dispatch, &prepared.binding, replies)
-            .await
+        // `settle_replies` drops `replies` strictly before `permit` is released.
+        let settled = self
+            .settle_replies(dispatch, &prepared.binding, replies, deadline)
+            .await;
+        drop(permit);
+        settled
     }
 }
 
@@ -584,7 +631,11 @@ impl<Id: MeshIdentity> OutboxExposure<Id> {
         if is_published {
             match self.mesh.prepare_stable_outbox_advertisement(None).await {
                 Ok(prepared) => {
-                    if let Err(error) = self.mesh.publish_discovery_locked(&guard, prepared).await {
+                    if let Err(error) = self
+                        .mesh
+                        .publish_discovery_locked(&guard, prepared.prepared)
+                        .await
+                    {
                         MeshCloseError::combine(
                             &mut failure,
                             MeshCloseError::Withdraw(Box::new(error)),
@@ -775,6 +826,11 @@ struct OutboxAdvertisementSnapshot {
     version: AdvertisementVersion,
 }
 
+struct PreparedOutboxAdvertisement {
+    prepared: super::peer_discovery::PreparedDiscovery,
+    drop_epoch: u64,
+}
+
 /// Outcome of admitting one inbound outbox query on [`Mesh`].
 #[derive(Debug)]
 pub(crate) enum OutboxAdmission {
@@ -919,7 +975,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
     async fn prepare_stable_outbox_advertisement(
         &self,
         added: Option<&ProtocolName>,
-    ) -> Result<super::peer_discovery::PreparedDiscovery, MeshStartupError> {
+    ) -> Result<PreparedOutboxAdvertisement, MeshStartupError> {
         loop {
             let snapshot = self.snapshot_outbox_advertisement(added)?;
             let prepared = self
@@ -930,7 +986,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 )
                 .await?;
             if self.current_outbox_drop_epoch()? == snapshot.drop_epoch {
-                return Ok(prepared);
+                return Ok(PreparedOutboxAdvertisement {
+                    prepared,
+                    drop_epoch: snapshot.drop_epoch,
+                });
             }
         }
     }
@@ -1001,7 +1060,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         }
 
         // Phase A (DISC-02): authorize and sign advertisement before declaring any Zenoh queryable.
-        let prepared = self
+        let mut prepared = self
             .prepare_stable_outbox_advertisement(Some(&outbox_protocol))
             .await?;
 
@@ -1023,8 +1082,30 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let mut rollback =
             RetireOnDrop::new(self, outbox_protocol.clone(), Some(stop), Some(serving));
 
+        // Re-stabilize if a sibling OutboxExposure was synchronously dropped during Phase B.
+        match self.current_outbox_drop_epoch() {
+            Ok(epoch) if epoch == prepared.drop_epoch => {}
+            Ok(_) => match self
+                .prepare_stable_outbox_advertisement(Some(&outbox_protocol))
+                .await
+            {
+                Ok(refreshed) => prepared = refreshed,
+                Err(error) => {
+                    let _rolled_back = rollback.stop_and_await().await;
+                    return Err(error);
+                }
+            },
+            Err(error) => {
+                let _rolled_back = rollback.stop_and_await().await;
+                return Err(error);
+            }
+        }
+
         // Phase C: publish updated signed discovery; roll back Phase B on failure.
-        if let Err(error) = self.publish_discovery_locked(&guard, prepared).await {
+        if let Err(error) = self
+            .publish_discovery_locked(&guard, prepared.prepared)
+            .await
+        {
             let _rolled_back = rollback.stop_and_await().await;
             return Err(error);
         }

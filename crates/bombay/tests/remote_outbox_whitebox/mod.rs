@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, QueryTarget};
 
@@ -29,27 +29,28 @@ use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_localhost_addresses;
 
 use super::super::discovery;
-use super::super::envelope::{self, decode_gateway_discovery_bundle};
+use super::super::envelope::{self, EnvelopeError, decode_gateway_discovery_bundle};
 use super::super::forwarding::{ForwardingConfig, gateway_discover_key};
-use super::super::mesh::{InboundRefusal, Mesh, MeshIdentity, MeshStartupError};
+use super::super::mesh::{InboundRefusal, Mesh, MeshIdentity, MeshStartupError, RemoteUncertainty};
 use super::super::network::Network;
 use super::super::peer_discovery::DiscoveryPublication;
 use super::wire::{
-    WireDeliveryToken, WireOutboxRequest, WireOutboxRequestKind, WirePublicationAck,
-    WireStreamScope,
+    WireDeliveryToken, WireOutboxReply, WireOutboxRequest, WireOutboxRequestKind,
+    WirePublicationAck, WireStreamScope,
 };
 use super::{
     InboundOutboxDelivery, OUTBOX_WIRE_SCHEMA_VERSION, OutboxAdmission, OutboxDeliveryOutcome,
     OutboxPeerResolver, OutboxResponder, ResolvedOutboxPeer, ZenohOutboxError,
-    ZenohOutboxTransport, outbox_protocol_name,
+    ZenohOutboxTransport, outbox_key, outbox_protocol_name,
 };
 use crate::ports::identity::{
     ActorHost, ActorName, AdvertisedProtocol, AdvertisementError, AdvertisementLimits,
-    AdvertisementRoute, AdvertisementVersion, AuthorizationDenial, CallerSession, DeploymentId,
-    DeploymentMode, EvidenceClaims, ForwardingProvenance, ForwardingSupport, IdentityAssurance,
-    NodeAid, Operation, OperationName, OperationPermission, PrincipalAid, ProofSubject,
-    ProtectionInput, ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
-    TenantId, VerificationFailure, VerificationInput,
+    AdvertisementRoute, AdvertisementVersion, AuthorizationDenial, CallerSession,
+    CompatibilityRequirement, DeploymentId, DeploymentMode, DiscoveryEpoch, EvidenceClaims,
+    ForwardingProvenance, ForwardingSupport, IdentityAssurance, NodeAid, Operation, OperationName,
+    OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    RequestScope, RouteResolution, RuntimeSessionId, ScopedActorId, TenantId, VerificationFailure,
+    VerificationInput,
 };
 use crate::ports::outbox::{
     ActionableOutbox, CommandGeneration, CommandId, ExternalEffectContract, HostingEpoch,
@@ -384,18 +385,28 @@ impl MeshIdentity for ConfigurableIdentity {
     }
 }
 
+struct DeliveryGate {
+    trigger_on_call: usize,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    completed: Arc<AtomicUsize>,
+}
+
 struct FixedOutcomeResponder {
     outcome: OutboxDeliveryOutcome,
     calls: Arc<AtomicUsize>,
-    gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    gate: Option<DeliveryGate>,
 }
 
 impl OutboxResponder for FixedOutcomeResponder {
     async fn deliver(&self, _delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
-        self.calls.fetch_add(1, Ordering::AcqRel);
-        if let Some((entered, release)) = &self.gate {
-            entered.notify_one();
-            release.notified().await;
+        let call_index = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(gate) = &self.gate
+            && call_index == gate.trigger_on_call
+        {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+            gate.completed.fetch_add(1, Ordering::AcqRel);
         }
         self.outcome
     }
@@ -774,12 +785,10 @@ async fn verify_misrouted_matrix(
 
     for binding in [bad_actor, bad_op, bad_perm, bad_fwd, bad_ctrl, bad_tenant] {
         let (protected, proof) = sign_request(signer, &binding, wire).await;
-        assert!(matches!(
-            target
-                .admit_outbox(&protected, &proof, protocol, "ledger")
-                .await,
-            Err(InboundRefusal::Misrouted)
-        ));
+        let refusal = target
+            .admit_outbox(&protected, &proof, protocol, "ledger")
+            .await;
+        assert!(matches!(refusal, Err(InboundRefusal::Misrouted)));
     }
 
     let seq26 = valid_outbox_binding(target, "ledger", 26);
@@ -788,12 +797,10 @@ async fn verify_misrouted_matrix(
         wire_request_for("other-dep", "ledger"),
     ] {
         let (protected, proof) = sign_request(signer, &seq26, &smuggled).await;
-        assert!(matches!(
-            target
-                .admit_outbox(&protected, &proof, protocol, "ledger")
-                .await,
-            Err(InboundRefusal::Misrouted)
-        ));
+        let refusal = target
+            .admit_outbox(&protected, &proof, protocol, "ledger")
+            .await;
+        assert!(matches!(refusal, Err(InboundRefusal::Misrouted)));
     }
 }
 
@@ -820,19 +827,15 @@ async fn admit_outbox_enforces_full_security_matrix_and_shared_replay_window() {
         let valid = valid_outbox_binding(&target, "ledger", 10);
         let wire = wire_request_for("outbox-wb", "ledger");
         let (protected, proof) = sign_request(&signer, &valid, &wire).await;
-        assert!(matches!(
-            target
-                .admit_outbox(&protected, &proof, &protocol, "ledger")
-                .await
-                .unwrap(),
-            OutboxAdmission::Deliver { .. }
-        ));
-        assert!(matches!(
-            target
-                .admit_outbox(&protected, &proof, &protocol, "ledger")
-                .await,
-            Err(InboundRefusal::Replay(_))
-        ));
+        let first_admit = target
+            .admit_outbox(&protected, &proof, &protocol, "ledger")
+            .await
+            .unwrap();
+        assert!(matches!(first_admit, OutboxAdmission::Deliver { .. }));
+        let replay_outbox = target
+            .admit_outbox(&protected, &proof, &protocol, "ledger")
+            .await;
+        assert!(matches!(replay_outbox, Err(InboundRefusal::Replay(_))));
 
         let rpc_protocol = ProtocolName::try_from(Box::from("Counter")).unwrap();
         let mut rpc_binding = valid.clone();
@@ -847,48 +850,43 @@ async fn admit_outbox_enforces_full_security_matrix_and_shared_replay_window() {
             })
             .await
             .unwrap();
-        assert!(matches!(
-            target
-                .admit(&rpc_protected, &rpc_proof, &rpc_protocol, |_| Some(
-                    OperationPermission::Send
-                ))
-                .await,
-            Err(InboundRefusal::Replay(_))
-        ));
+        let replay_rpc = target
+            .admit(&rpc_protected, &rpc_proof, &rpc_protocol, |_| {
+                Some(OperationPermission::Send)
+            })
+            .await;
+        assert!(matches!(replay_rpc, Err(InboundRefusal::Replay(_))));
 
         deny.store(true, Ordering::Release);
         let seq11 = valid_outbox_binding(&target, "ledger", 11);
         let (protected_11, proof_11) = sign_request(&signer, &seq11, &wire).await;
+        let denied = target
+            .admit_outbox(&protected_11, &proof_11, &protocol, "ledger")
+            .await
+            .unwrap();
         assert!(matches!(
-            target
-                .admit_outbox(&protected_11, &proof_11, &protocol, "ledger")
-                .await
-                .unwrap(),
+            denied,
             OutboxAdmission::Denied {
                 denial: AuthorizationDenial::Forbidden,
                 ..
             }
         ));
         deny.store(false, Ordering::Release);
-        assert!(matches!(
-            target
-                .admit_outbox(&protected_11, &proof_11, &protocol, "ledger")
-                .await
-                .unwrap(),
-            OutboxAdmission::Deliver { .. }
-        ));
+        let after_denial = target
+            .admit_outbox(&protected_11, &proof_11, &protocol, "ledger")
+            .await
+            .unwrap();
+        assert!(matches!(after_denial, OutboxAdmission::Deliver { .. }));
 
         verify_misrouted_matrix(&target, &signer, &protocol, &wire).await;
 
         downgrade.store(true, Ordering::Release);
         let seq27 = valid_outbox_binding(&target, "ledger", 27);
         let (protected_27, proof_27) = sign_request(&signer, &seq27, &wire).await;
-        assert!(matches!(
-            target
-                .admit_outbox(&protected_27, &proof_27, &protocol, "ledger")
-                .await,
-            Err(InboundRefusal::Assurance)
-        ));
+        let assurance_refusal = target
+            .admit_outbox(&protected_27, &proof_27, &protocol, "ledger")
+            .await;
+        assert!(matches!(assurance_refusal, Err(InboundRefusal::Assurance)));
         downgrade.store(false, Ordering::Release);
         target.close().await.unwrap();
     })
@@ -900,18 +898,28 @@ async fn pull_gateway_advertisement_summary(
     caller: &Mesh<SimulatedMeshIdentity>,
 ) -> (Vec<String>, ForwardingSupport, u64) {
     let discover_key = gateway_discover_key(&deployment(), &aid(GATEWAY)).unwrap();
-    let replies = caller
-        .session
-        .native()
-        .get(discover_key.as_str())
-        .payload(aid(TARGET).to_qb64().into_bytes())
-        .target(QueryTarget::BestMatching)
-        .consolidation(ConsolidationMode::None)
-        .congestion_control(CongestionControl::Drop)
-        .timeout(Duration::from_secs(3))
-        .await
-        .unwrap();
-    let reply = replies.recv_async().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reply = loop {
+        let replies = caller
+            .session
+            .native()
+            .get(discover_key.as_str())
+            .payload(aid(TARGET).to_qb64().into_bytes())
+            .target(QueryTarget::BestMatching)
+            .consolidation(ConsolidationMode::None)
+            .congestion_control(CongestionControl::Drop)
+            .timeout(Duration::from_millis(500))
+            .await
+            .unwrap();
+        if let Ok(reply) = replies.recv_async().await {
+            break reply;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for gateway_discover_key route propagation"
+        );
+        sleep(Duration::from_millis(25)).await;
+    };
     let sample = reply.result().unwrap();
     let raw = sample.payload().to_bytes();
     let bundle = decode_gateway_discovery_bundle(&raw).unwrap();
@@ -1123,17 +1131,18 @@ async fn outbox_discovery_gateway_drop_and_shutdown_lifecycle_invariants() {
             )
             .await
             .unwrap();
+        let duplicate_exposure = gateway
+            .expose_outbox(
+                "orders",
+                FixedOutcomeResponder {
+                    outcome: OutboxDeliveryOutcome::Committed,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    gate: None,
+                },
+            )
+            .await;
         assert!(matches!(
-            gateway
-                .expose_outbox(
-                    "orders",
-                    FixedOutcomeResponder {
-                        outcome: OutboxDeliveryOutcome::Committed,
-                        calls: Arc::new(AtomicUsize::new(0)),
-                        gate: None,
-                    },
-                )
-                .await,
+            duplicate_exposure,
             Err(MeshStartupError::Advertisement(
                 AdvertisementError::DuplicateProtocol
             ))
@@ -1166,6 +1175,534 @@ async fn outbox_discovery_gateway_drop_and_shutdown_lifecycle_invariants() {
             target_weak.upgrade().is_none(),
             "dropped OutboxExposure and closed Mesh must not retain any Arc<Mesh> cycle"
         );
+    })
+    .await
+    .unwrap();
+}
+
+fn whitebox_relay_config(max_attempts: u32) -> OutboxRelayConfig {
+    let retry = OutboxRetryPolicy::new(
+        NonZeroU32::new(max_attempts).unwrap(),
+        Duration::from_millis(10),
+        Duration::from_millis(25),
+        TerminalPoisonDisposition::Quarantine,
+    )
+    .unwrap();
+    OutboxRelayConfig::standard().with_retry(retry)
+}
+
+fn direct_route_runtime(
+    sender: &Mesh<SimulatedMeshIdentity>,
+    target: &NodeAid,
+    family: &str,
+) -> Option<RuntimeSessionId> {
+    let protocol = outbox_protocol_name(family).unwrap();
+    let req = CompatibilityRequirement {
+        deployment: sender.identity_ref().deployment(),
+        tenant: sender.identity_ref().tenant(),
+        wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+        protocol: &protocol,
+        schema_version: OUTBOX_WIRE_SCHEMA_VERSION,
+    };
+    let time = sender.route_time();
+    let cache = sender.route_cache_ref().lock().unwrap();
+    match cache.resolve_direct(target, &req, time) {
+        RouteResolution::Ready { advertisement, .. } => Some(advertisement.runtime().clone()),
+        _ => None,
+    }
+}
+
+fn is_direct_route_stale(
+    sender: &Mesh<SimulatedMeshIdentity>,
+    target: &NodeAid,
+    family: &str,
+) -> bool {
+    let protocol = outbox_protocol_name(family).unwrap();
+    let req = CompatibilityRequirement {
+        deployment: sender.identity_ref().deployment(),
+        tenant: sender.identity_ref().tenant(),
+        wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+        protocol: &protocol,
+        schema_version: OUTBOX_WIRE_SCHEMA_VERSION,
+    };
+    let time = sender.route_time();
+    let cache = sender.route_cache_ref().lock().unwrap();
+    matches!(
+        cache.resolve_direct(target, &req, time),
+        RouteResolution::StaleRoute { .. }
+    )
+}
+
+async fn drain_one_until_published(
+    transport: &Arc<ZenohOutboxTransport<SimulatedMeshIdentity, StaticResolver>>,
+    discriminator: u128,
+    family: &str,
+) {
+    let ep = epoch(1);
+    let store = Arc::new(FakeOutboxStore::new(ep));
+    store.insert_ready(
+        durable_intent(discriminator, "outbox-wb", family, b"payload".to_vec()),
+        ep,
+    );
+    let relay = OutboxRelay::new(store, Arc::clone(transport), whitebox_relay_config(64));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut now = 100u64;
+    loop {
+        let report = relay
+            .drain_origin(&origin_scope(), ep, OutboxTime::from_unix_millis(now))
+            .await
+            .unwrap();
+        if report.published == 1 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "route `{family}` did not converge in time"
+        );
+        now = now.saturating_add(100);
+        sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbox_dropped_exposure_joins_inflight_delivery_before_mesh_close() {
+    timeout(BOUND, async {
+        let (target_net, sender_net) = peer_pair();
+        let target = Arc::new(
+            Mesh::open(
+                SimulatedMeshIdentity::new(aid(TARGET), deployment(), target_net, SECRET),
+                DeploymentMode::ExplicitTest,
+            )
+            .await
+            .unwrap(),
+        );
+        let sender = Arc::new(
+            Mesh::open(
+                SimulatedMeshIdentity::new(aid(SENDER), deployment(), sender_net, SECRET),
+                DeploymentMode::ExplicitTest,
+            )
+            .await
+            .unwrap(),
+        );
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let completed = Arc::new(AtomicUsize::new(0));
+        let exposure = target
+            .expose_outbox(
+                "gated",
+                FixedOutcomeResponder {
+                    outcome: OutboxDeliveryOutcome::Committed,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    gate: Some(DeliveryGate {
+                        trigger_on_call: 1,
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                        completed: Arc::clone(&completed),
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let transport = Arc::new(
+            ZenohOutboxTransport::new(
+                Arc::clone(&sender),
+                StaticResolver {
+                    target: Ok(aid(TARGET)),
+                },
+            )
+            .with_timeout(Duration::from_secs(3))
+            .unwrap(),
+        );
+
+        let send_task = tokio::spawn({
+            let transport = Arc::clone(&transport);
+            async move { drain_one_until_published(&transport, 701, "gated").await }
+        });
+
+        entered.notified().await;
+        drop(exposure);
+        let close_task = tokio::spawn({
+            let target = Arc::clone(&target);
+            async move { target.close().await }
+        });
+        let premature_close = timeout(Duration::from_millis(80), async {
+            while !close_task.is_finished() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            premature_close.is_err(),
+            "Mesh::close() must wait for dropped OutboxExposure in-flight delivery to finish"
+        );
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+
+        release.notify_one();
+        let close_res = close_task.await.unwrap();
+        close_res.unwrap();
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+        let _send_joined = send_task.await;
+        sender.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn open_volatile_target(addr: String) -> Arc<Mesh<SimulatedMeshIdentity>> {
+    Arc::new(
+        Mesh::open(
+            SimulatedMeshIdentity::new(
+                aid(TARGET),
+                deployment(),
+                Network::peer(
+                    Some(endpoints(&Holder::Recipient, vec![addr])),
+                    None,
+                    deployment_roots(),
+                ),
+                SECRET,
+            )
+            .with_discovery_epoch(DiscoveryEpoch::Volatile),
+            DeploymentMode::ExplicitTest,
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volatile_sender_invalidates_stale_runtime_and_recovers_onto_rt2_without_restarting() {
+    timeout(BOUND, async {
+        let [addr] = reserve_localhost_addresses::<1>();
+        let target_1 = open_volatile_target(addr.clone()).await;
+        let sender = Arc::new(
+            Mesh::open(
+                SimulatedMeshIdentity::new(
+                    aid(SENDER),
+                    deployment(),
+                    Network::peer(
+                        None,
+                        Some(endpoints(&Holder::Caller, vec![addr.clone()])),
+                        deployment_roots(),
+                    ),
+                    SECRET,
+                )
+                .with_discovery_epoch(DiscoveryEpoch::Volatile),
+                DeploymentMode::ExplicitTest,
+            )
+            .await
+            .unwrap(),
+        );
+        let transport = Arc::new(
+            ZenohOutboxTransport::new(
+                Arc::clone(&sender),
+                StaticResolver {
+                    target: Ok(aid(TARGET)),
+                },
+            )
+            .with_timeout(Duration::from_millis(500))
+            .unwrap(),
+        );
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let completed = Arc::new(AtomicUsize::new(0));
+        let exp_1 = target_1
+            .expose_outbox(
+                "ledger",
+                FixedOutcomeResponder {
+                    outcome: OutboxDeliveryOutcome::Committed,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    gate: Some(DeliveryGate {
+                        trigger_on_call: 2,
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                        completed,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        drain_one_until_published(&transport, 801, "ledger").await;
+        let rt1 = target_1.runtime().clone();
+        assert_eq!(
+            direct_route_runtime(&sender, &aid(TARGET), "ledger"),
+            Some(rt1.clone())
+        );
+
+        let ep = epoch(1);
+        let store = Arc::new(FakeOutboxStore::new(ep));
+        store.insert_ready(
+            durable_intent(802, "outbox-wb", "ledger", b"stalled".to_vec()),
+            ep,
+        );
+        let relay = OutboxRelay::new(store, Arc::clone(&transport), whitebox_relay_config(8));
+        let stalled_report = relay
+            .drain_origin(&origin_scope(), ep, OutboxTime::from_unix_millis(100))
+            .await
+            .unwrap();
+        assert_eq!(stalled_report.published, 0);
+        assert_eq!(stalled_report.retried, 1);
+        assert!(is_direct_route_stale(&sender, &aid(TARGET), "ledger"));
+
+        release.notify_one();
+        drop(exp_1);
+        target_1.close().await.unwrap();
+
+        let target_2 = open_volatile_target(addr).await;
+        let rt2 = target_2.runtime().clone();
+        assert_ne!(rt1, rt2);
+        let exp_2 = target_2
+            .expose_outbox(
+                "ledger",
+                FixedOutcomeResponder {
+                    outcome: OutboxDeliveryOutcome::Committed,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    gate: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        drain_one_until_published(&transport, 803, "ledger").await;
+        assert_eq!(
+            direct_route_runtime(&sender, &aid(TARGET), "ledger"),
+            Some(rt2)
+        );
+
+        exp_2.withdraw().await.unwrap();
+        sender.close().await.unwrap();
+        target_2.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn verify_anti_eclipse_reply(
+    target: &Arc<Mesh<SimulatedMeshIdentity>>,
+    transport: &Arc<ZenohOutboxTransport<SimulatedMeshIdentity, StaticResolver>>,
+) {
+    let key = outbox_key(&deployment(), &aid(TARGET), "eclipse").unwrap();
+    let forged_queryable = target
+        .session
+        .native()
+        .declare_queryable(key.as_str())
+        .complete(false)
+        .await
+        .unwrap();
+    let forged_task = tokio::spawn(async move {
+        if let Ok(query) = forged_queryable.recv_async().await {
+            let _forged_reply = query
+                .reply(query.key_expr().clone(), b"forged-garbage".as_slice())
+                .attachment(b"bad-proof".as_slice())
+                .await;
+        }
+    });
+    let exp = target
+        .expose_outbox(
+            "eclipse",
+            FixedOutcomeResponder {
+                outcome: OutboxDeliveryOutcome::Committed,
+                calls: Arc::new(AtomicUsize::new(0)),
+                gate: None,
+            },
+        )
+        .await
+        .unwrap();
+    drain_one_until_published(transport, 901, "eclipse").await;
+    exp.withdraw().await.unwrap();
+    let _forged_done = forged_task.await;
+}
+
+async fn verify_stamp_mismatch_rejected(
+    target: &Arc<Mesh<SimulatedMeshIdentity>>,
+    transport: &Arc<ZenohOutboxTransport<SimulatedMeshIdentity, StaticResolver>>,
+) {
+    let mismatch_proto = outbox_protocol_name("mismatch").unwrap();
+    let prep = target
+        .prepare_advertisement_with_version(
+            vec![AdvertisedProtocol {
+                protocol: mismatch_proto.clone(),
+                schema_version: OUTBOX_WIRE_SCHEMA_VERSION,
+            }],
+            ForwardingSupport::Disabled,
+            AdvertisementVersion {
+                epoch: target.identity().discovery_epoch(),
+                sequence: 10,
+            },
+        )
+        .await
+        .unwrap();
+    target.publish_discovery(prep).await.unwrap();
+    let mismatch_key = outbox_key(&deployment(), &aid(TARGET), "mismatch").unwrap();
+    let mismatch_queryable = target
+        .session
+        .native()
+        .declare_queryable(mismatch_key.as_str())
+        .complete(false)
+        .await
+        .unwrap();
+    let target_clone = Arc::clone(target);
+    let saw_mismatch_query = Arc::new(AtomicUsize::new(0));
+    let saw_clone = Arc::clone(&saw_mismatch_query);
+    let mismatch_task = tokio::spawn(async move {
+        if let Ok(query) = mismatch_queryable.recv_async().await {
+            saw_clone.fetch_add(1, Ordering::AcqRel);
+            let payload = query.payload().unwrap().to_bytes();
+            let attachment = query.attachment().unwrap().to_bytes();
+            let admitted = target_clone
+                .admit_outbox(&payload, &attachment, &mismatch_proto, "mismatch")
+                .await
+                .unwrap();
+            if let OutboxAdmission::Deliver { binding, delivery } = admitted {
+                let wrong_reply = WireOutboxReply::new(
+                    delivery.stamp().epoch(),
+                    delivery.stamp().revision().saturating_add(99),
+                    OutboxDeliveryOutcome::Committed,
+                );
+                let protected = envelope::encode_reply(&binding, &wrong_reply).unwrap();
+                let proof = target_clone
+                    .identity_ref()
+                    .protect(ProtectionInput {
+                        protected: &protected,
+                        subject: ProofSubject::Reply(&binding),
+                    })
+                    .await
+                    .unwrap();
+                let _mismatch_reply = query
+                    .reply(query.key_expr().clone(), protected)
+                    .attachment(proof.into_vec())
+                    .await;
+            }
+        }
+    });
+    let ep = epoch(1);
+    let store = Arc::new(FakeOutboxStore::new(ep));
+    store.insert_ready(
+        durable_intent(902, "outbox-wb", "mismatch", b"m".to_vec()),
+        ep,
+    );
+    let relay = OutboxRelay::new(store, Arc::clone(transport), whitebox_relay_config(64));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut now = 100u64;
+    loop {
+        let report = relay
+            .drain_origin(&origin_scope(), ep, OutboxTime::from_unix_millis(now))
+            .await
+            .unwrap();
+        assert_eq!(report.published, 0);
+        if saw_mismatch_query.load(Ordering::Acquire) == 1 {
+            assert!(matches!(
+                report.failures.as_slice(),
+                [OutboxItemFailure::Transport {
+                    cause: ZenohOutboxError::Uncertain(RemoteUncertainty::Envelope(
+                        EnvelopeError::Binding
+                    )),
+                    ..
+                }]
+            ));
+            break;
+        }
+        assert!(Instant::now() < deadline, "mismatch witness did not run");
+        now = now.saturating_add(100);
+        sleep(Duration::from_millis(25)).await;
+    }
+    mismatch_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settle_replies_anti_eclipse_stamp_mismatch_and_live_uncertain_route_preservation() {
+    timeout(BOUND, async {
+        let (target_net, sender_net) = peer_pair();
+        let target = Arc::new(
+            Mesh::open(
+                SimulatedMeshIdentity::new(aid(TARGET), deployment(), target_net, SECRET),
+                DeploymentMode::ExplicitTest,
+            )
+            .await
+            .unwrap(),
+        );
+        let sender = Arc::new(
+            Mesh::open(
+                SimulatedMeshIdentity::new(aid(SENDER), deployment(), sender_net, SECRET),
+                DeploymentMode::ExplicitTest,
+            )
+            .await
+            .unwrap(),
+        );
+        let transport = Arc::new(
+            ZenohOutboxTransport::new(
+                Arc::clone(&sender),
+                StaticResolver {
+                    target: Ok(aid(TARGET)),
+                },
+            )
+            .with_timeout(Duration::from_millis(600))
+            .unwrap(),
+        );
+
+        let uncertain_calls = Arc::new(AtomicUsize::new(0));
+        let uncertain_exp = target
+            .expose_outbox(
+                "uncertain",
+                FixedOutcomeResponder {
+                    outcome: OutboxDeliveryOutcome::Uncertain,
+                    calls: Arc::clone(&uncertain_calls),
+                    gate: None,
+                },
+            )
+            .await
+            .unwrap();
+        let ep = epoch(1);
+        let store = Arc::new(FakeOutboxStore::new(ep));
+        let tok = delivery_token(900);
+        store.insert_ready(
+            durable_intent(900, "outbox-wb", "uncertain", b"u".to_vec()),
+            ep,
+        );
+        let relay = OutboxRelay::new(
+            Arc::clone(&store),
+            Arc::clone(&transport),
+            whitebox_relay_config(64),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut now = 100u64;
+        loop {
+            let report = relay
+                .drain_origin(&origin_scope(), ep, OutboxTime::from_unix_millis(now))
+                .await
+                .unwrap();
+            assert_eq!(report.published, 0);
+            if uncertain_calls.load(Ordering::Acquire) >= 1 {
+                assert!(report.failures.is_empty());
+                assert!(matches!(
+                    store.record(&tok).head().progress(),
+                    OutboxProgress::RetryAt {
+                        prior: PriorPublication::Unresolved,
+                        ..
+                    }
+                ));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "uncertain route did not converge"
+            );
+            now = now.saturating_add(100);
+            sleep(Duration::from_millis(25)).await;
+        }
+        let rt1 = target.runtime().clone();
+        assert_eq!(
+            direct_route_runtime(&sender, &aid(TARGET), "uncertain"),
+            Some(rt1),
+            "verified live OutboxDeliveryOutcome::Uncertain must preserve RouteCache"
+        );
+        uncertain_exp.withdraw().await.unwrap();
+
+        verify_anti_eclipse_reply(&target, &transport).await;
+        verify_stamp_mismatch_rejected(&target, &transport).await;
+
+        sender.close().await.unwrap();
+        target.close().await.unwrap();
     })
     .await
     .unwrap();

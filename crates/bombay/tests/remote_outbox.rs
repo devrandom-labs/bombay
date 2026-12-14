@@ -9,7 +9,7 @@ mod network_support;
 use core::convert::Infallible;
 use core::future::{Future, pending, ready};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -19,10 +19,11 @@ use std::sync::Arc;
 use bombay::durable::{Decision, Handled, Hosted, Namespace, OutboxDelivery};
 use bombay::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput,
-    AdvertisementVersion, AuthorityTime, CompatibilityRequirement, DeploymentId, DiscoveryEpoch,
-    ForwardingSupport, NodeAdvertisement, NodeAdvertisementInput, NodeAid, ProtocolName,
-    RouteCache, RouteCacheConfig, RouteResolution, RouteTime, RouteUpdateOutcome, RuntimeSessionId,
-    TenantId,
+    AdvertisementVersion, AuthorityTime, AuthorizationDenial, CompatibilityRequirement,
+    DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, IdentityAssurance,
+    NodeAdvertisement, NodeAdvertisementInput, NodeAid, ProtectionInput, ProtocolName,
+    RequestBinding, RouteCache, RouteCacheConfig, RouteResolution, RouteTime, RouteUpdateOutcome,
+    RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use bombay::ports::outbox::{
     CommandGeneration, CommandId, FixedOutboxClock, HostingEpoch, OutboxAuthority, OutboxClock,
@@ -47,7 +48,7 @@ use mnesis_store::{RawEventStore, Store};
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_localhost_addresses;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -57,6 +58,9 @@ const ROUTER_AID: &str = "EHJvdXRlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECRET: u64 = 0x8681;
 const TEST_BOUND: Duration = Duration::from_secs(45);
 const TRANSPORT_TIMEOUT: Duration = Duration::from_millis(800);
+const PROBE_PAYLOAD: &[u8] = b"__probe__";
+const DENY_ALLOW: u8 = 0;
+const DENY_FORBIDDEN: u8 = 1;
 
 const ENV_CHILD_ROLE: &str = "BOMBAY_OUTBOX_CHILD_ROLE";
 const ENV_CHILD_MODE: &str = "BOMBAY_OUTBOX_CHILD_MODE";
@@ -185,12 +189,74 @@ impl OutboxPeerResolver for SinglePeerResolver {
     }
 }
 
+struct ToggleDenyIdentity {
+    inner: SimulatedMeshIdentity,
+    mode: Arc<AtomicU8>,
+    denials_observed: Arc<AtomicUsize>,
+}
+
+impl MeshIdentity for ToggleDenyIdentity {
+    type Error = <SimulatedMeshIdentity as MeshIdentity>::Error;
+
+    fn node_aid(&self) -> &NodeAid {
+        self.inner.node_aid()
+    }
+
+    fn deployment(&self) -> &DeploymentId {
+        self.inner.deployment()
+    }
+
+    fn tenant(&self) -> &TenantId {
+        self.inner.tenant()
+    }
+
+    fn network(&self) -> &Network {
+        self.inner.network()
+    }
+
+    fn assurance(&self) -> IdentityAssurance {
+        self.inner.assurance()
+    }
+
+    fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + Send + 'a {
+        self.inner.protect(input)
+    }
+
+    fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + Send + 'a
+    {
+        self.inner.verify(input)
+    }
+
+    fn authorize_inbound(
+        &self,
+        _claims: &EvidenceClaims,
+        request: &RequestBinding,
+    ) -> Result<(), AuthorizationDenial> {
+        if self.mode.load(Ordering::Acquire) == DENY_FORBIDDEN
+            && request.scope.protocol.as_str() == "outbox/restricted"
+        {
+            self.denials_observed.fetch_add(1, Ordering::AcqRel);
+            return Err(AuthorizationDenial::Forbidden);
+        }
+        Ok(())
+    }
+}
+
 struct DurableRecipientResponder<Backend: PolicyInbox + 'static> {
     entity: bombay::durable::EntityRef<RecipientAccount, Backend>,
 }
 
 impl<Backend: PolicyInbox + 'static> OutboxResponder for DurableRecipientResponder<Backend> {
     async fn deliver(&self, delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
+        if delivery.payload() == PROBE_PAYLOAD {
+            return OutboxDeliveryOutcome::Committed;
+        }
         let Ok(bytes) = <[u8; 8]>::try_from(delivery.payload()) else {
             return OutboxDeliveryOutcome::Rejected;
         };
@@ -227,7 +293,10 @@ struct ScriptedResponder {
 }
 
 impl OutboxResponder for ScriptedResponder {
-    async fn deliver(&self, _delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
+    async fn deliver(&self, delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
+        if delivery.payload() == PROBE_PAYLOAD {
+            return OutboxDeliveryOutcome::Committed;
+        }
         self.calls.fetch_add(1, Ordering::AcqRel);
         if self.stall_first.swap(false, Ordering::AcqRel)
             && let Some(release) = &self.release_stall
@@ -287,36 +356,26 @@ struct BarrierThreeResponder<Backend: PolicyInbox + 'static> {
     in_flight: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     recorded: Arc<AtomicUsize>,
-    opened: Arc<AtomicBool>,
-    barrier: Arc<Notify>,
+    opened_tx: watch::Sender<bool>,
+    opened_rx: watch::Receiver<bool>,
 }
 
 impl<Backend: PolicyInbox + 'static> OutboxResponder for BarrierThreeResponder<Backend> {
     async fn deliver(&self, delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
+        if delivery.payload() == PROBE_PAYLOAD {
+            return OutboxDeliveryOutcome::Committed;
+        }
         let current = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         let _guard = InFlightGuard {
             counter: Arc::clone(&self.in_flight),
         };
         self.peak.fetch_max(current, Ordering::AcqRel);
 
-        if !self.opened.load(Ordering::Acquire) {
-            if current >= 3 {
-                self.opened.store(true, Ordering::Release);
-                self.barrier.notify_waiters();
-            } else {
-                let wait_deadline = Instant::now() + Duration::from_secs(15);
-                while !self.opened.load(Ordering::Acquire) {
-                    let notified = self.barrier.notified();
-                    if self.opened.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let remaining = wait_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    drop(timeout(remaining, notified).await);
-                }
-            }
+        if current >= 3 {
+            let _notified = self.opened_tx.send(true);
+        } else if !*self.opened_rx.borrow() {
+            let mut rx = self.opened_rx.clone();
+            let _awaited = timeout(Duration::from_secs(15), rx.wait_for(|&open| open)).await;
         }
 
         let Ok(bytes) = <[u8; 8]>::try_from(delivery.payload()) else {
@@ -357,6 +416,9 @@ fn emit_stdout_line(line: &str) {
 
 impl<Backend: PolicyInbox + 'static> OutboxResponder for CommitThenStallResponder<Backend> {
     async fn deliver(&self, delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
+        if delivery.payload() == PROBE_PAYLOAD {
+            return OutboxDeliveryOutcome::Committed;
+        }
         let bytes = <[u8; 8]>::try_from(delivery.payload()).expect("8-byte amount payload");
         let amount = u64::from_be_bytes(bytes);
         let wire_delivery = OutboxDelivery {
@@ -457,8 +519,7 @@ async fn outbox_recipient_child_worker() {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let recorded = Arc::new(AtomicUsize::new(0));
-        let opened = Arc::new(AtomicBool::new(false));
-        let barrier = Arc::new(Notify::new());
+        let (opened_tx, opened_rx) = watch::channel(false);
         let exposure = app
             .expose_outbox(
                 "recipient",
@@ -467,8 +528,8 @@ async fn outbox_recipient_child_worker() {
                     in_flight,
                     peak: Arc::clone(&peak),
                     recorded: Arc::clone(&recorded),
-                    opened,
-                    barrier,
+                    opened_tx,
+                    opened_rx,
                 },
             )
             .await
@@ -521,6 +582,92 @@ type InMemoryRelay = OutboxRelay<
     bombay::remote::ZenohOutboxTransport<SimulatedMeshIdentity, SinglePeerResolver>,
 >;
 
+type SenderApp<Backend, Id> = RunningApp<
+    (bombay::HostedAggregate<OriginAccount, Backend>, ()),
+    bombay::durable::ConfiguredStore<Backend>,
+    bombay::remote::ConfiguredIdentity<Id>,
+>;
+
+async fn await_family_ready<Backend, Id>(
+    sender_app: &SenderApp<Backend, Id>,
+    recipient_aid: NodeAid,
+    dep: &str,
+    family: &str,
+    probe_id: &str,
+) where
+    Backend: PolicyInbox + Send + Sync + 'static,
+    Id: MeshIdentity,
+{
+    let probe_origin = sender_app.entity::<OriginAccount, _>(format!("probe-{probe_id}"));
+    let probe_scope = OwnedStreamScope::new(dep, family, b"probe".as_slice());
+    probe_origin
+        .handle_with_outbox(
+            Credit(1),
+            &[OutboxDraft::new(
+                OwnedOutboxRoute::Durable {
+                    recipient: probe_scope,
+                    acknowledgement: PublicationAck::RecipientCommitted,
+                },
+                PROBE_PAYLOAD,
+            )],
+        )
+        .await
+        .expect("commit readiness probe");
+    let probe_ep = probe_origin
+        .hosting_epoch()
+        .await
+        .expect("probe epoch")
+        .expect("active probe epoch");
+    let retry = OutboxRetryPolicy::new(
+        NonZeroU32::new(200).expect("200"),
+        Duration::from_millis(1),
+        Duration::from_millis(5),
+        TerminalPoisonDisposition::Quarantine,
+    )
+    .expect("probe retry");
+    let relay = OutboxRelay::new(
+        Arc::new(sender_app.outbox_for::<OriginAccount, _>()),
+        Arc::new(
+            sender_app
+                .outbox_transport(SinglePeerResolver {
+                    target: recipient_aid,
+                })
+                .with_timeout(Duration::from_millis(400))
+                .expect("probe timeout"),
+        ),
+        OutboxRelayConfig::standard().with_retry(retry),
+    );
+    let clock = FixedOutboxClock::new(OutboxTime::from_unix_millis(1_000));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        let report = relay
+            .drain_origin(&probe_origin.outbox_scope(), probe_ep, clock.now())
+            .await
+            .expect("probe drain");
+        if report.published == 1 {
+            return;
+        }
+        clock.advance(Duration::from_millis(10));
+        sleep(Duration::from_millis(25)).await;
+    }
+    panic!("outbox route `{dep}/{family}` did not become ready within 12s");
+}
+
+async fn assert_quarantined_unresolved_poison<Backend: PolicyInbox + Send + Sync + 'static>(
+    outbox: &bombay::durable::MnesisOutbox<Backend>,
+    token: &OwnedDeliveryToken,
+) {
+    let snapshot = outbox
+        .load_record(token)
+        .await
+        .expect("load quarantined record");
+    let record = snapshot.record().expect("quarantined record present");
+    assert_eq!(
+        record.head().progress(),
+        OutboxProgress::Quarantined(OutboxQuarantine::Poison(PriorPublication::Unresolved))
+    );
+}
+
 async fn verify_transport_accepted_semantics(
     dep: &str,
     recipient_app: &InMemoryApp<RecipientAccount>,
@@ -540,6 +687,7 @@ async fn verify_transport_accepted_semantics(
         )
         .await
         .expect("expose ackonly");
+    await_family_ready(sender_app, aid(RECIPIENT_AID), dep, "ackonly", "ackonly").await;
 
     let origin_ack = sender_app.entity::<OriginAccount, _>("o-ack".to_owned());
     let ack_scope = OwnedStreamScope::new(dep, "ackonly", b"e-1".as_slice());
@@ -600,21 +748,32 @@ async fn verify_unresolved_rejected_quarantines(
     dep: &str,
     recipient_app: &InMemoryApp<RecipientAccount>,
     sender_app: &InMemoryApp<OriginAccount>,
+    outbox: &Arc<bombay::durable::MnesisOutbox<InMemoryStore>>,
     relay: &InMemoryRelay,
 ) {
     let release_stall = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
     let stall_then_reject = recipient_app
         .expose_outbox(
             "rejectlaw2",
             ScriptedResponder {
                 outcome: OutboxDeliveryOutcome::Rejected,
-                calls: Arc::new(AtomicUsize::new(0)),
+                calls: Arc::clone(&calls),
                 stall_first: AtomicBool::new(true),
                 release_stall: Some(Arc::clone(&release_stall)),
             },
         )
         .await
         .expect("expose rejectlaw2");
+    await_family_ready(
+        sender_app,
+        aid(RECIPIENT_AID),
+        dep,
+        "rejectlaw2",
+        "rejectlaw2",
+    )
+    .await;
+
     let origin_q = sender_app.entity::<OriginAccount, _>("o-quarantine".to_owned());
     let q_draft = vec![OutboxDraft::new(
         OwnedOutboxRoute::Durable {
@@ -632,6 +791,19 @@ async fn verify_unresolved_rejected_quarantines(
         .await
         .expect("q epoch")
         .expect("active q epoch");
+    let token = outbox
+        .load_actionable(
+            &origin_q.outbox_scope(),
+            OutboxTime::from_unix_millis(100),
+            None,
+            NonZeroUsize::new(4).expect("4"),
+        )
+        .await
+        .expect("load q token")
+        .records()[0]
+        .intent()
+        .token()
+        .clone();
     let q_c1 = relay
         .drain_origin(
             &origin_q.outbox_scope(),
@@ -641,6 +813,7 @@ async fn verify_unresolved_rejected_quarantines(
         .await
         .expect("q cycle 1");
     assert_eq!(q_c1.retried, 1);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
     release_stall.notify_waiters();
     let q_c2 = relay
         .drain_origin(
@@ -650,12 +823,131 @@ async fn verify_unresolved_rejected_quarantines(
         )
         .await
         .expect("q cycle 2");
+    assert_eq!(calls.load(Ordering::Acquire), 2);
     assert_eq!(q_c2.quarantined, 1);
     assert_eq!(q_c2.dead_lettered, 0);
+    assert_quarantined_unresolved_poison(outbox, &token).await;
     stall_then_reject
         .withdraw()
         .await
         .expect("withdraw rejectlaw2");
+}
+
+async fn load_first_actionable_token<Backend: PolicyInbox + Send + Sync + 'static>(
+    outbox: &bombay::durable::MnesisOutbox<Backend>,
+    origin_scope: &OwnedStreamScope,
+) -> OwnedDeliveryToken {
+    outbox
+        .load_actionable(
+            origin_scope,
+            OutboxTime::from_unix_millis(100),
+            None,
+            NonZeroUsize::new(4).expect("4"),
+        )
+        .await
+        .expect("load actionable token")
+        .records()[0]
+        .intent()
+        .token()
+        .clone()
+}
+
+async fn commit_single_draft(
+    sender_app: &InMemoryApp<OriginAccount>,
+    entity_id: &str,
+    dep: &str,
+    family: &str,
+    recipient_entity: &[u8],
+    payload: &[u8],
+) -> (OwnedStreamScope, HostingEpoch) {
+    let origin = sender_app.entity::<OriginAccount, _>(entity_id.to_owned());
+    let draft = vec![OutboxDraft::new(
+        OwnedOutboxRoute::Durable {
+            recipient: OwnedStreamScope::new(dep, family, recipient_entity),
+            acknowledgement: PublicationAck::RecipientCommitted,
+        },
+        payload,
+    )];
+    origin
+        .handle_with_outbox(Credit(1), &draft)
+        .await
+        .expect("commit draft");
+    let ep = origin
+        .hosting_epoch()
+        .await
+        .expect("hosting epoch")
+        .expect("active hosting epoch");
+    (origin.outbox_scope(), ep)
+}
+
+async fn verify_protocol_not_advertised_quarantines(
+    dep: &str,
+    recipient_app: &InMemoryApp<RecipientAccount>,
+    sender_app: &InMemoryApp<OriginAccount>,
+    outbox: &Arc<bombay::durable::MnesisOutbox<InMemoryStore>>,
+    relay: &InMemoryRelay,
+) {
+    let release_stall = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ephemeral = recipient_app
+        .expose_outbox(
+            "ephemeral",
+            ScriptedResponder {
+                outcome: OutboxDeliveryOutcome::Committed,
+                calls: Arc::clone(&calls),
+                stall_first: AtomicBool::new(true),
+                release_stall: Some(Arc::clone(&release_stall)),
+            },
+        )
+        .await
+        .expect("expose ephemeral");
+    await_family_ready(
+        sender_app,
+        aid(RECIPIENT_AID),
+        dep,
+        "ephemeral",
+        "ephemeral",
+    )
+    .await;
+
+    let (origin_scope, ep) = commit_single_draft(
+        sender_app,
+        "o-pna",
+        dep,
+        "ephemeral",
+        b"e-pna",
+        b"pna-payload",
+    )
+    .await;
+    let token = load_first_actionable_token(outbox, &origin_scope).await;
+    let c1 = relay
+        .drain_origin(&origin_scope, ep, OutboxTime::from_unix_millis(100))
+        .await
+        .expect("pna cycle 1");
+    assert_eq!((c1.retried, calls.load(Ordering::Acquire)), (1, 1));
+    release_stall.notify_waiters();
+    ephemeral.withdraw().await.expect("withdraw ephemeral");
+    await_family_ready(
+        sender_app,
+        aid(RECIPIENT_AID),
+        dep,
+        "recipient",
+        "pna-after-withdraw",
+    )
+    .await;
+    let c2 = relay
+        .drain_origin(&origin_scope, ep, OutboxTime::from_unix_millis(200))
+        .await
+        .expect("pna cycle 2");
+    assert_eq!(
+        (
+            calls.load(Ordering::Acquire),
+            c2.quarantined,
+            c2.dead_lettered
+        ),
+        (1, 1, 0)
+    );
+    assert_quarantined_unresolved_poison(outbox, &token).await;
 }
 
 async fn enqueue_durable_drafts<Backend: PolicyInbox + Send + Sync + 'static>(
@@ -726,34 +1018,95 @@ async fn start_in_memory_peer_apps(
     (recipient_app, sender_app)
 }
 
-async fn verify_authorization_denial_maps_to_attempt(
+type DenyRecipientApp = RunningApp<(), (), bombay::remote::ConfiguredIdentity<ToggleDenyIdentity>>;
+
+async fn start_deny_peer_pair(
     recipient_aid: NodeAid,
-    retry: OutboxRetryPolicy,
-) {
+    deny_mode: Arc<AtomicU8>,
+    denials_observed: Arc<AtomicUsize>,
+) -> (DenyRecipientApp, InMemoryApp<OriginAccount>) {
     let [deny_addr] = reserve_localhost_addresses::<1>();
-    let (deny_recipient, deny_sender) =
-        start_in_memory_peer_apps("outbox-deny", deny_addr, Some("deliver")).await;
+    let deny_recipient = App::new()
+        .test_identity(ToggleDenyIdentity {
+            inner: SimulatedMeshIdentity::new(
+                recipient_aid,
+                deployment("outbox-deny"),
+                Network::peer(
+                    Some(endpoints(&Holder::Recipient, vec![deny_addr.clone()])),
+                    None,
+                    deployment_roots(),
+                ),
+                SECRET,
+            ),
+            mode: deny_mode,
+            denials_observed,
+        })
+        .start()
+        .await
+        .expect("start deny recipient");
+    let sender_aid = aid(SENDER_AID);
+    let deny_sender = App::new()
+        .store(Store::new(InMemoryStore::new()))
+        .test_identity(SimulatedMeshIdentity::new(
+            sender_aid.clone(),
+            deployment("outbox-deny"),
+            Network::peer(
+                None,
+                Some(endpoints(&Holder::Caller, vec![deny_addr])),
+                deployment_roots(),
+            ),
+            SECRET,
+        ))
+        .actor(OriginAccount.namespace(namespace("outbox-deny", "origin", sender_aid)))
+        .start()
+        .await
+        .expect("start deny sender");
+    (deny_recipient, deny_sender)
+}
+
+async fn verify_authorization_denial_quarantines(recipient_aid: NodeAid, retry: OutboxRetryPolicy) {
+    let deny_mode = Arc::new(AtomicU8::new(DENY_ALLOW));
+    let denials_observed = Arc::new(AtomicUsize::new(0));
+    let (deny_recipient, deny_sender) = start_deny_peer_pair(
+        recipient_aid.clone(),
+        Arc::clone(&deny_mode),
+        Arc::clone(&denials_observed),
+    )
+    .await;
+    let release_stall = Arc::new(Notify::new());
+    let responder_calls = Arc::new(AtomicUsize::new(0));
     let deny_exp = deny_recipient
         .expose_outbox(
             "restricted",
             ScriptedResponder {
                 outcome: OutboxDeliveryOutcome::Committed,
-                calls: Arc::new(AtomicUsize::new(0)),
-                stall_first: AtomicBool::new(false),
-                release_stall: None,
+                calls: Arc::clone(&responder_calls),
+                stall_first: AtomicBool::new(true),
+                release_stall: Some(Arc::clone(&release_stall)),
             },
         )
         .await
         .expect("expose restricted");
-    let deny_origin = deny_sender.entity::<OriginAccount, _>("o-deny".to_owned());
-    let restricted = OwnedStreamScope::new("outbox-deny", "restricted", b"x".as_slice());
-    enqueue_durable_drafts(&deny_origin, &restricted, &[1]).await;
-    let deny_epoch = deny_origin
-        .hosting_epoch()
-        .await
-        .expect("deny epoch")
-        .expect("active deny epoch");
+    await_family_ready(
+        &deny_sender,
+        recipient_aid.clone(),
+        "outbox-deny",
+        "restricted",
+        "restricted",
+    )
+    .await;
+
+    let (origin_scope, deny_epoch) = commit_single_draft(
+        &deny_sender,
+        "o-deny",
+        "outbox-deny",
+        "restricted",
+        b"x",
+        b"deny-payload",
+    )
+    .await;
     let deny_outbox = Arc::new(deny_sender.outbox_for::<OriginAccount, _>());
+    let token = load_first_actionable_token(&deny_outbox, &origin_scope).await;
     let deny_relay = OutboxRelay::new(
         Arc::clone(&deny_outbox),
         Arc::new(
@@ -766,31 +1119,37 @@ async fn verify_authorization_denial_maps_to_attempt(
         ),
         OutboxRelayConfig::standard().with_retry(retry),
     );
-    let c_deny = deny_relay
-        .drain_origin(
-            &deny_origin.outbox_scope(),
-            deny_epoch,
-            OutboxTime::from_unix_millis(100),
-        )
+
+    let c1 = deny_relay
+        .drain_origin(&origin_scope, deny_epoch, OutboxTime::from_unix_millis(100))
         .await
-        .expect("deny cycle");
-    assert_eq!(c_deny.retried, 1);
-    let deny_rows = deny_outbox
-        .load_actionable(
-            &deny_origin.outbox_scope(),
-            OutboxTime::from_unix_millis(10_000),
-            None,
-            NonZeroUsize::new(4).expect("4"),
-        )
+        .expect("deny cycle 1");
+    assert_eq!(
+        (
+            c1.retried,
+            responder_calls.load(Ordering::Acquire),
+            denials_observed.load(Ordering::Acquire)
+        ),
+        (1, 1, 0)
+    );
+    release_stall.notify_waiters();
+
+    deny_mode.store(DENY_FORBIDDEN, Ordering::Release);
+    let c2 = deny_relay
+        .drain_origin(&origin_scope, deny_epoch, OutboxTime::from_unix_millis(200))
         .await
-        .expect("load deny rows");
-    assert!(matches!(
-        deny_rows.records()[0].head().progress(),
-        OutboxProgress::RetryAt {
-            prior: PriorPublication::NoUnresolvedAttempt,
-            ..
-        }
-    ));
+        .expect("deny cycle 2");
+    assert_eq!(
+        (
+            denials_observed.load(Ordering::Acquire),
+            responder_calls.load(Ordering::Acquire),
+            c2.quarantined,
+            c2.dead_lettered
+        ),
+        (1, 1, 1, 0)
+    );
+    assert_quarantined_unresolved_poison(&deny_outbox, &token).await;
+
     deny_exp.withdraw().await.expect("withdraw deny exp");
     deny_sender.shutdown().await.expect("shutdown deny sender");
     deny_recipient
@@ -800,6 +1159,7 @@ async fn verify_authorization_denial_maps_to_attempt(
 }
 
 async fn verify_reexpose_after_withdraw(
+    dep: &str,
     recipient_app: &InMemoryApp<RecipientAccount>,
     sender_app: &InMemoryApp<OriginAccount>,
     recipient_entity: &bombay::durable::EntityRef<RecipientAccount, InMemoryStore>,
@@ -814,6 +1174,14 @@ async fn verify_reexpose_after_withdraw(
         )
         .await
         .expect("re-expose recipient");
+    await_family_ready(
+        sender_app,
+        aid(RECIPIENT_AID),
+        dep,
+        "recipient",
+        "re-exposed",
+    )
+    .await;
     let origin_re = sender_app.entity::<OriginAccount, _>("o-re".to_owned());
     enqueue_durable_drafts(&origin_re, &recipient_entity.outbox_scope(), &[25]).await;
     let re_ep = origin_re
@@ -821,26 +1189,74 @@ async fn verify_reexpose_after_withdraw(
         .await
         .expect("re epoch")
         .expect("active re epoch");
+    let re_report = relay
+        .drain_origin(
+            &origin_re.outbox_scope(),
+            re_ep,
+            OutboxTime::from_unix_millis(100),
+        )
+        .await
+        .expect("drain after re-expose");
+    assert_eq!(re_report.published, 1);
+    let state_after = recipient_entity.state().await.expect("state");
     assert_eq!(
-        relay
-            .drain_origin(
-                &origin_re.outbox_scope(),
-                re_ep,
-                OutboxTime::from_unix_millis(100),
-            )
-            .await
-            .expect("drain after re-expose")
-            .published,
-        1
-    );
-    assert_eq!(
-        recipient_entity.state().await.expect("state"),
+        state_after,
         AccountState {
             balance: 75,
             applied: 2,
         }
     );
     re_exposed.withdraw().await.expect("withdraw re-exposed");
+}
+
+async fn verify_initial_commit_and_reject_cycle(
+    sender_app: &InMemoryApp<OriginAccount>,
+    recipient_entity: &bombay::durable::EntityRef<RecipientAccount, InMemoryStore>,
+    relay: &InMemoryRelay,
+) {
+    let origin = sender_app.entity::<OriginAccount, _>("o-1".to_owned());
+    let drafts = vec![
+        OutboxDraft::new(
+            OwnedOutboxRoute::Durable {
+                recipient: recipient_entity.outbox_scope(),
+                acknowledgement: PublicationAck::RecipientCommitted,
+            },
+            50u64.to_be_bytes().as_slice(),
+        ),
+        OutboxDraft::new(
+            OwnedOutboxRoute::Durable {
+                recipient: recipient_entity.outbox_scope(),
+                acknowledgement: PublicationAck::RecipientCommitted,
+            },
+            0u64.to_be_bytes().as_slice(),
+        ),
+    ];
+    origin
+        .handle_with_outbox(Credit(100), &drafts)
+        .await
+        .expect("commit origin with 2 drafts");
+    let ep = origin
+        .hosting_epoch()
+        .await
+        .expect("epoch")
+        .expect("active");
+    let c1 = relay
+        .drain_origin(
+            &origin.outbox_scope(),
+            ep,
+            OutboxTime::from_unix_millis(100),
+        )
+        .await
+        .expect("cycle 1");
+    assert_eq!((c1.published, c1.retried), (1, 1));
+    let recipient_state = recipient_entity.state().await.expect("state");
+    assert_eq!(
+        recipient_state,
+        AccountState {
+            balance: 50,
+            applied: 1,
+        }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -860,7 +1276,14 @@ async fn end_to_end_mtls_law2_classification_and_exposure_lifecycle() {
             )
             .await
             .expect("expose recipient outbox");
-        let origin = sender_app.entity::<OriginAccount, _>("o-1".to_owned());
+        await_family_ready(
+            &sender_app,
+            recipient_aid.clone(),
+            dep,
+            "recipient",
+            "initial",
+        )
+        .await;
         let recipient_entity = recipient_app.entity::<RecipientAccount, _>("r-1".to_owned());
         let outbox = Arc::new(sender_app.outbox_for::<OriginAccount, _>());
         let retry = OutboxRetryPolicy::new(
@@ -883,56 +1306,23 @@ async fn end_to_end_mtls_law2_classification_and_exposure_lifecycle() {
             OutboxRelayConfig::standard().with_retry(retry),
         );
 
-        let drafts = vec![
-            OutboxDraft::new(
-                OwnedOutboxRoute::Durable {
-                    recipient: recipient_entity.outbox_scope(),
-                    acknowledgement: PublicationAck::RecipientCommitted,
-                },
-                50u64.to_be_bytes().as_slice(),
-            ),
-            OutboxDraft::new(
-                OwnedOutboxRoute::Durable {
-                    recipient: recipient_entity.outbox_scope(),
-                    acknowledgement: PublicationAck::RecipientCommitted,
-                },
-                0u64.to_be_bytes().as_slice(),
-            ),
-        ];
-        origin
-            .handle_with_outbox(Credit(100), &drafts)
-            .await
-            .expect("commit origin with 2 drafts");
-        let ep = origin
-            .hosting_epoch()
-            .await
-            .expect("epoch")
-            .expect("active");
-        let c1 = relay
-            .drain_origin(
-                &origin.outbox_scope(),
-                ep,
-                OutboxTime::from_unix_millis(100),
-            )
-            .await
-            .expect("cycle 1");
-        assert_eq!(c1.published, 1);
-        assert_eq!(c1.retried, 1);
-        assert_eq!(
-            recipient_entity.state().await.expect("state"),
-            AccountState {
-                balance: 50,
-                applied: 1,
-            }
-        );
-
+        verify_initial_commit_and_reject_cycle(&sender_app, &recipient_entity, &relay).await;
         verify_transport_accepted_semantics(dep, &recipient_app, &sender_app, &outbox, &relay)
             .await;
-        verify_unresolved_rejected_quarantines(dep, &recipient_app, &sender_app, &relay).await;
-        durable_exposure.withdraw().await.expect("withdraw durable");
-        verify_reexpose_after_withdraw(&recipient_app, &sender_app, &recipient_entity, &relay)
+        verify_unresolved_rejected_quarantines(dep, &recipient_app, &sender_app, &outbox, &relay)
             .await;
-        verify_authorization_denial_maps_to_attempt(recipient_aid, retry).await;
+        verify_protocol_not_advertised_quarantines(
+            dep,
+            &recipient_app,
+            &sender_app,
+            &outbox,
+            &relay,
+        )
+        .await;
+        durable_exposure.withdraw().await.expect("withdraw durable");
+        verify_reexpose_after_withdraw(dep, &recipient_app, &sender_app, &recipient_entity, &relay)
+            .await;
+        verify_authorization_denial_quarantines(recipient_aid, retry).await;
 
         sender_app.shutdown().await.expect("shutdown sender");
         recipient_app.shutdown().await.expect("shutdown recipient");
@@ -1052,6 +1442,34 @@ async fn assert_phase_b_outbox_state(
     assert_eq!(fresh, 12);
 }
 
+async fn drain_phase_b_outage(
+    fixture: &TwoNodeFixture<'_>,
+    sender_app: &FjallSenderApp,
+    outbox: &Arc<bombay::durable::MnesisOutbox<FjallStore>>,
+    origin_scope: &OwnedStreamScope,
+    ep_1: HostingEpoch,
+) {
+    fixture.clock.advance(Duration::from_secs(1));
+    let relay_b = OutboxRelay::new(
+        Arc::clone(outbox),
+        Arc::new(
+            sender_app
+                .outbox_transport(SinglePeerResolver {
+                    target: aid(RECIPIENT_AID),
+                })
+                .with_timeout(Duration::from_millis(400))
+                .expect("timeout"),
+        ),
+        fixture.relay_config,
+    );
+    let report_b = relay_b
+        .drain_origin(origin_scope, ep_1, fixture.clock.now())
+        .await
+        .expect("phase B outage drain");
+    assert_eq!((report_b.published, report_b.retried), (0, 13));
+    assert_phase_b_outbox_state(outbox, origin_scope).await;
+}
+
 async fn run_phase_a_and_b_crash_outage(fixture: &TwoNodeFixture<'_>) -> OwnedStreamScope {
     let recipient_aid = aid(RECIPIENT_AID);
     let recipient_scope = OwnedStreamScope::new(fixture.dep, "recipient", b"acct-1".as_slice());
@@ -1068,6 +1486,14 @@ async fn run_phase_a_and_b_crash_outage(fixture: &TwoNodeFixture<'_>) -> OwnedSt
     assert_eq!(ready_line, "READY");
 
     let sender_app_1 = start_fjall_sender_app(fixture).await;
+    await_family_ready(
+        &sender_app_1,
+        recipient_aid.clone(),
+        fixture.dep,
+        "recipient",
+        "phase-a",
+    )
+    .await;
     let origin_1 = sender_app_1.entity::<OriginAccount, _>("o-1".to_owned());
     let outbox_1 = Arc::new(sender_app_1.outbox_for::<OriginAccount, _>());
     let relay_1 = OutboxRelay::new(
@@ -1075,7 +1501,7 @@ async fn run_phase_a_and_b_crash_outage(fixture: &TwoNodeFixture<'_>) -> OwnedSt
         Arc::new(
             sender_app_1
                 .outbox_transport(SinglePeerResolver {
-                    target: recipient_aid.clone(),
+                    target: recipient_aid,
                 })
                 .with_timeout(Duration::from_millis(1_500))
                 .expect("timeout"),
@@ -1106,27 +1532,8 @@ async fn run_phase_a_and_b_crash_outage(fixture: &TwoNodeFixture<'_>) -> OwnedSt
 
     let outage_amounts: Vec<u64> = (2u64..=13).map(|idx| idx * 10).collect();
     enqueue_durable_drafts(&origin_1, &recipient_scope, &outage_amounts).await;
-    fixture.clock.advance(Duration::from_secs(1));
-    let relay_b = OutboxRelay::new(
-        Arc::clone(&outbox_1),
-        Arc::new(
-            sender_app_1
-                .outbox_transport(SinglePeerResolver {
-                    target: recipient_aid,
-                })
-                .with_timeout(Duration::from_millis(400))
-                .expect("timeout"),
-        ),
-        fixture.relay_config,
-    );
-    let report_b = relay_b
-        .drain_origin(&origin_scope, ep_1, fixture.clock.now())
-        .await
-        .expect("phase B outage drain");
-    assert_eq!((report_b.published, report_b.retried), (0, 13));
-    assert_phase_b_outbox_state(&outbox_1, &origin_scope).await;
+    drain_phase_b_outage(fixture, &sender_app_1, &outbox_1, &origin_scope, ep_1).await;
 
-    drop(relay_b);
     drop(outbox_1);
     drop(origin_1);
     sender_app_1.shutdown().await.expect("shutdown sender 1");
@@ -1144,12 +1551,13 @@ async fn verify_persisted_recipient_state(dep: &str, recipient_dir: &Path) {
         .start()
         .await
         .expect("start verify app");
+    let persisted_state = verify_app
+        .entity::<RecipientAccount, _>("acct-1".to_owned())
+        .state()
+        .await
+        .expect("read persisted recipient state");
     assert_eq!(
-        verify_app
-            .entity::<RecipientAccount, _>("acct-1".to_owned())
-            .state()
-            .await
-            .expect("read persisted recipient state"),
+        persisted_state,
         AccountState {
             balance: 910,
             applied: 13,
@@ -1158,19 +1566,11 @@ async fn verify_persisted_recipient_state(dep: &str, recipient_dir: &Path) {
     verify_app.shutdown().await.expect("shutdown verify app");
 }
 
-async fn run_phase_c_reconnect_and_verify(
+async fn drain_phase_c_backlog(
     fixture: &TwoNodeFixture<'_>,
+    sender_app_2: &FjallSenderApp,
     origin_scope: &OwnedStreamScope,
 ) {
-    let mut child2 =
-        spawn_recipient_child(fixture.exe, "barrier3", fixture.addr, fixture.recipient_dir);
-    let child2_stdin = child2.stdin.take().expect("child2 stdin");
-    let child2_stdout = BufReader::new(child2.stdout.take().expect("child2 stdout"));
-    let mut reaper2 = ChildReaper::new(child2);
-    let (child2_stdout, ready_line_2) = read_marker_async(child2_stdout, "READY").await;
-    assert_eq!(ready_line_2, "READY");
-
-    let sender_app_2 = start_fjall_sender_app(fixture).await;
     let outbox_2 = Arc::new(sender_app_2.outbox_for::<OriginAccount, _>());
     let ep_2 = outbox_2
         .load_actionable(
@@ -1217,8 +1617,33 @@ async fn run_phase_c_reconnect_and_verify(
             break;
         }
         fixture.clock.advance(Duration::from_secs(1));
+        sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(total_published, 13);
+}
+
+async fn run_phase_c_reconnect_and_verify(
+    fixture: &TwoNodeFixture<'_>,
+    origin_scope: &OwnedStreamScope,
+) {
+    let mut child2 =
+        spawn_recipient_child(fixture.exe, "barrier3", fixture.addr, fixture.recipient_dir);
+    let child2_stdin = child2.stdin.take().expect("child2 stdin");
+    let child2_stdout = BufReader::new(child2.stdout.take().expect("child2 stdout"));
+    let mut reaper2 = ChildReaper::new(child2);
+    let (child2_stdout, ready_line_2) = read_marker_async(child2_stdout, "READY").await;
+    assert_eq!(ready_line_2, "READY");
+
+    let sender_app_2 = start_fjall_sender_app(fixture).await;
+    await_family_ready(
+        &sender_app_2,
+        aid(RECIPIENT_AID),
+        fixture.dep,
+        "recipient",
+        "phase-c",
+    )
+    .await;
+    drain_phase_c_backlog(fixture, &sender_app_2, origin_scope).await;
 
     drop(child2_stdin);
     let (_child2_stdout, summary_line) = read_marker_async(child2_stdout, "SUMMARY ").await;
@@ -1368,27 +1793,29 @@ async fn network_router_mtls_outage_and_reconnect_drains_backlog_without_double_
         );
         let clock = FixedOutboxClock::new(OutboxTime::from_unix_millis(1_000));
 
+        await_family_ready(
+            &sender_app,
+            aid(RECIPIENT_AID),
+            dep,
+            "recipient",
+            "router-initial",
+        )
+        .await;
         enqueue_durable_drafts(&origin, &recipient.outbox_scope(), &[100]).await;
         let ep = origin.hosting_epoch().await.expect("ep").expect("active");
-        assert_eq!(
-            relay
-                .drain_origin(&origin.outbox_scope(), ep, clock.now())
-                .await
-                .expect("baseline drain")
-                .published,
-            1
-        );
+        let baseline_report = relay
+            .drain_origin(&origin.outbox_scope(), ep, clock.now())
+            .await
+            .expect("baseline drain");
+        assert_eq!(baseline_report.published, 1);
 
         router_1.shutdown().await.expect("drop router");
         enqueue_durable_drafts(&origin, &recipient.outbox_scope(), &[10, 20, 30, 40, 50]).await;
-        assert_eq!(
-            relay
-                .drain_origin(&origin.outbox_scope(), ep, clock.now())
-                .await
-                .expect("outage cycle")
-                .published,
-            0
-        );
+        let outage_report = relay
+            .drain_origin(&origin.outbox_scope(), ep, clock.now())
+            .await
+            .expect("outage cycle");
+        assert_eq!(outage_report.published, 0);
 
         let router_2 = start_mtls_router(dep, router_addr).await;
         let mut published_after_reconnect = 0usize;
@@ -1406,8 +1833,9 @@ async fn network_router_mtls_outage_and_reconnect_drains_backlog_without_double_
             sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(published_after_reconnect, 5);
+        let final_state = recipient.state().await.expect("recipient final state");
         assert_eq!(
-            recipient.state().await.expect("recipient final state"),
+            final_state,
             AccountState {
                 balance: 250,
                 applied: 6,
