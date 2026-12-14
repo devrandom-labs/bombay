@@ -278,7 +278,7 @@ async fn ephemeral_and_replayable_contract_separation_and_live_delivery() {
     assert_eq!((r0.sequence, r1.sequence), (0, 1));
 
     let d0 = match within(subscriber.recv()).await {
-        TopicRecv::Delivery(delivery) => delivery,
+        TopicRecv::Delivered(delivery) => delivery,
         other => panic!("expected first verified delivery, got {other:?}"),
     };
     assert_eq!(d0.payload().id, 1);
@@ -290,7 +290,7 @@ async fn ephemeral_and_replayable_contract_separation_and_live_delivery() {
     );
 
     let d1 = match within(subscriber.recv()).await {
-        TopicRecv::Delivery(delivery) => delivery,
+        TopicRecv::Delivered(delivery) => delivery,
         other => panic!("expected second verified delivery, got {other:?}"),
     };
     assert_eq!(d1.payload().id, 2);
@@ -391,7 +391,7 @@ async fn permission_gating_pre_open_refusal_and_remote_denial() {
     sub_auth.allow_remote_publisher(&gated_topic, &node(PUBLISHER_AID));
     drop(publish_order(&publisher, 11, "re-allowed").await);
     let allowed = match within(subscriber.recv()).await {
-        TopicRecv::Delivery(d) => d,
+        TopicRecv::Delivered(d) => d,
         other => panic!("expected delivery after allow, got {other:?}"),
     };
     assert_eq!(allowed.payload().id, 11);
@@ -602,8 +602,8 @@ fn unwrap_delivery<E: std::error::Error + Send + Sync + 'static>(
     recv_result: TopicRecv<OrderEvent, E>,
 ) -> bombay::remote::TopicDelivery<OrderEvent> {
     match recv_result {
-        TopicRecv::Delivery(d) => d,
-        other => panic!("expected verified TopicRecv::Delivery, got {other:?}"),
+        TopicRecv::Delivered(d) => d,
+        other => panic!("expected verified TopicRecv::Delivered, got {other:?}"),
     }
 }
 
@@ -785,7 +785,7 @@ async fn security_forgery_expiry_and_cross_topic_isolation() {
     drop(publish_order(&honest_pub, 42, "authentic").await);
 
     let delivery = match within(subscriber.recv()).await {
-        TopicRecv::Delivery(d) => d,
+        TopicRecv::Delivered(d) => d,
         other => panic!("expected authentic delivery, got {other:?}"),
     };
     assert_eq!(delivery.payload().id, 42);
@@ -947,11 +947,11 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
     assert_eq!(second_receipt.sequence, 1);
 
     let d0 = match within(subscriber.recv()).await {
-        TopicRecv::Delivery(d) => d,
+        TopicRecv::Delivered(d) => d,
         other => panic!("expected d0, got {other:?}"),
     };
     let d1 = match within(subscriber.recv()).await {
-        TopicRecv::Delivery(d) => d,
+        TopicRecv::Delivered(d) => d,
         other => panic!("expected d1, got {other:?}"),
     };
     assert_eq!((d0.binding().sequence, d1.binding().sequence), (0, 1));
@@ -960,7 +960,7 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
     pub_auth.set_discovery_epoch(epoch_3);
     drop(publish_order(&pub_b, 2, "epoch-3").await);
     let d2 = match within(subscriber.recv()).await {
-        TopicRecv::Delivery(d) => d,
+        TopicRecv::Delivered(d) => d,
         other => panic!("expected EpochReset delivery, got {other:?}"),
     };
     assert_eq!(
@@ -1073,7 +1073,7 @@ async fn live_stale_session_and_undecodable_payload_preserves_gap() {
     );
 
     // 2. Second runtime sharing PUBLISHER_AID triggers SessionReset; subsequent frame from
-    //    retired runtime 1 MUST be rejected as StaleSession (never Delivery).
+    //    retired runtime 1 MUST be rejected as StaleSession (never Delivered).
     drop(publish_order(&pub_runtime_2, 20, "new-session").await);
     let reset_delivery = unwrap_delivery(within(subscriber.recv()).await);
     assert_eq!(reset_delivery.payload().id, 20);
@@ -1405,7 +1405,7 @@ async fn replayable_checkpoint_resume_uncertain_recovery_conflict_and_fail_close
     // 2. Normal delivery + WrongSubscriber guard + CAS commit.
     drop(publish_order(&publisher, 2, "commit-2").await);
     let d2 = match within(sub.recv()).await {
-        TopicRecv::Delivery(d) => d,
+        TopicRecv::Delivered(d) => d,
         other => panic!("expected d2, got {other:?}"),
     };
     let wrong_commit = within(wrong_sub.commit_checkpoint(&d2)).await;
@@ -1419,7 +1419,7 @@ async fn replayable_checkpoint_resume_uncertain_recovery_conflict_and_fail_close
     // 3. Inject Uncertain after durable write; retry reloads and returns Ok idempotently.
     drop(publish_order(&publisher, 3, "uncertain-3").await);
     let d3 = match within(sub.recv()).await {
-        TopicRecv::Delivery(d) => d,
+        TopicRecv::Delivered(d) => d,
         other => panic!("expected d3, got {other:?}"),
     };
     store.uncertain_after_commit.store(true, Ordering::Relaxed);

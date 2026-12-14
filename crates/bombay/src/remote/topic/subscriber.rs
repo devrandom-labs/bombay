@@ -91,7 +91,7 @@ impl<Payload> TopicDelivery<Payload> {
 #[derive(Debug)]
 pub enum TopicRecv<Payload, CheckpointError: Error + Send + Sync + 'static = Infallible> {
     /// Verified topic publication with provenance and optional overflow notice.
-    Delivery(TopicDelivery<Payload>),
+    Delivered(TopicDelivery<Payload>),
     /// Verified publication rejected by provenance fencing (`StaleEpoch`,
     /// `EpochConflict`, or `StaleSession`); payload is never delivered.
     RejectedProvenance {
@@ -618,7 +618,7 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
                 ingress.take_overflow_notice()
             };
             drop(charged);
-            return TopicRecv::Delivery(TopicDelivery {
+            return TopicRecv::Delivered(TopicDelivery {
                 binding: decoded.binding,
                 provenance,
                 overflow,

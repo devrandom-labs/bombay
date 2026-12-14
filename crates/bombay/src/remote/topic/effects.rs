@@ -454,7 +454,7 @@ impl<Id: MeshIdentity, C: TopicCheckpointPort> TopicSubscriberStream
     async fn recv_event(&mut self) -> TopicRecv<Value, C::Error> {
         match self {
             Self::Ephemeral(sub) => match sub.recv().await {
-                TopicRecv::Delivery(delivery) => TopicRecv::Delivery(delivery),
+                TopicRecv::Delivered(delivery) => TopicRecv::Delivered(delivery),
                 TopicRecv::RejectedProvenance {
                     binding,
                     provenance,
@@ -547,7 +547,7 @@ fn map_recv_to_event<CheckpointError: Error + Send + Sync + 'static>(
     received: TopicRecv<Value, CheckpointError>,
 ) -> Option<TopicEffectEvent<CheckpointError>> {
     match received {
-        TopicRecv::Delivery(delivery) => {
+        TopicRecv::Delivered(delivery) => {
             let payload_json = serde_json::to_vec(delivery.payload()).ok()?;
             Some(TopicEffectEvent::Delivered(TopicEffectDelivery {
                 subscription_id,
