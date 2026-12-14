@@ -18,7 +18,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const HOST: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CALLER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -286,15 +286,24 @@ async fn a_forbidden_call_is_denied_and_a_departed_host_leaves_calls_uncertain()
         );
         assert_eq!(counter.value().await.expect("an allowed method runs"), 0);
 
+        // Graceful App::shutdown() publishes a signed AdvertisementWithdrawal (DISC-07),
+        // converging deterministically to pre-send Refused(Unreachable) (Joel Decision #2).
         host.shutdown().await.expect("the host retires");
-        let lost = counter.value().await;
-        assert!(
-            matches!(
-                lost,
-                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
-            ),
-            "{lost:?}"
-        );
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match counter.value().await {
+                    Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => return,
+                    Err(RemoteCallError::Uncertain(
+                        RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
+                    )) => sleep(Duration::from_millis(15)).await,
+                    other => panic!(
+                        "expected Refused(Unreachable) after graceful host shutdown, got {other:?}"
+                    ),
+                }
+            }
+        })
+        .await
+        .expect("graceful host shutdown withdraws discovery to Refused(Unreachable)");
         caller.shutdown().await.expect("the caller retires");
     })
     .await
