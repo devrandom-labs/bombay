@@ -551,9 +551,11 @@ where
             outcomes: route_outcomes,
         };
         let client = LocalClient::<A>::pooled(route, custody.host().allocations.clone());
+        let termination = root.endpoint.termination_observation();
         custody.track(root.running);
         Ok(Started {
             client: client.into(),
+            termination,
         })
     }
 }

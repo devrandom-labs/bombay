@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use super::topic::SimulatedTopicAuthority;
 use crate::domain::wire::topic;
 use crate::ports::identity::{
     ActorName, AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
@@ -19,6 +20,7 @@ use crate::ports::identity::{
     TopicPublicationBinding, VerificationContext, VerificationEpoch, VerificationFailure,
     VerificationInput,
 };
+use crate::ports::topic::{TopicAuthorityRequest, TopicName};
 use crate::remote::{
     EnvelopeError, ExpectedEpoch, MeshIdentity, Network, OwnedResponderAuthority, OwnershipEpoch,
     QueryLimits, ResponderGrantRefusal, discovery, request_binding,
@@ -91,6 +93,7 @@ pub struct SimulatedMeshIdentity {
     hosting_epoch: Option<OwnershipEpoch>,
     actor_hosting: BTreeMap<Box<str>, ActorHostingState>,
     responder_grants: BTreeMap<ResponderGrantKey, SimulatedResponderGrant>,
+    topic_authority: Option<SimulatedTopicAuthority>,
 }
 
 /// Why a simulated proof was not issued or did not verify.
@@ -143,6 +146,7 @@ impl SimulatedMeshIdentity {
             hosting_epoch: None,
             actor_hosting: BTreeMap::new(),
             responder_grants: BTreeMap::new(),
+            topic_authority: None,
         }
     }
 
@@ -233,6 +237,14 @@ impl SimulatedMeshIdentity {
             actor: grant.hosting.target.actor.name.clone(),
         };
         self.responder_grants.insert(key, grant);
+        self
+    }
+
+    /// Attach a mutable [`SimulatedTopicAuthority`] controlling live topic
+    /// permissions, remote publisher denials, clock/expiry, and delegations.
+    #[must_use]
+    pub fn with_topic_authority(mut self, authority: SimulatedTopicAuthority) -> Self {
+        self.topic_authority = Some(authority);
         self
     }
 
@@ -619,13 +631,25 @@ impl SimulatedMeshIdentity {
             ))));
         }
         let node_principal = PrincipalAid::from(binding.publisher.node.clone());
-        if binding.publisher.principal != node_principal
-            || binding.publisher.actor.controller != node_principal
-        {
+        let direct_node_binding = binding.publisher.principal == node_principal
+            && binding.publisher.actor.controller == node_principal;
+        let delegated_binding = self.topic_authority.as_ref().is_some_and(|authority| {
+            authority.is_delegated_publisher(
+                &binding.publisher.node,
+                &binding.publisher.principal,
+                &binding.publisher.actor.controller,
+            )
+        });
+        if !direct_node_binding && !delegated_binding {
             return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
         }
+        let now = self
+            .topic_authority
+            .as_ref()
+            .and_then(SimulatedTopicAuthority::authority_time)
+            .unwrap_or(self.authority_time);
         let expires_at = binding.expires_at;
-        if self.authority_time.0 >= expires_at.0 {
+        if now.0 >= expires_at.0 {
             return Err(VerificationFailure::Stale(None));
         }
         Ok(Arc::new(EvidenceClaims {
@@ -750,11 +774,17 @@ impl MeshIdentity for SimulatedMeshIdentity {
     }
 
     fn discovery_epoch(&self) -> DiscoveryEpoch {
-        self.discovery_epoch
+        self.topic_authority
+            .as_ref()
+            .and_then(SimulatedTopicAuthority::discovery_epoch)
+            .unwrap_or(self.discovery_epoch)
     }
 
     fn authority_time(&self) -> AuthorityTime {
-        self.authority_time
+        self.topic_authority
+            .as_ref()
+            .and_then(SimulatedTopicAuthority::authority_time)
+            .unwrap_or(self.authority_time)
     }
 
     fn advertisement_expires_at(&self) -> AuthorityTime {
@@ -829,6 +859,45 @@ impl MeshIdentity for SimulatedMeshIdentity {
                 controller: grant.controller,
                 authoritative_epoch: grant.authoritative_epoch,
             })
+    }
+
+    fn authorize_topic(&self, request: &TopicAuthorityRequest) -> Result<(), AuthorizationRefusal> {
+        match &self.topic_authority {
+            Some(authority) => authority.authorize_local(request),
+            None => Ok(()),
+        }
+    }
+
+    fn authorize_inbound_publication(
+        &self,
+        _claims: &EvidenceClaims,
+        binding: &TopicPublicationBinding,
+    ) -> Result<(), AuthorizationDenial> {
+        match &self.topic_authority {
+            Some(authority) => authority.authorize_remote(binding),
+            None => Ok(()),
+        }
+    }
+
+    fn topic_grant_issuer(&self, topic: &TopicName) -> PrincipalAid {
+        self.topic_authority
+            .as_ref()
+            .and_then(|authority| authority.grant_issuer(topic))
+            .unwrap_or_else(|| self.principal())
+    }
+
+    fn topic_authority_revision(&self, topic: &TopicName) -> u64 {
+        self.topic_authority
+            .as_ref()
+            .and_then(|authority| authority.authority_revision(topic))
+            .unwrap_or(0)
+    }
+
+    fn topic_publication_expires_at(&self, topic: &TopicName) -> AuthorityTime {
+        self.topic_authority
+            .as_ref()
+            .and_then(|authority| authority.publication_expires_at(topic))
+            .unwrap_or_else(|| self.advertisement_expires_at())
     }
 }
 

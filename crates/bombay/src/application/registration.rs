@@ -13,19 +13,20 @@ use tokio::runtime::TryCurrentError;
 use super::actor::{LocalClient, RegisteredActor};
 use super::root::{InterpretedHost, LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::{Custody, JoinAfter, Retired, RunningActor, actor_name};
+use crate::address::MailAddr;
 use crate::capabilities::interpreters::{Interpreted, InterpreterFactory, Runtime};
 #[cfg(feature = "durable")]
 use crate::durable::mnesis_port::StreamScope;
 use crate::launch::{
     LaunchPhase, LaunchRefusal, ReportedTask, RootActor, SettleUnread, SpawnError, keep_unread,
 };
-use crate::observe;
+use crate::observe::{self, Observation};
 #[cfg(feature = "remote")]
 use crate::ports::identity::{AdvertisedProtocol, ProtocolName};
 #[cfg(feature = "remote")]
 use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
 use crate::terminal::ShutdownReport;
-use crate::termination::{ActorFailureAssessment, ActorRetirementReport};
+use crate::termination::{ActorFailureAssessment, ActorRetirementReport, Termination};
 use crate::topology::AppSpaces;
 
 /// A value [`App::actor`](crate::App::actor) registers on an application
@@ -77,9 +78,17 @@ pub trait Registrations: StartRegistrations {}
 
 impl<R: StartRegistrations> Registrations for R {}
 
-/// One registered actor's started client.
+/// One registered actor's started client and termination observation.
 pub(crate) struct Started<A: RegisteredActor> {
     pub(crate) client: A::Client,
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(
+            dead_code,
+            reason = "topic handles observe registered actor termination under the remote feature"
+        )
+    )]
+    pub(crate) termination: Observation<Termination<MailAddr>>,
 }
 
 pub(crate) trait StartRegistration: Send + 'static {
@@ -470,9 +479,11 @@ where
         root.endpoint.established_recipient(),
         custody.host().allocations.clone(),
     );
+    let termination = root.endpoint.termination_observation();
     custody.track(root.running);
     Ok(Started {
         client: client.into(),
+        termination,
     })
 }
 

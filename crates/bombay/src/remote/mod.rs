@@ -5,6 +5,7 @@
 //! outcome, keeping uncertainty explicit.
 
 mod envelope;
+mod exposure;
 mod forwarding;
 mod ingress;
 mod mesh;
@@ -13,6 +14,7 @@ mod peer_discovery;
 mod query_execution;
 mod session;
 mod startup;
+mod topic;
 
 pub use envelope::{EnvelopeError, request_binding};
 pub(crate) use forwarding::ForwardingMode;
@@ -35,6 +37,12 @@ pub use query_execution::{
 };
 pub(crate) use session::TransportSession;
 pub use startup::TransportStartupError;
+pub(crate) use topic::TopicSubscriberOpenRequest;
+pub use topic::{
+    NoCheckpoint, TopicCapabilityService, TopicCheckpointCommitError, TopicDelivery,
+    TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicSubscribeError,
+    TopicSubscriber, TopicSubscriberMatch,
+};
 
 pub use crate::domain::wire::query::{
     AcceptedMilestone, AcceptedReplyFrame, CollectedCommand, CollectedFanOut, CollectedQuery,
@@ -51,7 +59,7 @@ pub use crate::domain::wire::query::{
     encode_query_directive, encode_responder_grant, verify_denial_responder_grant,
     verify_responder_grant,
 };
-pub use crate::domain::wire::{discovery, json, key, query};
+pub use crate::domain::wire::{discovery, json, key, query, topic as topic_wire};
 pub use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
     AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
@@ -60,6 +68,19 @@ pub use crate::ports::identity::{
     ForwardingRefusal, ForwardingSupport, HostingGrant, IdentityStartupError, IssuerAuthority,
     NodeAdvertisement, NodeAid, OperationPermission, RouteCache, RouteCacheConfig, RouteResolution,
     RouteTime, RouteUpdate, WithdrawalUpdate,
+};
+pub use crate::ports::topic::{
+    InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig, MAX_TOPIC_NAME_BYTES,
+    PublishTopicEffect, PublisherKey, SubscribeTopicEffect, SubscriberOverflowNotice,
+    SubscriberOverflowPolicy, TopicAuthorityRequest, TopicCheckpoint, TopicCheckpointAdvance,
+    TopicCheckpointError, TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort,
+    TopicCheckpointRevisionState, TopicCheckpointScope, TopicConfigError, TopicContract,
+    TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation, TopicProvenanceConfig,
+    TopicProvenanceTracker, TopicPublicationBinding, TopicPublishReceipt, TopicPublishRefusal,
+    TopicPublishUncertainty, TopicPublisherConfig, TopicPublisherId, TopicSequenceProvenance,
+    TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriptionEnd,
+    TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
+    TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, UnsubscribeTopicEffect,
 };
 
 #[cfg(all(test, not(bombay_layer_check)))]
