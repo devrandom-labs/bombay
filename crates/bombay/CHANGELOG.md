@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.5](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.4...bombay-rs-v0.13.5) - 2026-12-14
+
+### Added
+
+- *(remote)* placement-fenced PlacedMeshIdentity, discovery republish, and redirect-chain RouteCache invalidation (#483 Step 2) ([#906](https://github.com/devrandom-labs/bombay/pull/906))
+
 ## [0.13.4](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.3...bombay-rs-v0.13.4) - 2026-12-14
 
 ### Added
