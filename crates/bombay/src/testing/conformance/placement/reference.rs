@@ -152,7 +152,8 @@ impl ReferencePlacementAuthority {
     /// Install a migration freeze on `freeze.source().scope`.
     ///
     /// # Errors
-    /// Returns [`PlacementReadError::WrongScope`] if no matching live lease exists.
+    /// Returns [`PlacementReadError::WrongScope`] if no matching live lease exists,
+    /// or [`PlacementReadError::TransferPending`] if a two-phase transfer is pending.
     pub fn freeze_scope(&self, freeze: SourceFreeze) -> Result<(), PlacementReadError> {
         self.inner.inner().freeze_scope(freeze)
     }

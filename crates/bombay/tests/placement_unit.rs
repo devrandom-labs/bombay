@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(feature = "durable")]
-use bombay::durable::placement::{AssignmentRequest, Assignments};
+use bombay::durable::placement::{AssignmentRequest, Assignments, InMemoryAssignmentError};
 
 use bombay::entity::{
     Activated, ActivationId, EntityId, FenceFailure, GrantGatedActivationError,
@@ -589,16 +589,16 @@ async fn in_memory_authority_abort_reclaims_unassigned_slot_and_blocks_freeze_du
     let d = dep("mem-durable-edge");
     let h_a = holder(NODE_A, "rt-a");
     let h_b = holder(NODE_B, "rt-b");
+    let h_c = holder(NODE_C, "rt-c");
     let sc1 = scope(&d, "ent-1");
     let sc2 = scope(&d, "ent-2");
 
     let membership = StaticMembership::standard();
-    membership
-        .set_member(d.clone(), h_a.clone(), MemberEligibility::Eligible)
-        .expect("admit a");
-    membership
-        .set_member(d, h_b.clone(), MemberEligibility::Eligible)
-        .expect("admit b");
+    for h in [&h_a, &h_b, &h_c] {
+        membership
+            .set_member(d.clone(), h.clone(), MemberEligibility::Eligible)
+            .expect("admit");
+    }
     let authority = InMemoryPlacementAuthority::new(
         membership,
         InMemoryPlacementConfig::standard().with_max_scopes(nzu(1)),
@@ -642,10 +642,26 @@ async fn in_memory_authority_abort_reclaims_unassigned_slot_and_blocks_freeze_du
         .expect("reserve sc2 transfer");
     let freeze = SourceFreeze::new(nz64(4), grant_sc2.claim().clone(), h_b).expect("freeze");
     assert_eq!(
-        authority.freeze_scope(freeze),
+        authority.freeze_scope(freeze.clone()),
         Err(PlacementReadError::TransferPending)
     );
     assert!(authority.abort_pending_transfer(&sc2, pending_sc2.target().epoch));
+
+    // After aborting pending transfer, freeze succeeds and durable reserve by non-target h_c
+    // returns FrozenForOtherSuccessor.
+    authority.freeze_scope(freeze).expect("freeze after abort");
+    let frozen_other = authority
+        .reserve(AssignmentRequest {
+            id: &id2,
+            scope: &sc2,
+            family: &proto,
+            holder: &h_c,
+        })
+        .await;
+    assert!(matches!(
+        frozen_other,
+        Err(InMemoryAssignmentError::FrozenForOtherSuccessor(id)) if id == MigrationId::new(nz64(4))
+    ));
 }
 
 // =============================================================================
@@ -1144,4 +1160,205 @@ fn storm_limiter_saturates_u64_max_and_evicts_expired_cooldowns_first() {
             retry_after: AuthorityTime(25),
         })
     );
+}
+
+#[derive(Clone)]
+struct SupersedingInnerRuntime {
+    table: ActiveGrantTable,
+    target_scope: PlacementScope,
+    foreign_holder: Holder,
+    activations: Arc<AtomicUsize>,
+    saw_slot_occupied_during_retire: Arc<AtomicUsize>,
+}
+
+impl LocalEntityRuntime<String, String> for SupersedingInnerRuntime {
+    type Origin = ();
+    type Endpoint = String;
+    type Lease = String;
+    type ActivationError = SyntheticError;
+    type Task = JoinHandle<()>;
+    type TaskFailure = tokio::task::JoinError;
+    type RetirementFailure = SyntheticError;
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Self::Task {
+        tokio::spawn(task)
+    }
+
+    async fn join(task: &mut Self::Task) -> Result<(), Self::TaskFailure> {
+        task.await
+    }
+
+    fn activate(
+        &self,
+        entity_id: EntityId<String>,
+        _activation_id: ActivationId,
+    ) -> impl Future<Output = Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError>> + Send
+    {
+        self.activations.fetch_add(1, Ordering::AcqRel);
+        // Simulate a concurrent authoritative read arriving mid-hydration proving epoch 2
+        // belongs to a foreign holder, so promote_live must fail with StaleEpoch.
+        let foreign_read = PlacementRead::source_unavailable(PlacementRow {
+            scope: self.target_scope.clone(),
+            ownership: Ownership::Held(Lease::from_stored(
+                self.foreign_holder.clone(),
+                OwnershipEpoch::new(nz64(2)),
+                nz64(100),
+            )),
+            now: AuthorityTime(5),
+        });
+        let _outcome = self.table.reconcile_read(&self.target_scope, &foreign_read);
+        let key = entity_id.into_inner();
+        ready(Ok(Activated {
+            endpoint: key.clone(),
+            lease: key,
+        }))
+    }
+
+    fn activation_failed(
+        &self,
+        _entity_id: EntityId<String>,
+        _activation_id: ActivationId,
+        _error: Self::ActivationError,
+    ) {
+    }
+
+    fn deliver(
+        &self,
+        _endpoint: Self::Endpoint,
+        _origin: Self::Origin,
+        _command: String,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        ready(Ok(()))
+    }
+
+    fn fence(
+        &self,
+        _endpoint: Self::Endpoint,
+    ) -> impl Future<Output = Result<(), FenceFailure>> + Send {
+        ready(Ok(()))
+    }
+
+    fn retire(
+        &self,
+        _entity_id: &EntityId<String>,
+        _activation_id: ActivationId,
+        _lease: Self::Lease,
+        _retirement: RetirementMode,
+    ) -> impl Future<Output = Result<(), Self::RetirementFailure>> + Send {
+        if matches!(
+            self.table.reserve_scope(self.target_scope.clone()),
+            Err(ActiveGrantError::AlreadyPresent)
+        ) {
+            self.saw_slot_occupied_during_retire
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        ready(Err(SyntheticError))
+    }
+}
+
+#[tokio::test]
+async fn grant_gated_runtime_rejects_pre_hydration_stale_epoch_and_conserves_promotion_rollback() {
+    let d = dep("gated-stale-promo");
+    let h_a = holder(NODE_A, "rt-a");
+    let h_b = holder(NODE_B, "rt-b");
+    let sc_pre = scope(&d, "e-pre-stale");
+    let sc_mid = scope(&d, "e-mid-stale");
+    let step_clock = StepClock::new(1);
+    let mem_auth =
+        InMemoryPlacementAuthority::standard(StaticMembership::local(d.clone(), h_a.clone()));
+    let authority = ScriptedAuthority {
+        inner: mem_auth,
+        clock_advance_on_acquire: Arc::new(AtomicU64::new(0)),
+        step_clock: step_clock.clone(),
+        release_mode: Arc::new(Mutex::new(ReleaseMode::Uncertain)),
+    };
+    let table = ActiveGrantTable::standard(h_a.clone());
+
+    // Advance sc_pre high-water to SupersededThrough(3) BEFORE activate: acquire yields epoch 1,
+    // which must be rejected BEFORE inner.activate is called (zero hydration!).
+    let pre_foreign = PlacementRead::source_unavailable(PlacementRow {
+        scope: sc_pre.clone(),
+        ownership: Ownership::Held(Lease::from_stored(
+            h_b.clone(),
+            OwnershipEpoch::new(nz64(3)),
+            nz64(100),
+        )),
+        now: AuthorityTime(5),
+    });
+    assert_eq!(
+        table.reconcile_read(&sc_pre, &pre_foreign),
+        ReconcileOutcome::Unchanged
+    );
+
+    let inner = SupersedingInnerRuntime {
+        table: table.clone(),
+        target_scope: sc_mid.clone(),
+        foreign_holder: h_b,
+        activations: Arc::new(AtomicUsize::new(0)),
+        saw_slot_occupied_during_retire: Arc::new(AtomicUsize::new(0)),
+    };
+    let gated = GrantGatedEntityRuntime::new(
+        inner.clone(),
+        authority,
+        UnitResolver {
+            deployment: d,
+            holder: h_a,
+        },
+        table.clone(),
+        step_clock,
+    );
+
+    let pre_err = gated
+        .activate(
+            EntityId::new(String::from("e-pre-stale")),
+            ActivationId::new(nz64(1)),
+        )
+        .await;
+    assert!(matches!(
+        pre_err,
+        Err(GrantGatedActivationError::ActiveGrant(
+            ActiveGrantError::StaleEpoch {
+                observed,
+                high_water,
+            }
+        )) if observed == OwnershipEpoch::new(nz64(1)) && high_water == OwnershipEpoch::new(nz64(3))
+    ));
+    assert_eq!(inner.activations.load(Ordering::Acquire), 0);
+
+    // Mid-hydration supersession: promote_live fails with StaleEpoch, keeps Acquiring slot
+    // occupied during inner.retire + authority.release, conserves Both cleanup errors, and
+    // releases the slot afterward.
+    let mid_err = gated
+        .activate(
+            EntityId::new(String::from("e-mid-stale")),
+            ActivationId::new(nz64(2)),
+        )
+        .await;
+    assert!(matches!(
+        mid_err,
+        Err(GrantGatedActivationError::PromotionFailed {
+            error: ActiveGrantError::StaleEpoch { observed, high_water },
+            cleanup_failure: Some(ref failure),
+        }) if observed == OwnershipEpoch::new(nz64(1))
+            && high_water == OwnershipEpoch::new(nz64(2))
+            && matches!(
+                failure.as_ref(),
+                GrantGatedRetirementFailure::Both {
+                    inner: SyntheticError,
+                    release: PlacementPortError::Uncertain(SyntheticError),
+                }
+            )
+    ));
+    assert_eq!(inner.activations.load(Ordering::Acquire), 1);
+    assert_eq!(
+        inner
+            .saw_slot_occupied_during_retire
+            .load(Ordering::Acquire),
+        1
+    );
+    // After activate returns, the Acquiring reservation has been released.
+    let slot_after = table
+        .reserve_scope(sc_mid)
+        .expect("Acquiring slot released after PromotionFailed rollback");
+    drop(slot_after);
 }

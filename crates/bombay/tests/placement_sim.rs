@@ -193,7 +193,6 @@ struct PlacedSimHost {
     authority: Arc<InMemoryPlacementAuthority<StaticMembership>>,
     grants: ActiveGrantTable,
     storm: PlacementStormLimiter,
-    hydrated_scopes: BTreeSet<PlacementScope>,
 }
 
 impl SimHost for PlacedSimHost {
@@ -216,7 +215,6 @@ impl SimHost for PlacedSimHost {
             holder,
             authority: Arc::clone(&config.authority),
             storm: PlacementStormLimiter::new(config.storm_config),
-            hydrated_scopes: BTreeSet::new(),
         })
     }
 
@@ -239,9 +237,6 @@ impl SimHost for PlacedSimHost {
             HostInput::Local(SimCommand::Reconcile { scope }) => {
                 let read = block_ready(self.authority.observe(&scope)).expect("in-memory observe");
                 let outcome = self.grants.reconcile_read(&scope, &read);
-                if matches!(outcome, ReconcileOutcome::Evicted(_)) {
-                    self.hydrated_scopes.remove(&scope);
-                }
                 step.observe(SimObservation::Reconciled { scope, outcome });
             }
             HostInput::Local(SimCommand::SendCommand {
@@ -344,7 +339,6 @@ impl PlacedSimHost {
                 let epoch = grant.claim().epoch;
                 reserved.promote_live(grant).expect("promote reserved slot");
                 self.storm.finish_acquired(&scope);
-                self.hydrated_scopes.insert(scope.clone());
                 step.observe(SimObservation::Activated { scope, epoch });
             }
             Err(err) => {

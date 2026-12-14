@@ -183,7 +183,8 @@ impl RecordingObserver {
     > {
         let wait = async {
             loop {
-                let notified = self.notify.notified();
+                let mut notified = core::pin::pin!(self.notify.notified());
+                let _ = notified.as_mut().enable();
                 {
                     let guard = self.kinds.lock();
                     if guard.len() >= min_len {
@@ -196,11 +197,14 @@ impl RecordingObserver {
         tokio::time::timeout(Duration::from_secs(5), wait)
             .await
             .map_err(|elapsed| {
+                let observed = {
+                    let guard = self.kinds.lock();
+                    guard.clone()
+                };
                 violated::<Fixture>(
                     law,
                     format!(
-                        "timed out ({elapsed}) waiting for {min_len} activation_failed observation(s); observed={:?}",
-                        self.kinds.lock().clone()
+                        "timed out ({elapsed}) waiting for {min_len} activation_failed observation(s); observed={observed:?}",
                     ),
                 )
             })

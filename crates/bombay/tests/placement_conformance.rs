@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bombay::entity::{
-    GrantGatedActivationError, GrantGatedEndpoint, GrantGatedLease, GrantGatedRetirementFailure,
-    NoopPlacementObserver,
+    Activated, ActivationId, EntityId, FenceFailure, GrantGatedActivationError, GrantGatedEndpoint,
+    GrantGatedEntityRuntime, GrantGatedLease, GrantGatedRetirementFailure, LocalEntityRuntime,
+    NoopPlacementObserver, PlacementScopeResolver, RetirementMode,
 };
 use bombay::ports::identity::{ActorName, PrincipalAid};
 use bombay::ports::placement::{
@@ -29,7 +30,7 @@ use bombay::ports::placement::{
     PlacementPortError, PlacementRead, PlacementReadError, PlacementRow, PlacementScope,
     PlacementStormConfig, PlacementStormLimiter, ProtocolName, ReconcileOutcome, ReplicationMode,
     ReservedScopeSlot, Resources, RuntimeSessionId, ScopedActorId, SharedStormLimiter,
-    SourceFreeze, StaticMembership, StormRefusal, StormReservation, TenantId,
+    SlotPromotionError, SourceFreeze, StaticMembership, StormRefusal, StormReservation, TenantId,
 };
 use bombay::testing::conformance::placement::{
     FaultyPlacementAuthority, PlacementConformanceFailure, PlacementConformanceReport,
@@ -171,6 +172,7 @@ fn public_placement_boundary_types_are_send_sync_unpin_static() {
     assert_boundary_traits::<ReconcileOutcome>();
     assert_boundary_traits::<ActiveGrantTable>();
     assert_boundary_traits::<ReservedScopeSlot>();
+    assert_boundary_traits::<SlotPromotionError>();
     assert_boundary_traits::<InMemoryPlacementConfig>();
     assert_boundary_traits::<DurableAssignmentConfig>();
     assert_boundary_traits::<AuthorityClockError>();
@@ -621,88 +623,267 @@ async fn defect_inversion_matrix_catches_every_broken_placement_invariant() {
             "defect {defect:?} did not produce InvariantViolated for {expected_law}: {outcome:?}"
         );
     }
+}
 
-    // Defect inversion: swallowing PlacementPortError::Uncertain into Unavailable on a
-    // mutating acquire() violates Law 2 conservation when wrapped around a faulty authority.
+#[derive(Clone, Default)]
+struct MinimalInnerRuntime {
+    activations: Arc<AtomicUsize>,
+}
+
+impl LocalEntityRuntime<String, String> for MinimalInnerRuntime {
+    type Origin = ();
+    type Endpoint = String;
+    type Lease = String;
+    type ActivationError = Infallible;
+    type Task = tokio::task::JoinHandle<()>;
+    type TaskFailure = tokio::task::JoinError;
+    type RetirementFailure = Infallible;
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Self::Task {
+        tokio::spawn(task)
+    }
+
+    async fn join(task: &mut Self::Task) -> Result<(), Self::TaskFailure> {
+        task.await
+    }
+
+    fn activate(
+        &self,
+        entity_id: EntityId<String>,
+        _activation_id: ActivationId,
+    ) -> impl Future<Output = Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError>> + Send
+    {
+        self.activations.fetch_add(1, Ordering::AcqRel);
+        let id = entity_id.into_inner();
+        ready(Ok(Activated {
+            endpoint: id.clone(),
+            lease: id,
+        }))
+    }
+
+    fn activation_failed(
+        &self,
+        _entity_id: EntityId<String>,
+        _activation_id: ActivationId,
+        error: Self::ActivationError,
+    ) {
+        match error {}
+    }
+
+    fn deliver(
+        &self,
+        _endpoint: Self::Endpoint,
+        _origin: Self::Origin,
+        _command: String,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        ready(Ok(()))
+    }
+
+    fn fence(
+        &self,
+        _endpoint: Self::Endpoint,
+    ) -> impl Future<Output = Result<(), FenceFailure>> + Send {
+        ready(Ok(()))
+    }
+
+    fn retire(
+        &self,
+        _entity_id: &EntityId<String>,
+        _activation_id: ActivationId,
+        _lease: Self::Lease,
+        _retirement: RetirementMode,
+    ) -> impl Future<Output = Result<(), Self::RetirementFailure>> + Send {
+        ready(Ok(()))
+    }
+}
+
+#[derive(Clone)]
+struct ConformanceScopeResolver {
+    deployment: DeploymentId,
+    holder: Holder,
+}
+
+impl PlacementScopeResolver<String> for ConformanceScopeResolver {
+    type Error = Infallible;
+
+    fn resolve(&self, entity_id: &EntityId<String>) -> Result<GrantAcquisition, Self::Error> {
+        Ok(acquisition(
+            scope(&self.deployment, entity_id.get()),
+            self.holder.clone(),
+            proto("account"),
+            10,
+            GrantAcquisitionMode::Acquire,
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct CountingPort<A> {
+    inner: A,
+    acquire_calls: Arc<AtomicUsize>,
+}
+
+impl<A: PlacementAuthorityPort> PlacementAuthorityPort for CountingPort<A> {
+    type Error = A::Error;
+
+    fn acquire(
+        &self,
+        request: GrantAcquisition,
+    ) -> impl Future<Output = Result<PlacementGrant, PlacementPortError<Self::Error>>> + Send + '_
+    {
+        self.acquire_calls.fetch_add(1, Ordering::AcqRel);
+        self.inner.acquire(request)
+    }
+
+    fn renew(
+        &self,
+        request: GrantRenewal,
+    ) -> impl Future<Output = Result<PlacementGrant, PlacementPortError<Self::Error>>> + Send + '_
+    {
+        self.inner.renew(request)
+    }
+
+    fn release<'a>(
+        &'a self,
+        claim: &'a PlacementClaim,
+    ) -> impl Future<Output = Result<OwnershipEpoch, PlacementPortError<Self::Error>>> + Send + 'a
+    {
+        self.inner.release(claim)
+    }
+
+    fn observe<'a>(
+        &'a self,
+        scope: &'a PlacementScope,
+    ) -> impl Future<Output = Result<PlacementRead, PlacementPortError<Self::Error>>> + Send + 'a
+    {
+        self.inner.observe(scope)
+    }
 }
 
 #[tokio::test]
 async fn defect_inversion_catches_uncertain_erasure_and_unbounded_storm() {
+    // 1. Uncertain conservation inversion through real GrantGatedEntityRuntime::activate.
     let faulty_inner = ReferencePlacementAuthority::standard();
     let d = dep("invert-uncertain");
     let h = holder(NODE_A, "rt-a");
-    let s = scope(&d, "ent-1");
     faulty_inner
         .membership()
-        .set_member(d, h.clone(), MemberEligibility::Eligible)
+        .set_member(d.clone(), h.clone(), MemberEligibility::Eligible)
         .expect("admit");
     faulty_inner.set_fault_mode(PlacementFaultMode::UncertainBeforeCommit);
-    let raw_err = faulty_inner
-        .acquire(acquisition(
-            s.clone(),
-            h.clone(),
-            proto("account"),
-            10,
-            GrantAcquisitionMode::Acquire,
-        ))
+
+    let resolver = ConformanceScopeResolver {
+        deployment: d,
+        holder: h.clone(),
+    };
+    let good_inner = MinimalInnerRuntime::default();
+    let good_runtime = GrantGatedEntityRuntime::new(
+        good_inner.clone(),
+        faulty_inner.clone(),
+        resolver.clone(),
+        ActiveGrantTable::standard(h.clone()),
+        faulty_inner.clone(),
+    );
+    let good_err = good_runtime
+        .activate(
+            EntityId::new(String::from("ent-1")),
+            ActivationId::new(nz64(1)),
+        )
         .await;
-    assert!(matches!(raw_err, Err(PlacementPortError::Uncertain(_))));
+    assert!(matches!(
+        good_err,
+        Err(GrantGatedActivationError::Placement(
+            PlacementPortError::Uncertain(_)
+        ))
+    ));
+    assert_eq!(good_inner.activations.load(Ordering::Acquire), 0);
+
     let swallowing = DefectiveAuthority {
-        inner: faulty_inner,
+        inner: faulty_inner.clone(),
         defect: InjectedDefect::SwallowUncertaintyAsUnavailable,
         stale_snapshot: Arc::new(Mutex::new(BTreeMap::new())),
     };
-    let swallowed_err = swallowing
-        .acquire(acquisition(
-            s,
-            h,
-            proto("account"),
-            10,
-            GrantAcquisitionMode::Acquire,
-        ))
+    let bad_runtime = GrantGatedEntityRuntime::new(
+        MinimalInnerRuntime::default(),
+        swallowing,
+        resolver,
+        ActiveGrantTable::standard(h),
+        faulty_inner,
+    );
+    let swallowed_err = bad_runtime
+        .activate(
+            EntityId::new(String::from("ent-1")),
+            ActivationId::new(nz64(2)),
+        )
         .await;
     assert!(
-        !matches!(swallowed_err, Err(PlacementPortError::Uncertain(_))),
-        "defective swallower must erase Uncertain into Unavailable: {swallowed_err:?}"
+        !matches!(
+            swallowed_err,
+            Err(GrantGatedActivationError::Placement(
+                PlacementPortError::Uncertain(_)
+            ))
+        ),
+        "swallowing Uncertain into Unavailable must fail the Uncertain conservation invariant"
     );
-    assert!(matches!(
-        swallowed_err,
-        Err(PlacementPortError::Unavailable(_))
-    ));
 
-    // Defect inversion for PLACE-10 storm bounds: raising burst/in-flight limits above
-    // the configured ceiling violates storm-shedding bounds.
+    // 2. PLACE-10 storm-bound inversion through real GrantGatedEntityRuntime::activate.
     let storm_dep = dep("invert-storm");
+    let storm_holder = holder(NODE_A, "storm-rt");
     let bounded_cfg = PlacementStormConfig::standard()
         .with_max_in_flight_acquisitions(nzu(2))
         .with_max_burst_acquisitions(nzu(3))
         .with_window_ticks(nz64(50))
         .with_refusal_cooldown_ticks(nz64(20))
         .with_max_negative_scopes(nzu(2));
-    let mut bounded = PlacementStormLimiter::new(bounded_cfg);
-    let mut broken_unbounded = PlacementStormLimiter::new(
+    let bounded_calls = run_storm_burst(&storm_dep, &storm_holder, bounded_cfg).await;
+    assert_eq!(bounded_calls, 3);
+
+    let broken_calls = run_storm_burst(
+        &storm_dep,
+        &storm_holder,
         bounded_cfg
             .with_max_burst_acquisitions(nzu(100))
             .with_max_in_flight_acquisitions(nzu(100)),
-    );
-    let mut bounded_admitted = 0_usize;
-    let mut broken_admitted = 0_usize;
-    for idx in 0..10_usize {
-        let sc = scope(&storm_dep, &format!("s-{idx}"));
-        if bounded.try_begin(&sc, AuthorityTime(10)).is_ok() {
-            bounded_admitted += 1;
-            bounded.finish_refused(sc.clone(), AuthorityTime(10));
-        }
-        if broken_unbounded.try_begin(&sc, AuthorityTime(10)).is_ok() {
-            broken_admitted += 1;
-            broken_unbounded.finish_refused(sc, AuthorityTime(10));
-        }
-    }
-    assert_eq!(bounded_admitted, 3);
+    )
+    .await;
     assert!(
-        broken_admitted > 3,
-        "broken unbounded storm limiter must violate the 3-attempt burst bound"
+        broken_calls > 3,
+        "broken unbounded storm limiter must violate the 3-call authority bound: {broken_calls}"
     );
+}
+
+async fn run_storm_burst(
+    storm_dep: &DeploymentId,
+    storm_holder: &Holder,
+    storm_cfg: PlacementStormConfig,
+) -> usize {
+    let authority = ReferencePlacementAuthority::standard();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counting = CountingPort {
+        inner: authority.clone(),
+        acquire_calls: Arc::clone(&calls),
+    };
+    let runtime = GrantGatedEntityRuntime::new(
+        MinimalInnerRuntime::default(),
+        counting,
+        ConformanceScopeResolver {
+            deployment: storm_dep.clone(),
+            holder: storm_holder.clone(),
+        },
+        ActiveGrantTable::standard(storm_holder.clone()),
+        authority,
+    )
+    .with_storm_limiter(SharedStormLimiter::new(storm_cfg));
+    for idx in 1..=10_u64 {
+        let res = runtime
+            .activate(
+                EntityId::new(format!("storm-inv-{idx}")),
+                ActivationId::new(nz64(idx)),
+            )
+            .await;
+        assert!(res.is_err());
+    }
+    calls.load(Ordering::Acquire)
 }
 
 #[tokio::test]

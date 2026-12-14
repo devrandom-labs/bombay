@@ -226,6 +226,9 @@ impl ActiveGrantState {
                 self.high_water_by_scope.remove(&candidate);
             }
         }
+        if self.high_water_by_scope.len() >= limit {
+            return;
+        }
         self.high_water_by_scope.insert(scope.clone(), floor);
         if !self.entries.contains_key(scope) {
             self.inactive_high_water_lru.push_back(scope.clone());
@@ -340,7 +343,12 @@ impl ActiveGrantState {
                 .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted);
         }
         if observed_epoch > current_grant.claim().epoch {
-            self.record_high_water(scope, ScopeEpochFloor::LocalObserved(observed_epoch));
+            let floor = if now < lease.expires_at() {
+                ScopeEpochFloor::LocalObserved(observed_epoch)
+            } else {
+                ScopeEpochFloor::SupersededThrough(observed_epoch)
+            };
+            self.record_high_water(scope, floor);
             return self
                 .evict_live(scope)
                 .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted);
