@@ -141,7 +141,7 @@ pub enum TopicOperation {
 }
 
 impl TopicOperation {
-    /// Map this topic operation to its least-privilege [`OperationPermission`].
+    /// Map this topic operation to its least-privilege `OperationPermission`.
     #[must_use]
     pub const fn permission(self) -> OperationPermission {
         match self {

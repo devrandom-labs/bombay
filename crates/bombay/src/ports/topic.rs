@@ -20,8 +20,8 @@ use parking_lot::Mutex;
 pub use crate::domain::auth::{
     ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, BoundedTopicIngress,
     ConcreteSegmentError, DeploymentId, DiscoveryEpoch, MAX_TOPIC_NAME_BYTES, NodeAid,
-    OperationPermission, PrincipalAid, PublisherKey, RecycledIngressItem, RuntimeSessionId,
-    ScopedActorId, SequenceExhausted, SubscriberOverflowNotice, SubscriberOverflowPolicy, TenantId,
+    PrincipalAid, PublisherKey, RecycledIngressItem, RuntimeSessionId, ScopedActorId,
+    SequenceExhausted, SubscriberOverflowNotice, SubscriberOverflowPolicy, TenantId,
     TopicAuthorityRequest, TopicCheckpointRevisionState, TopicContract, TopicIngressPush,
     TopicIngressState, TopicName, TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker,
     TopicPublicationBinding, TopicPublisherId, TopicSequenceProvenance,
@@ -714,7 +714,7 @@ pub struct TopicEffectDelivery {
 #[derive(Debug)]
 pub enum TopicEffectEvent<CheckpointError: Error + Send + Sync + 'static = Infallible> {
     /// Verified topic publication with provenance and optional overflow notice.
-    Delivery(TopicEffectDelivery),
+    Delivered(TopicEffectDelivery),
     /// Verified publication rejected by provenance fencing (`StaleEpoch`,
     /// `EpochConflict`, or `StaleSession`).
     RejectedProvenance {
