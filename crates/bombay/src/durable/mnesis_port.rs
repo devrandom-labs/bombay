@@ -35,10 +35,9 @@ use super::placement::{
 use super::reminder::{self, MnesisReminders, MnesisRemindersError, ScopeCacheState};
 use super::replay::{self, EventError, Quarantine, ReplayError};
 use super::{
-    AdvanceError, CommandGeneration, CommandIdentity, CommandOffer, ConfirmedAnswer, Decide,
-    DeduplicationStop, DurabilityMode, DurableRequest, EventCodec, Hosted, HostingEpoch,
-    InboxViolation, IssueError, OrdinaryCommandId, PolicyError, Receipts, RecordedEvidence,
-    TransferError,
+    AdvanceError, CommandGeneration, CommandOffer, ConfirmedAnswer, Decide, DeduplicationStop,
+    DurabilityMode, DurableRequest, EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError,
+    OrdinaryCommandId, PolicyError, Receipts, RecordedEvidence, TransferError,
 };
 
 pub(super) const FIRST_GENERATION: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
@@ -683,35 +682,27 @@ where
             issued_through: window.current.issued_through(),
             expired_through: window.current.expired_through(),
         });
-        match offer.command.identity() {
-            CommandIdentity::Ordinary { .. } | CommandIdentity::ReminderDelivery(_) => {
-                let generation = match offer.command.identity() {
-                    CommandIdentity::Ordinary { id: ordinary, .. } => ordinary.get().generation(),
-                    CommandIdentity::ReminderDelivery(token) => token.command_generation(),
-                    CommandIdentity::OutboxDelivery(_) => {
-                        unreachable!("matched Ordinary or ReminderDelivery")
-                    }
-                };
-                match window.current.classify_recorded(generation, evidence) {
-                    None => Ok(Fresh {
-                        epoch,
-                        head,
-                        revision: window.revision,
-                        horizon,
-                    }),
-                    Some(DeduplicationStop::DuplicateRecorded(Evidence::Matching(record))) => {
-                        Err(Self::decode_record(record, progress))
-                    }
-                    Some(DeduplicationStop::Unreadable(Evidence::Unreadable(record))) => {
-                        Err(Resolution::Unreadable(RecordError::Format(record)))
-                    }
-                    Some(DeduplicationStop::Unreadable(Evidence::Head { head, record })) => {
-                        Err(Resolution::Unreadable(RecordError::Head { head, record }))
-                    }
-                    Some(stop) => Err(Resolution::Retention(stop)),
+        if let Some(generation) = offer.command.retention_generation() {
+            match window.current.classify_recorded(generation, evidence) {
+                None => Ok(Fresh {
+                    epoch,
+                    head,
+                    revision: window.revision,
+                    horizon,
+                }),
+                Some(DeduplicationStop::DuplicateRecorded(Evidence::Matching(record))) => {
+                    Err(Self::decode_record(record, progress))
                 }
+                Some(DeduplicationStop::Unreadable(Evidence::Unreadable(record))) => {
+                    Err(Resolution::Unreadable(RecordError::Format(record)))
+                }
+                Some(DeduplicationStop::Unreadable(Evidence::Head { head, record })) => {
+                    Err(Resolution::Unreadable(RecordError::Head { head, record }))
+                }
+                Some(stop) => Err(Resolution::Retention(stop)),
             }
-            CommandIdentity::OutboxDelivery(_) => match evidence {
+        } else {
+            match evidence {
                 None => Ok(Fresh {
                     epoch,
                     head,
@@ -732,7 +723,7 @@ where
                         }
                     }
                 }
-            },
+            }
         }
     }
 

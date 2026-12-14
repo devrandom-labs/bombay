@@ -25,11 +25,13 @@ use bombay::ports::outbox::{
     OutboxDraft, OutboxPort, OutboxTime, OwnedOutboxRoute, PublicationAck,
 };
 use bombay::ports::reminder::{
-    CatchUpPolicy, OwnedReminderKey, OwnedReminderProgress, OwnedReminderToken, OwnedStreamScope,
-    PersistentTimestamp, ReminderAuthority, ReminderClaimProposal, ReminderCommit, ReminderCursor,
-    ReminderDecision, ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch,
-    ReminderDispatcher, ReminderDispatcherConfig, ReminderDraft, ReminderGeneration, ReminderPort,
-    ReminderSchedule, ReminderScheduleMachine, canonical_reminder_command_bytes,
+    CatchUpPolicy, DeduplicationLookup, OwnedReminderClaim, OwnedReminderHead,
+    OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress, OwnedReminderToken,
+    OwnedStreamScope, PersistentTimestamp, ReminderAuthority, ReminderClaimProposal,
+    ReminderCommit, ReminderConsumptionProposal, ReminderCursor, ReminderDecision,
+    ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch, ReminderDispatcher,
+    ReminderDispatcherConfig, ReminderDraft, ReminderGeneration, ReminderLookup, ReminderPending,
+    ReminderPort, ReminderSchedule, ReminderScheduleMachine, canonical_reminder_command_bytes,
 };
 use bombay::prelude::*;
 use bombay_durable_drivers::fjall::FjallStore;
@@ -43,7 +45,8 @@ use mnesis_store::inbox::{
     PolicyRevision, PolicyValue, Recording,
 };
 use mnesis_store::{
-    AppendError, EventType, Payload, RawEventStore, SchemaVersion, Store, StreamKey, wire,
+    AppendError, EventType, Payload, PendingBatch, RawEventStore, SchemaVersion, Store, StreamKey,
+    pending_envelope, wire,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -928,10 +931,11 @@ async fn rem02_all_hosting_modes_scope_and_addressing() {
             .expect("load family");
         assert_eq!(fam_page.records().len(), 1);
         let wrong_scope = OwnedStreamScope::new("other", "billing", b"e-fam".as_slice());
+        let wrong_res = fam_port
+            .load_actionable(&wrong_scope, ts(2_000), None, batch_limit(10))
+            .await;
         assert!(matches!(
-            fam_port
-                .load_actionable(&wrong_scope, ts(2_000), None, batch_limit(10))
-                .await,
+            wrong_res,
             Err(MnesisRemindersError::WrongScope { .. })
         ));
         fam_app.shutdown().await.expect("shutdown family app");
@@ -1080,6 +1084,43 @@ async fn rem03_fjall_reopen_crash_mid_claim_adopts_and_delivers_once() {
     .await;
 }
 
+async fn build_consumption_proposal_for_claimed<Backend: PolicyInbox + 'static>(
+    reminders: &MnesisReminders<Backend>,
+    key: &OwnedReminderKey,
+    active_epoch: HostingEpoch,
+) -> ReminderConsumptionProposal {
+    let snap = reminders.load_record(key).await.expect("load claimed");
+    let rec = snap.record().expect("claimed record");
+    let horizon = snap.horizon().expect("horizon");
+    let scope = key.scope();
+    let machine = ReminderScheduleMachine::new(key.as_key(), active_epoch);
+    let authority = ReminderAuthority::new(scope.as_scope(), Some(active_epoch));
+    let window = horizon.as_window();
+    let ReminderDecision::Dispatch { delivery, original } = machine
+        .poll(authority, &rec.head().as_head(), ts(1_500), &window)
+        .expect("poll claimed")
+    else {
+        panic!("expected Dispatch on claimed record");
+    };
+    let dedup_key = delivery.token().deduplication_key();
+    let fence = window
+        .classify_scoped::<()>(
+            &dedup_key,
+            original,
+            DeduplicationLookup::Missing(dedup_key),
+        )
+        .expect("fresh fence");
+    let consumption = machine
+        .consume(
+            authority,
+            ReminderLookup::Loaded(rec.head().as_head()),
+            &delivery,
+            &fence,
+        )
+        .expect("build consumption");
+    ReminderConsumptionProposal::from_consumption(consumption)
+}
+
 #[tokio::test]
 async fn rem03_stale_epoch_fenced_on_claim_delivery_and_consumption() {
     within(async {
@@ -1094,9 +1135,15 @@ async fn rem03_stale_epoch_fenced_on_claim_delivery_and_consumption() {
         let scope = entity.reminder_scope();
         let reminders = Arc::new(app.reminders_for::<BillingAccount, _>());
 
-        // Schedule and capture a valid epoch-1 dispatch before retiring and advancing epoch to 2.
+        // Schedule two reminders at epoch 1: claim r1 (for stale delivery & consumption), leave r2 waiting (for stale claim).
         entity
-            .handle_with_reminders(Arm(1), &[once_draft(b"r1", 1_000, b"p1")])
+            .handle_with_reminders(
+                Arm(1),
+                &[
+                    once_draft(b"r1", 1_000, b"p1"),
+                    once_draft(b"r2", 5_000, b"p2"),
+                ],
+            )
             .await
             .expect("schedule");
         let capture = Arc::new(CaptureOnlyDelivery::new());
@@ -1104,9 +1151,17 @@ async fn rem03_stale_epoch_fenced_on_claim_delivery_and_consumption() {
         let report = dispatcher
             .drain_scope(&scope, epoch(1), ts(1_500))
             .await
-            .expect("claim at epoch 1");
+            .expect("claim r1 at epoch 1");
         assert_eq!(report.claimed, 1);
         let stale_dispatch = capture.take().pop().expect("captured epoch-1 dispatch");
+
+        // Prepare stale epoch-1 consumption proposal (for r1) and stale epoch-1 claim proposal (for r2).
+        let r1_key = OwnedReminderKey::new(scope.clone(), b"r1".as_slice());
+        let r2_key = OwnedReminderKey::new(scope.clone(), b"r2".as_slice());
+        let stale_consumption =
+            build_consumption_proposal_for_claimed(&reminders, &r1_key, epoch(1)).await;
+        let stale_active_claim =
+            build_first_claim_at(&reminders, &r2_key, epoch(1), ts(5_000)).await;
 
         // Passivate and bump stream epoch externally to 2 (entity stays cold!).
         entity.retire().await.expect("retire");
@@ -1117,6 +1172,24 @@ async fn rem03_stale_epoch_fenced_on_claim_delivery_and_consumption() {
             .await
             .expect("external epoch transfer");
         assert_eq!(transfer, AuthorityChange::Advanced(epoch(2).get()));
+
+        // Stale epoch-1 consumption AND claim against active non-pristine epoch-2 stream are fenced!
+        let stale_cons_res = reminders
+            .commit_consumption(&stale_consumption)
+            .await
+            .expect("stale commit_consumption");
+        assert!(matches!(
+            stale_cons_res,
+            ReminderCommit::Refused(ReminderRefusal::EpochFenced(m)) if m.current() == Some(epoch(2))
+        ));
+        let stale_claim_res = reminders
+            .commit_claim(&stale_active_claim)
+            .await
+            .expect("stale commit_claim on active stream");
+        assert!(matches!(
+            stale_claim_res,
+            ReminderCommit::Refused(ReminderRefusal::EpochFenced(m)) if m.current() == Some(epoch(2))
+        ));
 
         // Cold entity refuses stale epoch-1 dispatch with EpochFenced and ZERO epoch theft!
         let cold_err = entity
@@ -1141,54 +1214,84 @@ async fn rem03_stale_epoch_fenced_on_claim_delivery_and_consumption() {
             EntityError::ReminderRefused(ReminderRefusal::EpochFenced(m)) if m.current() == Some(epoch(3))
         ));
 
-        // Pristine entity refuses deliver_reminder with EpochFenced and never opens policy.
-        let pristine_entity = app.entity::<BillingAccount, _>("acct-pristine");
-        let pristine_stream = StreamKey::from_slice(b"acct-pristine");
-        let pristine_key = OwnedReminderKey::new(pristine_entity.reminder_scope(), b"r".as_slice());
-        // Check stale claim on pristine stream via MnesisReminders directly.
-        let machine = ReminderScheduleMachine::new(pristine_key.as_key(), epoch(1));
-        let head = bombay::ports::reminder::OwnedReminderHead::scheduled(
-            pristine_key.clone(),
-            rem_gen(1),
-            ReminderSchedule::Once { due: ts(1_000) },
+        // Pristine stream refuses commit_claim with EpochFenced(None) and never opens policy.
+        verify_pristine_claim_fenced(
+            &store,
+            &reminders,
+            &app.entity::<BillingAccount, _>("acct-pristine"),
         )
-        .expect("head");
-        let horizon = bombay::ports::reminder::OwnedReminderHorizon::new(
-            pristine_entity.reminder_scope(),
-            cmd_gen(1),
-            None,
-        )
-        .expect("horizon");
-        let ReminderDecision::Write(update) = machine
-            .poll(
-                ReminderAuthority::new(pristine_entity.reminder_scope().as_scope(), Some(epoch(1))),
-                &head.as_head(),
-                ts(2_000),
-                &horizon.as_window(),
-            )
-            .expect("poll")
-        else {
-            panic!("expected Write decision");
-        };
-        let proposal = ReminderClaimProposal::from_update(update, b"p");
-        let claim_pristine = reminders
-            .commit_claim(&proposal)
-            .await
-            .expect("commit_claim on pristine");
-        assert!(matches!(
-            claim_pristine,
-            ReminderCommit::Refused(ReminderRefusal::EpochFenced(m)) if m.current().is_none()
-        ));
-        let pristine_read = store
-            .raw()
-            .read_policy(&pristine_stream, None)
-            .await
-            .expect("read pristine");
-        assert!(pristine_read.policy.is_none());
-        assert!(pristine_read.epoch.is_none());
+        .await;
         app.shutdown().await.expect("shutdown");
     })
     .await;
+}
+
+async fn build_first_claim_at<Backend: PolicyInbox + 'static>(
+    reminders: &MnesisReminders<Backend>,
+    key: &OwnedReminderKey,
+    active_epoch: HostingEpoch,
+    now: PersistentTimestamp,
+) -> ReminderClaimProposal {
+    let snap = reminders.load_record(key).await.expect("load waiting");
+    let rec = snap.record().expect("record");
+    let horizon = snap.horizon().expect("horizon");
+    let ReminderDecision::Write(update) = ReminderScheduleMachine::new(key.as_key(), active_epoch)
+        .poll(
+            ReminderAuthority::new(key.scope().as_scope(), Some(active_epoch)),
+            &rec.head().as_head(),
+            now,
+            &horizon.as_window(),
+        )
+        .expect("poll waiting")
+    else {
+        panic!("expected Write");
+    };
+    ReminderClaimProposal::from_update(update, rec.payload())
+}
+
+async fn verify_pristine_claim_fenced(
+    store: &Store<InMemoryStore>,
+    reminders: &MnesisReminders<InMemoryStore>,
+    pristine_entity: &bombay::durable::EntityRef<BillingAccount, InMemoryStore>,
+) {
+    let pristine_stream = StreamKey::from_slice(b"acct-pristine");
+    let pristine_key = OwnedReminderKey::new(pristine_entity.reminder_scope(), b"r".as_slice());
+    let machine = ReminderScheduleMachine::new(pristine_key.as_key(), epoch(1));
+    let head = OwnedReminderHead::scheduled(
+        pristine_key.clone(),
+        rem_gen(1),
+        ReminderSchedule::Once { due: ts(1_000) },
+    )
+    .expect("head");
+    let horizon = OwnedReminderHorizon::new(pristine_entity.reminder_scope(), cmd_gen(1), None)
+        .expect("horizon");
+    let ReminderDecision::Write(update) = machine
+        .poll(
+            ReminderAuthority::new(pristine_entity.reminder_scope().as_scope(), Some(epoch(1))),
+            &head.as_head(),
+            ts(2_000),
+            &horizon.as_window(),
+        )
+        .expect("poll")
+    else {
+        panic!("expected Write decision");
+    };
+    let proposal = ReminderClaimProposal::from_update(update, b"p");
+    let claim_pristine = reminders
+        .commit_claim(&proposal)
+        .await
+        .expect("commit_claim on pristine");
+    assert!(matches!(
+        claim_pristine,
+        ReminderCommit::Refused(ReminderRefusal::EpochFenced(m)) if m.current().is_none()
+    ));
+    let pristine_read = store
+        .raw()
+        .read_policy(&pristine_stream, None)
+        .await
+        .expect("read pristine");
+    assert!(pristine_read.policy.is_none());
+    assert!(pristine_read.epoch.is_none());
 }
 
 #[tokio::test]
@@ -1283,10 +1386,11 @@ async fn rem05_deliver_reminder_duplicate_suppression_and_recover_delivery() {
         assert!(other_read.policy.is_none());
 
         // Cross-entity scope rejected pre-I/O with WrongAuthorityScope.
+        let wrong_recover = entity
+            .recover_reminder_delivery(&pristine_token, &pristine_orig)
+            .await;
         assert!(matches!(
-            entity
-                .recover_reminder_delivery(&pristine_token, &pristine_orig)
-                .await,
+            wrong_recover,
             Err(EntityError::ReminderRefused(
                 ReminderRefusal::WrongAuthorityScope
             ))
@@ -1307,10 +1411,11 @@ async fn rem05_deliver_reminder_duplicate_suppression_and_recover_delivery() {
         let dispatch = capture.take().pop().expect("captured");
 
         // Wrong entity scope on deliver_reminder fails pre-I/O.
+        let wrong_deliver = other
+            .deliver_reminder(&dispatch, ApplyTick("wrong".to_owned()))
+            .await;
         assert!(matches!(
-            other
-                .deliver_reminder(&dispatch, ApplyTick("wrong".to_owned()))
-                .await,
+            wrong_deliver,
             Err(EntityError::ReminderRefused(
                 ReminderRefusal::WrongAuthorityScope
             ))
@@ -1700,6 +1805,9 @@ async fn rem06_cancel_while_claimed_refuses_deliver_and_consumption() {
             .expect("claim");
         assert_eq!(claim_rep.claimed, 1);
         let dispatch = capture.take().pop().expect("captured");
+        let c1_key = OwnedReminderKey::new(scope, b"c1".as_slice());
+        let cons_proposal =
+            build_consumption_proposal_for_claimed(&reminders, &c1_key, epoch(1)).await;
 
         // Cancel while claimed!
         entity
@@ -1715,6 +1823,11 @@ async fn rem06_cancel_while_claimed_refuses_deliver_and_consumption() {
             err,
             EntityError::ReminderRefused(ReminderRefusal::Absent)
         ));
+        let cons_res = reminders
+            .commit_consumption(&cons_proposal)
+            .await
+            .expect("commit_consumption after cancel");
+        assert_eq!(cons_res, ReminderCommit::Refused(ReminderRefusal::Absent));
         assert_eq!(
             entity.state().await.expect("state").ticks,
             Vec::<String>::new()
@@ -2207,31 +2320,383 @@ async fn rem06_defect_inversion_canonical_bytes_mismatch_and_contradictory_store
 
         // Defect inversion 2: contradictory Conflict(actual == expected) -> Malformed.
         fault.arm_slot_fault(CommitFault::ContradictoryConflictSameActual);
+        let conflict_res = reminders.commit_claim(&good_proposal).await;
         assert!(matches!(
-            reminders.commit_claim(&good_proposal).await,
+            conflict_res,
             Err(MnesisRemindersError::Malformed(_))
         ));
 
         // Defect inversion 3: contradictory StaleAuthority(same epoch) -> Malformed.
         fault.arm_slot_fault(CommitFault::StaleAuthorityWithSameEpoch);
+        let stale_auth_res = reminders.commit_claim(&good_proposal).await;
         assert!(matches!(
-            reminders.commit_claim(&good_proposal).await,
+            stale_auth_res,
             Err(MnesisRemindersError::Malformed(_))
         ));
 
         // Defect inversion 4: StalePolicy with unchanged revision -> Malformed.
         fault.arm_slot_fault(CommitFault::StalePolicyUnchangedRevision);
+        let stale_pol_res = reminders.commit_claim(&good_proposal).await;
         assert!(matches!(
-            reminders.commit_claim(&good_proposal).await,
+            stale_pol_res,
             Err(MnesisRemindersError::Malformed(_))
         ));
 
         // Defect inversion 5: HeadRegressed -> HeadRegressed error.
         fault.arm_slot_fault(CommitFault::HeadRegressed { actual: None });
+        let regressed_res = reminders.commit_claim(&good_proposal).await;
         assert!(matches!(
-            reminders.commit_claim(&good_proposal).await,
+            regressed_res,
             Err(MnesisRemindersError::HeadRegressed { .. })
         ));
+        app.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rem02_load_actionable_pagination_global_next_due_and_cache_eviction() {
+    within(async {
+        let store = Store::new(InMemoryStore::new());
+        let app = App::new()
+            .store(store.clone())
+            .actor(BillingAccount)
+            .start()
+            .await
+            .expect("start app");
+        let e1 = app.entity::<BillingAccount, _>("acct-page-1");
+        let e2 = app.entity::<BillingAccount, _>("acct-page-2");
+        let scope1 = e1.reminder_scope();
+        let scope2 = e2.reminder_scope();
+
+        // Key "a-future" sorts BEFORE due keys "b-due" and "c-due", with an earlier future deadline (2_500)
+        // than "d-later" (9_000). Page 2 (`after = Some("b-due")`) must STILL report next_due = 2_500!
+        e1.handle_with_reminders(
+            Arm(1),
+            &[
+                once_draft(b"a-future", 2_500, b"fut"),
+                once_draft(b"b-due", 1_000, b"d1"),
+                once_draft(b"c-due", 1_100, b"d2"),
+                once_draft(b"d-later", 9_000, b"lat"),
+            ],
+        )
+        .await
+        .expect("schedule e1");
+        e2.handle_with_reminders(Arm(1), &[once_draft(b"z", 1_000, b"z1")])
+            .await
+            .expect("schedule e2");
+
+        // Capacity = 1 forces cache eviction between scope1 and scope2.
+        let tiny =
+            MnesisReminders::with_cache_capacity(store, ReminderStreamAddressing::Dedicated, 1);
+        let page1 = tiny
+            .load_actionable(&scope1, ts(1_500), None, batch_limit(1))
+            .await
+            .expect("page 1");
+        assert_eq!(page1.records().len(), 1);
+        assert_eq!(page1.records()[0].head().key().id(), b"b-due");
+        assert_eq!(page1.next_due(), Some(ts(2_500)));
+        let cursor1 = page1.next_cursor().expect("cursor 1").clone();
+        assert_eq!(cursor1.id(), b"b-due");
+
+        // Load scope2 to evict scope1 from the 1-entry cache, then load scope1 page 2.
+        let s2_page = tiny
+            .load_actionable(&scope2, ts(1_500), None, batch_limit(4))
+            .await
+            .expect("scope 2");
+        assert_eq!(s2_page.records().len(), 1);
+        assert_eq!(s2_page.records()[0].head().generation(), rem_gen(1));
+
+        let page2 = tiny
+            .load_actionable(&scope1, ts(1_500), Some(&cursor1), batch_limit(1))
+            .await
+            .expect("page 2 after eviction");
+        assert_eq!(page2.records().len(), 1);
+        assert_eq!(page2.records()[0].head().key().id(), b"c-due");
+        assert_eq!(page2.records()[0].head().generation(), rem_gen(3));
+        assert_eq!(page2.next_due(), Some(ts(2_500)));
+        assert!(page2.next_cursor().is_none());
+        app.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rem03_activate_preserves_quarantined_state_on_repeated_calls() {
+    within(async {
+        let store = Store::new(InMemoryStore::new());
+        let stream = StreamKey::from_slice(b"acct-quarantined");
+        let bad_env = pending_envelope(Version::INITIAL)
+            .event_type("BillingEvent")
+            .payload(Bytes::from_static(b"{not-valid-json"))
+            .schema_version(SchemaVersion::INITIAL)
+            .build()
+            .expect("build corrupt envelope");
+        let _pos = store
+            .raw()
+            .append(&stream, None, PendingBatch::from_parts(&bad_env, &[]))
+            .await
+            .expect("append corrupt event");
+        let policy_change = store
+            .raw()
+            .compare_policy(&stream, None, encode_policy_bytes(1, 0))
+            .await
+            .expect("open policy");
+        assert!(matches!(policy_change, PolicyChange::Applied(_)));
+
+        let app = App::new()
+            .store(store)
+            .actor(BillingAccount)
+            .start()
+            .await
+            .expect("start app");
+        let entity = app.entity::<BillingAccount, _>("acct-quarantined");
+
+        let first = entity
+            .activate()
+            .await
+            .expect_err("first activate quarantines");
+        assert!(matches!(
+            first,
+            EntityError::Store(ref res) if matches!(res.as_ref(), Resolution::Quarantined(_))
+        ));
+        let second = entity
+            .activate()
+            .await
+            .expect_err("second activate must stay quarantined");
+        assert!(matches!(
+            second,
+            EntityError::Store(ref res) if matches!(res.as_ref(), Resolution::Quarantined(_))
+        ));
+        app.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rem06_defect_inversion_schedule_mismatched_claim_refused_without_bricking() {
+    within(async {
+        let app = App::new()
+            .store(InMemoryStore::new())
+            .actor(BillingAccount)
+            .start()
+            .await
+            .expect("start app");
+        let entity = app.entity::<BillingAccount, _>("acct-bad-claim");
+        let scope = entity.reminder_scope();
+        let reminders = app.reminders_for::<BillingAccount, _>();
+
+        entity
+            .handle_with_reminders(Arm(1), &[once_draft(b"once", 1_000, b"body")])
+            .await
+            .expect("schedule");
+
+        let once_key = OwnedReminderKey::new(scope.clone(), b"once".as_slice());
+        let horizon = OwnedReminderHorizon::new(scope.clone(), cmd_gen(1), None).expect("horizon");
+        let authority = ReminderAuthority::new(scope.as_scope(), Some(epoch(1)));
+        let window = horizon.as_window();
+        let once_machine = ReminderScheduleMachine::new(once_key.as_key(), epoch(1));
+
+        // 1. Mismatched First claim with through=5 on persisted Once row -> refused, scope stays healthy!
+        let fake_periodic = ReminderSchedule::Periodic {
+            first: ts(1_000),
+            interval_ms: NonZeroU64::new(100).expect("non-zero"),
+            catch_up: CatchUpPolicy::SkipMissed,
+        };
+        let fake_periodic_head =
+            OwnedReminderHead::scheduled(once_key.clone(), rem_gen(1), fake_periodic)
+                .expect("fake head");
+        let ReminderDecision::Write(bad_through_upd) = once_machine
+            .poll(authority, &fake_periodic_head.as_head(), ts(1_500), &window)
+            .expect("poll fake periodic")
+        else {
+            panic!("expected Write");
+        };
+        let bad_through_prop = ReminderClaimProposal::from_update(bad_through_upd, b"body");
+        let bad_through_res = reminders
+            .commit_claim(&bad_through_prop)
+            .await
+            .expect("commit bad through");
+        assert_eq!(
+            bad_through_res,
+            ReminderCommit::Refused(ReminderRefusal::SupersededWrite)
+        );
+
+        // 2. Mismatched First claim with forged due=9_999 on persisted Once { due: 1_000 } -> refused!
+        let fake_due_head = OwnedReminderHead::scheduled(
+            once_key.clone(),
+            rem_gen(1),
+            ReminderSchedule::Once { due: ts(9_999) },
+        )
+        .expect("fake due head");
+        let ReminderDecision::Write(bad_due_upd) = once_machine
+            .poll(authority, &fake_due_head.as_head(), ts(9_999), &window)
+            .expect("poll fake due")
+        else {
+            panic!("expected Write");
+        };
+        let bad_due_prop = ReminderClaimProposal::from_update(bad_due_upd, b"body");
+        let bad_due_res = reminders
+            .commit_claim(&bad_due_prop)
+            .await
+            .expect("commit bad due");
+        assert_eq!(
+            bad_due_res,
+            ReminderCommit::Refused(ReminderRefusal::SupersededWrite)
+        );
+
+        let still_ok = reminders
+            .load_record(&once_key)
+            .await
+            .expect("scope unbricked");
+        assert!(still_ok.record().is_some());
+        app.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+fn build_forged_consumption(
+    key: &OwnedReminderKey,
+    generation: ReminderGeneration,
+    forged_schedule: ReminderSchedule,
+    claim: &OwnedReminderClaim,
+    horizon: &OwnedReminderHorizon,
+) -> ReminderConsumptionProposal {
+    let scope = key.scope();
+    let authority = ReminderAuthority::new(scope.as_scope(), Some(epoch(1)));
+    let window = horizon.as_window();
+    let forged_head = OwnedReminderHead::restore(
+        key.clone(),
+        generation,
+        forged_schedule,
+        OwnedReminderProgress::Claimed(OwnedReminderClaim::new(
+            ReminderPending::new(
+                claim.pending().sequence(),
+                claim.pending().through(),
+                claim.pending().command_generation(),
+                claim.pending().epoch(),
+            ),
+            claim.original(),
+        )),
+    )
+    .expect("forged claimed head");
+    let machine = ReminderScheduleMachine::new(key.as_key(), epoch(1));
+    let ReminderDecision::Dispatch { delivery, original } = machine
+        .poll(authority, &forged_head.as_head(), ts(3_000), &window)
+        .expect("poll forged claimed")
+    else {
+        panic!("expected Dispatch");
+    };
+    let dkey = delivery.token().deduplication_key();
+    let fence = window
+        .classify_scoped::<()>(&dkey, original, DeduplicationLookup::Missing(dkey))
+        .expect("fence");
+    ReminderConsumptionProposal::from_consumption(
+        machine
+            .consume(
+                authority,
+                ReminderLookup::Loaded(forged_head.as_head()),
+                &delivery,
+                &fence,
+            )
+            .expect("forged consumption"),
+    )
+}
+
+#[tokio::test]
+async fn rem06_defect_inversion_schedule_mismatched_consumption_refused_without_bricking() {
+    within(async {
+        let app = App::new()
+            .store(InMemoryStore::new())
+            .actor(BillingAccount)
+            .start()
+            .await
+            .expect("start app");
+        let entity = app.entity::<BillingAccount, _>("acct-bad-cons");
+        let scope = entity.reminder_scope();
+        let reminders = app.reminders_for::<BillingAccount, _>();
+
+        entity
+            .handle_with_reminders(
+                Arm(1),
+                &[
+                    once_draft(b"once", 1_000, b"body"),
+                    periodic_draft(
+                        b"bounded",
+                        1_000,
+                        1_000,
+                        CatchUpPolicy::BoundedReplay {
+                            max_ticks: NonZeroUsize::new(3).expect("non-zero"),
+                        },
+                        b"tick",
+                    ),
+                ],
+            )
+            .await
+            .expect("schedule");
+
+        let capture = Arc::new(CaptureOnlyDelivery::new());
+        let dispatcher =
+            ReminderDispatcher::standard(Arc::new(reminders.clone()), Arc::clone(&capture));
+        let claim_rep = dispatcher
+            .drain_scope(&scope, epoch(1), ts(3_000))
+            .await
+            .expect("claim both");
+        assert_eq!(claim_rep.claimed, 2);
+
+        let horizon = OwnedReminderHorizon::new(scope.clone(), cmd_gen(1), None).expect("horizon");
+        let once_key = OwnedReminderKey::new(scope.clone(), b"once".as_slice());
+        let once_claimed = reminders
+            .load_record(&once_key)
+            .await
+            .expect("once readable")
+            .into_record()
+            .expect("once record");
+        let OwnedReminderProgress::Claimed(once_claim) = once_claimed.head().progress() else {
+            panic!("expected claimed once");
+        };
+        let skip_sched = ReminderSchedule::Periodic {
+            first: ts(1_000),
+            interval_ms: NonZeroU64::new(1_000).expect("non-zero"),
+            catch_up: CatchUpPolicy::SkipMissed,
+        };
+        let bad_once_cons =
+            build_forged_consumption(&once_key, rem_gen(1), skip_sched, once_claim, &horizon);
+        let bad_once_res = reminders
+            .commit_consumption(&bad_once_cons)
+            .await
+            .expect("bad once consumption refused");
+        assert_eq!(
+            bad_once_res,
+            ReminderCommit::Refused(ReminderRefusal::SupersededWrite)
+        );
+
+        let bounded_key = OwnedReminderKey::new(scope, b"bounded".as_slice());
+        let bounded_claimed = reminders
+            .load_record(&bounded_key)
+            .await
+            .expect("bounded readable")
+            .into_record()
+            .expect("bounded record");
+        let OwnedReminderProgress::Claimed(b_claim) = bounded_claimed.head().progress() else {
+            panic!("expected claimed bounded");
+        };
+        let bad_skip_cons =
+            build_forged_consumption(&bounded_key, rem_gen(2), skip_sched, b_claim, &horizon);
+        let bad_skip_res = reminders
+            .commit_consumption(&bad_skip_cons)
+            .await
+            .expect("bad skip consumption refused");
+        assert_eq!(
+            bad_skip_res,
+            ReminderCommit::Refused(ReminderRefusal::SupersededWrite)
+        );
+
+        let final_check = reminders
+            .load_record(&bounded_key)
+            .await
+            .expect("scope unbricked");
+        assert!(final_check.record().is_some());
         app.shutdown().await.expect("shutdown");
     })
     .await;

@@ -133,7 +133,9 @@ where
     /// call came from [`EntityRef::handle`], or the canonical payload passed
     /// to [`EntityRef::handle_with_id`]. When the call came from
     /// [`EntityRef::handle_with_outbox`] or [`EntityRef::handle_with_id_and_outbox`],
-    /// resolve with [`EntityRef::recover_with_outbox`].
+    /// resolve with [`EntityRef::recover_with_outbox`]. When the call came from
+    /// [`EntityRef::handle_with_reminders`] or [`EntityRef::handle_with_id_and_reminders`],
+    /// resolve with [`EntityRef::recover_with_reminders`].
     #[error("command `{command:?}` may or may not have committed")]
     Uncertain {
         /// The identity under which the write was submitted.

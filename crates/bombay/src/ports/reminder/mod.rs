@@ -18,15 +18,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::domain::durable::DeduplicationLookup;
 pub use crate::domain::durable::{
-    CatchUpPolicy, CommandGeneration, CommandId, DeduplicationWindow, EpochMismatch, HorizonError,
-    HostingEpoch, IneligibleCommandGeneration, InvalidReminder, InvalidReminderGeneration,
-    PersistentTimestamp, ReminderAuthority, ReminderClaim, ReminderClaimWrite, ReminderConsumption,
-    ReminderConsumptionToken, ReminderCursor, ReminderDecision, ReminderDelivery,
-    ReminderGeneration, ReminderHead, ReminderKey, ReminderLookup, ReminderMutation,
-    ReminderPending, ReminderProgress, ReminderReceipt, ReminderRefusal, ReminderSchedule,
-    ReminderScheduleMachine, ReminderStop, ReminderUpdate, ReplayLimitOutOfRange, StreamScope,
+    CatchUpPolicy, CommandGeneration, CommandId, DeduplicationLookup, DeduplicationWindow,
+    EpochMismatch, HorizonError, HostingEpoch, IneligibleCommandGeneration, InvalidReminder,
+    InvalidReminderGeneration, PersistentTimestamp, ReminderAuthority, ReminderClaim,
+    ReminderClaimWrite, ReminderConsumption, ReminderConsumptionToken, ReminderCursor,
+    ReminderDecision, ReminderDelivery, ReminderGeneration, ReminderHead, ReminderKey,
+    ReminderLookup, ReminderMutation, ReminderPending, ReminderProgress, ReminderReceipt,
+    ReminderRefusal, ReminderSchedule, ReminderScheduleMachine, ReminderStop, ReminderUpdate,
+    ReplayLimitOutOfRange, StreamScope,
 };
 pub use crate::ports::outbox::OwnedStreamScope;
 pub use codec::{

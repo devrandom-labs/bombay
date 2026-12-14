@@ -103,39 +103,6 @@ where
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
 {
-    async fn verify_resident_writer(
-        &self,
-        stream: &StreamKey,
-        writer: &mut Writer<A, Codec>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
-        let store = self.family.store.raw();
-        let read = match ledger::read_policy(store, stream, None).await {
-            Ok(read) => read,
-            Err(cause) => return Run::Done(Resolution::Read(cause)),
-        };
-        let window = match Window::read(stream.as_bytes(), read.policy) {
-            Ok(window) => window,
-            Err(cause) => {
-                return Run::Done(Resolution::Policy {
-                    cause,
-                    observed: None,
-                });
-            }
-        };
-        if let Err(run) = Self::check_writer(writer, read.epoch.map(HostingEpoch::new), read.head) {
-            return run;
-        }
-        if let Err(result) =
-            Self::check_revision_policy(&mut writer.revision, Some(window.revision))
-        {
-            return Run::Done(result);
-        }
-        if let Err(run) = self.admit(&mut writer.claim).await {
-            return run;
-        }
-        Run::Done(Resolution::Activated(writer.claim.epoch()))
-    }
-
     async fn activate_cold_writer(
         &self,
         id: &EntityId<IdOf<A>>,
@@ -202,6 +169,13 @@ where
             Ok(read) => read,
             Err(cause) => return Run::Done(Resolution::Read(cause)),
         };
+        if let Err(run) = Self::check_writer(
+            active_writer,
+            post_read.epoch.map(HostingEpoch::new),
+            post_read.head,
+        ) {
+            return run;
+        }
         let post_window = match Window::read(stream.as_bytes(), post_read.policy) {
             Ok(window) => window,
             Err(cause) => {
@@ -211,13 +185,6 @@ where
                 });
             }
         };
-        if let Err(run) = Self::check_writer(
-            active_writer,
-            post_read.epoch.map(HostingEpoch::new),
-            post_read.head,
-        ) {
-            return run;
-        }
         if let Err(result) =
             Self::check_revision_policy(&mut active_writer.revision, Some(post_window.revision))
         {
@@ -243,8 +210,9 @@ where
 
     /// Acquire or verify this activation's active writer claim and hydrated root (`REM-03`, `REM-06`).
     ///
-    /// When `session.writer` is already active, checks `read_policy`, `Window::read`, `check_writer`,
-    /// `check_revision_policy`, and `admit`, returning the held epoch without bumping it.
+    /// When `session.writer` is already active, checks `read_policy`, `check_writer`, `Window::read`,
+    /// `check_revision_policy`, `admit`, and `load` (fast-pathing `Cache::Ready` with zero replay
+    /// and zero epoch bump, while re-hydrating `Cache::Reload` and preserving `Cache::Quarantined`).
     pub(in crate::durable) async fn activate(
         &self,
         session: &mut Session<A, Codec>,
@@ -256,7 +224,9 @@ where
             Err(cause) => return Run::Done(Resolution::Authority(cause)),
         };
         if let Some(active) = writer {
-            return self.verify_resident_writer(stream, active).await;
+            return self
+                .hydrate_activated_writer(id, stream, active, progress)
+                .await;
         }
         self.activate_cold_writer(id, stream, writer, selected.as_ref(), progress)
             .await
@@ -341,7 +311,8 @@ where
             Ok(point) => point,
             Err(result) => return Run::Done(result),
         };
-        if point.policy.is_none()
+        if writer.is_none()
+            && point.policy.is_none()
             && point.epoch.is_none()
             && point.head.is_none()
             && matches!(point.lookup, CommandLookup::Missing)

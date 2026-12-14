@@ -21,12 +21,13 @@ use mnesis_store::{AppendError, PersistedEnvelope, Store, StreamKey};
 use parking_lot::Mutex;
 
 use crate::ports::reminder::{
-    ActionableReminders, HostingEpoch, OwnedReminderClaim, OwnedReminderClaimWrite,
-    OwnedReminderHead, OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress,
-    OwnedReminderToken, OwnedStreamScope, PersistentTimestamp, ReminderClaimProposal,
-    ReminderCommit, ReminderConsumptionProposal, ReminderCursor, ReminderGeneration, ReminderPort,
-    ReminderRecord, ReminderRefusal, ReminderSchedule, ReminderSnapshot,
-    canonical_reminder_command_bytes,
+    ActionableReminders, DeduplicationWindow, HostingEpoch, OwnedReminderClaim,
+    OwnedReminderClaimWrite, OwnedReminderHead, OwnedReminderHorizon, OwnedReminderKey,
+    OwnedReminderProgress, OwnedReminderToken, OwnedStreamScope, PersistentTimestamp,
+    ReminderAuthority, ReminderClaimProposal, ReminderClaimWrite, ReminderCommit,
+    ReminderConsumptionProposal, ReminderCursor, ReminderDecision, ReminderGeneration,
+    ReminderPending, ReminderPort, ReminderRecord, ReminderRefusal, ReminderSchedule,
+    ReminderScheduleMachine, ReminderSnapshot, canonical_reminder_command_bytes,
 };
 
 use super::command::record;
@@ -944,6 +945,131 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
         Ok(ReminderRecord::new(head, payload))
     }
 
+    /// Validate a `First` claim proposal's `(sequence, through, due)` against `row.schedule`
+    /// using Layer 2a `ReminderScheduleMachine::poll` (zero duplicated schedule math).
+    fn validate_first_claim_against_schedule(
+        key: &OwnedReminderKey,
+        effective_head: &OwnedReminderHead,
+        pending: ReminderPending,
+        due: PersistentTimestamp,
+    ) -> Result<PersistentTimestamp, ReminderRefusal> {
+        let scope = key.scope().as_scope();
+        let authority = ReminderAuthority::new(scope, Some(pending.epoch()));
+        let Ok(window) = DeduplicationWindow::new(scope, pending.command_generation(), None) else {
+            return Err(ReminderRefusal::SupersededWrite);
+        };
+        let machine = ReminderScheduleMachine::new(key.as_key(), pending.epoch());
+        // Derive `deadline(pending.through())` strictly through Layer 2a `poll` on a validated
+        // synthetic single-tick claim at `through`.
+        let through_claim = OwnedReminderClaim::new(
+            ReminderPending::new(
+                pending.through(),
+                pending.through(),
+                pending.command_generation(),
+                pending.epoch(),
+            ),
+            &[][..],
+        );
+        let Ok(through_probe) = OwnedReminderHead::restore(
+            key.clone(),
+            effective_head.generation(),
+            effective_head.schedule(),
+            OwnedReminderProgress::Claimed(through_claim),
+        ) else {
+            return Err(ReminderRefusal::SupersededWrite);
+        };
+        let Ok(ReminderDecision::Dispatch { delivery, .. }) = machine.poll(
+            authority,
+            &through_probe.as_head(),
+            PersistentTimestamp::from_unix_millis(0),
+            &window,
+        ) else {
+            return Err(ReminderRefusal::SupersededWrite);
+        };
+        let through_due = delivery.due();
+        let Ok(ReminderDecision::Write(update)) =
+            machine.poll(authority, &effective_head.as_head(), through_due, &window)
+        else {
+            return Err(ReminderRefusal::SupersededWrite);
+        };
+        match update.next() {
+            ReminderClaimWrite::First {
+                pending: expected_pending,
+                due: expected_due,
+            } if expected_pending == pending && expected_due == due => Ok(expected_due),
+            _ => Err(ReminderRefusal::SupersededWrite),
+        }
+    }
+
+    async fn validate_claim_proposal(
+        &self,
+        stream: &StreamKey,
+        proposal: &ReminderClaimProposal,
+        state: &DecodedPolicyState,
+        synced_row: Option<&CachedRow>,
+    ) -> Result<Result<(), ReminderRefusal>, MnesisRemindersError<Backend::Error>> {
+        let key = proposal.key();
+        let scope = key.scope();
+        let horizon = state
+            .horizon
+            .as_ref()
+            .expect("validate_transition ensures non-pristine horizon");
+        let effective_head = synced_row
+            .map(|row| row.effective_head(key.clone()))
+            .transpose()
+            .map_err(MnesisRemindersError::Malformed)?;
+        if let Err(refusal) = proposal.check(
+            scope,
+            state.authority_epoch,
+            effective_head.as_ref(),
+            horizon,
+        ) {
+            return Ok(Err(refusal));
+        }
+        let row = synced_row.expect("ReminderClaimProposal::check rejects Absent rows");
+        let effective_head =
+            effective_head.expect("ReminderClaimProposal::check rejects Absent rows");
+        let next_progress = ReminderTransition::Claim(proposal).next_progress();
+        if OwnedReminderHead::restore(
+            key.clone(),
+            proposal.generation(),
+            row.schedule,
+            next_progress,
+        )
+        .is_err()
+        {
+            return Ok(Err(ReminderRefusal::SupersededWrite));
+        }
+        if let OwnedReminderClaimWrite::First {
+            pending,
+            due,
+            original,
+        } = proposal.next()
+        {
+            let expected_due = match Self::validate_first_claim_against_schedule(
+                key,
+                &effective_head,
+                *pending,
+                *due,
+            ) {
+                Ok(expected_due) => expected_due,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let stored_payload = self.resolve_payload(scope, stream, key, row).await?;
+            let expected_original = canonical_reminder_command_bytes(
+                key,
+                proposal.generation(),
+                pending.sequence(),
+                expected_due,
+                &stored_payload,
+            );
+            if original.as_ref() != expected_original.as_slice() {
+                return Ok(Err(ReminderRefusal::ConflictingCommandBytes));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     async fn validate_transition(
         &self,
         stream: &StreamKey,
@@ -954,7 +1080,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
         let scope = transition.scope();
         let key = transition.key();
         let state = Self::decode_policy_state(scope, stream, read)?;
-        let (Some(horizon), Some(policy_revision)) = (state.horizon, state.policy_revision) else {
+        let Some(policy_revision) = state.policy_revision else {
             let mismatch = transition
                 .epoch()
                 .check(None)
@@ -967,7 +1093,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
                 scope_cache.rows.get(key).cloned()
             })
             .await?;
-        let mut synced_row = match cached_row {
+        let synced_row = match cached_row {
             Some(mut row) => {
                 self.sync_row_slots(scope, stream, key, &mut row).await?;
                 Some(row)
@@ -977,39 +1103,11 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
 
         match transition {
             ReminderTransition::Claim(proposal) => {
-                let effective_head = synced_row
-                    .as_ref()
-                    .map(|row| row.effective_head(key.clone()))
-                    .transpose()
-                    .map_err(MnesisRemindersError::Malformed)?;
-                if let Err(refusal) = proposal.check(
-                    scope,
-                    state.authority_epoch,
-                    effective_head.as_ref(),
-                    &horizon,
-                ) {
-                    return Ok(Err(refusal));
-                }
-                let row = synced_row
-                    .as_mut()
-                    .expect("ReminderClaimProposal::check rejects Absent rows");
-                if let OwnedReminderClaimWrite::First {
-                    pending,
-                    due,
-                    original,
-                } = proposal.next()
+                if let Err(refusal) = self
+                    .validate_claim_proposal(stream, proposal, &state, synced_row.as_ref())
+                    .await?
                 {
-                    let stored_payload = self.resolve_payload(scope, stream, key, row).await?;
-                    let expected_original = canonical_reminder_command_bytes(
-                        key,
-                        proposal.generation(),
-                        pending.sequence(),
-                        *due,
-                        &stored_payload,
-                    );
-                    if original.as_ref() != expected_original.as_slice() {
-                        return Ok(Err(ReminderRefusal::ConflictingCommandBytes));
-                    }
+                    return Ok(Err(refusal));
                 }
             }
             ReminderTransition::Consumption(proposal) => {
@@ -1022,6 +1120,11 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
                     proposal.check(scope, state.authority_epoch, raw_head.as_ref())
                 {
                     return Ok(Err(refusal));
+                }
+                let raw_head =
+                    raw_head.expect("ReminderConsumptionProposal::check rejects Absent rows");
+                if raw_head.cursor_after_recorded_claim() != Some(proposal.next()) {
+                    return Ok(Err(ReminderRefusal::SupersededWrite));
                 }
             }
         }
@@ -1060,6 +1163,28 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
             }));
         }
         SlotStep::RetryFresh
+    }
+
+    fn classify_stale_policy(
+        prepared: &PreparedSlotWrite,
+        stale_read: PolicyRead<Backend::AllPosition>,
+    ) -> SlotStep<Backend::AllPosition, Backend::Error> {
+        let current_policy = stale_read.policy.as_ref().map(|policy| policy.revision);
+        let advanced =
+            current_policy.is_some_and(|current| current.get() > prepared.policy_revision.get());
+        if !advanced {
+            return SlotStep::Done(Err(MnesisRemindersError::Malformed(format!(
+                "store reported StalePolicy without advancing revision (expected {:?}, current {:?})",
+                prepared.policy_revision, current_policy
+            ))));
+        }
+        if stale_read.head < prepared.expected_head {
+            return SlotStep::Done(Err(MnesisRemindersError::HeadRegressed {
+                expected: prepared.expected_head,
+                actual: stale_read.head,
+            }));
+        }
+        SlotStep::RetryWithRead(stale_read)
     }
 
     async fn execute_slot_write(
@@ -1138,16 +1263,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
                 }
             }
             Ok(GuardedCommit::StalePolicy(stale_read)) => {
-                let current_policy = stale_read.policy.as_ref().map(|policy| policy.revision);
-                let advanced = current_policy
-                    .is_some_and(|current| current.get() > prepared.policy_revision.get());
-                if !advanced {
-                    return SlotStep::Done(Err(MnesisRemindersError::Malformed(format!(
-                        "store reported StalePolicy without advancing revision (expected {:?}, current {:?})",
-                        prepared.policy_revision, current_policy
-                    ))));
-                }
-                SlotStep::RetryWithRead(stale_read)
+                Self::classify_stale_policy(&prepared, stale_read)
             }
             Err(AppendError::Conflict {
                 stream_id,
@@ -1174,6 +1290,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
             ));
         };
         let mut previous_head: Option<Version> = None;
+        let mut previous_policy_revision: Option<PolicyRevision> = None;
         let mut pending_read: Option<PolicyRead<Backend::AllPosition>> = None;
 
         for _ in 0..MAX_CONTENTION_RETRIES {
@@ -1192,7 +1309,21 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
                     actual: read.head,
                 });
             }
+            let current_policy_revision = read.policy.as_ref().map(|policy| policy.revision);
+            if let (Some(prev), Some(curr)) = (previous_policy_revision, current_policy_revision)
+                && curr.get() < prev.get()
+            {
+                return Err(MnesisRemindersError::Malformed(format!(
+                    "command policy revision regressed from {prev:?} to {curr:?}"
+                )));
+            }
+            if previous_policy_revision.is_some() && current_policy_revision.is_none() {
+                return Err(MnesisRemindersError::Malformed(format!(
+                    "command policy disappeared after revision {previous_policy_revision:?}"
+                )));
+            }
             previous_head = read.head;
+            previous_policy_revision = current_policy_revision;
 
             let prepared = match self.validate_transition(&stream, &transition, read).await? {
                 Ok(prepared) => prepared,

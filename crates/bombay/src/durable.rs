@@ -309,6 +309,14 @@ impl CommandOffer {
         matches!(self.identity, CommandIdentity::ReminderDelivery(_))
     }
 
+    pub(crate) fn retention_generation(&self) -> Option<CommandGeneration> {
+        match &self.identity {
+            CommandIdentity::Ordinary { id, .. } => Some(id.get().generation()),
+            CommandIdentity::ReminderDelivery(token) => Some(token.command_generation()),
+            CommandIdentity::OutboxDelivery(_) => None,
+        }
+    }
+
     pub(crate) const fn has_outbox_drafts(&self) -> bool {
         matches!(
             self.identity,
