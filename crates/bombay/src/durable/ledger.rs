@@ -15,24 +15,30 @@ use crate::domain::durable::{Horizon, HorizonError};
 
 use super::command::PreparedWrite;
 use super::outbox::{outbox_delivery_command_id, outbox_delivery_command_key};
+use super::reminder::{reminder_delivery_command_id, reminder_delivery_command_key};
 use super::{
-    CommandGeneration, CommandId, CommandIdentity, CommandOffer, HostingEpoch, OrdinaryCommandId,
+    CommandAttachment, CommandGeneration, CommandId, CommandIdentity, CommandOffer, HostingEpoch,
+    OrdinaryCommandId,
 };
 
 const POLICY_FORMAT: u8 = 1;
 const POLICY_SIZE: usize = 17;
 const ORDINARY_COMMAND_DOMAIN: &[u8] = b"bombay/durable/command/v1\0";
 const COMMAND_WITH_OUTBOX_DOMAIN: &[u8] = b"bombay/durable/command-with-outbox/v1\0";
+const COMMAND_WITH_REMINDERS_DOMAIN: &[u8] = b"bombay/durable/command-with-reminders/v1\0";
 
 pub(crate) fn key(stream: &StreamKey, offer: &CommandOffer) -> CommandKey {
     match offer.identity() {
-        CommandIdentity::Ordinary(ordinary) => {
+        CommandIdentity::Ordinary {
+            id: ordinary,
+            attachment,
+        } => {
             let id = command_id(*ordinary);
             let bytes = stream.as_bytes();
-            let domain = if offer.has_outbox_drafts() {
-                COMMAND_WITH_OUTBOX_DOMAIN
-            } else {
-                ORDINARY_COMMAND_DOMAIN
+            let domain = match attachment {
+                CommandAttachment::None => ORDINARY_COMMAND_DOMAIN,
+                CommandAttachment::Outbox(_) => COMMAND_WITH_OUTBOX_DOMAIN,
+                CommandAttachment::Reminders(_) => COMMAND_WITH_REMINDERS_DOMAIN,
             };
             let mut digest = Sha256::new();
             digest.update(domain);
@@ -48,13 +54,17 @@ pub(crate) fn key(stream: &StreamKey, offer: &CommandOffer) -> CommandKey {
         CommandIdentity::OutboxDelivery(token) => {
             outbox_delivery_command_key(stream, token, offer.delivery_payload())
         }
+        CommandIdentity::ReminderDelivery(token) => {
+            reminder_delivery_command_key(stream, token, offer.original())
+        }
     }
 }
 
 fn identity_bytes(identity: &CommandIdentity) -> [u8; 32] {
     match identity {
-        CommandIdentity::Ordinary(ordinary) => command_id(*ordinary),
+        CommandIdentity::Ordinary { id: ordinary, .. } => command_id(*ordinary),
         CommandIdentity::OutboxDelivery(token) => outbox_delivery_command_id(token),
+        CommandIdentity::ReminderDelivery(token) => reminder_delivery_command_id(token),
     }
 }
 
@@ -111,13 +121,16 @@ pub enum IssueError<StoreError> {
     Reserved(super::ReservedReminderCommand),
 }
 
-pub(super) struct Window<'scope> {
-    pub(super) current: Horizon<&'scope [u8]>,
-    pub(super) revision: PolicyRevision,
+pub(in crate::durable) struct Window<'scope> {
+    pub(in crate::durable) current: Horizon<&'scope [u8]>,
+    pub(in crate::durable) revision: PolicyRevision,
 }
 
 impl<'scope> Window<'scope> {
-    pub(super) fn read(scope: &'scope [u8], policy: Option<Policy>) -> Result<Self, PolicyError> {
+    pub(in crate::durable) fn read(
+        scope: &'scope [u8],
+        policy: Option<Policy>,
+    ) -> Result<Self, PolicyError> {
         let Policy { revision, value } = policy.ok_or(PolicyError::Missing)?;
         let Some((&POLICY_FORMAT, encoded)) = value.as_slice().split_first() else {
             return Err(PolicyError::Malformed(PolicyValueEvidence(value)));

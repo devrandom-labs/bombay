@@ -17,6 +17,9 @@ use crate::entity::{
 use crate::interface::{ExternalActorError, call_target};
 use crate::local::reply::{ApplicationCallRefusal, CallError};
 use crate::ports::outbox::{OutboxDraft, OwnedDeliveryToken, OwnedStreamScope};
+use crate::ports::reminder::{
+    OwnedReminderToken, ReminderDispatch, ReminderDraft, ReminderRefusal,
+};
 
 use super::mnesis_port::{IdOf, Mnesis, ResolutionOf};
 use super::placement::Assignments;
@@ -63,6 +66,7 @@ pub struct OutboxDelivery<'a> {
 enum SubmittedIdentity {
     Ordinary(OrdinaryCommandId),
     OutboxDelivery(Box<OwnedDeliveryToken>),
+    ReminderDelivery(Box<OwnedReminderToken>),
 }
 
 /// The result of a command carrying a caller-chosen identity.
@@ -129,7 +133,9 @@ where
     /// call came from [`EntityRef::handle`], or the canonical payload passed
     /// to [`EntityRef::handle_with_id`]. When the call came from
     /// [`EntityRef::handle_with_outbox`] or [`EntityRef::handle_with_id_and_outbox`],
-    /// resolve with [`EntityRef::recover_with_outbox`].
+    /// resolve with [`EntityRef::recover_with_outbox`]. When the call came from
+    /// [`EntityRef::handle_with_reminders`] or [`EntityRef::handle_with_id_and_reminders`],
+    /// resolve with [`EntityRef::recover_with_reminders`].
     #[error("command `{command:?}` may or may not have committed")]
     Uncertain {
         /// The identity under which the write was submitted.
@@ -144,6 +150,27 @@ where
     UncertainDelivery {
         /// The delivery token under which the recipient write was submitted.
         token: Box<OwnedDeliveryToken>,
+        /// Why the outcome could not be observed.
+        cause: Uncertainty<Backend::Error>,
+    },
+    /// A claimed reminder arrived on a cold or passivated Entity whose stream still holds `observed`.
+    ///
+    /// Call [`EntityRef::activate`] to rehydrate the Entity and adopt/deliver at the active epoch.
+    #[error("entity writer is not active (stream holds epoch {observed:?})")]
+    WriterNotActive {
+        /// The hosting epoch currently held on the stream.
+        observed: HostingEpoch,
+    },
+    /// A reminder delivery or recovery was refused by Layer 2a authority, claim, or scope checks.
+    #[error("reminder delivery refused: {0:?}")]
+    ReminderRefused(ReminderRefusal),
+    /// A claimed reminder delivery write was submitted and its outcome is unknown.
+    ///
+    /// Resolve with [`EntityRef::recover_reminder_delivery`].
+    #[error("reminder delivery `{token:?}` may or may not have committed")]
+    UncertainReminder {
+        /// The reminder occurrence token under which the delivery write was submitted.
+        token: Box<OwnedReminderToken>,
         /// Why the outcome could not be observed.
         cause: Uncertainty<Backend::Error>,
     },
@@ -195,6 +222,19 @@ where
                 .field("token", token)
                 .field("cause", cause)
                 .finish(),
+            Self::WriterNotActive { observed } => formatter
+                .debug_struct("WriterNotActive")
+                .field("observed", observed)
+                .finish(),
+            Self::ReminderRefused(refusal) => formatter
+                .debug_tuple("ReminderRefused")
+                .field(refusal)
+                .finish(),
+            Self::UncertainReminder { token, cause } => formatter
+                .debug_struct("UncertainReminder")
+                .field("token", token)
+                .field("cause", cause)
+                .finish(),
             Self::ReceiptMismatch { accepted, mismatch } => formatter
                 .debug_struct("ReceiptMismatch")
                 .field("accepted", &accepted.kind())
@@ -211,6 +251,10 @@ where
                     Resolution::Rejected(_) => "Rejected",
                     Resolution::Current(_) => "Current",
                     Resolution::HostingEpoch(_) => "HostingEpoch",
+                    Resolution::Activated(_) => "Activated",
+                    Resolution::WriterNotActive { .. } => "WriterNotActive",
+                    Resolution::ReminderRefused(_) => "ReminderRefused",
+                    Resolution::ReminderStore(_) => "ReminderStore",
                     Resolution::Recovered(_) => "Recovered",
                     Resolution::Missing => "Missing",
                     Resolution::Advance(_) => "Advance",
@@ -496,6 +540,211 @@ where
         self.port.outbox_scope(&self.id)
     }
 
+    /// Run one command and atomically persist `drafts` as durable reminder mutations on the same
+    /// stream commit (`REM-02`).
+    ///
+    /// Passing an empty `drafts` slice behaves identically to [`handle`](Self::handle).
+    /// `drafts` is borrowed so the caller retains it intact for
+    /// [`recover_with_reminders`](Self::recover_with_reminders) if the commit returns
+    /// [`EntityError::Uncertain`].
+    ///
+    /// # Errors
+    /// As [`handle`](Self::handle), plus [`PrepareError::ReminderRequiresEvents`](super::PrepareError::ReminderRequiresEvents)
+    /// if the aggregate accepts a `NoOp` while `drafts` is non-empty.
+    pub async fn handle_with_reminders<Cmd, const EXTRA: usize>(
+        &self,
+        command: Cmd,
+        drafts: &[ReminderDraft],
+    ) -> Result<Decision<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    where
+        A: Handle<Cmd, EXTRA>,
+        Cmd: Send + 'static,
+    {
+        let id = self.issue_command_id().await?;
+        match self
+            .handle_with_id_and_reminders::<Cmd, EXTRA>(id, &[], command, drafts)
+            .await?
+        {
+            Handled::Decided(decision) => Ok(decision),
+            Handled::Recorded(recorded) => Err(EntityError::Duplicate(recorded)),
+        }
+    }
+
+    /// Run one command under a caller-chosen identity and atomically persist `drafts` as
+    /// durable reminder mutations (`REM-02`).
+    ///
+    /// When `drafts` is empty, this produces the exact same receipt and fingerprint as
+    /// [`handle_with_id`](Self::handle_with_id). When `drafts` is non-empty, the command
+    /// identity is domain-separated over `(payload, drafts)` so retrying with altered
+    /// `drafts` is refused as `ConflictingPayload`.
+    ///
+    /// # Errors
+    /// As [`handle_with_reminders`](Self::handle_with_reminders).
+    pub async fn handle_with_id_and_reminders<Cmd, const EXTRA: usize>(
+        &self,
+        command_id: OrdinaryCommandId,
+        payload: &[u8],
+        command: Cmd,
+        drafts: &[ReminderDraft],
+    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    where
+        A: Handle<Cmd, EXTRA>,
+        Cmd: Send + 'static,
+    {
+        let offer = CommandOffer::with_reminders(command_id, payload, drafts);
+        let request = DurableRequest::Execute {
+            offer,
+            command: Box::new(Typed::<Cmd, EXTRA>(command)),
+        };
+        let submitted = SubmittedIdentity::Ordinary(command_id);
+        match self.request(request, Some(submitted)).await? {
+            Resolution::Committed {
+                answer,
+                receipt_check: Ok(()),
+            } => Ok(Handled::Decided(answer.accepted.into_decision())),
+            Resolution::Committed {
+                answer,
+                receipt_check: Err(mismatch),
+            } => Err(EntityError::ReceiptMismatch {
+                accepted: answer.accepted,
+                mismatch,
+            }),
+            Resolution::Rejected(rejection) => Ok(Handled::Decided(Decision::Rejected(rejection))),
+            Resolution::Recovered(answer) => Ok(Handled::Recorded(Recorded {
+                accepted: answer.accepted,
+                version: answer.receipt.version,
+            })),
+            other => Err(Self::stopped(
+                other,
+                Some(SubmittedIdentity::Ordinary(command_id)),
+            )),
+        }
+    }
+
+    /// Read back the recorded answer of an earlier command submitted with reminder `drafts`,
+    /// without running it (`REM-02`).
+    ///
+    /// # Errors
+    /// Returns the exact refusal or store evidence.
+    pub async fn recover_with_reminders(
+        &self,
+        command_id: OrdinaryCommandId,
+        payload: &[u8],
+        drafts: &[ReminderDraft],
+    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
+        let offer = CommandOffer::with_reminders(command_id, payload, drafts);
+        match self.request(DurableRequest::Recover(offer), None).await? {
+            Resolution::Recovered(answer) => Ok(Some(Recorded {
+                accepted: answer.accepted,
+                version: answer.receipt.version,
+            })),
+            Resolution::Missing => Ok(None),
+            other => Err(Self::stopped(other, None)),
+        }
+    }
+
+    /// Ensure this Entity holds an active writer claim and hydrated aggregate root, returning its
+    /// authoritative [`HostingEpoch`] (`REM-03`, `REM-06`).
+    ///
+    /// When the Entity already holds an active writer, verifies its policy, epoch, and lease
+    /// without bumping the epoch. When cold or passivated, opens the initial window if pristine,
+    /// acquires the writer claim, and hydrates the aggregate root.
+    ///
+    /// # Errors
+    /// Returns the exact authority, policy, or replay refusal.
+    pub async fn activate(&self) -> Result<HostingEpoch, Failed<Backend, A, Codec, Authority>> {
+        match self.request(DurableRequest::Activate, None).await? {
+            Resolution::Activated(epoch) => Ok(epoch),
+            other => Err(Self::stopped(other, None)),
+        }
+    }
+
+    /// Execute a claimed reminder occurrence inside this Entity's single-writer actor with strict
+    /// 1:1 `Writer` <-> `HostingEpoch` fencing, idempotent receipt deduplication, and pre-execution
+    /// active-claim verification (`REM-05`, `REM-06`).
+    ///
+    /// # Errors
+    /// Returns [`EntityError::ReminderRefused`] on scope/epoch/cancel/reschedule refusals,
+    /// [`EntityError::WriterNotActive`] if the Entity is cold/passivated while holding the
+    /// dispatch's epoch (wake with [`activate`](Self::activate)), [`EntityError::UncertainReminder`]
+    /// if the write was submitted and its outcome is unknown, or the exact store refusal.
+    pub async fn deliver_reminder<Cmd, const EXTRA: usize>(
+        &self,
+        dispatch: &ReminderDispatch,
+        command: Cmd,
+    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    where
+        A: Handle<Cmd, EXTRA>,
+        Cmd: Send + 'static,
+    {
+        if dispatch.scope() != &self.port.outbox_scope(&self.id) {
+            return Err(EntityError::ReminderRefused(
+                ReminderRefusal::WrongAuthorityScope,
+            ));
+        }
+        let token = dispatch.token().clone();
+        let request = DurableRequest::DeliverReminder {
+            dispatch: Box::new(dispatch.clone()),
+            command: Box::new(Typed::<Cmd, EXTRA>(command)),
+        };
+        let submitted = SubmittedIdentity::ReminderDelivery(Box::new(token.clone()));
+        match self.request(request, Some(submitted)).await? {
+            Resolution::Committed {
+                answer,
+                receipt_check: Ok(()),
+            } => Ok(Handled::Decided(answer.accepted.into_decision())),
+            Resolution::Committed {
+                answer,
+                receipt_check: Err(mismatch),
+            } => Err(EntityError::ReceiptMismatch {
+                accepted: answer.accepted,
+                mismatch,
+            }),
+            Resolution::Rejected(rejection) => Ok(Handled::Decided(Decision::Rejected(rejection))),
+            Resolution::Recovered(answer) => Ok(Handled::Recorded(Recorded {
+                accepted: answer.accepted,
+                version: answer.receipt.version,
+            })),
+            other => Err(Self::stopped(
+                other,
+                Some(SubmittedIdentity::ReminderDelivery(Box::new(token))),
+            )),
+        }
+    }
+
+    /// Read back the recorded answer of an earlier reminder delivery without running it (`REM-05`).
+    ///
+    /// Never mutates a pristine stream.
+    ///
+    /// # Errors
+    /// Returns [`EntityError::ReminderRefused`] on scope mismatch, or the exact store evidence.
+    pub async fn recover_reminder_delivery(
+        &self,
+        token: &OwnedReminderToken,
+        original: &[u8],
+    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
+        if token.key().scope() != &self.port.outbox_scope(&self.id) {
+            return Err(EntityError::ReminderRefused(
+                ReminderRefusal::WrongAuthorityScope,
+            ));
+        }
+        let offer = CommandOffer::reminder_delivery(token.clone(), original);
+        match self.request(DurableRequest::Recover(offer), None).await? {
+            Resolution::Recovered(answer) => Ok(Some(Recorded {
+                accepted: answer.accepted,
+                version: answer.receipt.version,
+            })),
+            Resolution::Missing => Ok(None),
+            other => Err(Self::stopped(other, None)),
+        }
+    }
+
+    /// Derive the exact [`OwnedStreamScope`] matching this Entity's native `StreamKey`
+    /// for use with [`MnesisReminders`](super::MnesisReminders) and `ReminderDispatcher`.
+    pub fn reminder_scope(&self) -> OwnedStreamScope {
+        self.port.outbox_scope(&self.id)
+    }
+
     /// Return the [`HostingEpoch`] currently held by this Entity's active writer, or `None`
     /// if cold or passivated. Never writes and never acquires a new epoch.
     ///
@@ -590,6 +839,16 @@ where
                     cause: Uncertainty::Store(cause),
                 }
             }
+            (Resolution::Uncertain(cause), Some(SubmittedIdentity::ReminderDelivery(token))) => {
+                EntityError::UncertainReminder {
+                    token,
+                    cause: Uncertainty::Store(cause),
+                }
+            }
+            (Resolution::WriterNotActive { observed }, _) => {
+                EntityError::WriterNotActive { observed }
+            }
+            (Resolution::ReminderRefused(refusal), _) => EntityError::ReminderRefused(refusal),
             (Resolution::Advance(cause), _) => EntityError::Advance(cause),
             (other, _) => EntityError::Store(Box::new(other)),
         }
@@ -620,6 +879,12 @@ where
                     token,
                     cause: Uncertainty::Interrupted(cause),
                 },
+                Some(SubmittedIdentity::ReminderDelivery(token)) => {
+                    EntityError::UncertainReminder {
+                        token,
+                        cause: Uncertainty::Interrupted(cause),
+                    }
+                }
                 None => EntityError::Interrupted(cause),
             }),
             Err(CallError::Refused(ApplicationCallRefusal::Allocation { cause, .. })) => {
