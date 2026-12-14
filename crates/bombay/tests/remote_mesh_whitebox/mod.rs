@@ -1921,9 +1921,9 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
         )
         .await;
         let gw_addr = bound_locator(&gateway).await;
-        let gw_signed = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
+        let _gw_signed = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
         let gw_exposures = gateway
-            .expose_gateway(ForwardingConfig::standard(), gw_signed)
+            .expose_gateway(ForwardingConfig::standard())
             .await
             .unwrap();
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
@@ -2006,9 +2006,9 @@ async fn gateway_forward_drops_invalid_hops_direct_envelope_and_forged_origin() 
         )
         .await;
         let gw_addr = bound_locator(&gateway).await;
-        let gw_signed = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
+        let _gw_signed = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
         let gw_exposures = gateway
-            .expose_gateway(ForwardingConfig::standard(), gw_signed)
+            .expose_gateway(ForwardingConfig::standard())
             .await
             .unwrap();
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;

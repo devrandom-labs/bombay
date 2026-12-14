@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -116,6 +116,7 @@ async fn r18_configured_identity_close_conserves_all_coexisting_exposure_and_dis
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = DiscoveryPublication::Published {
             advertisement: Box::new(prepared.advertisement),
+            signed: Arc::new(Mutex::new(prepared.signed)),
             exposure: failing_discovery,
         };
 
