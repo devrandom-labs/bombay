@@ -531,7 +531,7 @@ fn claim_proposal_matches_layer_2a_future_owner_and_unissued() {
 }
 
 #[test]
-fn adopt_and_consumption_proposals_match_layer_2a_retention_and_precedence() {
+fn adopt_proposal_matches_layer_2a_retention_and_conflict_refusals() {
     let scope = test_scope(b"parity-adopt");
     let key = test_key(&scope, b"r1");
     let due = PersistentTimestamp::from_unix_millis(100);

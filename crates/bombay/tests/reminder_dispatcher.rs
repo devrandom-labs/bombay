@@ -529,7 +529,6 @@ enum DeliveryScript {
     WaitGateThenConsume {
         gate_rx: watch::Receiver<bool>,
     },
-    YieldOnceThenConsume,
     Panic(&'static str),
 }
 
@@ -645,10 +644,6 @@ impl ReminderDeliveryPort for SimReminderDelivery {
             }
             DeliveryScript::WaitGateThenConsume { mut gate_rx } => {
                 let _ignored = gate_rx.wait_for(|open| *open).await;
-                Ok(ReminderDeliveryOutcome::Consumed)
-            }
-            DeliveryScript::YieldOnceThenConsume => {
-                tokio::task::yield_now().await;
                 Ok(ReminderDeliveryOutcome::Consumed)
             }
             DeliveryScript::Panic(msg) => panic!("{msg}"),
@@ -2042,15 +2037,15 @@ async fn reminder_burst_yields_cooperatively_to_live_app_actor() {
             vec![idx],
         ));
     }
+    // Synchronous Outcome(Consumed) deliveries + max_in_flight == 32 ensure neither delivery
+    // yielding nor Semaphore backpressure parks mid-burst: only dispatcher.rs's per-spawn
+    // yield_now().await allows EchoActor to interleave before all 32 reminders finish.
     let burst_delivery = SimReminderDelivery::new(ReminderDeliveryOutcome::Consumed);
-    for _ in 0..32 {
-        burst_delivery.push_script(DeliveryScript::YieldOnceThenConsume);
-    }
     let burst_dispatcher = ReminderDispatcher::new(
         Arc::new(burst_store),
         Arc::new(burst_delivery.clone()),
         ReminderDispatcherConfig::standard()
-            .with_max_in_flight(NonZeroUsize::new(4).expect("non-zero"))
+            .with_max_in_flight(NonZeroUsize::new(32).expect("non-zero"))
             .expect("valid max_in_flight"),
     );
 
