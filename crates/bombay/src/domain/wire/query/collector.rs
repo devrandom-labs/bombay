@@ -127,7 +127,7 @@ pub enum ReplyObservation<Output, Cause> {
     /// Cryptographically verified and grant/epoch-authorized reply frame.
     Verified(VerifiedReplyFrame<Output>),
     /// Cryptographically verified reply for this exact `RequestBinding` whose
-    /// [`verify_responder_grant`] failed with `WrongResponder`, `EpochMismatch`, or `MissingEpoch`.
+    /// [`super::verify_responder_grant`] failed with `WrongResponder`, `EpochMismatch`, or `MissingEpoch`.
     ConflictingVerifiedResponder {
         responder: ResponderIdentity,
         cause: Cause,

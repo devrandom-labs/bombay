@@ -365,9 +365,9 @@ pub enum CommittedFraming {
 /// Structurally carries no `output` field and pins `"milestone": "accepted"`.
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct AcceptedReplyFrame<Binding> {
-    pub bombay: Binding,
+    bombay: Binding,
     milestone: AcceptedMilestoneTag,
-    pub responder: WireResponderGrant,
+    responder: WireResponderGrant,
 }
 
 impl<Binding> AcceptedReplyFrame<Binding> {
@@ -387,12 +387,12 @@ impl<Binding> AcceptedReplyFrame<Binding> {
 /// Requires `output` (preserving `null` for `Option<T>::None` and `()`), and can never carry `"milestone": "accepted"`.
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct CommittedReplyFrame<Binding, Output> {
-    pub bombay: Binding,
+    bombay: Binding,
     #[serde(skip_serializing_if = "Option::is_none")]
     milestone: Option<CommittedMilestoneTag>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub responder: Option<WireResponderGrant>,
-    pub output: Output,
+    responder: Option<WireResponderGrant>,
+    output: Output,
 }
 
 impl<Binding, Output> CommittedReplyFrame<Binding, Output> {
@@ -483,7 +483,7 @@ pub fn encode_query_directive(directive: QueryWireDirective) -> Result<Vec<u8>, 
 
 /// Decode and validate a pinned JSON [`QueryWireDirective`].
 ///
-/// Callers receiving untrusted wire bytes must run [`super::json::check`] first.
+/// Callers receiving untrusted wire bytes must run [`super::super::json::check`] first.
 ///
 /// # Errors
 /// Returns [`QueryCodecError`] on malformed JSON, zero epochs, or forbidden cross-field directives.
@@ -503,7 +503,7 @@ pub fn encode_responder_grant(responder: &ResponderIdentity) -> Result<Vec<u8>, 
 
 /// Decode and validate a pinned JSON [`WireResponderGrant`] into a [`ResponderIdentity`].
 ///
-/// Callers receiving untrusted wire bytes must run [`super::json::check`] first.
+/// Callers receiving untrusted wire bytes must run [`super::super::json::check`] first.
 ///
 /// # Errors
 /// Returns [`QueryCodecError`] on malformed JSON, invalid identifiers/names, or zero epochs.
@@ -516,7 +516,7 @@ pub fn decode_responder_grant(protected: &[u8]) -> Result<ResponderIdentity, Que
 /// Decode a reply envelope in two steps so `Accepted` forbids `output` while `Committed`
 /// preserves `Option<T>::None` and `()` (`QUERY-03`, `QUERY-06`).
 ///
-/// Callers receiving untrusted wire bytes must run [`super::json::check`] first.
+/// Callers receiving untrusted wire bytes must run [`super::super::json::check`] first.
 ///
 /// # Errors
 /// Returns [`QueryCodecError`] on malformed JSON, forbidden fields, invalid responder identity,
