@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.4](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.3...bombay-rs-v0.13.4) - 2026-12-14
+
+### Added
+
+- *(placement)* add PlacementAuthorityPort, GrantGatedEntityRuntime, durable Assignments, and portable conformance (#483 Step 1) ([#891](https://github.com/devrandom-labs/bombay/pull/891))
+- *(remote)* wire Zenoh topic adapter, RunningApp DX, and TopicCapabilityService (#477 Step 2) ([#890](https://github.com/devrandom-labs/bombay/pull/890))
+
 ## [0.13.3](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.2...bombay-rs-v0.13.3) - 2026-12-14
 
 ### Added
