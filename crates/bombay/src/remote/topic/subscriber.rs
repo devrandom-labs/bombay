@@ -711,6 +711,11 @@ impl<Payload, Id: MeshIdentity, C: TopicCheckpointPort> TopicSubscriber<Payload,
                     .await
                     .map_err(TopicCheckpointCommitError::Store)?
                 {
+                    if loaded.key != cp_key {
+                        return Err(TopicCheckpointCommitError::Store(
+                            TopicCheckpointError::Regression,
+                        ));
+                    }
                     self.tracker.set_checkpoint_revision(
                         &publisher_key,
                         TopicCheckpointRevisionState::Known(loaded.revision),

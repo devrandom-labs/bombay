@@ -163,31 +163,31 @@ impl TopicPublisherInner {
     }
 
     /// Deterministically latch the first terminal lifecycle reason, drain any
-    /// in-flight `put()`, and `undeclare().await` the owned Zenoh `Publisher<'static>`.
-    async fn teardown_with(&self, reason: TopicPublisherLifecycle) -> Result<(), MeshCloseError> {
+    /// in-flight `put()`, and hold the write lock across `undeclare().await` so
+    /// concurrent callers (`run_publisher_monitor`, `close()`, `Mesh::close()`,
+    /// `recheck_authority()`) always observe completed undeclaration and any
+    /// recorded `MeshCloseError::Withdraw`.
+    async fn perform_teardown(&self, reason: TopicPublisherLifecycle) {
         let _latched = self.latch_lifecycle(reason);
-        let publisher = {
-            let mut guard = self.state.write().await;
-            let previous = core::mem::replace(&mut *guard, TopicPublisherState::Closed);
-            match previous {
-                TopicPublisherState::Active(publisher) => Some(publisher),
-                TopicPublisherState::Closed => None,
-            }
-        };
-        if let Some(publisher) = publisher
+        let mut guard = self.state.write().await;
+        let previous = core::mem::replace(&mut *guard, TopicPublisherState::Closed);
+        if let TopicPublisherState::Active(publisher) = previous
             && let Err(cause) = publisher.undeclare().await
         {
             self.record_teardown_error(MeshCloseError::Withdraw(cause));
         }
+    }
+
+    async fn teardown_with(&self, reason: TopicPublisherLifecycle) -> Result<(), MeshCloseError> {
+        self.perform_teardown(reason).await;
         self.take_teardown_error().map_or(Ok(()), Err)
     }
 
     /// Synchronous teardown helper called from `publish()` / `recheck_authority()`,
-    /// preserving any `undeclare()` error inside `teardown_error` for `close()`.
+    /// preserving any `undeclare()` error inside `teardown_error` for the monitor
+    /// or `close()` to surface.
     async fn teardown_preserving_error(&self, reason: TopicPublisherLifecycle) {
-        if let Err(error) = self.teardown_with(reason).await {
-            self.record_teardown_error(error);
-        }
+        self.perform_teardown(reason).await;
     }
 }
 

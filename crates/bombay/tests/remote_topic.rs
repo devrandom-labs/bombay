@@ -1263,6 +1263,54 @@ async fn verify_conflict_refresh(
     assert_eq!((cp5.revision.get(), cp5.last_sequence), (4, 5));
 }
 
+async fn bump_checkpoint_to_seq_six(
+    store: &FaultInjectingCheckpoints,
+    reconciled: &TopicCheckpoint,
+    fenced_1: DiscoveryEpoch,
+) {
+    let dup_advance = TopicCheckpointAdvance::new(
+        reconciled.key.clone(),
+        fenced_1,
+        reconciled.publisher_runtime.clone(),
+        6,
+    )
+    .expect("valid");
+    let dup_cp = within(store.inner.commit(
+        TopicCheckpointExpectation::Revision(NonZeroU64::new(4).expect("non-zero")),
+        dup_advance,
+    ))
+    .await
+    .expect("bump checkpoint to seq 6");
+    assert_eq!(dup_cp.last_sequence, 6);
+}
+
+async fn verify_restarted_duplicate_and_in_order(
+    publisher: &TopicPublisher<OrderEvent, SimulatedMeshIdentity>,
+    restarted_sub: &mut TopicSubscriber<
+        OrderEvent,
+        SimulatedMeshIdentity,
+        FaultInjectingCheckpoints,
+    >,
+) {
+    drop(publish_order(publisher, 6, "duplicate-after-restart").await);
+    let d6 = unwrap_delivery(within(restarted_sub.recv()).await);
+    assert_eq!(
+        (d6.binding().sequence, d6.provenance()),
+        (6, &TopicSequenceProvenance::Duplicate { sequence: 6 })
+    );
+    let non_advancing = within(restarted_sub.commit_checkpoint(&d6)).await;
+    assert!(matches!(
+        non_advancing,
+        Err(TopicCheckpointCommitError::NonAdvancingProvenance)
+    ));
+    drop(publish_order(publisher, 7, "in-order-after-duplicate").await);
+    let d7 = unwrap_delivery(within(restarted_sub.recv()).await);
+    assert_eq!(
+        (d7.binding().sequence, d7.provenance()),
+        (7, &TopicSequenceProvenance::InOrder)
+    );
+}
+
 async fn verify_conflict_and_restart_resume(
     pair: &MeshPair,
     t: TopicName,
@@ -1274,6 +1322,9 @@ async fn verify_conflict_and_restart_resume(
 ) {
     verify_conflict_refresh(&store, publisher, &mut sub, reconciled, fenced_1).await;
     within(sub.close()).await.expect("close first sub");
+    wait_for_unmatched(publisher).await;
+    bump_checkpoint_to_seq_six(&store, reconciled, fenced_1).await;
+
     let mut restarted_sub = within(
         pair.subscriber_app
             .replayable_topic_subscriber::<TopicOwner, OrderEvent, _, _>(
@@ -1285,10 +1336,7 @@ async fn verify_conflict_and_restart_resume(
     .await
     .expect("restarted sub");
     expect_matched(publisher).await;
-    drop(publish_order(publisher, 6, "after-restart").await);
-    let d6 = unwrap_delivery(within(restarted_sub.recv()).await);
-    assert_eq!(d6.binding().sequence, 6);
-    assert_eq!(*d6.provenance(), TopicSequenceProvenance::InOrder);
+    verify_restarted_duplicate_and_in_order(publisher, &mut restarted_sub).await;
     within(restarted_sub.close())
         .await
         .expect("close restarted");
@@ -1846,6 +1894,16 @@ async fn verify_capability_regrant_and_payload_refusals(
     ));
 }
 
+async fn assert_sink_buffered_delivery(sink: &mut ExternalActor<TopicActorProtocol>) {
+    let buffered_first = within(sink.receive()).await.expect("buffered event");
+    let is_delivered = matches!(
+        buffered_first.message,
+        TopicActorCommand::TopicEvent(event)
+            if matches!(*event, TopicEffectEvent::Delivered(_))
+    );
+    assert!(is_delivered, "forwarded delivery must have occupied sink");
+}
+
 async fn saturate_sink_and_unsubscribe(
     sub: &mut LaunchedTopicActor,
     pub_actor: &mut LaunchedTopicActor,
@@ -1898,6 +1956,7 @@ async fn saturate_sink_and_unsubscribe(
         TopicActorReport::UnsubscribeCompleted(TopicUnsubscribeReceipt { subscription_id })
             if subscription_id == sub_id
     ));
+    assert_sink_buffered_delivery(&mut sub.sink).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2016,6 +2075,7 @@ async fn pure_behavior_replayable_capability_service_end_to_end() {
         .expect("seed checkpoint commits");
     assert_eq!(committed_seed.last_sequence, 0);
     within(seed_sub.close()).await.expect("close seed sub");
+    wait_for_unmatched(&replay_pub).await;
 
     // Now launch PureTopicActor using the pre-seeded `checkpoints` store!
     let mut replay = launch_replayable_topic_actor(
