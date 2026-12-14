@@ -2215,6 +2215,102 @@ async fn confirm_publication_missing_and_mismatched_stamp_report_superseded() {
 }
 
 #[tokio::test]
+async fn overlapping_stale_snapshot_drain_preserves_same_token_awaiting_ack() {
+    // 1. Cross-epoch overlapping drain on the same token T0:
+    //    epoch 1 reads T0(Ready, rev 0), pauses; epoch 2 claims T0(Publishing, rev 1) -> AwaitingAck;
+    //    epoch 1 resumes and must NOT overwrite/delete epoch 2's live AwaitingAck.
+    let origin = origin_scope(b"order-overlap-same-token-cross-epoch");
+    let store = Arc::new(SimOutboxStore::new());
+    store.set_epoch(origin.clone(), Some(epoch(1)));
+    let intent = durable_intent(&origin, 0, PublicationAck::RecipientCommitted);
+    store.insert_ready(intent.clone(), epoch(1));
+
+    let transport = Arc::new(SimOutboxTransport::confirming(
+        PublicationConfirmation::TransportAccepted,
+    ));
+    let config = OutboxRelayConfig::standard()
+        .with_ack_timeout(Duration::from_secs(60))
+        .expect("non-zero ack timeout");
+    let relay = OutboxRelay::new(Arc::clone(&store), Arc::clone(&transport), config);
+
+    let cross_gate = PublishGate::manual();
+    store.set_load_actionable_gate(Some(Arc::clone(&cross_gate)));
+    let stale_relay = relay.clone();
+    let stale_origin = origin.clone();
+    let stale_task = tokio::spawn(async move {
+        stale_relay
+            .drain_origin(&stale_origin, epoch(1), OutboxTime::from_unix_millis(1_000))
+            .await
+    });
+    cross_gate.wait_arrivals(1).await;
+
+    store.set_epoch(origin.clone(), Some(epoch(2)));
+    let live_report = relay
+        .drain_origin(&origin, epoch(2), OutboxTime::from_unix_millis(1_005))
+        .await
+        .expect("epoch 2 claims T0 into AwaitingAck");
+    assert_eq!(live_report.awaiting, 1);
+
+    cross_gate.release_all();
+    let stale_report = stale_task
+        .await
+        .expect("stale task joins")
+        .expect("stale task returns cleanly");
+    assert_eq!(stale_report.inspected, 1);
+    assert_eq!(stale_report.published, 0);
+
+    let verify_cross = relay
+        .drain_origin(&origin, epoch(2), OutboxTime::from_unix_millis(1_100))
+        .await
+        .expect("epoch 2 AwaitingAck survives delayed epoch 1 snapshot");
+    assert_eq!(verify_cross.awaiting, 1);
+    assert_eq!(verify_cross.retried, 0);
+
+    // 2. Same-epoch overlapping drain on the same token T0 (rev 0 snapshot vs live rev 1 AwaitingAck):
+    let origin_same = origin_scope(b"order-overlap-same-token-same-epoch");
+    store.set_epoch(origin_same.clone(), Some(epoch(1)));
+    store.insert_ready(
+        durable_intent(&origin_same, 0, PublicationAck::RecipientCommitted),
+        epoch(1),
+    );
+    let same_gate = PublishGate::manual();
+    store.set_load_actionable_gate(Some(Arc::clone(&same_gate)));
+    let delayed_relay = relay.clone();
+    let delayed_origin = origin_same.clone();
+    let delayed_task = tokio::spawn(async move {
+        delayed_relay
+            .drain_origin(
+                &delayed_origin,
+                epoch(1),
+                OutboxTime::from_unix_millis(2_000),
+            )
+            .await
+    });
+    same_gate.wait_arrivals(1).await;
+
+    let winner = relay
+        .drain_origin(&origin_same, epoch(1), OutboxTime::from_unix_millis(2_005))
+        .await
+        .expect("winner claims T0 into AwaitingAck at rev 1");
+    assert_eq!(winner.awaiting, 1);
+
+    same_gate.release_all();
+    let delayed = delayed_task
+        .await
+        .expect("delayed task joins")
+        .expect("delayed task skips superseded snapshot");
+    assert_eq!(delayed.inspected, 1);
+    assert_eq!(delayed.published, 0);
+
+    let verify_same = relay
+        .drain_origin(&origin_same, epoch(1), OutboxTime::from_unix_millis(2_100))
+        .await
+        .expect("same-epoch rev 1 AwaitingAck survives delayed rev 0 snapshot");
+    assert_eq!(verify_same.awaiting, 1);
+    assert_eq!(verify_same.retried, 0);
+}
+
+#[tokio::test]
 async fn defect_inversion_premature_published_on_transport_accepted_violates_out04() {
     let origin = origin_scope(b"order-invert-ack");
     let store = Arc::new(SimOutboxStore::new());
