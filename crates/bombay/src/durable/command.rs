@@ -11,9 +11,10 @@ use mnesis_store::{
 use crate::ports::outbox::OwnedStreamScope;
 
 use super::outbox::{self, OutboxMetadataError};
+use super::reminder::{self, ReminderMetadataError};
 use super::{
-    Accepted, CommandIdentity, CommandOffer, ConfirmedAnswer, Decide, HostingEpoch, Receipts,
-    folded,
+    Accepted, CommandAttachment, CommandIdentity, CommandOffer, ConfirmedAnswer, Decide,
+    HostingEpoch, Receipts, folded,
 };
 
 pub(crate) mod record;
@@ -43,6 +44,14 @@ pub enum PrepareError<EventError> {
     OutboxMetadata(#[source] OutboxMetadataError),
     #[error("outbox drafts require an ordinary command offer with outbox context")]
     OutboxContextMissing,
+    #[error(
+        "persisting reminder mutations requires the aggregate command to append at least one event"
+    )]
+    ReminderRequiresEvents,
+    #[error("unable to encode reminder mutation metadata")]
+    ReminderMetadata(#[source] ReminderMetadataError),
+    #[error("reminder drafts require an ordinary command offer with reminder context")]
+    ReminderContextMissing,
 }
 
 /// The nonempty events of one decided change.
@@ -139,10 +148,14 @@ where
         Err(rejection) => return Ok(Err(rejection)),
     };
     let (accepted, change) = if let Some(events) = decided {
-        let outbox_metadata = match (offer.identity(), offer.outbox_drafts(), outbox) {
-            (CommandIdentity::Ordinary(ordinary), Some(drafts), Some(context))
-                if !drafts.is_empty() =>
-            {
+        let event_metadata = match (offer.identity(), outbox) {
+            (
+                CommandIdentity::Ordinary {
+                    id: ordinary,
+                    attachment: CommandAttachment::Outbox(drafts),
+                },
+                Some(context),
+            ) if !drafts.is_empty() => {
                 if u32::try_from(drafts.len()).is_err() {
                     return Err(PrepareError::TooManyOutboxIntents);
                 }
@@ -155,20 +168,47 @@ where
                 .map_err(PrepareError::OutboxMetadata)?;
                 Some(meta.into_bytes())
             }
-            (CommandIdentity::Ordinary(_), Some(drafts), None) if !drafts.is_empty() => {
+            (
+                CommandIdentity::Ordinary {
+                    attachment: CommandAttachment::Outbox(drafts),
+                    ..
+                },
+                None,
+            ) if !drafts.is_empty() => {
                 return Err(PrepareError::OutboxContextMissing);
             }
-            (CommandIdentity::OutboxDelivery { .. }, Some(drafts), _) if !drafts.is_empty() => {
-                return Err(PrepareError::OutboxContextMissing);
+            (
+                CommandIdentity::Ordinary {
+                    attachment: CommandAttachment::Reminders(drafts),
+                    ..
+                },
+                Some(context),
+            ) if !drafts.is_empty() => {
+                let meta =
+                    reminder::encode_reminder_mutations_metadata(context.origin_scope, drafts)
+                        .map_err(PrepareError::ReminderMetadata)?;
+                Some(meta.into_bytes())
             }
-            (CommandIdentity::Ordinary(_) | CommandIdentity::OutboxDelivery { .. }, _, _) => None,
+            (
+                CommandIdentity::Ordinary {
+                    attachment: CommandAttachment::Reminders(drafts),
+                    ..
+                },
+                None,
+            ) if !drafts.is_empty() => {
+                return Err(PrepareError::ReminderContextMissing);
+            }
+            _ => None,
         };
         let state = folded::<A>(prior, events.iter());
-        let change = encode_change::<A, Codec>(codec, root, events, outbox_metadata)?;
+        let change = encode_change::<A, Codec>(codec, root, events, event_metadata)?;
         (Accepted::Changed(state), Some(change))
     } else {
         if offer.has_outbox_drafts() {
             return Err(PrepareError::OutboxRequiresEvents);
+        }
+        if offer.has_reminder_drafts() {
+            return Err(PrepareError::ReminderRequiresEvents);
         }
         (Accepted::NoOp(prior.clone()), None)
     };

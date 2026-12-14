@@ -18,7 +18,9 @@ use super::{AppIdentity, Custody, Registrations, RunningApp};
 use crate::domain::auth::ProtocolName;
 use crate::durable::mnesis_port::{IdOf, Mnesis};
 use crate::durable::placement::Assignments;
-use crate::durable::{ConfiguredStore, EntityRef, EventCodec, Hosted, MnesisOutbox, Namespace};
+use crate::durable::{
+    ConfiguredStore, EntityRef, EventCodec, Hosted, MnesisOutbox, MnesisReminders, Namespace,
+};
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, Entities, EntityCapacity, EntityId, InstalledEntityFamily};
 use crate::terminal::RetiredFamily;
@@ -320,5 +322,21 @@ where
         let family =
             <Actors as SelectAggregate<A, Backend, Codec, Authority, Index>>::family(&self.actors);
         family.port.outbox()
+    }
+
+    /// Obtain a [`MnesisReminders`] bound to aggregate `A`'s exact store, stream addressing,
+    /// and shared bounded scope cache.
+    #[must_use]
+    pub fn reminders_for<A, Index>(&self) -> MnesisReminders<Backend>
+    where
+        A: Hosted,
+        Backend: PolicyInbox + 'static,
+        Codec: EventCodec<A>,
+        Authority: Assignments<IdOf<A>>,
+        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+    {
+        let family =
+            <Actors as SelectAggregate<A, Backend, Codec, Authority, Index>>::family(&self.actors);
+        family.port.reminders()
     }
 }

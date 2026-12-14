@@ -129,14 +129,12 @@ impl<Position> MatchingRecord<Position> {
     }
 
     pub(in crate::durable) fn decode(self) -> DecodedResult<Position> {
-        let current = self.result.schema == SchemaVersion::INITIAL;
-        let accepted = match self.result.payload.as_slice() {
-            [CHANGED] if current => Accepted::Changed(()),
-            [NO_OP] if current => Accepted::NoOp(()),
-            _ => {
+        let accepted = match verify_decision(&self.result) {
+            Ok(accepted) => accepted,
+            Err(cause) => {
                 return Err(UnreadableRecord {
                     record: self.record,
-                    cause: MalformedRecord::Decision,
+                    cause,
                 });
             }
         };
@@ -144,6 +142,17 @@ impl<Position> MatchingRecord<Position> {
             accepted,
             receipt: self.record.receipt,
         })
+    }
+}
+
+pub(in crate::durable) fn verify_decision(
+    result: &CommandOutcome,
+) -> Result<Accepted<()>, MalformedRecord> {
+    let current = result.schema == SchemaVersion::INITIAL;
+    match result.payload.as_slice() {
+        [CHANGED] if current => Ok(Accepted::Changed(())),
+        [NO_OP] if current => Ok(Accepted::NoOp(())),
+        _ => Err(MalformedRecord::Decision),
     }
 }
 
