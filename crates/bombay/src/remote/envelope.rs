@@ -708,6 +708,10 @@ mod tests {
 
     #[test]
     fn rpc_envelope_rejects_topic_permissions_fail_closed() {
+        let responder = ResponderIdentity {
+            host: sample_binding(OperationPermission::Send).target,
+            epoch: None,
+        };
         for permission in [OperationPermission::Publish, OperationPermission::Subscribe] {
             let binding = sample_binding(permission);
             assert!(matches!(
@@ -716,6 +720,28 @@ mod tests {
             ));
             assert!(matches!(
                 encode_reply(&binding, &Value::Null),
+                Err(EnvelopeError::UnsupportedPermission)
+            ));
+            assert!(matches!(
+                encode_accepted_reply(&binding, &responder),
+                Err(EnvelopeError::UnsupportedPermission)
+            ));
+            assert!(matches!(
+                encode_committed_reply(
+                    &binding,
+                    &responder,
+                    CommittedFraming::Legacy,
+                    &Value::Null
+                ),
+                Err(EnvelopeError::UnsupportedPermission)
+            ));
+            assert!(matches!(
+                encode_committed_reply(
+                    &binding,
+                    &responder,
+                    CommittedFraming::Explicit,
+                    &Value::Null
+                ),
                 Err(EnvelopeError::UnsupportedPermission)
             ));
         }

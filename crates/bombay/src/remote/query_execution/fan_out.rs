@@ -584,7 +584,9 @@ async fn resolve_and_prepare_peer<Id: MeshIdentity>(
     };
     let protected =
         envelope::encode_request_with_directive(&binding, directive, &*context.encoded_args)
-            .map_err(|cause| within_deadline_err(map_envelope_encode_error(cause)))?;
+            .map_err(|cause| {
+                within_deadline_err(RemoteCallError::Refused(map_envelope_encode_error(cause)))
+            })?;
     if protected.len() > context.mesh.limits_ref().input_bytes.get() {
         return Err(within_deadline_err(RemoteCallError::Refused(
             RemoteRefusal::WireLimits(json::Error::InputBytes),

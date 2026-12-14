@@ -114,7 +114,7 @@ const fn map_target_policy(policy: QueryTargetPolicy) -> QueryTarget {
     }
 }
 
-const fn map_hosting_refusal(refusal: &AuthorizationRefusal) -> ResponderGrantRefusal {
+const fn map_hosting_refusal(refusal: AuthorizationRefusal) -> ResponderGrantRefusal {
     match refusal {
         AuthorizationRefusal::Expired => ResponderGrantRefusal::GrantExpired,
         AuthorizationRefusal::Stale => ResponderGrantRefusal::StaleControllerRevision,
@@ -191,7 +191,7 @@ fn validate_pre_send_authority<Id: MeshIdentity>(
                 )
                 .map_err(|refusal| {
                     RemoteCallError::Refused(RemoteRefusal::ResponderGrant(map_hosting_refusal(
-                        &refusal,
+                        refusal,
                     )))
                 })?;
             let effective_expected = match (expected_epoch, authority.authoritative_epoch, kind) {
@@ -761,7 +761,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
     {
         let protected =
             envelope::encode_request_with_directive(&prepared.binding, directive, arguments)
-                .map_err(map_envelope_encode_error)?;
+                .map_err(|cause| RemoteCallError::Refused(map_envelope_encode_error(cause)))?;
         if protected.len() > self.mesh.limits_ref().input_bytes.get() {
             return Err(RemoteCallError::Refused(RemoteRefusal::WireLimits(
                 json::Error::InputBytes,
@@ -1004,11 +1004,9 @@ impl<Id: MeshIdentity> fmt::Debug for RemoteCaller<Id> {
     }
 }
 
-pub(super) fn map_envelope_encode_error<ProviderError>(
-    cause: EnvelopeError,
-) -> RemoteCallError<ProviderError> {
+pub(super) fn map_envelope_encode_error(cause: EnvelopeError) -> RemoteRefusal {
     match cause {
-        EnvelopeError::Malformed(error) => RemoteCallError::Refused(RemoteRefusal::Encode(error)),
-        other => RemoteCallError::Refused(RemoteRefusal::Envelope(other)),
+        EnvelopeError::Malformed(error) => RemoteRefusal::Encode(error),
+        other => RemoteRefusal::Envelope(other),
     }
 }
