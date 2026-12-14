@@ -12,6 +12,7 @@ use mnesis_store::inbox::{
     CommandKey, CommandLookup, PolicyInbox, PolicyRevision, RecordedCommand,
 };
 use mnesis_store::{AppendError, RawEventStore, StreamKey};
+use parking_lot::Mutex;
 
 use crate::domain::durable::Horizon;
 use crate::domain::placement::{LeaseLossRestriction, PeerHealth};
@@ -19,6 +20,7 @@ use crate::entity::durable::{DurablePort, Progress, SessionUpdate, sealed};
 use crate::entity::{EntityId, HostIdentity, Scans};
 use crate::ports::identity::{DeploymentId, ProtocolName};
 use crate::ports::outbox::OwnedStreamScope;
+use crate::ports::reminder::ReminderRefusal;
 
 use super::command::record::{self, MalformedRecord, RecordedLookup, UnreadableRecord};
 use super::command::{self, Failure, OutboxPrepareContext, PrepareInput, ReceiptMismatch};
@@ -30,6 +32,7 @@ use super::placement::{
     AdmissionRefusal, Assignment, AssignmentRequest, Assignments, FenceRefusal, Holder,
     PlacementClaim, PlacementScope,
 };
+use super::reminder::{self, MnesisReminders, MnesisRemindersError, ScopeCacheState};
 use super::replay::{self, EventError, Quarantine, ReplayError};
 use super::{
     AdvanceError, CommandGeneration, CommandIdentity, CommandOffer, ConfirmedAnswer, Decide,
@@ -38,7 +41,7 @@ use super::{
     TransferError,
 };
 
-const FIRST_GENERATION: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
+pub(super) const FIRST_GENERATION: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
 const MAX_STALE_POLICY_RETRIES: usize = 4;
 
 pub(crate) type IdOf<A> = <A as Aggregate>::Id;
@@ -55,10 +58,11 @@ pub(crate) type ResolutionOf<Backend, A, Codec, Authority> =
 /// The port needs exclusive guarded-write access to its stream namespace. Raw
 /// appends and unguarded command writes bypass the retention and fencing checks.
 pub(crate) struct Mnesis<Backend, A, Codec, Authority = Infallible> {
-    family: Arc<FamilyPort<Backend, Codec, Authority>>,
+    pub(super) family: Arc<FamilyPort<Backend, Codec, Authority>>,
     namespace: Option<Namespace>,
     dedicated_family: Option<ProtocolName>,
     receipts: Receipts,
+    reminder_cache: Arc<Mutex<ScopeCacheState>>,
     aggregate: PhantomData<fn() -> A>,
 }
 
@@ -69,6 +73,7 @@ impl<Backend, A, Codec, Authority> Clone for Mnesis<Backend, A, Codec, Authority
             namespace: self.namespace.clone(),
             dedicated_family: self.dedicated_family.clone(),
             receipts: self.receipts,
+            reminder_cache: Arc::clone(&self.reminder_cache),
             aggregate: PhantomData,
         }
     }
@@ -109,6 +114,7 @@ impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority> {
             namespace,
             dedicated_family,
             receipts: Receipts::Record,
+            reminder_cache: reminder::new_shared_cache(),
             aggregate: PhantomData,
         }
     }
@@ -165,6 +171,14 @@ impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority> {
         Backend: PolicyInbox + 'static,
     {
         MnesisOutbox::new(self.family.store.clone(), self.outbox_addressing())
+    }
+
+    pub(crate) fn reminders(&self) -> MnesisReminders<Backend> {
+        MnesisReminders::with_shared_cache(
+            self.family.store.clone(),
+            self.outbox_addressing(),
+            Arc::clone(&self.reminder_cache),
+        )
     }
 
     pub(crate) fn outbox_scope(&self, id: &EntityId<IdOf<A>>) -> OwnedStreamScope
@@ -281,6 +295,16 @@ pub enum Resolution<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, Aut
     Current(A::State),
     /// The `HostingEpoch` currently held by this activation's active writer, or `None` if cold.
     HostingEpoch(Option<HostingEpoch>),
+    /// This activation acquired or verified its active writer claim at this `HostingEpoch`.
+    Activated(HostingEpoch),
+    /// A claimed reminder arrived on a cold/passivated activation whose stream still holds this epoch.
+    WriterNotActive {
+        observed: HostingEpoch,
+    },
+    /// A reminder delivery or recovery failed Layer 2a authority, claim, or scope checks.
+    ReminderRefused(ReminderRefusal),
+    /// Reading or verifying reminder state failed in the native reminder store.
+    ReminderStore(MnesisRemindersError<Backend::Error>),
     /// The command was committed earlier; its recorded decision.
     Recovered(ConfirmedAnswer<(), PositionOf<Backend>>),
     /// The point read saw no record. An overlapping write or an omitted result
@@ -376,18 +400,18 @@ pub enum AuthorityError<StoreError, ProviderError> {
     },
 }
 
-enum Claim {
+pub(super) enum Claim {
     Local(HostingEpoch),
     Assigned(Box<AssignedClaim>),
 }
 
-struct AssignedClaim {
+pub(super) struct AssignedClaim {
     exact: Arc<PlacementClaim>,
     continuity: Option<PeerHealth>,
 }
 
 impl Claim {
-    fn epoch(&self) -> HostingEpoch {
+    pub(super) fn epoch(&self) -> HostingEpoch {
         match self {
             Self::Local(epoch) => *epoch,
             Self::Assigned(claim) => claim.exact.epoch,
@@ -395,17 +419,17 @@ impl Claim {
     }
 }
 
-enum Cache<A: Hosted, Codec: EventCodec<A>> {
+pub(super) enum Cache<A: Hosted, Codec: EventCodec<A>> {
     Reload,
     Ready(AggregateRoot<A>),
     Quarantined(Arc<Quarantine<EventError<A, Codec>>>),
 }
 
-struct Writer<A: Hosted, Codec: EventCodec<A>> {
-    claim: Claim,
-    floor: Option<Version>,
-    revision: PolicyRevision,
-    cache: Cache<A, Codec>,
+pub(super) struct Writer<A: Hosted, Codec: EventCodec<A>> {
+    pub(super) claim: Claim,
+    pub(super) floor: Option<Version>,
+    pub(super) revision: PolicyRevision,
+    pub(super) cache: Cache<A, Codec>,
 }
 
 impl<A: Hosted, Codec: EventCodec<A>> Writer<A, Codec> {
@@ -418,39 +442,47 @@ impl<A: Hosted, Codec: EventCodec<A>> Writer<A, Codec> {
 
 /// State owned by one native activation.
 pub(crate) struct Session<A: Hosted, Codec: EventCodec<A>> {
-    id: EntityId<IdOf<A>>,
-    stream: StreamKey,
-    writer: Option<Writer<A, Codec>>,
+    pub(super) id: EntityId<IdOf<A>>,
+    pub(super) stream: StreamKey,
+    pub(super) writer: Option<Writer<A, Codec>>,
 }
 
-struct Offer<'offer> {
-    command: &'offer CommandOffer,
-    key: CommandKey,
+pub(super) struct Offer<'offer> {
+    pub(super) command: &'offer CommandOffer,
+    pub(super) key: CommandKey,
 }
 
-struct Fresh {
-    epoch: Option<HostingEpoch>,
-    head: Option<Version>,
-    revision: PolicyRevision,
+#[derive(Clone, Copy)]
+pub(super) struct HorizonBounds {
+    pub(super) issued_through: CommandGeneration,
+    pub(super) expired_through: Option<CommandGeneration>,
 }
 
-struct WriterTarget<'scope> {
-    scope: &'scope PlacementScope,
-    holder: &'scope Holder,
+pub(super) struct Fresh {
+    pub(super) epoch: Option<HostingEpoch>,
+    pub(super) head: Option<Version>,
+    pub(super) revision: PolicyRevision,
+    pub(super) horizon: Option<HorizonBounds>,
+}
+
+pub(super) struct WriterTarget<'scope> {
+    pub(super) scope: &'scope PlacementScope,
+    pub(super) holder: &'scope Holder,
 }
 
 struct SelectedScope {
     placement: PlacementScope,
 }
 
-enum Run<Result> {
+pub(super) enum Run<Result> {
     Done(Result),
     Drain(Result),
     Settled,
     SettledDrain,
 }
 
-type RunOf<Backend, A, Codec, Authority> = Run<ResolutionOf<Backend, A, Codec, Authority>>;
+pub(super) type RunOf<Backend, A, Codec, Authority> =
+    Run<ResolutionOf<Backend, A, Codec, Authority>>;
 type ClaimResult<Backend, A, Authority> =
     Result<Claim, AuthorityError<StoreErrorOf<Backend>, AuthorityErrorOf<A, Authority>>>;
 
@@ -488,6 +520,7 @@ where
             DurableRequest::HostingEpoch => Run::Done(Resolution::HostingEpoch(
                 session.writer.as_ref().map(|writer| writer.claim.epoch()),
             )),
+            DurableRequest::Activate => self.activate(&mut session, progress).await,
             DurableRequest::Recover(offer) => {
                 let offer = Offer {
                     key: ledger::key(&session.stream, &offer),
@@ -501,6 +534,10 @@ where
                     command: &offer,
                 };
                 self.run(&mut session, &offer, Some(command), progress)
+                    .await
+            }
+            DurableRequest::DeliverReminder { dispatch, command } => {
+                self.deliver_reminder(&mut session, &dispatch, command, progress)
                     .await
             }
         };
@@ -562,7 +599,7 @@ where
         Ok(SelectedScope { placement })
     }
 
-    fn check_scope(
+    pub(super) fn check_scope(
         &self,
         id: &EntityId<IdOf<A>>,
         host: Option<&HostIdentity>,
@@ -604,7 +641,7 @@ where
         Point::keyed(read).map_err(Resolution::Inbox)
     }
 
-    fn classify(
+    pub(super) fn classify(
         stream: &StreamKey,
         offer: &Offer<'_>,
         point: Point<Backend::AllPosition>,
@@ -642,14 +679,25 @@ where
                 });
             }
         };
+        let horizon = Some(HorizonBounds {
+            issued_through: window.current.issued_through(),
+            expired_through: window.current.expired_through(),
+        });
         match offer.command.identity() {
-            CommandIdentity::Ordinary(ordinary) => {
-                let generation = ordinary.get().generation();
+            CommandIdentity::Ordinary { .. } | CommandIdentity::ReminderDelivery(_) => {
+                let generation = match offer.command.identity() {
+                    CommandIdentity::Ordinary { id: ordinary, .. } => ordinary.get().generation(),
+                    CommandIdentity::ReminderDelivery(token) => token.command_generation(),
+                    CommandIdentity::OutboxDelivery(_) => {
+                        unreachable!("matched Ordinary or ReminderDelivery")
+                    }
+                };
                 match window.current.classify_recorded(generation, evidence) {
                     None => Ok(Fresh {
                         epoch,
                         head,
                         revision: window.revision,
+                        horizon,
                     }),
                     Some(DeduplicationStop::DuplicateRecorded(Evidence::Matching(record))) => {
                         Err(Self::decode_record(record, progress))
@@ -668,6 +716,7 @@ where
                     epoch,
                     head,
                     revision: window.revision,
+                    horizon,
                 }),
                 Some(RecordedEvidence::ConflictingPayload) => {
                     Err(Resolution::Retention(DeduplicationStop::ConflictingPayload))
@@ -700,7 +749,7 @@ where
         }
     }
 
-    async fn claim(
+    pub(super) async fn claim(
         &self,
         id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
@@ -795,7 +844,10 @@ where
         })))
     }
 
-    async fn admit(&self, claim: &mut Claim) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
+    pub(super) async fn admit(
+        &self,
+        claim: &mut Claim,
+    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
         let (
             Streams::Shared {
                 mode: DurabilityMode::Assigned(assigned),
@@ -835,7 +887,7 @@ where
     }
 }
 
-type ProgressOf<Backend, A, Codec, Authority> =
+pub(super) type ProgressOf<Backend, A, Codec, Authority> =
     Progress<ResolutionOf<Backend, A, Codec, Authority>>;
 
 type FreshResult<Backend, A, Codec, Authority> =
@@ -844,10 +896,10 @@ type PointResult<Backend, A, Codec, Authority> =
     Result<Point<PositionOf<Backend>>, ResolutionOf<Backend, A, Codec, Authority>>;
 
 #[derive(Clone, Copy)]
-struct Execution<'command, 'session> {
-    offer: &'command Offer<'command>,
-    stream: &'session StreamKey,
-    revision: PolicyRevision,
+pub(super) struct Execution<'command, 'session> {
+    pub(super) offer: &'command Offer<'command>,
+    pub(super) stream: &'session StreamKey,
+    pub(super) revision: PolicyRevision,
 }
 
 struct SubmitFence<'a> {
@@ -857,7 +909,7 @@ struct SubmitFence<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum RunPointMode {
+pub(super) enum RunPointMode {
     ExecuteUnloaded,
     InspectUnloaded,
     Loaded,
@@ -870,31 +922,37 @@ where
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
 {
-    async fn read_run_point(
+    pub(super) async fn read_run_point(
         &self,
         stream: &StreamKey,
         offer: &Offer<'_>,
         mode: RunPointMode,
     ) -> Result<Point<Backend::AllPosition>, ResolutionOf<Backend, A, Codec, Authority>> {
         let point = self.point(stream, offer.key).await?;
-        let is_pristine_delivery = offer.command.is_outbox_delivery()
-            && !matches!(mode, RunPointMode::Loaded)
+        let is_pristine = !matches!(mode, RunPointMode::Loaded)
             && point.policy.is_none()
             && point.epoch.is_none()
-            && point.head.is_none();
-        if !is_pristine_delivery || !matches!(point.lookup, CommandLookup::Missing) {
+            && point.head.is_none()
+            && matches!(point.lookup, CommandLookup::Missing);
+        if !is_pristine {
             return Ok(point);
         }
-        match mode {
-            RunPointMode::InspectUnloaded => Err(Resolution::Missing),
-            RunPointMode::ExecuteUnloaded => {
-                ledger::open_initial(self.family.store.raw(), stream, FIRST_GENERATION)
-                    .await
-                    .map_err(Resolution::Advance)?;
-                self.point(stream, offer.key).await
-            }
-            RunPointMode::Loaded => Ok(point),
+        if offer.command.is_outbox_delivery() {
+            return match mode {
+                RunPointMode::InspectUnloaded => Err(Resolution::Missing),
+                RunPointMode::ExecuteUnloaded => {
+                    ledger::open_initial(self.family.store.raw(), stream, FIRST_GENERATION)
+                        .await
+                        .map_err(Resolution::Advance)?;
+                    self.point(stream, offer.key).await
+                }
+                RunPointMode::Loaded => Ok(point),
+            };
         }
+        if offer.command.is_reminder_delivery() && matches!(mode, RunPointMode::InspectUnloaded) {
+            return Err(Resolution::Missing);
+        }
+        Ok(point)
     }
 
     async fn run(
@@ -1005,6 +1063,7 @@ where
             epoch: read.epoch.map(HostingEpoch::new),
             head: read.head,
             revision: writer.revision,
+            horizon: None,
         };
         if let Err(run) = self.load(writer, id, stream, &fresh, &progress.scans).await {
             return run;
@@ -1039,7 +1098,7 @@ where
         Ok(())
     }
 
-    fn check_writer(
+    pub(super) fn check_writer(
         writer: &mut Writer<A, Codec>,
         current: Option<HostingEpoch>,
         head: Option<Version>,
@@ -1047,7 +1106,7 @@ where
         Self::check_writer_parts(writer.claim.epoch(), &mut writer.floor, current, head)
     }
 
-    fn check_point<Command: ?Sized>(
+    pub(super) fn check_point<Command: ?Sized>(
         writer: Option<&mut Writer<A, Codec>>,
         point: &Point<Backend::AllPosition>,
         command: Option<&Command>,
@@ -1077,12 +1136,11 @@ where
         }
     }
 
-    fn check_revision_parts(
+    pub(super) fn check_revision_policy(
         writer_revision: &mut PolicyRevision,
-        point: &Point<Backend::AllPosition>,
+        current: Option<PolicyRevision>,
     ) -> Result<(), ResolutionOf<Backend, A, Codec, Authority>> {
-        if let Some(policy) = &point.policy {
-            let current = policy.revision;
+        if let Some(current) = current {
             if current.get() < writer_revision.get() {
                 return Err(Resolution::Inbox(InboxViolation::PolicyRegressed {
                     floor: *writer_revision,
@@ -1092,6 +1150,16 @@ where
             *writer_revision = current;
         }
         Ok(())
+    }
+
+    fn check_revision_parts(
+        writer_revision: &mut PolicyRevision,
+        point: &Point<Backend::AllPosition>,
+    ) -> Result<(), ResolutionOf<Backend, A, Codec, Authority>> {
+        Self::check_revision_policy(
+            writer_revision,
+            point.policy.as_ref().map(|policy| policy.revision),
+        )
     }
 
     fn check_revision(
@@ -1114,7 +1182,7 @@ where
         Self::classify(stream, offer, point, progress).map_err(Run::Done)
     }
 
-    async fn load(
+    pub(super) async fn load(
         &self,
         writer: &mut Writer<A, Codec>,
         id: &EntityId<IdOf<A>>,
@@ -1206,7 +1274,7 @@ where
         }
     }
 
-    async fn attempt(
+    pub(super) async fn attempt(
         &self,
         id: &EntityId<IdOf<A>>,
         writer: &mut Writer<A, Codec>,
@@ -1218,7 +1286,7 @@ where
         let origin_scope = execution
             .offer
             .command
-            .has_outbox_drafts()
+            .has_event_metadata()
             .then(|| self.outbox_scope(id));
         let Writer {
             claim,

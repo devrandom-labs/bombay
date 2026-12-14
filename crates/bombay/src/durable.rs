@@ -23,6 +23,8 @@ pub use crate::domain::durable::{
 pub use crate::entity::durable::{DurablePanic, InterruptedBy};
 pub use crate::ports::identity::ProtocolName;
 use crate::ports::outbox::{OutboxDraft, OwnedDeliveryToken};
+pub use crate::ports::reminder::ReminderRefusal;
+use crate::ports::reminder::{OwnedReminderToken, ReminderDispatch, ReminderDraft};
 pub use aggregate::{EntityError, EntityRef, Handled, OutboxDelivery, Recorded, Uncertainty};
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{PrepareError, ReceiptMismatch};
@@ -36,6 +38,9 @@ pub use mnesis_port::{
     AssignedKeys, AuthorityError, Evidence, Namespace, RecordError, Resolution, ScopeError,
 };
 pub use outbox::{MnesisOutbox, MnesisOutboxError, OutboxMetadataError, OutboxStreamAddressing};
+pub use reminder::{
+    MnesisReminders, MnesisRemindersError, ReminderMetadataError, ReminderStreamAddressing,
+};
 pub use replay::{IncompatibleEvent, Quarantine};
 
 mod aggregate;
@@ -45,6 +50,7 @@ pub(crate) mod ledger;
 pub(crate) mod mnesis_port;
 pub(crate) mod namespace;
 pub(crate) mod outbox;
+pub(crate) mod reminder;
 mod replay;
 
 pub mod placement;
@@ -191,27 +197,40 @@ where
     })
 }
 
-/// Identity of one durable command or inbound outbox delivery.
+/// Atomic event-metadata attachment carried by an ordinary durable command.
 #[derive(Clone, Debug)]
-pub(crate) enum CommandIdentity {
-    Ordinary(OrdinaryCommandId),
-    OutboxDelivery(Box<OwnedDeliveryToken>),
+pub(crate) enum CommandAttachment {
+    None,
+    Outbox(Arc<[OutboxDraft]>),
+    Reminders(Arc<[ReminderDraft]>),
 }
 
-/// One command or inbound outbox delivery identity and its complete canonical representation.
+/// Identity of one durable command, inbound outbox delivery, or claimed reminder delivery.
+#[derive(Clone, Debug)]
+pub(crate) enum CommandIdentity {
+    Ordinary {
+        id: OrdinaryCommandId,
+        attachment: CommandAttachment,
+    },
+    OutboxDelivery(Box<OwnedDeliveryToken>),
+    ReminderDelivery(Box<OwnedReminderToken>),
+}
+
+/// One command or delivery identity and its complete canonical representation.
 #[derive(Clone, Debug)]
 pub(crate) struct CommandOffer {
     identity: CommandIdentity,
     original: Bytes,
-    outbox_drafts: Option<Arc<[OutboxDraft]>>,
 }
 
 impl CommandOffer {
     pub(crate) const fn new(id: OrdinaryCommandId, original: Bytes) -> Self {
         Self {
-            identity: CommandIdentity::Ordinary(id),
+            identity: CommandIdentity::Ordinary {
+                id,
+                attachment: CommandAttachment::None,
+            },
             original,
-            outbox_drafts: None,
         }
     }
 
@@ -225,9 +244,31 @@ impl CommandOffer {
         }
         let original = Bytes::from(outbox::canonical_command_with_outbox_bytes(payload, drafts));
         Self {
-            identity: CommandIdentity::Ordinary(id),
+            identity: CommandIdentity::Ordinary {
+                id,
+                attachment: CommandAttachment::Outbox(Arc::from(drafts)),
+            },
             original,
-            outbox_drafts: Some(Arc::from(drafts)),
+        }
+    }
+
+    pub(crate) fn with_reminders(
+        id: OrdinaryCommandId,
+        payload: &[u8],
+        drafts: &[ReminderDraft],
+    ) -> Self {
+        if drafts.is_empty() {
+            return Self::new(id, Bytes::copy_from_slice(payload));
+        }
+        let original = Bytes::from(reminder::canonical_command_with_reminders_bytes(
+            payload, drafts,
+        ));
+        Self {
+            identity: CommandIdentity::Ordinary {
+                id,
+                attachment: CommandAttachment::Reminders(Arc::from(drafts)),
+            },
+            original,
         }
     }
 
@@ -236,16 +277,22 @@ impl CommandOffer {
         Self {
             identity: CommandIdentity::OutboxDelivery(Box::new(token)),
             original,
-            outbox_drafts: None,
+        }
+    }
+
+    pub(crate) fn reminder_delivery(token: OwnedReminderToken, original: &[u8]) -> Self {
+        Self {
+            identity: CommandIdentity::ReminderDelivery(Box::new(token)),
+            original: Bytes::copy_from_slice(original),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn id(&self) -> OrdinaryCommandId {
         match &self.identity {
-            CommandIdentity::Ordinary(id) => *id,
-            CommandIdentity::OutboxDelivery(_) => {
-                panic!("CommandOffer::id() called on an OutboxDelivery offer")
+            CommandIdentity::Ordinary { id, .. } => *id,
+            CommandIdentity::OutboxDelivery(_) | CommandIdentity::ReminderDelivery(_) => {
+                panic!("CommandOffer::id() called on a delivery offer")
             }
         }
     }
@@ -258,12 +305,32 @@ impl CommandOffer {
         matches!(self.identity, CommandIdentity::OutboxDelivery(_))
     }
 
-    pub(crate) fn outbox_drafts(&self) -> Option<&[OutboxDraft]> {
-        self.outbox_drafts.as_deref()
+    pub(crate) const fn is_reminder_delivery(&self) -> bool {
+        matches!(self.identity, CommandIdentity::ReminderDelivery(_))
     }
 
     pub(crate) const fn has_outbox_drafts(&self) -> bool {
-        self.outbox_drafts.is_some()
+        matches!(
+            self.identity,
+            CommandIdentity::Ordinary {
+                attachment: CommandAttachment::Outbox(_),
+                ..
+            }
+        )
+    }
+
+    pub(crate) const fn has_reminder_drafts(&self) -> bool {
+        matches!(
+            self.identity,
+            CommandIdentity::Ordinary {
+                attachment: CommandAttachment::Reminders(_),
+                ..
+            }
+        )
+    }
+
+    pub(crate) const fn has_event_metadata(&self) -> bool {
+        self.has_outbox_drafts() || self.has_reminder_drafts()
     }
 
     pub(crate) fn original(&self) -> &[u8] {
@@ -286,10 +353,21 @@ impl CommandOffer {
     }
 
     pub(crate) const fn record_tag(&self) -> &'static str {
-        match (&self.identity, &self.outbox_drafts) {
-            (CommandIdentity::Ordinary(_), None) => "bombay.durable.command-result",
-            (CommandIdentity::Ordinary(_), Some(_)) => "bombay.durable.command-with-outbox-result",
-            (CommandIdentity::OutboxDelivery(_), _) => "bombay.durable.outbox-delivery-result",
+        match &self.identity {
+            CommandIdentity::Ordinary {
+                attachment: CommandAttachment::None,
+                ..
+            } => "bombay.durable.command-result",
+            CommandIdentity::Ordinary {
+                attachment: CommandAttachment::Outbox(_),
+                ..
+            } => "bombay.durable.command-with-outbox-result",
+            CommandIdentity::Ordinary {
+                attachment: CommandAttachment::Reminders(_),
+                ..
+            } => "bombay.durable.command-with-reminders-result",
+            CommandIdentity::OutboxDelivery(_) => "bombay.durable.outbox-delivery-result",
+            CommandIdentity::ReminderDelivery(_) => reminder::REMINDER_DELIVERY_RECORD_TAG,
         }
     }
 }
@@ -301,8 +379,15 @@ pub(crate) enum DurableRequest<A: Aggregate> {
         offer: CommandOffer,
         command: Box<dyn Decide<A>>,
     },
+    /// Verify an active claimed reminder and commit its correlated delivery command (`REM-05`, `REM-06`).
+    DeliverReminder {
+        dispatch: Box<ReminderDispatch>,
+        command: Box<dyn Decide<A>>,
+    },
     /// Read the recorded outcome of an earlier command.
     Recover(CommandOffer),
+    /// Ensure this activation holds an active writer claim and hydrated root (`REM-03`, `REM-06`).
+    Activate,
     /// Read the current state without writing.
     Read,
     /// Read the currently held writer `HostingEpoch`, if active, without writing or acquiring one.
