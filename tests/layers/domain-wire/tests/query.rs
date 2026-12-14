@@ -287,6 +287,8 @@ fn query_operation_compatibility_matrix_is_fail_closed() {
             OperationPermission::Send,
             OperationPermission::Stop,
             OperationPermission::Administer,
+            OperationPermission::Publish,
+            OperationPermission::Subscribe,
         ] {
             let is_read_only = mutability == OperationMutability::ReadOnly
                 && permission == OperationPermission::Send;

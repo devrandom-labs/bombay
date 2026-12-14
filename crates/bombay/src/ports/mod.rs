@@ -9,5 +9,8 @@ pub mod outbox;
 /// Durable reminder persistence, clock, delivery, and bounded dispatcher ports.
 pub mod reminder;
 
+/// Distributed topic checkpoint port, validated configs, and `OwnedItem` effects.
+pub mod topic;
+
 /// Bounded submission of protected datagrams between runtime sessions.
 pub mod transport;

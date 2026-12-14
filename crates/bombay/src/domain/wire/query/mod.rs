@@ -228,8 +228,11 @@ impl QueryKind {
         }
     }
 
-    /// Enforce `QUERY-01` operation compatibility (fail-closed: `Stop` and `Administer`
-    /// are always treated as [`OperationMutability::Mutating`] regardless of declared receiver).
+    /// Enforce `QUERY-01` operation compatibility (fail-closed: `Stop`,
+    /// `Administer`, `Publish`, and `Subscribe` are always treated as
+    /// [`OperationMutability::Mutating`] regardless of declared receiver;
+    /// topic permissions `Publish` and `Subscribe` are additionally rejected
+    /// fail-closed at the Layer 3 RPC envelope and `RemoteCaller` boundaries).
     ///
     /// # Errors
     /// Returns [`QueryRefusal::MutatingReadForbidden`] or
@@ -476,7 +479,7 @@ impl fmt::Display for ResponderGrantRefusal {
 
 impl std::error::Error for ResponderGrantRefusal {}
 
-const fn map_hosting_refusal(refusal: &AuthorizationRefusal) -> ResponderGrantRefusal {
+const fn map_hosting_refusal(refusal: AuthorizationRefusal) -> ResponderGrantRefusal {
     match refusal {
         AuthorizationRefusal::Expired => ResponderGrantRefusal::GrantExpired,
         AuthorizationRefusal::Stale => ResponderGrantRefusal::StaleControllerRevision,
@@ -512,7 +515,7 @@ pub fn verify_denial_responder_grant(
     authority
         .hosting
         .authorize(request, &authority.controller, authority.now)
-        .map_err(|refusal| map_hosting_refusal(&refusal))?;
+        .map_err(map_hosting_refusal)?;
     if authority.expected_epoch != ExpectedEpoch::Any {
         let auth_epoch = authority
             .authoritative_epoch

@@ -1,4 +1,10 @@
-//! Pure identity, grants, verification cache, and replay decisions.
+//! Pure identity, grants, verification cache, replay, discovery, and topic
+//! decisions.
+//!
+//! [`BoundedTopicIngress`] and [`TopicProvenanceTracker`] live in `topic`
+//! alongside [`RouteCache`] so they compile with zero `serde`, `tokio`, or
+//! `zenoh` dependencies in `bombay-domain-auth` and `bombay-runtime` under
+//! `sans-IO` Clippy rules and `domain-mutants` coverage.
 
 mod cache;
 mod discovery;
@@ -6,6 +12,7 @@ mod forwarding;
 mod grant;
 mod identity;
 mod replay;
+mod topic;
 
 pub use cache::{
     CacheContext, CacheLimits, CacheRecord, CachedVerification, VerificationCache, VerificationKey,
@@ -39,6 +46,13 @@ pub use identity::{
     VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 pub use replay::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
+pub use topic::{
+    BoundedTopicIngress, MAX_TOPIC_NAME_BYTES, PublisherKey, RecycledIngressItem,
+    SubscriberOverflowNotice, SubscriberOverflowPolicy, TopicAuthorityRequest,
+    TopicCheckpointRevisionState, TopicContract, TopicIngressPush, TopicIngressState, TopicName,
+    TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker, TopicPublicationBinding,
+    TopicPublisherId, TopicSequenceProvenance,
+};
 
 /// Whether two requests protect the same bytes.
 #[must_use]
