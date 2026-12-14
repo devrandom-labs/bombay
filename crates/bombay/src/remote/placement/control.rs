@@ -19,8 +19,9 @@ use crate::ports::placement::{
     PlacementPortError, PlacementRead, PlacementScope, ReconcileOutcome,
 };
 
-/// A placement claim the authority did not release; retry
-/// [`PlacementAuthorityPort::release`] with `claim` so its lease is not stranded until expiry.
+/// A placement claim the authority did not release because it was unreachable or its outcome is
+/// uncertain; retry [`PlacementAuthorityPort::release`] with `claim` so its lease is not stranded
+/// until expiry. A claim the authority reports already gone is never an `UnreleasedClaim`.
 #[must_use]
 #[derive(Debug, thiserror::Error)]
 #[error("placement authority did not release the claim at epoch {:?}", .claim.epoch)]
@@ -188,13 +189,27 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
         })
     }
 
-    /// Release `claim` at the authority, returning it when the authority did not.
+    /// Release `claim` at the authority, returning it when the authority did not and the claim
+    /// is not already relinquished.
     async fn release_claim(
         &self,
         claim: PlacementClaim,
     ) -> Option<UnreleasedClaim<Authority::Error>> {
         let released = self.authority.release(&claim).await;
-        released.err().map(|cause| UnreleasedClaim { claim, cause })
+        released
+            .err()
+            .filter(|cause| !cause.is_relinquished())
+            .map(|cause| UnreleasedClaim { claim, cause })
+    }
+
+    /// Retain `failure` for [`PlacedMeshControl::take_startup_failure`] and return its refusal.
+    fn refuse_startup(
+        &self,
+        failure: PlacedMeshControlError<Authority::Error>,
+    ) -> AuthorizationRefusal {
+        let refusal = startup_refusal(&failure);
+        *self.startup_failure.lock() = Some(failure);
+        refusal
     }
 
     /// Acquire every declared bound protocol, rolling back earlier grants when one fails and
@@ -206,9 +221,15 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
     ) -> Result<(), AuthorizationRefusal> {
         let bindings = protocols
             .iter()
-            .map(|declared| self.bindings.get(&declared.protocol))
-            .collect::<Option<Vec<_>>>()
-            .ok_or(AuthorizationRefusal::Hosting)?;
+            .map(|declared| {
+                self.bindings.get(&declared.protocol).ok_or_else(|| {
+                    PlacedMeshControlError::UnmappedProtocol {
+                        protocol: declared.protocol.clone(),
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|failure| self.refuse_startup(failure))?;
         let mut acquired: Vec<PlacementGrant> = Vec::with_capacity(bindings.len());
         for binding in bindings {
             match self
@@ -218,9 +239,7 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
                 Ok(grant) => acquired.push(grant),
                 Err(error) => {
                     let failure = self.roll_back(&session.table, acquired, error).await;
-                    let refusal = startup_refusal(&failure);
-                    *self.startup_failure.lock() = Some(failure);
-                    return Err(refusal);
+                    return Err(self.refuse_startup(failure));
                 }
             }
         }
@@ -454,7 +473,9 @@ impl<Authority: PlacementAuthorityPort> PlacedMeshControl<Authority> {
     /// Admission stays closed when the release fails, and the table no longer holds the grant,
     /// so a repeated call returns [`PlacedMeshControlError::NoLocalGrant`]: retry
     /// [`PlacementAuthorityPort::release`] with the claim carried by
-    /// [`PlacedMeshControlError::Release`] instead.
+    /// [`PlacedMeshControlError::Release`] instead. A claim the authority reports already gone
+    /// (superseded, expired, vacated, or another holder's) returns
+    /// [`PlacedMeshControlError::Port`] with that fence refusal and needs no retry.
     ///
     /// # Errors
     /// Returns [`PlacedMeshControlError`] for an unstarted session, a missing local grant, or
@@ -473,10 +494,14 @@ impl<Authority: PlacementAuthorityPort> PlacedMeshControl<Authority> {
         let _closed = table.remove_claim(grant.claim());
         let released = self.state.authority.release(grant.claim()).await;
         released.map_err(|cause| {
-            PlacedMeshControlError::Release(Box::new(UnreleasedClaim {
-                claim: grant.into_claim(),
-                cause,
-            }))
+            if cause.is_relinquished() {
+                PlacedMeshControlError::Port(cause)
+            } else {
+                PlacedMeshControlError::Release(Box::new(UnreleasedClaim {
+                    claim: grant.into_claim(),
+                    cause,
+                }))
+            }
         })
     }
 }

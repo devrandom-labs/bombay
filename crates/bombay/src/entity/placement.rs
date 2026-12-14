@@ -7,9 +7,9 @@ use core::fmt;
 use core::future::Future;
 
 use crate::ports::placement::{
-    ActiveGrantError, ActiveGrantTable, AuthorityClock, AuthorityTime, FenceRefusal,
-    GrantAcquisition, Holder, PlacementAuthorityPort, PlacementClaim, PlacementEpochFence,
-    PlacementGrant, PlacementPortError, PlacementScope, SharedStormLimiter, StormRefusal,
+    ActiveGrantError, ActiveGrantTable, AuthorityClock, AuthorityTime, GrantAcquisition, Holder,
+    PlacementAuthorityPort, PlacementClaim, PlacementEpochFence, PlacementGrant,
+    PlacementPortError, PlacementScope, SharedStormLimiter, StormRefusal,
 };
 
 use super::{
@@ -366,7 +366,7 @@ impl<Inner, Authority, Resolver, Clock, Observer>
             .await;
         let release_result = match self.authority.release(claim).await {
             Ok(_) => Ok(()),
-            Err(err) if is_already_relinquished(&err) => Ok(()),
+            Err(err) if err.is_relinquished() => Ok(()),
             Err(err) => Err(err),
         };
         match (inner_retire, release_result) {
@@ -420,20 +420,6 @@ fn forced_retirement_mode() -> RetirementMode {
         stage: DrainStage::Retirement,
         outstanding_reservations: 0,
     })
-}
-
-fn is_already_relinquished<PortError: Error + Send + Sync + 'static>(
-    error: &PlacementPortError<PortError>,
-) -> bool {
-    matches!(
-        error.as_fence(),
-        Some(
-            FenceRefusal::Epoch(_)
-                | FenceRefusal::Expired { .. }
-                | FenceRefusal::Vacant { .. }
-                | FenceRefusal::WrongHolder
-        )
-    )
 }
 
 impl<Id, Command, Inner, Authority, Resolver, Clock, Observer> LocalEntityRuntime<Id, Command>
@@ -637,7 +623,7 @@ where
         // 3. Voluntarily release the grant THIRD.
         let release_result = match self.authority.release(lease.grant.claim()).await {
             Ok(_) => Ok(()),
-            Err(err) if is_already_relinquished(&err) => Ok(()),
+            Err(err) if err.is_relinquished() => Ok(()),
             Err(err) => Err(err),
         };
         match (inner_result, release_result) {

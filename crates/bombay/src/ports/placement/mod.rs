@@ -234,6 +234,21 @@ impl<Cause: Error + Send + Sync + 'static> PlacementPortError<Cause> {
             | Self::Uncertain(_) => None,
         }
     }
+
+    /// Whether the authority refused a release because the claim is already gone: superseded,
+    /// expired, vacated, or held by another holder. Retrying such a release can never succeed.
+    #[must_use]
+    pub(crate) const fn is_relinquished(&self) -> bool {
+        matches!(
+            self.as_fence(),
+            Some(
+                FenceRefusal::Epoch(_)
+                    | FenceRefusal::Expired { .. }
+                    | FenceRefusal::Vacant { .. }
+                    | FenceRefusal::WrongHolder
+            )
+        )
+    }
 }
 
 impl<Cause: Error + Send + Sync + 'static> From<PlacementRefusal<'_>>

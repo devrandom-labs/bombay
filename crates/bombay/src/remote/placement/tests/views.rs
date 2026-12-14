@@ -122,3 +122,35 @@ fn the_cache_evicts_its_least_recently_recorded_scope_at_capacity() {
     assert_eq!(views.observed(&first), Some(vacant(&first, epoch(2), 2)));
     assert_eq!(views.observed(&third), Some(vacant(&third, epoch(1), 1)));
 }
+
+fn unassigned(scope: &PlacementScope, now: u64) -> PlacementRead {
+    PlacementRead::source_unavailable(PlacementRow {
+        scope: scope.clone(),
+        ownership: Ownership::Unassigned,
+        now: AuthorityTime(now),
+    })
+}
+
+#[test]
+fn a_same_tick_read_with_an_earlier_expiry_never_shortens_a_renewed_lease() {
+    let views = cache(4);
+    let scope = counter_scope();
+    let renewed = held(&scope, &peer_holder(), epoch(1), 120, 5);
+    views.record(&scope, renewed.clone());
+    views.record(&scope, held(&scope, &peer_holder(), epoch(1), 100, 5));
+    assert_eq!(views.observed(&scope), Some(renewed));
+}
+
+#[test]
+fn unassigned_orders_before_every_issued_epoch() {
+    let views = cache(4);
+    let scope = counter_scope();
+    views.record(&scope, unassigned(&scope, 1));
+    let first = held(&scope, &peer_holder(), epoch(1), 100, 1);
+    views.record(&scope, first.clone());
+    assert_eq!(views.observed(&scope), Some(first));
+    let released = vacant(&scope, epoch(1), 2);
+    views.record(&scope, released.clone());
+    views.record(&scope, unassigned(&scope, 3));
+    assert_eq!(views.observed(&scope), Some(released));
+}

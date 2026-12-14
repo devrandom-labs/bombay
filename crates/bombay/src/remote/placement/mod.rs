@@ -218,11 +218,13 @@ impl From<&Ownership> for OwnershipProgress {
     }
 }
 
-/// Position of one authoritative row: ownership progression first, then authority time.
+/// Position of one authoritative row: ownership progression first, then authority time, then
+/// the held lease's expiry, so a same-tick pre-renewal read never shortens a renewed lease.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ObservationMark {
     progress: OwnershipProgress,
     now: AuthorityTime,
+    expires_at: Option<AuthorityTime>,
 }
 
 impl ObservationMark {
@@ -233,6 +235,10 @@ impl ObservationMark {
             .map(|row| Self {
                 progress: OwnershipProgress::from(&row.ownership),
                 now: row.now,
+                expires_at: match &row.ownership {
+                    Ownership::Held(lease) => Some(lease.expires_at()),
+                    Ownership::Unassigned | Ownership::Vacant(_) => None,
+                },
             })
     }
 }
@@ -269,7 +275,7 @@ impl PlacementViewCache {
     /// Record one observation and evict the oldest scope at capacity.
     ///
     /// A row behind the scope's highest seen ownership progression (or, at equal progression,
-    /// behind its authority time) is ignored, so a late read never resurrects a superseded or
+    /// behind its authority time, then its held lease's expiry) is ignored, so a late read never resurrects a superseded or
     /// released grant. An unavailable read replaces the cached view (failing closed) but keeps
     /// the high-water mark, so a stale row arriving after it is still ignored.
     pub(crate) fn record(&self, scope: &PlacementScope, read: PlacementRead) {

@@ -25,6 +25,7 @@ enum AcquireScript {
 enum ReleaseScript {
     Release,
     Unavailable,
+    AlreadyExpired,
 }
 
 /// An in-memory authority whose `acquire` and `release` follow a script.
@@ -88,6 +89,11 @@ impl PlacementAuthorityPort for ScriptedAuthority {
         match self.release {
             ReleaseScript::Release => self.inner.release(claim).await.map_err(lift),
             ReleaseScript::Unavailable => Err(PlacementPortError::Unavailable(ScriptedFault)),
+            ReleaseScript::AlreadyExpired => {
+                Err(PlacementPortError::Fence(FenceRefusal::Expired {
+                    at: self.inner.now(),
+                }))
+            }
         }
     }
 
@@ -230,7 +236,10 @@ async fn renew_local_grant_extends_the_installed_grant() {
     start(&identity, &["Counter"]).await.expect("session bound");
     let control = identity.control();
     let grant = live_counter(&control);
-    let term = NonZeroU64::new(LEASE_TERM + 1).expect("positive term");
+    let term = LEASE_TERM
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .expect("positive term");
     let renewed = control
         .renew_local_grant(&counter_scope(), term)
         .await
@@ -238,7 +247,7 @@ async fn renew_local_grant_extends_the_installed_grant() {
     assert_eq!(renewed.claim(), grant.claim());
     assert_eq!(
         renewed.expires_at(),
-        AuthorityTime(grant.expires_at().0 + 1)
+        AuthorityTime(grant.expires_at().0.checked_add(1).expect("expiry fits"))
     );
     assert_eq!(live_counter(&control), renewed);
 }
@@ -697,4 +706,88 @@ async fn acquire_ledger_for_peer(authority: &InMemoryPlacementAuthority) -> Plac
         })
         .await
         .expect("peer holds the ledger")
+}
+
+#[tokio::test]
+async fn a_second_session_for_another_runtime_is_refused() {
+    let authority = open_authority();
+    let identity = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard().with_startup_mode(StartupPlacementMode::Standby),
+    );
+    start(&identity, &["Counter"]).await.expect("session bound");
+    assert_eq!(
+        identity
+            .prepare_placed_session(&runtime("other-rt"), &declared(&["Counter"]))
+            .await,
+        Err(AuthorizationRefusal::Session)
+    );
+    assert_eq!(identity.control().local_holder(), Some(host_holder()));
+}
+
+#[tokio::test]
+async fn an_unmapped_declared_protocol_is_retained_as_the_startup_failure() {
+    let authority = open_authority();
+    let identity = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    assert_eq!(
+        start(&identity, &["Ledger"]).await,
+        Err(AuthorizationRefusal::Hosting)
+    );
+    let Some(PlacedMeshControlError::UnmappedProtocol { protocol: unmapped }) =
+        identity.control().take_startup_failure()
+    else {
+        panic!("the unmapped protocol must be retained");
+    };
+    assert_eq!(unmapped, protocol("Ledger"));
+}
+
+#[tokio::test]
+async fn releasing_an_expired_grant_reports_the_fence_not_a_retryable_claim() {
+    let authority = open_authority();
+    let identity = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    start(&identity, &["Counter"]).await.expect("session bound");
+    let control = identity.control();
+    let grant = live_counter(&control);
+    authority
+        .advance_clock(grant.expires_at())
+        .expect("clock advances");
+    let Err(PlacedMeshControlError::Port(cause)) =
+        control.release_local_grant(&counter_scope()).await
+    else {
+        panic!("an expired release must report the authority's fence refusal");
+    };
+    assert!(cause.is_relinquished());
+    assert!(matches!(
+        cause.as_fence(),
+        Some(FenceRefusal::Expired { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_rollback_release_of_an_already_gone_claim_is_not_unreleased() {
+    let authority = ScriptedAuthority::new(AcquireScript::Grant, ReleaseScript::AlreadyExpired);
+    acquire_ledger_for_peer(&authority.inner).await;
+    let identity = scripted(
+        &authority,
+        PlacedMeshConfig::standard().with_binding(ledger_binding()),
+    );
+    assert_eq!(
+        start(&identity, &["Counter", "Ledger"]).await,
+        Err(AuthorizationRefusal::Hosting)
+    );
+    assert!(matches!(
+        identity.control().take_startup_failure(),
+        Some(PlacedMeshControlError::Port(PlacementPortError::Refused(
+            OwnedPlacementRefusal::Held { .. }
+        )))
+    ));
 }
