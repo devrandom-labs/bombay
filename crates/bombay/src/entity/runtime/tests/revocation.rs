@@ -188,7 +188,7 @@ impl LocalEntityRuntime<u64, u64> for ShutdownWitness {
 async fn revoked_incarnation_never_starts_its_queued_backlog() {
     const QUEUED: u64 = 3;
     let addresses = ApplicationAddresses::new();
-    let caller = ActorInterface::new((), addresses.clone(), crate::MailboxCapacity::default())
+    let caller = ActorInterface::new((), addresses.clone(), MailboxCapacity::default())
         .external::<MessageProtocol<MailAddr, Never>>()
         .expect("the actual external origin is established");
     let (started_tx, mut started) = started_channel::channel(8);
@@ -221,16 +221,13 @@ async fn revoked_incarnation_never_starts_its_queued_backlog() {
         },
     );
     let id = EntityId::new(11);
-    assert!(matches!(
-        runtime.admit(caller.address(), id, 0).await,
-        Ok(())
-    ));
-    assert_eq!(started.recv().await, Some(0), "command 0 is in flight");
+    let admitted = runtime.admit(caller.address(), id, 0).await;
+    assert!(matches!(admitted, Ok(())));
+    let first_started = started.recv().await;
+    assert_eq!(first_started, Some(0), "command 0 is in flight");
     for command in 1..=QUEUED {
-        assert!(matches!(
-            runtime.admit(caller.address(), id, command).await,
-            Ok(())
-        ));
+        let admitted = runtime.admit(caller.address(), id, command).await;
+        assert!(matches!(admitted, Ok(())));
     }
     let activation = runtime
         .inner
@@ -238,10 +235,9 @@ async fn revoked_incarnation_never_starts_its_queued_backlog() {
         .current_activation(&id)
         .expect("the incarnation is active");
 
-    assert_eq!(
-        runtime.runtime().revoke_activation(&id, activation),
-        Revocation::Begun
-    );
+    let revocation = runtime.runtime().revoke_activation(&id, activation);
+
+    assert_eq!(revocation, Revocation::Begun);
     // A graceful drain never retires while command 0 blocks its fence, so the
     // bounded wait lets that defect complete and fail the backlog assertion.
     let shutdown_requested = timeout(Duration::from_secs(2), requested.notified())
@@ -274,16 +270,14 @@ async fn revoked_incarnation_never_starts_its_queued_backlog() {
             outstanding_reservations: 0,
         }]
     );
-    assert_eq!(
-        runtime.runtime().revoke_activation(&id, activation),
-        Revocation::Gone
-    );
+    let revocation = runtime.runtime().revoke_activation(&id, activation);
+    assert_eq!(revocation, Revocation::Gone);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn revocation_names_only_the_requested_incarnation() {
     let addresses = ApplicationAddresses::new();
-    let caller = ActorInterface::new((), addresses.clone(), crate::MailboxCapacity::default())
+    let caller = ActorInterface::new((), addresses.clone(), MailboxCapacity::default())
         .external::<MessageProtocol<MailAddr, Never>>()
         .expect("the actual external origin is established");
     let records = Arc::new(Balances::default());
@@ -302,10 +296,8 @@ async fn revocation_names_only_the_requested_incarnation() {
     );
     let runtime = EntityRuntime::new(DirectoryConfig::default(), native);
     let id = EntityId::new(5);
-    assert!(matches!(
-        runtime.admit(caller.address(), id, 1).await,
-        Ok(())
-    ));
+    let admitted = runtime.admit(caller.address(), id, 1).await;
+    assert!(matches!(admitted, Ok(())));
     let current = runtime
         .inner
         .directory
@@ -314,24 +306,22 @@ async fn revocation_names_only_the_requested_incarnation() {
     let stale = ActivationId::new(NonZeroU64::MAX);
     assert_ne!(current, stale);
     let inner = runtime.runtime();
-    assert_eq!(inner.revoke_activation(&id, stale), Revocation::Gone);
-    assert_eq!(inner.drain_activation(&id, stale), Revocation::Gone);
-    assert_eq!(inner.drain_activation(&id, current), Revocation::Begun);
-    assert_eq!(
-        inner.drain_activation(&id, current),
-        Revocation::AlreadyRetiring
-    );
-    assert_eq!(inner.revoke_activation(&id, stale), Revocation::Gone);
+    let revocation = inner.revoke_activation(&id, stale);
+    assert_eq!(revocation, Revocation::Gone);
+    let revocation = inner.drain_activation(&id, stale);
+    assert_eq!(revocation, Revocation::Gone);
+    let revocation = inner.drain_activation(&id, current);
+    assert_eq!(revocation, Revocation::Begun);
+    let revocation = inner.drain_activation(&id, current);
+    assert_eq!(revocation, Revocation::AlreadyRetiring);
+    let revocation = inner.revoke_activation(&id, stale);
+    assert_eq!(revocation, Revocation::Gone);
     let shutdown = runtime.shutdown().await;
     assert!(matches!(shutdown, EntityShutdown::Settled { .. }));
-    assert_eq!(
-        runtime.runtime().revoke_activation(&id, current),
-        Revocation::ShuttingDown
-    );
-    assert_eq!(
-        runtime.runtime().drain_activation(&id, current),
-        Revocation::ShuttingDown
-    );
+    let revocation = runtime.runtime().revoke_activation(&id, current);
+    assert_eq!(revocation, Revocation::ShuttingDown);
+    let revocation = runtime.runtime().drain_activation(&id, current);
+    assert_eq!(revocation, Revocation::ShuttingDown);
 }
 
 #[test]

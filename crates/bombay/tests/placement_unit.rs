@@ -15,8 +15,8 @@ use std::time::Duration;
 use bombay::durable::placement::{AssignmentRequest, Assignments, InMemoryAssignmentError};
 
 use bombay::entity::{
-    Activated, ActivationId, DirectoryConfig, EntityId, EntityRuntime, FenceFailure,
-    GrantGatedActivationError, GrantGatedEntityRuntime, GrantGatedRetirementFailure,
+    Activated, ActivationId, DirectoryConfig, DrainFailure, DrainStage, EntityId, EntityRuntime,
+    FenceFailure, GrantGatedActivationError, GrantGatedEntityRuntime, GrantGatedRetirementFailure,
     LocalEntityRuntime, OwnershipEnforcement, Passivation, PlacementScopeResolver, RetirementMode,
     Revocation,
 };
@@ -712,6 +712,7 @@ struct ScriptedInnerRuntime {
     clock: StepClock,
     activations: Arc<AtomicUsize>,
     retirements: Arc<AtomicUsize>,
+    retirement_modes: Arc<Mutex<Vec<RetirementMode>>>,
 }
 
 impl LocalEntityRuntime<String, String> for ScriptedInnerRuntime {
@@ -788,8 +789,9 @@ impl LocalEntityRuntime<String, String> for ScriptedInnerRuntime {
         _entity_id: &EntityId<String>,
         _activation_id: ActivationId,
         _lease: Self::Lease,
-        _retirement: RetirementMode,
+        retirement: RetirementMode,
     ) -> impl Future<Output = Result<(), Self::RetirementFailure>> + Send {
+        self.retirement_modes.lock().push(retirement);
         self.retirements.fetch_add(1, Ordering::AcqRel);
         let behavior = *self.behavior.lock();
         ready(match behavior {
@@ -924,6 +926,7 @@ async fn grant_gated_runtime_pre_and_post_hydration_expiry_inner_fail_and_retire
         clock: step_clock.clone(),
         activations: Arc::new(AtomicUsize::new(0)),
         retirements: Arc::new(AtomicUsize::new(0)),
+        retirement_modes: Arc::new(Mutex::new(Vec::new())),
     };
     let table = ActiveGrantTable::standard(h_a.clone());
     let storm = SharedStormLimiter::new(
@@ -1632,6 +1635,7 @@ fn ownership_fixture(name: &str) -> OwnershipFixture {
         clock: step_clock.clone(),
         activations: Arc::new(AtomicUsize::new(0)),
         retirements: Arc::new(AtomicUsize::new(0)),
+        retirement_modes: Arc::new(Mutex::new(Vec::new())),
     };
     let gated = GrantGatedEntityRuntime::new(
         inner.clone(),
@@ -1700,13 +1704,12 @@ impl OwnershipFixture {
 #[tokio::test]
 async fn enforce_ownership_retires_a_relocated_incarnation_and_reactivates_under_a_newer_grant() {
     let fx = ownership_fixture("relocation-unit");
-    assert_eq!(
-        fx.entities
-            .enforce_ownership(&fx.scope)
-            .await
-            .expect("observe"),
-        OwnershipEnforcement::NotHeld
-    );
+    let before_admission = fx
+        .entities
+        .enforce_ownership(&fx.scope)
+        .await
+        .expect("observe");
+    assert_eq!(before_admission, OwnershipEnforcement::NotHeld);
     fx.admit("c0").await;
     assert_eq!(fx.entities.held_scopes(), vec![fx.scope.clone()]);
     let grant_a = fx.authority_grant().await;
@@ -1729,14 +1732,15 @@ async fn enforce_ownership_retires_a_relocated_incarnation_and_reactivates_under
         .await
         .expect("observe");
     let OwnershipEnforcement::Ended {
+        activation,
         reconcile,
         standing,
         retirement,
-        ..
     } = enforcement
     else {
         panic!("a superseded claim must end, got {enforcement:?}");
     };
+    assert_eq!(activation, ActivationId::new(nz64(1)));
     assert_eq!(reconcile, ReconcileOutcome::Evicted(grant_a.clone()));
     assert!(matches!(
         standing,
@@ -1748,21 +1752,62 @@ async fn enforce_ownership_retires_a_relocated_incarnation_and_reactivates_under
     ));
     assert_eq!(retirement, Revocation::Begun);
     fx.retirements_reach(1).await;
+    assert_eq!(
+        *fx.inner.retirement_modes.lock(),
+        vec![RetirementMode::Forced(DrainFailure {
+            stage: DrainStage::FenceEnqueue,
+            outstanding_reservations: 0,
+        })]
+    );
     assert_eq!(fx.entities.held_scopes(), Vec::<PlacementScope>::new());
 
-    assert_eq!(
-        fx.mem_auth
-            .release(grant_b.claim())
-            .await
-            .expect("B releases"),
-        epoch(2)
-    );
+    let vacated = fx
+        .mem_auth
+        .release(grant_b.claim())
+        .await
+        .expect("B releases");
+    assert_eq!(vacated, epoch(2));
     fx.admit("c1").await;
     assert_eq!(fx.inner.activations.load(Ordering::Acquire), 2);
     assert_eq!(fx.entities.held_scopes(), vec![fx.scope.clone()]);
     let regranted = fx.authority_grant().await;
     assert_eq!(regranted.claim().holder, fx.h_a);
     assert_eq!(regranted.claim().epoch, epoch(3));
+}
+
+#[tokio::test]
+async fn enforce_ownership_drains_gracefully_when_the_lease_lapsed_without_a_successor() {
+    let fx = ownership_fixture("lapse-unit");
+    fx.admit("c0").await;
+    let grant_a = fx.authority_grant().await;
+    assert_eq!(grant_a.expires_at(), AuthorityTime(11));
+    fx.advance(12);
+    let enforcement = fx
+        .entities
+        .enforce_ownership(&fx.scope)
+        .await
+        .expect("observe");
+    assert_eq!(
+        enforcement,
+        OwnershipEnforcement::Ended {
+            activation: ActivationId::new(nz64(1)),
+            reconcile: ReconcileOutcome::Evicted(grant_a),
+            standing: ClaimStanding::Ended {
+                authority: Err(FenceRefusal::Expired {
+                    at: AuthorityTime(11)
+                }),
+                floor: Some(epoch(1)),
+                pace: RetirementPace::Graceful,
+            },
+            retirement: Revocation::Begun,
+        }
+    );
+    fx.retirements_reach(1).await;
+    assert_eq!(
+        *fx.inner.retirement_modes.lock(),
+        vec![RetirementMode::Graceful]
+    );
+    assert_eq!(fx.entities.held_scopes(), Vec::<PlacementScope>::new());
 }
 
 #[tokio::test]
@@ -1788,11 +1833,10 @@ async fn renewing_tick_keeps_an_entity_live_for_three_lease_terms() {
     }
     assert_eq!(fx.inner.retirements.load(Ordering::Acquire), 0);
 
-    assert_eq!(
-        fx.entities
-            .passivate(&EntityId::new(String::from(OWNED_ENTITY))),
-        Passivation::Begun
-    );
+    let passivation = fx
+        .entities
+        .passivate(&EntityId::new(String::from(OWNED_ENTITY)));
+    assert_eq!(passivation, Passivation::Begun);
     fx.retirements_reach(1).await;
     assert_eq!(fx.entities.held_scopes(), Vec::<PlacementScope>::new());
     fx.admit("c1").await;
@@ -1869,10 +1913,8 @@ async fn renew_through_extends_only_the_requested_claim() {
             .with_initial_time(AuthorityTime(1));
     let table = ActiveGrantTable::standard(h_a.clone());
 
-    assert!(matches!(
-        table.renew_through(&authority, &sc_a, nz64(10)).await,
-        Err(GrantRenewalError::NoLocalGrant)
-    ));
+    let renewal = table.renew_through(&authority, &sc_a, nz64(10)).await;
+    assert!(matches!(renewal, Err(GrantRenewalError::NoLocalGrant)));
 
     let grant_a = authority
         .acquire(sample_acquisition(
@@ -1884,8 +1926,9 @@ async fn renew_through_extends_only_the_requested_claim() {
         .await
         .expect("acquire A");
     table.install_live(grant_a.clone()).expect("install A");
+    let renewal = table.renew_through(&authority, &sc_a, nz64(10)).await;
     assert!(matches!(
-        table.renew_through(&authority, &sc_a, nz64(10)).await,
+        renewal,
         Err(GrantRenewalError::Port(PlacementPortError::Refused(
             OwnedPlacementRefusal::ExpiryNotExtended {
                 current: AuthorityTime(11),
@@ -1898,8 +1941,9 @@ async fn renew_through_extends_only_the_requested_claim() {
     let uncertain = RenewalDouble {
         answer: RenewalAnswer::Uncertain,
     };
+    let renewal = table.renew_through(&uncertain, &sc_a, nz64(10)).await;
     assert!(matches!(
-        table.renew_through(&uncertain, &sc_a, nz64(10)).await,
+        renewal,
         Err(GrantRenewalError::Port(PlacementPortError::Uncertain(
             SyntheticError
         )))
@@ -1947,8 +1991,9 @@ async fn renew_through_extends_only_the_requested_claim() {
     authority
         .advance_clock(AuthorityTime(5))
         .expect("advance authority clock");
+    let renewal = table.renew_through(&authority, &sc_a, nz64(10)).await;
     assert!(matches!(
-        table.renew_through(&authority, &sc_a, nz64(10)).await,
+        renewal,
         Err(GrantRenewalError::Port(PlacementPortError::Fence(
             FenceRefusal::Epoch(_)
         )))

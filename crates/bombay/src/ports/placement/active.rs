@@ -121,7 +121,9 @@ pub enum ReconcileOutcome {
 /// Retirement pace selected by an ownership end (`FAIL-02`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetirementPace {
-    /// The evidence proves no successor holds the scope; queued work may drain behind a fence.
+    /// The read proves no successor held the scope at the read, so queued work may drain
+    /// behind a fence; a successor acquired later is caught by the next enforcement, which
+    /// escalates the drain to a forced retirement.
     Graceful,
     /// A successor may hold the scope; queued work must not run.
     Forced,
@@ -134,6 +136,7 @@ pub enum ClaimStanding {
     /// `claim` is the installed entry; `admission` is [`ActiveGrantTable::check_live`] at `now`,
     /// and a lapsed local deadline only restricts.
     Live {
+        /// Local admission for `claim` at `now`.
         admission: Result<PlacementGrant, PlacementAdmissionRefusal>,
     },
     /// `claim` is no longer installed.
@@ -142,6 +145,7 @@ pub enum ClaimStanding {
         authority: Result<(), FenceRefusal>,
         /// The scope floor after reconciliation, if retained.
         floor: Option<OwnershipEpoch>,
+        /// How the incarnation holding `claim` retires.
         pace: RetirementPace,
     },
 }
@@ -149,21 +153,27 @@ pub enum ClaimStanding {
 /// Failure of [`ActiveGrantTable::renew_through`].
 #[derive(Debug, thiserror::Error)]
 pub enum GrantRenewalError<Cause: Error + Send + Sync + 'static> {
+    /// The table holds no live grant for the scope; nothing was sent to the authority.
     #[error("no live local grant for the scope")]
     NoLocalGrant,
     /// The authority committed `renewed`, but it is not the requested claim; the table is not touched.
     #[error("authority renewed a different claim than requested")]
     ClaimMismatch {
+        /// The claim the table asked the authority to renew.
         requested: Box<PlacementClaim>,
+        /// The grant the authority committed instead.
         renewed: Box<PlacementGrant>,
     },
     /// The authority committed `renewed`, but the table refused it.
     #[error("active grant table refused the committed renewal")]
     ActiveGrant {
+        /// The table's refusal.
         #[source]
         error: ActiveGrantError,
+        /// The grant the authority committed.
         renewed: Box<PlacementGrant>,
     },
+    /// The authority refused the renewal or its outcome is uncertain.
     #[error("placement authority refused or could not renew")]
     Port(#[source] PlacementPortError<Cause>),
 }
@@ -811,7 +821,9 @@ impl ActiveGrantTable {
     /// the table entry only when the authority renewed exactly that claim.
     ///
     /// An `Uncertain` renewal is returned as [`GrantRenewalError::Port`]; the table keeps
-    /// the old expiry.
+    /// the old expiry. A concurrent reconcile that installs the same renewed grant first
+    /// makes this call report [`GrantRenewalError::ActiveGrant`] with `InvalidRenewal`,
+    /// while the table already holds `renewed`.
     ///
     /// # Errors
     /// Returns [`GrantRenewalError::NoLocalGrant`], [`GrantRenewalError::Port`],

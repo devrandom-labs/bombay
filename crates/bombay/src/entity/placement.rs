@@ -314,15 +314,22 @@ pub enum OwnershipEnforcement {
     NotHeld,
     /// The promoted activation's claim is still installed.
     Live {
+        /// The promoted activation holding the scope.
         activation: ActivationId,
+        /// The table's reconciliation of this tick's read.
         reconcile: ReconcileOutcome,
+        /// Local admission for the claim at this tick.
         admission: Result<PlacementGrant, PlacementAdmissionRefusal>,
     },
     /// The promoted activation's claim ended; `retirement` reports the exact incarnation's retirement.
     Ended {
+        /// The promoted activation whose claim ended.
         activation: ActivationId,
+        /// The table's reconciliation of this tick's read.
         reconcile: ReconcileOutcome,
+        /// Why the claim ended and at which pace it retires.
         standing: ClaimStanding,
+        /// The outcome of retiring exactly `activation`.
         retirement: Revocation,
     },
 }
