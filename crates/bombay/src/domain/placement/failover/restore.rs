@@ -72,7 +72,7 @@ pub(crate) enum SnapshotRestoreFence<'scope> {
 
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum RestoreRefusal {
+pub enum RestoreRefusal {
     Unavailable,
     WrongScope,
     PlacementEpoch {
