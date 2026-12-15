@@ -24,13 +24,16 @@ use bombay::ports::placement::{
     PlacementEpochFence, PlacementGrant, PlacementMode, PlacementScope, ReconcileOutcome,
     ReplicationMode, Resources, StaticMembership,
 };
+use bombay::ports::topic::{
+    TopicName, TopicPublisherConfig, TopicSequenceProvenance, TopicSubscriberConfig,
+};
 use bombay::prelude::*;
 use bombay::remote::{
     AuthorizationRefusal, ConfiguredIdentity, ControllerAuthorityFallback, ExpectedEpoch, Exposed,
     InboundOutboxDelivery, MeshStartupError, Meshed, Network, OutboxDeliveryOutcome,
     OutboxResponder, PlacedMeshConfig, PlacedMeshControl, PlacedMeshIdentity,
     PlacedProtocolBinding, RemoteRefusal, RemoteUncertainty, ResponderGrantRefusal,
-    StartupPlacementMode,
+    StartupPlacementMode, TopicRecv, TopicSubscriberMatch,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{RunningApp, StartupError};
@@ -806,6 +809,70 @@ async fn cached_discovery_never_overrides_the_grant_and_fails_closed_without_one
     })
     .await
     .expect("the route cache witness finishes in bound");
+}
+
+// ---------------------------------------------------------------------------
+// Witness 2b (card #904): a rising placement epoch never fences topic publications.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rising_placement_epoch_keeps_topic_publications_in_one_epoch() {
+    timeout(BOUND, async {
+        let cluster = Supersession::start(None).await;
+        let topic = TopicName::try_from("placement/epochs").expect("a valid topic");
+        let mut subscriber = cluster
+            .host_b
+            .topic_subscriber::<Counter, u64, _>(topic.clone(), TopicSubscriberConfig::standard())
+            .await
+            .expect("host B subscribes");
+        let publisher = cluster
+            .host_a
+            .topic_publisher::<Counter, u64, _>(topic, TopicPublisherConfig::ephemeral())
+            .await
+            .expect("host A publishes");
+        assert_eq!(
+            publisher
+                .wait_for_subscribers(BOUND)
+                .await
+                .expect("a matching wait"),
+            TopicSubscriberMatch::Matched
+        );
+        let before = publisher.publish(&1).await.expect("an epoch 1 publication");
+
+        let _grant_b = cluster.supersede_a_with_b().await;
+        cluster.evict_a().await;
+        assert_eq!(
+            cluster
+                .control_a
+                .active_grants()
+                .and_then(|table| table.high_water_epoch()),
+            Some(epoch(2)),
+            "host A observed the higher placement epoch"
+        );
+        let after = publisher
+            .publish(&2)
+            .await
+            .expect("a publication past epoch 2");
+        assert_eq!(after.epoch, before.epoch);
+
+        for (sequence, provenance) in [
+            (0, TopicSequenceProvenance::Initial { sequence: 0 }),
+            (1, TopicSequenceProvenance::InOrder),
+        ] {
+            match subscriber.recv().await {
+                TopicRecv::Delivered(delivery) => {
+                    assert_eq!(delivery.binding().sequence, sequence);
+                    assert_eq!(*delivery.provenance(), provenance);
+                }
+                other => panic!("expected delivery {sequence}, got {other:?}"),
+            }
+        }
+        publisher.close().await.expect("the publisher closes");
+        subscriber.close().await.expect("the subscriber closes");
+        cluster.shutdown(Vec::new()).await;
+    })
+    .await
+    .expect("the topic epoch witness finishes in bound");
 }
 
 // ---------------------------------------------------------------------------

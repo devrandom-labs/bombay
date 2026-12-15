@@ -450,6 +450,13 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         self.inner.topic_publication_expires_at(topic)
     }
 
+    /// The inner identity's epoch, never the placement high-water: topic authority belongs to
+    /// the inner identity alone, so a rising actor grant epoch must not fence publications
+    /// still in flight (card #904).
+    fn topic_publication_epoch(&self) -> DiscoveryEpoch {
+        self.inner.topic_publication_epoch()
+    }
+
     async fn prepare_placed_session<'a>(
         &'a self,
         runtime: &'a RuntimeSessionId,
