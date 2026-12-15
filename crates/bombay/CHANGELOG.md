@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.14.0...bombay-rs-v0.15.0) - 2026-12-15
+
+### Added
+
+- *(placement)* [**breaking**] rebuild an accepted volatile failover through an application recovery source (#485 Step 4) ([#933](https://github.com/devrandom-labs/bombay/pull/933))
+- *(placement)* [**breaking**] require an explicit volatile failover policy and report every issued grant (#485 Step 3) ([#932](https://github.com/devrandom-labs/bombay/pull/932))
+- *(placement)* [**breaking**] retire the exact incarnation when its placement claim ends (#485 Step 2) ([#929](https://github.com/devrandom-labs/bombay/pull/929))
+
+### Fixed
+
+- *(remote)* keep PlacedMeshIdentity discovery_epoch monotonic across the first grant ([#910](https://github.com/devrandom-labs/bombay/pull/910)) ([#931](https://github.com/devrandom-labs/bombay/pull/931))
+- *(remote)* keep placed-node topic publications in the inner identity's epoch ([#904](https://github.com/devrandom-labs/bombay/pull/904)) ([#919](https://github.com/devrandom-labs/bombay/pull/919))
+
+### Other
+
+- *(remote)* reserve each forwarding/fan-out topology's ports together (#936 Step 1) ([#939](https://github.com/devrandom-labs/bombay/pull/939))
+- *(durable)* two-host relocation witnesses for FAIL-03 and FAIL-05 (#485 Step 5) ([#937](https://github.com/devrandom-labs/bombay/pull/937))
+- *(remote)* bound each supervised-recovery phase so a hang names its phase ([#922](https://github.com/devrandom-labs/bombay/pull/922)) ([#927](https://github.com/devrandom-labs/bombay/pull/927))
+
 ## [0.14.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.5...bombay-rs-v0.14.0) - 2026-12-15
 
 ### Added
