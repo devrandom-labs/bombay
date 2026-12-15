@@ -277,6 +277,47 @@ async fn an_inner_advertisement_refusal_overrides_live_grants() {
     );
 }
 
+/// `host`'s advertisement of exactly `protocols`.
+fn advertising(host: &HostingIdentity, protocols: &[&str]) -> NodeAdvertisement {
+    let mut input = advertisement(host);
+    input.route = AdvertisementRouteInput::Direct {
+        endpoints: vec![
+            AdvertisementEndpoint::try_from("bombay/v1/placed-mesh/host").expect("valid endpoint"),
+        ],
+        protocols: declared(protocols),
+        forwarding: ForwardingSupport::Disabled,
+    };
+    signed(input)
+}
+
+#[tokio::test]
+async fn an_outbox_route_advertises_without_a_binding_beside_granted_actor_protocols() {
+    let host = hosting_identity(simulated(HOST_AID)).await;
+    assert_eq!(
+        host.identity
+            .authorize_advertisement(&advertising(&host, &["Counter", "outbox/ledger"])),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn an_outbox_route_never_exempts_an_unbound_actor_or_malformed_outbox_protocol() {
+    let host = hosting_identity(simulated(HOST_AID)).await;
+    for protocols in [
+        ["Ledger", "outbox/ledger"],
+        ["Counter", "outbox/a/b"],
+        ["Counter", "outbox/"],
+        ["Counter", "outbox"],
+    ] {
+        assert_eq!(
+            host.identity
+                .authorize_advertisement(&advertising(&host, &protocols)),
+            Err(AuthorizationRefusal::Hosting),
+            "{protocols:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn advertisement_refuses_scopes_outside_its_tenancy() {
     let host = hosting_identity(simulated(HOST_AID)).await;

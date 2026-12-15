@@ -889,9 +889,14 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Sto
     /// on this application's live mTLS mesh and advertise it in this node's signed discovery
     /// advertisement (`DISC-02`, `DISC-03`).
     ///
+    /// An outbox route needs no placement grant. On a placed node the republished advertisement
+    /// drops any actor protocol whose grant is no longer live; [`Self::republish_discovery`]
+    /// lists it again once its grant is live.
+    ///
     /// # Errors
     /// Returns [`MeshStartupError`] if `family` is invalid, already exposed, discovery has been
-    /// withdrawn, or route declaration / discovery publication fails.
+    /// withdrawn, the node's discovery epoch is behind its published one
+    /// (`AdvertisementDenied(Stale)`), or route declaration / discovery publication fails.
     pub async fn expose_outbox<R: OutboxResponder>(
         &self,
         family: &str,

@@ -45,12 +45,12 @@ use super::{
 };
 use crate::ports::identity::{
     ActorHost, ActorName, AdvertisedProtocol, AdvertisementError, AdvertisementLimits,
-    AdvertisementRoute, AdvertisementVersion, AuthorizationDenial, CallerSession,
-    CompatibilityRequirement, DeploymentId, DeploymentMode, DiscoveryEpoch, EvidenceClaims,
-    ForwardingProvenance, ForwardingSupport, IdentityAssurance, NodeAid, Operation, OperationName,
-    OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
-    RequestScope, RouteResolution, RuntimeSessionId, ScopedActorId, TenantId, VerificationFailure,
-    VerificationInput,
+    AdvertisementRoute, AdvertisementVersion, AuthorizationDenial, AuthorizationRefusal,
+    CallerSession, CompatibilityRequirement, DeploymentId, DeploymentMode, DiscoveryEpoch,
+    EvidenceClaims, ForwardingProvenance, ForwardingSupport, IdentityAssurance, NodeAid, Operation,
+    OperationName, OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName,
+    RequestBinding, RequestScope, RouteResolution, RuntimeSessionId, ScopedActorId, TenantId,
+    VerificationFailure, VerificationInput,
 };
 use crate::ports::outbox::{
     ActionableOutbox, CommandGeneration, CommandId, ExternalEffectContract, HostingEpoch,
@@ -1368,6 +1368,47 @@ async fn open_volatile_target(addr: String) -> Arc<Mesh<SimulatedMeshIdentity>> 
         .await
         .unwrap(),
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expose_outbox_refuses_a_discovery_epoch_behind_the_published_one_as_stale() {
+    timeout(BOUND, async {
+        let [addr] = reserve_localhost_addresses::<1>();
+        let target = open_volatile_target(addr).await;
+        let ahead = target
+            .prepare_advertisement_with_version(
+                Vec::new(),
+                ForwardingSupport::Disabled,
+                AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Fenced(NonZeroU64::MIN),
+                    sequence: 0,
+                },
+            )
+            .await
+            .unwrap();
+        target.publish_discovery(ahead).await.unwrap();
+        let refused = target
+            .expose_outbox(
+                "ledger",
+                FixedOutcomeResponder {
+                    outcome: OutboxDeliveryOutcome::Committed,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    gate: None,
+                },
+            )
+            .await
+            .expect_err("a volatile epoch behind the published fenced one must not republish");
+        assert!(
+            matches!(
+                refused,
+                MeshStartupError::AdvertisementDenied(AuthorizationRefusal::Stale)
+            ),
+            "{refused:?}"
+        );
+        target.close().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

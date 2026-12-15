@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::super::mesh::MeshIdentity;
+use super::super::outbox::is_outbox_protocol;
 use super::super::{Network, json};
 use super::control::{PlacedMeshControl, PlacedState};
 use super::{
@@ -342,6 +343,9 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         self.inner.route_cache_config()
     }
 
+    /// Every advertised actor protocol needs a live grant on its bound scope. An
+    /// `outbox/<family>` route needs none: its actor is controlled by this node's own AID and
+    /// its key names this node, so no other node can contend for it (card #902).
     fn authorize_advertisement(
         &self,
         advertisement: &NodeAdvertisement,
@@ -354,6 +358,7 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         let scopes = direct
             .protocols()
             .iter()
+            .filter(|entry| !is_outbox_protocol(&entry.protocol))
             .map(|entry| {
                 self.state
                     .scope(&entry.protocol)

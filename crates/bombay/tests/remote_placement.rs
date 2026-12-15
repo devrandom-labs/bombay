@@ -10,6 +10,7 @@ mod network_support;
 
 use core::error::Error;
 use core::fmt::Debug;
+use core::future::ready;
 use core::num::NonZeroU64;
 use core::time::Duration;
 use std::sync::{Arc, mpsc as std_mpsc};
@@ -26,7 +27,8 @@ use bombay::ports::placement::{
 use bombay::prelude::*;
 use bombay::remote::{
     AuthorizationRefusal, ConfiguredIdentity, ControllerAuthorityFallback, ExpectedEpoch, Exposed,
-    MeshStartupError, Meshed, Network, PlacedMeshConfig, PlacedMeshControl, PlacedMeshIdentity,
+    InboundOutboxDelivery, MeshStartupError, Meshed, Network, OutboxDeliveryOutcome,
+    OutboxResponder, PlacedMeshConfig, PlacedMeshControl, PlacedMeshIdentity,
     PlacedProtocolBinding, RemoteRefusal, RemoteUncertainty, ResponderGrantRefusal,
     StartupPlacementMode,
 };
@@ -804,6 +806,123 @@ async fn cached_discovery_never_overrides_the_grant_and_fails_closed_without_one
     })
     .await
     .expect("the route cache witness finishes in bound");
+}
+
+// ---------------------------------------------------------------------------
+// Witness 3b (`PLACE-05`, card #902): an outbox route is node-pinned, so a placed node
+// exposes and withdraws it without a grant, and a lapsed actor grant never blocks it.
+// ---------------------------------------------------------------------------
+
+/// Answers every delivery `Uncertain`; the witness only exposes and advertises routes.
+struct UnusedOutbox;
+
+impl OutboxResponder for UnusedOutbox {
+    fn deliver(
+        &self,
+        _delivery: InboundOutboxDelivery,
+    ) -> impl Future<Output = OutboxDeliveryOutcome> + Send + '_ {
+        ready(OutboxDeliveryOutcome::Uncertain)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_node_exposes_outbox_routes_without_a_grant_and_past_a_lapsed_actor_grant() {
+    timeout(BOUND, async {
+        let (router, address) = start_router().await;
+        let authority = open_authority();
+        let (host, control) = start_placed_host(
+            NODE_A,
+            &address,
+            &authority,
+            StartupPlacementMode::Standby,
+            Counter::default(),
+        )
+        .await;
+
+        let ledger = host
+            .expose_outbox("ledger", UnusedOutbox)
+            .await
+            .expect("an outbox route needs no grant");
+
+        // The first grant raises the fenced discovery epoch before any republish.
+        let grant = control
+            .acquire_local_grant(&protocol(), GrantAcquisitionMode::Acquire)
+            .await
+            .expect("host A acquires the counter scope");
+        assert_eq!(grant.claim().epoch, epoch(1));
+        let audit = host
+            .expose_outbox("audit", UnusedOutbox)
+            .await
+            .expect("an outbox route advertises at the newly fenced epoch");
+        host.republish_discovery()
+            .await
+            .expect("host A republishes its granted protocol beside both outbox routes");
+        audit
+            .withdraw()
+            .await
+            .expect("a placed node withdraws an outbox route beside its granted protocol");
+
+        // The lapsed counter grant drops the counter protocol instead of failing the outbox.
+        authority
+            .advance_clock(grant.expires_at())
+            .expect("the authority clock advances");
+        let late = host
+            .expose_outbox("late", UnusedOutbox)
+            .await
+            .expect("a lapsed actor grant never blocks an outbox route");
+        late.withdraw()
+            .await
+            .expect("a lapsed actor grant never blocks an outbox withdrawal");
+        ledger
+            .withdraw()
+            .await
+            .expect("the first outbox route withdraws");
+
+        host.shutdown().await.expect("host A retires");
+        router.shutdown().await.expect("the router retires");
+    })
+    .await
+    .expect("the outbox witness finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acquire_on_start_node_withdraws_and_exposes_outbox_routes_past_a_lapsed_grant() {
+    timeout(BOUND, async {
+        let (router, address) = start_router().await;
+        let authority = open_authority();
+        let (host, control) = start_placed_host(
+            NODE_A,
+            &address,
+            &authority,
+            StartupPlacementMode::AcquireOnStart,
+            Counter::default(),
+        )
+        .await;
+        let ledger = host
+            .expose_outbox("ledger", UnusedOutbox)
+            .await
+            .expect("an outbox route advertises beside the granted counter protocol");
+
+        authority
+            .advance_clock(local_grant(&control).expires_at())
+            .expect("the authority clock advances");
+        ledger
+            .withdraw()
+            .await
+            .expect("a lapsed counter grant never blocks an outbox withdrawal");
+        let late = host
+            .expose_outbox("late", UnusedOutbox)
+            .await
+            .expect("a lapsed counter grant never blocks an outbox route");
+        late.withdraw()
+            .await
+            .expect("the late outbox route withdraws");
+
+        host.shutdown().await.expect("host A retires");
+        router.shutdown().await.expect("the router retires");
+    })
+    .await
+    .expect("the acquire-on-start outbox witness finishes in bound");
 }
 
 // ---------------------------------------------------------------------------

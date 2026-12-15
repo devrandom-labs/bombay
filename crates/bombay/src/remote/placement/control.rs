@@ -7,7 +7,6 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 
-use super::super::outbox::is_outbox_protocol;
 use super::{PlacedProtocolBinding, PlacementViewCache, belongs_to};
 use crate::ports::identity::{
     AdvertisedProtocol, AuthorizationRefusal, DeploymentId, ProtocolName, TenantId,
@@ -97,16 +96,17 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
         self.bindings.get(protocol).map(|binding| &binding.scope)
     }
 
-    /// Refuse a binding this identity could never host under a placement grant: an outbox route,
-    /// whose admission does not consult `authorize_hosting` (card #902), or a scope in another
-    /// deployment or tenant.
+    /// Refuse a binding this identity could never host under a placement grant: a protocol with
+    /// a `/`, which no actor route carries, including every `outbox/<family>` route (node-pinned,
+    /// advertised without a grant, and admitted without `authorize_hosting`, card #902), or a
+    /// scope in another deployment or tenant.
     pub(super) fn check_bindings(
         &self,
         deployment: &DeploymentId,
         tenant: &TenantId,
     ) -> Result<(), AuthorizationRefusal> {
         self.bindings.values().try_for_each(|binding| {
-            if is_outbox_protocol(&binding.protocol) {
+            if binding.protocol.as_str().contains('/') {
                 Err(AuthorizationRefusal::Hosting)
             } else if belongs_to(&binding.scope, deployment, tenant) {
                 Ok(())

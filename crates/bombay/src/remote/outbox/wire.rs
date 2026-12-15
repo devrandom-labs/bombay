@@ -73,9 +73,12 @@ pub fn outbox_protocol_name(family: &str) -> Result<ProtocolName, OutboxRouteErr
     )
 }
 
-/// Whether `protocol` names an outbox route (`outbox/<family>`).
+/// Whether `protocol` names a well-formed outbox route (`outbox/<family>` with a valid family).
 pub(crate) fn is_outbox_protocol(protocol: &ProtocolName) -> bool {
-    protocol.as_str().starts_with(OUTBOX_PROTOCOL_PREFIX)
+    protocol
+        .as_str()
+        .strip_prefix(OUTBOX_PROTOCOL_PREFIX)
+        .is_some_and(|family| validate_outbox_family(family).is_ok())
 }
 
 /// Build the validated concrete Zenoh route key `bombay/v1/<deployment>/<node>/outbox/<family>`.
