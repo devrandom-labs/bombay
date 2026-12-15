@@ -85,8 +85,8 @@ impl ResolvedOutboxPeer {
 /// On a placed mesh, read the recipient entity's row through
 /// [`PlacementAuthorityPort::observe`] on its [`PlacementScope`] (for a durable entity,
 /// `Namespace::placement`). For a live held lease, return its holder. For an unassigned or
-/// vacant row or an expired lease, return an eligible placed member chosen from the authority's
-/// membership: its fenced writer claims the row or refuses. Never return a node learned from
+/// vacant row or an expired lease, return a placed candidate the authority's
+/// [`MembershipPolicy`] accepts: its fenced writer claims the row or refuses. Never return a node learned from
 /// discovery alone, because discovery is never authority. Report an unreadable row as `Err`
 /// so the relay retries.
 ///
@@ -94,12 +94,14 @@ impl ResolvedOutboxPeer {
 /// `GrantGatedEntityRuntime::deliver` (`PLACE-06`), so a placed node's [`OutboxResponder`] must
 /// deliver through that fenced writer. An evicted host then refuses the delivery and records no
 /// receipt. On a [`PublicationAck::RecipientCommitted`] route, a resolver that breaks this
-/// contract costs delivery attempts, not single-writer safety. On a
-/// [`PublicationAck::TransportAccepted`] route, the sender settles before that refusal, so a
-/// delivery to an evicted host is lost.
+/// contract costs delivery attempts bounded by the relay's retry policy, not single-writer
+/// safety. On a [`PublicationAck::TransportAccepted`] route, a responder that acknowledges
+/// before its fenced write settles lets the sender publish a delivery the evicted host then
+/// refuses, so that delivery is lost.
 ///
 /// [`PlacementAuthorityPort::observe`]: crate::ports::placement::PlacementAuthorityPort::observe
 /// [`PlacementScope`]: crate::ports::placement::PlacementScope
+/// [`MembershipPolicy`]: crate::ports::placement::MembershipPolicy
 pub trait OutboxPeerResolver: Send + Sync + 'static {
     /// Resolver error conserved when peer resolution is transiently unavailable.
     type Error: Error + Send + Sync + 'static;
