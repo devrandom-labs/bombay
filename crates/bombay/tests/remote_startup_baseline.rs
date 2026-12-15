@@ -339,11 +339,13 @@ async fn cancelled_handshakes(rounds: usize) {
 }
 
 /// A peer binds its listener before connecting, so cancelling it must release
-/// both. The SDK opens on its own executor and returns after the 500 ms
-/// scouting delay whether or not the silent peer has seen a `ClientHello`, so
-/// the opening is polled exactly once: everything before the SDK spawn is
-/// synchronous, so that `Pending` poll started it. Never polled again, the
-/// opening is still pending when it is dropped, however slow the runner.
+/// both. The SDK opens on its own executor and, since the silent peer never
+/// meets its start conditions, returns after the 500 ms scouting delay whether
+/// or not the `ClientHello` was sent. So the opening is polled exactly once:
+/// everything before the SDK spawn is synchronous, so that `Pending` poll
+/// started it, and never polled again it is pending when dropped. If the SDK
+/// session has opened by then, the drop closes it instead of cancelling the
+/// open; both must release the listener and the handshaking socket.
 async fn cancelled_listening_peer() -> CancelledPeer {
     let peer = SilentPeer::bind();
     let listen = unused_address();
@@ -359,7 +361,9 @@ async fn cancelled_listening_peer() -> CancelledPeer {
     );
     tokio::select! {
         biased;
-        _ = &mut opening => panic!("the opening finished on its first poll"),
+        started = &mut opening => {
+            panic!("the opening finished on its first poll: {:?}", started.err())
+        }
         () = ready(()) => {}
     }
     let stream = peer.accept_client_hello().await;
