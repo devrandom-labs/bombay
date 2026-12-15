@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use super::ResolvedRoute;
 use crate::domain::wire::query::OwnedResponderAuthority;
 use crate::ports::identity::{
-    ActorHost, DiscoveryEpoch, NodeAid, RequestBinding, RuntimeSessionId, ScopedActorId,
+    ActorHost, DiscoveryEpoch, HostedActor, NodeAid, RequestBinding, RuntimeSessionId,
+    ScopedActorId,
 };
 
 /// What the placement view asks of a cached route before send.
@@ -25,6 +26,7 @@ pub(super) enum CachedRouteCheck {
 }
 
 /// How a cached route stands against the placement view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RouteStanding {
     Current,
     StaleEpoch,
@@ -62,8 +64,8 @@ struct RecheckedRoute {
 
 /// Per target node, per granted actor: the direct route already re-pulled for that grant.
 ///
-/// Holds at most `max_nodes` target nodes, the route cache's own bound; past it a route is
-/// not remembered and is re-pulled on every call, as before #905.
+/// Holds at most `max_nodes` target nodes, the route cache's own bound; recording a new node
+/// past it evicts the lowest-ordered one, whose next wrong-host call re-pulls once more.
 pub(in super::super) struct WrongHostRechecks {
     routes: BTreeMap<NodeAid, BTreeMap<ScopedActorId, RecheckedRoute>>,
     max_nodes: NonZeroUsize,
@@ -85,24 +87,11 @@ impl WrongHostRechecks {
         binding: &RequestBinding,
         auth: &OwnedResponderAuthority,
     ) -> CachedRouteCheck {
-        match standing(resolved, binding, auth) {
-            RouteStanding::Current => {
-                self.forget(&binding.target.node, &auth.hosting.target.actor);
-                CachedRouteCheck::Current
-            }
-            RouteStanding::StaleEpoch | RouteStanding::WrongHostIndirect => {
-                CachedRouteCheck::Refresh
-            }
-            RouteStanding::WrongHostDirect => self
-                .routes
-                .get(&binding.target.node)
-                .and_then(|actors| actors.get(&auth.hosting.target.actor))
-                .filter(|route| {
-                    route.runtime == binding.target.runtime
-                        && route.holder == auth.hosting.target.placement
-                })
-                .map_or(CachedRouteCheck::Refresh, |_| CachedRouteCheck::Rechecked),
-        }
+        self.check_standing(
+            &standing(resolved, binding, auth),
+            &binding.target,
+            &auth.hosting.target,
+        )
     }
 
     /// Remember a re-resolved direct route that still names a host the grant does not.
@@ -112,28 +101,55 @@ impl WrongHostRechecks {
         binding: &RequestBinding,
         auth: &OwnedResponderAuthority,
     ) {
-        if !matches!(
-            standing(resolved, binding, auth),
-            RouteStanding::WrongHostDirect
-        ) {
+        self.record_standing(
+            &standing(resolved, binding, auth),
+            &binding.target,
+            &auth.hosting.target,
+        );
+    }
+
+    fn check_standing(
+        &mut self,
+        standing: &RouteStanding,
+        target: &ActorHost,
+        grant: &HostedActor,
+    ) -> CachedRouteCheck {
+        match standing {
+            RouteStanding::Current => {
+                self.forget(&target.node, &grant.actor);
+                CachedRouteCheck::Current
+            }
+            RouteStanding::StaleEpoch | RouteStanding::WrongHostIndirect => {
+                CachedRouteCheck::Refresh
+            }
+            RouteStanding::WrongHostDirect => self
+                .routes
+                .get(&target.node)
+                .and_then(|actors| actors.get(&grant.actor))
+                .filter(|route| route.runtime == target.runtime && route.holder == grant.placement)
+                .map_or(CachedRouteCheck::Refresh, |_| CachedRouteCheck::Rechecked),
+        }
+    }
+
+    fn record_standing(
+        &mut self,
+        standing: &RouteStanding,
+        target: &ActorHost,
+        grant: &HostedActor,
+    ) {
+        if !matches!(standing, RouteStanding::WrongHostDirect) {
             return;
         }
-        if !self.routes.contains_key(&binding.target.node)
-            && self.routes.len() >= self.max_nodes.get()
-        {
-            return;
+        if !self.routes.contains_key(&target.node) && self.routes.len() >= self.max_nodes.get() {
+            let _evicted = self.routes.pop_first();
         }
-        let _replaced = self
-            .routes
-            .entry(binding.target.node.clone())
-            .or_default()
-            .insert(
-                auth.hosting.target.actor.clone(),
-                RecheckedRoute {
-                    runtime: binding.target.runtime.clone(),
-                    holder: auth.hosting.target.placement.clone(),
-                },
-            );
+        let _replaced = self.routes.entry(target.node.clone()).or_default().insert(
+            grant.actor.clone(),
+            RecheckedRoute {
+                runtime: target.runtime.clone(),
+                holder: grant.placement.clone(),
+            },
+        );
     }
 
     fn forget(&mut self, node: &NodeAid, actor: &ScopedActorId) {
@@ -146,3 +162,6 @@ impl WrongHostRechecks {
         }
     }
 }
+
+#[cfg(all(test, not(bombay_layer_check)))]
+mod tests;
