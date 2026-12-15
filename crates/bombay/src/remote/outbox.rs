@@ -30,6 +30,7 @@ use super::mesh::{
     VerifiedReplyKind, retaining,
 };
 use super::peer_discovery::{DiscoveryPublication, DiscoveryWithdrawnError};
+use super::placement::{DiscoveryPublishPhase, next_advertisement_version};
 use super::{discovery, json};
 use crate::ports::identity::{
     ActorHost, ActorName, AdvertisedProtocol, AdvertisementError, AdvertisementRoute,
@@ -590,10 +591,14 @@ impl<Id: MeshIdentity> OutboxExposure<Id> {
     /// Stop admitting new deliveries, drain retained queries, and republish this node's
     /// discovery advertisement without this outbox family (preserving remaining routes and
     /// never publishing a runtime-retiring `AdvertisementWithdrawal` while the mesh stays live).
+    /// On a placed node the republished advertisement also drops any actor protocol whose grant
+    /// is no longer live, until `RunningApp::republish_discovery` lists it again.
     ///
     /// # Errors
     /// Returns [`MeshCloseError`] if undeclaring the queryable, joining the serving task, or
-    /// republishing the updated discovery advertisement fails.
+    /// republishing the updated discovery advertisement fails, including when the node's
+    /// discovery epoch is behind its published one; the route is stopped first, so the published
+    /// advertisement keeps listing it until a later republish succeeds.
     pub async fn withdraw(mut self) -> Result<(), MeshCloseError> {
         let guard = self.mesh.discovery_update_ref().lock().await;
         let Some(protocol) = self.protocol.take() else {
@@ -891,7 +896,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self,
         added: Option<&ProtocolName>,
     ) -> Result<OutboxAdvertisementSnapshot, MeshStartupError> {
-        let (mut protocols, forwarding, version) = {
+        let identity = self.identity_ref();
+        let epoch = identity.discovery_epoch();
+        let (published, forwarding, version) = {
             let slot = self
                 .discovery_ref()
                 .lock()
@@ -905,10 +912,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 DiscoveryPublication::Unpublished => (
                     Vec::new(),
                     ForwardingSupport::Disabled,
-                    AdvertisementVersion {
-                        epoch: self.identity_ref().discovery_epoch(),
-                        sequence: 0,
-                    },
+                    AdvertisementVersion { epoch, sequence: 0 },
                 ),
                 DiscoveryPublication::Published { advertisement, .. } => {
                     let AdvertisementRoute::Direct(direct) = advertisement.route() else {
@@ -916,26 +920,28 @@ impl<Id: MeshIdentity> Mesh<Id> {
                             RedirectOutboxUnsupported,
                         )));
                     };
-                    let Some(next_version) = advertisement.version().next_sequence() else {
-                        return Err(MeshStartupError::Declaration(Box::new(
-                            OutboxSequenceReserved,
-                        )));
-                    };
-                    if next_version.sequence == u64::MAX {
-                        return Err(MeshStartupError::Declaration(Box::new(
-                            OutboxSequenceReserved,
-                        )));
-                    }
+                    let prior = advertisement.version();
+                    let next_version =
+                        next_advertisement_version(prior, epoch).map_err(|refusal| {
+                            if epoch == prior.epoch {
+                                MeshStartupError::Declaration(Box::new(OutboxSequenceReserved))
+                            } else {
+                                MeshStartupError::AdvertisementDenied(refusal)
+                            }
+                        })?;
                     let base = direct
                         .protocols()
                         .iter()
-                        .filter(|entry| !entry.protocol.as_str().contains('/'))
+                        .filter(|entry| !is_outbox_protocol(&entry.protocol))
                         .cloned()
                         .collect::<Vec<_>>();
                     (base, direct.forwarding(), next_version)
                 }
             }
         };
+        // A lapsed placement grant drops its actor protocol instead of failing the outbox change.
+        let mut protocols =
+            identity.advertisable_protocols(DiscoveryPublishPhase::Republish, published);
 
         let drop_epoch = {
             let exposures = self

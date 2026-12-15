@@ -527,6 +527,28 @@ async fn an_outbox_binding_refuses_the_session() {
 }
 
 #[tokio::test]
+async fn a_binding_on_any_slash_protocol_refuses_the_session() {
+    let authority = open_authority();
+    for name in ["outbox/a/b", "outbox/", "a/b"] {
+        let mut slashed = counter_binding();
+        slashed.protocol = protocol(name);
+        let identity = PlacedMeshIdentity::new(
+            simulated(HOST_AID),
+            Arc::clone(&authority),
+            PlacedMeshConfig::standard()
+                .with_startup_mode(StartupPlacementMode::Standby)
+                .with_binding(slashed),
+        );
+        assert_eq!(
+            start(&identity, &[]).await,
+            Err(AuthorizationRefusal::Hosting),
+            "{name}"
+        );
+        assert_eq!(identity.control().local_holder(), None, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn a_binding_outside_the_identity_tenancy_refuses_the_session() {
     let authority = open_authority();
     let mut other_tenant = counter_binding();

@@ -23,7 +23,7 @@ struct OutboxProtocols {
 /// A new epoch restarts at sequence `0`; the same epoch advances the sequence. A regressed
 /// epoch, an exhausted sequence, or the `u64::MAX` sequence reserved for terminal withdrawal
 /// is refused as stale, so no `(epoch, sequence)` pair is ever reused.
-pub(super) fn next_advertisement_version(
+pub(in super::super) fn next_advertisement_version(
     prior: AdvertisementVersion,
     epoch: DiscoveryEpoch,
 ) -> Result<AdvertisementVersion, AuthorizationRefusal> {
