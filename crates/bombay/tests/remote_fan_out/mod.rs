@@ -21,7 +21,7 @@ use bombay::testing::SimulatedMeshIdentity;
 use tokio::time::{sleep, timeout};
 
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
-use super::network_support::network::reserve_listener;
+use super::network_support::network::reserve_localhost_addresses;
 
 const ROUTER_AID: &str = "EHJvdXRlci1mYW4tb3V0AAAAAAAAAAAAAAAAAAAAAAAA";
 const PEER_ONE_AID: &str = "EHBlZXItMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -139,16 +139,6 @@ fn nz(value: usize) -> NonZeroUsize {
 
 fn epoch(value: u64) -> OwnershipEpoch {
     OwnershipEpoch::new(NonZeroU64::new(value).expect("positive epoch"))
-}
-
-fn free_address() -> String {
-    let reserved = reserve_listener();
-    let address = format!(
-        "localhost:{}",
-        reserved.local_addr().expect("bound listener").port()
-    );
-    drop(reserved);
-    address
 }
 
 fn client_network(router_address: &str) -> Network {
@@ -400,7 +390,7 @@ async fn assert_fenced_and_remote_ref_builders(caller: &CallerApp) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fan_out_all_matching_all_complete_mixed_outcomes_limits_and_remote_ref_builders() {
     timeout(BOUND, async {
-        let router_address = free_address();
+        let [router_address] = reserve_localhost_addresses::<1>();
         let router = start_router(&router_address).await;
         let peer_one = start_ledger_peer(PEER_ONE_AID, &router_address, 11, |id| id).await;
         let peer_two = start_ledger_peer(PEER_TWO_AID, &router_address, 22, |id| id).await;
@@ -528,7 +518,7 @@ async fn assert_stalled_deadline_conservation(caller: &CallerApp, targets: &[Nod
 async fn fan_out_blackholed_peer_does_not_starve_healthy_peers_and_deadline_conserves_partial_replies()
  {
     timeout(BOUND, async {
-        let router_address = free_address();
+        let [router_address] = reserve_localhost_addresses::<1>();
         let router = start_router(&router_address).await;
         let peer_one = start_ledger_peer(PEER_ONE_AID, &router_address, 101, |id| id).await;
         let peer_two = start_ledger_peer(PEER_TWO_AID, &router_address, 202, |id| id).await;

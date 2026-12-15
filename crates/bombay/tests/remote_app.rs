@@ -21,7 +21,7 @@ use bombay::{RunningApp, StartupError};
 use core::num::NonZeroU64;
 use core::time::Duration;
 use network_support::certificates::{Holder, deployment_roots, endpoints};
-use network_support::network::reserve_listener;
+use network_support::network::reserve_localhost_addresses;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::time::{sleep, timeout};
@@ -89,12 +89,7 @@ fn deployment() -> DeploymentId {
 
 /// A host listening on a fresh local TLS port, and the caller network that reaches it.
 fn networks() -> (Network, Network) {
-    let reserved = reserve_listener();
-    let address = format!(
-        "localhost:{}",
-        reserved.local_addr().expect("the port is bound").port()
-    );
-    drop(reserved);
+    let [address] = reserve_localhost_addresses::<1>();
     let host = Network::peer(
         Some(endpoints(&Holder::Recipient, vec![address.clone()])),
         None,
@@ -710,16 +705,6 @@ async fn await_counter_ready(counter: &RemoteRef<Counter, SimulatedMeshIdentity>
     }
 }
 
-fn free_localhost_address() -> String {
-    let reserved = reserve_listener();
-    let address = format!(
-        "localhost:{}",
-        reserved.local_addr().expect("the port is bound").port()
-    );
-    drop(reserved);
-    address
-}
-
 async fn assert_routed_increment(
     remote: &RemoteRef<Counter, SimulatedMeshIdentity>,
     target: &RunningApp<(bombay::remote::Exposed<Counter>, ()), (), Mesh>,
@@ -744,7 +729,7 @@ async fn assert_routed_increment(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outbound_clients_call_each_other_and_the_router_through_an_embedded_router() {
     timeout(BOUND, async {
-        let router_address = free_localhost_address();
+        let [router_address] = reserve_localhost_addresses::<1>();
         let router = exposed_node(
             ROUTER,
             Network::router(
@@ -814,8 +799,7 @@ async fn outbound_clients_call_each_other_and_the_router_through_an_embedded_rou
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outbound_clients_route_across_chained_embedded_routers() {
     timeout(BOUND, async {
-        let upstream_address = free_localhost_address();
-        let edge_address = free_localhost_address();
+        let [upstream_address, edge_address] = reserve_localhost_addresses::<2>();
 
         let upstream_router = exposed_node(
             UPSTREAM_ROUTER,
