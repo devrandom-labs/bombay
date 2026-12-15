@@ -1,5 +1,5 @@
 //! Portable placement authority conformance suite (`PLACE1`: `PLACE-02`, `03`,
-//! `05`, `06`, `07`, `10`, `11`).
+//! `03-LAPSE`, `03-RELEASE`, `03-SUCCESSOR`, `05`, `06`, `07`, `10`, `11`).
 //!
 //! Downstream placement backends (such as `selo`) implement [`PlacementFixture`]
 //! and run [`run_placement_conformance`] or [`run_placement_law`].
@@ -29,13 +29,16 @@ pub use reference::{
     ReferencePlacementFixtureError,
 };
 
-/// The seven placement laws verified by the portable conformance suite (`PLACE1`).
+/// The ten placement laws verified by the portable conformance suite (`PLACE1`).
 #[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum PlacementLaw {
     Place02WrongHostAdmission,
     Place03MonotonicEpochAndSplitBrain,
+    Place03LapseStaysVisible,
+    Place03VacantOnlyByRelease,
+    Place03ConsecutiveIssuance,
     Place05GrantGatedActivation,
     Place06EpochFencedAdmission,
     Place07DurableWriteFenceHandoff,
@@ -44,10 +47,13 @@ pub enum PlacementLaw {
 }
 
 impl PlacementLaw {
-    /// All seven placement laws in canonical execution order.
-    pub const ALL: [Self; 7] = [
+    /// All ten placement laws in canonical execution order.
+    pub const ALL: [Self; 10] = [
         Self::Place02WrongHostAdmission,
         Self::Place03MonotonicEpochAndSplitBrain,
+        Self::Place03LapseStaysVisible,
+        Self::Place03VacantOnlyByRelease,
+        Self::Place03ConsecutiveIssuance,
         Self::Place05GrantGatedActivation,
         Self::Place06EpochFencedAdmission,
         Self::Place07DurableWriteFenceHandoff,
@@ -61,6 +67,9 @@ impl PlacementLaw {
         match self {
             Self::Place02WrongHostAdmission => "PLACE-02",
             Self::Place03MonotonicEpochAndSplitBrain => "PLACE-03",
+            Self::Place03LapseStaysVisible => "PLACE-03-LAPSE",
+            Self::Place03VacantOnlyByRelease => "PLACE-03-RELEASE",
+            Self::Place03ConsecutiveIssuance => "PLACE-03-SUCCESSOR",
             Self::Place05GrantGatedActivation => "PLACE-05",
             Self::Place06EpochFencedAdmission => "PLACE-06",
             Self::Place07DurableWriteFenceHandoff => "PLACE-07",
@@ -160,7 +169,7 @@ where
     InvariantViolated { law: PlacementLaw, detail: String },
 }
 
-/// Execute all seven placement laws in [`PlacementLaw::ALL`] against `fixture`.
+/// Execute all ten placement laws in [`PlacementLaw::ALL`] against `fixture`.
 ///
 /// # Errors
 /// Returns the first [`PlacementConformanceFailure`] encountered.
