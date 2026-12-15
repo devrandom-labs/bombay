@@ -813,3 +813,137 @@ async fn a_rollback_release_of_an_already_gone_claim_is_not_unreleased() {
         )))
     ));
 }
+
+#[tokio::test]
+async fn abandoning_a_started_session_closes_admission_and_vacates_its_scope() {
+    let authority = open_authority();
+    let identity = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    start(&identity, &["Counter"]).await.expect("session bound");
+    let grant = live_counter(&identity.control());
+    identity.abandon_placed_session().await;
+    assert_eq!(
+        identity.authorize_hosting(&request("Counter", &host_holder()), ExpectedEpoch::Any),
+        Err(ResponderGrantRefusal::UnauthorizedHost)
+    );
+    assert_eq!(
+        ownership(&authority, &counter_scope()).await,
+        Ownership::Vacant(grant.claim().epoch)
+    );
+    let startup_failure = identity.control().take_startup_failure();
+    assert!(startup_failure.is_none());
+}
+
+#[tokio::test]
+async fn a_refused_outer_session_abandons_the_prepared_inner_session() {
+    let authority = open_authority();
+    let inner = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    let inner_control = inner.control();
+    let mut outbox = counter_binding();
+    outbox.protocol = outbox_protocol_name("ledger").expect("valid outbox protocol");
+    let outer = PlacedMeshIdentity::new(
+        inner,
+        Arc::clone(&authority),
+        PlacedMeshConfig::standard()
+            .with_startup_mode(StartupPlacementMode::Standby)
+            .with_binding(outbox),
+    );
+    let refused = start(&outer, &["Counter"]).await;
+    assert_eq!(refused, Err(AuthorizationRefusal::Hosting));
+    assert_eq!(
+        inner_control
+            .active_grants()
+            .and_then(|table| table.live_grant(&counter_scope())),
+        None
+    );
+    assert_eq!(
+        ownership(&authority, &counter_scope()).await,
+        Ownership::Vacant(epoch(1))
+    );
+}
+
+#[tokio::test]
+async fn an_unreleased_abandoned_claim_is_retained_with_the_startup_failure() {
+    let authority = ScriptedAuthority::new(AcquireScript::Grant, ReleaseScript::Unavailable);
+    let identity = scripted(&authority, PlacedMeshConfig::standard());
+    start(&identity, &["Counter"]).await.expect("session bound");
+    let control = identity.control();
+    let grant = live_counter(&control);
+    identity.abandon_placed_session().await;
+    assert_eq!(
+        control
+            .active_grants()
+            .and_then(|table| table.live_grant(&counter_scope())),
+        None
+    );
+    let Some(PlacedMeshControlError::RollbackIncomplete {
+        failure,
+        unreleased,
+    }) = control.take_startup_failure()
+    else {
+        panic!("an unreleased abandoned claim must be retained");
+    };
+    assert!(matches!(*failure, PlacedMeshControlError::StartupAbandoned));
+    let [unreleased] = unreleased.as_slice() else {
+        panic!("exactly the counter claim is unreleased");
+    };
+    assert_eq!(&unreleased.claim, grant.claim());
+    assert!(matches!(
+        unreleased.cause,
+        PlacementPortError::Unavailable(ScriptedFault)
+    ));
+}
+
+#[tokio::test]
+async fn abandoning_two_scopes_closes_both_and_retains_every_unreleased_claim() {
+    let authority = ScriptedAuthority::new(AcquireScript::Grant, ReleaseScript::Unavailable);
+    let identity = scripted(
+        &authority,
+        PlacedMeshConfig::standard().with_binding(ledger_binding()),
+    );
+    start(&identity, &["Counter", "Ledger"])
+        .await
+        .expect("session bound");
+    let control = identity.control();
+    identity.abandon_placed_session().await;
+    let live = [counter_scope(), actor_scope("Ledger")].map(|scope| {
+        control
+            .active_grants()
+            .and_then(|table| table.live_grant(&scope))
+    });
+    assert_eq!(live, [None, None]);
+    let Some(PlacedMeshControlError::RollbackIncomplete {
+        failure,
+        unreleased,
+    }) = control.take_startup_failure()
+    else {
+        panic!("both unreleased abandoned claims must be retained");
+    };
+    assert!(matches!(*failure, PlacedMeshControlError::StartupAbandoned));
+    let claims = unreleased
+        .iter()
+        .map(|claim| claim.claim.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        claims,
+        vec![
+            PlacementClaim {
+                scope: counter_scope(),
+                holder: host_holder(),
+                epoch: epoch(1),
+            },
+            PlacementClaim {
+                scope: actor_scope("Ledger"),
+                holder: host_holder(),
+                epoch: epoch(1),
+            },
+        ]
+    );
+}
