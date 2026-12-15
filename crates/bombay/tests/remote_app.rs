@@ -22,6 +22,7 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_localhost_addresses;
+use network_support::startup::ExpectStarted;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::time::{sleep, timeout};
@@ -125,7 +126,7 @@ async fn exposed_node(
         .actor(Counter::default().expose())
         .start()
         .await
-        .expect("the node starts")
+        .expect_started("the node starts")
 }
 
 async fn caller(network: Network, secret: u64) -> RunningApp<(), (), Mesh> {
@@ -138,7 +139,7 @@ async fn caller(network: Network, secret: u64) -> RunningApp<(), (), Mesh> {
         ))
         .start()
         .await
-        .expect("the caller starts")
+        .expect_started("the caller starts")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -276,7 +277,7 @@ async fn a_request_the_host_cannot_verify_is_uncertain_and_never_runs() {
             })
             .start()
             .await
-            .expect("the forging caller starts");
+            .expect_started("the forging caller starts");
 
         let unverified = forger
             .remote::<Counter>(aid(HOST))
@@ -547,7 +548,7 @@ async fn an_exposed_worker_pool_and_supervised_actor_answer_peers() {
             .actor(Counter::default().workers(2).expose())
             .start()
             .await
-            .expect("the pool starts");
+            .expect_started("the pool starts");
         let pool_caller = caller(pool_caller_network, SECRET).await;
         let pooled = pool_caller
             .remote::<Counter>(aid(HOST))
@@ -568,7 +569,7 @@ async fn an_exposed_worker_pool_and_supervised_actor_answer_peers() {
             .actor(Counter::default().supervise().expose())
             .start()
             .await
-            .expect("the supervised actor starts");
+            .expect_started("the supervised actor starts");
         let supervised_caller = caller(supervised_caller_network, SECRET).await;
         let counter = supervised_caller.remote::<Counter>(aid(HOST));
         assert_eq!(

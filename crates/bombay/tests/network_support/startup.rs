@@ -17,11 +17,11 @@ impl fmt::Display for SourceChain<'_> {
 /// `expect` for a startup result whose panic names the whole cause chain,
 /// because a refusal's `Debug` may print only its own message.
 pub(crate) trait ExpectStarted<T> {
+    #[track_caller]
     fn expect_started(self, subject: &str) -> T;
 }
 
 impl<T, E: Error + 'static> ExpectStarted<T> for Result<T, E> {
-    #[track_caller]
     fn expect_started(self, subject: &str) -> T {
         match self {
             Ok(started) => started,
