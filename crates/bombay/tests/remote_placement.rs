@@ -1065,14 +1065,16 @@ async fn a_startup_refused_after_acquire_on_start_releases_its_grant() {
 #[cfg(feature = "durable")]
 mod durable_handoff {
     use core::convert::Infallible;
+    use core::num::{NonZeroU64, NonZeroU128};
     use std::sync::Arc;
 
     use bombay::durable::{
-        AssignedKeys, AuthorityError, Decision, EntityError, EntityRef, Namespace, Resolution,
-        StoreConfig,
+        AssignedKeys, AuthorityError, CommandGeneration, Decision, EntityError, EntityRef, Handled,
+        Namespace, OutboxDelivery, Resolution, StoreConfig,
     };
     use bombay::entity::EntityId;
     use bombay::ports::identity::{PrincipalAid, ProtocolName, TenantId};
+    use bombay::ports::outbox::{CommandId, OwnedDeliveryToken, OwnedStreamScope};
     use bombay::ports::placement::{
         Holder, InMemoryPlacementAuthority, Ownership, OwnershipEpoch, PlacementAuthorityPort,
         PlacementScope,
@@ -1202,6 +1204,14 @@ mod durable_handoff {
             .expect("a written account has a hosting epoch")
     }
 
+    fn outbox_token() -> OwnedDeliveryToken {
+        OwnedDeliveryToken::new(
+            OwnedStreamScope::new(deployment().as_str(), "Orders", b"order-1".as_slice()),
+            CommandId::new(CommandGeneration::new(NonZeroU64::MIN), NonZeroU128::MIN),
+            0,
+        )
+    }
+
     fn holder(control: &Control) -> Holder {
         control
             .local_holder()
@@ -1306,5 +1316,87 @@ mod durable_handoff {
         })
         .await
         .expect("the durable handoff witness finishes in bound");
+    }
+
+    /// `PLACE-11` / `PLACE-06`: the recipient-side fence the `OutboxPeerResolver` contract rests
+    /// on. A delivery that reaches evicted host A, as one routed by a resolver backed by discovery
+    /// alone would, is refused by A's fenced writer with no receipt recorded, so the same token
+    /// commits once at the authority's holder B. `remote_outbox` covers the Zenoh send leg, which
+    /// adds no fence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_evicted_host_refuses_an_outbox_delivery_its_successor_commits() {
+        timeout(BOUND, async {
+            let (router, address) = start_router().await;
+            let authority = open_authority();
+            let store = Store::new(InMemoryStore::new());
+            let host_a = App::new()
+                .store(assigned(&store, &authority))
+                .test_identity(placed(
+                    simulated(NODE_A, client_network(&Certificate::Recipient, &address)),
+                    &authority,
+                    StartupPlacementMode::AcquireOnStart,
+                ))
+                .actor(Ledger)
+                .actor(Counter::default().expose())
+                .start()
+                .await
+                .expect("host A starts");
+            let host_b = App::new()
+                .store(assigned(&store, &authority))
+                .test_identity(placed(
+                    simulated(NODE_B, client_network(&Certificate::Recipient, &address)),
+                    &authority,
+                    StartupPlacementMode::Standby,
+                ))
+                .actor(Ledger)
+                .actor(Counter::default().expose())
+                .start()
+                .await
+                .expect("host B starts");
+            let account_a = host_a.entity::<Ledger, _>(ACCOUNT.to_owned());
+            let account_b = host_b.entity::<Ledger, _>(ACCOUNT.to_owned());
+            credit(&account_a, 10).await;
+            let epoch_a = writer_epoch(&account_a).await;
+            credit(&account_b, 20).await;
+            let epoch_b = writer_epoch(&account_b).await;
+
+            let token = outbox_token();
+            let delivery = OutboxDelivery {
+                token: &token,
+                payload: b"credit:5",
+            };
+            let evicted = account_a.deliver_outbox(delivery, Credit(5)).await;
+            assert!(
+                matches!(
+                    &evicted,
+                    Err(EntityError::Store(resolution))
+                        if matches!(
+                            resolution.as_ref(),
+                            Resolution::Authority(AuthorityError::Stale { offered, current })
+                                if *offered == epoch_a && *current == Some(epoch_b)
+                        )
+                ),
+                "the evicted host refuses the outbox delivery: {evicted:?}"
+            );
+            let committed = account_b
+                .deliver_outbox(delivery, Credit(5))
+                .await
+                .expect("the authority's holder takes the delivery");
+            assert_eq!(
+                committed,
+                Handled::Decided(Decision::Changed(LedgerState {
+                    balance: 35,
+                    applied: 3
+                }))
+            );
+
+            drop(account_b);
+            drop(account_a);
+            host_b.shutdown().await.expect("host B retires");
+            host_a.shutdown().await.expect("host A retires");
+            router.shutdown().await.expect("the router retires");
+        })
+        .await
+        .expect("the evicted outbox witness finishes in bound");
     }
 }
