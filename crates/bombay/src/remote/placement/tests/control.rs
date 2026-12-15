@@ -833,7 +833,42 @@ async fn abandoning_a_started_session_closes_admission_and_vacates_its_scope() {
         ownership(&authority, &counter_scope()).await,
         Ownership::Vacant(grant.claim().epoch)
     );
-    assert!(identity.control().take_startup_failure().is_none());
+    let startup_failure = identity.control().take_startup_failure();
+    assert!(startup_failure.is_none());
+}
+
+#[tokio::test]
+async fn a_refused_outer_session_abandons_the_prepared_inner_session() {
+    let authority = open_authority();
+    let inner = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    let inner_control = inner.control();
+    let mut outbox = counter_binding();
+    outbox.protocol = outbox_protocol_name("ledger").expect("valid outbox protocol");
+    let outer = PlacedMeshIdentity::new(
+        inner,
+        Arc::clone(&authority),
+        PlacedMeshConfig::standard()
+            .with_startup_mode(StartupPlacementMode::Standby)
+            .with_binding(outbox),
+    );
+    assert_eq!(
+        start(&outer, &["Counter"]).await,
+        Err(AuthorizationRefusal::Hosting)
+    );
+    assert_eq!(
+        inner_control
+            .active_grants()
+            .and_then(|table| table.live_grant(&counter_scope())),
+        None
+    );
+    assert_eq!(
+        ownership(&authority, &counter_scope()).await,
+        Ownership::Vacant(epoch(1))
+    );
 }
 
 #[tokio::test]

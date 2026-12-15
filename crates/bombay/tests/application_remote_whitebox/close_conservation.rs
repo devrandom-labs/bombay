@@ -124,6 +124,7 @@ async fn r18_configured_identity_close_conserves_all_coexisting_exposure_and_dis
             mesh,
             exposures: failing_exposures,
             forwarding: ForwardingMode::Disabled,
+            withdraw_failure: None,
         };
         let combined = <ConfiguredIdentity<SimulatedMeshIdentity> as AppIdentity>::close(running)
             .await

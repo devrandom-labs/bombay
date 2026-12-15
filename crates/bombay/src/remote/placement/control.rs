@@ -248,27 +248,28 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
         Ok(())
     }
 
-    /// Abandon a session whose later mesh startup stage failed: close local admission for each
-    /// bound scope's live grant, then release it at the authority, retaining any claim the
+    /// Abandon a session whose later mesh startup stage failed: close local admission for every
+    /// bound scope's live grant before the first release, then release each at the authority, retaining any claim the
     /// authority did not release for [`PlacedMeshControl::take_startup_failure`].
     pub(super) async fn abandon_session(&self) {
         let Some(session) = self.session.get() else {
             return;
         };
-        let scopes = self
+        let removed = self
             .bindings
             .values()
             .map(|binding| &binding.scope)
-            .collect::<BTreeSet<_>>();
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|scope| {
+                session
+                    .table
+                    .live_grant(scope)
+                    .and_then(|live| session.table.remove_claim(live.claim()))
+            })
+            .collect::<Vec<_>>();
         let mut unreleased = Vec::new();
-        for scope in scopes {
-            let Some(grant) = session
-                .table
-                .live_grant(scope)
-                .and_then(|live| session.table.remove_claim(live.claim()))
-            else {
-                continue;
-            };
+        for grant in removed {
             if let Some(claim) = self.release_claim(grant.into_claim()).await {
                 unreleased.push(claim);
             }

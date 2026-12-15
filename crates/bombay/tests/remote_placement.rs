@@ -959,7 +959,8 @@ async fn a_startup_refused_after_acquire_on_start_releases_its_grant() {
             observed_ownership(&authority).await,
             Ownership::Vacant(epoch(1))
         );
-        assert!(control.take_startup_failure().is_none());
+        let startup_failure = control.take_startup_failure();
+        assert!(startup_failure.is_none());
 
         let (host, control_b) = start_placed_host(
             NODE_B,

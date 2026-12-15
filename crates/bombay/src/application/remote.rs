@@ -53,6 +53,8 @@ pub(crate) struct MeshNode<Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
     exposures: Vec<Exposure>,
     forwarding: ForwardingMode,
+    /// A teardown failure from a failed startup's early withdrawal, reported by `close`.
+    withdraw_failure: Option<MeshCloseError>,
 }
 
 impl<Actors, Store> App<Actors, Store, ()> {
@@ -146,6 +148,21 @@ impl<Id: MeshIdentity> MeshNode<Id> {
         // Phase C: publish pull + push discovery only after every route is ready.
         self.mesh.publish_discovery(prepared).await
     }
+
+    /// Withdraw discovery, then every declared route newest first, each draining its
+    /// in-flight calls before it returns.
+    async fn withdraw(&mut self) -> Result<(), MeshCloseError> {
+        let mut failure = None;
+        if let Err(error) = self.mesh.withdraw_discovery().await {
+            MeshCloseError::combine(&mut failure, error);
+        }
+        for exposure in self.exposures.drain(..).rev() {
+            if let Err(error) = exposure.withdraw().await {
+                MeshCloseError::combine(&mut failure, error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
 }
 
 impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
@@ -165,6 +182,7 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             mesh,
             exposures: Vec::new(),
             forwarding: self.forwarding,
+            withdraw_failure: None,
         })
     }
 
@@ -209,21 +227,19 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             .publish::<Actors>(actors, advertised_protocols, forwarding_support)
             .await;
         if published.is_err() {
-            // Release the grants this session acquired so no peer waits out their lease.
+            // Every route stops serving and drains before the grants are released, so no
+            // call admitted under them runs once a peer can acquire the scope; withdrawing
+            // waits on each serving task even when undeclaring fails.
+            running.withdraw_failure = running.withdraw().await.err();
             running.mesh.abandon_placed_session().await;
         }
         published
     }
 
-    async fn close(running: MeshNode<Id>) -> Result<(), CloseFailure> {
-        let mut failure = None;
-        if let Err(error) = running.mesh.withdraw_discovery().await {
+    async fn close(mut running: MeshNode<Id>) -> Result<(), CloseFailure> {
+        let mut failure = running.withdraw_failure.take();
+        if let Err(error) = running.withdraw().await {
             MeshCloseError::combine(&mut failure, error);
-        }
-        for exposure in running.exposures.into_iter().rev() {
-            if let Err(error) = exposure.withdraw().await {
-                MeshCloseError::combine(&mut failure, error);
-            }
         }
         if let Err(error) = running.mesh.close().await {
             MeshCloseError::combine(&mut failure, error);
@@ -950,3 +966,7 @@ mod tests;
 #[cfg(all(test, not(bombay_layer_check)))]
 #[path = "../../tests/application_remote_whitebox/close_conservation.rs"]
 mod close_conservation_tests;
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../../tests/application_remote_whitebox/abandon_order.rs"]
+mod abandon_order_tests;
