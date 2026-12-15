@@ -139,19 +139,23 @@ lane_next() { # lane, further jq arguments
 }
 lane_next ops --arg streams 'ops=DevOps' > "$work/out" || fail 'the selection did not run with --arg streams'
 diff -u <(printf '#202\t-\tWaits for the merged home cards\n') "$work/out" || fail 'wrong next card of a bound lane'
-HARNESS_LANE_STREAMS=' ops=DevOps ' lane_next ops > "$work/out" || fail 'the selection did not run with HARNESS_LANE_STREAMS'
+HARNESS_LANE_STREAMS=$' runtime=Runtime\n\tops=DevOps ' lane_next ops > "$work/out" || fail 'the selection did not run with HARNESS_LANE_STREAMS'
 diff -u <(printf '#202\t-\tWaits for the merged home cards\n') "$work/out" || fail 'wrong next card with HARNESS_LANE_STREAMS'
 lane_next nix --arg streams 'ops=DevOps' > "$work/out" || fail 'the selection did not run for a lane outside the binding'
 [ ! -s "$work/out" ] || fail 'a lane outside the binding selected a card'
 
-# A binding that is empty, or holds an entry that is not <lane>=<workstream>[,...], is refused.
+# A binding that is empty, holds an entry that is not <lane>=<workstream>[,...], or names
+# a lane twice is refused, also on a board with no issue.
 while IFS='|' read -r binding message; do
+  for board in board empty; do
   status=0
-  lane_next nix --arg streams "$binding" > "$work/out" 2> "$work/error" || status=$?
-  [ "$status" = 5 ] || fail "the binding '$binding' returned $status"
-  [ ! -s "$work/out" ] || fail "the binding '$binding' selected a card"
+  jq -r --arg lane nix --arg mode next --arg skip '' --arg assignee fixture-owner --arg repository fixture/home \
+    --arg streams "$binding" -f "$architecture/backlog.jq" "$work/$board.json" > "$work/out" 2> "$work/error" || status=$?
+  [ "$status" = 5 ] || fail "the binding '$binding' returned $status on $board.json"
+  [ ! -s "$work/out" ] || fail "the binding '$binding' selected a card on $board.json"
   diff -u <(echo "jq: error: backlog: $message") <(sed -E 's/ \(at [^)]*\)//' "$work/error") ||
-    fail "wrong error for the binding '$binding'"
+    fail "wrong error for the binding '$binding' on $board.json"
+  done
 done <<'BINDINGS'
 |the lanes of the project are not set; pass --arg streams
  |the lanes of the project are not set; pass --arg streams
@@ -160,6 +164,7 @@ nix=|nix= in the lane streams is not <lane>=<workstream>[,<workstream>...]
 =DevOps|=DevOps in the lane streams is not <lane>=<workstream>[,<workstream>...]
 nix=DevOps,,Shared|nix=DevOps,,Shared in the lane streams is not <lane>=<workstream>[,<workstream>...]
 nix=Dev=Ops|nix=Dev=Ops in the lane streams is not <lane>=<workstream>[,<workstream>...]
+nix=DevOps runtime=Runtime nix=Shared|the lane nix is named twice in the lane streams
 BINDINGS
 
 # An item with a number and no repository is refused, and the error names it.

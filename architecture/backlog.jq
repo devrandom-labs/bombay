@@ -4,7 +4,7 @@
 # and streams (HARNESS_LANE_STREAMS).
 
 # The workstreams of each lane, from the binding "<lane>=<workstream>[,<workstream>...]"
-# separated by white space.
+# separated by spaces, tabs or newlines. A lane is named once.
 def streams:
   ($ARGS.named.streams // $ENV.HARNESS_LANE_STREAMS) as $binding
   | if $binding == null then
@@ -20,15 +20,16 @@ def streams:
         server: ["Server", "Shared"],
         studio: ["Studio"]
       }
-    elif ($binding | test("^\\s*$")) then
+    elif ($binding | test("^[ \\t\\n]*$")) then
       error("backlog: the lanes of the project are not set; pass --arg streams")
     else
-      [$binding | splits("\\s+") | select(. != "")
+      [$binding | splits("[ \\t\\n]+") | select(. != "")
         | . as $entry
         | (capture("^(?<lane>[^=,]+)=(?<streams>[^=,]+(,[^=,]+)*)$")
-          // error("backlog: \($entry) in the lane streams is not <lane>=<workstream>[,<workstream>...]"))
-        | {(.lane): (.streams | split(","))}]
-      | add
+          // error("backlog: \($entry) in the lane streams is not <lane>=<workstream>[,<workstream>...]"))]
+      | (group_by(.lane) | map(select(length > 1))[0][0].lane) as $twice
+      | if $twice != null then error("backlog: the lane \($twice) is named twice in the lane streams")
+        else map({(.lane): (.streams | split(","))}) | add end
     end;
 def phases: ["Phase 1", "Phase 2", "Phase 3"];
 # Supervisors already running may reach this file before they pass --arg assignee.
@@ -179,8 +180,9 @@ def backlog($cards; $by):
         (.[] | "  #\(.number) waits for \(.waits | card_numbers)"))
   end;
 
-# A board with no issue must fail too when the repository is not set.
+# A board with no issue must fail too when the repository or the lanes are not set.
 target_repository as $project
+| streams as $lanes
 | [numbered] as $issues
 | [$issues[] | select(card)] as $cards
 | ($issues | map({key: (issue(.content.repository; .content.number) | tostring), value: .}) | from_entries) as $by

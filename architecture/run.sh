@@ -104,13 +104,17 @@ supervisor_path=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
 if [ -f "$root/architecture/project.env" ]; then . "$root/architecture/project.env"; fi
 streams=${HARNESS_LANE_STREAMS:-}
 if [ "$lane" != turn ]; then
-  read -ra stream_entries <<< "$streams"
+  # Entries and lanes are separated by spaces, tabs or newlines, as backlog.jq reads them.
+  IFS=$' \t\n' read -r -d '' -a stream_entries <<< "$streams" || true
   known_lanes="" lane_known=""
   for entry in ${stream_entries[@]+"${stream_entries[@]}"}; do
     if ! [[ $entry =~ ^[^=,]+=[^=,]+(,[^=,]+)*$ ]]; then
       echo "run: $entry in HARNESS_LANE_STREAMS is not <lane>=<workstream>[,<workstream>...]"
       exit 2
     fi
+    case " $known_lanes " in
+      *" ${entry%%=*} "*) echo "run: the lane ${entry%%=*} is named twice in HARNESS_LANE_STREAMS"; exit 2 ;;
+    esac
     known_lanes="${known_lanes:+$known_lanes }${entry%%=*}"
     if [ "${entry%%=*}" = "$lane" ]; then lane_known=$lane; fi
   done
@@ -119,7 +123,10 @@ if [ "$lane" != turn ]; then
     exit 2
   fi
   review=${RUN_REVIEW:-0}
-  case " ${HARNESS_NO_REVIEW_LANES:-} " in *" $lane "*) review=0 ;; esac
+  IFS=$' \t\n' read -r -d '' -a no_review_lanes <<< "${HARNESS_NO_REVIEW_LANES:-}" || true
+  for entry in ${no_review_lanes[@]+"${no_review_lanes[@]}"}; do
+    if [ "$entry" = "$lane" ]; then review=0; fi
+  done
 fi
 repo=${HARNESS_REPO:-devrandom-labs/bombay}
 assignee=${HARNESS_ASSIGNEE:-}

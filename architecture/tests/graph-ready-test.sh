@@ -30,11 +30,13 @@ export PATH="$work/bin:$PATH"
 # Exercise both multi-line definitions without changing the selector's values.
 awk '
   /^def streams:/ { print; print "  # Bombay workstreams;"; next }
-  /split\(","\)\)\}\]$/ { $0 = $0 " # One lane reads two workstreams;" }
+  /\| add end$/ { $0 = $0 " # One lane reads two workstreams;" }
   /^def phases:/ { sub(/\[/, "[\n  "); $0 = $0 " # Phase order" }
   { print }
 ' "$tree/backlog.jq" > "$work/backlog.jq"
 mv -- "$work/backlog.jq" "$tree/backlog.jq"
+grep -Fq ' # One lane reads two workstreams;' "$tree/backlog.jq"
+grep -Fq ' # Phase order' "$tree/backlog.jq"
 jq -n --arg assignee "$HARNESS_ASSIGNEE" --arg repository "$HARNESS_REPO" '
   def card($n; $stream): {
     content: {number: $n, repository: $repository}, title: "Card \($n)", workstream: $stream,
