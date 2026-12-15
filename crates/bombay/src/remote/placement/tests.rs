@@ -24,7 +24,7 @@ use crate::ports::placement::{
     MemberEligibility, MigrationId, OwnedCandidate, PlacementAuthorityPort, PlacementGrant,
     PlacementMode, ReplicationMode, StaticMembership,
 };
-use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
+use crate::testing::{SimulatedMeshIdentity, SimulatedProofError, SimulatedTopicAuthority};
 
 const HOST_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const PEER_AID: &str = "EGdhdGV3YXktMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -239,9 +239,13 @@ fn revoked_on_target(
     }
 }
 
-/// A cryptographic inner identity that refuses every forwarded relay and placed session and
-/// advertises nothing.
+/// A cryptographic inner identity that refuses every forwarded relay and placed session,
+/// advertises nothing, and stamps topic publications at [`STRICT_TOPIC_EPOCH`] while its
+/// discovery epoch stays `Volatile`.
 struct StrictInner(SimulatedMeshIdentity);
+
+const STRICT_TOPIC_EPOCH: DiscoveryEpoch =
+    DiscoveryEpoch::Fenced(NonZeroU64::new(9).expect("positive epoch"));
 
 impl MeshIdentity for StrictInner {
     type Error = SimulatedProofError;
@@ -289,6 +293,10 @@ impl MeshIdentity for StrictInner {
         _request: &RequestBinding,
     ) -> Result<(), ForwardingRefusal> {
         Err(ForwardingRefusal::UnexpectedGateway)
+    }
+
+    fn topic_publication_epoch(&self) -> DiscoveryEpoch {
+        STRICT_TOPIC_EPOCH
     }
 
     fn prepare_placed_session<'a>(
@@ -657,6 +665,54 @@ async fn acquire_on_start_grants_hosting_and_fences_discovery() {
     assert_eq!(
         identity.authorize_hosting(&request("Counter", &peer_holder()), ExpectedEpoch::Any),
         Err(ResponderGrantRefusal::UnauthorizedHost)
+    );
+}
+
+#[tokio::test]
+async fn topic_publication_epoch_follows_the_inner_identity_not_the_placement_high_water() {
+    let authority = open_authority();
+    let inner_epochs = SimulatedTopicAuthority::new();
+    inner_epochs.set_discovery_epoch(DiscoveryEpoch::Fenced(
+        NonZeroU64::new(7).expect("positive epoch"),
+    ));
+    let identity = placed(
+        simulated(HOST_AID).with_topic_authority(inner_epochs.clone()),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    identity
+        .prepare_placed_session(&runtime("host-rt"), &declared(&["Counter"]))
+        .await
+        .expect("session bound");
+    assert_eq!(
+        identity.discovery_epoch(),
+        DiscoveryEpoch::Fenced(NonZeroU64::MIN)
+    );
+    assert_eq!(
+        identity.topic_publication_epoch(),
+        DiscoveryEpoch::Fenced(NonZeroU64::new(7).expect("positive epoch"))
+    );
+
+    inner_epochs.set_discovery_epoch(DiscoveryEpoch::Fenced(
+        NonZeroU64::new(8).expect("positive epoch"),
+    ));
+    assert_eq!(
+        identity.discovery_epoch(),
+        DiscoveryEpoch::Fenced(NonZeroU64::MIN)
+    );
+    assert_eq!(
+        identity.topic_publication_epoch(),
+        DiscoveryEpoch::Fenced(NonZeroU64::new(8).expect("positive epoch"))
+    );
+
+    let strict = placed(
+        StrictInner(simulated(HOST_AID)),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    assert_eq!(
+        (strict.discovery_epoch(), strict.topic_publication_epoch()),
+        (DiscoveryEpoch::Volatile, STRICT_TOPIC_EPOCH)
     );
 }
 

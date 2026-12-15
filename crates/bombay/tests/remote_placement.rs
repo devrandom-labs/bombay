@@ -16,7 +16,8 @@ use core::time::Duration;
 use std::sync::{Arc, mpsc as std_mpsc};
 
 use bombay::ports::identity::{
-    ActorName, DeploymentId, NodeAid, PrincipalAid, ProtocolName, ScopedActorId, TenantId,
+    ActorName, DeploymentId, DiscoveryEpoch, NodeAid, PrincipalAid, ProtocolName, ScopedActorId,
+    TenantId,
 };
 use bombay::ports::placement::{
     Affinity, Durability, FamilyPolicy, GrantAcquisitionMode, InMemoryPlacementAuthority,
@@ -837,7 +838,10 @@ async fn a_rising_placement_epoch_keeps_topic_publications_in_one_epoch() {
                 .expect("a matching wait"),
             TopicSubscriberMatch::Matched
         );
-        let before = publisher.publish(&1).await.expect("an epoch 1 publication");
+        let before = publisher
+            .publish(&1)
+            .await
+            .expect("a publication while placement is at epoch 1");
 
         let _grant_b = cluster.supersede_a_with_b().await;
         cluster.evict_a().await;
@@ -852,16 +856,21 @@ async fn a_rising_placement_epoch_keeps_topic_publications_in_one_epoch() {
         let after = publisher
             .publish(&2)
             .await
-            .expect("a publication past epoch 2");
-        assert_eq!(after.epoch, before.epoch);
+            .expect("a publication after placement rose to epoch 2");
+        assert_eq!(
+            (before.epoch, after.epoch),
+            (DiscoveryEpoch::Volatile, DiscoveryEpoch::Volatile)
+        );
 
-        for (sequence, provenance) in [
-            (0, TopicSequenceProvenance::Initial { sequence: 0 }),
-            (1, TopicSequenceProvenance::InOrder),
+        for (sequence, payload, provenance) in [
+            (0, 1, TopicSequenceProvenance::Initial { sequence: 0 }),
+            (1, 2, TopicSequenceProvenance::InOrder),
         ] {
             match subscriber.recv().await {
                 TopicRecv::Delivered(delivery) => {
                     assert_eq!(delivery.binding().sequence, sequence);
+                    assert_eq!(delivery.binding().epoch, DiscoveryEpoch::Volatile);
+                    assert_eq!(*delivery.payload(), payload);
                     assert_eq!(*delivery.provenance(), provenance);
                 }
                 other => panic!("expected delivery {sequence}, got {other:?}"),

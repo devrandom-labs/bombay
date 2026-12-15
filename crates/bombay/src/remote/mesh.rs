@@ -360,7 +360,9 @@ pub trait MeshIdentity: Send + Sync + 'static {
     }
 
     /// Epoch stamped on this node's topic publications, which subscribers fence on
-    /// (`StaleEpoch`, `EpochConflict`). Defaults to [`Self::discovery_epoch`].
+    /// (`StaleEpoch`, `EpochConflict`). It must rise only with a new incarnation of the
+    /// identity that holds topic authority, never with an actor placement grant; an identity
+    /// wrapping another must forward it. Defaults to [`Self::discovery_epoch`].
     fn topic_publication_epoch(&self) -> DiscoveryEpoch {
         self.discovery_epoch()
     }

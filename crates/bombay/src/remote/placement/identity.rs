@@ -316,6 +316,8 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         self.inner.authorize_forwarding(claims, request)
     }
 
+    /// The placement high-water fencing this node's advertisements; topic publications carry
+    /// [`MeshIdentity::topic_publication_epoch`] instead.
     fn discovery_epoch(&self) -> DiscoveryEpoch {
         self.active_table()
             .and_then(ActiveGrantTable::high_water_epoch)
