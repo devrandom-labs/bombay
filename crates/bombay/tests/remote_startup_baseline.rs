@@ -343,7 +343,7 @@ async fn cancelled_handshakes(rounds: usize) {
 /// meets its start conditions, returns after the 500 ms scouting delay whether
 /// or not the `ClientHello` was sent. So the opening is polled exactly once:
 /// everything before the SDK spawn is synchronous, so that `Pending` poll
-/// started it, and never polled again it is pending when dropped. If the SDK
+/// started it, and, never polled again, it is pending when dropped. If the SDK
 /// session has opened by then, the drop closes it instead of cancelling the
 /// open; both must release the listener and the handshaking socket.
 async fn cancelled_listening_peer() -> CancelledPeer {
