@@ -2,11 +2,12 @@
 //! bounded concurrency permits, and barrier-free cross-peer fan-out (`QUERY-01..06`).
 
 mod fan_out;
+mod recheck;
 
 use core::fmt;
 use core::num::NonZeroU64;
 use core::time::Duration;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -18,6 +19,7 @@ use zenoh::query::{ConsolidationMode, QueryTarget, Reply};
 pub use fan_out::{
     FanOutCaller, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome, PeerReadFailure,
 };
+pub(super) use recheck::WrongHostRechecks;
 
 use super::envelope::{self, DecodedReply, EnvelopeError};
 use super::forwarding::gateway_forward_key;
@@ -42,6 +44,7 @@ use crate::ports::identity::{
     OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
     RequestScope, RuntimeSessionId, ScopedActorId,
 };
+use recheck::CachedRouteCheck;
 
 /// Operation permission and mutability policy resolved statically for a `RemoteFanOutActor`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,19 +152,47 @@ fn synthetic_test_authority(binding: &RequestBinding) -> OwnedResponderAuthority
     }
 }
 
-fn is_stale_cached_discovery(
+fn check_cached_route<Id: MeshIdentity>(
+    mesh: &Mesh<Id>,
     resolved: &ResolvedRoute,
-    preliminary: &RequestBinding,
+    binding: &RequestBinding,
     auth: &OwnedResponderAuthority,
-) -> bool {
-    let stale_epoch = matches!(
-        resolved.target_epoch,
-        DiscoveryEpoch::Fenced(value)
-            if auth.authoritative_epoch.is_some_and(|epoch| value < epoch.get())
-    );
-    let stale_host = auth.hosting.target.placement.node != preliminary.target.node
-        || auth.hosting.target.placement.runtime != preliminary.target.runtime;
-    stale_epoch || stale_host
+) -> CachedRouteCheck {
+    let mut rechecks = mesh
+        .wrong_host_rechecks_ref()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    rechecks.check(resolved, binding, auth)
+}
+
+/// Remember a re-resolved direct route that still misses the grant, and refuse a re-resolved
+/// route whose fenced epoch is still behind the grant's (`PLACE-11`).
+fn settle_refreshed_route<Id: MeshIdentity>(
+    mesh: &Mesh<Id>,
+    resolved: &ResolvedRoute,
+    binding: &RequestBinding,
+    auth: Option<&OwnedResponderAuthority>,
+) -> Result<(), RemoteCallError<Id::Error>> {
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    let mut rechecks = mesh
+        .wrong_host_rechecks_ref()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    rechecks.record_refreshed(resolved, binding, auth);
+    drop(rechecks);
+    match (resolved.target_epoch, auth.authoritative_epoch) {
+        (DiscoveryEpoch::Fenced(value), Some(auth_epoch)) if value < auth_epoch.get() => {
+            Err(RemoteCallError::Refused(RemoteRefusal::ResponderGrant(
+                ResponderGrantRefusal::EpochMismatch {
+                    expected: ExpectedEpoch::AtLeast(auth_epoch),
+                    offered: OwnershipEpoch::new(value),
+                },
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_pre_send_authority<Id: MeshIdentity>(
@@ -822,7 +853,8 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         let mut auth = self.mesh.identity_ref().responder_authority(&preliminary);
 
         if let Some(ref current_auth) = auth
-            && is_stale_cached_discovery(&resolved, &preliminary, current_auth)
+            && check_cached_route(&self.mesh, &resolved, &preliminary, current_auth)
+                == CachedRouteCheck::Refresh
         {
             self.mesh.invalidate_route(
                 &preliminary.target.node,
@@ -839,18 +871,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 &resolved,
             )?;
             auth = self.mesh.identity_ref().responder_authority(&preliminary);
-            if let Some(ref refreshed_auth) = auth
-                && let DiscoveryEpoch::Fenced(value) = resolved.target_epoch
-                && let Some(auth_epoch) = refreshed_auth.authoritative_epoch
-                && value < auth_epoch.get()
-            {
-                return Err(RemoteCallError::Refused(RemoteRefusal::ResponderGrant(
-                    ResponderGrantRefusal::EpochMismatch {
-                        expected: ExpectedEpoch::AtLeast(auth_epoch),
-                        offered: OwnershipEpoch::new(value),
-                    },
-                )));
-            }
+            settle_refreshed_route(&self.mesh, &resolved, &preliminary, auth.as_ref())?;
         }
 
         let validated =
