@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bombay::entity::{
-    Activated, ActivationId, EntityId, FenceFailure, GrantGatedActivationError, GrantGatedEndpoint,
-    GrantGatedEntityRuntime, GrantGatedLease, GrantGatedRetirementFailure, LocalEntityRuntime,
-    NoopPlacementObserver, PlacementScopeResolver, RetirementMode,
+    Activated, ActivationId, EntityId, FenceFailure, GrantDisposition, GrantGatedActivationError,
+    GrantGatedEndpoint, GrantGatedEntityRuntime, GrantGatedLease, GrantGatedRetirementFailure,
+    LocalEntityRuntime, NoopPlacementObserver, PlacementScopeResolver, RetirementMode,
+    VolatileFailover,
 };
 use bombay::ports::identity::{ActorName, PrincipalAid};
 use bombay::ports::placement::{
@@ -31,6 +32,7 @@ use bombay::ports::placement::{
     PlacementStormConfig, PlacementStormLimiter, ProtocolName, ReconcileOutcome, ReplicationMode,
     ReservedScopeSlot, Resources, RuntimeSessionId, ScopedActorId, SharedStormLimiter,
     SlotPromotionError, SourceFreeze, StaticMembership, StormRefusal, StormReservation, TenantId,
+    VolatileLoss, VolatileState,
 };
 use bombay::testing::conformance::placement::{
     FaultyPlacementAuthority, PlacementConformanceFailure, PlacementConformanceReport,
@@ -182,6 +184,10 @@ fn public_placement_boundary_types_are_send_sync_unpin_static() {
     assert_boundary_traits::<GrantGatedLease<()>>();
     assert_boundary_traits::<GrantGatedActivationError<(), (), Infallible, Infallible>>();
     assert_boundary_traits::<GrantGatedRetirementFailure<(), Infallible>>();
+    assert_boundary_traits::<VolatileFailover>();
+    assert_boundary_traits::<VolatileLoss>();
+    assert_boundary_traits::<VolatileState>();
+    assert_boundary_traits::<GrantDisposition<Infallible>>();
     assert_boundary_traits::<PlacementLaw>();
     assert_boundary_traits::<ReferencePlacementConfig>();
     assert_boundary_traits::<PlacementFaultMode>();
@@ -198,11 +204,11 @@ fn public_placement_boundary_types_are_send_sync_unpin_static() {
 // =============================================================================
 
 #[tokio::test]
-async fn reference_fixture_passes_all_seven_placement_conformance_laws() {
+async fn reference_fixture_passes_all_ten_placement_conformance_laws() {
     let fixture = ReferencePlacementFixture::standard();
     let report = run_placement_conformance(&fixture)
         .await
-        .expect("ReferencePlacementFixture must pass all 7 placement laws");
+        .expect("ReferencePlacementFixture must pass all 10 placement laws");
     assert_eq!(report.len(), PlacementLaw::ALL.len());
     assert!(!report.is_empty());
     assert_eq!(report.verified(), &PlacementLaw::ALL);
@@ -339,6 +345,9 @@ enum InjectedDefect {
     ReturnMismatchedGrantHolder,
     IgnoreSupersessionOnObserve,
     SwallowUncertaintyAsUnavailable,
+    LapseReportedVacant,
+    VacateOnRefusedRenew,
+    SkipEpoch,
 }
 
 #[derive(Clone)]
@@ -346,6 +355,7 @@ struct DefectiveAuthority {
     inner: ReferencePlacementAuthority,
     defect: InjectedDefect,
     stale_snapshot: Arc<Mutex<BTreeMap<PlacementScope, PlacementRead>>>,
+    vacated: Arc<Mutex<BTreeMap<PlacementScope, OwnershipEpoch>>>,
 }
 
 impl DefectiveAuthority {
@@ -354,7 +364,21 @@ impl DefectiveAuthority {
             inner: ReferencePlacementAuthority::standard(),
             defect,
             stale_snapshot: Arc::new(Mutex::new(BTreeMap::new())),
+            vacated: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// Burn the successor epoch: release a fresh acquisition and acquire again.
+    async fn acquire_skipping_successor(
+        &self,
+        request: GrantAcquisition,
+    ) -> Result<PlacementGrant, PlacementPortError<<Self as PlacementAuthorityPort>::Error>> {
+        let skipped = self.inner.acquire(request.clone()).await?;
+        if matches!(request.mode, GrantAcquisitionMode::Acquire) {
+            let _released = self.inner.release(skipped.claim()).await?;
+            return self.inner.acquire(request).await;
+        }
+        Ok(skipped)
     }
 }
 
@@ -447,7 +471,10 @@ impl PlacementAuthorityPort for DefectiveAuthority {
                 }
                 Ok(grant)
             }
-            InjectedDefect::AlwaysObserveWrongHost => self.inner.acquire(request).await,
+            InjectedDefect::SkipEpoch => self.acquire_skipping_successor(request).await,
+            InjectedDefect::AlwaysObserveWrongHost
+            | InjectedDefect::LapseReportedVacant
+            | InjectedDefect::VacateOnRefusedRenew => self.inner.acquire(request).await,
             InjectedDefect::SwallowUncertaintyAsUnavailable => {
                 match self.inner.acquire(request).await {
                     Err(PlacementPortError::Uncertain(cause)) => {
@@ -473,7 +500,16 @@ impl PlacementAuthorityPort for DefectiveAuthority {
                 )
                 .expect("test membership capacity");
         }
-        self.inner.renew(request).await
+        let renewed = self.inner.renew(request.clone()).await;
+        if self.defect == InjectedDefect::VacateOnRefusedRenew && renewed.is_err() {
+            // Vacate the row on a refused renewal although nobody released it.
+            let read = PlacementAuthorityPort::observe(&self.inner, &request.claim.scope).await?;
+            if let Some(Ownership::Held(lease)) = read.row().map(|row| &row.ownership) {
+                let mut vacated = self.vacated.lock();
+                vacated.insert(request.claim.scope, lease.epoch());
+            }
+        }
+        renewed
     }
 
     async fn release(
@@ -517,6 +553,33 @@ impl PlacementAuthorityPort for DefectiveAuthority {
                     return Ok(read);
                 }
                 PlacementAuthorityPort::observe(&self.inner, scope).await
+            }
+            InjectedDefect::LapseReportedVacant => {
+                // Report an expired lease as Vacant although nobody released it.
+                let read = PlacementAuthorityPort::observe(&self.inner, scope).await?;
+                let lapsed = read.row().and_then(|row| match &row.ownership {
+                    Ownership::Held(lease) if row.now >= lease.expires_at() => Some(PlacementRow {
+                        scope: row.scope.clone(),
+                        ownership: Ownership::Vacant(lease.epoch()),
+                        now: row.now,
+                    }),
+                    Ownership::Unassigned | Ownership::Vacant(_) | Ownership::Held(_) => None,
+                });
+                Ok(lapsed.map_or(read, PlacementRead::source_unavailable))
+            }
+            InjectedDefect::VacateOnRefusedRenew => {
+                let vacated = {
+                    let guard = self.vacated.lock();
+                    guard.get(scope).copied()
+                };
+                let Some(epoch) = vacated else {
+                    return PlacementAuthorityPort::observe(&self.inner, scope).await;
+                };
+                Ok(PlacementRead::source_unavailable(PlacementRow {
+                    scope: scope.clone(),
+                    ownership: Ownership::Vacant(epoch),
+                    now: self.inner.clock_now(),
+                }))
             }
             _ => PlacementAuthorityPort::observe(&self.inner, scope).await,
         }
@@ -609,6 +672,18 @@ async fn defect_inversion_matrix_catches_every_broken_placement_invariant() {
             InjectedDefect::AlwaysObserveWrongHost,
             PlacementLaw::Place11RouteCacheNonAuthority,
         ),
+        (
+            InjectedDefect::LapseReportedVacant,
+            PlacementLaw::Place03LapseStaysVisible,
+        ),
+        (
+            InjectedDefect::VacateOnRefusedRenew,
+            PlacementLaw::Place03VacantOnlyByRelease,
+        ),
+        (
+            InjectedDefect::SkipEpoch,
+            PlacementLaw::Place03ConsecutiveIssuance,
+        ),
     ];
 
     for (defect, expected_law) in cases {
@@ -622,6 +697,39 @@ async fn defect_inversion_matrix_catches_every_broken_placement_invariant() {
             ),
             "defect {defect:?} did not produce InvariantViolated for {expected_law}: {outcome:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn authority_row_defects_each_fail_exactly_their_own_law() {
+    let cases = [
+        (
+            InjectedDefect::LapseReportedVacant,
+            PlacementLaw::Place03LapseStaysVisible,
+        ),
+        (
+            InjectedDefect::VacateOnRefusedRenew,
+            PlacementLaw::Place03VacantOnlyByRelease,
+        ),
+        (
+            InjectedDefect::SkipEpoch,
+            PlacementLaw::Place03ConsecutiveIssuance,
+        ),
+    ];
+
+    for (defect, expected_law) in cases {
+        let fixture = DefectiveFixture { defect };
+        let mut failed = Vec::new();
+        for law in PlacementLaw::ALL {
+            match run_placement_law(&fixture, law).await {
+                Ok(()) => {}
+                Err(PlacementConformanceFailure::InvariantViolated { law: violated, .. }) => {
+                    failed.push(violated);
+                }
+                Err(other) => panic!("defect {defect:?} broke {law} outside its oracle: {other:?}"),
+            }
+        }
+        assert_eq!(failed, [expected_law], "defect {defect:?}");
     }
 }
 
@@ -802,6 +910,7 @@ async fn defect_inversion_catches_uncertain_erasure_and_unbounded_storm() {
         inner: faulty_inner.clone(),
         defect: InjectedDefect::SwallowUncertaintyAsUnavailable,
         stale_snapshot: Arc::new(Mutex::new(BTreeMap::new())),
+        vacated: Arc::new(Mutex::new(BTreeMap::new())),
     };
     let bad_runtime = GrantGatedEntityRuntime::new(
         MinimalInnerRuntime::default(),

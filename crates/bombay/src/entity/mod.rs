@@ -49,9 +49,9 @@ pub use lifecycle::{
     LifecyclePhase, Refusal, RetirementMode, SlotEvent, TransitionEvidence,
 };
 pub use placement::{
-    GrantGatedActivationError, GrantGatedEndpoint, GrantGatedEntityRuntime, GrantGatedLease,
-    GrantGatedRetirementFailure, NoopPlacementObserver, OwnershipEnforcement,
-    PlacementActivationObserver, PlacementScopeResolver,
+    GrantDisposition, GrantGatedActivationError, GrantGatedEndpoint, GrantGatedEntityRuntime,
+    GrantGatedLease, GrantGatedRetirementFailure, NoopPlacementObserver, OwnershipEnforcement,
+    PlacementActivationObserver, PlacementScopeResolver, VolatileFailover,
 };
 pub use retirement::{
     EntityShutdown, EntityShutdownDisposition, FailedRetirement, UnsettledEntity,

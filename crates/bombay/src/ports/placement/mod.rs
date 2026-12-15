@@ -188,6 +188,17 @@ pub struct GrantAcquisition {
     pub candidate: OwnedCandidate,
 }
 
+/// Loss evidence reported for a volatile failover (`FAIL-04`).
+///
+/// `prior` is the last lease on the row before `replacement`; after a failed attempt it is that
+/// attempt's never-hydrated grant, possibly this host's own.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolatileLoss {
+    pub prior: PriorIdentity,
+    pub replacement: PlacementClaim,
+    pub state: VolatileState,
+}
+
 /// Cohesive renewal input passed to [`PlacementAuthorityPort::renew`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GrantRenewal {
@@ -266,6 +277,32 @@ impl<Cause: Error + Send + Sync + 'static> From<PlacementRefusal<'_>>
 /// Backends translating Layer 2a [`PlacementRefusal`] decisions should use
 /// [`PlacementPortError::from_refusal`] (or `PlacementPortError::from`) so
 /// fence rejections are canonically lifted into [`PlacementPortError::Fence`].
+///
+/// # Authority properties
+///
+/// Every backend upholds three properties over the [`Ownership`] row that
+/// [`Self::observe`] reports for a scope. The portable placement conformance
+/// suite checks each one as its own law (`PLACE-03-LAPSE`, `PLACE-03-RELEASE`,
+/// `PLACE-03-SUCCESSOR`).
+///
+/// - **Lapse stays visible.** A lease that expires without [`Self::release`]
+///   still observes as [`Ownership::Held`] with that lease, now expired
+///   (`now >= expires_at`). It never observes as [`Ownership::Vacant`] or
+///   [`Ownership::Unassigned`].
+/// - **Vacant only by release.** [`Ownership::Vacant`]`(e)` appears only after
+///   [`Self::release`] of the claim at epoch `e`. A lapse or a refused renewal
+///   leaves the row [`Ownership::Held`].
+/// - **Consecutive issuance.** The first grant on an [`Ownership::Unassigned`]
+///   scope has epoch `1`. Every later acquire or supersede issues exactly
+///   [`OwnershipEpoch::checked_next`] of the epoch it replaces, whether
+///   [`Ownership::Vacant`]`(e)` or an expired or superseded
+///   [`Ownership::Held`] lease at `e`.
+///
+/// The first property is the safety one: a backend that reports a lapsed
+/// lease as vacant makes a crashed prior holder look fresh. A backend that
+/// breaks consecutive issuance stays safe, because every fresh bind then
+/// becomes a [`PriorIdentity::Unidentified`] failover and the selected
+/// volatile policy decides.
 pub trait PlacementAuthorityPort: Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
 

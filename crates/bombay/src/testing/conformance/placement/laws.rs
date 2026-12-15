@@ -1,5 +1,6 @@
-//! Portable verification of all seven `PLACE1` placement laws (`PLACE-02`, `03`,
-//! `05`, `06`, `07`, `10`, `11`) against any [`PlacementFixture`].
+//! Portable verification of all ten `PLACE1` placement laws (`PLACE-02`, `03`,
+//! `03-LAPSE`, `03-RELEASE`, `03-SUCCESSOR`, `05`, `06`, `07`, `10`, `11`) against
+//! any [`PlacementFixture`].
 
 use core::future::Future;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -16,9 +17,9 @@ use crate::ports::placement::{
     ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck, Affinity, AuthorityClock,
     AuthorityTime, DeploymentId, Durability, FamilyPolicy, FenceRefusal, GrantAcquisition,
     GrantAcquisitionMode, GrantRenewal, Holder, MemberEligibility, MembershipRefusal, NodeAid,
-    OwnedCandidate, OwnedPlacementPolicy, OwnedPlacementRefusal, OwnershipEpoch,
+    OwnedCandidate, OwnedPlacementPolicy, OwnedPlacementRefusal, Ownership, OwnershipEpoch,
     PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim, PlacementEpochFence,
-    PlacementGrant, PlacementMode, PlacementPortError, PlacementScope, ProtocolName,
+    PlacementGrant, PlacementMode, PlacementPortError, PlacementRead, PlacementScope, ProtocolName,
     ReplicationMode, Resources, RuntimeSessionId, ScopedActorId, TenantId,
 };
 
@@ -266,6 +267,9 @@ pub(super) async fn run_law<Fixture: PlacementFixture>(
     match law {
         PlacementLaw::Place02WrongHostAdmission => verify_place02(fixture).await,
         PlacementLaw::Place03MonotonicEpochAndSplitBrain => verify_place03(fixture).await,
+        PlacementLaw::Place03LapseStaysVisible => verify_place03_lapse(fixture).await,
+        PlacementLaw::Place03VacantOnlyByRelease => verify_place03_release(fixture).await,
+        PlacementLaw::Place03ConsecutiveIssuance => verify_place03_successor(fixture).await,
         PlacementLaw::Place05GrantGatedActivation => verify_place05(fixture).await,
         PlacementLaw::Place06EpochFencedAdmission => verify_place06(fixture).await,
         PlacementLaw::Place07DurableWriteFenceHandoff => verify_place07(fixture).await,
@@ -677,6 +681,361 @@ async fn verify_place03_fault_modes<Fixture: PlacementFixture>(
                 .is_ok(),
         || format!("UncertainAfterCommit lost grant: {unc_after:?} / {obs_after:?}"),
     )
+}
+
+// =============================================================================
+// PLACE-03-LAPSE, -RELEASE, -SUCCESSOR: Authority Row Properties
+// =============================================================================
+
+const AUTHORITY_ROW_TERM: u64 = 10;
+const AUTHORITY_ROW_LATER: u64 = 5;
+
+fn volatile(mut request: GrantAcquisition) -> GrantAcquisition {
+    request.policy.family.durability = Durability::Volatile;
+    request.candidate.durability = Durability::Volatile;
+    request
+}
+
+async fn admit_holder_pair<Fixture: PlacementFixture>(
+    fixture: &Fixture,
+    authority: &Fixture::Authority,
+    scenario: &ScenarioContext,
+) -> LawResult<Fixture> {
+    for holder in [&scenario.holder_a, &scenario.holder_b] {
+        fixture
+            .set_member_eligibility(
+                authority,
+                &scenario.deployment,
+                holder,
+                MemberEligibility::Eligible,
+            )
+            .await
+            .map_err(fixture_error::<Fixture>)?;
+    }
+    Ok(())
+}
+
+async fn acquire_volatile<Fixture: PlacementFixture>(
+    authority: &Fixture::Authority,
+    scenario: &ScenarioContext,
+    scope: &PlacementScope,
+    holder: &Holder,
+) -> LawResult<Fixture, PlacementGrant> {
+    authority
+        .acquire(volatile(scenario.acquire(
+            scope.clone(),
+            holder.clone(),
+            AUTHORITY_ROW_TERM,
+        )))
+        .await
+        .map_err(port_error::<Fixture>)
+}
+
+async fn observe_row<Fixture: PlacementFixture>(
+    authority: &Fixture::Authority,
+    law: PlacementLaw,
+    scope: &PlacementScope,
+) -> LawResult<Fixture, PlacementRead> {
+    let read = authority
+        .observe(scope)
+        .await
+        .map_err(port_error::<Fixture>)?;
+    check::<Fixture>(law, read.row().is_some(), || {
+        format!("observe reported an unavailable authority: {read:?}")
+    })?;
+    Ok(read)
+}
+
+fn observed_ownership(read: &PlacementRead) -> Option<&Ownership> {
+    read.row().map(|row| &row.ownership)
+}
+
+fn holds_grant(read: &PlacementRead, grant: &PlacementGrant) -> bool {
+    matches!(
+        observed_ownership(read),
+        Some(Ownership::Held(lease))
+            if lease.holder() == &grant.claim().holder
+                && lease.epoch() == grant.claim().epoch
+                && lease.expires_at() == grant.expires_at()
+    )
+}
+
+async fn advance_to<Fixture: PlacementFixture>(
+    fixture: &Fixture,
+    authority: &Fixture::Authority,
+    clock: &Fixture::Clock,
+    law: PlacementLaw,
+    target: AuthorityTime,
+) -> LawResult<Fixture> {
+    let now = clock.now();
+    let delta = target
+        .0
+        .checked_sub(now.0)
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| {
+            violated::<Fixture>(law, format!("clock {now:?} already reached {target:?}"))
+        })?;
+    let reached = fixture
+        .advance_clock_by(authority, delta)
+        .await
+        .map_err(fixture_error::<Fixture>)?;
+    check::<Fixture>(law, reached == target, || {
+        format!("clock advanced to {reached:?}, expected {target:?}")
+    })
+}
+
+async fn verify_place03_lapse<Fixture: PlacementFixture>(fixture: &Fixture) -> LawResult<Fixture> {
+    let law = PlacementLaw::Place03LapseStaysVisible;
+    run_with_authority(fixture, law, async |authority, clock| {
+        let scenario = ScenarioContext::new("place-03-lapse");
+        let scope = scenario.scope("entity-p03-lapse");
+        admit_holder_pair(fixture, authority.as_ref(), &scenario).await?;
+        let grant =
+            acquire_volatile::<Fixture>(authority.as_ref(), &scenario, &scope, &scenario.holder_a)
+                .await?;
+        let expires_at = grant.expires_at();
+        let last_live = expires_at.0.checked_sub(1).map(AuthorityTime);
+        let after = expires_at
+            .0
+            .checked_add(AUTHORITY_ROW_LATER)
+            .map(AuthorityTime);
+        let (Some(last_live), Some(after)) = (last_live, after) else {
+            return Err(violated::<Fixture>(
+                law,
+                format!("lease expiry {expires_at:?} leaves no tick before or after it"),
+            ));
+        };
+
+        advance_to(fixture, authority.as_ref(), clock.as_ref(), law, last_live).await?;
+        let live = observe_row::<Fixture>(authority.as_ref(), law, &scope).await?;
+        check::<Fixture>(
+            law,
+            holds_grant(&live, &grant) && live.grant() == Ok(grant.clone()),
+            || format!("lease is not live one tick before its expiry {expires_at:?}: {live:?}"),
+        )?;
+
+        for observed_at in [expires_at, after] {
+            advance_to(
+                fixture,
+                authority.as_ref(),
+                clock.as_ref(),
+                law,
+                observed_at,
+            )
+            .await?;
+            let lapsed = observe_row::<Fixture>(authority.as_ref(), law, &scope).await?;
+            check::<Fixture>(
+                law,
+                holds_grant(&lapsed, &grant)
+                    && lapsed.grant() == Err(FenceRefusal::Expired { at: expires_at }),
+                || {
+                    format!(
+                        "lease lapsed at {expires_at:?} without release is not an expired Held \
+                         row at {observed_at:?}: {lapsed:?}"
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn check_still_held<Fixture: PlacementFixture>(
+    authority: &Fixture::Authority,
+    law: PlacementLaw,
+    grant: &PlacementGrant,
+    attempt: &str,
+    refused: bool,
+) -> LawResult<Fixture> {
+    check::<Fixture>(law, refused, || format!("{attempt} was not refused"))?;
+    let read = observe_row::<Fixture>(authority, law, &grant.claim().scope).await?;
+    check::<Fixture>(law, holds_grant(&read, grant), || {
+        format!("refused {attempt} changed the row held by {grant:?}: {read:?}")
+    })
+}
+
+async fn verify_place03_release<Fixture: PlacementFixture>(
+    fixture: &Fixture,
+) -> LawResult<Fixture> {
+    let law = PlacementLaw::Place03VacantOnlyByRelease;
+    run_with_authority(fixture, law, async |authority, _clock| {
+        let scenario = ScenarioContext::new("place-03-release");
+        let scope = scenario.scope("entity-p03-release");
+        admit_holder_pair(fixture, authority.as_ref(), &scenario).await?;
+        let grant =
+            acquire_volatile::<Fixture>(authority.as_ref(), &scenario, &scope, &scenario.holder_a)
+                .await?;
+        let epoch = grant.claim().epoch;
+        let foreign = PlacementClaim {
+            scope: scope.clone(),
+            holder: scenario.holder_b.clone(),
+            epoch,
+        };
+        let later_epoch = PlacementClaim {
+            epoch: epoch.checked_next().ok_or_else(|| {
+                violated::<Fixture>(law, format!("epoch {epoch:?} has no successor"))
+            })?,
+            ..grant.claim().clone()
+        };
+
+        let foreign_renewal = authority
+            .renew(GrantRenewal {
+                claim: foreign.clone(),
+                term: nz64(AUTHORITY_ROW_TERM),
+            })
+            .await;
+        check_still_held::<Fixture>(
+            authority.as_ref(),
+            law,
+            &grant,
+            "renewal by a foreign holder",
+            foreign_renewal.is_err(),
+        )
+        .await?;
+
+        fixture
+            .set_member_eligibility(
+                authority.as_ref(),
+                &scenario.deployment,
+                &scenario.holder_a,
+                MemberEligibility::Refused(MembershipRefusal::Draining),
+            )
+            .await
+            .map_err(fixture_error::<Fixture>)?;
+        let draining_renewal = authority
+            .renew(GrantRenewal {
+                claim: grant.claim().clone(),
+                term: nz64(AUTHORITY_ROW_TERM),
+            })
+            .await;
+        check_still_held::<Fixture>(
+            authority.as_ref(),
+            law,
+            &grant,
+            "renewal by a draining holder",
+            draining_renewal.is_err(),
+        )
+        .await?;
+        admit_holder_pair(fixture, authority.as_ref(), &scenario).await?;
+
+        for (attempt, claim) in [
+            ("release by a foreign holder", &foreign),
+            ("release at a later epoch", &later_epoch),
+        ] {
+            let released = authority.release(claim).await;
+            check_still_held::<Fixture>(
+                authority.as_ref(),
+                law,
+                &grant,
+                attempt,
+                released.is_err(),
+            )
+            .await?;
+        }
+
+        let released = authority
+            .release(grant.claim())
+            .await
+            .map_err(port_error::<Fixture>)?;
+        check::<Fixture>(law, released == epoch, || {
+            format!("release returned {released:?}, expected {epoch:?}")
+        })?;
+        let vacant = observe_row::<Fixture>(authority.as_ref(), law, &scope).await?;
+        check::<Fixture>(
+            law,
+            observed_ownership(&vacant) == Some(&Ownership::Vacant(epoch)),
+            || format!("release of the claim at {epoch:?} did not leave Vacant: {vacant:?}"),
+        )
+    })
+    .await
+}
+
+fn check_successor<Fixture: PlacementFixture>(
+    law: PlacementLaw,
+    replacing: &str,
+    replaced: Option<OwnershipEpoch>,
+    issued: &PlacementGrant,
+) -> LawResult<Fixture> {
+    let expected = replaced.map_or(
+        Some(OwnershipEpoch::new(NonZeroU64::MIN)),
+        OwnershipEpoch::checked_next,
+    );
+    let actual = issued.claim().epoch;
+    check::<Fixture>(law, expected == Some(actual), || {
+        format!("{replacing} issued {actual:?}, expected {expected:?} after {replaced:?}")
+    })
+}
+
+async fn verify_place03_successor<Fixture: PlacementFixture>(
+    fixture: &Fixture,
+) -> LawResult<Fixture> {
+    let law = PlacementLaw::Place03ConsecutiveIssuance;
+    run_with_authority(fixture, law, async |authority, clock| {
+        let scenario = ScenarioContext::new("place-03-successor");
+        let scope = scenario.scope("entity-p03-successor");
+        admit_holder_pair(fixture, authority.as_ref(), &scenario).await?;
+        let unassigned = observe_row::<Fixture>(authority.as_ref(), law, &scope).await?;
+        check::<Fixture>(
+            law,
+            observed_ownership(&unassigned) == Some(&Ownership::Unassigned),
+            || format!("fresh scope is not Unassigned: {unassigned:?}"),
+        )?;
+
+        let first =
+            acquire_volatile::<Fixture>(authority.as_ref(), &scenario, &scope, &scenario.holder_a)
+                .await?;
+        check_successor::<Fixture>(law, "first grant on an Unassigned scope", None, &first)?;
+
+        let superseding = authority
+            .acquire(volatile(scenario.supersede(
+                scope.clone(),
+                scenario.holder_b.clone(),
+                first.claim().clone(),
+                AUTHORITY_ROW_TERM,
+            )))
+            .await
+            .map_err(port_error::<Fixture>)?;
+        check_successor::<Fixture>(
+            law,
+            "supersede of a live Held lease",
+            Some(first.claim().epoch),
+            &superseding,
+        )?;
+
+        let _released = authority
+            .release(superseding.claim())
+            .await
+            .map_err(port_error::<Fixture>)?;
+        let after_release =
+            acquire_volatile::<Fixture>(authority.as_ref(), &scenario, &scope, &scenario.holder_a)
+                .await?;
+        check_successor::<Fixture>(
+            law,
+            "acquire of a Vacant scope",
+            Some(superseding.claim().epoch),
+            &after_release,
+        )?;
+
+        advance_to(
+            fixture,
+            authority.as_ref(),
+            clock.as_ref(),
+            law,
+            after_release.expires_at(),
+        )
+        .await?;
+        let after_lapse =
+            acquire_volatile::<Fixture>(authority.as_ref(), &scenario, &scope, &scenario.holder_b)
+                .await?;
+        check_successor::<Fixture>(
+            law,
+            "acquire of an expired Held lease",
+            Some(after_release.claim().epoch),
+            &after_lapse,
+        )
+    })
+    .await
 }
 
 // =============================================================================

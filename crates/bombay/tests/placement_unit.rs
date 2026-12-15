@@ -16,9 +16,9 @@ use bombay::durable::placement::{AssignmentRequest, Assignments, InMemoryAssignm
 
 use bombay::entity::{
     Activated, ActivationId, DirectoryConfig, DrainFailure, DrainStage, EntityId, EntityRuntime,
-    FenceFailure, GrantGatedActivationError, GrantGatedEntityRuntime, GrantGatedRetirementFailure,
-    LocalEntityRuntime, OwnershipEnforcement, Passivation, PlacementScopeResolver, RetirementMode,
-    Revocation,
+    FenceFailure, GrantDisposition, GrantGatedActivationError, GrantGatedEntityRuntime,
+    GrantGatedRetirementFailure, LocalEntityRuntime, OwnershipEnforcement, Passivation,
+    PlacementScopeResolver, RetirementMode, Revocation,
 };
 use bombay::ports::identity::{ActorName, PrincipalAid};
 use bombay::ports::placement::{
@@ -36,6 +36,9 @@ use bombay::ports::placement::{
 };
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
+
+#[path = "placement_unit/failover.rs"]
+mod failover;
 
 const NODE_A: &str = "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const NODE_B: &str = "EC5vZGViAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -1009,7 +1012,7 @@ async fn grant_gated_runtime_pre_and_post_hydration_expiry_inner_fail_and_retire
         inner_fail,
         Err(GrantGatedActivationError::Inner {
             error: SyntheticError,
-            grant_release: Some(PlacementPortError::Uncertain(SyntheticError)),
+            grant: GrantDisposition::ReleaseFailed(PlacementPortError::Uncertain(SyntheticError)),
         })
     ));
 
@@ -1323,12 +1326,14 @@ async fn grant_gated_runtime_rejects_pre_hydration_stale_epoch_and_conserves_pro
         .await;
     assert!(matches!(
         pre_err,
-        Err(GrantGatedActivationError::ActiveGrant(
-            ActiveGrantError::StaleEpoch {
+        Err(GrantGatedActivationError::GrantNotInstallable {
+            error: ActiveGrantError::StaleEpoch {
                 observed,
                 high_water,
-            }
-        )) if observed == OwnershipEpoch::new(nz64(1)) && high_water == OwnershipEpoch::new(nz64(3))
+            },
+            grant: ref disposition,
+        }) if observed == OwnershipEpoch::new(nz64(1)) && high_water == OwnershipEpoch::new(nz64(3))
+            && matches!(disposition, GrantDisposition::Retained(grant) if grant.claim().epoch == OwnershipEpoch::new(nz64(1)))
     ));
     assert_eq!(inner.activations.load(Ordering::Acquire), 0);
 
@@ -1345,16 +1350,10 @@ async fn grant_gated_runtime_rejects_pre_hydration_stale_epoch_and_conserves_pro
         mid_err,
         Err(GrantGatedActivationError::PromotionFailed {
             error: ActiveGrantError::StaleEpoch { observed, high_water },
-            cleanup_failure: Some(ref failure),
+            retirement_failure: Some(SyntheticError),
+            grant: GrantDisposition::ReleaseFailed(PlacementPortError::Uncertain(SyntheticError)),
         }) if observed == OwnershipEpoch::new(nz64(1))
             && high_water == OwnershipEpoch::new(nz64(2))
-            && matches!(
-                failure.as_ref(),
-                GrantGatedRetirementFailure::Both {
-                    inner: SyntheticError,
-                    release: PlacementPortError::Uncertain(SyntheticError),
-                }
-            )
     ));
     assert_eq!(inner.activations.load(Ordering::Acquire), 1);
     assert_eq!(
