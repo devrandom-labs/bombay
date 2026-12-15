@@ -10,6 +10,7 @@ mod faults;
 mod laws;
 mod laws_runtime;
 mod reference;
+mod retained;
 
 use core::error::Error;
 use core::fmt;
@@ -28,6 +29,7 @@ pub use reference::{
     ReferencePlacementAuthority, ReferencePlacementConfig, ReferencePlacementFixture,
     ReferencePlacementFixtureError,
 };
+pub use retained::ReferenceRetainedAuthority;
 
 /// The ten placement laws verified by the portable conformance suite (`PLACE1`).
 #[must_use]

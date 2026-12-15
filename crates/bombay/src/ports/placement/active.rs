@@ -13,6 +13,7 @@ use crate::domain::placement::{
     PlacementScope,
 };
 
+use super::restore::RestoreReadiness;
 use super::snapshot::{
     PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementRow,
 };
@@ -43,7 +44,8 @@ impl ActiveGrantConfig {
         self
     }
 
-    /// Maximum simultaneously tracked active grants (and per-scope high-water entries).
+    /// Maximum simultaneously tracked active grants plus restored floors without a grant
+    /// (and per-scope high-water entries).
     #[must_use]
     pub const fn max_active_grants(self) -> NonZeroUsize {
         self.max_active_grants
@@ -238,19 +240,26 @@ enum ScopeEpochFloor {
     /// Highest epoch observed as vacant, retired, expired, or held by another
     /// holder; any local grant with `epoch <= floor` is stale.
     SupersededThrough(OwnershipEpoch),
+    /// Last epoch issued before a verified restore (`C-09`); any local grant with
+    /// `epoch <= floor` is stale. Never queued for eviction.
+    Restored(OwnershipEpoch),
 }
 
 impl ScopeEpochFloor {
     const fn epoch(self) -> OwnershipEpoch {
         match self {
-            Self::LocalObserved(epoch) | Self::SupersededThrough(epoch) => epoch,
+            Self::LocalObserved(epoch) | Self::SupersededThrough(epoch) | Self::Restored(epoch) => {
+                epoch
+            }
         }
     }
 
     fn rejects_local_grant(self, candidate: OwnershipEpoch) -> bool {
         match self {
             Self::LocalObserved(high_water) => candidate < high_water,
-            Self::SupersededThrough(high_water) => candidate <= high_water,
+            Self::SupersededThrough(high_water) | Self::Restored(high_water) => {
+                candidate <= high_water
+            }
         }
     }
 
@@ -259,6 +268,7 @@ impl ScopeEpochFloor {
             core::cmp::Ordering::Less => next,
             core::cmp::Ordering::Greater => self,
             core::cmp::Ordering::Equal => match (self, next) {
+                (Self::Restored(epoch), _) | (_, Self::Restored(epoch)) => Self::Restored(epoch),
                 (Self::SupersededThrough(epoch), _) | (_, Self::SupersededThrough(epoch)) => {
                     Self::SupersededThrough(epoch)
                 }
@@ -290,22 +300,83 @@ impl ActiveGrantState {
     }
 
     fn mark_inactive_if_watermarked(&mut self, scope: &PlacementScope) {
-        if self.high_water_by_scope.contains_key(scope) && !self.entries.contains_key(scope) {
-            self.remove_from_inactive_lru(scope);
-            self.inactive_high_water_lru.push_back(scope.clone());
+        let Some(floor) = self.high_water_by_scope.get(scope) else {
+            return;
+        };
+        if matches!(floor, ScopeEpochFloor::Restored(_)) || self.entries.contains_key(scope) {
+            return;
         }
+        self.remove_from_inactive_lru(scope);
+        self.inactive_high_water_lru.push_back(scope.clone());
     }
 
-    fn record_high_water(&mut self, scope: &PlacementScope, floor: ScopeEpochFloor) {
-        let epoch = floor.epoch();
+    fn raise_node_high_water(&mut self, epoch: OwnershipEpoch) {
         self.node_high_water = Some(
             self.node_high_water
                 .map_or(epoch, |previous| previous.max(epoch)),
         );
-        if let Some(existing) = self.high_water_by_scope.get_mut(scope) {
-            *existing = existing.merge(floor);
-            return;
+    }
+
+    /// `max_active_grants` bounds the entries plus the restored floors that have no entry, so
+    /// every live, acquiring and restored scope keeps a floor slot.
+    fn check_occupancy(&self, scope: &PlacementScope) -> Result<(), ActiveGrantError> {
+        let pinned = |candidate: &PlacementScope, floor: &ScopeEpochFloor| {
+            matches!(floor, ScopeEpochFloor::Restored(_)) && !self.entries.contains_key(candidate)
+        };
+        if self
+            .high_water_by_scope
+            .get_key_value(scope)
+            .is_some_and(|(candidate, floor)| pinned(candidate, floor))
+        {
+            return Ok(());
         }
+        let restored = self
+            .high_water_by_scope
+            .iter()
+            .filter(|(candidate, floor)| pinned(candidate, floor))
+            .count();
+        let occupied = self
+            .entries
+            .len()
+            .checked_add(restored)
+            .ok_or(ActiveGrantError::CapacityExhausted)?;
+        if occupied >= self.config.max_active_grants.get() {
+            return Err(ActiveGrantError::CapacityExhausted);
+        }
+        Ok(())
+    }
+
+    fn record_high_water(&mut self, scope: &PlacementScope, floor: ScopeEpochFloor) {
+        self.raise_node_high_water(floor.epoch());
+        // `check_occupancy` keeps a slot for every live and restored scope, so only an
+        // inactive scope's best-effort watermark can be dropped here.
+        let _inactive_dropped = self.record_floor(scope, floor);
+    }
+
+    fn record_floor(
+        &mut self,
+        scope: &PlacementScope,
+        floor: ScopeEpochFloor,
+    ) -> Result<(), ActiveGrantError> {
+        let Some(existing) = self.high_water_by_scope.get_mut(scope) else {
+            return self.insert_floor(scope, floor);
+        };
+        let was_pinned = matches!(existing, ScopeEpochFloor::Restored(_));
+        *existing = existing.merge(floor);
+        let pinned = matches!(existing, ScopeEpochFloor::Restored(_));
+        if pinned && !was_pinned {
+            self.remove_from_inactive_lru(scope);
+        } else if was_pinned && !pinned {
+            self.mark_inactive_if_watermarked(scope);
+        }
+        Ok(())
+    }
+
+    fn insert_floor(
+        &mut self,
+        scope: &PlacementScope,
+        floor: ScopeEpochFloor,
+    ) -> Result<(), ActiveGrantError> {
         let limit = self.config.max_active_grants.get();
         while self.high_water_by_scope.len() >= limit {
             let Some(candidate) = self.inactive_high_water_lru.pop_front() else {
@@ -316,12 +387,13 @@ impl ActiveGrantState {
             }
         }
         if self.high_water_by_scope.len() >= limit {
-            return;
+            return Err(ActiveGrantError::CapacityExhausted);
         }
         self.high_water_by_scope.insert(scope.clone(), floor);
-        if !self.entries.contains_key(scope) {
+        if !matches!(floor, ScopeEpochFloor::Restored(_)) && !self.entries.contains_key(scope) {
             self.inactive_high_water_lru.push_back(scope.clone());
         }
+        Ok(())
     }
 
     fn check_epoch_installable(
@@ -611,7 +683,8 @@ impl ActiveGrantTable {
     /// Reserve `(scope, capacity)` in `Acquiring` state before calling `Authority::acquire`.
     ///
     /// # Errors
-    /// Returns [`ActiveGrantError::AlreadyPresent`] or [`ActiveGrantError::CapacityExhausted`].
+    /// Returns [`ActiveGrantError::AlreadyPresent`], or [`ActiveGrantError::CapacityExhausted`]
+    /// when the entries plus the restored floors without an entry reach `max_active_grants`.
     pub fn reserve_scope(
         &self,
         scope: PlacementScope,
@@ -620,9 +693,7 @@ impl ActiveGrantTable {
         if state.entries.contains_key(&scope) {
             return Err(ActiveGrantError::AlreadyPresent);
         }
-        if state.entries.len() >= state.config.max_active_grants.get() {
-            return Err(ActiveGrantError::CapacityExhausted);
-        }
+        state.check_occupancy(&scope)?;
         state.remove_from_inactive_lru(&scope);
         state.entries.insert(scope.clone(), SlotEntry::Acquiring);
         drop(state);
@@ -637,7 +708,8 @@ impl ActiveGrantTable {
     ///
     /// # Errors
     /// Returns [`ActiveGrantError::WrongHolder`], [`ActiveGrantError::StaleEpoch`],
-    /// [`ActiveGrantError::AlreadyPresent`], or [`ActiveGrantError::CapacityExhausted`].
+    /// [`ActiveGrantError::AlreadyPresent`], or [`ActiveGrantError::CapacityExhausted`]
+    /// when the entries plus the restored floors without an entry reach `max_active_grants`.
     pub fn install_live(&self, grant: PlacementGrant) -> Result<(), ActiveGrantError> {
         let mut state = self.inner.lock();
         if grant.claim().holder != state.local_holder {
@@ -649,9 +721,7 @@ impl ActiveGrantTable {
         if state.entries.contains_key(&scope) {
             return Err(ActiveGrantError::AlreadyPresent);
         }
-        if state.entries.len() >= state.config.max_active_grants.get() {
-            return Err(ActiveGrantError::CapacityExhausted);
-        }
+        state.check_occupancy(&scope)?;
         state.remove_from_inactive_lru(&scope);
         state.entries.insert(
             scope.clone(),
@@ -703,6 +773,37 @@ impl ActiveGrantTable {
             ScopeEpochFloor::SupersededThrough(claim.epoch),
         );
         state.evict_live(&claim.scope)
+    }
+
+    /// Fence one restored scope before any activation: every local grant at or below `readiness.last_issued()` is stale (`C-09`).
+    ///
+    /// The floor is pinned: unrelated scopes cannot evict it, and restored floors without an
+    /// entry count toward `max_active_grants` beside the entries, so a full table refuses new
+    /// scopes instead of dropping a floor. The pin has two limits. A scope whose floor is
+    /// already above `last_issued` keeps that higher floor unpinned. Once a higher epoch merges
+    /// over a restored floor it becomes ordinary and evictable, and after its eviction grants at
+    /// or below `last_issued` are no longer refused locally.
+    ///
+    /// # Errors
+    /// `WrongHolder` when `readiness.node()` is not the local node, `AlreadyPresent` when the scope has an entry,
+    /// and `CapacityExhausted` when the floor cannot be recorded.
+    /// `last_issued() == None` means the scope was never issued: a validated no-op returning `Ok(())`.
+    pub fn seed_restored(&self, readiness: &RestoreReadiness) -> Result<(), ActiveGrantError> {
+        let mut state = self.inner.lock();
+        if readiness.node() != &state.local_holder.node {
+            return Err(ActiveGrantError::WrongHolder);
+        }
+        let scope = readiness.scope();
+        if state.entries.contains_key(scope) {
+            return Err(ActiveGrantError::AlreadyPresent);
+        }
+        let Some(epoch) = readiness.last_issued() else {
+            return Ok(());
+        };
+        state.check_occupancy(scope)?;
+        state.record_floor(scope, ScopeEpochFloor::Restored(epoch))?;
+        state.raise_node_high_water(epoch);
+        Ok(())
     }
 
     /// Reconcile a fresh authoritative [`PlacementRead`] for `scope`.

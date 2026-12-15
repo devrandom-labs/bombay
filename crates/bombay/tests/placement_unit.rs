@@ -39,6 +39,8 @@ use tokio::task::JoinHandle;
 
 #[path = "placement_unit/failover.rs"]
 mod failover;
+#[path = "placement_unit/restore.rs"]
+mod restore;
 
 const NODE_A: &str = "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const NODE_B: &str = "EC5vZGViAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
