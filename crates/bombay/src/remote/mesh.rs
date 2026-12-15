@@ -46,6 +46,7 @@ use super::peer_discovery::{
 use super::placement::{DeclaredDiscovery, DiscoveryPublishPhase};
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::query_execution::RemoteCaller;
+use super::query_execution::WrongHostRechecks;
 use super::topic::{TopicLifecycleRegistry, TopicSequenceKey};
 use super::{Network, TransportSession, json};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
@@ -528,6 +529,8 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     outbound_queries: Arc<Semaphore>,
     started_at: Instant,
     route_cache: Mutex<RouteCache>,
+    // Direct routes already re-pulled for the grant that refused them (`PLACE-11`, #905).
+    wrong_host_rechecks: Mutex<WrongHostRechecks>,
     peer_subscriptions: Mutex<PeerSubscriptions>,
     // Strictly monotonic publication sequences per `(topic, actor)` across handle close+reopen.
     topic_sequences: Mutex<BTreeMap<TopicSequenceKey, RequestSequence>>,
@@ -717,6 +720,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
             outbound_queries,
             started_at: Instant::now(),
             route_cache: Mutex::new(route_cache),
+            wrong_host_rechecks: Mutex::new(WrongHostRechecks::new(
+                identity.route_cache_config().max_nodes,
+            )),
             peer_subscriptions: Mutex::new(PeerSubscriptions::open()),
             topic_sequences: Mutex::default(),
             topics: Mutex::new(TopicLifecycleRegistry::open()),
@@ -777,6 +783,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
     pub(super) const fn route_cache_ref(&self) -> &Mutex<RouteCache> {
         &self.route_cache
+    }
+
+    pub(super) const fn wrong_host_rechecks_ref(&self) -> &Mutex<WrongHostRechecks> {
+        &self.wrong_host_rechecks
     }
 
     pub(super) const fn peer_subscriptions_ref(&self) -> &Mutex<PeerSubscriptions> {

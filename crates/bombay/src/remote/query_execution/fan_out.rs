@@ -22,21 +22,22 @@ use super::super::mesh::{
     actor_complete_key, actor_key,
 };
 use super::super::{discovery, envelope, json};
+use super::recheck::CachedRouteCheck;
 use super::{
     OperationPolicy, PreSendAuthority, QueryOperationKind, ReplyCollectionContext, ResolvedRoute,
-    bounded_deadline, build_preliminary_binding, collect_replies, finish_error_to_call_error,
-    is_stale_cached_discovery, map_envelope_encode_error, map_target_policy,
-    validate_pre_send_authority,
+    bounded_deadline, build_preliminary_binding, check_cached_route, collect_replies,
+    finish_error_to_call_error, map_envelope_encode_error, map_target_policy,
+    settle_refreshed_route, validate_pre_send_authority,
 };
 use crate::domain::wire::query::{
     CollectedQuery, CollectionCompleteness, ExpectedEpoch, FanOutCollector, FanOutDecision,
-    FanOutTargetPolicy, OwnershipEpoch, PeerFanOutOutcome, QueryFinishError, QueryLimits,
-    QueryRefusal, QueryWireDirective, QueryWireKind, ReadConsolidation, ReplyCollector,
-    ResponderDenial, ResponderGrantRefusal, ResponderReply, StreamTermination,
+    FanOutTargetPolicy, PeerFanOutOutcome, QueryFinishError, QueryLimits, QueryRefusal,
+    QueryWireDirective, QueryWireKind, ReadConsolidation, ReplyCollector, ResponderDenial,
+    ResponderReply, StreamTermination,
 };
 use crate::ports::identity::{
-    CompatibilityRequirement, DiscoveryEpoch, NodeAid, OperationPermission, ProofSubject,
-    ProtectionInput, ProtocolName, RequestBinding,
+    CompatibilityRequirement, NodeAid, OperationPermission, ProofSubject, ProtectionInput,
+    ProtocolName, RequestBinding,
 };
 
 /// Why a [`FanOutReadOptions`] builder step was rejected (`QUERY-04`).
@@ -534,7 +535,8 @@ async fn resolve_and_prepare_peer<Id: MeshIdentity>(
     .map_err(within_deadline_err)?;
     let mut auth = context.mesh.identity_ref().responder_authority(&binding);
     if let Some(ref current_auth) = auth
-        && is_stale_cached_discovery(&resolved, &binding, current_auth)
+        && check_cached_route(&context.mesh, &resolved, &binding, current_auth)
+            == CachedRouteCheck::Refresh
     {
         context
             .mesh
@@ -552,18 +554,8 @@ async fn resolve_and_prepare_peer<Id: MeshIdentity>(
         )
         .map_err(within_deadline_err)?;
         auth = context.mesh.identity_ref().responder_authority(&binding);
-        if let Some(ref refreshed_auth) = auth
-            && let DiscoveryEpoch::Fenced(value) = resolved.target_epoch
-            && let Some(auth_epoch) = refreshed_auth.authoritative_epoch
-            && value < auth_epoch.get()
-        {
-            return Err(within_deadline_err(RemoteCallError::Refused(
-                RemoteRefusal::ResponderGrant(ResponderGrantRefusal::EpochMismatch {
-                    expected: ExpectedEpoch::AtLeast(auth_epoch),
-                    offered: OwnershipEpoch::new(value),
-                }),
-            )));
-        }
+        settle_refreshed_route(&context.mesh, &resolved, &binding, auth.as_ref())
+            .map_err(within_deadline_err)?;
     }
 
     claim_redirect_target(context, &resolved)?;

@@ -287,3 +287,64 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_route_to_a_host_the_grant_does_not_name_is_rechecked_once_not_on_every_call() {
+    const CALLS: usize = 4;
+    timeout(BOUND, async {
+        let target: NodeAid = OTHER.parse().unwrap();
+        let host = open(OTHER, listening(), |d| d).await;
+        let address = bound_locator(&host).await;
+        let native = host.session.native();
+
+        let target_key = String::from(node_key(&deployment(), &target).unwrap());
+        let actor = String::from(actor_key(&deployment(), &target, PROTOCOL).unwrap());
+        let target_pulls = Arc::new(AtomicUsize::new(0));
+        let executions = Arc::new(AtomicUsize::new(0));
+        let serving = [
+            serve_counting(
+                native.declare_queryable(target_key.clone()).await.unwrap(),
+                Some(
+                    sign_advertisement_for(
+                        &target,
+                        &host.runtime,
+                        ForwardingSupport::Disabled,
+                        VOLATILE_V0,
+                    )
+                    .await,
+                ),
+                Arc::clone(&target_pulls),
+            ),
+            serve_counting(
+                native.declare_queryable(actor.clone()).await.unwrap(),
+                None,
+                Arc::clone(&executions),
+            ),
+        ];
+
+        let authority = grant_elsewhere().await;
+        let synced = open_placed_caller(address, &authority, true).await;
+        for key in [&target_key, &actor] {
+            await_route_ready(synced.session.native(), key).await;
+        }
+
+        // The first call pulls the target once to resolve it and once more to recheck it
+        // against the grant; every later call reuses that rechecked entry.
+        for _ in 0..CALLS {
+            let direct = RemoteCaller::new(Arc::clone(&synced), target.clone(), PROTOCOL)
+                .call::<_, u64>("increment", ())
+                .await;
+            assert_unauthorized_host(&direct);
+            assert_eq!(target_pulls.load(Ordering::Acquire), 2);
+        }
+
+        assert_eq!(executions.load(Ordering::Acquire), 0);
+        synced.close().await.unwrap();
+        for task in serving {
+            task.abort();
+        }
+        host.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
