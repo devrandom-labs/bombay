@@ -339,16 +339,17 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         self.inner.authorize_forwarding(claims, request)
     }
 
-    /// The placement high-water (the inner epoch until a grant is observed) fencing this node's
-    /// advertisements; topic publications carry [`MeshIdentity::topic_publication_epoch`]
-    /// instead.
+    /// The later of the inner identity's epoch and the placement high-water, fencing this node's
+    /// advertisements: observing the first grant never regresses an epoch this node has already
+    /// advertised (card #910). Topic publications carry
+    /// [`MeshIdentity::topic_publication_epoch`] instead.
     fn discovery_epoch(&self) -> DiscoveryEpoch {
+        let inner = self.inner.discovery_epoch();
         self.active_table()
             .and_then(ActiveGrantTable::high_water_epoch)
-            .map_or_else(
-                || self.inner.discovery_epoch(),
-                |epoch| DiscoveryEpoch::Fenced(epoch.get()),
-            )
+            .map_or(inner, |epoch| {
+                inner.max(DiscoveryEpoch::Fenced(epoch.get()))
+            })
     }
 
     fn discovery_ttl_millis(&self) -> NonZeroU64 {

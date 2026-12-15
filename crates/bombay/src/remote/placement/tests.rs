@@ -686,7 +686,7 @@ async fn topic_publication_epoch_follows_the_inner_identity_not_the_placement_hi
         .expect("session bound");
     assert_eq!(
         identity.discovery_epoch(),
-        DiscoveryEpoch::Fenced(NonZeroU64::MIN)
+        DiscoveryEpoch::Fenced(NonZeroU64::new(7).expect("positive epoch"))
     );
     assert_eq!(
         identity.topic_publication_epoch(),
@@ -698,7 +698,7 @@ async fn topic_publication_epoch_follows_the_inner_identity_not_the_placement_hi
     ));
     assert_eq!(
         identity.discovery_epoch(),
-        DiscoveryEpoch::Fenced(NonZeroU64::MIN)
+        DiscoveryEpoch::Fenced(NonZeroU64::new(8).expect("positive epoch"))
     );
     assert_eq!(
         identity.topic_publication_epoch(),
