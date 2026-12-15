@@ -88,7 +88,7 @@ impl WrongHostRechecks {
         auth: &OwnedResponderAuthority,
     ) -> CachedRouteCheck {
         self.check_standing(
-            &standing(resolved, binding, auth),
+            standing(resolved, binding, auth),
             &binding.target,
             &auth.hosting.target,
         )
@@ -102,7 +102,7 @@ impl WrongHostRechecks {
         auth: &OwnedResponderAuthority,
     ) {
         self.record_standing(
-            &standing(resolved, binding, auth),
+            standing(resolved, binding, auth),
             &binding.target,
             &auth.hosting.target,
         );
@@ -110,7 +110,7 @@ impl WrongHostRechecks {
 
     fn check_standing(
         &mut self,
-        standing: &RouteStanding,
+        standing: RouteStanding,
         target: &ActorHost,
         grant: &HostedActor,
     ) -> CachedRouteCheck {
@@ -133,7 +133,7 @@ impl WrongHostRechecks {
 
     fn record_standing(
         &mut self,
-        standing: &RouteStanding,
+        standing: RouteStanding,
         target: &ActorHost,
         grant: &HostedActor,
     ) {

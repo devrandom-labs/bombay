@@ -47,33 +47,33 @@ fn a_recorded_direct_route_is_skipped_only_for_the_same_runtime_and_holder() {
     let target = host(TARGET, "target-rt", 0);
     let held = grant("counter", host(HOLDER, "holder-rt", 1));
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &target, &held),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &target, &held),
         CachedRouteCheck::Refresh
     );
-    rechecks.record_standing(&RouteStanding::WrongHostDirect, &target, &held);
+    rechecks.record_standing(RouteStanding::WrongHostDirect, &target, &held);
 
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &target, &held),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &target, &held),
         CachedRouteCheck::Rechecked
     );
     let restarted = host(TARGET, "restarted-rt", 0);
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &restarted, &held),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &restarted, &held),
         CachedRouteCheck::Refresh
     );
     let moved = grant("counter", host(SECOND_TARGET, "holder-rt", 1));
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &target, &moved),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &target, &moved),
         CachedRouteCheck::Refresh
     );
     let regranted = grant("counter", host(HOLDER, "holder-rt", 2));
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &target, &regranted),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &target, &regranted),
         CachedRouteCheck::Refresh
     );
     let other_actor = grant("ledger", host(HOLDER, "holder-rt", 1));
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &target, &other_actor),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &target, &other_actor),
         CachedRouteCheck::Refresh
     );
 }
@@ -88,20 +88,20 @@ fn a_stale_epoch_or_indirect_route_always_refreshes_and_is_never_recorded() {
         RouteStanding::StaleEpoch,
         RouteStanding::WrongHostIndirect,
     ] {
-        rechecks.record_standing(&standing, &target, &held);
+        rechecks.record_standing(standing, &target, &held);
     }
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &target, &held),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &target, &held),
         CachedRouteCheck::Refresh
     );
 
-    rechecks.record_standing(&RouteStanding::WrongHostDirect, &target, &held);
+    rechecks.record_standing(RouteStanding::WrongHostDirect, &target, &held);
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::StaleEpoch, &target, &held),
+        rechecks.check_standing(RouteStanding::StaleEpoch, &target, &held),
         CachedRouteCheck::Refresh
     );
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostIndirect, &target, &held),
+        rechecks.check_standing(RouteStanding::WrongHostIndirect, &target, &held),
         CachedRouteCheck::Refresh
     );
 }
@@ -111,14 +111,15 @@ fn a_route_the_grant_names_forgets_its_recheck() {
     let mut rechecks = rechecks(4);
     let target = host(TARGET, "target-rt", 0);
     let held = grant("counter", host(HOLDER, "holder-rt", 1));
-    rechecks.record_standing(&RouteStanding::WrongHostDirect, &target, &held);
+    rechecks.record_standing(RouteStanding::WrongHostDirect, &target, &held);
 
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::Current, &target, &held),
+        rechecks.check_standing(RouteStanding::Current, &target, &held),
         CachedRouteCheck::Current
     );
+    assert_eq!(rechecks.routes.len(), 0);
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &target, &held),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &target, &held),
         CachedRouteCheck::Refresh
     );
 }
@@ -131,22 +132,22 @@ fn a_new_node_past_capacity_evicts_one_while_a_known_node_takes_more_actors() {
     let counter = grant("counter", host(HOLDER, "holder-rt", 1));
     let ledger = grant("ledger", host(HOLDER, "holder-rt", 1));
 
-    rechecks.record_standing(&RouteStanding::WrongHostDirect, &first, &counter);
-    rechecks.record_standing(&RouteStanding::WrongHostDirect, &first, &ledger);
+    rechecks.record_standing(RouteStanding::WrongHostDirect, &first, &counter);
+    rechecks.record_standing(RouteStanding::WrongHostDirect, &first, &ledger);
     for held in [&counter, &ledger] {
         assert_eq!(
-            rechecks.check_standing(&RouteStanding::WrongHostDirect, &first, held),
+            rechecks.check_standing(RouteStanding::WrongHostDirect, &first, held),
             CachedRouteCheck::Rechecked
         );
     }
 
-    rechecks.record_standing(&RouteStanding::WrongHostDirect, &second, &counter);
+    rechecks.record_standing(RouteStanding::WrongHostDirect, &second, &counter);
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &second, &counter),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &second, &counter),
         CachedRouteCheck::Rechecked
     );
     assert_eq!(
-        rechecks.check_standing(&RouteStanding::WrongHostDirect, &first, &counter),
+        rechecks.check_standing(RouteStanding::WrongHostDirect, &first, &counter),
         CachedRouteCheck::Refresh
     );
     assert_eq!(rechecks.routes.len(), 1);
