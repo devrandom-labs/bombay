@@ -18,6 +18,12 @@ enum Side {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum PriorKind {
+    Fresh,
+    Failover,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Liveness {
     Live,
     Lapsed,
@@ -395,13 +401,17 @@ proptest! {
 
     #[test]
     fn prop_volatile_prior_bind(
-        (last, granted, failover) in prop_oneof![Just(None), generation().prop_map(Some)]
-            .prop_flat_map(|last| (Just(last), granted_near(last), any::<bool>())),
+        (last, granted, kind) in prop_oneof![Just(None), generation().prop_map(Some)]
+            .prop_flat_map(|last| (
+                Just(last),
+                granted_near(last),
+                prop_oneof![Just(PriorKind::Fresh), Just(PriorKind::Failover)],
+            )),
         side in prop_oneof![Just(Side::Local), Just(Side::Foreign)],
     ) {
         let replacement = claim_at(scope(), holder("node", "replacement"), granted);
-        let (classified, known) = match (failover, last) {
-            (true, Some(generation)) => {
+        let (classified, known) = match (kind, last) {
+            (PriorKind::Failover, Some(generation)) => {
                 let prior = claim_at(scope(), side_holder(side), generation);
                 (VolatilePrior::Failover { prior: prior.clone() }, Some(prior))
             }
@@ -428,8 +438,9 @@ proptest! {
         prior_generation in generation(),
         replacement_generation in generation(),
         row in replacement_row(),
+        prior_scope in prop_oneof![3 => Just(scope()), 1 => Just(other_scope())],
     ) {
-        let prior = claim_at(scope(), side_holder(Side::Foreign), prior_generation);
+        let prior = claim_at(prior_scope.clone(), side_holder(Side::Foreign), prior_generation);
         let replacement = claim_at(scope(), side_holder(Side::Local), replacement_generation);
         let ownership = replacement_view_row(&replacement, row);
         let authority = replacement_view(&replacement, &ownership, row);
@@ -446,7 +457,9 @@ proptest! {
                 .result,
         );
         prop_assert_eq!(&decided, &reference);
-        if replacement_generation > prior_generation && matches!(row, ReplacementRow::Live) {
+        if prior_scope != scope() {
+            prop_assert_eq!(decided, Err(VolatileRefusal::WrongScope));
+        } else if replacement_generation > prior_generation && matches!(row, ReplacementRow::Live) {
             prop_assert_eq!(decided, abandoned(policy, &replacement, row));
         }
     }
