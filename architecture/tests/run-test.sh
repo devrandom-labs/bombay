@@ -1144,7 +1144,8 @@ cards outside the run of this lane that block open cards:
   #77 not in the project blocks 1
 EXPECTED
 
-name="rolling upgrades can select cards before the supervisor passes --arg assignee"
+name="the selector takes the assignee from --arg assignee or HARNESS_ASSIGNEE and refuses a missing one"
+# Card 3 carries the former built-in assignee: a default brought back would select it.
 printf '{"items":[%s,%s,%s]}\n' "$(card 1)" \
   "$(card 2 | jq -c '.assignees = ["operator"]')" \
   "$(card 3 | jq -c '.assignees = ["joeldsouzax"]')" > rolling.json
@@ -1153,8 +1154,12 @@ HARNESS_ASSIGNEE=operator rolling_next --arg assignee fixture-assignee > out || 
 expect "$name" '^#1[[:space:]]'
 HARNESS_ASSIGNEE=operator rolling_next > out || fail "$name: environment assignee failed"
 expect "$name" '^#2[[:space:]]'
-(unset HARNESS_ASSIGNEE; rolling_next) > out || fail "$name: default assignee failed"
-expect "$name" '^#3[[:space:]]'
+got=0
+(unset HARNESS_ASSIGNEE; rolling_next) > out 2> error || got=$?
+[ "$got" -eq 5 ] || fail "$name: a missing assignee returned $got, wanted 5"
+[ ! -s out ] || fail "$name: a missing assignee selected $(cat out)"
+[ "$(sed -E 's/ \(at [^)]*\)//' error)" = 'jq: error: backlog: the assignee of the project is not set; pass --arg assignee' ] ||
+  fail "$name: wrong refusal: $(cat error)"
 
 name="status lists the lane's loop cards and their loop dependencies"
 case_number=$((case_number + 1))

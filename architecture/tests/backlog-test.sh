@@ -129,6 +129,27 @@ for board in board empty; do
   done
 done
 
+# Without an assignee the filter fails, also on a board with no issue. An empty
+# argument is refused, not replaced by HARNESS_ASSIGNEE.
+for board in board empty; do
+  for assignee in absent '' 'empty over the environment'; do
+    arguments=() environment=()
+    case $assignee in
+      absent) ;;
+      '') arguments=(--arg assignee '') ;;
+      *) arguments=(--arg assignee '') environment=(HARNESS_ASSIGNEE=fixture-owner) ;;
+    esac
+    status=0
+    env ${environment[@]+"${environment[@]}"} jq -r --arg lane nix --arg mode next --arg skip '' --arg repository fixture/home \
+      --arg streams "$streams" ${arguments[@]+"${arguments[@]}"} -f "$architecture/backlog.jq" "$work/$board.json" \
+      > "$work/out" 2> "$work/error" || status=$?
+    [ "$status" = 5 ] || fail "an assignee that is ${assignee:-empty} returned $status on $board.json"
+    [ ! -s "$work/out" ] || fail "an assignee that is ${assignee:-empty} selected a card on $board.json"
+    diff -u <(echo 'jq: error: backlog: the assignee of the project is not set; pass --arg assignee') \
+      <(sed -E 's/ \(at [^)]*\)//' "$work/error") || fail "wrong error for an assignee that is ${assignee:-empty} on $board.json"
+  done
+done
+
 # The lanes come from the binding, given as an argument or in the environment.
 # The lane ops of the binding takes the DevOps cards; nix, which is not in it, takes none.
 lane_next() { # lane, further jq arguments
@@ -143,6 +164,23 @@ HARNESS_LANE_STREAMS=$' runtime=Runtime\n\tops=DevOps ' lane_next ops > "$work/o
 diff -u <(printf '#202\t-\tWaits for the merged home cards\n') "$work/out" || fail 'wrong next card with HARNESS_LANE_STREAMS'
 lane_next nix --arg streams 'ops=DevOps' > "$work/out" || fail 'the selection did not run for a lane outside the binding'
 [ ! -s "$work/out" ] || fail 'a lane outside the binding selected a card'
+
+# Without a binding the filter fails: no lane list is built in. An empty
+# argument is refused, not replaced by HARNESS_LANE_STREAMS.
+for board in board empty; do
+  for binding in absent 'empty over the environment'; do
+    arguments=() environment=()
+    [ "$binding" = absent ] || { arguments=(--arg streams ''); environment=("HARNESS_LANE_STREAMS=$streams"); }
+    status=0
+    env ${environment[@]+"${environment[@]}"} jq -r --arg lane nix --arg mode next --arg skip '' --arg assignee fixture-owner \
+      --arg repository fixture/home ${arguments[@]+"${arguments[@]}"} -f "$architecture/backlog.jq" "$work/$board.json" \
+      > "$work/out" 2> "$work/error" || status=$?
+    [ "$status" = 5 ] || fail "a binding that is $binding returned $status on $board.json"
+    [ ! -s "$work/out" ] || fail "a binding that is $binding selected a card on $board.json"
+    diff -u <(echo 'jq: error: backlog: the lanes of the project are not set; pass --arg streams') \
+      <(sed -E 's/ \(at [^)]*\)//' "$work/error") || fail "wrong error for a binding that is $binding on $board.json"
+  done
+done
 
 # A binding that is empty, holds an entry that is not <lane>=<workstream>[,...], or names
 # a lane twice is refused, also on a board with no issue.

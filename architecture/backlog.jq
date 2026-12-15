@@ -6,21 +6,8 @@
 # The workstreams of each lane, from the binding "<lane>=<workstream>[,<workstream>...]"
 # separated by spaces, tabs or newlines. A lane is named once.
 def streams:
-  ($ARGS.named.streams // $ENV.HARNESS_LANE_STREAMS) as $binding
-  | if $binding == null then
-      # Supervisors already running reach this file before they pass --arg streams (#893).
-      {
-        runtime: ["Runtime", "Shared"],
-        domain: ["Domain"],
-        adapters: ["Adapters"],
-        nix: ["DevOps"],
-        store: ["Store", "Shared"],
-        identity: ["Identity", "Shared"],
-        network: ["Network"],
-        server: ["Server", "Shared"],
-        studio: ["Studio"]
-      }
-    elif ($binding | test("^[ \\t\\n]*$")) then
+  ($ARGS.named.streams // $ENV.HARNESS_LANE_STREAMS // "") as $binding
+  | if ($binding | test("^[ \\t\\n]*$")) then
       error("backlog: the lanes of the project are not set; pass --arg streams")
     else
       [$binding | splits("[ \\t\\n]+") | select(. != "")
@@ -32,8 +19,10 @@ def streams:
         else map({(.lane): (.streams | split(","))}) | add end
     end;
 def phases: ["Phase 1", "Phase 2", "Phase 3"];
-# Supervisors already running may reach this file before they pass --arg assignee.
-def target_assignee: ($ARGS.named.assignee // $ENV.HARNESS_ASSIGNEE // "joeldsouzax");
+def target_assignee:
+  ($ARGS.named.assignee // $ENV.HARNESS_ASSIGNEE // "")
+  | if . == "" then error("backlog: the assignee of the project is not set; pass --arg assignee")
+    else . end;
 # The board also holds issues of other repositories. GitHub compares the
 # names of repositories without case.
 def target_repository:
@@ -137,10 +126,10 @@ def measure($cards; $by; $assignee):
     "open cards in a dependency loop:",
     (loops($cards) | map(.number) | if length == 0 then "  none" else "  " + card_numbers end);
 
-def backlog($cards; $by):
+def backlog($cards; $by; $assignee):
 ($skip | split(",") | map(select(length > 0) | tonumber)) as $skipped
 | [ $cards[]
-    | select(selectable(streams[$lane] // []; target_assignee))
+    | select(selectable(streams[$lane] // []; $assignee))
     | . + { waits: [dependencies[] | select($by[tostring] | done | not)],
             joel: ((.labels // []) | index("needs-joel") != null) } ]
 | sort_by((.phase as $phase | phases | index($phase)),
@@ -180,14 +169,15 @@ def backlog($cards; $by):
         (.[] | "  #\(.number) waits for \(.waits | card_numbers)"))
   end;
 
-# A board with no issue must fail too when the repository or the lanes are not set.
+# A board with no issue must fail too when the repository, the lanes or the assignee are not set.
 target_repository as $project
 | streams as $lanes
+| target_assignee as $assignee
 | [numbered] as $issues
 | [$issues[] | select(card)] as $cards
 | ($issues | map({key: (issue(.content.repository; .content.number) | tostring), value: .}) | from_entries) as $by
-| if $mode == "measure" then measure($cards; $by; target_assignee)
+| if $mode == "measure" then measure($cards; $by; $assignee)
   elif $mode == "dependents" then
     ($by[$ARGS.named.number] // empty | issue(.content.repository; .content.number)) as $key
     | [$cards[] | select(.status != "Merged" and (dependencies | index($key) != null))] | length
-  else backlog($cards; $by) end
+  else backlog($cards; $by; $assignee) end
