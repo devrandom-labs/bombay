@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.5...bombay-rs-v0.14.0) - 2026-12-15
+
+### Added
+
+- *(placement)* classify and bind the volatile prior before failover (#485 Step 1) ([#916](https://github.com/devrandom-labs/bombay/pull/916))
+
+### Fixed
+
+- *(remote)* re-pull a direct route a placed grant does not name once, not on every call ([#905](https://github.com/devrandom-labs/bombay/pull/905)) ([#921](https://github.com/devrandom-labs/bombay/pull/921))
+- *(remote)* [**breaking**] roll back AcquireOnStart grants when a later startup stage fails (#903 Step 1) ([#918](https://github.com/devrandom-labs/bombay/pull/918))
+- *(remote)* advertise outbox routes on placed nodes without a placement grant ([#902](https://github.com/devrandom-labs/bombay/pull/902)) ([#912](https://github.com/devrandom-labs/bombay/pull/912))
+
+### Other
+
+- *(remote)* hold the cancelled listening peer's opening on one poll (#914 Step 1) ([#925](https://github.com/devrandom-labs/bombay/pull/925))
+- *(remote)* pin OutboxPeerResolver to placement authority, not discovery (#911 Step 1) ([#923](https://github.com/devrandom-labs/bombay/pull/923))
+
 ## [0.13.5](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.4...bombay-rs-v0.13.5) - 2026-12-14
 
 ### Added
