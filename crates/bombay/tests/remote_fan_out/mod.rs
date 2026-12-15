@@ -22,6 +22,7 @@ use tokio::time::{sleep, timeout};
 
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::network_support::network::reserve_localhost_addresses;
+use super::network_support::startup::ExpectStarted;
 
 const ROUTER_AID: &str = "EHJvdXRlci1mYW4tb3V0AAAAAAAAAAAAAAAAAAAAAAAA";
 const PEER_ONE_AID: &str = "EHBlZXItMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -162,7 +163,7 @@ async fn start_router(router_address: &str) -> CallerApp {
         ))
         .start()
         .await
-        .expect("router starts")
+        .expect_started("router starts")
 }
 
 async fn start_ledger_peer(
@@ -181,7 +182,7 @@ async fn start_ledger_peer(
         .actor(Ledger { value: initial }.expose())
         .start()
         .await
-        .expect("ledger peer starts")
+        .expect_started("ledger peer starts")
 }
 
 async fn await_ledger_ready(caller: &CallerApp, peer: NodeAid, expected: u64) {
@@ -416,7 +417,7 @@ async fn fan_out_all_matching_all_complete_mixed_outcomes_limits_and_remote_ref_
             )
             .start()
             .await
-            .expect("caller starts");
+            .expect_started("caller starts");
 
         await_ledger_ready(&caller, aid(PEER_ONE_AID), 11).await;
         await_ledger_ready(&caller, aid(PEER_TWO_AID), 22).await;
@@ -539,7 +540,7 @@ async fn fan_out_blackholed_peer_does_not_starve_healthy_peers_and_deadline_cons
             )
             .start()
             .await
-            .expect("slow peer starts");
+            .expect_started("slow peer starts");
         let caller = App::new()
             .test_identity(SimulatedMeshIdentity::new(
                 aid(CALLER_AID),
@@ -549,7 +550,7 @@ async fn fan_out_blackholed_peer_does_not_starve_healthy_peers_and_deadline_cons
             ))
             .start()
             .await
-            .expect("caller starts");
+            .expect_started("caller starts");
 
         await_ledger_ready(&caller, aid(PEER_ONE_AID), 101).await;
         await_ledger_ready(&caller, aid(PEER_TWO_AID), 202).await;

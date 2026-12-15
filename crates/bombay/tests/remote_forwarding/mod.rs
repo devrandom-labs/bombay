@@ -31,6 +31,7 @@ use tokio::time::{sleep, timeout};
 
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::network_support::network::reserve_localhost_addresses;
+use super::network_support::startup::ExpectStarted;
 
 const TARGET_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const TARGET_TWO_AID: &str = "EGhvc3QtMgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -528,7 +529,7 @@ async fn start_target(
         .actor(Vault::default().expose())
         .start()
         .await
-        .expect("target starts")
+        .expect_started("target starts")
 }
 
 async fn start_caller(
@@ -548,7 +549,7 @@ async fn start_caller(
         ))
         .start()
         .await
-        .expect("caller starts")
+        .expect_started("caller starts")
 }
 
 async fn start_gateway(
@@ -574,7 +575,7 @@ async fn start_gateway(
         Some(cfg) => app.with_forwarding(cfg).start().await,
         None => app.start().await,
     }
-    .expect("gateway starts")
+    .expect_started("gateway starts")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -663,7 +664,7 @@ async fn three_node_mtls_forwarding_enforces_caller_delegation_and_permissions()
             .enable_forwarding()
             .start()
             .await
-            .expect("gateway starts");
+            .expect_started("gateway starts");
         let caller = start_caller(CALLER_AID, gw_addr.clone(), grants.clone()).await;
         let admin = start_caller(ADMIN_AID, gw_addr, grants).await;
 
