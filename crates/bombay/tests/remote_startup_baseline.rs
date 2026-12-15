@@ -339,7 +339,11 @@ async fn cancelled_handshakes(rounds: usize) {
 }
 
 /// A peer binds its listener before connecting, so cancelling it must release
-/// both. The opening is dropped inside the peer's 500 ms scouting delay.
+/// both. The SDK opens on its own executor and returns after the 500 ms
+/// scouting delay whether or not the silent peer has seen a `ClientHello`, so
+/// the opening is polled exactly once: everything before the SDK spawn is
+/// synchronous, so that `Pending` poll started it. Never polled again, the
+/// opening is still pending when it is dropped, however slow the runner.
 async fn cancelled_listening_peer() -> CancelledPeer {
     let peer = SilentPeer::bind();
     let listen = unused_address();
@@ -353,17 +357,14 @@ async fn cancelled_listening_peer() -> CancelledPeer {
             .actor(Counter::default().expose())
             .start(),
     );
-    let stream = tokio::select! {
-        _ = &mut opening => panic!("the opening finished before it was dropped"),
-        stream = peer.accept_client_hello() => stream,
-    };
-    let held_port = rebind(listen).expect_err("the pending opening holds its listener");
-    assert_eq!(held_port.kind(), io::ErrorKind::AddrInUse);
     tokio::select! {
         biased;
-        _ = &mut opening => panic!("the opening finished before it was dropped"),
+        _ = &mut opening => panic!("the opening finished on its first poll"),
         () = ready(()) => {}
     }
+    let stream = peer.accept_client_hello().await;
+    let held_port = rebind(listen).expect_err("the pending opening holds its listener");
+    assert_eq!(held_port.kind(), io::ErrorKind::AddrInUse);
     drop(opening);
     CancelledPeer { stream, listen }
 }
