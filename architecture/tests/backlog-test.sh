@@ -4,8 +4,10 @@ set -euo pipefail
 architecture=${1:-architecture}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-unset HARNESS_REPO HARNESS_ASSIGNEE
+unset HARNESS_REPO HARNESS_ASSIGNEE HARNESS_LANE_STREAMS
 fail() { echo "backlog-test: $*" >&2; exit 1; }
+# The lanes of the board below, as project.env binds them.
+streams='runtime=Runtime,Shared nix=DevOps'
 
 # The board of fixture/home also holds three issues of other/upstream. Two have
 # the number of a merged card of fixture/home: 137 comes before its card and
@@ -39,7 +41,7 @@ backlog() { # mode, further jq arguments
   local mode=$1
   shift
   jq -r --arg lane nix --arg mode "$mode" --arg skip '' --arg assignee fixture-owner \
-    --arg repository fixture/home "$@" -f "$architecture/backlog.jq" "$work/board.json"
+    --arg repository fixture/home --arg streams "$streams" "$@" -f "$architecture/backlog.jq" "$work/board.json"
 }
 
 backlog status > "$work/out" || fail 'the status did not run'
@@ -109,7 +111,7 @@ EXPECTED
 
 # The environment names the repository when no argument does.
 HARNESS_REPO=Fixture/Home jq -r --arg lane nix --arg mode next --arg skip '' --arg assignee fixture-owner \
-  -f "$architecture/backlog.jq" "$work/board.json" > "$work/out" || fail 'the selection did not run with HARNESS_REPO'
+  --arg streams "$streams" -f "$architecture/backlog.jq" "$work/board.json" > "$work/out" || fail 'the selection did not run with HARNESS_REPO'
 diff -u <(printf '#202\t-\tWaits for the merged home cards\n') "$work/out" || fail 'wrong next card with HARNESS_REPO'
 
 # Without a repository the filter fails, also on a board with no issue.
@@ -118,7 +120,7 @@ for board in board empty; do
     arguments=()
     [ "$repository" = absent ] || arguments=(--arg repository "$repository")
     status=0
-    jq -r --arg lane nix --arg mode next --arg skip '' --arg assignee fixture-owner \
+    jq -r --arg lane nix --arg mode next --arg skip '' --arg assignee fixture-owner --arg streams "$streams" \
       ${arguments[@]+"${arguments[@]}"} -f "$architecture/backlog.jq" "$work/$board.json" > "$work/out" 2> "$work/error" || status=$?
     [ "$status" = 5 ] || fail "a repository that is ${repository:-empty} returned $status on $board.json"
     [ ! -s "$work/out" ] || fail "a repository that is ${repository:-empty} selected a card on $board.json"
@@ -127,6 +129,44 @@ for board in board empty; do
   done
 done
 
+# The lanes come from the binding, given as an argument or in the environment.
+# The lane ops of the binding takes the DevOps cards; nix, which is not in it, takes none.
+lane_next() { # lane, further jq arguments
+  local lane=$1
+  shift
+  jq -r --arg lane "$lane" --arg mode next --arg skip '' --arg assignee fixture-owner \
+    --arg repository fixture/home "$@" -f "$architecture/backlog.jq" "$work/board.json"
+}
+lane_next ops --arg streams 'ops=DevOps' > "$work/out" || fail 'the selection did not run with --arg streams'
+diff -u <(printf '#202\t-\tWaits for the merged home cards\n') "$work/out" || fail 'wrong next card of a bound lane'
+HARNESS_LANE_STREAMS=$' runtime=Runtime\n\tops=DevOps ' lane_next ops > "$work/out" || fail 'the selection did not run with HARNESS_LANE_STREAMS'
+diff -u <(printf '#202\t-\tWaits for the merged home cards\n') "$work/out" || fail 'wrong next card with HARNESS_LANE_STREAMS'
+lane_next nix --arg streams 'ops=DevOps' > "$work/out" || fail 'the selection did not run for a lane outside the binding'
+[ ! -s "$work/out" ] || fail 'a lane outside the binding selected a card'
+
+# A binding that is empty, holds an entry that is not <lane>=<workstream>[,...], or names
+# a lane twice is refused, also on a board with no issue.
+while IFS='|' read -r binding message; do
+  for board in board empty; do
+  status=0
+  jq -r --arg lane nix --arg mode next --arg skip '' --arg assignee fixture-owner --arg repository fixture/home \
+    --arg streams "$binding" -f "$architecture/backlog.jq" "$work/$board.json" > "$work/out" 2> "$work/error" || status=$?
+  [ "$status" = 5 ] || fail "the binding '$binding' returned $status on $board.json"
+  [ ! -s "$work/out" ] || fail "the binding '$binding' selected a card on $board.json"
+  diff -u <(echo "jq: error: backlog: $message") <(sed -E 's/ \(at [^)]*\)//' "$work/error") ||
+    fail "wrong error for the binding '$binding' on $board.json"
+  done
+done <<'BINDINGS'
+|the lanes of the project are not set; pass --arg streams
+ |the lanes of the project are not set; pass --arg streams
+nix=DevOps nix|nix in the lane streams is not <lane>=<workstream>[,<workstream>...]
+nix=|nix= in the lane streams is not <lane>=<workstream>[,<workstream>...]
+=DevOps|=DevOps in the lane streams is not <lane>=<workstream>[,<workstream>...]
+nix=DevOps,,Shared|nix=DevOps,,Shared in the lane streams is not <lane>=<workstream>[,<workstream>...]
+nix=Dev=Ops|nix=Dev=Ops in the lane streams is not <lane>=<workstream>[,<workstream>...]
+nix=DevOps runtime=Runtime nix=Shared|the lane nix is named twice in the lane streams
+BINDINGS
+
 # An item with a number and no repository is refused, and the error names it.
 # A draft item with no number is no issue and stays unread.
 jq '.items += [{"content":{"number":301},"title":"No repository","kind":"Task"},{"content":{"number":302,"repository":""},"title":"Empty repository"},{"title":"Draft"}]' \
@@ -134,7 +174,7 @@ jq '.items += [{"content":{"number":301},"title":"No repository","kind":"Task"},
 for mode in next status; do
   status=0
   jq -r --arg lane nix --arg mode "$mode" --arg skip '' --arg assignee fixture-owner \
-    --arg repository fixture/home -f "$architecture/backlog.jq" "$work/unowned.json" > "$work/out" 2> "$work/error" || status=$?
+    --arg repository fixture/home --arg streams "$streams" -f "$architecture/backlog.jq" "$work/unowned.json" > "$work/out" 2> "$work/error" || status=$?
   [ "$status" = 5 ] || fail "an item with no repository returned $status in mode $mode"
   [ ! -s "$work/out" ] || fail "an item with no repository gave output in mode $mode"
   diff -u <(echo 'jq: error: backlog: item #301 has a number and no repository') \
@@ -156,7 +196,7 @@ named() { # body of the dependencies of the card 210, and what stands between th
   jq --arg body "## Dependencies${2-$newline}$1" '.items += [{"content":{"number":210,"repository":"fixture/home","body":$body},"title":"Holds links","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"]}]' \
     "$work/links.json" > "$work/named.json"
   jq -r --arg lane nix --arg mode status --arg skip '' --arg assignee fixture-owner \
-    --arg repository fixture/home -f "$architecture/backlog.jq" "$work/named.json" | sed -n '1p;/^cards outside/,$p'
+    --arg repository fixture/home --arg streams "$streams" -f "$architecture/backlog.jq" "$work/named.json" | sed -n '1p;/^cards outside/,$p'
 }
 none='open 1, ready 1, waiting for Joel'"'"'s answer 0
 cards outside the run of this lane that block open cards:'

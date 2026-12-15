@@ -41,15 +41,14 @@ To bind the harness in a sibling repository, copy `architecture/` and
 `.agents/`, then edit only:
 
 1. `architecture/project.env`: repository, board owner and number, assignee,
-   main branch, cache name, lanes, lead, limits and owner scopes.
+   main branch, cache name, lanes, the workstreams of each lane
+   (`HARNESS_LANE_STREAMS`), the lanes without a weekly design review
+   (`HARNESS_NO_REVIEW_LANES`), lead, limits and owner scopes.
 2. `.agents/project.md`: steps, models, lanes and the routes by the work.
 3. `architecture/step.sh`: the step gate (lane paths, routed `Skills:`,
    signature and fitness ratchets).
 4. `architecture/dx-audit.sh`: the example ceremony ceilings and preset
    ratchets of the project's crates.
-5. Until #893 lands, the lane to workstream map in `architecture/backlog.jq`
-   (`def streams`), and the lane list and the `HARNESS_REPO` and
-   `HARNESS_CACHE_NAME` fallbacks of `architecture/run.sh`.
 
 ## In trial since 2026-11-20
 

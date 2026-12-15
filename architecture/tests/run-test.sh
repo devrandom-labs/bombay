@@ -15,6 +15,8 @@ trap 'own_cleanup; rm -rf "$work"' EXIT
 mkdir "$work/bin"
 export RUN_TEST_BASH=$BASH
 export HARNESS_REPO=labcast/labcast-server HARNESS_ASSIGNEE=fixture-assignee
+# The binding of the lanes, read by the supervisor and by each selection below.
+export HARNESS_LANE_STREAMS='studio=Studio nix=DevOps' HARNESS_NO_REVIEW_LANES=nix
 unset GH_TOKEN
 cat > "$work/bin/bash" << 'STUB'
 #!/bin/sh
@@ -991,6 +993,11 @@ run_case "$name" 1 'merged pr 1|blocked a|blocked b' RUN_REVIEW= RUN_WEEK=2026-4
 sessions "$name" 3
 [ "$(reviews)" -eq 0 ] || fail "$name: $(reviews) unexpected review sessions"
 
+name="a lane of HARNESS_NO_REVIEW_LANES has no weekly design review when RUN_REVIEW=1"
+run_case "$name" 1 'merged pr 1|blocked a|blocked b' RUN_REVIEW=1 RUN_WEEK=2026-46 HARNESS_NO_REVIEW_LANES=$'nix\tstudio'
+sessions "$name" 3
+[ "$(reviews)" -eq 0 ] || fail "$name: $(reviews) unexpected review sessions"
+
 name="the first session of a week when RUN_REVIEW=1 is the design review, and only that one"
 run_case "$name" 1 'reviewed 2|merged pr 1|blocked a|blocked b' RUN_REVIEW=1 RUN_WEEK=2026-46
 sessions "$name" 4
@@ -1083,6 +1090,34 @@ env STUB_DIR="$dir" STEP_LEAD="bash $work/lead.sh" RUN_ITEMS="$work/items.json" 
   RUN_RETRIES=1 ${guard[@]+"${guard[@]}"} bash "$supervisor" mobile > out 2>&1 || got=$?
 [ "$got" -eq 2 ] || fail "$name: exit $got, wanted 2"
 expect "$name" 'unknown lane mobile'
+
+# The lanes are those of HARNESS_LANE_STREAMS: server, a lane that the run once
+# named itself, is refused when the binding does not hold it.
+name="a lane outside the binding is refused"
+dir=$work/unbound; mkdir -p "$dir"; cd "$dir"; got=0
+env STUB_DIR="$dir" STEP_LEAD="bash $work/lead.sh" RUN_ITEMS="$work/items.json" RUN_REVIEW=0 RUN_RETRY_WAIT=0 \
+  RUN_RETRIES=1 ${guard[@]+"${guard[@]}"} bash "$supervisor" server > out 2>&1 || got=$?
+[ "$got" -eq 2 ] || fail "$name: exit $got, wanted 2"
+[ "$(cat out)" = 'run: unknown lane server; choose from the lanes of HARNESS_LANE_STREAMS: studio nix' ] ||
+  fail "$name: wrong refusal: $(cat out)"
+
+# Each binding is refused at the start, with exit 2 and one message. The
+# entries of a binding can stand on separate lines, as backlog.jq reads them.
+bindings=0
+while IFS='|' read -r label binding message; do
+  name="a binding $label is refused"
+  bindings=$((bindings + 1)); dir=$work/misbound$bindings; mkdir -p "$dir"; cd "$dir"; got=0
+  env STUB_DIR="$dir" STEP_LEAD="bash $work/lead.sh" RUN_ITEMS="$work/items.json" RUN_REVIEW=0 RUN_RETRY_WAIT=0 \
+    RUN_RETRIES=1 HARNESS_LANE_STREAMS="$(printf '%b' "$binding")" ${guard[@]+"${guard[@]}"} bash "$supervisor" studio < /dev/null > out 2>&1 || got=$?
+  [ "$got" -eq 2 ] || fail "$name: exit $got, wanted 2"
+  [ "$(cat out)" = "run: $message" ] || fail "$name: wrong refusal: $(cat out)"
+done <<'BINDINGS'
+entry that is not <lane>=<workstream>|studio=Studio nix|nix in HARNESS_LANE_STREAMS is not <lane>=<workstream>[,<workstream>...]
+entry on a later line|studio=Studio\nnix|nix in HARNESS_LANE_STREAMS is not <lane>=<workstream>[,<workstream>...]
+that names a lane twice|studio=Studio nix=DevOps studio=Shared|the lane studio is named twice in HARNESS_LANE_STREAMS
+with no lane|  |unknown lane studio; choose from the lanes of HARNESS_LANE_STREAMS: none is set
+BINDINGS
+[ "$bindings" -eq 4 ] || fail "a refused binding: $bindings of 4 cases ran"
 
 # Card 3 of the Studio lane waits for card 9 of the DevOps workstream, for
 # card 11, which has no kind and no assignee, and for card 77, which is not in

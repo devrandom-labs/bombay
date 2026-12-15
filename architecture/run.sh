@@ -96,20 +96,38 @@ if [ "$lane" != turn ]; then
   done
 fi
 supervisor_sum=$(cksum < "$0") rejected_sums="|"
-# The lanes that the run works (.agents/project.md, Automatic run). The weekly
-# design review is off by default in unattended runs (RUN_REVIEW=0) and runs
-# only when explicitly enabled.
+# The run works the lanes of HARNESS_LANE_STREAMS in project.env. The weekly
+# design review is off by default in unattended runs (RUN_REVIEW=0), runs only
+# when explicitly enabled, and never in a lane of HARNESS_NO_REVIEW_LANES.
 root=$(cd "$(dirname "$0")/.." && pwd)
 supervisor_path=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
 if [ -f "$root/architecture/project.env" ]; then . "$root/architecture/project.env"; fi
-case "$lane" in
-  runtime | domain | adapters | store | identity | network | server | studio)
-    review=${RUN_REVIEW:-0}
-    ;;
-  nix) review=0 ;;
-  turn) ;;
-  *) echo "run: unknown lane $lane; choose from ${HARNESS_LANES:-runtime domain adapters nix}"; exit 2 ;;
-esac
+streams=${HARNESS_LANE_STREAMS:-}
+if [ "$lane" != turn ]; then
+  # Entries and lanes are separated by spaces, tabs or newlines, as backlog.jq reads them.
+  IFS=$' \t\n' read -r -d '' -a stream_entries <<< "$streams" || true
+  known_lanes="" lane_known=""
+  for entry in ${stream_entries[@]+"${stream_entries[@]}"}; do
+    if ! [[ $entry =~ ^[^=,]+=[^=,]+(,[^=,]+)*$ ]]; then
+      echo "run: $entry in HARNESS_LANE_STREAMS is not <lane>=<workstream>[,<workstream>...]"
+      exit 2
+    fi
+    case " $known_lanes " in
+      *" ${entry%%=*} "*) echo "run: the lane ${entry%%=*} is named twice in HARNESS_LANE_STREAMS"; exit 2 ;;
+    esac
+    known_lanes="${known_lanes:+$known_lanes }${entry%%=*}"
+    if [ "${entry%%=*}" = "$lane" ]; then lane_known=$lane; fi
+  done
+  if [ -z "$lane_known" ]; then
+    echo "run: unknown lane $lane; choose from the lanes of HARNESS_LANE_STREAMS: ${known_lanes:-none is set}"
+    exit 2
+  fi
+  review=${RUN_REVIEW:-0}
+  IFS=$' \t\n' read -r -d '' -a no_review_lanes <<< "${HARNESS_NO_REVIEW_LANES:-}" || true
+  for entry in ${no_review_lanes[@]+"${no_review_lanes[@]}"}; do
+    if [ "$entry" = "$lane" ]; then review=0; fi
+  done
+fi
 repo=${HARNESS_REPO:-devrandom-labs/bombay}
 assignee=${HARNESS_ASSIGNEE:-}
 ready_label=ready-again
@@ -212,12 +230,12 @@ summary() {
 choice() {
   local branch=""
   if open_change; then branch=$(${RUN_BRANCH:-git branch --show-current} 2> /dev/null) || branch=""; fi
-  jq -r --arg assignee "$assignee" --arg repository "$repo" --arg lane "$lane" --arg mode next --arg skip "$1" --arg branch "$branch" \
+  jq -r --arg assignee "$assignee" --arg repository "$repo" --arg streams "$streams" --arg lane "$lane" --arg mode next --arg skip "$1" --arg branch "$branch" \
     -f "$root/architecture/backlog.jq" <<< "$items"
 }
 
 card_state() {
-  jq -r --arg assignee "$assignee" --arg repository "$repo" --arg lane "$lane" --arg mode state --arg skip "" --arg number "$1" \
+  jq -r --arg assignee "$assignee" --arg repository "$repo" --arg streams "$streams" --arg lane "$lane" --arg mode state --arg skip "" --arg number "$1" \
     -f "$root/architecture/backlog.jq" <<< "$items"
 }
 
@@ -290,7 +308,7 @@ select_card() {
   selection=$(choice "$skip") || return 1
   IFS=$'\t' read -r owner first card <<< "$selection"
   if [ -z "$card" ]; then
-    for_joel=$(jq -r --arg assignee "$assignee" --arg repository "$repo" --arg lane "$lane" --arg mode joel --arg skip "$skip" \
+    for_joel=$(jq -r --arg assignee "$assignee" --arg repository "$repo" --arg streams "$streams" --arg lane "$lane" --arg mode joel --arg skip "$skip" \
       -f "$root/architecture/backlog.jq" <<< "$items") || return 1
   fi
   # Commit returns only after every board read for this selection succeeded.
@@ -645,7 +663,7 @@ take_card_turn() {
   else
     # A compatible restart can select a different card from the fresh board.
     leave_turn_queue
-    if ! count=$(jq -r --arg assignee "$assignee" --arg repository "$repo" --arg lane "$lane" --arg mode dependents --arg skip "" --arg number "$number" \
+    if ! count=$(jq -r --arg assignee "$assignee" --arg repository "$repo" --arg streams "$streams" --arg lane "$lane" --arg mode dependents --arg skip "" --arg number "$number" \
       -f "$root/architecture/backlog.jq" <<< "$items" 2> /dev/null) \
       || ! [[ $count =~ ^(0|[1-9][0-9]*)$ ]]; then
       note "merge turn for #$number: dependency count unavailable; using zero"
