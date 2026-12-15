@@ -24,8 +24,8 @@ use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
 use crate::entity::HostIdentity;
 use crate::ports::identity::{
-    ActorName, DeploymentMode, ForwardingSupport, IdentityNameError, NodeAid, OperationPermission,
-    ScopedActorId,
+    ActorName, AdvertisedProtocol, DeploymentMode, ForwardingSupport, IdentityNameError, NodeAid,
+    OperationPermission, ScopedActorId,
 };
 use crate::ports::topic::{
     TopicCheckpointPort, TopicEffectEvent, TopicName, TopicPublisherConfig, TopicSubscriberConfig,
@@ -118,6 +118,36 @@ impl<Actors, Store, Id: MeshIdentity> App<Actors, Store, ConfiguredIdentity<Id>>
     }
 }
 
+impl<Id: MeshIdentity> MeshNode<Id> {
+    /// Declare discovery, then authorize and sign it, declare every route, and publish it.
+    async fn publish<Actors: StartRegistrations>(
+        &mut self,
+        actors: &Actors::Running,
+        advertised_protocols: Vec<AdvertisedProtocol>,
+        forwarding_support: ForwardingSupport,
+    ) -> Result<(), ExposeFailure> {
+        if advertised_protocols.is_empty() && matches!(self.forwarding, ForwardingMode::Disabled) {
+            return Ok(());
+        }
+        let advertised_protocols = self
+            .mesh
+            .declare_discovery(advertised_protocols, forwarding_support);
+        // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
+        let prepared = self
+            .mesh
+            .prepare_advertisement(advertised_protocols, forwarding_support)
+            .await?;
+        // Phase B: declare all actor routes and any configured gateway routes.
+        Actors::expose(actors, &self.mesh, &mut self.exposures).await?;
+        if let ForwardingMode::Enabled(config) = self.forwarding {
+            let gateway_exposures = self.mesh.expose_gateway(config).await?;
+            self.exposures.extend(gateway_exposures);
+        }
+        // Phase C: publish pull + push discovery only after every route is ready.
+        self.mesh.publish_discovery(prepared).await
+    }
+}
+
 impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
     type Running = MeshNode<Id>;
 
@@ -175,26 +205,14 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             .mesh
             .prepare_placed_session(&advertised_protocols)
             .await?;
-        if advertised_protocols.is_empty() && matches!(running.forwarding, ForwardingMode::Disabled)
-        {
-            return Ok(());
+        let published = running
+            .publish::<Actors>(actors, advertised_protocols, forwarding_support)
+            .await;
+        if published.is_err() {
+            // Release the grants this session acquired so no peer waits out their lease.
+            running.mesh.abandon_placed_session().await;
         }
-        let advertised_protocols = running
-            .mesh
-            .declare_discovery(advertised_protocols, forwarding_support);
-        // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
-        let prepared = running
-            .mesh
-            .prepare_advertisement(advertised_protocols, forwarding_support)
-            .await?;
-        // Phase B: declare all actor routes and any configured gateway routes.
-        Actors::expose(actors, &running.mesh, &mut running.exposures).await?;
-        if let ForwardingMode::Enabled(config) = running.forwarding {
-            let gateway_exposures = running.mesh.expose_gateway(config).await?;
-            running.exposures.extend(gateway_exposures);
-        }
-        // Phase C: publish pull + push discovery only after every route is ready.
-        running.mesh.publish_discovery(prepared).await
+        published
     }
 
     async fn close(running: MeshNode<Id>) -> Result<(), CloseFailure> {

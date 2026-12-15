@@ -475,6 +475,11 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         }
     }
 
+    async fn abandon_placed_session(&self) {
+        self.state.abandon_session().await;
+        self.inner.abandon_placed_session().await;
+    }
+
     fn advertisable_protocols(
         &self,
         phase: DiscoveryPublishPhase,

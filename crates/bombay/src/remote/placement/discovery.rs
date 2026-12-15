@@ -49,6 +49,12 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .map_err(MeshStartupError::AdvertisementDenied)
     }
 
+    /// Give up the placement session bound by [`Self::prepare_placed_session`] after a later
+    /// startup stage failed.
+    pub(crate) async fn abandon_placed_session(&self) {
+        self.identity_ref().abandon_placed_session().await;
+    }
+
     /// Remember the unfiltered declared discovery and return the protocols advertisable at startup.
     pub(crate) fn declare_discovery(
         &self,

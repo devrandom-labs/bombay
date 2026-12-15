@@ -47,6 +47,8 @@ pub enum PlacedMeshControlError<Cause: Error + Send + Sync + 'static> {
     Port(#[source] PlacementPortError<Cause>),
     #[error("local admission closed but the placement authority did not release the grant")]
     Release(#[source] Box<UnreleasedClaim<Cause>>),
+    #[error("a later mesh startup stage failed after placement grants were acquired")]
+    StartupAbandoned,
     #[error(
         "rolling back a failed placement acquisition left {} claim(s) unreleased",
         .unreleased.len()
@@ -246,6 +248,39 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
         Ok(())
     }
 
+    /// Abandon a session whose later mesh startup stage failed: close local admission for each
+    /// bound scope's live grant, then release it at the authority, retaining any claim the
+    /// authority did not release for [`PlacedMeshControl::take_startup_failure`].
+    pub(super) async fn abandon_session(&self) {
+        let Some(session) = self.session.get() else {
+            return;
+        };
+        let scopes = self
+            .bindings
+            .values()
+            .map(|binding| &binding.scope)
+            .collect::<BTreeSet<_>>();
+        let mut unreleased = Vec::new();
+        for scope in scopes {
+            let Some(grant) = session
+                .table
+                .live_grant(scope)
+                .and_then(|live| session.table.remove_claim(live.claim()))
+            else {
+                continue;
+            };
+            if let Some(claim) = self.release_claim(grant.into_claim()).await {
+                unreleased.push(claim);
+            }
+        }
+        if !unreleased.is_empty() {
+            *self.startup_failure.lock() = Some(PlacedMeshControlError::RollbackIncomplete {
+                failure: Box::new(PlacedMeshControlError::StartupAbandoned),
+                unreleased,
+            });
+        }
+    }
+
     /// Close local admission for each earlier grant, newest first, then release it at the
     /// authority, folding every unreleased claim into the returned failure.
     async fn roll_back(
@@ -297,6 +332,7 @@ pub(super) fn startup_refusal<Cause: Error + Send + Sync + 'static>(
         }
         PlacedMeshControlError::RollbackIncomplete { failure, .. } => startup_refusal(failure),
         PlacedMeshControlError::NotStarted
+        | PlacedMeshControlError::StartupAbandoned
         | PlacedMeshControlError::UnmappedProtocol { .. }
         | PlacedMeshControlError::NoLocalGrant { .. }
         | PlacedMeshControlError::ActiveGrant(_) => AuthorizationRefusal::Hosting,
@@ -373,7 +409,9 @@ impl<Authority: PlacementAuthorityPort> PlacedMeshControl<Authority> {
     }
 
     /// Take the typed failure behind the last refused `AcquireOnStart` startup, including any
-    /// claim its rollback could not release. The startup hook can report only an
+    /// claim its rollback could not release. A startup refused by a later mesh stage after
+    /// acquisition releases its grants and retains only unreleased claims, under
+    /// [`PlacedMeshControlError::StartupAbandoned`]. The startup hook can report only an
     /// `AuthorizationRefusal`, so an `Uncertain` acquire is distinguishable only here; the
     /// error is moved out because its authority cause need not be `Clone`.
     #[must_use]

@@ -813,3 +813,57 @@ async fn a_rollback_release_of_an_already_gone_claim_is_not_unreleased() {
         )))
     ));
 }
+
+#[tokio::test]
+async fn abandoning_a_started_session_closes_admission_and_vacates_its_scope() {
+    let authority = open_authority();
+    let identity = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    start(&identity, &["Counter"]).await.expect("session bound");
+    let grant = live_counter(&identity.control());
+    identity.abandon_placed_session().await;
+    assert_eq!(
+        identity.authorize_hosting(&request("Counter", &host_holder()), ExpectedEpoch::Any),
+        Err(ResponderGrantRefusal::UnauthorizedHost)
+    );
+    assert_eq!(
+        ownership(&authority, &counter_scope()).await,
+        Ownership::Vacant(grant.claim().epoch)
+    );
+    assert!(identity.control().take_startup_failure().is_none());
+}
+
+#[tokio::test]
+async fn an_unreleased_abandoned_claim_is_retained_with_the_startup_failure() {
+    let authority = ScriptedAuthority::new(AcquireScript::Grant, ReleaseScript::Unavailable);
+    let identity = scripted(&authority, PlacedMeshConfig::standard());
+    start(&identity, &["Counter"]).await.expect("session bound");
+    let control = identity.control();
+    let grant = live_counter(&control);
+    identity.abandon_placed_session().await;
+    assert_eq!(
+        control
+            .active_grants()
+            .and_then(|table| table.live_grant(&counter_scope())),
+        None
+    );
+    let Some(PlacedMeshControlError::RollbackIncomplete {
+        failure,
+        unreleased,
+    }) = control.take_startup_failure()
+    else {
+        panic!("an unreleased abandoned claim must be retained");
+    };
+    assert!(matches!(*failure, PlacedMeshControlError::StartupAbandoned));
+    let [unreleased] = unreleased.as_slice() else {
+        panic!("exactly the counter claim is unreleased");
+    };
+    assert_eq!(&unreleased.claim, grant.claim());
+    assert!(matches!(
+        unreleased.cause,
+        PlacementPortError::Unavailable(ScriptedFault)
+    ));
+}

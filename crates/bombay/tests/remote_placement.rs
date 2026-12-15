@@ -925,6 +925,61 @@ async fn an_acquire_on_start_node_withdraws_and_exposes_outbox_routes_past_a_lap
     .expect("the acquire-on-start outbox witness finishes in bound");
 }
 
+/// An `AcquireOnStart` node refused by a later startup stage releases its grant, so another
+/// host acquires the scope at once instead of waiting out the lease (card #903).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_startup_refused_after_acquire_on_start_releases_its_grant() {
+    timeout(BOUND, async {
+        let (router, address) = start_router().await;
+        let authority = open_authority();
+
+        let identity = placed(
+            simulated(NODE_A, client_network(&Certificate::Recipient, &address))
+                .deny_advertisement(),
+            &authority,
+            StartupPlacementMode::AcquireOnStart,
+        );
+        let control = identity.control();
+        let refused = App::new()
+            .test_identity(identity)
+            .actor(Counter::default().expose())
+            .start()
+            .await;
+        let Err(StartupError::Mesh { error, .. }) = refused else {
+            panic!("a node whose advertisement is denied must not start");
+        };
+        assert!(
+            matches!(
+                error,
+                MeshStartupError::AdvertisementDenied(AuthorizationRefusal::Hosting)
+            ),
+            "expected AdvertisementDenied(Hosting), got {error:?}"
+        );
+        assert_eq!(
+            observed_ownership(&authority).await,
+            Ownership::Vacant(epoch(1))
+        );
+        assert!(control.take_startup_failure().is_none());
+
+        let (host, control_b) = start_placed_host(
+            NODE_B,
+            &address,
+            &authority,
+            StartupPlacementMode::AcquireOnStart,
+            Counter::default(),
+        )
+        .await;
+        let grant = local_grant(&control_b);
+        assert_eq!(grant.claim().holder.node, aid(NODE_B));
+        assert_eq!(grant.claim().epoch, epoch(2));
+
+        host.shutdown().await.expect("host B retires");
+        router.shutdown().await.expect("the router retires");
+    })
+    .await
+    .expect("the abandoned-startup witness finishes in bound");
+}
+
 // ---------------------------------------------------------------------------
 // Witness 4 (`PLACE-05`, `PLACE-06`, `PLACE-07`): placed mesh nodes and assigned durable
 // writers sharing one authority.
