@@ -24,8 +24,8 @@ use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
 use crate::entity::HostIdentity;
 use crate::ports::identity::{
-    ActorName, DeploymentMode, ForwardingSupport, IdentityNameError, NodeAid, OperationPermission,
-    ScopedActorId,
+    ActorName, AdvertisedProtocol, DeploymentMode, ForwardingSupport, IdentityNameError, NodeAid,
+    OperationPermission, ScopedActorId,
 };
 use crate::ports::topic::{
     TopicCheckpointPort, TopicEffectEvent, TopicName, TopicPublisherConfig, TopicSubscriberConfig,
@@ -53,6 +53,8 @@ pub(crate) struct MeshNode<Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
     exposures: Vec<Exposure>,
     forwarding: ForwardingMode,
+    /// A teardown failure from a failed startup's early withdrawal, reported by `close`.
+    withdraw_failure: Option<MeshCloseError>,
 }
 
 impl<Actors, Store> App<Actors, Store, ()> {
@@ -118,6 +120,51 @@ impl<Actors, Store, Id: MeshIdentity> App<Actors, Store, ConfiguredIdentity<Id>>
     }
 }
 
+impl<Id: MeshIdentity> MeshNode<Id> {
+    /// Declare discovery, then authorize and sign it, declare every route, and publish it.
+    async fn publish<Actors: StartRegistrations>(
+        &mut self,
+        actors: &Actors::Running,
+        advertised_protocols: Vec<AdvertisedProtocol>,
+        forwarding_support: ForwardingSupport,
+    ) -> Result<(), ExposeFailure> {
+        if advertised_protocols.is_empty() && matches!(self.forwarding, ForwardingMode::Disabled) {
+            return Ok(());
+        }
+        let advertised_protocols = self
+            .mesh
+            .declare_discovery(advertised_protocols, forwarding_support);
+        // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
+        let prepared = self
+            .mesh
+            .prepare_advertisement(advertised_protocols, forwarding_support)
+            .await?;
+        // Phase B: declare all actor routes and any configured gateway routes.
+        Actors::expose(actors, &self.mesh, &mut self.exposures).await?;
+        if let ForwardingMode::Enabled(config) = self.forwarding {
+            let gateway_exposures = self.mesh.expose_gateway(config).await?;
+            self.exposures.extend(gateway_exposures);
+        }
+        // Phase C: publish pull + push discovery only after every route is ready.
+        self.mesh.publish_discovery(prepared).await
+    }
+
+    /// Withdraw discovery, then every declared route newest first, each draining its
+    /// in-flight calls before it returns.
+    async fn withdraw(&mut self) -> Result<(), MeshCloseError> {
+        let mut failure = None;
+        if let Err(error) = self.mesh.withdraw_discovery().await {
+            MeshCloseError::combine(&mut failure, error);
+        }
+        for exposure in self.exposures.drain(..).rev() {
+            if let Err(error) = exposure.withdraw().await {
+                MeshCloseError::combine(&mut failure, error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
 impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
     type Running = MeshNode<Id>;
 
@@ -135,6 +182,7 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             mesh,
             exposures: Vec::new(),
             forwarding: self.forwarding,
+            withdraw_failure: None,
         })
     }
 
@@ -175,37 +223,23 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             .mesh
             .prepare_placed_session(&advertised_protocols)
             .await?;
-        if advertised_protocols.is_empty() && matches!(running.forwarding, ForwardingMode::Disabled)
-        {
-            return Ok(());
+        let published = running
+            .publish::<Actors>(actors, advertised_protocols, forwarding_support)
+            .await;
+        if published.is_err() {
+            // Every route stops serving and drains before the grants are released, so no
+            // call admitted under them runs once a peer can acquire the scope; withdrawing
+            // waits on each serving task even when undeclaring fails.
+            running.withdraw_failure = running.withdraw().await.err();
+            running.mesh.abandon_placed_session().await;
         }
-        let advertised_protocols = running
-            .mesh
-            .declare_discovery(advertised_protocols, forwarding_support);
-        // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
-        let prepared = running
-            .mesh
-            .prepare_advertisement(advertised_protocols, forwarding_support)
-            .await?;
-        // Phase B: declare all actor routes and any configured gateway routes.
-        Actors::expose(actors, &running.mesh, &mut running.exposures).await?;
-        if let ForwardingMode::Enabled(config) = running.forwarding {
-            let gateway_exposures = running.mesh.expose_gateway(config).await?;
-            running.exposures.extend(gateway_exposures);
-        }
-        // Phase C: publish pull + push discovery only after every route is ready.
-        running.mesh.publish_discovery(prepared).await
+        published
     }
 
-    async fn close(running: MeshNode<Id>) -> Result<(), CloseFailure> {
-        let mut failure = None;
-        if let Err(error) = running.mesh.withdraw_discovery().await {
+    async fn close(mut running: MeshNode<Id>) -> Result<(), CloseFailure> {
+        let mut failure = running.withdraw_failure.take();
+        if let Err(error) = running.withdraw().await {
             MeshCloseError::combine(&mut failure, error);
-        }
-        for exposure in running.exposures.into_iter().rev() {
-            if let Err(error) = exposure.withdraw().await {
-                MeshCloseError::combine(&mut failure, error);
-            }
         }
         if let Err(error) = running.mesh.close().await {
             MeshCloseError::combine(&mut failure, error);
@@ -932,3 +966,7 @@ mod tests;
 #[cfg(all(test, not(bombay_layer_check)))]
 #[path = "../../tests/application_remote_whitebox/close_conservation.rs"]
 mod close_conservation_tests;
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../../tests/application_remote_whitebox/abandon_order.rs"]
+mod abandon_order_tests;

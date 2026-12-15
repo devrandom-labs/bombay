@@ -369,6 +369,13 @@ pub trait MeshIdentity: Send + Sync + 'static {
         core::future::ready(Ok(()))
     }
 
+    /// Give up the placement session [`Self::prepare_placed_session`] bound after a later
+    /// startup stage failed, so no grant it acquired stays held until expiry. Called only after
+    /// `prepare_placed_session` succeeded. Default is a no-op for non-placed identities.
+    fn abandon_placed_session(&self) -> impl Future<Output = ()> + Send + '_ {
+        core::future::ready(())
+    }
+
     /// Narrow the declared exposed protocols to those this node may advertise now.
     /// Default retains every declared protocol.
     fn advertisable_protocols(

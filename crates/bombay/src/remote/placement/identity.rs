@@ -190,6 +190,29 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
     fn active_table(&self) -> Option<&ActiveGrantTable> {
         self.state.session.get().map(|session| &session.table)
     }
+
+    /// Check the bindings, bind the session to `runtime`, and apply the startup mode.
+    async fn prepare_own_session(
+        &self,
+        runtime: &RuntimeSessionId,
+        protocols: &[AdvertisedProtocol],
+    ) -> Result<(), AuthorizationRefusal> {
+        self.state
+            .check_bindings(self.inner.deployment(), self.inner.tenant())?;
+        let session = self.state.bind(
+            &Holder {
+                node: self.inner.node_aid().clone(),
+                runtime: runtime.clone(),
+            },
+            protocols,
+        )?;
+        match self.startup_mode {
+            StartupPlacementMode::RequireLiveGrant | StartupPlacementMode::Standby => Ok(()),
+            StartupPlacementMode::AcquireOnStart => {
+                self.state.acquire_on_start(session, protocols).await
+            }
+        }
+    }
 }
 
 /// Controller authority composed with a live grant's expiry.
@@ -458,21 +481,16 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         self.inner
             .prepare_placed_session(runtime, protocols)
             .await?;
-        self.state
-            .check_bindings(self.inner.deployment(), self.inner.tenant())?;
-        let session = self.state.bind(
-            &Holder {
-                node: self.inner.node_aid().clone(),
-                runtime: runtime.clone(),
-            },
-            protocols,
-        )?;
-        match self.startup_mode {
-            StartupPlacementMode::RequireLiveGrant | StartupPlacementMode::Standby => Ok(()),
-            StartupPlacementMode::AcquireOnStart => {
-                self.state.acquire_on_start(session, protocols).await
-            }
+        let prepared = self.prepare_own_session(runtime, protocols).await;
+        if prepared.is_err() {
+            self.inner.abandon_placed_session().await;
         }
+        prepared
+    }
+
+    async fn abandon_placed_session(&self) {
+        self.state.abandon_session().await;
+        self.inner.abandon_placed_session().await;
     }
 
     fn advertisable_protocols(
