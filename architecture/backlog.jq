@@ -126,10 +126,10 @@ def measure($cards; $by; $assignee):
     "open cards in a dependency loop:",
     (loops($cards) | map(.number) | if length == 0 then "  none" else "  " + card_numbers end);
 
-def backlog($cards; $by):
+def backlog($cards; $by; $assignee):
 ($skip | split(",") | map(select(length > 0) | tonumber)) as $skipped
 | [ $cards[]
-    | select(selectable(streams[$lane] // []; target_assignee))
+    | select(selectable(streams[$lane] // []; $assignee))
     | . + { waits: [dependencies[] | select($by[tostring] | done | not)],
             joel: ((.labels // []) | index("needs-joel") != null) } ]
 | sort_by((.phase as $phase | phases | index($phase)),
@@ -176,8 +176,8 @@ target_repository as $project
 | [numbered] as $issues
 | [$issues[] | select(card)] as $cards
 | ($issues | map({key: (issue(.content.repository; .content.number) | tostring), value: .}) | from_entries) as $by
-| if $mode == "measure" then measure($cards; $by; target_assignee)
+| if $mode == "measure" then measure($cards; $by; $assignee)
   elif $mode == "dependents" then
     ($by[$ARGS.named.number] // empty | issue(.content.repository; .content.number)) as $key
     | [$cards[] | select(.status != "Merged" and (dependencies | index($key) != null))] | length
-  else backlog($cards; $by) end
+  else backlog($cards; $by; $assignee) end

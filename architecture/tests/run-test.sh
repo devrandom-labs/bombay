@@ -1145,6 +1145,7 @@ cards outside the run of this lane that block open cards:
 EXPECTED
 
 name="the selector takes the assignee from --arg assignee or HARNESS_ASSIGNEE and refuses a missing one"
+# Card 3 carries the former built-in assignee: a default brought back would select it.
 printf '{"items":[%s,%s,%s]}\n' "$(card 1)" \
   "$(card 2 | jq -c '.assignees = ["operator"]')" \
   "$(card 3 | jq -c '.assignees = ["joeldsouzax"]')" > rolling.json
