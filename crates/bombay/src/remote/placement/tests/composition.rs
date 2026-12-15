@@ -360,6 +360,33 @@ async fn the_first_grant_never_regresses_a_fenced_inner_discovery_epoch() {
 }
 
 #[tokio::test]
+async fn a_fenced_inner_discovery_epoch_below_the_placement_high_water_yields_the_high_water() {
+    let authority = open_authority();
+    let identity = placed(
+        simulated(HOST_AID).with_discovery_epoch(DiscoveryEpoch::Fenced(NonZeroU64::MIN)),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    let vacated = acquire_for(&authority, peer_holder()).await;
+    let released = authority.release(vacated.claim()).await.expect("released");
+    assert_eq!(released, OwnershipEpoch::new(NonZeroU64::MIN));
+    identity
+        .prepare_placed_session(&host_holder().runtime, &declared(&["Counter"]))
+        .await
+        .expect("session bound");
+    let second = NonZeroU64::new(2).expect("positive epoch");
+    assert_eq!(
+        identity
+            .control()
+            .active_grants()
+            .and_then(|table| table.live_grant(&counter_scope()))
+            .map(|grant| grant.claim().epoch),
+        Some(OwnershipEpoch::new(second))
+    );
+    assert_eq!(identity.discovery_epoch(), DiscoveryEpoch::Fenced(second));
+}
+
+#[tokio::test]
 async fn advertisement_refuses_scopes_outside_its_tenancy() {
     let host = hosting_identity(simulated(HOST_AID)).await;
     let mut foreign_deployment = advertisement(&host);
