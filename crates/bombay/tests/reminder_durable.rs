@@ -10,6 +10,7 @@ use core::future::{Future, ready};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,16 +23,19 @@ use bombay::durable::{
 };
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 use bombay::ports::outbox::{
-    OutboxDraft, OutboxPort, OutboxTime, OwnedOutboxRoute, PublicationAck,
+    FixedOutboxClock, OutboxDispatch, OutboxDraft, OutboxPort, OutboxRelay, OutboxShutdownReason,
+    OutboxShutdownReport, OutboxTime, OutboxTransportPort, OwnedOutboxRoute, PublicationAck,
+    PublicationConfirmation, PublicationOutcome,
 };
 use bombay::ports::reminder::{
-    CatchUpPolicy, DeduplicationLookup, OwnedReminderClaim, OwnedReminderHead,
-    OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress, OwnedReminderToken,
-    OwnedStreamScope, PersistentTimestamp, ReminderAuthority, ReminderClaimProposal,
-    ReminderCommit, ReminderConsumptionProposal, ReminderCursor, ReminderDecision,
-    ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch, ReminderDispatcher,
-    ReminderDispatcherConfig, ReminderDraft, ReminderGeneration, ReminderLookup, ReminderPending,
-    ReminderPort, ReminderSchedule, ReminderScheduleMachine, canonical_reminder_command_bytes,
+    CatchUpPolicy, DeduplicationLookup, FixedPersistentClock, OwnedReminderClaim,
+    OwnedReminderHead, OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress,
+    OwnedReminderToken, OwnedStreamScope, PersistentTimestamp, ReminderAuthority,
+    ReminderClaimProposal, ReminderCommit, ReminderConsumptionProposal, ReminderCursor,
+    ReminderDecision, ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch,
+    ReminderDispatcher, ReminderDispatcherConfig, ReminderDraft, ReminderGeneration,
+    ReminderLookup, ReminderPending, ReminderPort, ReminderSchedule, ReminderScheduleMachine,
+    ReminderShutdownReason, ReminderShutdownReport, canonical_reminder_command_bytes,
 };
 use bombay::prelude::*;
 use bombay_durable_drivers::fjall::FjallStore;
@@ -2710,4 +2714,238 @@ fn reminder_error_display_and_debug_format_cleanly() {
     };
     let rendered = format!("{err} / {err:?}");
     assert!(rendered.contains("d/f"));
+}
+
+/// Transport that records each published attempt with the epoch its relay claimed it under.
+#[derive(Default)]
+struct RecordingTransport {
+    published: Mutex<Vec<(Vec<u8>, HostingEpoch)>>,
+}
+
+impl RecordingTransport {
+    fn published(&self) -> Vec<(Vec<u8>, HostingEpoch)> {
+        self.published.lock().clone()
+    }
+}
+
+impl OutboxTransportPort for RecordingTransport {
+    type Error = BridgeError;
+
+    fn publish(
+        &self,
+        dispatch: &OutboxDispatch,
+    ) -> impl Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
+        self.published
+            .lock()
+            .push((dispatch.intent().payload().to_vec(), dispatch.epoch()));
+        ready(Ok(PublicationOutcome::Confirmed(
+            PublicationConfirmation::RecipientCommitted,
+        )))
+    }
+}
+
+/// The old host's workers stop fenced by the replacement epoch and publish nothing; the
+/// replacement's workers deliver each pending effect once and stop only when closed.
+fn assert_failover_reports(
+    old_relay: OutboxShutdownReport,
+    old_dispatcher: ReminderShutdownReport,
+    new_relay: OutboxShutdownReport,
+    new_dispatcher: ReminderShutdownReport,
+) {
+    assert_eq!(
+        (old_relay.reason, old_relay.published, old_relay.cycles),
+        (
+            OutboxShutdownReason::EpochFenced {
+                observed: Some(epoch(2)),
+            },
+            0,
+            1
+        )
+    );
+    assert_eq!(
+        (
+            old_dispatcher.reason,
+            old_dispatcher.consumed,
+            old_dispatcher.cycles
+        ),
+        (
+            ReminderShutdownReason::EpochFenced {
+                observed: Some(epoch(2)),
+            },
+            0,
+            1
+        )
+    );
+    assert_eq!(
+        (new_relay.reason, new_relay.published),
+        (OutboxShutdownReason::Closed, 1)
+    );
+    assert_eq!(
+        (new_dispatcher.reason, new_dispatcher.consumed),
+        (ReminderShutdownReason::Closed, 1)
+    );
+}
+
+/// Outbox clock reading at which the failover witness's pending entry is actionable.
+const FAILOVER_OUTBOX_NOW_MS: u64 = 10_000;
+/// Reminder clock reading at which the failover witness's reminder (due at 1 000 ms) is due.
+const FAILOVER_REMINDER_NOW_MS: u64 = 1_500;
+
+/// A further cycle at the replacement epoch, unfenced, finds nothing left to publish or consume
+/// through the same transport, so the first cycle's delivery stays the only one.
+async fn assert_replacement_drained<Outbox: OutboxPort, Reminders: ReminderPort>(
+    outbox: Outbox,
+    reminders: Reminders,
+    transport: &Arc<RecordingTransport>,
+    origin: &OwnedStreamScope,
+    scope: &OwnedStreamScope,
+) {
+    let outbox_cycle = OutboxRelay::standard(Arc::new(outbox), Arc::clone(transport))
+        .drain_origin(
+            origin,
+            epoch(2),
+            OutboxTime::from_unix_millis(FAILOVER_OUTBOX_NOW_MS),
+        )
+        .await
+        .expect("replacement outbox cycle");
+    assert_eq!(
+        (
+            outbox_cycle.inspected,
+            outbox_cycle.published,
+            outbox_cycle.fenced,
+            outbox_cycle.fenced_by
+        ),
+        (0, 0, 0, None)
+    );
+    let reminder_cycle =
+        ReminderDispatcher::standard(Arc::new(reminders), Arc::new(CaptureOnlyDelivery::new()))
+            .drain_scope(scope, epoch(2), ts(FAILOVER_REMINDER_NOW_MS))
+            .await
+            .expect("replacement reminder cycle");
+    assert_eq!(
+        (
+            reminder_cycle.inspected,
+            reminder_cycle.claimed,
+            reminder_cycle.consumed,
+            reminder_cycle.fenced,
+            reminder_cycle.fenced_by
+        ),
+        (0, 0, 0, 0, None)
+    );
+}
+
+/// FAIL-03: the replacement host's workers, started at its `HostingEpoch`, drain the pending
+/// outbox entry and due reminder the crashed host committed, while the old host's workers stop
+/// `EpochFenced`; each effect is delivered exactly once.
+///
+/// The old workers report `EpochFenced` rather than `Closed` because the current-thread runtime
+/// polls spawned tasks in spawn order: each old worker passes its shutdown check and reaches its
+/// fenced cycle before any replacement delivery the test waits on, and a worker checks `fenced_by`
+/// before it next checks for shutdown. `cycles == 1` pins that precondition.
+#[tokio::test(flavor = "current_thread")]
+async fn fail03_replacement_workers_drain_pending_effects_once_while_old_workers_are_fenced() {
+    within(async {
+        let store = Store::new(InMemoryStore::new());
+        let old_host = App::new()
+            .store(store.clone())
+            .actor(BillingAccount)
+            .start()
+            .await
+            .expect("start old host");
+        let old_entity = old_host.entity::<BillingAccount, _>("acct-failover");
+        let draft = OutboxDraft::new(
+            OwnedOutboxRoute::Durable {
+                recipient: OwnedStreamScope::new("local", "", b"target".as_slice()),
+                acknowledgement: PublicationAck::RecipientCommitted,
+            },
+            b"outbox-body".as_slice(),
+        );
+        old_entity
+            .handle_with_outbox(Arm(1), &[draft])
+            .await
+            .expect("outbox commit at the old epoch");
+        old_entity
+            .handle_with_reminders(Arm(2), &[once_draft(b"due", 1_000, b"tick")])
+            .await
+            .expect("reminder commit at the old epoch");
+        assert_eq!(old_entity.activate().await.expect("old writer"), epoch(1));
+
+        let new_host = App::new()
+            .store(store.clone())
+            .actor(BillingAccount)
+            .start()
+            .await
+            .expect("start replacement host");
+        let new_entity = new_host.entity::<BillingAccount, _>("acct-failover");
+        assert_eq!(
+            new_entity.activate().await.expect("replacement writer"),
+            epoch(2)
+        );
+        let origin = new_entity.outbox_scope();
+        let scope = new_entity.reminder_scope();
+        let transport = Arc::new(RecordingTransport::default());
+        let old_bridge = Arc::new(EntityReminderBridge::new(old_entity));
+        let new_bridge = Arc::new(EntityReminderBridge::new(new_entity));
+        let outbox_clock =
+            FixedOutboxClock::new(OutboxTime::from_unix_millis(FAILOVER_OUTBOX_NOW_MS));
+        let reminder_clock = FixedPersistentClock::new(ts(FAILOVER_REMINDER_NOW_MS));
+
+        let old_relay = OutboxRelay::standard(
+            Arc::new(old_host.outbox_for::<BillingAccount, _>()),
+            Arc::clone(&transport),
+        )
+        .spawn_origin(origin.clone(), epoch(1), outbox_clock.clone());
+        let old_dispatcher = ReminderDispatcher::standard(
+            Arc::new(old_host.reminders_for::<BillingAccount, _>()),
+            Arc::clone(&old_bridge),
+        )
+        .spawn_scope(scope.clone(), epoch(1), reminder_clock.clone());
+        let new_relay = OutboxRelay::standard(
+            Arc::new(new_host.outbox_for::<BillingAccount, _>()),
+            Arc::clone(&transport),
+        )
+        .spawn_origin(origin.clone(), epoch(2), outbox_clock);
+        let new_dispatcher = ReminderDispatcher::standard(
+            Arc::new(new_host.reminders_for::<BillingAccount, _>()),
+            Arc::clone(&new_bridge),
+        )
+        .spawn_scope(scope.clone(), epoch(2), reminder_clock);
+
+        within(async {
+            while transport.published().is_empty() || new_bridge.delivered_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        let old_relay = old_relay.close().await.expect("old relay joins");
+        let old_dispatcher = old_dispatcher.close().await.expect("old dispatcher joins");
+        let new_relay = new_relay.close().await.expect("replacement relay joins");
+        let new_dispatcher = new_dispatcher
+            .close()
+            .await
+            .expect("replacement dispatcher joins");
+        assert_failover_reports(old_relay, old_dispatcher, new_relay, new_dispatcher);
+        assert_eq!(
+            transport.published(),
+            vec![(b"outbox-body".to_vec(), epoch(2))]
+        );
+        assert_replacement_drained(
+            new_host.outbox_for::<BillingAccount, _>(),
+            new_host.reminders_for::<BillingAccount, _>(),
+            &transport,
+            &origin,
+            &scope,
+        )
+        .await;
+        assert_eq!(transport.published().len(), 1);
+        assert_eq!(new_bridge.delivered_count(), 1);
+        assert_eq!(old_bridge.captured().len(), 0);
+        old_host.shutdown().await.expect("shutdown old host");
+        new_host
+            .shutdown()
+            .await
+            .expect("shutdown replacement host");
+    })
+    .await;
 }
