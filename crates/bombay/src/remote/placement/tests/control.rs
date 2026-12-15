@@ -855,10 +855,8 @@ async fn a_refused_outer_session_abandons_the_prepared_inner_session() {
             .with_startup_mode(StartupPlacementMode::Standby)
             .with_binding(outbox),
     );
-    assert_eq!(
-        start(&outer, &["Counter"]).await,
-        Err(AuthorizationRefusal::Hosting)
-    );
+    let refused = start(&outer, &["Counter"]).await;
+    assert_eq!(refused, Err(AuthorizationRefusal::Hosting));
     assert_eq!(
         inner_control
             .active_grants()
