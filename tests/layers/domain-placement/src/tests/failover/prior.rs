@@ -1,11 +1,13 @@
+use std::cmp::Ordering;
+
 use proptest::prelude::*;
 use proptest::strategy::Union;
 
 use crate::domain::auth::AuthorityTime;
 use crate::placement::{
-    AcquireIntent, AuthorityView, BoundPrior, FenceRefusal, Holder, Lease, Ownership, PeerHealth,
-    PlacementClaim, PlacementScope, PriorIdentity, PriorRefusal, VolatileLossEvidence,
-    VolatileLossPolicy, VolatilePrior, VolatileRecovery, VolatileRefusal, VolatileState,
+    AcquireIntent, AuthorityView, BoundPrior, FenceRefusal, Holder, Lease, Ownership,
+    PlacementClaim, PlacementScope, PriorIdentity, PriorRefusal, VolatileLossPolicy, VolatilePrior,
+    VolatileRecovery, VolatileRefusal, VolatileState,
 };
 
 use super::super::{actor, epoch, holder, positive, scope, view};
@@ -19,8 +21,17 @@ enum Side {
 
 #[derive(Clone, Copy, Debug)]
 enum PriorKind {
-    Fresh,
-    Failover,
+    Fresh { last: Option<u64> },
+    Failover { last: u64 },
+}
+
+impl PriorKind {
+    const fn last(self) -> Option<u64> {
+        match self {
+            Self::Fresh { last } => last,
+            Self::Failover { last } => Some(last),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -401,23 +412,23 @@ proptest! {
 
     #[test]
     fn prop_volatile_prior_bind(
-        (last, granted, kind) in prop_oneof![Just(None), generation().prop_map(Some)]
-            .prop_flat_map(|last| (
-                Just(last),
-                granted_near(last),
-                prop_oneof![Just(PriorKind::Fresh), Just(PriorKind::Failover)],
-            )),
+        (kind, granted) in prop_oneof![
+            Just(PriorKind::Fresh { last: None }),
+            generation().prop_map(|last| PriorKind::Fresh { last: Some(last) }),
+            generation().prop_map(|last| PriorKind::Failover { last }),
+        ]
+        .prop_flat_map(|kind| (Just(kind), granted_near(kind.last()))),
         side in prop_oneof![Just(Side::Local), Just(Side::Foreign)],
     ) {
         let replacement = claim_at(scope(), holder("node", "replacement"), granted);
-        let (classified, known) = match (kind, last) {
-            (PriorKind::Failover, Some(generation)) => {
-                let prior = claim_at(scope(), side_holder(side), generation);
+        let (classified, known) = match kind {
+            PriorKind::Failover { last } => {
+                let prior = claim_at(scope(), side_holder(side), last);
                 (VolatilePrior::Failover { prior: prior.clone() }, Some(prior))
             }
-            _ => (VolatilePrior::Fresh { last_issued: last.map(epoch) }, None),
+            PriorKind::Fresh { last } => (VolatilePrior::Fresh { last_issued: last.map(epoch) }, None),
         };
-        let predicted = last.map_or(Some(1), |issued| issued.checked_add(1));
+        let predicted = kind.last().map_or(Some(1), |issued| issued.checked_add(1));
 
         let bound = classified.bind(&replacement);
 
@@ -433,7 +444,7 @@ proptest! {
     }
 
     #[test]
-    fn prop_decide_prior_foreign_prior_is_the_peer_health_decision(
+    fn prop_decide_prior_foreign_prior_follows_the_peer_health_rules(
         policy in prop::sample::select(VOLATILE_POLICIES.to_vec()),
         prior_generation in generation(),
         replacement_generation in generation(),
@@ -451,17 +462,20 @@ proptest! {
             &authority,
         ));
 
-        let reference = accepted(
-            policy
-                .decide(PeerHealth::new(prior), &replacement, &authority, VolatileLossEvidence::Unproven)
-                .result,
-        );
-        prop_assert_eq!(&decided, &reference);
-        if prior_scope != scope() {
-            prop_assert_eq!(decided, Err(VolatileRefusal::WrongScope));
-        } else if replacement_generation > prior_generation && matches!(row, ReplacementRow::Live) {
-            prop_assert_eq!(decided, abandoned(policy, &replacement, row));
-        }
+        let expected = match (prior_scope == scope(), row, replacement_generation.cmp(&prior_generation)) {
+            (false, _, _) => Err(VolatileRefusal::WrongScope),
+            (true, ReplacementRow::Unavailable, _) => Err(VolatileRefusal::PriorLeaseUnresolved),
+            (true, _, Ordering::Less)
+            | (true, ReplacementRow::Live | ReplacementRow::Lapsed, Ordering::Equal) => {
+                Err(VolatileRefusal::AuthorityConflict)
+            }
+            (true, ReplacementRow::Vacant, Ordering::Equal)
+            | (true, ReplacementRow::Lapsed | ReplacementRow::Vacant, Ordering::Greater) => {
+                Err(VolatileRefusal::ReplacementEpoch)
+            }
+            (true, ReplacementRow::Live, Ordering::Greater) => abandoned(policy, &replacement, row),
+        };
+        prop_assert_eq!(decided, expected);
     }
 
     #[test]
@@ -574,6 +588,24 @@ fn an_exhausted_prior_epoch_binds_unidentified_with_no_successor() {
         BoundPrior::Failover(PriorIdentity::Unidentified {
             expected: None,
             granted: epoch(u64::MAX),
+        })
+    );
+}
+
+#[test]
+fn a_vacant_row_binds_fresh_only_at_its_exact_successor() {
+    let prior = VolatilePrior::Fresh {
+        last_issued: Some(epoch(4)),
+    };
+    let successor = claim_at(scope(), side_holder(Side::Local), 5);
+    let skipped = claim_at(scope(), side_holder(Side::Local), 6);
+
+    assert_eq!(prior.clone().bind(&successor), BoundPrior::Fresh);
+    assert_eq!(
+        prior.bind(&skipped),
+        BoundPrior::Failover(PriorIdentity::Unidentified {
+            expected: Some(epoch(5)),
+            granted: epoch(6),
         })
     );
 }
