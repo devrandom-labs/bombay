@@ -2753,21 +2753,27 @@ fn assert_failover_reports(
     new_dispatcher: ReminderShutdownReport,
 ) {
     assert_eq!(
-        (old_relay.reason, old_relay.published),
+        (old_relay.reason, old_relay.published, old_relay.cycles),
         (
             OutboxShutdownReason::EpochFenced {
                 observed: Some(epoch(2)),
             },
-            0
+            0,
+            1
         )
     );
     assert_eq!(
-        (old_dispatcher.reason, old_dispatcher.consumed),
+        (
+            old_dispatcher.reason,
+            old_dispatcher.consumed,
+            old_dispatcher.cycles
+        ),
         (
             ReminderShutdownReason::EpochFenced {
                 observed: Some(epoch(2)),
             },
-            0
+            0,
+            1
         )
     );
     assert_eq!(
@@ -2780,10 +2786,51 @@ fn assert_failover_reports(
     );
 }
 
+/// A further cycle at the replacement epoch finds nothing left to publish or consume, so the
+/// first cycle's delivery stays the only one.
+async fn assert_replacement_drained<Outbox: OutboxPort, Reminders: ReminderPort>(
+    outbox: Outbox,
+    reminders: Reminders,
+    origin: &OwnedStreamScope,
+    scope: &OwnedStreamScope,
+) {
+    let outbox_cycle =
+        OutboxRelay::standard(Arc::new(outbox), Arc::new(RecordingTransport::default()))
+            .drain_origin(origin, epoch(2), OutboxTime::from_unix_millis(10_000))
+            .await
+            .expect("replacement outbox cycle");
+    assert_eq!(
+        (
+            outbox_cycle.inspected,
+            outbox_cycle.published,
+            outbox_cycle.fenced
+        ),
+        (0, 0, 0)
+    );
+    let reminder_cycle =
+        ReminderDispatcher::standard(Arc::new(reminders), Arc::new(CaptureOnlyDelivery::new()))
+            .drain_scope(scope, epoch(2), ts(1_500))
+            .await
+            .expect("replacement reminder cycle");
+    assert_eq!(
+        (
+            reminder_cycle.inspected,
+            reminder_cycle.claimed,
+            reminder_cycle.consumed
+        ),
+        (0, 0, 0)
+    );
+}
+
 /// FAIL-03: the replacement host's workers, started at its `HostingEpoch`, drain the pending
 /// outbox entry and due reminder the crashed host committed, while the old host's workers stop
 /// `EpochFenced`; each effect is delivered exactly once.
-#[tokio::test]
+///
+/// The old workers report `EpochFenced` rather than `Closed` because the current-thread runtime
+/// polls spawned tasks in spawn order: each old worker passes its shutdown check and reaches its
+/// fenced cycle before any replacement delivery the test waits on, and a worker checks `fenced_by`
+/// before it next checks for shutdown. `cycles == 1` pins that precondition.
+#[tokio::test(flavor = "current_thread")]
 async fn fail03_replacement_workers_drain_pending_effects_once_while_old_workers_are_fenced() {
     within(async {
         let store = Store::new(InMemoryStore::new());
@@ -2844,12 +2891,12 @@ async fn fail03_replacement_workers_drain_pending_effects_once_while_old_workers
             Arc::new(new_host.outbox_for::<BillingAccount, _>()),
             Arc::clone(&transport),
         )
-        .spawn_origin(origin, epoch(2), outbox_clock);
+        .spawn_origin(origin.clone(), epoch(2), outbox_clock);
         let new_dispatcher = ReminderDispatcher::standard(
             Arc::new(new_host.reminders_for::<BillingAccount, _>()),
             Arc::clone(&new_bridge),
         )
-        .spawn_scope(scope, epoch(2), reminder_clock);
+        .spawn_scope(scope.clone(), epoch(2), reminder_clock);
 
         within(async {
             while transport.published().is_empty() || new_bridge.delivered_count() == 0 {
@@ -2870,6 +2917,14 @@ async fn fail03_replacement_workers_drain_pending_effects_once_while_old_workers
             transport.published(),
             vec![(b"outbox-body".to_vec(), epoch(2))]
         );
+        assert_replacement_drained(
+            new_host.outbox_for::<BillingAccount, _>(),
+            new_host.reminders_for::<BillingAccount, _>(),
+            &origin,
+            &scope,
+        )
+        .await;
+        assert_eq!(transport.published().len(), 1);
         assert_eq!(new_bridge.delivered_count(), 1);
         assert_eq!(old_bridge.captured().len(), 0);
         old_host.shutdown().await.expect("shutdown old host");

@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::durable::mnesis_port::ResolutionOf;
 use crate::durable::placement::{
-    AdmissionRefusal, AssignmentRequest, Assignments, Holder, Ownership,
+    AdmissionRefusal, AssignmentRequest, Assignments, FenceRefusal, Holder, Ownership,
 };
 use crate::durable::{
     Accepted, AssignedKeys, AuthorityError, DurableRequest, HostingEpoch, Resolution,
@@ -233,7 +233,7 @@ impl Scenario {
     }
 
     fn slot(host: HostId) -> usize {
-        usize::from(host == REPLACEMENT)
+        usize::try_from(host.get()).expect("simulated host index")
     }
 
     fn holder(&self, host: HostId) -> Holder {
@@ -393,17 +393,22 @@ impl Scenario {
                 holder: successor,
             }))
             .expect("the authority reserves the successor");
-        let successor_epoch = HostingEpoch::new(NonZeroU64::new(2).expect("positive"));
+        let reserved = assignment.target().epoch;
+        assert_eq!(reserved, successor_epoch());
         let claim = self
             .controller
             .block_on(Assignments::<String>::confirm(
                 &self.owner,
                 assignment,
-                successor_epoch,
+                reserved,
             ))
             .expect("the authority installs the successor");
         assert_eq!(&claim.holder, successor);
     }
+}
+
+fn successor_epoch() -> HostingEpoch {
+    HostingEpoch::new(NonZeroU64::new(2).expect("positive"))
 }
 
 fn original(recovered: Outcome, receipt: CommandReceipt<Cursor>) {
@@ -509,8 +514,15 @@ fn a_cold_replacement_retry_recovers_the_original_before_any_claim() {
     original(retried, receipt);
     assert_eq!(scenario.event_count(), 1);
     assert_eq!(scenario.stream_epoch(), Some(1));
-    let fresh = scenario.commit_fresh(REPLACEMENT);
-    assert!(matches!(fresh, Resolution::Committed { .. }));
+    assert!(
+        scenario.owner.pending().is_none(),
+        "the retry reserved nothing"
+    );
+    scenario.assert_installed(HOST);
+    let Resolution::Committed { answer, .. } = scenario.commit_fresh(REPLACEMENT) else {
+        panic!("the replacement commits its first fresh command");
+    };
+    assert_eq!(answer.receipt.version, Version::INITIAL.next());
     scenario.assert_installed(REPLACEMENT);
     assert_eq!(scenario.stream_epoch(), Some(2));
     assert_eq!(scenario.event_count(), 2);
@@ -551,8 +563,10 @@ fn a_paused_superseded_submit_is_refused_by_the_store_and_drains_its_writer() {
         panic!("the replacement activates its writer");
     };
     assert_eq!(successor.get().get(), 2);
-    let fresh = scenario.commit_fresh(REPLACEMENT);
-    assert!(matches!(fresh, Resolution::Committed { .. }));
+    let Resolution::Committed { answer, .. } = scenario.commit_fresh(REPLACEMENT) else {
+        panic!("the replacement commits while the old host is paused");
+    };
+    assert_eq!(answer.receipt.version, Some(Version::INITIAL));
     assert_eq!(scenario.event_count(), 1);
     scenario.before.release.add_permits(1);
     let resumed = scenario.turn(Command::Pump);
@@ -598,12 +612,20 @@ fn a_writer_superseded_before_any_stream_transfer_is_blocked_at_admission() {
     scenario.supersede_without_transfer(&successor);
     assert_eq!(scenario.stream_epoch(), Some(1));
     let refused = scenario.ask(HOST, execute(offer(FIRST, 8, CHANGE), &Arc::default()));
-    let Resolution::Authority(AuthorityError::Blocked { reason, .. }) = refused else {
+    let Resolution::Authority(AuthorityError::Blocked { reason, authority }) = refused else {
         panic!("the superseded writer is blocked at admission");
     };
     assert_eq!(reason, AdmissionRefusal::LeaseEnded);
+    let Err(FenceRefusal::Epoch(mismatch)) = authority else {
+        panic!("the authority fences the superseded claim by epoch");
+    };
+    assert_eq!(
+        (mismatch.offered(), mismatch.current()),
+        (writer, Some(successor_epoch()))
+    );
     assert_eq!(scenario.before.calls(), 0, "the old host never submits");
-    assert!(scenario.service.try_recv().is_err());
+    let queued = scenario.service.try_recv();
+    assert!(matches!(queued, Err(mpsc::error::TryRecvError::Empty)));
     assert_eq!(scenario.event_count(), 0);
     assert_eq!(scenario.stream_epoch(), Some(1));
 }
