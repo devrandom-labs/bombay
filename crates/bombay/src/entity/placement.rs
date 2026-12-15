@@ -2,9 +2,10 @@
 //! enforcing `PLACE-05` (grant-gated activation), `PLACE-06` (mid-lifetime
 //! delivery fencing), and `PLACE-10` (bounded absent-actor activation storms).
 
+use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
-use core::future::Future;
+use core::future::{Future, ready};
 use core::hash::Hash;
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
@@ -39,9 +40,14 @@ pub trait PlacementScopeResolver<Id>: Send + Sync + 'static {
 
 /// Narrow typed observer so `activation_failed` never erases non-`Inner` errors
 /// (`Uncertain`, `Storm`, `Membership`, `GrantMismatch`, a retained or unreleased grant) — `ADR 0001` Law 2.
-pub trait PlacementActivationObserver<Id, InnerError, InnerRetirementFailure, PortError, ScopeError>:
-    Send + Sync + 'static
-where
+pub trait PlacementActivationObserver<
+    Id,
+    InnerError,
+    InnerRetirementFailure,
+    PortError,
+    ScopeError,
+    RecoveryError = Infallible,
+>: Send + Sync + 'static where
     PortError: Error + Send + Sync + 'static,
 {
     /// Observe the complete activation failure before any `Inner` variant is forwarded.
@@ -54,11 +60,13 @@ where
             InnerRetirementFailure,
             PortError,
             ScopeError,
+            RecoveryError,
         >,
     );
 
     /// Observe a volatile failover the selected policy accepted (`FAIL-04`), once per accepted
-    /// attempt and before hydration; an attempt whose hydration then fails has still reported it.
+    /// attempt and before [`VolatileStateSource::rebuild`] and hydration; an attempt whose rebuild
+    /// or hydration then fails has still reported it.
     fn volatile_failover(
         &self,
         _entity_id: &EntityId<Id>,
@@ -72,9 +80,15 @@ where
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopPlacementObserver;
 
-impl<Id, InnerError, InnerRetirementFailure, PortError, ScopeError>
-    PlacementActivationObserver<Id, InnerError, InnerRetirementFailure, PortError, ScopeError>
-    for NoopPlacementObserver
+impl<Id, InnerError, InnerRetirementFailure, PortError, ScopeError, RecoveryError>
+    PlacementActivationObserver<
+        Id,
+        InnerError,
+        InnerRetirementFailure,
+        PortError,
+        ScopeError,
+        RecoveryError,
+    > for NoopPlacementObserver
 where
     PortError: Error + Send + Sync + 'static,
 {
@@ -87,6 +101,7 @@ where
             InnerRetirementFailure,
             PortError,
             ScopeError,
+            RecoveryError,
         >,
     ) {
     }
@@ -177,8 +192,13 @@ where
 /// post-hydration expiry (including typed `Inner::RetirementFailure`), volatile failover,
 /// and inner failures, with the disposition of every issued grant.
 #[must_use]
-pub enum GrantGatedActivationError<InnerError, InnerRetirementFailure, PortError, ScopeError>
-where
+pub enum GrantGatedActivationError<
+    InnerError,
+    InnerRetirementFailure,
+    PortError,
+    ScopeError,
+    RecoveryError = Infallible,
+> where
     PortError: Error + Send + Sync + 'static,
 {
     Scope(ScopeError),
@@ -235,10 +255,23 @@ where
         grant: Box<PlacementGrant>,
         error: PlacementPortError<PortError>,
     },
+    /// [`VolatileStateSource::rebuild`] failed for an accepted failover; the issued grant stays
+    /// unreleased and nothing hydrated.
+    Recovery {
+        prior: Box<PriorIdentity>,
+        grant: Box<PlacementGrant>,
+        error: RecoveryError,
+    },
 }
 
-impl<InnerError, InnerRetirementFailure, PortError, ScopeError> fmt::Debug
-    for GrantGatedActivationError<InnerError, InnerRetirementFailure, PortError, ScopeError>
+impl<InnerError, InnerRetirementFailure, PortError, ScopeError, RecoveryError> fmt::Debug
+    for GrantGatedActivationError<
+        InnerError,
+        InnerRetirementFailure,
+        PortError,
+        ScopeError,
+        RecoveryError,
+    >
 where
     PortError: Error + Send + Sync + 'static,
 {
@@ -322,12 +355,24 @@ where
                 .field("grant", grant)
                 .field("error", error)
                 .finish(),
+            Self::Recovery { prior, grant, .. } => formatter
+                .debug_struct("Recovery")
+                .field("prior", prior)
+                .field("grant", grant)
+                .field("error_type", &core::any::type_name::<RecoveryError>())
+                .finish(),
         }
     }
 }
 
-impl<InnerError, InnerRetirementFailure, PortError, ScopeError> fmt::Display
-    for GrantGatedActivationError<InnerError, InnerRetirementFailure, PortError, ScopeError>
+impl<InnerError, InnerRetirementFailure, PortError, ScopeError, RecoveryError> fmt::Display
+    for GrantGatedActivationError<
+        InnerError,
+        InnerRetirementFailure,
+        PortError,
+        ScopeError,
+        RecoveryError,
+    >
 where
     PortError: Error + Send + Sync + 'static,
 {
@@ -397,6 +442,8 @@ where
                 formatter,
                 "volatile failover read failed ({error}); the issued grant is retained"
             ),
+            Self::Recovery { .. } => formatter
+                .write_str("volatile state recovery source failed; the issued grant is retained"),
         }
     }
 }
@@ -510,15 +557,59 @@ where
 /// is unavailable until that grant's `expires_at`, and the next attempt asks the policy again.
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VolatileFailover {
-    selection: FailoverSelection,
+pub struct VolatileFailover<Source = Infallible> {
+    selection: FailoverSelection<Source>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FailoverSelection {
+enum FailoverSelection<Source> {
     Unselected,
     Reinitialize,
     Unrecoverable,
+    Recover(Source),
+}
+
+/// Application source that rebuilds a volatile entity's state after its prior incarnation was
+/// abandoned (`FAIL-04` application recovery), selected with [`VolatileFailover::recover_from`].
+pub trait VolatileStateSource<Id>: Send + Sync + 'static {
+    type Error: Error + Send + Sync + 'static;
+
+    /// Rebuild `entity_id`'s state before hydration.
+    ///
+    /// Runs on every failover activation attempt the policy accepts, after
+    /// [`PlacementActivationObserver::volatile_failover`] and before hydration. A failed attempt
+    /// keeps the grant unreleased, so the next attempt runs again with a possibly newer `loss`;
+    /// implementations must therefore be idempotent per `entity_id`.
+    ///
+    /// # Errors
+    /// Returns the source's typed error; activation then fails with
+    /// [`GrantGatedActivationError::Recovery`] and nothing hydrates.
+    fn rebuild(
+        &self,
+        entity_id: &EntityId<Id>,
+        loss: &VolatileLoss,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+impl<Id> VolatileStateSource<Id> for Infallible {
+    type Error = Self;
+
+    fn rebuild(
+        &self,
+        _entity_id: &EntityId<Id>,
+        _loss: &VolatileLoss,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(Err(*self))
+    }
+}
+
+impl<Source> VolatileFailover<Source> {
+    /// Rebuild the replacement through `source` once the domain accepts the loss evidence.
+    pub const fn recover_from(source: Source) -> Self {
+        Self {
+            selection: FailoverSelection::Recover(source),
+        }
+    }
 }
 
 impl VolatileFailover {
@@ -569,6 +660,7 @@ pub struct GrantGatedEntityRuntime<
     Resolver,
     Clock,
     Observer = NoopPlacementObserver,
+    Source = Infallible,
 > {
     inner: Inner,
     authority: Authority,
@@ -577,7 +669,7 @@ pub struct GrantGatedEntityRuntime<
     clock: Clock,
     storm: SharedStormLimiter,
     observer: Observer,
-    failover: VolatileFailover,
+    failover: VolatileFailover<Source>,
     promoted: Mutex<BTreeMap<PlacementScope, PromotedActivation<Id>>>,
 }
 
@@ -645,8 +737,8 @@ impl<Id, Inner, Authority, Resolver, Clock>
     }
 }
 
-impl<Id, Inner, Authority, Resolver, Clock, Observer>
-    GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer>
+impl<Id, Inner, Authority, Resolver, Clock, Observer, Source>
+    GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer, Source>
 {
     /// Override the bounded absent-actor storm limiter (`PLACE-10`).
     #[must_use]
@@ -660,7 +752,7 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
     pub fn with_observer<NextObserver>(
         self,
         observer: NextObserver,
-    ) -> GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, NextObserver> {
+    ) -> GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, NextObserver, Source> {
         GrantGatedEntityRuntime {
             inner: self.inner,
             authority: self.authority,
@@ -676,9 +768,21 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
 
     /// Select how a volatile failover is handled (`FAIL-04`); unselected refuses every failover.
     #[must_use]
-    pub fn with_volatile_failover(mut self, failover: VolatileFailover) -> Self {
-        self.failover = failover;
-        self
+    pub fn with_volatile_failover<NextSource>(
+        self,
+        failover: VolatileFailover<NextSource>,
+    ) -> GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer, NextSource> {
+        GrantGatedEntityRuntime {
+            inner: self.inner,
+            authority: self.authority,
+            resolver: self.resolver,
+            active_grants: self.active_grants,
+            clock: self.clock,
+            storm: self.storm,
+            observer: self.observer,
+            failover,
+            promoted: self.promoted,
+        }
     }
 
     /// Borrow the local [`ActiveGrantTable`] consulted on activation, delivery, and retirement.
@@ -749,12 +853,18 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
     }
 
     /// Read the row before `acquire` for a volatile family; `None` for a durable one.
-    async fn classify_prior<InnerError, InnerRetirementFailure, ScopeError>(
+    async fn classify_prior<InnerError, InnerRetirementFailure, ScopeError, RecoveryError>(
         &self,
         acquisition: &GrantAcquisition,
     ) -> Result<
         Option<VolatilePrior>,
-        GrantGatedActivationError<InnerError, InnerRetirementFailure, Authority::Error, ScopeError>,
+        GrantGatedActivationError<
+            InnerError,
+            InnerRetirementFailure,
+            Authority::Error,
+            ScopeError,
+            RecoveryError,
+        >,
     >
     where
         Authority: PlacementAuthorityPort,
@@ -779,19 +889,26 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
         Ok(Some(prior))
     }
 
-    fn selected_policy<InnerError, InnerRetirementFailure, PortError, ScopeError>(
+    fn selected_policy<InnerError, InnerRetirementFailure, PortError, ScopeError, RecoveryError>(
         &self,
         prior: &PriorIdentity,
         grant: Option<&PlacementGrant>,
     ) -> Result<
         VolatileLossPolicy,
-        GrantGatedActivationError<InnerError, InnerRetirementFailure, PortError, ScopeError>,
+        GrantGatedActivationError<
+            InnerError,
+            InnerRetirementFailure,
+            PortError,
+            ScopeError,
+            RecoveryError,
+        >,
     >
     where
         PortError: Error + Send + Sync + 'static,
     {
         match self.failover.selection {
             FailoverSelection::Reinitialize => Ok(VolatileLossPolicy::Reinitialize),
+            FailoverSelection::Recover(_) => Ok(VolatileLossPolicy::ApplicationRecovery),
             FailoverSelection::Unselected => {
                 Err(GrantGatedActivationError::VolatileFailoverUnselected {
                     prior: Box::new(prior.clone()),
@@ -805,7 +922,8 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
         }
     }
 
-    /// Decide a bound failover under the selected policy; the issued grant is never released.
+    /// Decide a bound failover under the selected policy and rebuild through an application
+    /// source; the issued grant is never released.
     async fn authorize_failover<InnerError, InnerRetirementFailure, ScopeError>(
         &self,
         entity_id: &EntityId<Id>,
@@ -814,16 +932,25 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
         grant: PlacementGrant,
     ) -> Result<
         PlacementGrant,
-        GrantGatedActivationError<InnerError, InnerRetirementFailure, Authority::Error, ScopeError>,
+        GrantGatedActivationError<
+            InnerError,
+            InnerRetirementFailure,
+            Authority::Error,
+            ScopeError,
+            Source::Error,
+        >,
     >
     where
         Authority: PlacementAuthorityPort,
+        Clock: AuthorityClock,
+        Source: VolatileStateSource<Id>,
         Observer: PlacementActivationObserver<
                 Id,
                 InnerError,
                 InnerRetirementFailure,
                 Authority::Error,
                 ScopeError,
+                Source::Error,
             >,
     {
         let policy = self.selected_policy(&prior, Some(&grant))?;
@@ -837,11 +964,8 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
                 });
             }
         };
-        let decision = policy
-            .decide_prior(&prior, grant.claim(), &read.view())
-            .map(|recovery| recovery.prior());
-        let state = match decision {
-            Ok(state) => state,
+        let recovery = match policy.decide_prior(&prior, grant.claim(), &read.view()) {
+            Ok(recovery) => recovery,
             Err(refusal) => {
                 return Err(GrantGatedActivationError::VolatileRefused {
                     refusal,
@@ -850,17 +974,43 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
                 });
             }
         };
+        let accepted = recovery.policy();
         let loss = VolatileLoss {
             prior,
-            replacement: grant.claim().clone(),
-            state,
+            replacement: recovery.replacement().clone(),
+            state: recovery.prior(),
         };
         self.observer
             .volatile_failover(entity_id, activation_id, &loss);
+        if accepted == VolatileLossPolicy::ApplicationRecovery
+            && let FailoverSelection::Recover(source) = &self.failover.selection
+        {
+            if let Err(error) = source.rebuild(entity_id, &loss).await {
+                return Err(GrantGatedActivationError::Recovery {
+                    prior: Box::new(loss.prior),
+                    grant: Box::new(grant),
+                    error,
+                });
+            }
+            // `rebuild` is an unbounded application await; never hydrate under a lapsed grant.
+            let observed_now = self.clock.now();
+            if observed_now >= grant.expires_at() {
+                return Err(GrantGatedActivationError::GrantExpiredDuringActivation {
+                    grant: Box::new(grant),
+                    observed_now,
+                    retirement_failure: None,
+                });
+            }
+        }
         Ok(grant)
     }
 
-    async fn validate_acquired_grant<InnerError, InnerRetirementFailure, ScopeError>(
+    async fn validate_acquired_grant<
+        InnerError,
+        InnerRetirementFailure,
+        ScopeError,
+        RecoveryError,
+    >(
         &self,
         expected_scope: PlacementScope,
         expected_holder: Holder,
@@ -868,7 +1018,13 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
         acquired: &AcquiredPrior,
     ) -> Result<
         PlacementGrant,
-        GrantGatedActivationError<InnerError, InnerRetirementFailure, Authority::Error, ScopeError>,
+        GrantGatedActivationError<
+            InnerError,
+            InnerRetirementFailure,
+            Authority::Error,
+            ScopeError,
+            RecoveryError,
+        >,
     >
     where
         Authority: PlacementAuthorityPort,
@@ -898,7 +1054,7 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
         Ok(grant)
     }
 
-    async fn hydrate<Command, ScopeError>(
+    async fn hydrate<Command, ScopeError, RecoveryError>(
         &self,
         record: PromotedActivation<Id>,
         grant: PlacementGrant,
@@ -911,6 +1067,7 @@ impl<Id, Inner, Authority, Resolver, Clock, Observer>
             Inner::RetirementFailure,
             Authority::Error,
             ScopeError,
+            RecoveryError,
         >,
     >
     where
@@ -1011,8 +1168,9 @@ fn forced_retirement_mode() -> RetirementMode {
     })
 }
 
-impl<Id, Command, Inner, Authority, Resolver, Clock, Observer> LocalEntityRuntime<Id, Command>
-    for GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer>
+impl<Id, Command, Inner, Authority, Resolver, Clock, Observer, Source>
+    LocalEntityRuntime<Id, Command>
+    for GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer, Source>
 where
     Id: Clone + Send + Sync + 'static,
     Command: Send + 'static,
@@ -1026,7 +1184,9 @@ where
             Inner::RetirementFailure,
             Authority::Error,
             Resolver::Error,
+            Source::Error,
         >,
+    Source: VolatileStateSource<Id>,
 {
     type Origin = Inner::Origin;
     type Endpoint = GrantGatedEndpoint<Inner::Endpoint>;
@@ -1036,6 +1196,7 @@ where
         Inner::RetirementFailure,
         Authority::Error,
         Resolver::Error,
+        Source::Error,
     >;
     type Task = Inner::Task;
     type TaskFailure = Inner::TaskFailure;
@@ -1193,11 +1354,11 @@ where
     }
 }
 
-impl<Id, Command, Inner, Authority, Resolver, Clock, Observer>
+impl<Id, Command, Inner, Authority, Resolver, Clock, Observer, Source>
     EntityRuntime<
         Id,
         Command,
-        GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer>,
+        GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer, Source>,
     >
 where
     Id: Clone + Eq + Hash + Send + Sync + 'static,
@@ -1212,7 +1373,9 @@ where
             Inner::RetirementFailure,
             Authority::Error,
             Resolver::Error,
+            Source::Error,
         >,
+    Source: VolatileStateSource<Id>,
 {
     /// Scopes with a promoted local activation, as a bounded snapshot for a driver tick.
     #[must_use]

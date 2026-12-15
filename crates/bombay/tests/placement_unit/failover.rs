@@ -1,16 +1,19 @@
-//! `FAIL-04a` volatile failover witnesses (#485 Step 3): the selected policy decides every
-//! failover, and the failover path never releases its issued grant.
+//! `FAIL-04` volatile failover witnesses (#485 Steps 3 and 4): the selected policy decides every
+//! failover, an application recovery source rebuilds an accepted one before hydration, and the
+//! failover path never releases its issued grant.
 
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt::Debug;
+use core::future::{Future, ready};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bombay::entity::{
-    ActivationId, EntityId, GrantDisposition, GrantGatedActivationError, GrantGatedEntityRuntime,
-    LocalEntityRuntime, PlacementActivationObserver, PlacementScopeResolver, VolatileFailover,
+    ActivationId, DirectoryConfig, EntityId, EntityRuntime, GrantDisposition,
+    GrantGatedActivationError, GrantGatedEntityRuntime, LocalEntityRuntime, OwnershipEnforcement,
+    PlacementActivationObserver, PlacementScopeResolver, VolatileFailover, VolatileStateSource,
 };
 use bombay::ports::placement::{
     ActiveGrantError, ActiveGrantTable, AuthorityTime, DeploymentId, Durability, FenceRefusal,
@@ -36,6 +39,22 @@ type FailoverError =
     GrantGatedActivationError<SyntheticError, SyntheticError, SyntheticError, Infallible>;
 type FailoverRuntime<Inner> =
     GrantGatedEntityRuntime<String, Inner, ProbeAuthority, ModeResolver, StepClock, LossRecorder>;
+type RecoveryFailure = GrantGatedActivationError<
+    SyntheticError,
+    SyntheticError,
+    SyntheticError,
+    Infallible,
+    SyntheticError,
+>;
+type RecoveringRuntime<Inner> = GrantGatedEntityRuntime<
+    String,
+    Inner,
+    ProbeAuthority,
+    ModeResolver,
+    StepClock,
+    LossRecorder,
+    ScriptedSource,
+>;
 
 fn lift(error: PlacementPortError<Infallible>) -> PlacementPortError<SyntheticError> {
     match error {
@@ -241,9 +260,15 @@ struct LossRecorder {
     losses: Arc<Mutex<Vec<ReportedLoss>>>,
 }
 
-impl<PortError>
-    PlacementActivationObserver<String, SyntheticError, SyntheticError, PortError, Infallible>
-    for LossRecorder
+impl<PortError, RecoveryError>
+    PlacementActivationObserver<
+        String,
+        SyntheticError,
+        SyntheticError,
+        PortError,
+        Infallible,
+        RecoveryError,
+    > for LossRecorder
 where
     PortError: Error + Send + Sync + 'static,
 {
@@ -251,7 +276,13 @@ where
         &self,
         _entity_id: &EntityId<String>,
         _activation_id: ActivationId,
-        _error: &GrantGatedActivationError<SyntheticError, SyntheticError, PortError, Infallible>,
+        _error: &GrantGatedActivationError<
+            SyntheticError,
+            SyntheticError,
+            PortError,
+            Infallible,
+            RecoveryError,
+        >,
     ) {
     }
 
@@ -364,7 +395,24 @@ impl FailoverFixture {
         inner: Inner,
         selection: Option<VolatileFailover>,
     ) -> FailoverRuntime<Inner> {
-        let runtime = GrantGatedEntityRuntime::new(
+        let runtime = self.unselected_runtime(inner);
+        match selection {
+            Some(failover) => runtime.with_volatile_failover(failover),
+            None => runtime,
+        }
+    }
+
+    fn recovering_runtime<Inner>(
+        &self,
+        inner: Inner,
+        source: ScriptedSource,
+    ) -> RecoveringRuntime<Inner> {
+        self.unselected_runtime(inner)
+            .with_volatile_failover(VolatileFailover::recover_from(source))
+    }
+
+    fn unselected_runtime<Inner>(&self, inner: Inner) -> FailoverRuntime<Inner> {
+        GrantGatedEntityRuntime::new(
             inner,
             self.probe.clone(),
             ModeResolver {
@@ -377,11 +425,7 @@ impl FailoverFixture {
             self.clock.clone(),
         )
         .with_storm_limiter(self.storm.clone())
-        .with_observer(self.recorder.clone());
-        match selection {
-            Some(failover) => runtime.with_volatile_failover(failover),
-            None => runtime,
-        }
+        .with_observer(self.recorder.clone())
     }
 
     fn advance(&self, now: u64) {
@@ -1198,4 +1242,270 @@ async fn failed_first_read_commits_the_storm_reservation_as_refused() {
     assert_eq!(inner.activations.load(Ordering::Acquire), 0);
     assert_eq!(fx.ownership().await, Ownership::Unassigned);
     fx.assert_refusal_committed(1);
+}
+
+// -----------------------------------------------------------------------------
+// `FAIL-04b`: an application recovery source rebuilds an accepted failover (#485 Step 4).
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RebuildOutcome {
+    Rebuilt,
+    Failed,
+}
+
+/// One `rebuild` call, with the losses already reported and the hydrations already run.
+#[derive(Debug, Eq, PartialEq)]
+struct RebuildCall {
+    entity: String,
+    loss: VolatileLoss,
+    reported_losses: usize,
+    hydrations: usize,
+}
+
+/// Recovery source that records every call and returns the scripted outcome.
+#[derive(Clone)]
+struct ScriptedSource {
+    outcome: Arc<Mutex<RebuildOutcome>>,
+    calls: Arc<Mutex<Vec<RebuildCall>>>,
+    recorder: LossRecorder,
+    hydrations: Arc<AtomicUsize>,
+    clock: StepClock,
+    advance_to: Arc<Mutex<Option<u64>>>,
+}
+
+impl ScriptedSource {
+    /// The next `rebuild` advances the runtime clock to `now`, as a slow rebuild would.
+    fn advance_on_rebuild(&self, now: u64) {
+        *self.advance_to.lock() = Some(now);
+    }
+
+    fn set_outcome(&self, outcome: RebuildOutcome) {
+        *self.outcome.lock() = outcome;
+    }
+
+    fn calls(&self) -> Vec<RebuildCall> {
+        core::mem::take(&mut *self.calls.lock())
+    }
+}
+
+impl VolatileStateSource<String> for ScriptedSource {
+    type Error = SyntheticError;
+
+    fn rebuild(
+        &self,
+        entity_id: &EntityId<String>,
+        loss: &VolatileLoss,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        let reported_losses = self.recorder.losses.lock().len();
+        self.calls.lock().push(RebuildCall {
+            entity: entity_id.get().clone(),
+            loss: loss.clone(),
+            reported_losses,
+            hydrations: self.hydrations.load(Ordering::Acquire),
+        });
+        let advance_to = self.advance_to.lock().take();
+        if let Some(now) = advance_to {
+            self.clock.set(now);
+        }
+        let outcome = *self.outcome.lock();
+        ready(match outcome {
+            RebuildOutcome::Rebuilt => Ok(()),
+            RebuildOutcome::Failed => Err(SyntheticError),
+        })
+    }
+}
+
+impl FailoverFixture {
+    fn source(&self, inner: &ScriptedInnerRuntime, outcome: RebuildOutcome) -> ScriptedSource {
+        ScriptedSource {
+            outcome: Arc::new(Mutex::new(outcome)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            recorder: self.recorder.clone(),
+            hydrations: Arc::clone(&inner.activations),
+            clock: self.clock.clone(),
+            advance_to: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+fn rebuild_call(loss: VolatileLoss) -> RebuildCall {
+    RebuildCall {
+        entity: String::from(ENTITY),
+        loss,
+        reported_losses: 1,
+        hydrations: 0,
+    }
+}
+
+#[tokio::test]
+async fn failed_rebuild_keeps_the_grant_and_the_retry_after_its_lapse_rebuilds_at_the_next_epoch() {
+    let fx = failover_fixture("recovery-retry");
+    let prior = crashed_prior(&fx).await;
+    let inner = scripted_inner(&fx.clock, InnerBehavior::Succeed);
+    let source = fx.source(&inner, RebuildOutcome::Failed);
+    let runtime = fx.recovering_runtime(inner.clone(), source.clone());
+
+    let refusal = refused(runtime.activate(entity(), activation(1)).await);
+    let first = fx.grant(2, 22);
+    let RecoveryFailure::Recovery {
+        prior: recovered_prior,
+        grant,
+        error: SyntheticError,
+    } = refusal
+    else {
+        panic!("a failed rebuild must keep the grant, got {refusal:?}");
+    };
+    assert_eq!(*recovered_prior, PriorIdentity::Known(prior.clone()));
+    assert_eq!(*grant, first);
+    let first_loss = accepted_loss(&fx, prior);
+    assert_eq!(source.calls(), vec![rebuild_call(first_loss.loss.clone())]);
+    assert_eq!(fx.losses(), vec![first_loss]);
+    assert_eq!(inner.activations.load(Ordering::Acquire), 0);
+    assert_eq!(fx.probe.acquires(), 1);
+    assert_eq!(fx.probe.releases(), 0);
+    assert_eq!(fx.ownership().await, held_by(&fx.local, 2, 22));
+    fx.assert_refusal_committed(12);
+
+    fx.advance(21);
+    let occupied = refused(runtime.activate(entity(), activation(2)).await);
+    assert!(
+        matches!(
+            occupied,
+            RecoveryFailure::Prior(PriorRefusal::Occupied { ref lease, expires_at })
+                if **lease == *first.claim() && expires_at == AuthorityTime(22)
+        ),
+        "the retained grant blocks the scope until it expires, got {occupied:?}"
+    );
+    assert_eq!(fx.probe.acquires(), 1);
+    assert_eq!(source.calls(), Vec::new());
+
+    source.set_outcome(RebuildOutcome::Rebuilt);
+    fx.advance(22);
+    let activated = hydrated(runtime.activate(entity(), activation(3)).await);
+    assert_eq!(activated.lease.grant(), &fx.grant(3, 32));
+    let retry_loss = VolatileLoss {
+        prior: PriorIdentity::Known(first.claim().clone()),
+        replacement: fx.claim(&fx.local, 3),
+        state: VolatileState::Abandoned,
+    };
+    assert_eq!(source.calls(), vec![rebuild_call(retry_loss.clone())]);
+    assert_eq!(
+        fx.losses(),
+        vec![ReportedLoss {
+            activation: activation(3),
+            loss: retry_loss,
+        }]
+    );
+    assert_eq!(inner.activations.load(Ordering::Acquire), 1);
+    assert_eq!(fx.probe.acquires(), 2);
+    assert_eq!(fx.probe.releases(), 0);
+    assert_eq!(fx.ownership().await, held_by(&fx.local, 3, 32));
+    fx.assert_acquired_committed();
+}
+
+#[tokio::test]
+async fn proven_fresh_activation_hydrates_without_a_rebuild() {
+    let fx = failover_fixture("recovery-fresh");
+    let inner = scripted_inner(&fx.clock, InnerBehavior::Succeed);
+    let source = fx.source(&inner, RebuildOutcome::Failed);
+    let runtime = fx.recovering_runtime(inner.clone(), source.clone());
+
+    let activated = hydrated(runtime.activate(entity(), activation(1)).await);
+    assert_eq!(activated.lease.grant(), &fx.grant(1, 11));
+    assert_eq!(source.calls(), Vec::new());
+    assert_eq!(fx.losses(), Vec::new());
+    assert_eq!(inner.activations.load(Ordering::Acquire), 1);
+    fx.assert_acquired_committed();
+}
+
+#[tokio::test]
+async fn refused_failover_never_rebuilds() {
+    let fx = failover_fixture("recovery-refused");
+    let prior = crashed_prior(&fx).await;
+    let inner = scripted_inner(&fx.clock, InnerBehavior::Succeed);
+    let source = fx.source(&inner, RebuildOutcome::Rebuilt);
+    let runtime = fx.recovering_runtime(inner.clone(), source.clone());
+    fx.probe.script_observe(2, ObserveScript::AdvanceTo(22));
+
+    let refusal = refused(runtime.activate(entity(), activation(1)).await);
+    let RecoveryFailure::VolatileRefused {
+        refusal: decided,
+        prior: refused_prior,
+        grant,
+    } = refusal
+    else {
+        panic!("a replacement expired at the second read must be refused, got {refusal:?}");
+    };
+    assert_eq!(decided, VolatileRefusal::ReplacementEpoch);
+    assert_eq!(*refused_prior, PriorIdentity::Known(prior));
+    assert_eq!(*grant, fx.grant(2, 22));
+    assert_eq!(source.calls(), Vec::new());
+    assert_eq!(fx.losses(), Vec::new());
+    assert_eq!(inner.activations.load(Ordering::Acquire), 0);
+    assert_eq!(fx.probe.releases(), 0);
+    fx.assert_refusal_committed(12);
+}
+
+#[tokio::test]
+async fn recovering_runtime_keeps_its_ownership_driver() {
+    let fx = failover_fixture("recovery-driver");
+    let prior = crashed_prior(&fx).await;
+    let inner = scripted_inner(&fx.clock, InnerBehavior::Succeed);
+    let source = fx.source(&inner, RebuildOutcome::Rebuilt);
+    let entities = EntityRuntime::new(
+        DirectoryConfig::default(),
+        fx.recovering_runtime(inner.clone(), source.clone()),
+    );
+
+    entities
+        .admit((), entity(), String::from("c0"))
+        .await
+        .expect("admit");
+    let loss = accepted_loss(&fx, prior);
+    assert_eq!(source.calls(), vec![rebuild_call(loss.loss.clone())]);
+    assert_eq!(fx.losses(), vec![loss]);
+    assert_eq!(entities.held_scopes(), vec![fx.scope.clone()]);
+
+    fx.advance(20);
+    let renewed = entities.renew_ownership(&fx.scope).await.expect("renew");
+    assert_eq!(renewed.claim(), &fx.claim(&fx.local, 2));
+    assert_eq!(renewed.expires_at(), AuthorityTime(30));
+    let enforcement = entities
+        .enforce_ownership(&fx.scope)
+        .await
+        .expect("observe");
+    let OwnershipEnforcement::Live { admission, .. } = enforcement else {
+        panic!("a renewed claim stays live, got {enforcement:?}");
+    };
+    assert_eq!(admission, Ok(renewed));
+}
+
+#[tokio::test]
+async fn rebuild_that_outlives_the_grant_never_hydrates() {
+    let fx = failover_fixture("recovery-outlived");
+    let prior = crashed_prior(&fx).await;
+    let inner = scripted_inner(&fx.clock, InnerBehavior::Succeed);
+    let source = fx.source(&inner, RebuildOutcome::Rebuilt);
+    source.advance_on_rebuild(22);
+    let runtime = fx.recovering_runtime(inner.clone(), source.clone());
+
+    let refusal = refused(runtime.activate(entity(), activation(1)).await);
+    let RecoveryFailure::GrantExpiredDuringActivation {
+        grant,
+        observed_now,
+        retirement_failure: None,
+    } = refusal
+    else {
+        panic!("a rebuild that outlives the grant must not hydrate, got {refusal:?}");
+    };
+    assert_eq!(*grant, fx.grant(2, 22));
+    assert_eq!(observed_now, AuthorityTime(22));
+    assert_eq!(
+        source.calls(),
+        vec![rebuild_call(accepted_loss(&fx, prior).loss)]
+    );
+    assert_eq!(inner.activations.load(Ordering::Acquire), 0);
+    assert_eq!(fx.probe.releases(), 0);
+    fx.assert_refusal_committed(22);
 }
