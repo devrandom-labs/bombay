@@ -6,6 +6,7 @@ use crate::domain::auth::{AuthorityTime, DeploymentId};
 
 use super::{
     AuthorityView, FenceRefusal, Holder, Lease, Ownership, OwnershipEpoch, PlacementClaim,
+    PlacementScope,
 };
 
 pub(super) mod migration;
@@ -371,7 +372,7 @@ pub(crate) enum SourceGate<'source> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum VolatileState {
+pub enum VolatileState {
     Abandoned,
     Lost,
 }
@@ -405,8 +406,8 @@ pub(crate) struct VolatileRecovery<'claim> {
 }
 
 #[must_use]
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum VolatileRefusal {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VolatileRefusal {
     WrongScope,
     SameHolder,
     AuthorityConflict,
@@ -416,7 +417,184 @@ pub(crate) enum VolatileRefusal {
     WrongLossEvidence,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AcquireIntent<'input> {
+    Acquire,
+    Supersede(&'input PlacementClaim),
+}
+
+/// What the pre-acquire read says about the prior incarnation (`FAIL-04`).
+#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum VolatilePrior {
+    /// No incarnation can still hold state: the row is `Unassigned` or `Vacant` (released).
+    Fresh { last_issued: Option<OwnershipEpoch> },
+    /// A lease on the row, held by any holder including this host, has expired, or is being
+    /// superseded by an exact `Supersede`.
+    Failover { prior: PlacementClaim },
+}
+
+/// The prior incarnation as bound to the issued grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PriorIdentity {
+    Known(PlacementClaim),
+    /// The issued epoch skipped the predicted successor, so an unknown holder intervened.
+    Unidentified {
+        expected: Option<OwnershipEpoch>,
+        granted: OwnershipEpoch,
+    },
+}
+
+#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BoundPrior {
+    Fresh,
+    Failover(PriorIdentity),
+}
+
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub enum PriorRefusal {
+    Unavailable,
+    WrongScope,
+    /// A live lease, held by any holder including this host. No `acquire` is attempted, so a
+    /// release inside the observe-to-acquire window can never be bound as a failover; the next
+    /// attempt reads `Vacant` or a lapse.
+    Occupied {
+        lease: Box<PlacementClaim>,
+        expires_at: AuthorityTime,
+    },
+}
+
+impl VolatilePrior {
+    /// Classify the row read before `acquire`; a live lease is refused before any epoch is spent.
+    pub(crate) fn classify(
+        authority: &AuthorityView<'_>,
+        scope: &PlacementScope,
+        intent: AcquireIntent<'_>,
+    ) -> Result<Self, PriorRefusal> {
+        let AuthorityView::Current {
+            scope: row_scope,
+            ownership,
+            now,
+        } = *authority
+        else {
+            return Err(PriorRefusal::Unavailable);
+        };
+        if row_scope != scope
+            || matches!(intent, AcquireIntent::Supersede(expected) if &expected.scope != scope)
+        {
+            return Err(PriorRefusal::WrongScope);
+        }
+        let lease = match ownership {
+            Ownership::Unassigned => return Ok(Self::Fresh { last_issued: None }),
+            Ownership::Vacant(epoch) => {
+                return Ok(Self::Fresh {
+                    last_issued: Some(*epoch),
+                });
+            }
+            Ownership::Held(lease) => lease,
+        };
+        let prior = PlacementClaim {
+            scope: scope.clone(),
+            holder: lease.holder().clone(),
+            epoch: lease.epoch(),
+        };
+        match intent {
+            AcquireIntent::Supersede(expected) if expected == &prior => {
+                Ok(Self::Failover { prior })
+            }
+            AcquireIntent::Acquire | AcquireIntent::Supersede(_)
+                if lease.check_expiry(now).is_err() =>
+            {
+                Ok(Self::Failover { prior })
+            }
+            AcquireIntent::Acquire | AcquireIntent::Supersede(_) => Err(PriorRefusal::Occupied {
+                lease: Box::new(prior),
+                expires_at: lease.expires_at(),
+            }),
+        }
+    }
+
+    /// Bind to the grant actually issued, which is `last_issued.checked_next()` or `1`.
+    pub(crate) fn bind(self, replacement: &PlacementClaim) -> BoundPrior {
+        let granted = replacement.epoch;
+        match self {
+            Self::Fresh { last_issued } => {
+                let expected = last_issued
+                    .map_or(Some(OwnershipEpoch::new(NonZeroU64::MIN)), |last| {
+                        last.checked_next()
+                    });
+                if expected == Some(granted) {
+                    BoundPrior::Fresh
+                } else {
+                    BoundPrior::Failover(PriorIdentity::Unidentified { expected, granted })
+                }
+            }
+            Self::Failover { prior } => {
+                let expected = prior.epoch.checked_next();
+                BoundPrior::Failover(if expected == Some(granted) {
+                    PriorIdentity::Known(prior)
+                } else {
+                    PriorIdentity::Unidentified { expected, granted }
+                })
+            }
+        }
+    }
+}
+
 impl VolatileLossPolicy {
+    /// One decision for every bound prior; the replacement's holder is the local host.
+    ///
+    /// A same-holder `Known` prior is this host's own lapsed lease, which no live incarnation of
+    /// this process holds, so it is the one deliberate exception to `recover`'s `SameHolder`
+    /// refusal. Every accepted prior is `Abandoned`.
+    pub(crate) fn decide_prior<'claim>(
+        self,
+        prior: &PriorIdentity,
+        replacement: &'claim PlacementClaim,
+        authority: &AuthorityView<'_>,
+    ) -> Result<VolatileRecovery<'claim>, VolatileRefusal> {
+        match prior {
+            PriorIdentity::Known(prior) if prior.holder != replacement.holder => {
+                return self
+                    .decide(
+                        PeerHealth::new(prior.clone()),
+                        replacement,
+                        authority,
+                        VolatileLossEvidence::Unproven,
+                    )
+                    .result;
+            }
+            PriorIdentity::Known(prior) => {
+                if prior.scope != replacement.scope {
+                    return Err(VolatileRefusal::WrongScope);
+                }
+                authority
+                    .check(replacement)
+                    .map_err(VolatileRefusal::ReplacementFence)?;
+                if replacement.epoch <= prior.epoch {
+                    return Err(VolatileRefusal::ReplacementEpoch);
+                }
+            }
+            PriorIdentity::Unidentified { expected, granted } => {
+                if replacement.epoch != *granted
+                    || !expected.is_some_and(|predicted| *granted > predicted)
+                {
+                    return Err(VolatileRefusal::ReplacementEpoch);
+                }
+                authority
+                    .check(replacement)
+                    .map_err(VolatileRefusal::ReplacementFence)?;
+            }
+        }
+        Ok(VolatileRecovery {
+            replacement,
+            policy: self,
+            prior: VolatileState::Abandoned,
+        })
+    }
+
     pub(crate) fn decide<'claim>(
         self,
         mut prior: PeerHealth,

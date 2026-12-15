@@ -18,11 +18,13 @@ pub use crate::domain::auth::{
     AuthorityTime, DeploymentId, DiscoveryEpoch, NodeAid, ProtocolName, RuntimeSessionId,
     ScopedActorId, TenantId,
 };
+pub use crate::domain::durable::StreamVersion;
 pub use crate::domain::placement::{
     AdmissionRefusal, Affinity, AuthorityView, Candidate, Durability, EligibilityRefusal,
     FamilyPolicy, FenceRefusal, Holder, Lease, MigrationId, Ownership, OwnershipEpoch,
     PlacementClaim, PlacementGrant, PlacementMode, PlacementPolicy, PlacementRefusal,
-    PlacementScope, ReplicationMode, Resources,
+    PlacementScope, PriorIdentity, PriorRefusal, ReplicationMode, Resources, RestoreRefusal,
+    VolatileRefusal, VolatileState,
 };
 
 pub use active::{

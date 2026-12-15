@@ -11,6 +11,8 @@ use crate::placement::{
 
 use super::{actor, epoch, holder, positive, scope, view};
 
+mod prior;
+
 const VOLATILE_POLICIES: [VolatileLossPolicy; 3] = [
     VolatileLossPolicy::Reinitialize,
     VolatileLossPolicy::ApplicationRecovery,

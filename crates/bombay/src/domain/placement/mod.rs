@@ -20,17 +20,19 @@ pub(crate) use failover::migration::{
     MigrationImage, MigrationRecovery, MigrationStartRefusal, QuiescedMigration, Quiescence,
     QuiescenceProgress, QuiescenceRefusal,
 };
+pub use failover::restore::RestoreRefusal;
 pub(crate) use failover::restore::{
     CredentialHead, CredentialScope, ExternalHistory, RestoreCredential, RestoreHead,
-    RestoreRefusal, RestoreRequest, RestoreScope, RestoreSnapshot, RestoreStream, SnapshotId,
-    SnapshotRestoreFence,
+    RestoreRequest, RestoreScope, RestoreSnapshot, RestoreStream, SnapshotId, SnapshotRestoreFence,
 };
-pub use failover::{AdmissionRefusal, MigrationId};
 pub(crate) use failover::{
-    LeaseLossRestriction, MigrationAttempt, OwnershipLoss, PeerContact, PeerFollowUp, PeerHealth,
-    PeerHealthState, PeerObservation, PeerObservationResult, PeerOwnershipObservation, PeerReport,
-    PeerReportRefusal, RetirementEvidence, SourceGate, VolatileDecision, VolatileLossEvidence,
-    VolatileLossPolicy, VolatileRecovery, VolatileRefusal, VolatileState,
+    AcquireIntent, BoundPrior, LeaseLossRestriction, MigrationAttempt, OwnershipLoss, PeerContact,
+    PeerFollowUp, PeerHealth, PeerHealthState, PeerObservation, PeerObservationResult,
+    PeerOwnershipObservation, PeerReport, PeerReportRefusal, RetirementEvidence, SourceGate,
+    VolatileDecision, VolatileLossEvidence, VolatileLossPolicy, VolatilePrior, VolatileRecovery,
+};
+pub use failover::{
+    AdmissionRefusal, MigrationId, PriorIdentity, PriorRefusal, VolatileRefusal, VolatileState,
 };
 pub use grant::{
     AuthorityView, FenceRefusal, Holder, Lease, Ownership, PlacementClaim, PlacementGrant,
