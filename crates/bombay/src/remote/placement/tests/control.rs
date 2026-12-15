@@ -900,3 +900,50 @@ async fn an_unreleased_abandoned_claim_is_retained_with_the_startup_failure() {
         PlacementPortError::Unavailable(ScriptedFault)
     ));
 }
+
+#[tokio::test]
+async fn abandoning_two_scopes_closes_both_and_retains_every_unreleased_claim() {
+    let authority = ScriptedAuthority::new(AcquireScript::Grant, ReleaseScript::Unavailable);
+    let identity = scripted(
+        &authority,
+        PlacedMeshConfig::standard().with_binding(ledger_binding()),
+    );
+    start(&identity, &["Counter", "Ledger"])
+        .await
+        .expect("session bound");
+    let control = identity.control();
+    identity.abandon_placed_session().await;
+    let live = [counter_scope(), actor_scope("Ledger")].map(|scope| {
+        control
+            .active_grants()
+            .and_then(|table| table.live_grant(&scope))
+    });
+    assert_eq!(live, [None, None]);
+    let Some(PlacedMeshControlError::RollbackIncomplete {
+        failure,
+        unreleased,
+    }) = control.take_startup_failure()
+    else {
+        panic!("both unreleased abandoned claims must be retained");
+    };
+    assert!(matches!(*failure, PlacedMeshControlError::StartupAbandoned));
+    let claims = unreleased
+        .iter()
+        .map(|claim| claim.claim.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        claims,
+        vec![
+            PlacementClaim {
+                scope: counter_scope(),
+                holder: host_holder(),
+                epoch: epoch(1),
+            },
+            PlacementClaim {
+                scope: actor_scope("Ledger"),
+                holder: host_holder(),
+                epoch: epoch(1),
+            },
+        ]
+    );
+}

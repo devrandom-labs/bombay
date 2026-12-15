@@ -249,8 +249,9 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
     }
 
     /// Abandon a session whose later mesh startup stage failed: close local admission for every
-    /// bound scope's live grant before the first release, then release each at the authority, retaining any claim the
-    /// authority did not release for [`PlacedMeshControl::take_startup_failure`].
+    /// bound scope's live grant before the first release, then release each at the authority,
+    /// retaining any claim the authority did not release for
+    /// [`PlacedMeshControl::take_startup_failure`].
     pub(super) async fn abandon_session(&self) {
         let Some(session) = self.session.get() else {
             return;
