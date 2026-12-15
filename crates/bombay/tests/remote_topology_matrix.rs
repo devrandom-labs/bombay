@@ -1330,20 +1330,20 @@ async fn verify_supervised_recovery(
     })
     .await;
 
-    assert_eq!(
-        within_phase(topology, "pre-panic add", peer_one.add(5))
-            .await
-            .expect("pre-panic add"),
-        baseline + 5
-    );
+    let pre_panic = within_phase(topology, "pre-panic add", peer_one.add(5))
+        .await
+        .expect("pre-panic add");
+    assert_eq!(pre_panic, baseline + 5);
     let panicked = timeout(
         PANIC_SETTLE_BOUND,
         peer_one.clone().with_timeout(BOUND).fail_now(),
     )
     .await
-    .expect(
-        "mid-call panic must settle from host query drop rather than hanging until caller timeout",
-    );
+    .unwrap_or_else(|_elapsed| {
+        panic!(
+            "{topology:?} mid-call panic must settle from host query drop rather than hanging until caller timeout"
+        )
+    });
     assert!(
         matches!(
             panicked,
@@ -1352,24 +1352,22 @@ async fn verify_supervised_recovery(
         "mid-call panic must settle to Uncertain(NoReply), got {panicked:?}"
     );
 
+    // A supervisor that stops inside its restart budget (#899, fix #900) leaves
+    // every probe at Uncertain(NoReply), so only this bound ends the wait.
     within_phase(
         topology,
         "supervised restart",
         await_ledger_restarted(peer_one, baseline),
     )
     .await;
-    assert_eq!(
-        within_phase(topology, "post-restart peer 1 add", peer_one.add(9))
-            .await
-            .expect("post-restart peer 1 add"),
-        baseline + 9
-    );
-    assert_eq!(
-        within_phase(topology, "post-restart peer 2 add", peer_two.add(4))
-            .await
-            .expect("post-restart peer 2 add"),
-        baseline + 13
-    );
+    let peer_one_total = within_phase(topology, "post-restart peer 1 add", peer_one.add(9))
+        .await
+        .expect("post-restart peer 1 add");
+    assert_eq!(peer_one_total, baseline + 9);
+    let peer_two_total = within_phase(topology, "post-restart peer 2 add", peer_two.add(4))
+        .await
+        .expect("post-restart peer 2 add");
+    assert_eq!(peer_two_total, baseline + 13);
 }
 
 const SUPERVISED_BASELINE: u64 = 100;
@@ -1384,10 +1382,22 @@ async fn verify_supervised_recovery_via_router() {
     let host_plan = plan.take_node(CLIENT_B);
     let host_aid = host_plan.aid.clone();
 
-    let (router, client_a, host) = within_phase(topology, "startup", async {
-        let router = start_client_only_node(router_plan).await;
-        let client_a = start_client_only_node(caller_plan).await;
-        let host = App::new()
+    let router = within_phase(
+        topology,
+        "router startup",
+        start_client_only_node(router_plan),
+    )
+    .await;
+    let client_a = within_phase(
+        topology,
+        "client A startup",
+        start_client_only_node(caller_plan),
+    )
+    .await;
+    let host = within_phase(
+        topology,
+        "host startup",
+        App::new()
             .test_identity(simulated_identity(host_plan))
             .actor(
                 SupervisedLedger::new(SUPERVISED_BASELINE)
@@ -1395,12 +1405,10 @@ async fn verify_supervised_recovery_via_router() {
                     .restart_limit(3, Duration::from_secs(30))
                     .expose(),
             )
-            .start()
-            .await
-            .expect("supervised host starts on ClientsViaRouter");
-        (router, client_a, host)
-    })
-    .await;
+            .start(),
+    )
+    .await
+    .expect("supervised host starts on ClientsViaRouter");
 
     let peer_one = client_a.remote::<SupervisedLedger>(host_aid.clone());
     let peer_two = router.remote::<SupervisedLedger>(host_aid);
@@ -1434,8 +1442,10 @@ async fn verify_supervised_recovery_on_peer_host() {
     let dialer_plan = plan.take_node(PEER_B);
     let host_aid = listener_plan.aid.clone();
 
-    let (host, peer_b) = within_phase(topology, "startup", async {
-        let host = App::new()
+    let host = within_phase(
+        topology,
+        "host startup",
+        App::new()
             .test_identity(simulated_identity(listener_plan))
             .actor(
                 SupervisedLedger::new(SUPERVISED_BASELINE)
@@ -1443,12 +1453,15 @@ async fn verify_supervised_recovery_on_peer_host() {
                     .restart_limit(3, Duration::from_secs(30))
                     .expose(),
             )
-            .start()
-            .await
-            .expect("supervised host starts on PeerAsymmetric");
-        let peer_b = start_client_only_node(dialer_plan).await;
-        (host, peer_b)
-    })
+            .start(),
+    )
+    .await
+    .expect("supervised host starts on PeerAsymmetric");
+    let peer_b = within_phase(
+        topology,
+        "peer B startup",
+        start_client_only_node(dialer_plan),
+    )
     .await;
 
     let peer_one = peer_b.remote::<SupervisedLedger>(host_aid.clone());
