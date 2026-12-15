@@ -1,6 +1,7 @@
 //! Bounded local active placement grant table (`PLACE-05`, `PLACE-06`).
 
-use core::num::NonZeroUsize;
+use core::error::Error;
+use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -8,12 +9,14 @@ use parking_lot::Mutex;
 
 use crate::domain::auth::{AuthorityTime, DiscoveryEpoch, NodeAid, RuntimeSessionId};
 use crate::domain::placement::{
-    Holder, MigrationId, Ownership, OwnershipEpoch, PlacementClaim, PlacementGrant, PlacementScope,
+    FenceRefusal, Holder, MigrationId, Ownership, OwnershipEpoch, PlacementClaim, PlacementGrant,
+    PlacementScope,
 };
 
 use super::snapshot::{
     PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementRow,
 };
+use super::{GrantRenewal, PlacementAuthorityPort, PlacementPortError};
 
 /// Validated bounds for [`ActiveGrantTable`].
 #[must_use]
@@ -113,6 +116,92 @@ pub enum ReconcileOutcome {
         observed: OwnershipEpoch,
         high_water: OwnershipEpoch,
     },
+}
+
+/// Retirement pace selected by an ownership end (`FAIL-02`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetirementPace {
+    /// The read proves no successor held the scope at the read, so queued work may drain
+    /// behind a fence; a successor acquired later is caught by the next enforcement, which
+    /// escalates the drain to a forced retirement.
+    Graceful,
+    /// A successor may hold the scope; queued work must not run.
+    Forced,
+}
+
+/// Standing of one exact [`PlacementClaim`] after reconciling an authoritative read (`FAIL-02`).
+#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClaimStanding {
+    /// `claim` is the installed entry; `admission` is [`ActiveGrantTable::check_live`] at `now`,
+    /// and a lapsed local deadline only restricts.
+    Live {
+        /// Local admission for `claim` at `now`.
+        admission: Result<PlacementGrant, PlacementAdmissionRefusal>,
+    },
+    /// `claim` is no longer installed.
+    Ended {
+        /// The read's own verdict on `claim`; `Ok(())` when authority still names it.
+        authority: Result<(), FenceRefusal>,
+        /// The scope floor after reconciliation, if retained.
+        floor: Option<OwnershipEpoch>,
+        /// How the incarnation holding `claim` retires.
+        pace: RetirementPace,
+    },
+}
+
+/// Failure of [`ActiveGrantTable::renew_through`].
+#[derive(Debug, thiserror::Error)]
+pub enum GrantRenewalError<Cause: Error + Send + Sync + 'static> {
+    /// The table holds no live grant for the scope; nothing was sent to the authority.
+    #[error("no live local grant for the scope")]
+    NoLocalGrant,
+    /// The authority committed `renewed`, but it is not the requested claim; the table is not touched.
+    #[error("authority renewed a different claim than requested")]
+    ClaimMismatch {
+        /// The claim the table asked the authority to renew.
+        requested: Box<PlacementClaim>,
+        /// The grant the authority committed instead.
+        renewed: Box<PlacementGrant>,
+    },
+    /// The authority committed `renewed`, but the table refused it.
+    #[error("active grant table refused the committed renewal")]
+    ActiveGrant {
+        /// The table's refusal.
+        #[source]
+        error: ActiveGrantError,
+        /// The grant the authority committed.
+        renewed: Box<PlacementGrant>,
+    },
+    /// The authority refused the renewal or its outcome is uncertain.
+    #[error("placement authority refused or could not renew")]
+    Port(#[source] PlacementPortError<Cause>),
+}
+
+fn retirement_pace(
+    claim: &PlacementClaim,
+    authority: &Result<(), FenceRefusal>,
+    floor: Option<OwnershipEpoch>,
+) -> RetirementPace {
+    let no_successor = match authority {
+        Err(FenceRefusal::Expired { .. }) => true,
+        Err(FenceRefusal::Vacant {
+            last_issued: Some(last_issued),
+        }) => *last_issued == claim.epoch,
+        Ok(())
+        | Err(
+            FenceRefusal::Unavailable
+            | FenceRefusal::WrongScope
+            | FenceRefusal::Vacant { last_issued: None }
+            | FenceRefusal::Epoch(_)
+            | FenceRefusal::WrongHolder,
+        ) => false,
+    };
+    if no_successor && floor.is_none_or(|floor| floor <= claim.epoch) {
+        RetirementPace::Graceful
+    } else {
+        RetirementPace::Forced
+    }
 }
 
 /// Cohesive borrowed input to [`ActiveGrantTable::check_advertisement`].
@@ -685,6 +774,89 @@ impl ActiveGrantTable {
             Ownership::Held(lease) => {
                 state.reconcile_held_lease(row, read, lease, &current_grant, current_restriction)
             }
+        }
+    }
+
+    /// Classify `claim` against this table after `read` has been reconciled (`FAIL-02`).
+    ///
+    /// An installed `claim` is [`ClaimStanding::Live`] whatever its admission says.
+    /// An ended claim retires [`RetirementPace::Graceful`] only when `read` proves no
+    /// successor (`Expired`, or `Vacant` at `claim.epoch`) and the scope floor is not above
+    /// `claim.epoch`; every other ended claim retires [`RetirementPace::Forced`].
+    pub fn standing(
+        &self,
+        claim: &PlacementClaim,
+        read: &PlacementRead,
+        now: AuthorityTime,
+    ) -> ClaimStanding {
+        let state = self.inner.lock();
+        let installed = matches!(
+            state.entries.get(&claim.scope),
+            Some(SlotEntry::Live { grant, .. }) if grant.claim() == claim
+        );
+        if installed {
+            return ClaimStanding::Live {
+                admission: state.check_live_locked(
+                    &claim.scope,
+                    now,
+                    PlacementEpochFence::Exact(claim.epoch),
+                ),
+            };
+        }
+        let floor = state
+            .high_water_by_scope
+            .get(&claim.scope)
+            .map(|floor| floor.epoch());
+        drop(state);
+        let authority = read.check_claim(claim);
+        let pace = retirement_pace(claim, &authority, floor);
+        ClaimStanding::Ended {
+            authority,
+            floor,
+            pace,
+        }
+    }
+
+    /// Renew the live local grant for `scope` through `authority` by `term`, then extend
+    /// the table entry only when the authority renewed exactly that claim.
+    ///
+    /// An `Uncertain` renewal is returned as [`GrantRenewalError::Port`]; the table keeps
+    /// the old expiry. A concurrent reconcile that installs the same renewed grant first
+    /// makes this call report [`GrantRenewalError::ActiveGrant`] with `InvalidRenewal`,
+    /// while the table already holds `renewed`.
+    ///
+    /// # Errors
+    /// Returns [`GrantRenewalError::NoLocalGrant`], [`GrantRenewalError::Port`],
+    /// [`GrantRenewalError::ClaimMismatch`], or [`GrantRenewalError::ActiveGrant`].
+    pub async fn renew_through<Authority: PlacementAuthorityPort>(
+        &self,
+        authority: &Authority,
+        scope: &PlacementScope,
+        term: NonZeroU64,
+    ) -> Result<PlacementGrant, GrantRenewalError<Authority::Error>> {
+        let claim = self
+            .live_grant(scope)
+            .ok_or(GrantRenewalError::NoLocalGrant)?
+            .into_claim();
+        let renewed = authority
+            .renew(GrantRenewal {
+                claim: claim.clone(),
+                term,
+            })
+            .await
+            .map_err(GrantRenewalError::Port)?;
+        if renewed.claim() != &claim {
+            return Err(GrantRenewalError::ClaimMismatch {
+                requested: Box::new(claim),
+                renewed: Box::new(renewed),
+            });
+        }
+        match self.renew_live(renewed.clone()) {
+            Ok(()) => Ok(renewed),
+            Err(error) => Err(GrantRenewalError::ActiveGrant {
+                error,
+                renewed: Box::new(renewed),
+            }),
         }
     }
 

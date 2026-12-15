@@ -28,6 +28,8 @@ pub enum LifecycleEdge {
     FenceAcknowledged,
     /// Bounded draining forced retirement.
     ForceDrain,
+    /// Proven ownership end forced retirement without a processing fence (`FAIL-02`).
+    Revoke,
     /// Exact termination removed the slot.
     Terminated,
 }
@@ -107,11 +109,13 @@ mod tests {
         FenceStale,
         ForceCurrent,
         ForceStale,
+        RevokeCurrent,
+        RevokeStale,
         TerminatedCurrent,
         TerminatedStale,
     }
 
-    const INPUTS: [Input; 19] = [
+    const INPUTS: [Input; 21] = [
         Input::ClaimCurrent,
         Input::Dispatch,
         Input::CancelCurrent,
@@ -129,6 +133,8 @@ mod tests {
         Input::FenceStale,
         Input::ForceCurrent,
         Input::ForceStale,
+        Input::RevokeCurrent,
+        Input::RevokeStale,
         Input::TerminatedCurrent,
         Input::TerminatedStale,
     ];
@@ -212,6 +218,12 @@ mod tests {
                     stage: DrainStage::FenceAcknowledgement,
                     outstanding_reservations: 0,
                 },
+            },
+            Input::RevokeCurrent => SlotEvent::Revoke {
+                activation_id: activation(1),
+            },
+            Input::RevokeStale => SlotEvent::Revoke {
+                activation_id: activation(2),
             },
             Input::TerminatedCurrent => SlotEvent::Terminated {
                 activation_id: activation(1),
@@ -360,6 +372,44 @@ mod tests {
         }
     }
 
+    const fn active_revoke_failure(reservations: usize) -> DrainFailure {
+        match reservations {
+            0 => DrainFailure {
+                stage: DrainStage::FenceEnqueue,
+                outstanding_reservations: 0,
+            },
+            pending => DrainFailure {
+                stage: DrainStage::Reservations,
+                outstanding_reservations: pending,
+            },
+        }
+    }
+
+    const fn draining_revoke_failure(pending: Option<NonZeroUsize>) -> DrainFailure {
+        match pending {
+            Some(count) => DrainFailure {
+                stage: DrainStage::Reservations,
+                outstanding_reservations: count.get(),
+            },
+            None => DrainFailure {
+                stage: DrainStage::FenceAcknowledgement,
+                outstanding_reservations: 0,
+            },
+        }
+    }
+
+    fn revoked(failure: DrainFailure) -> (ExpectedSlot, Vec<ExpectedEffect>, TransitionEvidence) {
+        (
+            ExpectedSlot::Retiring,
+            vec![ExpectedEffect::Retire(
+                activation(1),
+                1,
+                RetirementMode::Forced(failure),
+            )],
+            Traversed(LifecycleEdge::Revoke),
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the independent state/input oracle stays one exhaustive transition"
@@ -464,6 +514,7 @@ mod tests {
                         Traversed(LifecycleEdge::BeginDrain),
                     ),
                 },
+                Input::RevokeCurrent => revoked(active_revoke_failure(reservations)),
                 _ => (ExpectedSlot::Active(reservations), cleanup(input), Ignored),
             },
             ExpectedSlot::Draining(pending) => match input {
@@ -516,6 +567,7 @@ mod tests {
                     )],
                     Traversed(LifecycleEdge::ForceDrain),
                 ),
+                Input::RevokeCurrent => revoked(draining_revoke_failure(pending)),
                 _ => (ExpectedSlot::Draining(pending), cleanup(input), Ignored),
             },
             ExpectedSlot::Retiring => match input {
@@ -600,7 +652,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         miri,
-        ignore = "native exhaustive enumeration covers 137,561 traces; Miri runs each reducer test"
+        ignore = "native exhaustive enumeration covers 204,205 traces; Miri runs each reducer test"
     )]
     fn bounded_event_traces_match_independent_slot_oracle() {
         enumerate(&mut Vec::new(), 4);
@@ -645,9 +697,10 @@ mod tests {
         ]);
     }
 
-    #[test]
-    fn every_lifecycle_edge_has_a_stale_and_replay_inversion() {
-        let edge_witnesses: [(&[Input], Option<Input>, Input, LifecycleEdge); 7] = [
+    type EdgeWitness = (&'static [Input], Option<Input>, Input, LifecycleEdge);
+
+    fn edge_witnesses() -> [EdgeWitness; 9] {
+        [
             (
                 &[],
                 None,
@@ -694,6 +747,22 @@ mod tests {
                 LifecycleEdge::ForceDrain,
             ),
             (
+                &[Input::ClaimCurrent, Input::ActivationCurrent],
+                Some(Input::RevokeStale),
+                Input::RevokeCurrent,
+                LifecycleEdge::Revoke,
+            ),
+            (
+                &[
+                    Input::ClaimCurrent,
+                    Input::ActivationCurrent,
+                    Input::BeginDrainCurrent,
+                ],
+                Some(Input::RevokeStale),
+                Input::RevokeCurrent,
+                LifecycleEdge::Revoke,
+            ),
+            (
                 &[
                     Input::ClaimCurrent,
                     Input::ActivationCurrent,
@@ -705,7 +774,12 @@ mod tests {
                 Input::TerminatedCurrent,
                 LifecycleEdge::Terminated,
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn every_lifecycle_edge_has_a_stale_and_replay_inversion() {
+        let edge_witnesses = edge_witnesses();
 
         for (prefix, stale, current, edge) in edge_witnesses {
             let mut state = ExpectedSlot::Inactive;

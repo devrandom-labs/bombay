@@ -5,16 +5,22 @@
 use core::error::Error;
 use core::fmt;
 use core::future::Future;
+use core::hash::Hash;
+use core::num::NonZeroU64;
+use std::collections::BTreeMap;
+
+use parking_lot::Mutex;
 
 use crate::ports::placement::{
-    ActiveGrantError, ActiveGrantTable, AuthorityClock, AuthorityTime, GrantAcquisition, Holder,
-    PlacementAuthorityPort, PlacementClaim, PlacementEpochFence, PlacementGrant,
-    PlacementPortError, PlacementScope, SharedStormLimiter, StormRefusal,
+    ActiveGrantError, ActiveGrantTable, AuthorityClock, AuthorityTime, ClaimStanding,
+    GrantAcquisition, GrantRenewalError, Holder, PlacementAdmissionRefusal, PlacementAuthorityPort,
+    PlacementClaim, PlacementEpochFence, PlacementGrant, PlacementPortError, PlacementScope,
+    ReconcileOutcome, RetirementPace, SharedStormLimiter, StormRefusal,
 };
 
 use super::{
-    Activated, ActivationId, DrainFailure, DrainStage, EntityId, FenceFailure, LocalEntityRuntime,
-    RetirementMode,
+    Activated, ActivationId, DrainFailure, DrainStage, EntityId, EntityRuntime, FenceFailure,
+    LocalEntityRuntime, RetirementMode, Revocation,
 };
 
 /// Resolves a logical [`EntityId`] to the exact [`GrantAcquisition`] required to activate it.
@@ -274,6 +280,7 @@ where
 /// grant acquisition before hydration (`PLACE-05`), synchronous delivery epoch
 /// fencing (`PLACE-06`), and bounded absent-actor storm limits (`PLACE-10`).
 pub struct GrantGatedEntityRuntime<
+    Id,
     Inner,
     Authority,
     Resolver,
@@ -287,10 +294,48 @@ pub struct GrantGatedEntityRuntime<
     clock: Clock,
     storm: SharedStormLimiter,
     observer: Observer,
+    promoted: Mutex<BTreeMap<PlacementScope, PromotedActivation<Id>>>,
 }
 
-impl<Inner, Authority, Resolver, Clock>
-    GrantGatedEntityRuntime<Inner, Authority, Resolver, Clock, NoopPlacementObserver>
+/// One promoted, not-yet-retired incarnation; it never decides admission.
+#[derive(Clone)]
+struct PromotedActivation<Id> {
+    entity_id: EntityId<Id>,
+    activation: ActivationId,
+    claim: PlacementClaim,
+    lease_term: NonZeroU64,
+}
+
+/// Result of [`EntityRuntime::enforce_ownership`] for one placement scope (`FAIL-02`).
+#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OwnershipEnforcement {
+    /// No promoted local activation holds the scope.
+    NotHeld,
+    /// The promoted activation's claim is still installed.
+    Live {
+        /// The promoted activation holding the scope.
+        activation: ActivationId,
+        /// The table's reconciliation of this tick's read.
+        reconcile: ReconcileOutcome,
+        /// Local admission for the claim at this tick.
+        admission: Result<PlacementGrant, PlacementAdmissionRefusal>,
+    },
+    /// The promoted activation's claim ended; `retirement` reports the exact incarnation's retirement.
+    Ended {
+        /// The promoted activation whose claim ended.
+        activation: ActivationId,
+        /// The table's reconciliation of this tick's read.
+        reconcile: ReconcileOutcome,
+        /// Why the claim ended and at which pace it retires.
+        standing: ClaimStanding,
+        /// The outcome of retiring exactly `activation`.
+        retirement: Revocation,
+    },
+}
+
+impl<Id, Inner, Authority, Resolver, Clock>
+    GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, NoopPlacementObserver>
 {
     /// Construct with standard storm bounds ([`SharedStormLimiter::standard`])
     /// and [`NoopPlacementObserver`].
@@ -310,12 +355,13 @@ impl<Inner, Authority, Resolver, Clock>
             clock,
             storm: SharedStormLimiter::standard(),
             observer: NoopPlacementObserver,
+            promoted: Mutex::new(BTreeMap::new()),
         }
     }
 }
 
-impl<Inner, Authority, Resolver, Clock, Observer>
-    GrantGatedEntityRuntime<Inner, Authority, Resolver, Clock, Observer>
+impl<Id, Inner, Authority, Resolver, Clock, Observer>
+    GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer>
 {
     /// Override the bounded absent-actor storm limiter (`PLACE-10`).
     #[must_use]
@@ -329,7 +375,7 @@ impl<Inner, Authority, Resolver, Clock, Observer>
     pub fn with_observer<NextObserver>(
         self,
         observer: NextObserver,
-    ) -> GrantGatedEntityRuntime<Inner, Authority, Resolver, Clock, NextObserver> {
+    ) -> GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, NextObserver> {
         GrantGatedEntityRuntime {
             inner: self.inner,
             authority: self.authority,
@@ -338,6 +384,7 @@ impl<Inner, Authority, Resolver, Clock, Observer>
             clock: self.clock,
             storm: self.storm,
             observer,
+            promoted: self.promoted,
         }
     }
 
@@ -347,7 +394,7 @@ impl<Inner, Authority, Resolver, Clock, Observer>
         &self.active_grants
     }
 
-    async fn rollback_failed_promotion<Id, Command>(
+    async fn rollback_failed_promotion<Command>(
         &self,
         entity_id: &EntityId<Id>,
         activation_id: ActivationId,
@@ -377,6 +424,26 @@ impl<Inner, Authority, Resolver, Clock, Observer>
                 inner,
                 release,
             })),
+        }
+    }
+
+    fn record_promoted<InnerEndpoint, InnerLease>(
+        &self,
+        record: PromotedActivation<Id>,
+        grant: PlacementGrant,
+        activated: Activated<InnerEndpoint, InnerLease>,
+    ) -> Activated<GrantGatedEndpoint<InnerEndpoint>, GrantGatedLease<InnerLease>> {
+        let claim = record.claim.clone();
+        drop(self.promoted.lock().insert(claim.scope.clone(), record));
+        Activated {
+            endpoint: GrantGatedEndpoint {
+                inner: activated.endpoint,
+                claim,
+            },
+            lease: GrantGatedLease {
+                inner: activated.lease,
+                grant,
+            },
         }
     }
 
@@ -423,7 +490,7 @@ fn forced_retirement_mode() -> RetirementMode {
 }
 
 impl<Id, Command, Inner, Authority, Resolver, Clock, Observer> LocalEntityRuntime<Id, Command>
-    for GrantGatedEntityRuntime<Inner, Authority, Resolver, Clock, Observer>
+    for GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer>
 where
     Id: Clone + Send + Sync + 'static,
     Command: Send + 'static,
@@ -477,6 +544,7 @@ where
             ));
         }
         let expected_scope = acquisition.scope.clone();
+        let lease_term = acquisition.policy.family.lease_term;
         let storm_reservation = self
             .storm
             .try_reserve(expected_scope.clone(), self.clock.now())
@@ -553,16 +621,16 @@ where
             });
         }
         storm_reservation.commit_acquired();
-        Ok(Activated {
-            endpoint: GrantGatedEndpoint {
-                inner: activated.endpoint,
+        Ok(self.record_promoted(
+            PromotedActivation {
+                entity_id,
+                activation: activation_id,
                 claim: grant.claim().clone(),
+                lease_term,
             },
-            lease: GrantGatedLease {
-                inner: activated.lease,
-                grant,
-            },
-        })
+            grant,
+            activated,
+        ))
     }
 
     fn activation_failed(
@@ -615,6 +683,15 @@ where
     ) -> Result<(), Self::RetirementFailure> {
         // 1. Remove local grant FIRST to close admission and advertisement immediately.
         drop(self.active_grants.remove_claim(lease.grant.claim()));
+        {
+            let mut promoted = self.promoted.lock();
+            if promoted
+                .get(&lease.grant.claim().scope)
+                .is_some_and(|record| record.activation == activation_id)
+            {
+                drop(promoted.remove(&lease.grant.claim().scope));
+            }
+        }
         // 2. Retire the inner actor SECOND.
         let inner_result = self
             .inner
@@ -631,6 +708,108 @@ where
             (Err(inner), Ok(())) => Err(GrantGatedRetirementFailure::Inner(inner)),
             (Ok(()), Err(release)) => Err(GrantGatedRetirementFailure::Release(release)),
             (Err(inner), Err(release)) => Err(GrantGatedRetirementFailure::Both { inner, release }),
+        }
+    }
+}
+
+impl<Id, Command, Inner, Authority, Resolver, Clock, Observer>
+    EntityRuntime<
+        Id,
+        Command,
+        GrantGatedEntityRuntime<Id, Inner, Authority, Resolver, Clock, Observer>,
+    >
+where
+    Id: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Inner: LocalEntityRuntime<Id, Command>,
+    Authority: PlacementAuthorityPort,
+    Resolver: PlacementScopeResolver<Id>,
+    Clock: AuthorityClock,
+    Observer: PlacementActivationObserver<
+            Id,
+            Inner::ActivationError,
+            Inner::RetirementFailure,
+            Authority::Error,
+            Resolver::Error,
+        >,
+{
+    /// Scopes with a promoted local activation, as a bounded snapshot for a driver tick.
+    #[must_use]
+    pub fn held_scopes(&self) -> Vec<PlacementScope> {
+        self.runtime()
+            .port()
+            .promoted
+            .lock()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Renew the promoted activation's grant for `scope` by its recorded `lease_term`.
+    ///
+    /// # Errors
+    /// Returns [`GrantRenewalError`]; a refused renewal is then retired by the next
+    /// [`Self::enforce_ownership`].
+    pub async fn renew_ownership(
+        &self,
+        scope: &PlacementScope,
+    ) -> Result<PlacementGrant, GrantRenewalError<Authority::Error>> {
+        let gated = self.runtime().port();
+        let Some(lease_term) = gated
+            .promoted
+            .lock()
+            .get(scope)
+            .map(|record| record.lease_term)
+        else {
+            return Err(GrantRenewalError::NoLocalGrant);
+        };
+        gated
+            .active_grants
+            .renew_through(&gated.authority, scope, lease_term)
+            .await
+    }
+
+    /// Observe `scope`, reconcile the table, and retire the promoted activation once its
+    /// claim has ended: [`RetirementPace::Forced`] revokes, [`RetirementPace::Graceful`] drains.
+    ///
+    /// # Errors
+    /// Returns the port's observation error; nothing changes in that case.
+    pub async fn enforce_ownership(
+        &self,
+        scope: &PlacementScope,
+    ) -> Result<OwnershipEnforcement, PlacementPortError<Authority::Error>> {
+        let runtime = self.runtime();
+        let gated = runtime.port();
+        let Some(record) = gated.promoted.lock().get(scope).cloned() else {
+            return Ok(OwnershipEnforcement::NotHeld);
+        };
+        let read = gated.authority.observe(scope).await?;
+        let reconcile = gated.active_grants.reconcile_read(scope, &read);
+        match gated
+            .active_grants
+            .standing(&record.claim, &read, gated.clock.now())
+        {
+            ClaimStanding::Live { admission } => Ok(OwnershipEnforcement::Live {
+                activation: record.activation,
+                reconcile,
+                admission,
+            }),
+            standing @ ClaimStanding::Ended { pace, .. } => {
+                let retirement = match pace {
+                    RetirementPace::Forced => {
+                        runtime.revoke_activation(&record.entity_id, record.activation)
+                    }
+                    RetirementPace::Graceful => {
+                        runtime.drain_activation(&record.entity_id, record.activation)
+                    }
+                };
+                Ok(OwnershipEnforcement::Ended {
+                    activation: record.activation,
+                    reconcile,
+                    standing,
+                    retirement,
+                })
+            }
         }
     }
 }
