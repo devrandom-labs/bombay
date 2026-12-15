@@ -2,9 +2,13 @@
 
 mod network_support;
 
+use bombay::remote::{MeshStartupError, TransportStartupError};
+use bombay::{ShutdownReport, StartupError};
 use network_support::network::reserve_listener;
+use network_support::startup::ExpectStarted;
 use std::io::ErrorKind;
 use std::net::TcpListener;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[tokio::test(flavor = "current_thread")]
 async fn listener_reservation_matches_the_configured_host() {
@@ -30,4 +34,34 @@ async fn listener_reservation_matches_the_configured_host() {
 
     assert_eq!(refusal.kind(), ErrorKind::AddrInUse);
     assert_eq!(reserved, selected);
+}
+
+fn transport_open_refusal() -> Result<(), StartupError> {
+    Err(StartupError::Mesh {
+        error: MeshStartupError::Transport(TransportStartupError::Open {
+            cause: "address in use".into(),
+        }),
+        started: ShutdownReport::default(),
+    })
+}
+
+#[test]
+fn startup_panic_names_the_native_open_cause() {
+    let refusal_debug = format!("{:?}", transport_open_refusal().unwrap_err());
+
+    let payload = catch_unwind(AssertUnwindSafe(|| {
+        transport_open_refusal().expect_started("gateway starts");
+    }))
+    .unwrap_err();
+    let message = payload
+        .downcast::<String>()
+        .expect("the startup panic formats its message");
+
+    assert_eq!(
+        *message,
+        format!(
+            "gateway starts: the mesh did not start: the mesh session did not open: \
+             native mesh transport startup failed: address in use\n{refusal_debug}"
+        )
+    );
 }
