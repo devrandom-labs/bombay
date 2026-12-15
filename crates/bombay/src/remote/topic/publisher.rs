@@ -494,7 +494,7 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
             .issue_topic_sequence(&self.inner.topic, &self.inner.actor)
             .map_err(|SequenceExhausted| TopicPublishError::SequenceExhausted)?;
         let identity = self.mesh.identity_ref();
-        let epoch = identity.discovery_epoch();
+        let epoch = identity.topic_publication_epoch();
         let binding = TopicPublicationBinding {
             deployment: identity.deployment().clone(),
             tenant: identity.tenant().clone(),

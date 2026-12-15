@@ -360,6 +360,14 @@ pub trait MeshIdentity: Send + Sync + 'static {
         self.advertisement_expires_at()
     }
 
+    /// Epoch stamped on this node's topic publications, which subscribers fence on
+    /// (`StaleEpoch`, `EpochConflict`). It must rise only with a new incarnation of the
+    /// identity that holds topic authority, never with an actor placement grant; an identity
+    /// wrapping another must forward it. Defaults to [`Self::discovery_epoch`].
+    fn topic_publication_epoch(&self) -> DiscoveryEpoch {
+        self.discovery_epoch()
+    }
+
     /// Bind this node's placement session once the mesh knows its real [`RuntimeSessionId`],
     /// before discovery is prepared. Default is a no-op for non-placed identities.
     fn prepare_placed_session<'a>(

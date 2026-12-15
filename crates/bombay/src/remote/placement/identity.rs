@@ -339,6 +339,9 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         self.inner.authorize_forwarding(claims, request)
     }
 
+    /// The placement high-water (the inner epoch until a grant is observed) fencing this node's
+    /// advertisements; topic publications carry [`MeshIdentity::topic_publication_epoch`]
+    /// instead.
     fn discovery_epoch(&self) -> DiscoveryEpoch {
         self.active_table()
             .and_then(ActiveGrantTable::high_water_epoch)
@@ -471,6 +474,13 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
 
     fn topic_publication_expires_at(&self, topic: &TopicName) -> AuthorityTime {
         self.inner.topic_publication_expires_at(topic)
+    }
+
+    /// The inner identity's epoch, never the placement high-water: topic authority belongs to
+    /// the inner identity alone, so a rising actor grant epoch must not fence publications
+    /// still in flight (card #904).
+    fn topic_publication_epoch(&self) -> DiscoveryEpoch {
+        self.inner.topic_publication_epoch()
     }
 
     async fn prepare_placed_session<'a>(
