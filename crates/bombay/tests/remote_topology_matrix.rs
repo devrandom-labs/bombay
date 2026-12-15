@@ -33,6 +33,7 @@ const SECRET: u64 = 0x5eed;
 const BOUND: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const PANIC_SETTLE_BOUND: Duration = Duration::from_secs(5);
+const PHASE_BOUND: Duration = Duration::from_secs(10);
 const READY_POLL: Duration = Duration::from_millis(10);
 
 type SimulatedMesh = ConfiguredIdentity<SimulatedMeshIdentity>;
@@ -1307,15 +1308,34 @@ async fn await_ledger_restarted(
     }
 }
 
+async fn within_phase<Output>(
+    topology: TopologyPattern,
+    phase: &str,
+    step: impl Future<Output = Output>,
+) -> Output {
+    timeout(PHASE_BOUND, step).await.unwrap_or_else(|_elapsed| {
+        panic!("{topology:?} {phase} did not finish within {PHASE_BOUND:?}")
+    })
+}
+
 async fn verify_supervised_recovery(
+    topology: TopologyPattern,
     peer_one: &RemoteRef<SupervisedLedger, SimulatedMeshIdentity>,
     peer_two: &RemoteRef<SupervisedLedger, SimulatedMeshIdentity>,
     baseline: u64,
 ) {
-    await_ledger_ready(peer_one, baseline).await;
-    await_ledger_ready(peer_two, baseline).await;
+    within_phase(topology, "readiness", async {
+        await_ledger_ready(peer_one, baseline).await;
+        await_ledger_ready(peer_two, baseline).await;
+    })
+    .await;
 
-    assert_eq!(peer_one.add(5).await.expect("pre-panic add"), baseline + 5);
+    assert_eq!(
+        within_phase(topology, "pre-panic add", peer_one.add(5))
+            .await
+            .expect("pre-panic add"),
+        baseline + 5
+    );
     let panicked = timeout(
         PANIC_SETTLE_BOUND,
         peer_one.clone().with_timeout(BOUND).fail_now(),
@@ -1332,104 +1352,130 @@ async fn verify_supervised_recovery(
         "mid-call panic must settle to Uncertain(NoReply), got {panicked:?}"
     );
 
-    await_ledger_restarted(peer_one, baseline).await;
+    within_phase(
+        topology,
+        "supervised restart",
+        await_ledger_restarted(peer_one, baseline),
+    )
+    .await;
     assert_eq!(
-        peer_one.add(9).await.expect("post-restart peer 1 add"),
+        within_phase(topology, "post-restart peer 1 add", peer_one.add(9))
+            .await
+            .expect("post-restart peer 1 add"),
         baseline + 9
     );
     assert_eq!(
-        peer_two.add(4).await.expect("post-restart peer 2 add"),
+        within_phase(topology, "post-restart peer 2 add", peer_two.add(4))
+            .await
+            .expect("post-restart peer 2 add"),
         baseline + 13
+    );
+}
+
+const SUPERVISED_BASELINE: u64 = 100;
+
+// Topology 1: ClientsViaRouter (Client B hosts supervised actor; Client A
+// triggers panic and verifies restart; Client A and Router accumulate post-restart).
+async fn verify_supervised_recovery_via_router() {
+    let topology = TopologyPattern::ClientsViaRouter;
+    let mut plan = plan_topology(topology);
+    let router_plan = plan.take_node(ROUTER_A);
+    let caller_plan = plan.take_node(CLIENT_A);
+    let host_plan = plan.take_node(CLIENT_B);
+    let host_aid = host_plan.aid.clone();
+
+    let (router, client_a, host) = within_phase(topology, "startup", async {
+        let router = start_client_only_node(router_plan).await;
+        let client_a = start_client_only_node(caller_plan).await;
+        let host = App::new()
+            .test_identity(simulated_identity(host_plan))
+            .actor(
+                SupervisedLedger::new(SUPERVISED_BASELINE)
+                    .supervise()
+                    .restart_limit(3, Duration::from_secs(30))
+                    .expose(),
+            )
+            .start()
+            .await
+            .expect("supervised host starts on ClientsViaRouter");
+        (router, client_a, host)
+    })
+    .await;
+
+    let peer_one = client_a.remote::<SupervisedLedger>(host_aid.clone());
+    let peer_two = router.remote::<SupervisedLedger>(host_aid);
+    verify_supervised_recovery(topology, &peer_one, &peer_two, SUPERVISED_BASELINE).await;
+
+    within_phase(topology, "client A shutdown", client_a.shutdown())
+        .await
+        .expect("client A retires");
+    let report = within_phase(topology, "host shutdown", host.shutdown_with_report())
+        .await
+        .expect("supervised host retires cleanly");
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+    within_phase(topology, "router shutdown", router.shutdown())
+        .await
+        .expect("router retires");
+}
+
+// Topology 2: PeerAsymmetric (Peer A hosts supervised actor; Peer B triggers
+// panic and recovers; Peer B and Peer A self-call accumulate post-restart).
+async fn verify_supervised_recovery_on_peer_host() {
+    let topology = TopologyPattern::PeerAsymmetric;
+    let mut plan = plan_topology(topology);
+    let listener_plan = plan.take_node(PEER_A);
+    let dialer_plan = plan.take_node(PEER_B);
+    let host_aid = listener_plan.aid.clone();
+
+    let (host, peer_b) = within_phase(topology, "startup", async {
+        let host = App::new()
+            .test_identity(simulated_identity(listener_plan))
+            .actor(
+                SupervisedLedger::new(SUPERVISED_BASELINE)
+                    .supervise()
+                    .restart_limit(3, Duration::from_secs(30))
+                    .expose(),
+            )
+            .start()
+            .await
+            .expect("supervised host starts on PeerAsymmetric");
+        let peer_b = start_client_only_node(dialer_plan).await;
+        (host, peer_b)
+    })
+    .await;
+
+    let peer_one = peer_b.remote::<SupervisedLedger>(host_aid.clone());
+    let peer_two = host.remote::<SupervisedLedger>(host_aid);
+    verify_supervised_recovery(topology, &peer_one, &peer_two, SUPERVISED_BASELINE).await;
+
+    within_phase(topology, "peer B shutdown", peer_b.shutdown())
+        .await
+        .expect("peer B retires");
+    let report = within_phase(topology, "host shutdown", host.shutdown_with_report())
+        .await
+        .expect("peer supervised host retires cleanly");
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::FailuresFound
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exposed_supervised_actor_recovers_from_mid_call_panic_and_preserves_failure_report() {
-    const BASELINE: u64 = 100;
-
     timeout(BOUND, async {
-        // Topology 1: ClientsViaRouter (Client B hosts supervised actor; Client A
-        // triggers panic and verifies restart; Client A and Router accumulate post-restart).
-        {
-            let mut plan = plan_topology(TopologyPattern::ClientsViaRouter);
-            let router_plan = plan.take_node(ROUTER_A);
-            let caller_plan = plan.take_node(CLIENT_A);
-            let host_plan = plan.take_node(CLIENT_B);
-            let host_aid = host_plan.aid.clone();
-
-            let router = start_client_only_node(router_plan).await;
-            let client_a = start_client_only_node(caller_plan).await;
-            let host = App::new()
-                .test_identity(simulated_identity(host_plan))
-                .actor(
-                    SupervisedLedger::new(BASELINE)
-                        .supervise()
-                        .restart_limit(3, Duration::from_secs(30))
-                        .expose(),
-                )
-                .start()
-                .await
-                .expect("supervised host starts on ClientsViaRouter");
-
-            let peer_one = client_a.remote::<SupervisedLedger>(host_aid.clone());
-            let peer_two = router.remote::<SupervisedLedger>(host_aid);
-            verify_supervised_recovery(&peer_one, &peer_two, BASELINE).await;
-
-            client_a.shutdown().await.expect("client A retires");
-            let report = host
-                .shutdown_with_report()
-                .await
-                .expect("supervised host retires cleanly");
-            assert_eq!(
-                report.assessment().retirement(),
-                RetirementAssessment::Established
-            );
-            assert_eq!(
-                report.assessment().failures(),
-                ActorFailureAssessment::FailuresFound
-            );
-            router.shutdown().await.expect("router retires");
-        }
-
-        // Topology 2: PeerAsymmetric (Peer A hosts supervised actor; Peer B triggers
-        // panic and recovers; Peer B and Peer A self-call accumulate post-restart).
-        {
-            let mut plan = plan_topology(TopologyPattern::PeerAsymmetric);
-            let listener_plan = plan.take_node(PEER_A);
-            let dialer_plan = plan.take_node(PEER_B);
-            let host_aid = listener_plan.aid.clone();
-
-            let host = App::new()
-                .test_identity(simulated_identity(listener_plan))
-                .actor(
-                    SupervisedLedger::new(BASELINE)
-                        .supervise()
-                        .restart_limit(3, Duration::from_secs(30))
-                        .expose(),
-                )
-                .start()
-                .await
-                .expect("supervised host starts on PeerAsymmetric");
-            let peer_b = start_client_only_node(dialer_plan).await;
-
-            let peer_one = peer_b.remote::<SupervisedLedger>(host_aid.clone());
-            let peer_two = host.remote::<SupervisedLedger>(host_aid);
-            verify_supervised_recovery(&peer_one, &peer_two, BASELINE).await;
-
-            peer_b.shutdown().await.expect("peer B retires");
-            let report = host
-                .shutdown_with_report()
-                .await
-                .expect("peer supervised host retires cleanly");
-            assert_eq!(
-                report.assessment().retirement(),
-                RetirementAssessment::Established
-            );
-            assert_eq!(
-                report.assessment().failures(),
-                ActorFailureAssessment::FailuresFound
-            );
-        }
+        Box::pin(verify_supervised_recovery_via_router()).await;
+        Box::pin(verify_supervised_recovery_on_peer_host()).await;
     })
     .await
     .expect("supervised actor recovery matrix completes within bound");
