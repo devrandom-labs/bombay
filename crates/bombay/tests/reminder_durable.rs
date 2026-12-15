@@ -2786,39 +2786,51 @@ fn assert_failover_reports(
     );
 }
 
-/// A further cycle at the replacement epoch finds nothing left to publish or consume, so the
-/// first cycle's delivery stays the only one.
+/// Outbox clock reading at which the failover witness's pending entry is actionable.
+const FAILOVER_OUTBOX_NOW_MS: u64 = 10_000;
+/// Reminder clock reading at which the failover witness's reminder (due at 1 000 ms) is due.
+const FAILOVER_REMINDER_NOW_MS: u64 = 1_500;
+
+/// A further cycle at the replacement epoch, unfenced, finds nothing left to publish or consume
+/// through the same transport, so the first cycle's delivery stays the only one.
 async fn assert_replacement_drained<Outbox: OutboxPort, Reminders: ReminderPort>(
     outbox: Outbox,
     reminders: Reminders,
+    transport: &Arc<RecordingTransport>,
     origin: &OwnedStreamScope,
     scope: &OwnedStreamScope,
 ) {
-    let outbox_cycle =
-        OutboxRelay::standard(Arc::new(outbox), Arc::new(RecordingTransport::default()))
-            .drain_origin(origin, epoch(2), OutboxTime::from_unix_millis(10_000))
-            .await
-            .expect("replacement outbox cycle");
+    let outbox_cycle = OutboxRelay::standard(Arc::new(outbox), Arc::clone(transport))
+        .drain_origin(
+            origin,
+            epoch(2),
+            OutboxTime::from_unix_millis(FAILOVER_OUTBOX_NOW_MS),
+        )
+        .await
+        .expect("replacement outbox cycle");
     assert_eq!(
         (
             outbox_cycle.inspected,
             outbox_cycle.published,
-            outbox_cycle.fenced
+            outbox_cycle.fenced,
+            outbox_cycle.fenced_by
         ),
-        (0, 0, 0)
+        (0, 0, 0, None)
     );
     let reminder_cycle =
         ReminderDispatcher::standard(Arc::new(reminders), Arc::new(CaptureOnlyDelivery::new()))
-            .drain_scope(scope, epoch(2), ts(1_500))
+            .drain_scope(scope, epoch(2), ts(FAILOVER_REMINDER_NOW_MS))
             .await
             .expect("replacement reminder cycle");
     assert_eq!(
         (
             reminder_cycle.inspected,
             reminder_cycle.claimed,
-            reminder_cycle.consumed
+            reminder_cycle.consumed,
+            reminder_cycle.fenced,
+            reminder_cycle.fenced_by
         ),
-        (0, 0, 0)
+        (0, 0, 0, 0, None)
     );
 }
 
@@ -2874,8 +2886,9 @@ async fn fail03_replacement_workers_drain_pending_effects_once_while_old_workers
         let transport = Arc::new(RecordingTransport::default());
         let old_bridge = Arc::new(EntityReminderBridge::new(old_entity));
         let new_bridge = Arc::new(EntityReminderBridge::new(new_entity));
-        let outbox_clock = FixedOutboxClock::new(OutboxTime::from_unix_millis(10_000));
-        let reminder_clock = FixedPersistentClock::new(ts(1_500));
+        let outbox_clock =
+            FixedOutboxClock::new(OutboxTime::from_unix_millis(FAILOVER_OUTBOX_NOW_MS));
+        let reminder_clock = FixedPersistentClock::new(ts(FAILOVER_REMINDER_NOW_MS));
 
         let old_relay = OutboxRelay::standard(
             Arc::new(old_host.outbox_for::<BillingAccount, _>()),
@@ -2920,6 +2933,7 @@ async fn fail03_replacement_workers_drain_pending_effects_once_while_old_workers
         assert_replacement_drained(
             new_host.outbox_for::<BillingAccount, _>(),
             new_host.reminders_for::<BillingAccount, _>(),
+            &transport,
             &origin,
             &scope,
         )
