@@ -11,7 +11,7 @@ data=$work/data
 mkdir -p "$tree" "$work/bin"
 cp -R "$architecture/graph" "$architecture/backlog.jq" "$architecture/project.env" "$architecture/read-retry.sh" "$tree/"
 chmod -R u+w "$tree/"
-unset HARNESS_ASSIGNEE HARNESS_REPO GRAPH_PULLS
+unset HARNESS_ASSIGNEE HARNESS_REPO HARNESS_LANE_STREAMS GRAPH_PULLS
 # shellcheck source=architecture/project.env
 source "$tree/project.env"
 export BOARD=$work/board.json
@@ -30,7 +30,7 @@ export PATH="$work/bin:$PATH"
 # Exercise both multi-line definitions without changing the selector's values.
 awk '
   /^def streams:/ { print; print "  # Bombay workstreams;"; next }
-  /^  runtime:/ { $0 = $0 " # One lane reads two workstreams;" }
+  /split\(","\)\)\}\]$/ { $0 = $0 " # One lane reads two workstreams;" }
   /^def phases:/ { sub(/\[/, "[\n  "); $0 = $0 " # Phase order" }
   { print }
 ' "$tree/backlog.jq" > "$work/backlog.jq"
@@ -68,8 +68,8 @@ jq -n --arg assignee "$HARNESS_ASSIGNEE" --arg repository "$HARNESS_REPO" '
 
 bash "$tree/graph/build.sh" "$data" > /dev/null
 while read -r lane stream; do
-  HARNESS_ASSIGNEE=$HARNESS_ASSIGNEE jq -r --arg lane "$lane" --arg mode status --arg skip '' \
-    --arg repository "$HARNESS_REPO" \
+  jq -r --arg lane "$lane" --arg mode status --arg skip '' --arg assignee "$HARNESS_ASSIGNEE" \
+    --arg repository "$HARNESS_REPO" --arg streams "$HARNESS_LANE_STREAMS" \
     -f "$tree/backlog.jq" "$BOARD" |
     awk '/^ready now:$/ {ready=1; next} ready && /^  #/ {sub(/^  /, ""); print; next} {ready=0}' |
     jq -Rr --slurpfile board "$BOARD" --arg stream "$stream" '
@@ -128,7 +128,7 @@ check_link_parity() {
     '.items += [{"content":{"number":210,"repository":"fixture/home","body":$body},"title":"Holds links","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"]}]' \
     "$work/links.json" > "$work/link-case.json"
   backlog_keys=$(jq -r --arg lane nix --arg mode status --arg skip '' --arg assignee fixture-owner \
-    --arg repository fixture/home -f "$tree/backlog.jq" "$work/link-case.json" |
+    --arg repository fixture/home --arg streams "$HARNESS_LANE_STREAMS" -f "$tree/backlog.jq" "$work/link-case.json" |
     awk '/^cards outside/{in_list=1; next} in_list && /^  /{sub(/^  /, ""); print $1}')
   jq -r --arg project home --arg repository fixture/home \
     -f "$tree/graph/board.jq" "$work/link-case.json" > "$work/link-case.nq"

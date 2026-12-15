@@ -1,18 +1,35 @@
 # Card selection for the automatic run (.agents/project.md, Automatic run).
 # Input: `bash architecture/board.sh`.
-# Arguments: lane, mode, skip, assignee (HARNESS_ASSIGNEE) and repository (HARNESS_REPO).
+# Arguments: lane, mode, skip, assignee (HARNESS_ASSIGNEE), repository (HARNESS_REPO)
+# and streams (HARNESS_LANE_STREAMS).
 
-def streams: {
-  runtime: ["Runtime", "Shared"],
-  domain: ["Domain"],
-  adapters: ["Adapters"],
-  nix: ["DevOps"],
-  store: ["Store", "Shared"],
-  identity: ["Identity", "Shared"],
-  network: ["Network"],
-  server: ["Server", "Shared"],
-  studio: ["Studio"]
-};
+# The workstreams of each lane, from the binding "<lane>=<workstream>[,<workstream>...]"
+# separated by white space.
+def streams:
+  ($ARGS.named.streams // $ENV.HARNESS_LANE_STREAMS) as $binding
+  | if $binding == null then
+      # Supervisors already running reach this file before they pass --arg streams (#893).
+      {
+        runtime: ["Runtime", "Shared"],
+        domain: ["Domain"],
+        adapters: ["Adapters"],
+        nix: ["DevOps"],
+        store: ["Store", "Shared"],
+        identity: ["Identity", "Shared"],
+        network: ["Network"],
+        server: ["Server", "Shared"],
+        studio: ["Studio"]
+      }
+    elif ($binding | test("^\\s*$")) then
+      error("backlog: the lanes of the project are not set; pass --arg streams")
+    else
+      [$binding | splits("\\s+") | select(. != "")
+        | . as $entry
+        | (capture("^(?<lane>[^=,]+)=(?<streams>[^=,]+(,[^=,]+)*)$")
+          // error("backlog: \($entry) in the lane streams is not <lane>=<workstream>[,<workstream>...]"))
+        | {(.lane): (.streams | split(","))}]
+      | add
+    end;
 def phases: ["Phase 1", "Phase 2", "Phase 3"];
 # Supervisors already running may reach this file before they pass --arg assignee.
 def target_assignee: ($ARGS.named.assignee // $ENV.HARNESS_ASSIGNEE // "joeldsouzax");

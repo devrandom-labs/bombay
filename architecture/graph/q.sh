@@ -118,7 +118,7 @@ case "$name" in
       FILTER(?d != ?card)
     } GROUP BY ?card ORDER BY DESC(?waiting) ?card LIMIT ${1:-10}" ;;
   ready)
-    # Read the workstreams and phase order from the run's selector.
+    # Read the workstreams and phase order with the run's selector and the lanes of project.env.
     selection=$(awk '
       /^def (streams|phases):/ { definition = 1 }
       definition {
@@ -129,7 +129,7 @@ case "$name" in
         if (code ~ /;[[:space:]]*$/) definition = 0
       }
     ' "$here/../backlog.jq")
-    phases=$(jq -ner --arg stream "$1" "$selection"'
+    phases=$(jq -ner --arg stream "$1" --arg streams "$HARNESS_LANE_STREAMS" "$selection"'
       if (streams | [.[][]] | index($stream)) == null then ""
       else phases | to_entries | map("(\(.value | tojson) \(.key))") | join(" ") end')
     run "SELECT ?card ?phase ?sequence ?title WHERE {

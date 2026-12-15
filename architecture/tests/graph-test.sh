@@ -97,6 +97,8 @@ export PATH="$work/bin:$PATH" TMPDIR="$work/temp" TREE="$tree" CALLS="$work/call
 export BOARD="$work/board" PULLS="$work/pulls"
 export HARNESS_PROJECT_OWNER=fixture HARNESS_PROJECT_NUMBER=9 HARNESS_REPO=fixture/graph-fixture
 export TOKEN=fixture-token GH_TOKEN=fixture-token HARNESS_ASSIGNEE=operator
+# The lanes of the fixture project: its cards are in the Server and Studio workstreams.
+export HARNESS_LANE_STREAMS='server=Server,Shared studio=Studio'
 unset GRAPH_PULLS
 
 cat > "$BOARD" <<'INPUT'

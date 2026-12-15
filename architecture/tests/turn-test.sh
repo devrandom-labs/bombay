@@ -8,6 +8,7 @@ landing=$PWD/architecture/tests/run-test.sh
 gate_script=${TURN_GATE_SCRIPT:-$PWD/architecture/gate.sh}
 event_limit=${TURN_TEST_LIMIT:-120}
 export HARNESS_REPO=labcast/labcast-server HARNESS_ASSIGNEE=fixture-assignee HARNESS_CACHE_NAME=labcast
+export HARNESS_LANE_STREAMS='studio=Studio'
 work=$(mktemp -d)
 . "$PWD/architecture/tests/own-processes.sh"
 own_init "$work"

@@ -92,7 +92,8 @@ give its numbers. When no tool measures it, say so and build the tool.
    source architecture/project.env
    bash architecture/board.sh |
      jq -er --arg lane runtime --arg mode report --arg skip '' \
-       --arg repository "$HARNESS_REPO" -f architecture/backlog.jq
+       --arg assignee "$HARNESS_ASSIGNEE" --arg repository "$HARNESS_REPO" \
+       --arg streams "$HARNESS_LANE_STREAMS" -f architecture/backlog.jq
    ```
 
    If the board read fails, report the error and retry at the next check.

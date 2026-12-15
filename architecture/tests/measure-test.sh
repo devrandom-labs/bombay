@@ -9,7 +9,7 @@ fail() { echo "measure-test: $1"; cat "$work/out"; exit 1; }
 expect() { grep -Fx -- "$1" "$work/out" > /dev/null || fail "missing: $1"; }
 reject() { if grep -F -- "$1" "$work/out" > /dev/null; then fail "unexpected: $1"; fi; }
 
-unset HARNESS_LANES HARNESS_REPO HARNESS_MAIN
+unset HARNESS_LANES HARNESS_LANE_STREAMS HARNESS_REPO HARNESS_MAIN
 mkdir -p "$work/bin" "$work/lane copies"/{runtime,domain,nix}/.cache
 cat > "$work/bin/date" <<'STUB'
 #!/bin/sh
@@ -316,7 +316,7 @@ diff -u <(printf '%s\n' domain fixture nix) <(lanes) || fail 'wrong project lane
 # Two rings joined by #15 and a self-loop. The tails, broken rings and
 # missing dependency must disappear. These cards are outside Phase 1.
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
-  --arg repository fixture/measure -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'loop report failed'
+  --arg repository fixture/measure --arg streams runtime=Runtime,Shared -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'loop report failed'
 {"items":[
   {"content":{"repository":"fixture/measure","number":27,"body":"## Dependencies\n/issues/17"}},
   {"content":{"repository":"fixture/measure","number":9,"body":"## Dependencies\n/issues/11\n/issues/90\n/issues/91"}},
@@ -346,7 +346,7 @@ EXPECTED
 # is done or selectable, or that only an unselectable task waits for, must not
 # appear.
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
-  --arg repository fixture/measure -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'unselectable blocker report failed'
+  --arg repository fixture/measure --arg streams runtime=Runtime,Shared -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'unselectable blocker report failed'
 {"items":[
   {"content":{"repository":"fixture/measure","number":101},"title":"Candidate, no phase","kind":"Task","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
   {"content":{"repository":"fixture/measure","number":102},"title":"Candidate with a phase","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
@@ -388,7 +388,7 @@ cards that block the most open Phase 1 tasks:
 EXPECTED
 
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
-  --arg repository fixture/measure -f architecture/backlog.jq <<< '{"items":[]}' > "$work/out" || fail 'empty board report failed'
+  --arg repository fixture/measure --arg streams runtime=Runtime,Shared -f architecture/backlog.jq <<< '{"items":[]}' > "$work/out" || fail 'empty board report failed'
 diff -u - <(sed -n '/^cards that open tasks wait for and no run can select:$/,/^cards that block the most/p' "$work/out") <<'EXPECTED' || fail 'wrong empty unselectable section'
 cards that open tasks wait for and no run can select:
   none
