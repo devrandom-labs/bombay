@@ -77,21 +77,29 @@ impl ResolvedOutboxPeer {
 /// # Contract (`PLACE-11`)
 ///
 /// The resolver is the only node authority an outbox send has. [`ZenohOutboxTransport`] sends
-/// to exactly the node it returns, and never consults discovery or
-/// [`MeshIdentity::responder_authority`] to pick or check another node. `outbox/<family>` routes
-/// need no placement grant, so an evicted host keeps serving its outbox route.
+/// to the node it returns, or to a redirect hop the identity allows from that node, and uses
+/// discovery only to find that node's runtime and check compatibility. It never checks
+/// placement or [`MeshIdentity::responder_authority`]. `outbox/<family>` routes need no
+/// placement grant, so an evicted host keeps serving its outbox route.
 ///
-/// On a placed mesh, return the node the placement authority names as the recipient entity's
-/// current holder, read through `PlacementAuthorityPort::observe` on the entity's
-/// `PlacementScope` (for a durable entity, `Namespace::placement`). Never return a node learned
-/// from discovery alone: discovery is never authority. Report an unreadable or vacant row as
-/// `Err` so the relay retries, rather than guessing a node.
+/// On a placed mesh, read the recipient entity's row through
+/// [`PlacementAuthorityPort::observe`] on its [`PlacementScope`] (for a durable entity,
+/// `Namespace::placement`). For a live held lease, return its holder. For an unassigned or
+/// vacant row or an expired lease, return an eligible placed member chosen from the authority's
+/// membership: its fenced writer claims the row or refuses. Never return a node learned from
+/// discovery alone, because discovery is never authority. Report an unreadable row as `Err`
+/// so the relay retries.
 ///
-/// A resolver that breaks this contract costs delivery attempts, not single-writer safety. The
-/// recipient entity's writer fence is the recipient's placement-assigned durable writer or
+/// The recipient entity's writer fence is its placement-assigned durable writer or
 /// `GrantGatedEntityRuntime::deliver` (`PLACE-06`), so a placed node's [`OutboxResponder`] must
-/// deliver through that fenced writer: an evicted host then refuses the delivery and records
-/// no receipt.
+/// deliver through that fenced writer. An evicted host then refuses the delivery and records no
+/// receipt. On a [`PublicationAck::RecipientCommitted`] route, a resolver that breaks this
+/// contract costs delivery attempts, not single-writer safety. On a
+/// [`PublicationAck::TransportAccepted`] route, the sender settles before that refusal, so a
+/// delivery to an evicted host is lost.
+///
+/// [`PlacementAuthorityPort::observe`]: crate::ports::placement::PlacementAuthorityPort::observe
+/// [`PlacementScope`]: crate::ports::placement::PlacementScope
 pub trait OutboxPeerResolver: Send + Sync + 'static {
     /// Resolver error conserved when peer resolution is transiently unavailable.
     type Error: Error + Send + Sync + 'static;

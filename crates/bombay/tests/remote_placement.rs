@@ -1242,9 +1242,11 @@ mod durable_handoff {
         .expect("the durable handoff witness finishes in bound");
     }
 
-    /// `PLACE-11`: an outbox resolver backed by discovery alone still routes to evicted host A,
-    /// whose `outbox/<family>` route needs no grant. A's fenced writer refuses the delivery and
-    /// records no receipt, so the same token commits once at the authority's holder B.
+    /// `PLACE-11` / `PLACE-06`: the recipient-side fence the `OutboxPeerResolver` contract rests
+    /// on. A delivery that reaches evicted host A, as one routed by a resolver backed by discovery
+    /// alone would, is refused by A's fenced writer with no receipt recorded, so the same token
+    /// commits once at the authority's holder B. `remote_outbox` covers the Zenoh send leg, which
+    /// adds no fence.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_evicted_host_refuses_an_outbox_delivery_its_successor_commits() {
         timeout(BOUND, async {
@@ -1300,11 +1302,12 @@ mod durable_handoff {
                 ),
                 "the evicted host refuses the outbox delivery: {evicted:?}"
             );
+            let committed = account_b
+                .deliver_outbox(delivery, Credit(5))
+                .await
+                .expect("the authority's holder takes the delivery");
             assert_eq!(
-                account_b
-                    .deliver_outbox(delivery, Credit(5))
-                    .await
-                    .expect("the authority's holder takes the delivery"),
+                committed,
                 Handled::Decided(Decision::Changed(LedgerState {
                     balance: 35,
                     applied: 3
