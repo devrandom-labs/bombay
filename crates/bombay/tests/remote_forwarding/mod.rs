@@ -30,7 +30,7 @@ use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use tokio::time::{sleep, timeout};
 
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
-use super::network_support::network::reserve_listener;
+use super::network_support::network::reserve_localhost_addresses;
 
 const TARGET_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const TARGET_TWO_AID: &str = "EGhvc3QtMgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -470,13 +470,6 @@ fn deployment() -> DeploymentId {
     DeploymentId::try_from(Box::<str>::from("remote-forwarding")).expect("valid deployment")
 }
 
-fn free_address() -> String {
-    let listener = reserve_listener();
-    let port = listener.local_addr().expect("bound port").port();
-    drop(listener);
-    format!("localhost:{port}")
-}
-
 fn default_grants() -> BTreeSet<(PrincipalAid, OperationPermission)> {
     BTreeSet::from([
         // Caller holds ONLY Send (must NOT inherit Gateway's Stop/Administer!).
@@ -588,8 +581,7 @@ async fn start_gateway(
 async fn direct_call_and_disabled_gateway_are_unreachable_without_direct_link() {
     timeout(BOUND, async {
         let grants = default_grants();
-        let target_addr = free_address();
-        let gw_addr = free_address();
+        let [target_addr, gw_addr] = reserve_localhost_addresses::<2>();
 
         let target = start_target(
             TARGET_AID,
@@ -648,8 +640,7 @@ async fn direct_call_and_disabled_gateway_are_unreachable_without_direct_link() 
 async fn three_node_mtls_forwarding_enforces_caller_delegation_and_permissions() {
     timeout(BOUND, async {
         let grants = default_grants();
-        let target_addr = free_address();
-        let gw_addr = free_address();
+        let [target_addr, gw_addr] = reserve_localhost_addresses::<2>();
         let observed = Arc::new(Mutex::new(Vec::new()));
 
         let target = start_target(
@@ -757,8 +748,7 @@ async fn three_node_mtls_forwarding_enforces_caller_delegation_and_permissions()
 async fn gateway_policy_refusal_drops_unanswered_never_fabricating_denial() {
     timeout(BOUND, async {
         let grants = default_grants();
-        let target_addr = free_address();
-        let gw_addr = free_address();
+        let [target_addr, gw_addr] = reserve_localhost_addresses::<2>();
         let refusals = Arc::new(AtomicUsize::new(0));
 
         let target = start_target(
@@ -831,9 +821,7 @@ async fn gateway_policy_refusal_drops_unanswered_never_fabricating_denial() {
 async fn two_hop_gateway_routes_same_sequence_to_distinct_targets_and_recovers_after_restart() {
     timeout(BOUND, async {
         let grants = default_grants();
-        let t1_addr = free_address();
-        let t2_addr = free_address();
-        let gw_addr = free_address();
+        let [t1_addr, t2_addr, gw_addr] = reserve_localhost_addresses::<3>();
 
         let target_one = start_target(
             TARGET_AID,
