@@ -11,9 +11,14 @@ use behavior_actors::proxy::{
 };
 use behavior_actors::worker::ImmediateStartup;
 
+use proptest::prelude::{
+    Just, ProptestConfig, Strategy, prop_assert_eq, prop_assume, prop_oneof, proptest,
+};
+
 use super::{
-    ActivationId, ActiveSlot, DispatchId, DrainProgress, DrainStage, DrainingSlot, EntitySlot,
-    Refusal, ReservationCount, RetirementMode, SlotEffect, SlotEffectBatch, SlotEvent,
+    ActivatingSlot, ActivationId, ActivationWaiter, ActiveSlot, DispatchId, DrainFailure,
+    DrainProgress, DrainStage, DrainingSlot, EntitySlot, LifecycleEdge, LifecyclePhase, Refusal,
+    ReservationCount, RetirementMode, SlotEffect, SlotEffectBatch, SlotEvent, TransitionEvidence,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -545,5 +550,140 @@ mod family_closure_tests {
             assert_eq!(drain, SlotDrainDisposition::Forced(expected));
             assert!(effects.as_slice().is_empty());
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RevokeSubject {
+    Inactive,
+    Activating,
+    Active(ReservationCount),
+    Draining(DrainProgress),
+    Retiring,
+}
+
+fn generation() -> impl Strategy<Value = ActivationId> {
+    prop_oneof![
+        Just(NonZeroU64::MIN),
+        Just(NonZeroU64::new(2).expect("two is nonzero")),
+        Just(NonZeroU64::new(u64::MAX - 1).expect("MAX-1 is nonzero")),
+        Just(NonZeroU64::MAX),
+        (1..=u64::MAX).prop_map(|value| NonZeroU64::new(value).expect("range excludes zero")),
+    ]
+    .prop_map(ActivationId::new)
+}
+
+fn reservations() -> impl Strategy<Value = NonZeroUsize> {
+    prop_oneof![
+        Just(NonZeroUsize::MIN),
+        Just(NonZeroUsize::new(usize::MAX - 1).expect("MAX-1 is nonzero")),
+        Just(NonZeroUsize::MAX),
+        (1..=usize::MAX).prop_map(|value| NonZeroUsize::new(value).expect("range excludes zero")),
+    ]
+}
+
+fn revoke_subject() -> impl Strategy<Value = RevokeSubject> {
+    prop_oneof![
+        Just(RevokeSubject::Inactive),
+        Just(RevokeSubject::Activating),
+        Just(RevokeSubject::Active(ReservationCount::Drained)),
+        reservations().prop_map(|count| RevokeSubject::Active(ReservationCount::Pending(count))),
+        Just(RevokeSubject::Draining(DrainProgress::FenceAcknowledgement)),
+        reservations()
+            .prop_map(|count| RevokeSubject::Draining(DrainProgress::Reservations(count))),
+        Just(RevokeSubject::Retiring),
+    ]
+}
+
+fn revoke_slot(subject: RevokeSubject, activation_id: ActivationId) -> EntitySlot<u8, u8, u8> {
+    match subject {
+        RevokeSubject::Inactive => EntitySlot::Inactive,
+        RevokeSubject::Activating => EntitySlot::Activating(ActivatingSlot {
+            activation_id,
+            waiters: vec![ActivationWaiter {
+                dispatch_id: dispatch(1),
+                command: 4,
+            }],
+            waiter_limit: NonZeroUsize::MIN,
+        }),
+        RevokeSubject::Active(reservations) => EntitySlot::Active(ActiveSlot {
+            activation_id,
+            endpoint: 5,
+            lease: 6,
+            reservations,
+        }),
+        RevokeSubject::Draining(progress) => EntitySlot::Draining(DrainingSlot {
+            activation_id,
+            endpoint: 5,
+            lease: 6,
+            progress,
+        }),
+        RevokeSubject::Retiring => EntitySlot::Retiring { activation_id },
+    }
+}
+
+const fn revoke_failure(subject: RevokeSubject) -> Option<DrainFailure> {
+    match subject {
+        RevokeSubject::Active(ReservationCount::Drained) => Some(DrainFailure {
+            stage: DrainStage::FenceEnqueue,
+            outstanding_reservations: 0,
+        }),
+        RevokeSubject::Active(ReservationCount::Pending(count))
+        | RevokeSubject::Draining(DrainProgress::Reservations(count)) => Some(DrainFailure {
+            stage: DrainStage::Reservations,
+            outstanding_reservations: count.get(),
+        }),
+        RevokeSubject::Draining(DrainProgress::FenceAcknowledgement) => Some(DrainFailure {
+            stage: DrainStage::FenceAcknowledgement,
+            outstanding_reservations: 0,
+        }),
+        RevokeSubject::Inactive | RevokeSubject::Activating | RevokeSubject::Retiring => None,
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn prop_revoke_current_incarnation_retires_forced_without_fence(
+        subject in revoke_subject(),
+        current in generation(),
+    ) {
+        let slot = revoke_slot(subject, current);
+        let phase = slot.phase();
+        let decided = slot.decide(SlotEvent::Revoke { activation_id: current });
+        let Some(failure) = revoke_failure(subject) else {
+            prop_assert_eq!(decided.state.phase(), phase);
+            prop_assert_eq!(decided.state.activation_id(), (phase != LifecyclePhase::Inactive).then_some(current));
+            prop_assert_eq!(decided.effects.as_slice().len(), 0);
+            prop_assert_eq!(decided.evidence, TransitionEvidence::Ignored);
+            return Ok(());
+        };
+        prop_assert_eq!(decided.state.phase(), LifecyclePhase::Retiring);
+        prop_assert_eq!(decided.state.activation_id(), Some(current));
+        prop_assert_eq!(decided.evidence, TransitionEvidence::Traversed(LifecycleEdge::Revoke));
+        let [SlotEffect::Retire { activation_id, lease, retirement }] = decided.effects.as_slice() else {
+            panic!("revoke emits exactly one retirement, never a fence: {:?}", decided.effects.as_slice());
+        };
+        prop_assert_eq!(*activation_id, current);
+        prop_assert_eq!(*lease, 6);
+        prop_assert_eq!(*retirement, RetirementMode::Forced(failure));
+    }
+
+    #[test]
+    fn prop_revoke_stale_generation_is_ignored_in_every_phase(
+        subject in revoke_subject(),
+        current in generation(),
+        revoked in generation(),
+    ) {
+        prop_assume!(current != revoked);
+        let slot = revoke_slot(subject, current);
+        let phase = slot.phase();
+        let installed = slot.activation_id();
+        let decided = slot.decide(SlotEvent::Revoke { activation_id: revoked });
+        prop_assert_eq!(decided.state.phase(), phase);
+        prop_assert_eq!(decided.state.activation_id(), installed);
+        prop_assert_eq!(decided.effects.as_slice().len(), 0);
+        prop_assert_eq!(decided.evidence, TransitionEvidence::Ignored);
     }
 }

@@ -62,6 +62,22 @@ pub enum Passivation {
     ShuttingDown,
 }
 
+/// Outcome of retiring one exact incarnation after its ownership ended (`FAIL-02`).
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revocation {
+    /// Admission closed for the exact incarnation at this call's linearization point.
+    Begun,
+    /// The exact incarnation was already draining or retiring.
+    AlreadyRetiring,
+    /// The exact activation is still in flight and cannot be retired yet.
+    Activating,
+    /// The exact incarnation no longer exists; a replacement may be in flight.
+    Gone,
+    /// Family shutdown already owns draining and retirement.
+    ShuttingDown,
+}
+
 /// Runtime port implemented once by an actor runtime integration.
 ///
 /// Bombay implements this port without exposing its addresses or
@@ -235,6 +251,37 @@ where
     inner: Arc<Runtime<Id, Command, Port>>,
 }
 
+/// Classify one installed drain or revoke decision for the exact `requested` incarnation.
+///
+/// `Activating` and `AlreadyRetiring` name the requested incarnation only; a
+/// replacement installed under another activation reads as `Gone`.
+fn revocation(
+    evidence: TransitionEvidence,
+    phase: LifecyclePhase,
+    installed: Option<ActivationId>,
+    requested: ActivationId,
+) -> Revocation {
+    if let TransitionEvidence::Traversed(LifecycleEdge::BeginDrain | LifecycleEdge::Revoke) =
+        evidence
+    {
+        return Revocation::Begun;
+    }
+    if installed != Some(requested) {
+        return Revocation::Gone;
+    }
+    match phase {
+        LifecyclePhase::Activating => Revocation::Activating,
+        LifecyclePhase::Draining | LifecyclePhase::Retiring => Revocation::AlreadyRetiring,
+        LifecyclePhase::Inactive | LifecyclePhase::Active => Revocation::Gone,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RetirementRequest {
+    Drain,
+    Revoke,
+}
+
 enum EntityAdmission {
     Open,
     Closed,
@@ -316,6 +363,10 @@ where
                 None,
             )),
         }
+    }
+
+    pub(super) const fn runtime(&self) -> &Arc<Runtime<Id, Command, Port>> {
+        &self.inner
     }
 
     #[cfg(feature = "durable")]
@@ -804,15 +855,51 @@ where
         }
     }
 
-    #[cfg(feature = "durable")]
-    fn drain_activation(self: &Arc<Self>, id: &EntityId<Id>, activation: ActivationId) {
+    pub(super) const fn port(&self) -> &Port {
+        &self.port
+    }
+
+    pub(super) fn drain_activation(
+        self: &Arc<Self>,
+        id: &EntityId<Id>,
+        activation: ActivationId,
+    ) -> Revocation {
+        self.retire_activation(id, activation, RetirementRequest::Drain)
+    }
+
+    pub(super) fn revoke_activation(
+        self: &Arc<Self>,
+        id: &EntityId<Id>,
+        activation: ActivationId,
+    ) -> Revocation {
+        self.retire_activation(id, activation, RetirementRequest::Revoke)
+    }
+
+    fn retire_activation(
+        self: &Arc<Self>,
+        id: &EntityId<Id>,
+        activation: ActivationId,
+        request: RetirementRequest,
+    ) -> Revocation {
         let admission = self
             .admission
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if matches!(*admission, EntityAdmission::Open) {
-            self.interpret(self.directory.begin_drain(id, activation));
+        if matches!(*admission, EntityAdmission::Closed) {
+            return Revocation::ShuttingDown;
         }
+        let decision = match request {
+            RetirementRequest::Drain => self.directory.begin_drain(id, activation),
+            RetirementRequest::Revoke => self.directory.revoke(id, activation),
+        };
+        let revocation = revocation(
+            decision.evidence,
+            decision.phase,
+            decision.activation_id,
+            activation,
+        );
+        self.interpret(decision);
+        revocation
     }
 
     fn interpret(
@@ -1106,7 +1193,14 @@ where
                 WorkRequest::Register(task) => tasks.track_durable(task),
                 WorkRequest::Drain => {
                     if let Some(runtime) = weak.upgrade() {
-                        runtime.drain_activation(&id, activation);
+                        // The writer's drain request is fire-and-forget; every outcome is settled by the lifecycle.
+                        match runtime.drain_activation(&id, activation) {
+                            Revocation::Begun
+                            | Revocation::AlreadyRetiring
+                            | Revocation::Activating
+                            | Revocation::Gone
+                            | Revocation::ShuttingDown => {}
+                        }
                     }
                 }
             }),
@@ -1340,4 +1434,6 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert!(records[0].is_ok());
     }
+
+    mod revocation;
 }

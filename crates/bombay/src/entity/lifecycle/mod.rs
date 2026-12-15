@@ -294,6 +294,11 @@ pub enum SlotEvent<Command, Endpoint, Lease> {
         /// Incarnation whose fence completed.
         activation_id: ActivationId,
     },
+    /// Ownership of this incarnation ended; retire it without a processing fence (`FAIL-02`).
+    Revoke {
+        /// Incarnation whose ownership ended.
+        activation_id: ActivationId,
+    },
     /// Graceful draining failed and policy requires forced retirement.
     ForceDrain {
         /// Incarnation being drained.
@@ -552,16 +557,7 @@ impl<Command, Endpoint, Lease> EntitySlot<Command, Endpoint, Lease> {
                 }
             }
             Self::Draining(state) => {
-                let failure = match state.progress {
-                    DrainProgress::Reservations(count) => DrainFailure {
-                        stage: DrainStage::Reservations,
-                        outstanding_reservations: count.get(),
-                    },
-                    DrainProgress::FenceAcknowledgement => DrainFailure {
-                        stage: DrainStage::FenceAcknowledgement,
-                        outstanding_reservations: 0,
-                    },
-                };
+                let failure = drain_failure(state.progress);
                 ClosedSlot {
                     state: Self::Retiring {
                         activation_id: state.activation_id,
@@ -829,10 +825,10 @@ fn fail_activation<C, E, L>(
     }
 }
 
-fn decide_active<C, E: Clone, L>(
-    state: ActiveSlot<E, L>,
-    event: SlotEvent<C, E, L>,
-) -> SlotDecision<C, E, L> {
+fn decide_active<Command, Endpoint: Clone, Lease>(
+    state: ActiveSlot<Endpoint, Lease>,
+    event: SlotEvent<Command, Endpoint, Lease>,
+) -> SlotDecision<Command, Endpoint, Lease> {
     match event {
         SlotEvent::Dispatch {
             dispatch_id,
@@ -865,6 +861,14 @@ fn decide_active<C, E: Clone, L>(
         SlotEvent::BeginDrain { activation_id } => {
             match state.activation_id.classify(activation_id, ()) {
                 Generation::Current(()) => begin_drain(state),
+                Generation::Stale(()) => {
+                    decision(EntitySlot::Active(state), SlotEffectBatch::default())
+                }
+            }
+        }
+        SlotEvent::Revoke { activation_id } => {
+            match state.activation_id.classify(activation_id, ()) {
+                Generation::Current(()) => revoke_active(state),
                 Generation::Stale(()) => {
                     decision(EntitySlot::Active(state), SlotEffectBatch::default())
                 }
@@ -950,10 +954,10 @@ fn begin_drain<C, E: Clone, L>(state: ActiveSlot<E, L>) -> SlotDecision<C, E, L>
     }
 }
 
-fn decide_draining<C, E: Clone, L>(
-    state: DrainingSlot<E, L>,
-    event: SlotEvent<C, E, L>,
-) -> SlotDecision<C, E, L> {
+fn decide_draining<Command, Endpoint: Clone, Lease>(
+    state: DrainingSlot<Endpoint, Lease>,
+    event: SlotEvent<Command, Endpoint, Lease>,
+) -> SlotDecision<Command, Endpoint, Lease> {
     match event {
         SlotEvent::Dispatch {
             dispatch_id,
@@ -990,11 +994,22 @@ fn decide_draining<C, E: Clone, L>(
             activation_id,
             failure,
         } => match state.activation_id.classify(activation_id, failure) {
-            Generation::Current(failure) => force_drain(state, failure),
+            Generation::Current(failure) => force_drain(state, failure, LifecycleEdge::ForceDrain),
             Generation::Stale(_) => {
                 decision(EntitySlot::Draining(state), SlotEffectBatch::default())
             }
         },
+        SlotEvent::Revoke { activation_id } => {
+            match state.activation_id.classify(activation_id, ()) {
+                Generation::Current(()) => {
+                    let failure = drain_failure(state.progress);
+                    force_drain(state, failure, LifecycleEdge::Revoke)
+                }
+                Generation::Stale(()) => {
+                    decision(EntitySlot::Draining(state), SlotEffectBatch::default())
+                }
+            }
+        }
         SlotEvent::ActivationSucceeded {
             activation_id,
             lease,
@@ -1064,18 +1079,63 @@ fn acknowledge_fence<C, E, L>(state: DrainingSlot<E, L>) -> SlotDecision<C, E, L
     }
 }
 
-fn force_drain<C, E, L>(state: DrainingSlot<E, L>, failure: DrainFailure) -> SlotDecision<C, E, L> {
-    traversed(
-        EntitySlot::Retiring {
-            activation_id: state.activation_id,
+fn force_drain<Command, Endpoint, Lease>(
+    state: DrainingSlot<Endpoint, Lease>,
+    failure: DrainFailure,
+    edge: LifecycleEdge,
+) -> SlotDecision<Command, Endpoint, Lease> {
+    retire_forced(state.activation_id, state.lease, failure, edge)
+}
+
+fn revoke_active<Command, Endpoint, Lease>(
+    state: ActiveSlot<Endpoint, Lease>,
+) -> SlotDecision<Command, Endpoint, Lease> {
+    let failure = match state.reservations {
+        ReservationCount::Pending(count) => DrainFailure {
+            stage: DrainStage::Reservations,
+            outstanding_reservations: count.get(),
         },
+        ReservationCount::Drained => DrainFailure {
+            stage: DrainStage::FenceEnqueue,
+            outstanding_reservations: 0,
+        },
+    };
+    retire_forced(
+        state.activation_id,
+        state.lease,
+        failure,
+        LifecycleEdge::Revoke,
+    )
+}
+
+fn retire_forced<Command, Endpoint, Lease>(
+    activation_id: ActivationId,
+    lease: Lease,
+    failure: DrainFailure,
+    edge: LifecycleEdge,
+) -> SlotDecision<Command, Endpoint, Lease> {
+    traversed(
+        EntitySlot::Retiring { activation_id },
         SlotEffectBatch::one(SlotEffect::Retire {
-            activation_id: state.activation_id,
-            lease: state.lease,
+            activation_id,
+            lease,
             retirement: RetirementMode::Forced(failure),
         }),
-        LifecycleEdge::ForceDrain,
+        edge,
     )
+}
+
+const fn drain_failure(progress: DrainProgress) -> DrainFailure {
+    match progress {
+        DrainProgress::Reservations(count) => DrainFailure {
+            stage: DrainStage::Reservations,
+            outstanding_reservations: count.get(),
+        },
+        DrainProgress::FenceAcknowledgement => DrainFailure {
+            stage: DrainStage::FenceAcknowledgement,
+            outstanding_reservations: 0,
+        },
+    }
 }
 
 fn reject_failed_delivery<Command, Endpoint, Lease>(

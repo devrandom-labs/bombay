@@ -50,8 +50,8 @@ pub use lifecycle::{
 };
 pub use placement::{
     GrantGatedActivationError, GrantGatedEndpoint, GrantGatedEntityRuntime, GrantGatedLease,
-    GrantGatedRetirementFailure, NoopPlacementObserver, PlacementActivationObserver,
-    PlacementScopeResolver,
+    GrantGatedRetirementFailure, NoopPlacementObserver, OwnershipEnforcement,
+    PlacementActivationObserver, PlacementScopeResolver,
 };
 pub use retirement::{
     EntityShutdown, EntityShutdownDisposition, FailedRetirement, UnsettledEntity,
@@ -60,7 +60,7 @@ pub use retirement::{
 pub use retirement::{FamilyRetirement, FamilyRetirementParts};
 pub use runtime::{
     Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, FenceFailure,
-    LocalEntityRuntime, Passivation,
+    LocalEntityRuntime, Passivation, Revocation,
 };
 
 /// A stable, typed identifier for a logical entity.

@@ -636,6 +636,15 @@ where
         )
     }
 
+    /// Retire an exact incarnation whose ownership ended, skipping the processing fence (`FAIL-02`).
+    pub fn revoke(
+        &self,
+        entity_id: &EntityId<I>,
+        activation_id: ActivationId,
+    ) -> InstalledSlotDecision<I, C, E, L> {
+        self.submit_or_inactive(entity_id, SlotEvent::Revoke { activation_id })
+    }
+
     /// Submit an exact-incarnation termination observation.
     pub fn terminated(
         &self,

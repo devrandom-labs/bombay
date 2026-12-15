@@ -28,8 +28,8 @@ pub use crate::domain::placement::{
 };
 
 pub use active::{
-    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck,
-    ReconcileOutcome, ReservedScopeSlot, SlotPromotionError,
+    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck, ClaimStanding,
+    GrantRenewalError, ReconcileOutcome, ReservedScopeSlot, RetirementPace, SlotPromotionError,
 };
 pub use membership::{
     MemberEligibility, MembershipCapacityError, MembershipConfig, MembershipPolicy,

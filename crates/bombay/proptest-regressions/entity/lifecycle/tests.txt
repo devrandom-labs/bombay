@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 43f3ff6d19a6dbcb412051727777148ebace4f3c0e3e2c1994b17a37db6c36f0 # shrinks to subject = Active(Drained), current = ActivationId(1)
