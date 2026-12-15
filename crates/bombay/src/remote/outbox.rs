@@ -73,6 +73,25 @@ impl ResolvedOutboxPeer {
 
 /// Narrow Layer 3 peer-resolution seam mapping a durable recipient [`OwnedStreamScope`]
 /// to its target [`ResolvedOutboxPeer`].
+///
+/// # Contract (`PLACE-11`)
+///
+/// The resolver is the only node authority an outbox send has. [`ZenohOutboxTransport`] sends
+/// to exactly the node it returns, and never consults discovery or
+/// [`MeshIdentity::responder_authority`] to pick or check another node. `outbox/<family>` routes
+/// need no placement grant, so an evicted host keeps serving its outbox route.
+///
+/// On a placed mesh, return the node the placement authority names as the recipient entity's
+/// current holder, read through `PlacementAuthorityPort::observe` on the entity's
+/// `PlacementScope` (for a durable entity, `Namespace::placement`). Never return a node learned
+/// from discovery alone: discovery is never authority. Report an unreadable or vacant row as
+/// `Err` so the relay retries, rather than guessing a node.
+///
+/// A resolver that breaks this contract costs delivery attempts, not single-writer safety. The
+/// recipient entity's writer fence is the recipient's placement-assigned durable writer or
+/// `GrantGatedEntityRuntime::deliver` (`PLACE-06`), so a placed node's [`OutboxResponder`] must
+/// deliver through that fenced writer: an evicted host then refuses the delivery and records
+/// no receipt.
 pub trait OutboxPeerResolver: Send + Sync + 'static {
     /// Resolver error conserved when peer resolution is transiently unavailable.
     type Error: Error + Send + Sync + 'static;
