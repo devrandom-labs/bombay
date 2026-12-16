@@ -710,6 +710,8 @@ where
                 .await
                 .map_err(BarrierPending::from),
             SlotSettlement::Retirement(retirement) => {
+                // A forced retirement may leave a detached durable job; its write stays
+                // covered by the lower-bound rule (Decision 3).
                 let _mode: RetirementMode = retirement.await;
                 Ok(())
             }

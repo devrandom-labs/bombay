@@ -54,7 +54,8 @@ pub(crate) trait DurablePort: sealed::Sealed + Send + Sync + 'static {
 pub enum BarrierPending {
     /// An activation is in flight; retry once it settles.
     Activating,
-    /// The family is shutting down and owns every remaining incarnation.
+    /// The family is shutting down and owns every remaining incarnation. It can no longer
+    /// quiesce, so retrying is useless: abort the attempt or let the source lease lapse.
     ShuttingDown,
     /// The fence could not be enqueued on the active incarnation.
     FenceEnqueue,

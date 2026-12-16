@@ -24,7 +24,7 @@ use tokio::time::{sleep, timeout};
 use crate::address::ApplicationAddresses;
 use crate::application::MailboxCapacity;
 use crate::domain::durable::StreamVersion;
-use crate::domain::placement::MigrationStartRefusal;
+use crate::domain::placement::{MigrationGateRefusal, MigrationStartRefusal, QuiescenceRefusal};
 use crate::durable::placement::{
     AdmissionRefusal, FenceRefusal, Holder, InMemoryAssignmentError, PlacementClaim, PlacementScope,
 };
@@ -811,6 +811,42 @@ async fn c07g_a_source_lapsing_behind_the_barrier_is_refused_by_the_record() {
     );
     let read = scenario.migration("wallet").await;
     assert_eq!(read.active, Some(MigrationStanding::Frozen(freeze)));
+    drop(host);
+    scenario.shut_down().await;
+}
+
+/// `C-07g`: an abort while the barrier waits reopens the gate, so the re-observed gate refuses
+/// the quiescence before the record.
+#[tokio::test]
+async fn c07g_an_abort_behind_the_barrier_is_refused_by_the_reopened_gate() {
+    let mut scenario = PlannedScenario::boot();
+    let host = scenario.host().wallet("wallet");
+    assert_eq!(changed(scenario.commit(&host).await), 1);
+    let in_flight = scenario.spawn(&host);
+    let held = scenario.held().await;
+    let freeze = scenario.freeze("wallet", 1).await;
+    let quiescing = PlannedScenario::spawn_quiesce(&host, &freeze);
+    sleep(SETTLE).await;
+    assert!(!quiescing.is_finished(), "the barrier waits for the turn");
+    let abort = MigrationAuthorityPort::abort(&scenario.authority, &freeze)
+        .await
+        .expect("abort answers");
+    assert_eq!(abort, AbortOutcome::Reopened);
+    scenario.land(held).await;
+    assert_eq!(changed(in_flight.await.expect("joined")), 2);
+
+    let refused = quiescing.await.expect("joined");
+    assert!(
+        matches!(
+            refused,
+            Err(QuiesceError::Quiescence(QuiescenceRefusal::Gate(
+                MigrationGateRefusal::Open
+            )))
+        ),
+        "{refused:?}"
+    );
+    let read = scenario.migration("wallet").await;
+    assert_eq!(read.active, None);
     drop(host);
     scenario.shut_down().await;
 }

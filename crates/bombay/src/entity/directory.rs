@@ -221,7 +221,8 @@ pub(super) enum SlotSettlement<Endpoint> {
     Activating,
     /// An active incarnation: its fence acknowledgement settles every admitted turn.
     Fence(Endpoint),
-    /// Admission is closed and retirement is in progress.
+    /// Admission is closed and retirement is in progress. A forced retirement may leave a
+    /// detached durable job, whose write the lower-bound rule covers (Decision 3).
     Retirement(Observation<RetirementMode>),
 }
 
