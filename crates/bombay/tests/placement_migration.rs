@@ -3,6 +3,8 @@
 //! transfer interleaving, and a `prop_` interleaving property over the in-memory authority.
 #![cfg(feature = "conformance")]
 
+use core::convert::Infallible;
+use core::fmt::Debug;
 use core::future::{Future, ready};
 use core::num::NonZeroU64;
 use core::pin::pin;
@@ -14,12 +16,13 @@ use bombay::ports::identity::{ActorName, PrincipalAid};
 use bombay::ports::placement::{
     AbortOutcome, Affinity, AttemptEnd, AuthorityClock, AuthorityTime, DeploymentId, Durability,
     FamilyPolicy, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder,
-    InMemoryPlacementAuthority, MemberEligibility, MigrationAuthorityPort, MigrationPortError,
-    MigrationRead, MigrationRefusal, MigrationStanding, NodeAid, OwnedCandidate,
-    OwnedPlacementPolicy, Ownership, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim,
-    PlacementGrant, PlacementMode, PlacementPortError, PlacementRead, PlacementScope, ProtocolName,
-    QuiescedImage, ReplicationMode, Resources, RuntimeSessionId, ScopedActorId, SourceFreeze,
-    StaticMembership, StreamVersion, TenantId,
+    InMemoryPlacementAuthority, MemberEligibility, MigrationAuthorityPort, MigrationId,
+    MigrationPortError, MigrationRead, MigrationRefusal, MigrationStanding, NodeAid,
+    OwnedCandidate, OwnedPlacementPolicy, Ownership, OwnershipEpoch, PlacementAuthorityMode,
+    PlacementAuthorityPort, PlacementClaim, PlacementGrant, PlacementMode, PlacementPortError,
+    PlacementRead, PlacementReadError, PlacementScope, ProtocolName, QuiescedImage,
+    ReplicationMode, Resources, RuntimeSessionId, ScopedActorId, SourceFreeze, StaticMembership,
+    StreamVersion, TenantId,
 };
 use bombay::testing::conformance::placement::{
     MigrationConformanceFailure, MigrationLaw, PlacementFaultError, PlacementFaultMode,
@@ -150,6 +153,109 @@ async fn reference_fixture_passes_every_migration_law() {
     assert_eq!(codes, ["MIG-01", "MIG-02", "MIG-03", "MIG-06"]);
 }
 
+/// Run every migration law through `Arc<A>`, which must delegate the port unchanged.
+struct SharedFixture;
+
+impl PlacementFixture for SharedFixture {
+    type Authority = Arc<ReferencePlacementAuthority>;
+    type Clock = ReferencePlacementAuthority;
+    type Error = ReferencePlacementFixtureError;
+
+    fn open(&self) -> impl Future<Output = Result<Self::Authority, Self::Error>> + Send {
+        ready(Ok(Arc::new(ReferencePlacementAuthority::standard())))
+    }
+
+    fn clock(&self, authority: &Self::Authority) -> Self::Clock {
+        ReferencePlacementAuthority::clone(authority)
+    }
+
+    fn advance_clock_by(
+        &self,
+        authority: &Self::Authority,
+        delta: NonZeroU64,
+    ) -> impl Future<Output = Result<AuthorityTime, Self::Error>> + Send {
+        ready(
+            authority
+                .advance_clock_by(delta)
+                .map_err(ReferencePlacementFixtureError::Clock),
+        )
+    }
+
+    fn set_member_eligibility(
+        &self,
+        authority: &Self::Authority,
+        deployment: &DeploymentId,
+        holder: &Holder,
+        eligibility: MemberEligibility,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(
+            authority
+                .membership()
+                .set_member(deployment.clone(), holder.clone(), eligibility)
+                .map_err(ReferencePlacementFixtureError::Membership),
+        )
+    }
+}
+
+#[tokio::test]
+async fn shared_authority_passes_every_migration_law() {
+    run_migration_conformance(&SharedFixture)
+        .await
+        .expect("Arc<A> delegates MIG-01/02/03/06");
+}
+
+#[tokio::test]
+async fn local_mode_delegates_the_migration_port() {
+    let [a, b, c] = holders();
+    let authority = PlacementAuthorityMode::local(dep(), a.clone());
+    let sc = scope("local");
+    let source = authority
+        .acquire(acquisition(sc.clone(), a, GrantAcquisitionMode::Acquire))
+        .await
+        .expect("hold")
+        .into_claim();
+    let freeze = freeze_of(1, &source, &b);
+    authority.freeze(freeze.clone()).await.expect("freeze");
+    assert!(matches!(
+        authority.freeze(freeze_of(2, &source, &c)).await,
+        Err(MigrationPortError::Refused(MigrationRefusal::AlreadyActive { active }))
+            if active == freeze.id()
+    ));
+    assert_eq!(
+        authority
+            .record_quiescence(&freeze, StreamVersion::new(3))
+            .await
+            .expect("record"),
+        QuiescedImage {
+            migration: freeze.id(),
+            recovery: StreamVersion::new(3),
+        }
+    );
+    assert_eq!(
+        authority.abort(&freeze).await.expect("abort"),
+        AbortOutcome::Reopened
+    );
+    assert_eq!(
+        authority.migration(&sc).await.expect("read"),
+        MigrationRead {
+            active: None,
+            last: Some(AttemptEnd::Aborted(freeze)),
+            handoff: None,
+        }
+    );
+}
+
+fn unavailable<T>(
+    outcome: &Result<T, MigrationPortError<PlacementFaultError<Infallible>>>,
+) -> bool {
+    matches!(
+        outcome,
+        Err(MigrationPortError::Placement(
+            PlacementPortError::Unavailable(PlacementFaultError::InjectedUnavailable)
+        ))
+    )
+}
+
 #[tokio::test]
 async fn fault_injection_conserves_unavailable_and_uncertain_migration_outcomes() {
     let authority = ReferencePlacementAuthority::standard();
@@ -165,14 +271,10 @@ async fn fault_injection_conserves_unavailable_and_uncertain_migration_outcomes(
         .expect("hold")
         .into_claim();
     let freeze = freeze_of(1, &source, &b);
+    let recovery = StreamVersion::new(3);
 
     authority.set_fault_mode(PlacementFaultMode::Unavailable);
-    assert!(matches!(
-        authority.freeze(freeze.clone()).await,
-        Err(MigrationPortError::Placement(
-            PlacementPortError::Unavailable(PlacementFaultError::InjectedUnavailable)
-        ))
-    ));
+    assert!(unavailable(&authority.freeze(freeze.clone()).await));
     assert!(matches!(
         authority.migration(&sc).await,
         Err(PlacementPortError::Unavailable(
@@ -196,6 +298,37 @@ async fn fault_injection_conserves_unavailable_and_uncertain_migration_outcomes(
             PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
         ))
     ));
+
+    authority.set_fault_mode(PlacementFaultMode::Unavailable);
+    assert!(unavailable(
+        &authority.record_quiescence(&freeze, recovery).await
+    ));
+    authority.set_fault_mode(PlacementFaultMode::UncertainBeforeCommit);
+    assert!(matches!(
+        authority.record_quiescence(&freeze, recovery).await,
+        Err(MigrationPortError::Placement(
+            PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
+        ))
+    ));
+    assert_eq!(
+        authority.migration(&sc).await.expect("read").active,
+        Some(MigrationStanding::Frozen(freeze.clone()))
+    );
+    authority.set_fault_mode(PlacementFaultMode::UncertainAfterCommit);
+    assert!(matches!(
+        authority.record_quiescence(&freeze, recovery).await,
+        Err(MigrationPortError::Placement(
+            PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
+        ))
+    ));
+    assert_eq!(
+        authority.migration(&sc).await.expect("read").active,
+        Some(MigrationStanding::Quiesced {
+            freeze: freeze.clone(),
+            recovery,
+        })
+    );
+
     assert!(matches!(
         authority.abort(&freeze).await,
         Err(MigrationPortError::Placement(
@@ -214,6 +347,65 @@ async fn fault_injection_conserves_unavailable_and_uncertain_migration_outcomes(
     );
 }
 
+#[test]
+fn freeze_scope_hook_keeps_its_refusals_and_maps_only_new_slot_conditions() {
+    let authority = ReferencePlacementAuthority::standard();
+    let [a, b, c] = holders();
+    authority
+        .membership()
+        .set_member(dep(), a.clone(), MemberEligibility::Eligible)
+        .expect("admit");
+    let sc = scope("hook");
+    let grant =
+        poll_ready(authority.acquire(acquisition(sc.clone(), a, GrantAcquisitionMode::Acquire)))
+            .expect("hold");
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
+    let first = freeze_of(1, &source, &b);
+    let read = || poll_ready(authority.migration(&sc)).expect("read");
+
+    authority.unfreeze_scope(&sc);
+    assert_eq!(read(), MigrationRead::default());
+    assert_eq!(authority.freeze_scope(first.clone()), Ok(()));
+    assert_eq!(authority.freeze_scope(first.clone()), Ok(()));
+    assert_eq!(
+        authority.freeze_scope(freeze_of(2, &source, &c)),
+        Err(PlacementReadError::Migration(
+            MigrationRefusal::AlreadyActive { active: first.id() }
+        ))
+    );
+    let aborted = MigrationRead {
+        active: None,
+        last: Some(AttemptEnd::Aborted(first.clone())),
+        handoff: None,
+    };
+    authority.unfreeze_scope(&sc);
+    assert_eq!(read(), aborted);
+    authority.unfreeze_scope(&sc);
+    assert_eq!(read(), aborted);
+    assert_eq!(
+        authority.freeze_scope(freeze_of(1, &source, &c)),
+        Err(PlacementReadError::Migration(
+            MigrationRefusal::StaleAttempt {
+                high_water: first.id()
+            }
+        ))
+    );
+
+    let second = freeze_of(2, &source, &b);
+    assert_eq!(authority.freeze_scope(second.clone()), Ok(()));
+    let delta = expires_at
+        .0
+        .checked_sub(authority.now().0)
+        .and_then(NonZeroU64::new)
+        .expect("the lease is live");
+    let _now = authority.advance_clock_by(delta).expect("advance");
+    assert_eq!(
+        authority.freeze_scope(second),
+        Err(PlacementReadError::WrongScope)
+    );
+}
+
 // =============================================================================
 // One injected defect per law
 // =============================================================================
@@ -224,6 +416,7 @@ enum Defect {
     AbortIgnoresLast,
     ReopenUnderOtherAttempt,
     ReopenExpiredSource,
+    #[cfg(feature = "durable")]
     ReopenUnderPendingTransfer,
     CommitLeavesActive,
     AcceptRegressedRecord,
@@ -358,6 +551,7 @@ impl MigrationAuthorityPort for DefectiveAuthority {
             | (Defect::ReopenExpiredSource, Ok(AbortOutcome::SourceEnded(_))) => {
                 Ok(AbortOutcome::Reopened)
             }
+            #[cfg(feature = "durable")]
             (
                 Defect::ReopenUnderPendingTransfer,
                 Err(MigrationPortError::Refused(MigrationRefusal::TransferPending)),
@@ -496,127 +690,356 @@ async fn each_injected_defect_fails_its_migration_law() {
     }
 }
 
-// =============================================================================
-// MIG-03 under a pending durable transfer
-// =============================================================================
-
-/// `abort` refuses while a transfer is pending, and the transfer's `confirm` ends the attempt once.
-#[cfg(feature = "durable")]
-async fn transfer_pending_blocks_abort<Authority>(authority: &Authority) -> Result<(), String>
-where
-    Authority: MigrationAuthorityPort + Assignments<String, Error = InMemoryAssignmentError>,
-{
-    let [a, b, _] = holders();
-    let sc = scope("transfer");
-    let source = authority
-        .acquire(acquisition(sc.clone(), a, GrantAcquisitionMode::Acquire))
-        .await
-        .map_err(|error| format!("hold: {error:?}"))?
-        .into_claim();
-    let freeze = freeze_of(1, &source, &b);
-    authority
-        .freeze(freeze.clone())
-        .await
-        .map_err(|error| format!("freeze: {error:?}"))?;
-    let id = String::from("entity");
-    let assignment = authority
-        .reserve(AssignmentRequest {
-            id: &id,
-            scope: &sc,
-            family: &proto(),
-            holder: &b,
-        })
-        .await
-        .map_err(|error| format!("reserve: {error:?}"))?;
-    let pending = authority.abort(&freeze).await;
-    if !matches!(
-        pending,
-        Err(MigrationPortError::Refused(
-            MigrationRefusal::TransferPending
-        ))
-    ) {
-        return Err(format!(
-            "abort under a pending transfer returned {pending:?}"
-        ));
-    }
-    let epoch = assignment.target().epoch;
-    authority
-        .confirm(assignment, epoch)
-        .await
-        .map_err(|error| format!("confirm: {error:?}"))?;
-    let read = authority
-        .migration(&sc)
-        .await
-        .map_err(|error| format!("read: {error:?}"))?;
-    let expected = MigrationRead {
-        active: None,
-        last: Some(AttemptEnd::Overtaken {
-            freeze: freeze.clone(),
-            epoch,
-        }),
-        handoff: None,
-    };
-    if read != expected {
-        return Err(format!(
-            "after confirm read {read:?}, expected {expected:?}"
-        ));
-    }
-    match authority.abort(&freeze).await {
-        Ok(AbortOutcome::SourceEnded(_)) => Ok(()),
-        other => Err(format!("abort after the transfer returned {other:?}")),
-    }
-}
-
-#[cfg(feature = "durable")]
-fn admitted(authority: &ReferencePlacementAuthority) {
-    for member in holders() {
-        authority
-            .membership()
-            .set_member(dep(), member, MemberEligibility::Eligible)
-            .expect("admit");
-    }
-}
-
-#[cfg(feature = "durable")]
+/// The overwrite inversion really overwrites: a higher-id rival replaces the active attempt.
 #[tokio::test]
-async fn pending_transfer_blocks_abort_and_its_confirm_ends_the_attempt() {
-    let authority = ReferencePlacementAuthority::standard();
-    admitted(&authority);
-    transfer_pending_blocks_abort(&authority)
-        .await
-        .expect("MIG-03 under a pending transfer");
-
-    let defective = DefectiveAuthority::new(Defect::ReopenUnderPendingTransfer);
-    admitted(&defective.inner);
-    let outcome = transfer_pending_blocks_abort(&defective).await;
+async fn freeze_overwrite_fails_mig01_by_replacing_the_active_attempt() {
+    let outcome = run_migration_law(
+        &DefectiveFixture {
+            defect: Defect::FreezeOverwritesActive,
+        },
+        MigrationLaw::Mig01FreezeExclusivity,
+    )
+    .await;
     assert!(
-        outcome.as_ref().is_err_and(
-            |detail| detail.starts_with("abort under a pending transfer returned Ok(Reopened)")
+        matches!(
+            &outcome,
+            Err(MigrationConformanceFailure::InvariantViolated { detail, .. })
+                if detail.starts_with("freeze of a higher id while another attempt is active returned Ok(())")
         ),
         "{outcome:?}"
     );
 }
 
 // =============================================================================
-// prop_: every interleaving with acquire, renew and release
+// MIG-03 under a pending durable transfer
+// =============================================================================
+
+#[cfg(feature = "durable")]
+fn refused<T: Debug>(
+    call: &str,
+    outcome: Result<T, MigrationPortError<Cause>>,
+    expected: MigrationRefusal,
+) -> Result<(), String> {
+    match outcome {
+        Err(MigrationPortError::Refused(refusal)) if refusal == expected => Ok(()),
+        other => Err(format!(
+            "{call} returned {other:?}, expected refusal {expected:?}"
+        )),
+    }
+}
+
+#[cfg(feature = "durable")]
+fn same<T: PartialEq + Debug>(what: &str, actual: &T, expected: &T) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!("{what} was {actual:?}, expected {expected:?}"))
+    }
+}
+
+/// What `abort` must report for `source` once its attempt has ended.
+#[cfg(feature = "durable")]
+async fn reopening<Authority: PlacementAuthorityPort>(
+    authority: &Authority,
+    source: &PlacementClaim,
+) -> Result<AbortOutcome, String> {
+    let observed = PlacementAuthorityPort::observe(authority, &source.scope)
+        .await
+        .map_err(|error| format!("observe: {error:?}"))?;
+    Ok(observed
+        .check_claim(source)
+        .map_or_else(AbortOutcome::SourceEnded, |()| AbortOutcome::Reopened))
+}
+
+#[cfg(feature = "durable")]
+async fn hold<Authority: PlacementAuthorityPort>(
+    authority: &Authority,
+    sc: &PlacementScope,
+    holder: Holder,
+) -> Result<PlacementGrant, String> {
+    authority
+        .acquire(acquisition(
+            sc.clone(),
+            holder,
+            GrantAcquisitionMode::Acquire,
+        ))
+        .await
+        .map_err(|error| format!("hold: {error:?}"))
+}
+
+#[cfg(feature = "durable")]
+async fn reserve_for<Authority>(
+    authority: &Authority,
+    sc: &PlacementScope,
+    holder: &Holder,
+) -> Result<Assignment, String>
+where
+    Authority: Assignments<String, Error = InMemoryAssignmentError>,
+{
+    let id = String::from("entity");
+    authority
+        .reserve(AssignmentRequest {
+            id: &id,
+            scope: sc,
+            family: &proto(),
+            holder,
+        })
+        .await
+        .map_err(|error| format!("reserve: {error:?}"))
+}
+
+#[cfg(feature = "durable")]
+async fn read_of<Authority: MigrationAuthorityPort>(
+    authority: &Authority,
+    sc: &PlacementScope,
+) -> Result<MigrationRead, String> {
+    authority
+        .migration(sc)
+        .await
+        .map_err(|error| format!("read: {error:?}"))
+}
+
+/// An ended attempt under another holder's pending transfer: `abort` refuses `TransferPending`
+/// before its idempotent retry (abort rule 3 before rule 4), and a new `freeze` refuses too.
+#[cfg(feature = "durable")]
+async fn ended_attempt_under_pending_transfer<Authority>(
+    authority: &Authority,
+) -> Result<(), String>
+where
+    Authority: MigrationAuthorityPort
+        + PlacementAuthorityPort<Error = Cause>
+        + Assignments<String, Error = InMemoryAssignmentError>,
+{
+    let [a, b, c] = holders();
+    let sc = scope("transfer-ended");
+    let source = hold(authority, &sc, a).await?.into_claim();
+    let first = freeze_of(1, &source, &b);
+    authority
+        .freeze(first.clone())
+        .await
+        .map_err(|error| format!("freeze: {error:?}"))?;
+    let reopened = authority
+        .abort(&first)
+        .await
+        .map_err(|error| format!("abort: {error:?}"))?;
+    same("abort of a live source", &reopened, &AbortOutcome::Reopened)?;
+    let assignment = reserve_for(authority, &sc, &b).await?;
+    refused(
+        "abort of an ended attempt under a pending transfer",
+        authority.abort(&first).await,
+        MigrationRefusal::TransferPending,
+    )?;
+    refused(
+        "freeze of a new attempt under a pending transfer",
+        authority.freeze(freeze_of(2, &source, &c)).await,
+        MigrationRefusal::TransferPending,
+    )?;
+    let epoch = assignment.target().epoch;
+    authority
+        .confirm(assignment, epoch)
+        .await
+        .map_err(|error| format!("confirm: {error:?}"))?;
+    let expected = MigrationRead {
+        active: None,
+        last: Some(AttemptEnd::Aborted(first.clone())),
+        handoff: None,
+    };
+    same(
+        "read after the confirm",
+        &read_of(authority, &sc).await?,
+        &expected,
+    )?;
+    let ended = reopening(authority, &source).await?;
+    same(
+        "abort after the transfer",
+        &authority
+            .abort(&first)
+            .await
+            .map_err(|error| format!("{error:?}")),
+        &Ok(ended),
+    )
+}
+
+/// An active attempt under the lapse successor's pending transfer: `freeze` (exact retry or new
+/// attempt) and `abort` refuse `TransferPending`, the `confirm` ends the attempt once, and a
+/// retried `confirm` does not end the next attempt.
+#[cfg(feature = "durable")]
+async fn active_attempt_under_pending_transfer<Fixture>(
+    fixture: &Fixture,
+    authority: &Fixture::Authority,
+) -> Result<(), String>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort
+        + PlacementAuthorityPort<Error = Cause>
+        + Assignments<String, Error = InMemoryAssignmentError>,
+{
+    let [a, b, c] = holders();
+    let sc = scope("transfer-active");
+    let grant = hold(authority, &sc, a).await?;
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
+    let first = freeze_of(1, &source, &b);
+    authority
+        .freeze(first.clone())
+        .await
+        .map_err(|error| format!("freeze: {error:?}"))?;
+    let now = fixture.clock(authority).now();
+    let delta = expires_at
+        .0
+        .checked_sub(now.0)
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| format!("clock {now:?} already reached {expires_at:?}"))?;
+    fixture
+        .advance_clock_by(authority, delta)
+        .await
+        .map_err(|error| format!("advance: {error:?}"))?;
+    let assignment = reserve_for(authority, &sc, &c).await?;
+    refused(
+        "exact freeze retry under a pending transfer",
+        authority.freeze(first.clone()).await,
+        MigrationRefusal::TransferPending,
+    )?;
+    refused(
+        "freeze of a new attempt under a pending transfer",
+        authority.freeze(freeze_of(2, &source, &b)).await,
+        MigrationRefusal::TransferPending,
+    )?;
+    refused(
+        "abort of the active attempt under a pending transfer",
+        authority.abort(&first).await,
+        MigrationRefusal::TransferPending,
+    )?;
+    let epoch = assignment.target().epoch;
+    let successor = authority
+        .confirm(assignment.clone(), epoch)
+        .await
+        .map_err(|error| format!("confirm: {error:?}"))?;
+    let overtaken = AttemptEnd::Overtaken {
+        freeze: first.clone(),
+        epoch,
+    };
+    let expected = MigrationRead {
+        active: None,
+        last: Some(overtaken.clone()),
+        handoff: None,
+    };
+    same(
+        "read after the confirm",
+        &read_of(authority, &sc).await?,
+        &expected,
+    )?;
+    let ended = reopening(authority, &source).await?;
+    same(
+        "abort after the transfer",
+        &authority
+            .abort(&first)
+            .await
+            .map_err(|error| format!("{error:?}")),
+        &Ok(ended),
+    )?;
+    let second = freeze_of(2, &successor, &b);
+    authority
+        .freeze(second.clone())
+        .await
+        .map_err(|error| format!("freeze of the next attempt: {error:?}"))?;
+    let retried = authority
+        .confirm(assignment, epoch)
+        .await
+        .map_err(|error| format!("confirm retry: {error:?}"))?;
+    same("confirm retry", &retried, &successor)?;
+    let expected = MigrationRead {
+        active: Some(MigrationStanding::Frozen(second)),
+        last: Some(overtaken),
+        handoff: None,
+    };
+    same(
+        "read after the confirm retry",
+        &read_of(authority, &sc).await?,
+        &expected,
+    )
+}
+
+#[cfg(feature = "durable")]
+async fn transfer_pending_refusals<Fixture>(fixture: &Fixture) -> Result<(), String>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort
+        + PlacementAuthorityPort<Error = Cause>
+        + Assignments<String, Error = InMemoryAssignmentError>,
+{
+    let authority = fixture
+        .open()
+        .await
+        .map_err(|error| format!("open: {error:?}"))?;
+    for member in holders() {
+        fixture
+            .set_member_eligibility(&authority, &dep(), &member, MemberEligibility::Eligible)
+            .await
+            .map_err(|error| format!("admit: {error:?}"))?;
+    }
+    ended_attempt_under_pending_transfer(&authority).await?;
+    active_attempt_under_pending_transfer(fixture, &authority).await
+}
+
+#[cfg(feature = "durable")]
+#[tokio::test]
+async fn pending_transfer_refuses_freeze_and_abort_and_its_confirm_ends_the_attempt_once() {
+    transfer_pending_refusals(&ReferencePlacementFixture::standard())
+        .await
+        .expect("MIG-03 under a pending transfer");
+
+    let outcome = transfer_pending_refusals(&DefectiveFixture {
+        defect: Defect::ReopenUnderPendingTransfer,
+    })
+    .await;
+    assert!(
+        outcome.as_ref().is_err_and(|detail| detail.starts_with(
+            "abort of an ended attempt under a pending transfer returned Ok(Reopened)"
+        )),
+        "{outcome:?}"
+    );
+}
+
+// =============================================================================
+// prop_: every interleaving with acquire, renew, release, reserve and confirm
 // =============================================================================
 
 #[derive(Clone, Debug)]
 enum Op {
-    Freeze { id: usize, target: usize },
-    Record { version: usize },
-    Abort { ended: bool },
-    Acquire { holder: usize },
-    Supersede { holder: usize },
+    Freeze {
+        id: usize,
+        target: usize,
+    },
+    Record {
+        version: usize,
+    },
+    Abort {
+        ended: bool,
+    },
+    Acquire {
+        holder: usize,
+    },
+    Supersede {
+        holder: usize,
+    },
     Renew,
     Release,
-    Advance { delta: u64 },
+    Advance {
+        delta: u64,
+    },
+    #[cfg(feature = "durable")]
+    Reserve {
+        holder: usize,
+    },
+    #[cfg(feature = "durable")]
+    Confirm,
 }
 
 const IDS: [u64; 3] = [1, 2, u64::MAX];
 const VERSIONS: [u64; 3] = [0, 1, u64::MAX];
 
-fn op() -> impl Strategy<Value = Op> {
+fn core_op() -> impl Strategy<Value = Op> {
     prop_oneof![
         (0_usize..3, 0_usize..3).prop_map(|(id, target)| Op::Freeze { id, target }),
         (0_usize..3).prop_map(|version| Op::Record { version }),
@@ -630,20 +1053,74 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+#[cfg(feature = "durable")]
+fn transfer_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        (0_usize..3).prop_map(|holder| Op::Reserve { holder }),
+        Just(Op::Confirm),
+    ]
+}
+
+#[cfg(not(feature = "durable"))]
+fn transfer_op() -> impl Strategy<Value = Op> {
+    core_op()
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![8 => core_op(), 2 => transfer_op()]
+}
+
 /// The interleaving model: what the authority must report after each call.
 #[derive(Default)]
 struct Model {
     claim: Option<PlacementClaim>,
     attempts: Vec<SourceFreeze>,
-    recorded: BTreeMap<u64, StreamVersion>,
+    high_water: Option<MigrationId>,
+    #[cfg(feature = "durable")]
+    pending: Option<Assignment>,
+    #[cfg(feature = "durable")]
+    confirmed: Option<Assignment>,
 }
+
+impl Model {
+    #[cfg(feature = "durable")]
+    const fn transfer_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[cfg(not(feature = "durable"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "a transfer exists only with the durable feature; the model keeps one call shape"
+    )]
+    const fn transfer_pending(&self) -> bool {
+        false
+    }
+}
+
+type Expected<T> = Result<T, MigrationRefusal>;
 
 fn read(authority: &InMemoryPlacementAuthority, sc: &PlacementScope) -> MigrationRead {
     poll_ready(authority.migration(sc)).expect("in-memory read")
 }
 
+fn observe(authority: &InMemoryPlacementAuthority, sc: &PlacementScope) -> PlacementRead {
+    poll_ready(PlacementAuthorityPort::observe(authority, sc)).expect("in-memory observe")
+}
+
 fn active_freeze(read: &MigrationRead) -> Option<&SourceFreeze> {
     read.active.as_ref().map(MigrationStanding::freeze)
+}
+
+/// Split an in-memory migration outcome into its value or refusal; the in-memory port has no other error.
+fn settled<T>(outcome: Result<T, MigrationPortError>) -> Result<Expected<T>, TestCaseError> {
+    match outcome {
+        Ok(value) => Ok(Ok(value)),
+        Err(MigrationPortError::Refused(refusal)) => Ok(Err(refusal)),
+        Err(MigrationPortError::Placement(error)) => Err(TestCaseError::fail(format!(
+            "in-memory migration port failed: {error:?}"
+        ))),
+    }
 }
 
 /// A commit under an active attempt ends it as `Overtaken` at the committed epoch; otherwise
@@ -667,6 +1144,197 @@ fn check_commit(
     Ok(())
 }
 
+/// `freeze` rules in order: `TransferPending`, exact retry, `AlreadyActive`, `StaleAttempt`, fence.
+fn freeze_step(
+    authority: &InMemoryPlacementAuthority,
+    sc: &PlacementScope,
+    model: &mut Model,
+    before: &MigrationRead,
+    freeze: SourceFreeze,
+) -> Result<(), TestCaseError> {
+    let fence = observe(authority, sc).check_claim(freeze.source());
+    let active = active_freeze(before);
+    let expected: Expected<()> = if model.transfer_pending() {
+        Err(MigrationRefusal::TransferPending)
+    } else if active == Some(&freeze) {
+        Ok(())
+    } else if let Some(active) = active {
+        Err(MigrationRefusal::AlreadyActive {
+            active: active.id(),
+        })
+    } else if let Some(high_water) = model.high_water.filter(|mark| freeze.id() <= *mark) {
+        Err(MigrationRefusal::StaleAttempt { high_water })
+    } else {
+        fence.map_err(MigrationRefusal::Fence)
+    };
+    let outcome = settled(poll_ready(authority.freeze(freeze.clone())))?;
+    prop_assert_eq!(&outcome, &expected);
+    let after = read(authority, sc);
+    if outcome.is_ok() && active != Some(&freeze) {
+        let begun = MigrationRead {
+            active: Some(MigrationStanding::Frozen(freeze.clone())),
+            ..before.clone()
+        };
+        prop_assert_eq!(&after, &begun);
+        model.high_water = Some(freeze.id());
+        model.attempts.push(freeze);
+    } else {
+        prop_assert_eq!(&after, before);
+    }
+    Ok(())
+}
+
+/// `record_quiescence` of the latest attempt: first record wins, a lower retry is refused.
+fn record_step(
+    authority: &InMemoryPlacementAuthority,
+    sc: &PlacementScope,
+    before: &MigrationRead,
+    freeze: &SourceFreeze,
+    offered: StreamVersion,
+) -> Result<(), TestCaseError> {
+    let fence = observe(authority, sc).check_claim(freeze.source());
+    let image = |recovery| QuiescedImage {
+        migration: freeze.id(),
+        recovery,
+    };
+    let (expected, standing) = match &before.active {
+        Some(MigrationStanding::Frozen(active)) if active == freeze => match fence {
+            Ok(()) => (
+                Ok(image(offered)),
+                Some(MigrationStanding::Quiesced {
+                    freeze: freeze.clone(),
+                    recovery: offered,
+                }),
+            ),
+            Err(refusal) => (Err(MigrationRefusal::Fence(refusal)), before.active.clone()),
+        },
+        Some(MigrationStanding::Quiesced {
+            freeze: active,
+            recovery,
+        }) if active == freeze => (
+            if offered >= *recovery {
+                Ok(image(*recovery))
+            } else {
+                Err(MigrationRefusal::QuiescenceRegressed {
+                    recorded: *recovery,
+                    offered,
+                })
+            },
+            before.active.clone(),
+        ),
+        Some(_) | None => (
+            Err(MigrationRefusal::WrongAttempt {
+                active: active_freeze(before).map(SourceFreeze::id),
+            }),
+            before.active.clone(),
+        ),
+    };
+    let outcome = settled(poll_ready(authority.record_quiescence(freeze, offered)))?;
+    prop_assert_eq!(&outcome, &expected);
+    let recorded = MigrationRead {
+        active: standing,
+        ..before.clone()
+    };
+    prop_assert_eq!(&read(authority, sc), &recorded);
+    Ok(())
+}
+
+/// `abort` rules 2–6 (Step 1 records no cutover): another active attempt, a pending transfer,
+/// an idempotent retry, the active attempt, otherwise `WrongAttempt { active: None }`.
+fn abort_step(
+    authority: &InMemoryPlacementAuthority,
+    sc: &PlacementScope,
+    model: &Model,
+    before: &MigrationRead,
+    freeze: &SourceFreeze,
+) -> Result<(), TestCaseError> {
+    let reopen = observe(authority, sc)
+        .check_claim(freeze.source())
+        .map_or_else(AbortOutcome::SourceEnded, |()| AbortOutcome::Reopened);
+    let retry = matches!(
+        &before.last,
+        Some(AttemptEnd::Aborted(ended) | AttemptEnd::Overtaken { freeze: ended, .. })
+            if ended == freeze
+    );
+    let (expected, after): (Expected<AbortOutcome>, MigrationRead) = match active_freeze(before) {
+        Some(active) if active != freeze => (
+            Err(MigrationRefusal::WrongAttempt {
+                active: Some(active.id()),
+            }),
+            before.clone(),
+        ),
+        _ if model.transfer_pending() => (Err(MigrationRefusal::TransferPending), before.clone()),
+        _ if retry => (Ok(reopen), before.clone()),
+        Some(_) => (
+            Ok(reopen),
+            MigrationRead {
+                active: None,
+                last: Some(AttemptEnd::Aborted(freeze.clone())),
+                handoff: before.handoff.clone(),
+            },
+        ),
+        None => (
+            Err(MigrationRefusal::WrongAttempt { active: None }),
+            before.clone(),
+        ),
+    };
+    let outcome = settled(poll_ready(authority.abort(freeze)))?;
+    prop_assert_eq!(&outcome, &expected);
+    prop_assert_eq!(&read(authority, sc), &after);
+    Ok(())
+}
+
+/// A reservation changes no attempt; only its `confirm` commits.
+#[cfg(feature = "durable")]
+fn reserve_step(
+    authority: &InMemoryPlacementAuthority,
+    sc: &PlacementScope,
+    model: &mut Model,
+    before: &MigrationRead,
+    holder: &Holder,
+) -> Result<(), TestCaseError> {
+    let id = String::from("entity");
+    let reserved = poll_ready(authority.reserve(AssignmentRequest {
+        id: &id,
+        scope: sc,
+        family: &proto(),
+        holder,
+    }));
+    prop_assert_eq!(&read(authority, sc), before);
+    if let Ok(assignment) = reserved {
+        model.pending = Some(assignment);
+    }
+    Ok(())
+}
+
+/// The pending transfer's `confirm` ends the active attempt once; a retried `confirm` of an
+/// already-confirmed transfer ends nothing.
+#[cfg(feature = "durable")]
+fn confirm_step(
+    authority: &InMemoryPlacementAuthority,
+    sc: &PlacementScope,
+    model: &mut Model,
+    before: &MigrationRead,
+) -> Result<(), TestCaseError> {
+    if let Some(assignment) = model.pending.take() {
+        let epoch = assignment.target().epoch;
+        let confirmed = poll_ready(authority.confirm(assignment.clone(), epoch));
+        prop_assert!(
+            confirmed.is_ok(),
+            "confirm of the pending transfer: {:?}",
+            confirmed
+        );
+        check_commit(before, &read(authority, sc), epoch)?;
+        model.claim = confirmed.ok();
+        model.confirmed = Some(assignment);
+    } else if let Some(assignment) = model.confirmed.clone() {
+        let epoch = assignment.target().epoch;
+        let _retried = poll_ready(authority.confirm(assignment, epoch));
+        prop_assert_eq!(&read(authority, sc), before);
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -682,7 +1350,6 @@ proptest! {
         let authority = InMemoryPlacementAuthority::standard(membership);
         let sc = scope("prop");
         let mut model = Model::default();
-        let mut high_water: Option<u64> = None;
 
         for op in ops {
             let before = read(&authority, &sc);
@@ -692,54 +1359,16 @@ proptest! {
                     let Ok(freeze) = SourceFreeze::new(nz64(IDS[id]), source, members[target].clone()) else {
                         continue;
                     };
-                    let outcome = poll_ready(authority.freeze(freeze.clone()));
-                    let after = read(&authority, &sc);
-                    if outcome.is_ok() {
-                        prop_assert_eq!(active_freeze(&after), Some(&freeze));
-                        if active_freeze(&before) != Some(&freeze) {
-                            prop_assert!(high_water.is_none_or(|mark| IDS[id] > mark));
-                            prop_assert_eq!(active_freeze(&before), None);
-                            high_water = Some(IDS[id]);
-                            model.attempts.push(freeze);
-                        }
-                    } else {
-                        prop_assert_eq!(&after, &before);
-                    }
+                    freeze_step(&authority, &sc, &mut model, &before, freeze)?;
                 }
                 Op::Record { version } => {
                     let Some(freeze) = model.attempts.last().cloned() else { continue };
-                    let offered = StreamVersion::new(VERSIONS[version]);
-                    let outcome = poll_ready(authority.record_quiescence(&freeze, offered));
-                    if let Ok(image) = outcome {
-                        prop_assert_eq!(active_freeze(&before), Some(&freeze));
-                        let first = *model.recorded.entry(freeze.id().get().get()).or_insert(offered);
-                        prop_assert_eq!(image.recovery, first);
-                        prop_assert!(offered >= first);
-                    }
+                    record_step(&authority, &sc, &before, &freeze, StreamVersion::new(VERSIONS[version]))?;
                 }
                 Op::Abort { ended } => {
-                    let index = if ended { model.attempts.len().checked_sub(2) } else { model.attempts.len().checked_sub(1) };
-                    let Some(freeze) = index.and_then(|index| model.attempts.get(index)).cloned() else { continue };
-                    let outcome = poll_ready(authority.abort(&freeze));
-                    let after = read(&authority, &sc);
-                    match active_freeze(&before) {
-                        Some(active) if *active != freeze => prop_assert!(
-                            matches!(
-                                outcome,
-                                Err(MigrationPortError::Refused(MigrationRefusal::WrongAttempt {
-                                    active: Some(id),
-                                })) if id == active.id()
-                            ),
-                            "abort of {:?} under {:?} returned {:?}", freeze.id(), active.id(), outcome
-                        ),
-                        Some(_) | None => {
-                            if let Ok(AbortOutcome::Reopened) = outcome {
-                                let observed = poll_ready(PlacementAuthorityPort::observe(&authority, &sc)).expect("observe");
-                                prop_assert_eq!(observed.check_claim(freeze.source()), Ok(()));
-                            }
-                            prop_assert_eq!(&after.active, &None);
-                        }
-                    }
+                    let back = if ended { 2 } else { 1 };
+                    let Some(freeze) = model.attempts.len().checked_sub(back).and_then(|index| model.attempts.get(index)).cloned() else { continue };
+                    abort_step(&authority, &sc, &model, &before, &freeze)?;
                 }
                 Op::Acquire { holder } | Op::Supersede { holder } => {
                     let mode = match (&op, &model.claim) {
@@ -765,9 +1394,13 @@ proptest! {
                 Op::Advance { delta } => {
                     let _now = authority.advance_clock_by(nz64(delta)).expect("advance");
                 }
+                #[cfg(feature = "durable")]
+                Op::Reserve { holder } => reserve_step(&authority, &sc, &mut model, &before, &members[holder])?,
+                #[cfg(feature = "durable")]
+                Op::Confirm => confirm_step(&authority, &sc, &mut model, &before)?,
             }
             let after = read(&authority, &sc);
-            let observed = poll_ready(PlacementAuthorityPort::observe(&authority, &sc)).expect("observe");
+            let observed = observe(&authority, &sc);
             let current = observed.row().and_then(|row| match &row.ownership {
                 Ownership::Held(lease) => Some(PlacementClaim {
                     scope: row.scope.clone(),

@@ -42,12 +42,12 @@ pub enum PlacementFaultError<InnerError: Error + Send + Sync + 'static> {
 /// - `UncertainBeforeCommit`: fails mutating calls (`acquire`/`renew`/`release`)
 ///   before delegating with [`PlacementPortError::Uncertain`]; `observe` passes
 ///   through so callers can re-observe.
-///
-/// [`MigrationAuthorityPort`] follows the same rules: `freeze`, `record_quiescence` and
-/// `abort` are mutating calls, and `migration` is a read like `observe`.
 /// - `UncertainAfterCommit`: delegates mutating calls to `inner`, then returns
 ///   [`PlacementPortError::Uncertain`] on `Ok` (preserving inner errors as-is);
 ///   `observe` passes through so callers can re-observe the committed state.
+///
+/// [`MigrationAuthorityPort`] follows the same rules: `freeze`, `record_quiescence` and
+/// `abort` are mutating calls, and `migration` is a read like `observe`.
 #[derive(Clone, Debug)]
 pub struct FaultyPlacementAuthority<Authority> {
     inner: Authority,

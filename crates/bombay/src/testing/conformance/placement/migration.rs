@@ -3,13 +3,15 @@
 
 use core::error::Error;
 use core::fmt;
+use core::iter;
 use core::num::NonZeroU64;
 
 use crate::ports::placement::{
     AbortOutcome, AttemptEnd, AuthorityClock, AuthorityTime, FenceRefusal, GrantRenewal, Holder,
-    MemberEligibility, MigrationAuthorityPort, MigrationId, MigrationPortError, MigrationRead,
-    MigrationRefusal, MigrationStanding, Ownership, PlacementAuthorityPort, PlacementClaim,
-    PlacementRead, PlacementScope, QuiescedImage, SourceFreeze, StreamVersion,
+    MemberEligibility, MembershipRefusal, MigrationAuthorityPort, MigrationId, MigrationPortError,
+    MigrationRead, MigrationRefusal, MigrationStanding, Ownership, PlacementAuthorityPort,
+    PlacementClaim, PlacementGrant, PlacementRead, PlacementScope, QuiescedImage, SourceFreeze,
+    StreamVersion,
 };
 
 use super::PlacementFixture;
@@ -192,33 +194,50 @@ where
             &self.scenario.holder_b,
             &self.scenario.holder_c,
         ] {
-            self.fixture
-                .set_member_eligibility(
-                    self.authority,
-                    &self.scenario.deployment,
-                    holder,
-                    MemberEligibility::Eligible,
-                )
-                .await
-                .map_err(fixture_failure::<Fixture>)?;
+            self.eligibility(holder, MemberEligibility::Eligible)
+                .await?;
         }
         Ok(())
     }
 
-    /// Hold `scope` for holder A and return the claim and its lease end.
-    async fn hold(
+    async fn eligibility(
         &self,
-        scope: &PlacementScope,
-    ) -> LawResult<Fixture, (PlacementClaim, AuthorityTime)> {
-        let grant = self
-            .authority
+        holder: &Holder,
+        eligibility: MemberEligibility,
+    ) -> LawResult<Fixture> {
+        self.fixture
+            .set_member_eligibility(
+                self.authority,
+                &self.scenario.deployment,
+                holder,
+                eligibility,
+            )
+            .await
+            .map_err(fixture_failure::<Fixture>)
+    }
+
+    /// Hold `scope` for holder A.
+    async fn hold(&self, scope: &PlacementScope) -> LawResult<Fixture, PlacementGrant> {
+        self.authority
             .acquire(
                 self.scenario
                     .acquire(scope.clone(), self.scenario.holder_a.clone(), TERM),
             )
             .await
+            .map_err(port_failure::<Fixture>)
+    }
+
+    /// What `abort` must report for `source` once its attempt has ended: `Reopened` when the
+    /// exact source lease passes the fence `observe` shows, otherwise that exact refusal.
+    async fn reopening(&self, source: &PlacementClaim) -> LawResult<Fixture, AbortOutcome> {
+        let observed = self
+            .authority
+            .observe(&source.scope)
+            .await
             .map_err(port_failure::<Fixture>)?;
-        Ok((grant.claim().clone(), grant.expires_at()))
+        Ok(observed
+            .check_claim(source)
+            .map_or_else(AbortOutcome::SourceEnded, |()| AbortOutcome::Reopened))
     }
 
     async fn advance_to(&self, target: AuthorityTime) -> LawResult<Fixture> {
@@ -349,7 +368,7 @@ where
     lab.admit().await?;
     let scenario = &lab.scenario;
     let scope = scenario.scope("mig-01");
-    let (source, _) = lab.hold(&scope).await?;
+    let source = lab.hold(&scope).await?.into_claim();
     let unheld = PlacementClaim {
         scope: scenario.scope("mig-01-vacant"),
         ..source.clone()
@@ -369,7 +388,8 @@ where
     mig01_lease_end(lab).await
 }
 
-/// One attempt at `id`: stale ids and rivals are refused, and an exact retry changes nothing.
+/// One attempt at `id`: ids at or below the high-water mark and rivals are refused, and an exact
+/// retry changes nothing.
 async fn mig01_exclusive<Fixture>(
     lab: &Lab<'_, Fixture>,
     source: &PlacementClaim,
@@ -383,17 +403,34 @@ where
     let scenario = &lab.scenario;
     let freeze = attempt(id, source, &scenario.holder_b);
     if let Some(high_water) = high_water {
-        let stale = attempt(high_water.get().get(), source, &scenario.holder_c);
-        lab.refused(
-            "freeze at the high-water id",
-            lab.authority.freeze(stale).await,
-            MigrationRefusal::StaleAttempt { high_water },
-        )?;
+        let mark = high_water.get().get();
+        let below = (mark > 1).then_some(("below", 1));
+        for (label, stale) in iter::once(("at", mark)).chain(below) {
+            lab.refused(
+                &format!("freeze {label} the high-water id"),
+                lab.authority
+                    .freeze(attempt(stale, source, &scenario.holder_c))
+                    .await,
+                MigrationRefusal::StaleAttempt { high_water },
+            )?;
+        }
     }
     lab.freeze(&freeze).await?;
     lab.freeze(&freeze).await?;
     let frozen = MigrationStanding::Frozen(freeze.clone());
     lab.standing(&lab.read(&source.scope).await?, Some(&frozen))?;
+    if let Some(higher) = id.checked_add(1) {
+        lab.refused(
+            "freeze of a higher id while another attempt is active",
+            lab.authority
+                .freeze(attempt(higher, source, &scenario.holder_c))
+                .await,
+            MigrationRefusal::AlreadyActive {
+                active: freeze.id(),
+            },
+        )?;
+        lab.standing(&lab.read(&source.scope).await?, Some(&frozen))?;
+    }
     lab.refused(
         "freeze while another attempt is active",
         lab.authority
@@ -417,7 +454,9 @@ where
     Fixture::Authority: MigrationAuthorityPort,
 {
     let scenario = &lab.scenario;
-    let (source, lease_end) = lab.hold(&scenario.scope("mig-01-lapse")).await?;
+    let grant = lab.hold(&scenario.scope("mig-01-lapse")).await?;
+    let lease_end = grant.expires_at();
+    let source = grant.into_claim();
     let before_end = AuthorityTime(lease_end.0.checked_sub(1).expect("lease ends after start"));
     lab.advance_to(before_end).await?;
     let live = attempt(1, &source, &scenario.holder_b);
@@ -448,7 +487,10 @@ where
         mig02_first_record_wins(lab, id, version(recorded)).await?;
     }
     let scenario = &lab.scenario;
-    let (source, expires_at) = lab.hold(&scenario.scope("mig-02-lapse")).await?;
+    let scope = scenario.scope("mig-02-lapse");
+    let grant = lab.hold(&scope).await?;
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
     let freeze = attempt(1, &source, &scenario.holder_b);
     lab.freeze(&freeze).await?;
     lab.advance_to(expires_at).await?;
@@ -456,6 +498,10 @@ where
         "record at the lease end",
         lab.authority.record_quiescence(&freeze, version(3)).await,
         MigrationRefusal::Fence(FenceRefusal::Expired { at: expires_at }),
+    )?;
+    lab.standing(
+        &lab.read(&scope).await?,
+        Some(&MigrationStanding::Frozen(freeze)),
     )
 }
 
@@ -470,7 +516,7 @@ where
 {
     let scenario = &lab.scenario;
     let scope = scenario.scope(&format!("mig-02-{id}"));
-    let (source, _) = lab.hold(&scope).await?;
+    let source = lab.hold(&scope).await?.into_claim();
     let freeze = attempt(id, &source, &scenario.holder_b);
     lab.refused(
         "record before the freeze",
@@ -503,6 +549,8 @@ where
         recovery: recorded,
     };
     lab.standing(&lab.coherent(&scope).await?, Some(&quiesced))?;
+    lab.freeze(&freeze).await?;
+    lab.standing(&lab.read(&scope).await?, Some(&quiesced))?;
     if let Some(lower) = recorded.get().checked_sub(1).map(version) {
         lab.refused(
             "record below the recorded version",
@@ -532,11 +580,12 @@ where
     mig03_abort(lab).await?;
     mig03_release(lab).await?;
     let scenario = &lab.scenario;
-    mig03_successor(lab, "supersede", &scenario.holder_b).await?;
-    mig03_successor(lab, "lapse", &scenario.holder_c).await
+    mig03_successor(lab, "target", &scenario.holder_b).await?;
+    mig03_successor(lab, "other", &scenario.holder_c).await
 }
 
-/// `renew` keeps the attempt; `abort` retries are idempotent and refuse under another attempt.
+/// `renew` keeps the attempt; `abort` is refused for an attempt never frozen, stays permitted
+/// while the source holder drains, is idempotent, and is refused under another attempt.
 async fn mig03_abort<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
 where
     Fixture: PlacementFixture,
@@ -544,9 +593,14 @@ where
 {
     let scenario = &lab.scenario;
     let scope = scenario.scope("mig-03-abort");
-    let (source, _) = lab.hold(&scope).await?;
+    let source = lab.hold(&scope).await?.into_claim();
     let first = attempt(1, &source, &scenario.holder_b);
     let second = attempt(2, &source, &scenario.holder_c);
+    lab.refused(
+        "abort of an attempt never frozen",
+        lab.authority.abort(&first).await,
+        MigrationRefusal::WrongAttempt { active: None },
+    )?;
     lab.freeze(&first).await?;
     let tick = lab
         .clock
@@ -565,16 +619,7 @@ where
         .map_err(port_failure::<Fixture>)?;
     let frozen = MigrationStanding::Frozen(first.clone());
     lab.standing(&lab.read(&scope).await?, Some(&frozen))?;
-    for _retry in 0..2 {
-        let outcome = lab.abort(&first).await?;
-        lab.check(outcome == AbortOutcome::Reopened, || {
-            format!("abort of a live source returned {outcome:?}")
-        })?;
-        lab.ended(
-            &lab.read(&scope).await?,
-            &AttemptEnd::Aborted(first.clone()),
-        )?;
-    }
+    mig03_abort_draining(lab, &first).await?;
     lab.freeze(&second).await?;
     lab.refused(
         "abort of an ended attempt while another is active",
@@ -596,6 +641,34 @@ where
     Ok(())
 }
 
+/// While the source holder drains, `abort` of the active attempt and its retry both reopen.
+async fn mig03_abort_draining<Fixture>(
+    lab: &Lab<'_, Fixture>,
+    freeze: &SourceFreeze,
+) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let holder = &freeze.source().holder;
+    lab.eligibility(
+        holder,
+        MemberEligibility::Refused(MembershipRefusal::Draining),
+    )
+    .await?;
+    for _retry in 0..2 {
+        let outcome = lab.abort(freeze).await?;
+        lab.check(outcome == AbortOutcome::Reopened, || {
+            format!("abort of a live, draining source returned {outcome:?}")
+        })?;
+        lab.ended(
+            &lab.read(&freeze.source().scope).await?,
+            &AttemptEnd::Aborted(freeze.clone()),
+        )?;
+    }
+    lab.eligibility(holder, MemberEligibility::Eligible).await
+}
+
 /// The source's own `release` ends the attempt once; later aborts report the ended source.
 async fn mig03_release<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
 where
@@ -604,7 +677,7 @@ where
 {
     let scenario = &lab.scenario;
     let scope = scenario.scope("mig-03-release");
-    let (source, _) = lab.hold(&scope).await?;
+    let source = lab.hold(&scope).await?.into_claim();
     let freeze = attempt(u64::MAX, &source, &scenario.holder_b);
     lab.freeze(&freeze).await?;
     let released = lab
@@ -632,8 +705,8 @@ where
     Ok(())
 }
 
-/// A successor's commit (the target's supersede, or another holder after the lease end) ends
-/// the attempt as `Overtaken` at the committed epoch.
+/// A successor's commit after the source lease ends (the target's own, or another holder's)
+/// ends the attempt as `Overtaken` at the committed epoch, and `abort` reports the ended source.
 async fn mig03_successor<Fixture>(
     lab: &Lab<'_, Fixture>,
     label: &str,
@@ -644,19 +717,16 @@ where
     Fixture::Authority: MigrationAuthorityPort,
 {
     let scenario = &lab.scenario;
-    let scope = scenario.scope(&format!("mig-03-{label}"));
-    let (source, expires_at) = lab.hold(&scope).await?;
+    let scope = scenario.scope(&format!("mig-03-lapse-{label}"));
+    let grant = lab.hold(&scope).await?;
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
     let freeze = attempt(1, &source, &scenario.holder_b);
     lab.freeze(&freeze).await?;
-    let request = if successor == freeze.target() {
-        scenario.supersede(scope.clone(), successor.clone(), source, TERM)
-    } else {
-        lab.advance_to(expires_at).await?;
-        scenario.acquire(scope.clone(), successor.clone(), TERM)
-    };
+    lab.advance_to(expires_at).await?;
     let grant = lab
         .authority
-        .acquire(request)
+        .acquire(scenario.acquire(scope.clone(), successor.clone(), TERM))
         .await
         .map_err(port_failure::<Fixture>)?;
     let read = lab.coherent(&scope).await?;
@@ -668,10 +738,12 @@ where
             epoch: grant.claim().epoch,
         },
     )?;
+    let expected = lab.reopening(&source).await?;
     let outcome = lab.abort(&freeze).await?;
-    lab.check(matches!(outcome, AbortOutcome::SourceEnded(_)), || {
-        format!("abort after a {label} commit returned {outcome:?}")
-    })
+    lab.check(
+        matches!(expected, AbortOutcome::SourceEnded(_)) && outcome == expected,
+        || format!("abort after the {label} successor's commit returned {outcome:?}, expected {expected:?}"),
+    )
 }
 
 /// `MIG-06`: `migration` agrees with `observe` at every step, and every commit under an active
@@ -688,7 +760,9 @@ where
     lab.check(empty == MigrationRead::default(), || {
         format!("an untouched scope reports {empty:?}")
     })?;
-    let (source, _) = lab.hold(&scope).await?;
+    let grant = lab.hold(&scope).await?;
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
     let first = attempt(1, &source, &scenario.holder_b);
     lab.freeze(&first).await?;
     lab.coherent(&scope).await?;
@@ -699,14 +773,11 @@ where
 
     let second = attempt(2, &source, &scenario.holder_c);
     lab.freeze(&second).await?;
+    lab.advance_to(expires_at).await?;
+    lab.coherent(&scope).await?;
     let grant = lab
         .authority
-        .acquire(scenario.supersede(
-            scope.clone(),
-            scenario.holder_c.clone(),
-            source.clone(),
-            TERM,
-        ))
+        .acquire(scenario.acquire(scope.clone(), scenario.holder_c.clone(), TERM))
         .await
         .map_err(port_failure::<Fixture>)?;
     let read = lab.coherent(&scope).await?;

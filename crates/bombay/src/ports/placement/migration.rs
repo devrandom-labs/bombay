@@ -95,7 +95,9 @@ pub enum MigrationRefusal {
     AlreadyActive { active: MigrationId },
     /// Attempt ids strictly increase per scope; this one is not above the high-water mark.
     StaleAttempt { high_water: MigrationId },
-    /// The call names an attempt that is neither active nor recorded as ended.
+    /// The call names an attempt the authority cannot act on: `abort` of any attempt while another
+    /// is active, or of one neither active nor the last ended; `record_quiescence` of one that is
+    /// not active and has no committed cutover. `active` names the active attempt, if any.
     WrongAttempt { active: Option<MigrationId> },
     /// A retry offered a version below the one already recorded.
     QuiescenceRegressed {
@@ -132,13 +134,21 @@ pub struct MigrationRead {
 ///
 /// # Protocol
 ///
-/// - [`Self::freeze`] installs the one active attempt. Attempt ids strictly increase per scope.
-///   An exact retry of the active attempt succeeds and changes nothing.
+/// - [`Self::freeze`] installs the one active attempt. It refuses
+///   [`MigrationRefusal::TransferPending`] first, while a two-phase transfer is in flight. An
+///   exact retry of the active attempt then succeeds and changes nothing. Otherwise it refuses
+///   [`MigrationRefusal::AlreadyActive`], then [`MigrationRefusal::StaleAttempt`] (attempt ids
+///   strictly increase per scope), then [`MigrationRefusal::Fence`] for a source that fails the
+///   fence.
 /// - [`Self::record_quiescence`] records the source's final version once per attempt; the first
 ///   record wins, and a later retry at or above it returns the recorded image.
-/// - [`Self::abort`] ends the attempt and reports whether the exact source lease may reopen. It
-///   returns the cutover instead when one committed first, and never reports
-///   [`AbortOutcome::Reopened`] while another attempt is active.
+/// - [`Self::abort`] ends the attempt and reports whether the exact source lease may reopen. In
+///   order: it returns the cutover when one committed first; refuses
+///   [`MigrationRefusal::WrongAttempt`] while another attempt is active; refuses
+///   [`MigrationRefusal::TransferPending`] while a two-phase transfer is in flight; repeats the
+///   outcome for the last ended attempt (an idempotent retry); ends the active attempt; and
+///   otherwise refuses [`MigrationRefusal::WrongAttempt`]. It never reports
+///   [`AbortOutcome::Reopened`] while another attempt is active or a transfer is pending.
 /// - Every committed `acquire`, durable `confirm` or `release` that changes the scope's holder or
 ///   epoch ends the active attempt as [`AttemptEnd::Overtaken`]. `renew` does not end it.
 pub trait MigrationAuthorityPort: PlacementAuthorityPort {
