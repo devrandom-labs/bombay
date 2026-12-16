@@ -335,13 +335,11 @@ impl<C, E: Clone, L> Slot<C, E, L> {
         let SlotState::Ready(state) = &execution.state else {
             panic!("entity slot transition poisoned");
         };
-        if let Some(endpoint) = state.active_endpoint() {
-            return SlotSettlement::Fence(endpoint.clone());
-        }
-        match state.phase() {
-            LifecyclePhase::Inactive | LifecyclePhase::Active => SlotSettlement::Settled,
-            LifecyclePhase::Activating => SlotSettlement::Activating,
-            LifecyclePhase::Draining | LifecyclePhase::Retiring => {
+        match state {
+            EntitySlot::Inactive => SlotSettlement::Settled,
+            EntitySlot::Activating(_) => SlotSettlement::Activating,
+            EntitySlot::Active(active) => SlotSettlement::Fence(active.endpoint().clone()),
+            EntitySlot::Draining(_) | EntitySlot::Retiring { .. } => {
                 SlotSettlement::Retirement(execution.retirement_observation())
             }
         }

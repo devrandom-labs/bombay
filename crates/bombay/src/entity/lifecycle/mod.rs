@@ -138,6 +138,14 @@ pub struct ActiveSlot<E, L> {
     reservations: ReservationCount,
 }
 
+impl<E, L> ActiveSlot<E, L> {
+    /// The delivery endpoint of this incarnation, which still admits dispatch.
+    #[cfg(feature = "durable")]
+    pub(crate) const fn endpoint(&self) -> &E {
+        &self.endpoint
+    }
+}
+
 /// Opaque state of one incarnation whose admission is closed.
 #[derive(Debug)]
 pub struct DrainingSlot<E, L> {
@@ -602,17 +610,6 @@ impl<C, E: Clone, L> EntitySlot<C, E, L> {
             Self::Active(state) => Some(state.activation_id),
             Self::Draining(state) => Some(state.activation_id),
             Self::Retiring { activation_id } => Some(*activation_id),
-        }
-    }
-
-    /// The delivery endpoint of an active incarnation, which still admits dispatch.
-    #[cfg(feature = "durable")]
-    pub(crate) const fn active_endpoint(&self) -> Option<&E> {
-        match self {
-            Self::Active(state) => Some(&state.endpoint),
-            Self::Inactive | Self::Activating(_) | Self::Draining(_) | Self::Retiring { .. } => {
-                None
-            }
         }
     }
 

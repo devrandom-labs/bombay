@@ -30,7 +30,8 @@ use super::bombay::HydrationHost;
 use super::bombay::{
     BombayEntityRuntime, EntityHost, HostIdentity, NativeEntity, bombay_entity_runtime,
 };
-use super::runtime::{BarrierPending, EntityReceptionist};
+use super::durable::BarrierPending;
+use super::runtime::EntityReceptionist;
 use super::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRetirementError,
     EntityRuntime, FamilyRetirement, Passivation, RetirementMode,

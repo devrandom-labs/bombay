@@ -29,18 +29,19 @@ use crate::durable::placement::{
     AdmissionRefusal, FenceRefusal, Holder, InMemoryAssignmentError, PlacementClaim, PlacementScope,
 };
 use crate::durable::{
-    AssignedKeys, AuthorityError, Decision, EntityError, EntityRef, HostingEpoch, QuiesceError,
-    Resolution,
+    AssignedKeys, AuthorityError, BarrierPending, Decision, EntityError, EntityRef, HostingEpoch,
+    QuiesceError, Resolution,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{
-    DirectoryConfig, EntityCapacity, EntityHost, HostIdentity, InstalledEntityFamily,
+    DirectoryConfig, EntityCapacity, EntityHost, EntityRetirementError, EntityShutdown,
+    HostIdentity, InstalledEntityFamily,
 };
-use crate::ports::identity::RuntimeSessionId;
+use crate::ports::identity::{AuthorityTime, RuntimeSessionId};
 use crate::ports::placement::{
     AbortOutcome, AttemptEnd, HandoffRecord, InMemoryPlacementAuthority, MemberEligibility,
-    MigrationAuthorityPort, MigrationRead, PlacementAuthorityPort, QuiescedImage, SourceFreeze,
-    StaticMembership,
+    MigrationAuthorityPort, MigrationPortError, MigrationRead, MigrationRefusal, MigrationStanding,
+    PlacementAuthorityPort, QuiescedImage, SourceFreeze, StaticMembership,
 };
 use crate::topology::AppSpaces;
 
@@ -94,6 +95,14 @@ fn version(value: u64) -> Option<Version> {
     Version::new(value)
 }
 
+/// How HOST's family answers an ordered processing fence.
+#[derive(Clone, Copy)]
+enum HostFence {
+    Ordered,
+    /// Every fence loses its acknowledgement (`DurableEntity::losing_fence`).
+    Losing,
+}
+
 /// One installed durable family on one authenticated host.
 struct PlannedHost {
     family: InstalledEntityFamily<DurableEntity<PlannedPort>>,
@@ -104,7 +113,12 @@ struct PlannedHost {
 }
 
 impl PlannedHost {
-    fn boot(store: Observed, authority: &InMemoryPlacementAuthority, holder: Holder) -> Self {
+    fn boot(
+        store: Observed,
+        authority: &InMemoryPlacementAuthority,
+        holder: Holder,
+        fence: HostFence,
+    ) -> Self {
         let counts = Arc::clone(&store.counts);
         let namespace = namespace();
         let identity = HostIdentity {
@@ -118,8 +132,12 @@ impl PlannedHost {
             AssignedKeys::Shared,
         );
         let allocations = ApplicationAddresses::new();
+        let definition = match fence {
+            HostFence::Ordered => DurableEntity::new(port.clone()),
+            HostFence::Losing => DurableEntity::new(port.clone()).losing_fence(),
+        };
         let family = InstalledEntityFamily::install(
-            DurableEntity::new(port.clone()),
+            definition,
             DirectoryConfig::default(),
             EntityCapacity::standard(),
             Arc::new(AppSpaces::default()),
@@ -149,7 +167,12 @@ impl PlannedHost {
     }
 
     async fn stop(self) {
-        drop(self.family.retire().await);
+        let retired = self.family.retire().await;
+        assert!(
+            matches!(retired.shutdown(), EntityShutdown::Settled { .. }),
+            "the family retires settled: {:?}",
+            retired.shutdown()
+        );
     }
 }
 
@@ -165,6 +188,10 @@ struct PlannedScenario {
 
 impl PlannedScenario {
     fn boot() -> Self {
+        Self::boot_with(HostFence::Ordered)
+    }
+
+    fn boot_with(fence: HostFence) -> Self {
         let raw = InMemoryStore::new().into_store();
         let membership = StaticMembership::standard();
         for member in [host_holder(), restarted_holder(), replacement_holder()] {
@@ -178,9 +205,18 @@ impl PlannedScenario {
         }
         let authority = InMemoryPlacementAuthority::standard(membership);
         let (submit, service) = mpsc::channel(1);
-        let host = PlannedHost::boot(Self::served(&raw, &submit), &authority, host_holder());
-        let replacement =
-            PlannedHost::boot(Observed::new(raw.clone()), &authority, replacement_holder());
+        let host = PlannedHost::boot(
+            Self::served(&raw, &submit),
+            &authority,
+            host_holder(),
+            fence,
+        );
+        let replacement = PlannedHost::boot(
+            Observed::new(raw.clone()),
+            &authority,
+            replacement_holder(),
+            HostFence::Ordered,
+        );
         Self {
             raw,
             authority,
@@ -304,6 +340,7 @@ impl PlannedScenario {
             Self::served(&self.raw, &self.submit),
             &self.authority,
             restarted_holder(),
+            HostFence::Ordered,
         ));
     }
 
@@ -636,6 +673,17 @@ async fn c07g_quiescence_needs_the_source_and_the_freeze_and_the_frozen_source_s
     assert!(matches!(before, Err(QuiesceError::NotFrozen)), "{before:?}");
 
     let freeze = scenario.freeze("wallet", 1).await;
+    let other = SourceFreeze::new(
+        attempt(2),
+        freeze.source().clone(),
+        scenario.replacement.holder.clone(),
+    )
+    .expect("distinct target");
+    let unfrozen = host.quiesce(&other).await;
+    assert!(
+        matches!(unfrozen, Err(QuiesceError::NotFrozen)),
+        "another attempt over the same source is not the active freeze: {unfrozen:?}"
+    );
     let elsewhere = scenario.replacement.wallet("wallet").quiesce(&freeze).await;
     assert!(
         matches!(elsewhere, Err(QuiesceError::NotSource)),
@@ -673,6 +721,13 @@ async fn c07g_quiescence_needs_the_source_and_the_freeze_and_the_frozen_source_s
         (scans, transfers),
         "quiescence neither hydrates nor claims a cold entity"
     );
+    let still_cold = scenario
+        .host()
+        .family
+        .entities()
+        .retire_entity(&"cold".to_owned())
+        .await;
+    assert_eq!(still_cold, Err(EntityRetirementError::NotActive));
     let reactivated = cold
         .activate()
         .await
@@ -709,14 +764,122 @@ async fn c07g_a_lapsed_source_is_refused_before_the_barrier() {
         matches!(
             refused,
             Err(QuiesceError::Start(MigrationStartRefusal::Fence(
-                FenceRefusal::Expired { .. }
+                FenceRefusal::Expired {
+                    at: AuthorityTime(11)
+                }
             )))
         ),
         "{refused:?}"
     );
     scenario.land(held).await;
-    drop(in_flight.await.expect("joined"));
+    assert_eq!(changed(in_flight.await.expect("joined")), 2);
     drop(host);
+    scenario.shut_down().await;
+}
+
+/// `C-07g`: a source lease that lapses while the barrier waits is refused by the authority's
+/// record, through the attempt the gate began.
+#[tokio::test]
+async fn c07g_a_source_lapsing_behind_the_barrier_is_refused_by_the_record() {
+    let mut scenario = PlannedScenario::boot();
+    let host = scenario.host().wallet("wallet");
+    assert_eq!(changed(scenario.commit(&host).await), 1);
+    let in_flight = scenario.spawn(&host);
+    let held = scenario.held().await;
+    let freeze = scenario.freeze("wallet", 1).await;
+    let quiescing = PlannedScenario::spawn_quiesce(&host, &freeze);
+    sleep(SETTLE).await;
+    assert!(!quiescing.is_finished(), "the barrier waits for the turn");
+    let _lapsed = scenario
+        .authority
+        .advance_clock_by(TERM)
+        .expect("advance past the source lease");
+    scenario.land(held).await;
+    assert_eq!(changed(in_flight.await.expect("joined")), 2);
+
+    let refused = quiescing.await.expect("joined");
+    assert!(
+        matches!(
+            refused,
+            Err(QuiesceError::Authority(MigrationPortError::Refused(
+                MigrationRefusal::Fence(FenceRefusal::Expired {
+                    at: AuthorityTime(11)
+                })
+            )))
+        ),
+        "{refused:?}"
+    );
+    let read = scenario.migration("wallet").await;
+    assert_eq!(read.active, Some(MigrationStanding::Frozen(freeze)));
+    drop(host);
+    scenario.shut_down().await;
+}
+
+/// `C-07g`: a lost fence acknowledgement leaves the barrier unsettled and the source frozen.
+#[tokio::test]
+async fn c07g_a_lost_fence_acknowledgement_leaves_the_source_frozen() {
+    let mut scenario = PlannedScenario::boot_with(HostFence::Losing);
+    let host = scenario.host().wallet("wallet");
+    assert_eq!(changed(scenario.commit(&host).await), 1);
+    let freeze = scenario.freeze("wallet", 1).await;
+    let unsettled = host.quiesce(&freeze).await;
+    assert!(
+        matches!(
+            unsettled,
+            Err(QuiesceError::Unsettled(
+                BarrierPending::FenceAcknowledgement
+            ))
+        ),
+        "{unsettled:?}"
+    );
+    let read = scenario.migration("wallet").await;
+    assert_eq!(read.active, Some(MigrationStanding::Frozen(freeze)));
+    assert_eq!(read.last, None);
+    drop(host);
+    scenario.shut_down().await;
+}
+
+/// A barrier during family shutdown is refused: shutdown empties the directory before its
+/// fences settle, so an admitted turn may still be running.
+#[tokio::test]
+async fn a_barrier_during_family_shutdown_is_refused() {
+    let mut scenario = PlannedScenario::boot();
+    let host = scenario.host().wallet("wallet");
+    assert_eq!(changed(scenario.commit(&host).await), 1);
+    let in_flight = scenario.spawn(&host);
+    let held = scenario.held().await;
+    let freeze = scenario.freeze("wallet", 1).await;
+    let entities = scenario.host().family.entities();
+    let shutting_down = tokio::spawn(async move { entities.shutdown_for_test().await });
+    sleep(SETTLE).await;
+    assert!(!shutting_down.is_finished(), "shutdown waits for the turn");
+
+    let refused = host.quiesce(&freeze).await;
+    assert!(
+        matches!(
+            refused,
+            Err(QuiesceError::Unsettled(BarrierPending::ShuttingDown))
+        ),
+        "{refused:?}"
+    );
+    let read = scenario.migration("wallet").await;
+    assert_eq!(read.active, Some(MigrationStanding::Frozen(freeze)));
+
+    scenario.land(held).await;
+    assert_eq!(changed(in_flight.await.expect("joined")), 2);
+    let shutdown = shutting_down.await.expect("joined");
+    assert!(
+        matches!(shutdown, EntityShutdown::Settled { .. }),
+        "{shutdown:?}"
+    );
+    drop(host);
+    let host = scenario.host.take().expect("HOST is running");
+    let retired = host.family.retire().await;
+    assert!(
+        matches!(retired.shutdown(), EntityShutdown::AlreadyClaimed),
+        "{:?}",
+        retired.shutdown()
+    );
     scenario.shut_down().await;
 }
 

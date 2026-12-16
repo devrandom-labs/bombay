@@ -10,7 +10,7 @@ use crate::domain::placement::{
     MigrationCutover, MigrationImage, MigrationStartRefusal, Quiescence, QuiescenceProgress,
     QuiescenceRefusal,
 };
-use crate::entity::BarrierPending;
+use crate::entity::durable::BarrierPending;
 use crate::ports::placement::{
     MigrationAuthorityPort, MigrationPortError, PlacementAuthorityPort, QuiescedImage, SourceFreeze,
 };
@@ -80,8 +80,10 @@ where
     /// Settle every turn admitted before `freeze`, capture the final stream version (a lower
     /// bound) and record it with the authority (`FAIL-07`). Never retires or activates the actor.
     ///
-    /// A retry after a lost acknowledgement, or after a later uncertain write raised the head,
-    /// returns the recorded image (`MIG-02`).
+    /// While the attempt stays active over a live source, a retry after a lost acknowledgement,
+    /// or after a later uncertain write raised the head, returns the recorded image (`MIG-02`).
+    /// Once the attempt ended or the source lease lapsed, read
+    /// [`MigrationAuthorityPort::migration`] or call [`MigrationAuthorityPort::abort`] instead.
     ///
     /// # Errors
     /// In order: [`QuiesceError::NotAssigned`] for a family without an assigned authority;
@@ -89,7 +91,8 @@ where
     /// `freeze.source()`; [`QuiesceError::NotFrozen`] or [`QuiesceError::Start`] when the
     /// authority does not show `freeze` active over a live source; [`QuiesceError::Unsettled`]
     /// when the barrier has not settled; [`QuiesceError::Head`] when the store head cannot be
-    /// read; and the domain or authority refusal of the record.
+    /// read; and the domain or authority refusal of the record, including a source lease that
+    /// lapsed after the barrier ([`MigrationPortError::Refused`]).
     pub async fn quiesce(
         &self,
         freeze: &SourceFreeze,
@@ -123,7 +126,7 @@ where
         if read.freeze() != Some(freeze) {
             return Err(QuiesceError::NotFrozen);
         }
-        let _started =
+        let cutover =
             MigrationCutover::begin(freeze.attempt(), &read.view()).map_err(QuiesceError::Start)?;
 
         self.family
@@ -141,13 +144,13 @@ where
         let read = PlacementAuthorityPort::observe(authority, &scope)
             .await
             .map_err(MigrationPortError::from)?;
-        let cutover =
-            MigrationCutover::begin(freeze.attempt(), &read.view()).map_err(QuiesceError::Start)?;
         let _settled = cutover
             .quiesce(Quiescence {
                 attempt: freeze.attempt(),
                 gate: read.source_gate(),
                 commands: QuiescenceProgress::Settled,
+                // A durable actor owns no observations; its relay and dispatcher checkpoints
+                // run outside the mailbox and stay fenced by the store epoch (Decision 6).
                 observations: QuiescenceProgress::Settled,
                 image: MigrationImage::Durable { version: recovery },
             })
