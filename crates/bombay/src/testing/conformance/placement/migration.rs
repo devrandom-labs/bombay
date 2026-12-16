@@ -1,21 +1,22 @@
-//! Portable planned-migration conformance laws (`MIG-01`, `02`, `03`, `06`) for any
+//! Portable planned-migration conformance laws (`MIG-01` to `MIG-06`) for any
 //! [`PlacementFixture`] whose authority implements [`MigrationAuthorityPort`].
 
 use core::error::Error;
 use core::fmt;
 use core::iter;
 use core::num::NonZeroU64;
+use core::slice;
 
 use crate::ports::placement::{
-    AbortOutcome, AttemptEnd, AuthorityClock, AuthorityTime, FenceRefusal, GrantRenewal, Holder,
-    MemberEligibility, MembershipRefusal, MigrationAuthorityPort, MigrationId, MigrationPortError,
-    MigrationRead, MigrationRefusal, MigrationStanding, OwnedPlacementRefusal, Ownership,
-    PlacementAuthorityPort, PlacementClaim, PlacementGrant, PlacementPortError, PlacementRead,
-    PlacementScope, QuiescedImage, SourceFreeze, StreamVersion,
+    AbortOutcome, AttemptEnd, AuthorityClock, AuthorityTime, FenceRefusal, GrantRenewal,
+    HandoffRecord, Holder, MemberEligibility, MembershipRefusal, MigrationAuthorityPort,
+    MigrationId, MigrationPortError, MigrationRead, MigrationRefusal, MigrationStanding,
+    OwnedPlacementRefusal, Ownership, PlacementAuthorityPort, PlacementClaim, PlacementGrant,
+    PlacementPortError, PlacementRead, PlacementScope, QuiescedImage, SourceFreeze, StreamVersion,
 };
 
 use super::PlacementFixture;
-use super::laws::{ScenarioContext, nz64};
+use super::laws::{NODE_A_AID, ScenarioContext, nz64, sample_holder};
 
 /// The planned-migration laws verified by [`run_migration_conformance`].
 #[must_use]
@@ -25,15 +26,19 @@ pub enum MigrationLaw {
     Mig01FreezeExclusivity,
     Mig02QuiescenceRecord,
     Mig03CommitsEndAttempt,
+    Mig04TargetGate,
+    Mig05HandoffFence,
     Mig06ReadCoherence,
 }
 
 impl MigrationLaw {
     /// Every migration law in canonical execution order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::Mig01FreezeExclusivity,
         Self::Mig02QuiescenceRecord,
         Self::Mig03CommitsEndAttempt,
+        Self::Mig04TargetGate,
+        Self::Mig05HandoffFence,
         Self::Mig06ReadCoherence,
     ];
 
@@ -44,6 +49,8 @@ impl MigrationLaw {
             Self::Mig01FreezeExclusivity => "MIG-01",
             Self::Mig02QuiescenceRecord => "MIG-02",
             Self::Mig03CommitsEndAttempt => "MIG-03",
+            Self::Mig04TargetGate => "MIG-04",
+            Self::Mig05HandoffFence => "MIG-05",
             Self::Mig06ReadCoherence => "MIG-06",
         }
     }
@@ -116,6 +123,8 @@ where
         MigrationLaw::Mig01FreezeExclusivity => verify_mig01(&lab).await,
         MigrationLaw::Mig02QuiescenceRecord => verify_mig02(&lab).await,
         MigrationLaw::Mig03CommitsEndAttempt => verify_mig03(&lab).await,
+        MigrationLaw::Mig04TargetGate => verify_mig04(&lab).await,
+        MigrationLaw::Mig05HandoffFence => verify_mig05(&lab).await,
         MigrationLaw::Mig06ReadCoherence => verify_mig06(&lab).await,
     };
     drop(clock);
@@ -225,6 +234,71 @@ where
             )
             .await
             .map_err(port_failure::<Fixture>)
+    }
+
+    /// A holder on holder A's node with another runtime session, admitted to the deployment.
+    async fn node_a_session(&self, session: &str) -> LawResult<Fixture, Holder> {
+        let holder = sample_holder(NODE_A_AID, &format!("{}-{session}", self.law.code()));
+        self.eligibility(&holder, MemberEligibility::Eligible)
+            .await?;
+        Ok(holder)
+    }
+
+    /// `holder` supersedes the live claim `expected`.
+    async fn supersede(
+        &self,
+        holder: &Holder,
+        expected: &PlacementClaim,
+    ) -> Result<PlacementGrant, PlacementPortError<PortCause<Fixture>>> {
+        self.authority
+            .acquire(self.scenario.supersede(
+                expected.scope.clone(),
+                holder.clone(),
+                expected.clone(),
+                TERM,
+            ))
+            .await
+    }
+
+    /// `holder` acquires `scope` (an expired or vacant lease).
+    async fn acquire(
+        &self,
+        holder: &Holder,
+        scope: &PlacementScope,
+    ) -> Result<PlacementGrant, PlacementPortError<PortCause<Fixture>>> {
+        self.authority
+            .acquire(self.scenario.acquire(scope.clone(), holder.clone(), TERM))
+            .await
+    }
+
+    /// A commit the law requires to succeed.
+    fn committed(
+        &self,
+        call: &str,
+        outcome: Result<PlacementGrant, PlacementPortError<PortCause<Fixture>>>,
+    ) -> LawResult<Fixture, PlacementGrant> {
+        outcome.map_err(|error| match error {
+            PlacementPortError::Refused(refusal) => {
+                MigrationConformanceFailure::InvariantViolated {
+                    law: self.law,
+                    detail: format!("{call} was refused: {refusal:?}"),
+                }
+            }
+            other => port_failure::<Fixture>(other),
+        })
+    }
+
+    /// Assert that a commit was refused with exactly `expected`.
+    fn commit_refused(
+        &self,
+        call: &str,
+        outcome: &Result<PlacementGrant, PlacementPortError<PortCause<Fixture>>>,
+        expected: &OwnedPlacementRefusal,
+    ) -> LawResult<Fixture> {
+        self.check(
+            matches!(outcome, Err(PlacementPortError::Refused(refusal)) if refusal == expected),
+            || format!("{call} returned {outcome:?}, expected refusal {expected:?}"),
+        )
     }
 
     /// What `abort` must report for `source` once its attempt has ended: `Reopened` when the
@@ -632,7 +706,383 @@ where
     mig03_release(lab).await?;
     let scenario = &lab.scenario;
     mig03_successor(lab, "target", &scenario.holder_b).await?;
-    mig03_successor(lab, "other", &scenario.holder_c).await
+    mig03_successor(lab, "other", &scenario.holder_c).await?;
+    mig03_cutover(lab).await?;
+    mig03_abort_before_cutover(lab).await
+}
+
+/// The target's commit against the live quiesced source cuts over: `abort` and `record_quiescence`
+/// retries return the committed handoff, and an attempt matching it by id alone gets none of it.
+async fn mig03_cutover<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let scenario = &lab.scenario;
+    let scope = scenario.scope("mig-03-cutover");
+    let source = lab.hold(&scope).await?.into_claim();
+    let freeze = attempt(2, &source, &scenario.holder_b);
+    let recorded = version(4);
+    lab.freeze(&freeze).await?;
+    let image = lab.record(&freeze, recorded).await?;
+    let grant = lab.committed(
+        "the target's supersede of the quiesced source",
+        lab.supersede(&scenario.holder_b, &source).await,
+    )?;
+    let record = HandoffRecord {
+        migration: freeze.id(),
+        source: source.clone(),
+        claim: grant.into_claim(),
+        recovery: recorded,
+    };
+    let cutover = AttemptEnd::CutOver(Box::new(record.clone()));
+    let read = lab.coherent(&scope).await?;
+    lab.standing(&read, None)?;
+    lab.ended(&read, &cutover)?;
+    lab.check(read.handoff.as_ref() == Some(&record), || {
+        format!("handoff {:?}, expected {record:?}", read.handoff)
+    })?;
+    for _retry in 0..2 {
+        let outcome = lab.abort(&freeze).await?;
+        lab.check(
+            outcome == AbortOutcome::CutOver(Box::new(record.clone())),
+            || format!("abort after the cutover returned {outcome:?}"),
+        )?;
+    }
+    for offered in [recorded, version(9)] {
+        let replayed = lab.record(&freeze, offered).await?;
+        lab.check(replayed == image, || {
+            format!(
+                "record at {offered:?} after the cutover returned {replayed:?}, expected {image:?}"
+            )
+        })?;
+    }
+    let same_id = attempt(2, &source, &scenario.holder_c);
+    lab.refused(
+        "abort of an attempt matching the cutover by id alone",
+        lab.authority.abort(&same_id).await,
+        MigrationRefusal::WrongAttempt { active: None },
+    )?;
+    lab.refused(
+        "record of an attempt matching the cutover by id alone",
+        lab.authority.record_quiescence(&same_id, recorded).await,
+        MigrationRefusal::WrongAttempt { active: None },
+    )?;
+    lab.ended(&lab.read(&scope).await?, &cutover)
+}
+
+/// A committed `abort` excludes the cutover: the target's later supersede is an ordinary commit
+/// that records no handoff, and `abort` never reports a cutover.
+async fn mig03_abort_before_cutover<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let scenario = &lab.scenario;
+    let scope = scenario.scope("mig-03-abort-first");
+    let source = lab.hold(&scope).await?.into_claim();
+    let freeze = attempt(1, &source, &scenario.holder_b);
+    lab.freeze(&freeze).await?;
+    let _image = lab.record(&freeze, version(4)).await?;
+    let aborted = lab.abort(&freeze).await?;
+    lab.check(aborted == AbortOutcome::Reopened, || {
+        format!("abort of the quiesced live source returned {aborted:?}")
+    })?;
+    let _grant = lab.committed(
+        "the target's supersede after the abort",
+        lab.supersede(&scenario.holder_b, &source).await,
+    )?;
+    let read = lab.coherent(&scope).await?;
+    lab.ended(&read, &AttemptEnd::Aborted(freeze.clone()))?;
+    lab.check(read.handoff.is_none(), || {
+        format!(
+            "a supersede after the abort recorded a handoff: {:?}",
+            read.handoff
+        )
+    })?;
+    let expected = lab.reopening(&source).await?;
+    let outcome = lab.abort(&freeze).await?;
+    lab.check(
+        matches!(expected, AbortOutcome::SourceEnded(_)) && outcome == expected,
+        || {
+            format!(
+                "abort after the post-abort supersede returned {outcome:?}, expected {expected:?}"
+            )
+        },
+    )
+}
+
+/// `MIG-04`: while the source lease is live, nobody supersedes a frozen, unquiesced source; the
+/// target is admitted once quiescence is recorded, and a lapsed source skips the gate.
+async fn verify_mig04<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    lab.admit().await?;
+    let scenario = &lab.scenario;
+    let scope = scenario.scope("mig-04");
+    let grant = lab.hold(&scope).await?;
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
+    let freeze = attempt(1, &source, &scenario.holder_b);
+    lab.freeze(&freeze).await?;
+    let frozen = OwnedPlacementRefusal::Frozen(freeze.id());
+    let before_end = AuthorityTime(expires_at.0.checked_sub(1).expect("lease ends after start"));
+    for at in [None, Some(before_end)] {
+        if let Some(at) = at {
+            lab.advance_to(at).await?;
+        }
+        for (label, holder) in [
+            ("target", &scenario.holder_b),
+            ("other", &scenario.holder_c),
+        ] {
+            let outcome = lab.supersede(holder, &source).await;
+            lab.commit_refused(
+                &format!("the {label}'s supersede of the unquiesced source at {at:?}"),
+                &outcome,
+                &frozen,
+            )?;
+        }
+        lab.standing(
+            &lab.coherent(&scope).await?,
+            Some(&MigrationStanding::Frozen(freeze.clone())),
+        )?;
+    }
+    let _image = lab.record(&freeze, version(2)).await?;
+    let outcome = lab.supersede(&scenario.holder_c, &source).await;
+    lab.commit_refused(
+        "a non-target's supersede of the quiesced source",
+        &outcome,
+        &frozen,
+    )?;
+    let _grant = lab.committed(
+        "the target's supersede of the quiesced source",
+        lab.supersede(&scenario.holder_b, &source).await,
+    )?;
+    mig04_lapse(lab).await
+}
+
+/// At the source lease end the gate no longer applies: the target's acquisition commits and ends
+/// the unquiesced attempt as `Overtaken`.
+async fn mig04_lapse<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let scenario = &lab.scenario;
+    let scope = scenario.scope("mig-04-lapse");
+    let grant = lab.hold(&scope).await?;
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
+    let freeze = attempt(1, &source, &scenario.holder_b);
+    lab.freeze(&freeze).await?;
+    lab.advance_to(expires_at).await?;
+    let grant = lab.committed(
+        "the target's acquisition at the source lease end",
+        lab.acquire(&scenario.holder_b, &scope).await,
+    )?;
+    let read = lab.coherent(&scope).await?;
+    lab.ended(
+        &read,
+        &AttemptEnd::Overtaken {
+            freeze,
+            epoch: grant.claim().epoch,
+        },
+    )?;
+    lab.check(read.handoff.is_none(), || {
+        format!("a lapse failover recorded a handoff: {:?}", read.handoff)
+    })
+}
+
+/// `MIG-05`: a committed handoff fences the source exactly while the successor lease is live, a
+/// later aborted attempt does not erase it, and a same-node handoff fences only the source session.
+async fn verify_mig05<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    lab.admit().await?;
+    mig05_across_nodes(lab).await?;
+    mig05_same_node(lab).await
+}
+
+/// The attempt id every `MIG-05` cutover uses.
+const HANDOFF: u64 = 1;
+
+/// Cut `scope` over from holder A to `target` and return the successor's grant.
+async fn mig05_cut_over<Fixture>(
+    lab: &Lab<'_, Fixture>,
+    scope: &PlacementScope,
+    target: &Holder,
+) -> LawResult<Fixture, PlacementGrant>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let source = lab.hold(scope).await?.into_claim();
+    let freeze = attempt(HANDOFF, &source, target);
+    lab.freeze(&freeze).await?;
+    let _image = lab.record(&freeze, version(1)).await?;
+    lab.committed(
+        "the target's supersede of the quiesced source",
+        lab.supersede(target, &source).await,
+    )
+}
+
+fn handed_off() -> OwnedPlacementRefusal {
+    OwnedPlacementRefusal::HandedOff(MigrationId::new(nz64(HANDOFF)))
+}
+
+/// Every holder in `fenced` is refused `HandedOff` superseding `successor`.
+async fn mig05_fenced<Fixture>(
+    lab: &Lab<'_, Fixture>,
+    fenced: &[Holder],
+    successor: &PlacementClaim,
+    label: &str,
+) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    for holder in fenced {
+        let outcome = lab.supersede(holder, successor).await;
+        lab.commit_refused(&format!("{label}: {holder:?}"), &outcome, &handed_off())?;
+    }
+    Ok(())
+}
+
+/// A cross-node handoff fences every session on the source node, through a later aborted attempt,
+/// but not another node, and stops at the successor's lease end.
+async fn mig05_across_nodes<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let scenario = &lab.scenario;
+    let scope = scenario.scope("mig-05");
+    let grant = mig05_cut_over(lab, &scope, &scenario.holder_b).await?;
+    let expires_at = grant.expires_at();
+    let successor = grant.into_claim();
+    let node_a = [scenario.holder_a.clone(), lab.node_a_session("a2").await?];
+    mig05_fenced(
+        lab,
+        &node_a,
+        &successor,
+        "a source-node session after the cutover",
+    )
+    .await?;
+    let other_node = lab.acquire(&scenario.holder_c, &scope).await;
+    lab.check(
+        matches!(
+            &other_node,
+            Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::Held { .. }
+            ))
+        ),
+        || format!("another node's acquisition of the live successor returned {other_node:?}"),
+    )?;
+    let later = attempt(2, &successor, &scenario.holder_c);
+    lab.freeze(&later).await?;
+    let _reopened = lab.abort(&later).await?;
+    mig05_fenced(
+        lab,
+        &node_a,
+        &successor,
+        "a source-node session after a later aborted attempt",
+    )
+    .await?;
+    mig05_target_exempt(lab, &successor, &node_a[1]).await?;
+    let before_end = AuthorityTime(expires_at.0.checked_sub(1).expect("lease ends after start"));
+    lab.advance_to(before_end).await?;
+    mig05_fenced(
+        lab,
+        &node_a,
+        &successor,
+        "a source-node session one tick before the successor lease end",
+    )
+    .await?;
+    lab.advance_to(expires_at).await?;
+    let reclaim = lab.committed(
+        "the source holder's acquisition at the successor lease end",
+        lab.acquire(&scenario.holder_a, &scope).await,
+    )?;
+    let read = lab.coherent(&scope).await?;
+    lab.check(
+        read.handoff.is_none() && reclaim.claim().epoch > successor.epoch,
+        || format!("the reclaim at {reclaim:?} left handoff {:?}", read.handoff),
+    )
+}
+
+/// The source holder named as an active freeze's target meets that freeze's gate, not the fence;
+/// another source-node session is still fenced.
+async fn mig05_target_exempt<Fixture>(
+    lab: &Lab<'_, Fixture>,
+    successor: &PlacementClaim,
+    other_session: &Holder,
+) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let scenario = &lab.scenario;
+    let returning = attempt(3, successor, &scenario.holder_a);
+    lab.freeze(&returning).await?;
+    let outcome = lab.supersede(&scenario.holder_a, successor).await;
+    lab.commit_refused(
+        "the source holder's supersede as the target of an active freeze",
+        &outcome,
+        &OwnedPlacementRefusal::Frozen(returning.id()),
+    )?;
+    mig05_fenced(
+        lab,
+        slice::from_ref(other_session),
+        successor,
+        "a source-node session that is not the active freeze's target",
+    )
+    .await?;
+    let _reopened = lab.abort(&returning).await?;
+    Ok(())
+}
+
+/// A same-node handoff fences exactly the source session, not another session on that node, and
+/// the successor's release ends the fence.
+async fn mig05_same_node<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let scenario = &lab.scenario;
+    let scope = scenario.scope("mig-05-same-node");
+    let target = lab.node_a_session("same-node-target").await?;
+    let successor = mig05_cut_over(lab, &scope, &target).await?.into_claim();
+    let outcome = lab.supersede(&scenario.holder_a, &successor).await;
+    lab.commit_refused(
+        "the source session's supersede after a same-node cutover",
+        &outcome,
+        &handed_off(),
+    )?;
+    let restarted = lab.node_a_session("same-node-restart").await?;
+    let outcome = lab.acquire(&restarted, &scope).await;
+    lab.check(
+        matches!(
+            &outcome,
+            Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::Held { .. }
+            ))
+        ),
+        || format!("another session on the shared node was fenced: {outcome:?}"),
+    )?;
+    let _released = lab
+        .authority
+        .release(&successor)
+        .await
+        .map_err(port_failure::<Fixture>)?;
+    let _reclaim = lab.committed(
+        "the source session's acquisition after the successor released",
+        lab.acquire(&scenario.holder_a, &scope).await,
+    )?;
+    Ok(())
 }
 
 /// `renew` keeps the attempt; `abort` is refused for an attempt never frozen, stays permitted

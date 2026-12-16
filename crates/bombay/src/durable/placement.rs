@@ -19,7 +19,9 @@ pub use crate::domain::placement::{
     PlacementRequest, PlacementScope, ReplicationMode, Resources,
 };
 pub use crate::ports::identity::AuthorityTime;
-pub use crate::ports::placement::{PlacementRead, PlacementReadError, PlacementRow, SourceFreeze};
+pub use crate::ports::placement::{
+    PlacementRead, PlacementReadError, PlacementRow, PlannedHandoff, SourceFreeze,
+};
 
 #[cfg(test)]
 #[path = "../../tests/durable_whitebox/placement.rs"]
@@ -108,6 +110,7 @@ pub struct Assignment {
     target: PlacementGrant,
     proposed: Ownership,
     now: AuthorityTime,
+    handoff: Option<PlannedHandoff>,
 }
 
 #[derive(Debug)]
@@ -120,6 +123,8 @@ pub enum AssignmentError<'input> {
         expected: Option<HostingEpoch>,
         observed: Option<HostingEpoch>,
     },
+    /// A planned handoff names a source other than the live claim the request supersedes.
+    HandoffSourceMismatch,
 }
 
 impl Assignment {
@@ -178,7 +183,37 @@ impl Assignment {
             target,
             proposed,
             now,
+            handoff: None,
         })
+    }
+
+    /// Check a target reservation that binds `handoff` (`FAIL-07`): the request must supersede
+    /// exactly `handoff.source`, so a lapse acquisition cannot carry a handoff.
+    ///
+    /// # Errors
+    /// Returns [`AssignmentError::HandoffSourceMismatch`], or any refusal of [`Self::new`].
+    pub fn planned<'input>(
+        view: &AuthorityView<'_>,
+        request: PlacementRequest<'input>,
+        observed: Option<HostingEpoch>,
+        handoff: PlannedHandoff,
+    ) -> Result<Self, AssignmentError<'input>> {
+        let PlacementRequest::Supersede { expected, .. } = &request else {
+            return Err(AssignmentError::HandoffSourceMismatch);
+        };
+        if **expected != handoff.source {
+            return Err(AssignmentError::HandoffSourceMismatch);
+        }
+        Self::new(view, request, observed).map(|assignment| Self {
+            handoff: Some(handoff),
+            ..assignment
+        })
+    }
+
+    /// The planned handoff this reservation binds, if it is a planned target reservation.
+    #[must_use]
+    pub const fn handoff(&self) -> Option<&PlannedHandoff> {
+        self.handoff.as_ref()
     }
 
     #[must_use]
@@ -252,6 +287,12 @@ pub enum InMemoryAssignmentError {
     TransferPending,
     #[error("source holder is frozen for a different migration successor ({0:?})")]
     FrozenForOtherSuccessor(MigrationId),
+    #[error("the frozen source has not recorded quiescence for migration {0:?}")]
+    SourceNotQuiesced(MigrationId),
+    #[error("migration {0:?} handed this holder's scope off and the successor lease is live")]
+    HandedOff(MigrationId),
+    #[error("the confirmed reservation's planned handoff differs from the pending one")]
+    HandoffMismatch,
     #[error("placement candidacy refused: {0}")]
     CandidacyRefused(String),
     #[error(
