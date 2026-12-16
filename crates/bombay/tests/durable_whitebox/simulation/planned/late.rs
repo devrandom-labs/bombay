@@ -298,7 +298,7 @@ fn stale(failure: &Failure) -> bool {
 }
 
 /// `FAIL-08`: replayed quiescence records and aborts for ended attempts return the recorded end
-/// or `WrongAttempt`, and never reopen the source.
+/// or `WrongAttempt`, and never reopen the source, even after a later commit clears the handoff.
 #[tokio::test]
 async fn fail08_replayed_handover_results_return_the_recorded_end_and_never_reopen() {
     let mut scenario = PlannedScenario::boot();
@@ -330,6 +330,39 @@ async fn fail08_replayed_handover_results_return_the_recorded_end_and_never_reop
         assert_eq!(abort, AbortOutcome::CutOver(Box::new(record.clone())));
     }
 
+    let _lapsed = scenario
+        .authority
+        .advance_clock_by(TERM)
+        .expect("advance past REPLACEMENT's lease");
+    let refused = host
+        .handle::<Command, 0>(scenario.change())
+        .await
+        .expect_err("the resident writer's epoch is stale");
+    assert!(stale(&refused), "{refused:?}");
+    assert_eq!(changed(scenario.commit(&host).await), 3);
+    let read = scenario.migration("wallet").await;
+    assert_eq!(
+        read.handoff, None,
+        "a commit at a higher epoch clears the handoff"
+    );
+    assert_eq!(
+        cut_over(&read),
+        &record,
+        "the attempt's end outlives the handoff"
+    );
+    let abort = MigrationAuthorityPort::abort(&scenario.authority, &freeze)
+        .await
+        .expect("a replayed abort answers");
+    assert_eq!(abort, AbortOutcome::CutOver(Box::new(record.clone())));
+    let replayed = MigrationAuthorityPort::record_quiescence(
+        &scenario.authority,
+        &freeze,
+        StreamVersion::new(1),
+    )
+    .await
+    .expect("a replayed record answers");
+    assert_eq!(replayed, image, "the cutover's recorded image");
+
     let other = scenario.host().wallet("other");
     assert_eq!(changed(scenario.commit(&other).await), 1);
     let aborted = scenario.freeze("other", 1).await;
@@ -358,10 +391,6 @@ async fn fail08_replayed_handover_results_return_the_recorded_end_and_never_reop
     assert_eq!(
         read.active, None,
         "a late record never restarts the attempt"
-    );
-    assert_eq!(
-        scenario.claim("wallet").await.holder,
-        scenario.replacement.holder
     );
     drop((host, other));
     scenario.shut_down().await;
