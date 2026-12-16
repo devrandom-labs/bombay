@@ -509,9 +509,11 @@ impl PlacementAuthorityPort for DefectiveAuthority {
                 .record_quiescence(&freeze, StreamVersion::new(0))
                 .await;
         }
-        match (self.defect, self.inner.acquire(request).await) {
+        let mode = request.mode.clone();
+        match (self.defect, mode, self.inner.acquire(request).await) {
             (
                 Defect::FenceReportedHeld,
+                GrantAcquisitionMode::Acquire,
                 Err(PlacementPortError::Refused(OwnedPlacementRefusal::HandedOff(_))),
             ) => {
                 let observed = PlacementAuthorityPort::observe(&self.inner, &scope).await?;
@@ -525,7 +527,7 @@ impl PlacementAuthorityPort for DefectiveAuthority {
                     other => panic!("a fenced scope is held by the successor: {other:?}"),
                 }
             }
-            (_, outcome) => outcome,
+            (_, _, outcome) => outcome,
         }
     }
 
@@ -1249,6 +1251,11 @@ async fn planned_reservation_binds_the_handoff_and_its_confirm_cuts_over() {
     }
 
     let pending = read_of(&authority, &sc).await.expect("read");
+    let gated = reserve_refusal(&authority, &sc, &c);
+    assert_eq!(
+        gated,
+        format!("{:?}", Some(InMemoryAssignmentError::TransferPending))
+    );
     let epoch = assignment.target().epoch;
     let cleared = authority.abort_pending_transfer(&sc, epoch);
     assert!(!cleared, "the test hook cleared a planned transfer");
@@ -1357,8 +1364,10 @@ async fn a_quiesced_source_that_lapses_is_overtaken_not_cut_over() {
 }
 
 /// After the cutover a late `abort` returns it and the source's reservation is refused
-/// `HandedOff`, also after a later attempt on the successor aborts; at the successor's lease end
-/// the source reserves as an ordinary failover.
+/// `HandedOff`, also after a later attempt on the successor aborts. Another node's unplanned
+/// transfer puts `TransferPending` ahead of the fence and refuses a planned offer; once it is
+/// cleared the fence holds again, and at the successor's lease end the source reserves as an
+/// ordinary failover.
 #[cfg(feature = "durable")]
 #[tokio::test]
 async fn a_cutover_fences_the_source_reservation_through_a_later_abort() {
@@ -1393,6 +1402,49 @@ async fn a_cutover_fences_the_source_reservation_through_a_later_abort() {
     authority.freeze(second.clone()).await.expect("freeze");
     let reopened = authority.abort(&second).await.expect("abort");
     assert_eq!(reopened, AbortOutcome::Reopened);
+    let refused = reserve_refusal(&authority, &sc, &a);
+    assert_eq!(refused, handed_off);
+
+    let unplanned = reserve_for(&authority, &sc, &c).await.expect("reserve");
+    let pending = format!("{:?}", Some(InMemoryAssignmentError::TransferPending));
+    let fenced = reserve_refusal(&authority, &sc, &a);
+    assert_eq!(fenced, pending);
+    let acquired = authority
+        .acquire(acquisition(
+            sc.clone(),
+            a.clone(),
+            GrantAcquisitionMode::Acquire,
+        ))
+        .await;
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::TransferPending
+            ))
+        ),
+        "{acquired:?}"
+    );
+    let planned_offer = assignment_for(
+        &authority,
+        &successor,
+        &c,
+        Ask::Supersede,
+        Some(PlannedHandoff {
+            migration: second.id(),
+            source: successor.clone(),
+            recovery: StreamVersion::new(3),
+        }),
+    )
+    .expect("planned offer");
+    let pending_epoch = unplanned.target().epoch;
+    let mismatch = authority.confirm(planned_offer, pending_epoch).await;
+    assert!(
+        matches!(mismatch, Err(InMemoryAssignmentError::HandoffMismatch)),
+        "{mismatch:?}"
+    );
+    let cleared = authority.abort_pending_transfer(&sc, pending_epoch);
+    assert!(cleared, "the test hook kept an unplanned transfer");
     let refused = reserve_refusal(&authority, &sc, &a);
     assert_eq!(refused, handed_off);
 

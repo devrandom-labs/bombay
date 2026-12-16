@@ -11,8 +11,9 @@ use crate::ports::placement::{
     AbortOutcome, AttemptEnd, AuthorityClock, AuthorityTime, FenceRefusal, GrantRenewal,
     HandoffRecord, Holder, MemberEligibility, MembershipRefusal, MigrationAuthorityPort,
     MigrationId, MigrationPortError, MigrationRead, MigrationRefusal, MigrationStanding,
-    OwnedPlacementRefusal, Ownership, PlacementAuthorityPort, PlacementClaim, PlacementGrant,
-    PlacementPortError, PlacementRead, PlacementScope, QuiescedImage, SourceFreeze, StreamVersion,
+    OwnedPlacementRefusal, Ownership, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim,
+    PlacementGrant, PlacementPortError, PlacementRead, PlacementScope, QuiescedImage, SourceFreeze,
+    StreamVersion,
 };
 
 use super::PlacementFixture;
@@ -757,13 +758,27 @@ where
             )
         })?;
     }
-    let other_source = PlacementClaim {
+    let other_holder = PlacementClaim {
         holder: scenario.holder_c.clone(),
+        ..source.clone()
+    };
+    let other_epoch = PlacementClaim {
+        epoch: OwnershipEpoch::new(
+            source
+                .epoch
+                .get()
+                .checked_add(1)
+                .expect("epoch below the maximum"),
+        ),
         ..source.clone()
     };
     for (label, same_id) in [
         ("target", attempt(2, &source, &scenario.holder_c)),
-        ("source", attempt(2, &other_source, &scenario.holder_b)),
+        (
+            "source holder",
+            attempt(2, &other_holder, &scenario.holder_b),
+        ),
+        ("source epoch", attempt(2, &other_epoch, &scenario.holder_b)),
     ] {
         lab.refused(
             &format!("abort of an attempt matching the cutover by id, another {label}"),
@@ -981,7 +996,7 @@ fn handed_off() -> OwnedPlacementRefusal {
     OwnedPlacementRefusal::HandedOff(MigrationId::new(nz64(HANDOFF)))
 }
 
-/// Every holder in `fenced` is refused `HandedOff` superseding `successor`.
+/// Every holder in `fenced` is refused `HandedOff` superseding `successor` and acquiring its scope.
 async fn mig05_fenced<Fixture>(
     lab: &Lab<'_, Fixture>,
     fenced: &[Holder],
