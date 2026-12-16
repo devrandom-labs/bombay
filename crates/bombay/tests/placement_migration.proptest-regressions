@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 6c17c6211161611be038c6eab53fbd03849b750a6342bb1f3e20be4a67fa031f # shrinks to ops = [Acquire { holder: 1 }, Freeze { id: 0, target: 0 }, Advance { delta: 9 }, Advance { delta: 9 }]

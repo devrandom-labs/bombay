@@ -204,11 +204,12 @@ async fn shared_authority_passes_every_migration_law() {
         .expect("Arc<A> delegates MIG-01/02/03/06");
 }
 
-#[tokio::test]
-async fn local_mode_delegates_the_migration_port() {
+/// One trace through a delegating wrapper: freeze, a rival refused, record, abort, read.
+async fn delegation_trace<Authority: MigrationAuthorityPort>(
+    authority: &Authority,
+    sc: &PlacementScope,
+) {
     let [a, b, c] = holders();
-    let authority = PlacementAuthorityMode::local(dep(), a.clone());
-    let sc = scope("local");
     let source = authority
         .acquire(acquisition(sc.clone(), a, GrantAcquisitionMode::Acquire))
         .await
@@ -236,13 +237,34 @@ async fn local_mode_delegates_the_migration_port() {
         AbortOutcome::Reopened
     );
     assert_eq!(
-        authority.migration(&sc).await.expect("read"),
+        authority.migration(sc).await.expect("read"),
         MigrationRead {
             active: None,
             last: Some(AttemptEnd::Aborted(freeze)),
             handoff: None,
         }
     );
+}
+
+#[tokio::test]
+async fn both_placement_modes_delegate_the_migration_port() {
+    let [a, ..] = holders();
+    delegation_trace(
+        &PlacementAuthorityMode::local(dep(), a.clone()),
+        &scope("local"),
+    )
+    .await;
+
+    let authoritative = ReferencePlacementAuthority::standard();
+    authoritative
+        .membership()
+        .set_member(dep(), a, MemberEligibility::Eligible)
+        .expect("admit");
+    delegation_trace(
+        &PlacementAuthorityMode::Authoritative(authoritative),
+        &scope("authoritative"),
+    )
+    .await;
 }
 
 fn unavailable<T>(
@@ -1007,6 +1029,8 @@ async fn pending_transfer_refuses_freeze_and_abort_and_its_confirm_ends_the_atte
 
 #[derive(Clone, Debug)]
 enum Op {
+    /// Freeze a new attempt: `id == 0` takes the id just above the high-water mark, otherwise
+    /// `IDS[id - 1]`.
     Freeze {
         id: usize,
         target: usize,
@@ -1014,8 +1038,9 @@ enum Op {
     Record {
         version: usize,
     },
+    /// Abort the latest attempt (`back == 1`) or an older one (`2`, `3`).
     Abort {
-        ended: bool,
+        back: usize,
     },
     Acquire {
         holder: usize,
@@ -1023,6 +1048,7 @@ enum Op {
     Supersede {
         holder: usize,
     },
+    Refreeze,
     Renew,
     Release,
     Advance {
@@ -1036,19 +1062,20 @@ enum Op {
     Confirm,
 }
 
-const IDS: [u64; 3] = [1, 2, u64::MAX];
+const IDS: [u64; 5] = [1, 2, 3, u64::MAX - 1, u64::MAX];
 const VERSIONS: [u64; 3] = [0, 1, u64::MAX];
 
 fn core_op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        (0_usize..3, 0_usize..3).prop_map(|(id, target)| Op::Freeze { id, target }),
-        (0_usize..3).prop_map(|version| Op::Record { version }),
-        any::<bool>().prop_map(|ended| Op::Abort { ended }),
-        (0_usize..3).prop_map(|holder| Op::Acquire { holder }),
-        (0_usize..3).prop_map(|holder| Op::Supersede { holder }),
-        Just(Op::Renew),
-        Just(Op::Release),
-        prop_oneof![Just(TERM - 1), Just(TERM), Just(1_u64)]
+        4 => (0_usize..=IDS.len(), 0_usize..3).prop_map(|(id, target)| Op::Freeze { id, target }),
+        1 => Just(Op::Refreeze),
+        2 => (0_usize..3).prop_map(|version| Op::Record { version }),
+        4 => (1_usize..=3).prop_map(|back| Op::Abort { back }),
+        2 => (0_usize..3).prop_map(|holder| Op::Acquire { holder }),
+        1 => (0_usize..3).prop_map(|holder| Op::Supersede { holder }),
+        1 => Just(Op::Renew),
+        1 => Just(Op::Release),
+        1 => prop_oneof![Just(TERM - 1), Just(TERM), Just(1_u64)]
             .prop_map(|delta| Op::Advance { delta }),
     ]
 }
@@ -1056,8 +1083,8 @@ fn core_op() -> impl Strategy<Value = Op> {
 #[cfg(feature = "durable")]
 fn transfer_op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        (0_usize..3).prop_map(|holder| Op::Reserve { holder }),
-        Just(Op::Confirm),
+        1 => (0_usize..3).prop_map(|holder| Op::Reserve { holder }),
+        2 => Just(Op::Confirm),
     ]
 }
 
@@ -1067,7 +1094,7 @@ fn transfer_op() -> impl Strategy<Value = Op> {
 }
 
 fn op() -> impl Strategy<Value = Op> {
-    prop_oneof![8 => core_op(), 2 => transfer_op()]
+    prop_oneof![17 => core_op(), 3 => transfer_op()]
 }
 
 /// The interleaving model: what the authority must report after each call.
@@ -1336,7 +1363,7 @@ fn confirm_step(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
     fn prop_migration_attempts_end_once_and_never_reopen_under_another(
@@ -1349,24 +1376,31 @@ proptest! {
         }
         let authority = InMemoryPlacementAuthority::standard(membership);
         let sc = scope("prop");
-        let mut model = Model::default();
+        let held = poll_ready(authority.acquire(acquisition(sc.clone(), members[0].clone(), GrantAcquisitionMode::Acquire)))
+            .expect("the scope starts held");
+        let mut model = Model { claim: Some(held.into_claim()), ..Model::default() };
 
         for op in ops {
             let before = read(&authority, &sc);
             match op {
                 Op::Freeze { id, target } => {
                     let Some(source) = model.claim.clone() else { continue };
-                    let Ok(freeze) = SourceFreeze::new(nz64(IDS[id]), source, members[target].clone()) else {
+                    let next = model.high_water.map_or(Some(1), |mark| mark.get().get().checked_add(1));
+                    let Some(raw) = id.checked_sub(1).map_or(next, |index| IDS.get(index).copied()) else { continue };
+                    let Ok(freeze) = SourceFreeze::new(nz64(raw), source, members[target].clone()) else {
                         continue;
                     };
+                    freeze_step(&authority, &sc, &mut model, &before, freeze)?;
+                }
+                Op::Refreeze => {
+                    let Some(freeze) = model.attempts.last().cloned() else { continue };
                     freeze_step(&authority, &sc, &mut model, &before, freeze)?;
                 }
                 Op::Record { version } => {
                     let Some(freeze) = model.attempts.last().cloned() else { continue };
                     record_step(&authority, &sc, &before, &freeze, StreamVersion::new(VERSIONS[version]))?;
                 }
-                Op::Abort { ended } => {
-                    let back = if ended { 2 } else { 1 };
+                Op::Abort { back } => {
                     let Some(freeze) = model.attempts.len().checked_sub(back).and_then(|index| model.attempts.get(index)).cloned() else { continue };
                     abort_step(&authority, &sc, &model, &before, &freeze)?;
                 }
@@ -1378,6 +1412,8 @@ proptest! {
                     if let Ok(grant) = poll_ready(authority.acquire(acquisition(sc.clone(), members[holder].clone(), mode))) {
                         check_commit(&before, &read(&authority, &sc), grant.claim().epoch)?;
                         model.claim = Some(grant.into_claim());
+                    } else {
+                        prop_assert_eq!(&read(&authority, &sc), &before);
                     }
                 }
                 Op::Renew => {
@@ -1389,10 +1425,13 @@ proptest! {
                     let Some(claim) = model.claim.clone() else { continue };
                     if let Ok(epoch) = poll_ready(authority.release(&claim)) {
                         check_commit(&before, &read(&authority, &sc), epoch)?;
+                    } else {
+                        prop_assert_eq!(&read(&authority, &sc), &before);
                     }
                 }
                 Op::Advance { delta } => {
                     let _now = authority.advance_clock_by(nz64(delta)).expect("advance");
+                    prop_assert_eq!(&read(&authority, &sc), &before);
                 }
                 #[cfg(feature = "durable")]
                 Op::Reserve { holder } => reserve_step(&authority, &sc, &mut model, &before, &members[holder])?,

@@ -9,9 +9,9 @@ use core::num::NonZeroU64;
 use crate::ports::placement::{
     AbortOutcome, AttemptEnd, AuthorityClock, AuthorityTime, FenceRefusal, GrantRenewal, Holder,
     MemberEligibility, MembershipRefusal, MigrationAuthorityPort, MigrationId, MigrationPortError,
-    MigrationRead, MigrationRefusal, MigrationStanding, Ownership, PlacementAuthorityPort,
-    PlacementClaim, PlacementGrant, PlacementRead, PlacementScope, QuiescedImage, SourceFreeze,
-    StreamVersion,
+    MigrationRead, MigrationRefusal, MigrationStanding, OwnedPlacementRefusal, Ownership,
+    PlacementAuthorityPort, PlacementClaim, PlacementGrant, PlacementPortError, PlacementRead,
+    PlacementScope, QuiescedImage, SourceFreeze, StreamVersion,
 };
 
 use super::PlacementFixture;
@@ -499,10 +499,42 @@ where
         lab.authority.record_quiescence(&freeze, version(3)).await,
         MigrationRefusal::Fence(FenceRefusal::Expired { at: expires_at }),
     )?;
-    lab.standing(
-        &lab.read(&scope).await?,
-        Some(&MigrationStanding::Frozen(freeze)),
-    )
+    let frozen = MigrationStanding::Frozen(freeze.clone());
+    lab.standing(&lab.read(&scope).await?, Some(&frozen))?;
+    lab.freeze(&freeze).await?;
+    lab.standing(&lab.read(&scope).await?, Some(&frozen))?;
+    mig02_retry_after_lapse(lab).await
+}
+
+/// Once recorded, the image survives the source lease end: record and `freeze` retries at the
+/// lease end return the recorded image and leave the standing unchanged.
+async fn mig02_retry_after_lapse<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let scenario = &lab.scenario;
+    let scope = scenario.scope("mig-02-recorded-lapse");
+    let grant = lab.hold(&scope).await?;
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
+    let freeze = attempt(1, &source, &scenario.holder_b);
+    let recorded = version(5);
+    lab.freeze(&freeze).await?;
+    let expected = lab.record(&freeze, recorded).await?;
+    lab.advance_to(expires_at).await?;
+    for offered in [recorded, version(6)] {
+        let image = lab.record(&freeze, offered).await?;
+        lab.check(image == expected, || {
+            format!("record at {offered:?} after the lease end returned {image:?}, expected {expected:?}")
+        })?;
+    }
+    lab.freeze(&freeze).await?;
+    let quiesced = MigrationStanding::Quiesced {
+        freeze,
+        recovery: recorded,
+    };
+    lab.standing(&lab.read(&scope).await?, Some(&quiesced))
 }
 
 async fn mig02_first_record_wins<Fixture>(
@@ -619,6 +651,7 @@ where
         .map_err(port_failure::<Fixture>)?;
     let frozen = MigrationStanding::Frozen(first.clone());
     lab.standing(&lab.read(&scope).await?, Some(&frozen))?;
+    mig03_rival_refused(lab, &first).await?;
     mig03_abort_draining(lab, &first).await?;
     lab.freeze(&second).await?;
     lab.refused(
@@ -639,6 +672,37 @@ where
         })?;
     }
     Ok(())
+}
+
+/// A non-target's supersede of the live frozen source is refused and leaves the attempt.
+async fn mig03_rival_refused<Fixture>(
+    lab: &Lab<'_, Fixture>,
+    freeze: &SourceFreeze,
+) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
+    let scenario = &lab.scenario;
+    let source = freeze.source();
+    let rival = lab
+        .authority
+        .acquire(scenario.supersede(
+            source.scope.clone(),
+            scenario.holder_c.clone(),
+            source.clone(),
+            TERM,
+        ))
+        .await;
+    lab.check(
+        matches!(
+            &rival,
+            Err(PlacementPortError::Refused(OwnedPlacementRefusal::Frozen(id))) if *id == freeze.id()
+        ),
+        || format!("a non-target supersede of the live frozen source returned {rival:?}"),
+    )?;
+    let frozen = MigrationStanding::Frozen(freeze.clone());
+    lab.standing(&lab.read(&source.scope).await?, Some(&frozen))
 }
 
 /// While the source holder drains, `abort` of the active attempt and its retry both reopen.
