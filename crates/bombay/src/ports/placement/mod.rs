@@ -4,6 +4,7 @@
 mod active;
 mod membership;
 mod memory;
+mod restore;
 mod snapshot;
 mod storm;
 
@@ -15,10 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub use crate::domain::auth::{
-    AuthorityTime, DeploymentId, DiscoveryEpoch, NodeAid, ProtocolName, RuntimeSessionId,
-    ScopedActorId, TenantId,
+    AuthorityTime, DeploymentId, DiscoveryEpoch, IssuerAuthority, NodeAid, PrincipalAid,
+    ProtocolName, RuntimeSessionId, ScopedActorId, TenantId,
 };
-pub use crate::domain::durable::StreamVersion;
+pub use crate::domain::durable::{StreamHead, StreamVersion};
 pub use crate::domain::placement::{
     AdmissionRefusal, Affinity, AuthorityView, Candidate, Durability, EligibilityRefusal,
     FamilyPolicy, FenceRefusal, Holder, Lease, MigrationId, Ownership, OwnershipEpoch,
@@ -26,6 +27,7 @@ pub use crate::domain::placement::{
     PlacementScope, PriorIdentity, PriorRefusal, ReplicationMode, Resources, RestoreRefusal,
     VolatileRefusal, VolatileState,
 };
+pub use crate::ports::outbox::OwnedStreamScope;
 
 pub use active::{
     ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck, ClaimStanding,
@@ -38,6 +40,11 @@ pub use membership::{
 pub use memory::{
     AuthorityClockError, DurableAssignmentConfig, InMemoryPlacementAuthority,
     InMemoryPlacementConfig,
+};
+pub use restore::{
+    ManifestId, ManifestIdError, OwnedCredentialHead, OwnedCredentialScope, OwnedExternalHistory,
+    OwnedRestoreCredential, OwnedRestoreHead, OwnedRestoreSnapshot, OwnedRestoreStream,
+    RestoreGateError, RestoreReadiness, RetainedRestore, RetainedRestoreAuthority, verify_restore,
 };
 pub use snapshot::{
     PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementReadError,
