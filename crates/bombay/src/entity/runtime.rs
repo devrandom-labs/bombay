@@ -16,7 +16,11 @@ use tokio::sync::Semaphore;
 
 use crate::observe::{AffineObservation, Publisher, affine_pair};
 
+#[cfg(feature = "durable")]
+use super::directory::SlotSettlement;
 use super::directory::{InstalledEffectSource, InstalledSlotDecision, Slot, SlotRow};
+#[cfg(feature = "durable")]
+use super::durable::BarrierPending;
 use super::lifecycle::{PendingSlotRetirement, SlotDrainDisposition};
 use super::task_group::{CompletedShutdown, EntityTaskGroup, EntityTaskRecord, JoinPhase};
 use super::{
@@ -675,6 +679,45 @@ where
         Ok(observation.await)
     }
 
+    /// Settle every turn admitted before this call without changing lifecycle state
+    /// (`FAIL-07`): fence an active incarnation, wait out a retiring one, and report an
+    /// activation in flight or a family shutdown. An absent or inactive slot is settled.
+    ///
+    /// # Errors
+    /// Returns the exact [`BarrierPending`] stage that has not settled.
+    #[cfg(feature = "durable")]
+    pub(crate) async fn barrier(&self, entity_id: &EntityId<Id>) -> Result<(), BarrierPending> {
+        let settlement = {
+            let admission = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Shutdown closes admission before it takes the slots, so an empty directory
+            // would otherwise read as settled while an admitted turn still runs.
+            if matches!(*admission, EntityAdmission::Closed) {
+                return Err(BarrierPending::ShuttingDown);
+            }
+            self.inner.directory.settlement(entity_id)
+        };
+        match settlement {
+            SlotSettlement::Settled => Ok(()),
+            SlotSettlement::Activating => Err(BarrierPending::Activating),
+            SlotSettlement::Fence(endpoint) => self
+                .inner
+                .port
+                .fence(endpoint)
+                .await
+                .map_err(BarrierPending::from),
+            SlotSettlement::Retirement(retirement) => {
+                // A forced retirement may leave a detached durable job; its write stays
+                // covered by the lower-bound rule (Decision 3).
+                let _mode: RetirementMode = retirement.await;
+                Ok(())
+            }
+        }
+    }
+
     /// Begin graceful passivation if the entity currently has an active incarnation.
     ///
     /// Admission closes at this call's lifecycle linearization point. Fence and
@@ -760,6 +803,18 @@ where
             inner: Arc::clone(&self.inner),
         }
         .passivate(entity_id)
+    }
+
+    pub(crate) async fn barrier(&self, entity_id: &EntityId<Id>) -> Result<(), BarrierPending> {
+        EntityRuntime {
+            inner: Arc::clone(&self.inner),
+        }
+        .barrier(entity_id)
+        .await
+    }
+
+    pub(crate) fn port(&self) -> &Port {
+        &self.inner.port
     }
 }
 

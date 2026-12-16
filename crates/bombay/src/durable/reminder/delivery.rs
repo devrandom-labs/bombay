@@ -14,8 +14,8 @@ use crate::ports::reminder::{
 
 use super::super::ledger::{self, Window};
 use super::super::mnesis_port::{
-    Cache, Execution, FIRST_GENERATION, Fresh, HorizonBounds, IdOf, Mnesis, Offer, ProgressOf, Run,
-    RunOf, RunPointMode, Session, Writer, WriterTarget,
+    Execution, FIRST_GENERATION, Fresh, HorizonBounds, IdOf, Mnesis, Offer, ProgressOf, Run, RunOf,
+    RunPointMode, Session, Writer, WriterTarget,
 };
 use super::super::placement::{Assignments, PlacementScope};
 use super::super::{CommandOffer, Decide, EventCodec, Hosted, Resolution};
@@ -147,12 +147,7 @@ where
             Ok(claim) => claim,
             Err(cause) => return Run::Drain(Resolution::Authority(cause)),
         };
-        let active_writer = writer.insert(Writer {
-            claim,
-            floor: read.head,
-            revision: window.revision,
-            cache: Cache::Reload,
-        });
+        let active_writer = writer.insert(Writer::new(claim, read.head, window.revision));
         self.hydrate_activated_writer(id, stream, active_writer, progress)
             .await
     }

@@ -24,7 +24,7 @@ use crate::capabilities::ApplicationCapabilities;
 use crate::local::reply::{Reply, ReplyToCaller};
 
 use super::bombay::{HostIdentity, HydrationHost, Scans};
-use super::{ActivationId, EntityDefinition, EntityId, HydrationTiming};
+use super::{ActivationId, EntityDefinition, EntityId, FenceFailure, HydrationTiming};
 #[cfg(all(test, not(bombay_layer_check)))]
 use crate::ActorRetirementReport;
 
@@ -47,6 +47,29 @@ pub(crate) trait DurablePort: sealed::Sealed + Send + Sync + 'static {
         request: Self::Request,
         progress: &mut Progress<Self::Outcome>,
     ) -> impl Future<Output = SessionUpdate<Self::Session>> + Send;
+}
+
+/// Why an ordered processing barrier has not settled every admitted turn yet (`FAIL-07`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BarrierPending {
+    /// An activation is in flight; retry once it settles.
+    Activating,
+    /// The family is shutting down and owns every remaining incarnation. It can no longer
+    /// quiesce, so retrying is useless: abort the attempt or let the source lease lapse.
+    ShuttingDown,
+    /// The fence could not be enqueued on the active incarnation.
+    FenceEnqueue,
+    /// The fence was enqueued but its acknowledgement was lost.
+    FenceAcknowledgement,
+}
+
+impl From<FenceFailure> for BarrierPending {
+    fn from(failure: FenceFailure) -> Self {
+        match failure {
+            FenceFailure::Enqueue => Self::FenceEnqueue,
+            FenceFailure::Acknowledgement => Self::FenceAcknowledgement,
+        }
+    }
 }
 
 /// Bind a durable port to the application's native Entity host.

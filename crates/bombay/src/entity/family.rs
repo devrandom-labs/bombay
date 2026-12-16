@@ -27,7 +27,10 @@ use crate::topology::AppSpaces;
 use super::EntityShutdown;
 #[cfg(feature = "durable")]
 use super::bombay::HydrationHost;
-use super::bombay::{BombayEntityRuntime, EntityHost, NativeEntity, bombay_entity_runtime};
+use super::bombay::{
+    BombayEntityRuntime, EntityHost, HostIdentity, NativeEntity, bombay_entity_runtime,
+};
+use super::durable::BarrierPending;
 use super::runtime::EntityReceptionist;
 use super::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRetirementError,
@@ -479,6 +482,20 @@ where
     #[must_use]
     pub(crate) fn passivate(&self, id: &D::Id) -> Passivation {
         self.receptionist.passivate(&EntityId::new(id.clone()))
+    }
+
+    /// Settle every turn of `id` admitted before this call, without retiring or activating it.
+    ///
+    /// # Errors
+    /// Returns the exact [`BarrierPending`] stage that has not settled.
+    pub(crate) async fn barrier(&self, id: &EntityId<D::Id>) -> Result<(), BarrierPending> {
+        self.receptionist.barrier(id).await
+    }
+
+    /// The host identity this family's runtime writes under, if one is configured.
+    #[must_use]
+    pub(crate) fn host_identity(&self) -> Option<&HostIdentity> {
+        self.receptionist.port().identity.as_deref()
     }
 }
 

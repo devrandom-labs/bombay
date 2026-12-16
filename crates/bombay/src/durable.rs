@@ -20,7 +20,7 @@ pub use crate::domain::durable::{
     CommandGeneration, CommandId, DeduplicationRefusal, DeduplicationStop, HorizonError,
     HostingEpoch, OrdinaryCommandId, RecordedEvidence, ReservedReminderCommand,
 };
-pub use crate::entity::durable::{DurablePanic, InterruptedBy};
+pub use crate::entity::durable::{BarrierPending, DurablePanic, InterruptedBy};
 pub use crate::ports::identity::ProtocolName;
 use crate::ports::outbox::{OutboxDraft, OwnedDeliveryToken};
 pub use crate::ports::reminder::ReminderRefusal;
@@ -34,6 +34,7 @@ pub use event_store::{
 pub use ledger::{
     AdvanceError, InboxViolation, IssueError, PolicyError, PolicyValueEvidence, TransferError,
 };
+pub use migration::QuiesceError;
 pub use mnesis_port::{
     AssignedKeys, AuthorityError, Evidence, Namespace, RecordError, Resolution, ScopeError,
 };
@@ -47,6 +48,7 @@ mod aggregate;
 pub(crate) mod command;
 mod event_store;
 pub(crate) mod ledger;
+mod migration;
 pub(crate) mod mnesis_port;
 pub(crate) mod namespace;
 pub(crate) mod outbox;

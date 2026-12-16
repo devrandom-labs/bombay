@@ -138,6 +138,14 @@ pub struct ActiveSlot<E, L> {
     reservations: ReservationCount,
 }
 
+impl<E, L> ActiveSlot<E, L> {
+    /// The delivery endpoint of this incarnation, which still admits dispatch.
+    #[cfg(feature = "durable")]
+    pub(crate) const fn endpoint(&self) -> &E {
+        &self.endpoint
+    }
+}
+
 /// Opaque state of one incarnation whose admission is closed.
 #[derive(Debug)]
 pub struct DrainingSlot<E, L> {

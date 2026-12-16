@@ -14,7 +14,7 @@ use mnesis_store::inbox::{
 use mnesis_store::{AppendError, RawEventStore, StreamKey};
 use parking_lot::Mutex;
 
-use crate::domain::durable::Horizon;
+use crate::domain::durable::{Horizon, StreamVersion};
 use crate::domain::placement::{LeaseLossRestriction, PeerHealth};
 use crate::entity::durable::{DurablePort, Progress, SessionUpdate, sealed};
 use crate::entity::{EntityId, HostIdentity, Scans};
@@ -25,6 +25,7 @@ use crate::ports::reminder::ReminderRefusal;
 use super::command::record::{self, MalformedRecord, RecordedLookup, UnreadableRecord};
 use super::command::{self, Failure, OutboxPrepareContext, PrepareInput, ReceiptMismatch};
 use super::ledger::{self, Fence, Point, Submission, Window};
+use super::migration::stream_head;
 pub(crate) use super::namespace::{Assigned, FamilyPort, StreamScope, Streams};
 pub use super::namespace::{AssignedKeys, Namespace, ScopeError};
 use super::outbox::{MnesisOutbox, OutboxStreamAddressing};
@@ -188,7 +189,7 @@ impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority> {
             .scope_for_entity_id(id.get().as_ref())
     }
 
-    fn stream_key(&self, id: &EntityId<IdOf<A>>) -> StreamKey
+    pub(super) fn stream_key(&self, id: &EntityId<IdOf<A>>) -> StreamKey
     where
         A: Hosted,
     {
@@ -407,6 +408,8 @@ pub(super) enum Claim {
 pub(super) struct AssignedClaim {
     exact: Arc<PlacementClaim>,
     continuity: Option<PeerHealth>,
+    /// The recorded final version of a planned handoff this claim adopted (`FAIL-07`).
+    recovery: Option<StreamVersion>,
 }
 
 impl Claim {
@@ -414,6 +417,13 @@ impl Claim {
         match self {
             Self::Local(epoch) => *epoch,
             Self::Assigned(claim) => claim.exact.epoch,
+        }
+    }
+
+    const fn recovery(&self) -> Option<StreamVersion> {
+        match self {
+            Self::Local(_) => None,
+            Self::Assigned(claim) => claim.recovery,
         }
     }
 }
@@ -432,6 +442,18 @@ pub(super) struct Writer<A: Hosted, Codec: EventCodec<A>> {
 }
 
 impl<A: Hosted, Codec: EventCodec<A>> Writer<A, Codec> {
+    /// A fresh writer whose floor is the observed head, raised to a planned handoff's
+    /// recorded version, so a store head below it is refused as `Regressed` (`FAIL-07`).
+    pub(super) fn new(claim: Claim, head: Option<Version>, revision: PolicyRevision) -> Self {
+        let floor = head.max(claim.recovery().and_then(stream_head));
+        Self {
+            claim,
+            floor,
+            revision,
+            cache: Cache::Reload,
+        }
+    }
+
     fn discard_behind_floor(&mut self) {
         if matches!(&self.cache, Cache::Ready(root) if root.version() < self.floor) {
             self.cache = Cache::Reload;
@@ -596,6 +618,14 @@ where
             }
         };
         Ok(SelectedScope { placement })
+    }
+
+    /// The placement scope this family resolves for `id`.
+    pub(super) fn placement_scope(
+        &self,
+        id: &EntityId<IdOf<A>>,
+    ) -> Result<PlacementScope, ScopeError<Authority::Error>> {
+        self.select_scope(id).map(|selected| selected.placement)
     }
 
     pub(super) fn check_scope(
@@ -829,9 +859,11 @@ where
         }
         let exact = Arc::new(claim);
         let continuity = Some(reservation.continuity(PeerHealth::new(Arc::clone(&exact))));
+        let recovery = reservation.handoff().map(|handoff| handoff.recovery);
         Ok(Claim::Assigned(Box::new(AssignedClaim {
             exact,
             continuity,
+            recovery,
         })))
     }
 
@@ -992,12 +1024,7 @@ where
                     Ok(claim) => claim,
                     Err(cause) => return Run::Drain(Resolution::Authority(cause)),
                 };
-                let writer = unloaded.insert(Writer {
-                    claim,
-                    floor: fresh.head,
-                    revision: fresh.revision,
-                    cache: Cache::Reload,
-                });
+                let writer = unloaded.insert(Writer::new(claim, fresh.head, fresh.revision));
                 fresh = match self.refresh(stream, offer, writer, progress).await {
                     Ok(fresh) => fresh,
                     Err(run) => return run,

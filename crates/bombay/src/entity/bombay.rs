@@ -265,7 +265,7 @@ where
     executor: Handle,
     mailbox_capacity: MailboxCapacity,
     #[cfg(feature = "durable")]
-    identity: Option<Arc<HostIdentity>>,
+    pub(super) identity: Option<Arc<HostIdentity>>,
     #[cfg(feature = "durable")]
     family: Option<Weak<dyn DurableFamilyControl<D::Id>>>,
 }
