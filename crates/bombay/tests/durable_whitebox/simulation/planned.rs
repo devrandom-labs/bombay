@@ -51,6 +51,8 @@ use super::super::native::{
 };
 use super::super::{Codec, Counter, DEADLINE};
 
+mod late;
+
 type PlannedPort = WalletPort<Observed, String, InMemoryPlacementAuthority>;
 type Wallets = EntityRef<Wallet<String>, Observed, Codec, InMemoryPlacementAuthority>;
 type Failure = EntityError<Observed, Wallet<String>, Codec, InMemoryPlacementAuthority>;
@@ -101,6 +103,14 @@ enum HostFence {
     Ordered,
     /// Every fence loses its acknowledgement (`DurableEntity::losing_fence`).
     Losing,
+}
+
+/// Whether HOST's guarded writes wait for the test to serve them.
+#[derive(Clone, Copy)]
+enum HostWrites {
+    Served,
+    /// HOST's reminder and outbox workers commit straight to the store.
+    Direct,
 }
 
 /// One installed durable family on one authenticated host.
@@ -188,10 +198,14 @@ struct PlannedScenario {
 
 impl PlannedScenario {
     fn boot() -> Self {
-        Self::boot_with(HostFence::Ordered)
+        Self::boot_with(HostFence::Ordered, HostWrites::Served)
     }
 
-    fn boot_with(fence: HostFence) -> Self {
+    fn boot_direct() -> Self {
+        Self::boot_with(HostFence::Ordered, HostWrites::Direct)
+    }
+
+    fn boot_with(fence: HostFence, writes: HostWrites) -> Self {
         let raw = InMemoryStore::new().into_store();
         let membership = StaticMembership::standard();
         for member in [host_holder(), restarted_holder(), replacement_holder()] {
@@ -205,12 +219,11 @@ impl PlannedScenario {
         }
         let authority = InMemoryPlacementAuthority::standard(membership);
         let (submit, service) = mpsc::channel(1);
-        let host = PlannedHost::boot(
-            Self::served(&raw, &submit),
-            &authority,
-            host_holder(),
-            fence,
-        );
+        let host_store = match writes {
+            HostWrites::Served => Self::served(&raw, &submit),
+            HostWrites::Direct => Observed::new(raw.clone()),
+        };
+        let host = PlannedHost::boot(host_store, &authority, host_holder(), fence);
         let replacement = PlannedHost::boot(
             Observed::new(raw.clone()),
             &authority,
@@ -854,7 +867,7 @@ async fn c07g_an_abort_behind_the_barrier_is_refused_by_the_reopened_gate() {
 /// `C-07g`: a lost fence acknowledgement leaves the barrier unsettled and the source frozen.
 #[tokio::test]
 async fn c07g_a_lost_fence_acknowledgement_leaves_the_source_frozen() {
-    let mut scenario = PlannedScenario::boot_with(HostFence::Losing);
+    let mut scenario = PlannedScenario::boot_with(HostFence::Losing, HostWrites::Served);
     let host = scenario.host().wallet("wallet");
     assert_eq!(changed(scenario.commit(&host).await), 1);
     let freeze = scenario.freeze("wallet", 1).await;
