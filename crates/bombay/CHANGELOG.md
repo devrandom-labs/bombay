@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.15.0...bombay-rs-v0.15.1) - 2026-12-16
+
+### Added
+
+- *(placement)* gate a restore on retained authority and fence restored scopes (#485 Step 6) ([#946](https://github.com/devrandom-labs/bombay/pull/946))
+
+### Other
+
+- *(remote)* name the whole cause chain when a forwarding/fan-out node fails to start (#936 Step 2) ([#940](https://github.com/devrandom-labs/bombay/pull/940))
+
 ## [0.15.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.14.0...bombay-rs-v0.15.0) - 2026-12-15
 
 ### Added
