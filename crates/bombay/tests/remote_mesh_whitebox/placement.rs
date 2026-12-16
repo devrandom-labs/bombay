@@ -20,13 +20,15 @@ use tokio::time::timeout;
 use zenoh::handlers::FifoChannelHandler;
 use zenoh::query::{Query, Queryable};
 
+use super::super::super::query_execution::FanOutCaller;
 use super::super::{
     DeploymentMode, Mesh, RemoteCallError, RemoteCaller, RemoteRefusal, actor_key, node_key,
 };
 use super::discovery_tests::sign_redirect_advertisement;
 use super::{
-    BOUND, CALLER, GATEWAY, NODE, OTHER, PROTOCOL, await_route_ready, bound_locator, connecting_to,
-    deployment, listening, open, protocol, runtime, sign_advertisement_for,
+    BOUND, CALLER, GATEWAY, NODE, Node, OTHER, PROTOCOL, await_route_ready, bound_locator,
+    connecting_to, counter_operation_policy, deployment, listening, open, protocol, runtime,
+    sign_advertisement_for,
 };
 use crate::domain::wire::query::ResponderGrantRefusal;
 use crate::ports::identity::{
@@ -177,16 +179,82 @@ fn serve_counting(
     })
 }
 
-fn assert_unauthorized_host(outcome: &Result<u64, RemoteCallError<impl Error>>) {
+fn assert_unauthorized_host(error: &RemoteCallError<impl Error>) {
     assert!(
         matches!(
-            outcome,
-            Err(RemoteCallError::Refused(RemoteRefusal::ResponderGrant(
+            error,
+            RemoteCallError::Refused(RemoteRefusal::ResponderGrant(
                 ResponderGrantRefusal::UnauthorizedHost
-            )))
+            ))
         ),
-        "a cached route the grant does not name is refused pre-send: {outcome:?}"
+        "a cached route the grant does not name is refused pre-send: {error:?}"
     );
+}
+
+/// A live `OTHER` host the grant does not name, its counted queryables, and a synced placed caller.
+struct WrongHostTarget {
+    target: NodeAid,
+    host: Node,
+    caller: PlacedCaller,
+    target_pulls: Arc<AtomicUsize>,
+    executions: Arc<AtomicUsize>,
+    serving: [JoinHandle<()>; 2],
+}
+
+impl WrongHostTarget {
+    async fn open() -> Self {
+        let target: NodeAid = OTHER.parse().unwrap();
+        let host = open(OTHER, listening(), |d| d).await;
+        let address = bound_locator(&host).await;
+        let native = host.session.native();
+
+        let target_key = String::from(node_key(&deployment(), &target).unwrap());
+        let actor = String::from(actor_key(&deployment(), &target, PROTOCOL).unwrap());
+        let target_pulls = Arc::new(AtomicUsize::new(0));
+        let executions = Arc::new(AtomicUsize::new(0));
+        let serving = [
+            serve_counting(
+                native.declare_queryable(target_key.clone()).await.unwrap(),
+                Some(
+                    sign_advertisement_for(
+                        &target,
+                        &host.runtime,
+                        ForwardingSupport::Disabled,
+                        VOLATILE_V0,
+                    )
+                    .await,
+                ),
+                Arc::clone(&target_pulls),
+            ),
+            serve_counting(
+                native.declare_queryable(actor.clone()).await.unwrap(),
+                None,
+                Arc::clone(&executions),
+            ),
+        ];
+
+        let authority = grant_elsewhere().await;
+        let caller = open_placed_caller(address, &authority, true).await;
+        for key in [&target_key, &actor] {
+            await_route_ready(caller.session.native(), key).await;
+        }
+        Self {
+            target,
+            host,
+            caller,
+            target_pulls,
+            executions,
+            serving,
+        }
+    }
+
+    async fn close(self) {
+        self.caller.close().await.unwrap();
+        for task in self.serving {
+            task.abort();
+        }
+        self.host.close().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -251,7 +319,7 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
         let redirected = RemoteCaller::new(Arc::clone(&synced), source.clone(), PROTOCOL)
             .call::<_, u64>("increment", ())
             .await;
-        assert_unauthorized_host(&redirected);
+        assert_unauthorized_host(&redirected.unwrap_err());
         assert_eq!(source_pulls.load(Ordering::Acquire), 2);
         assert_eq!(target_pulls.load(Ordering::Acquire), 2);
 
@@ -259,7 +327,7 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
         let direct = RemoteCaller::new(Arc::clone(&synced), target.clone(), PROTOCOL)
             .call::<_, u64>("increment", ())
             .await;
-        assert_unauthorized_host(&direct);
+        assert_unauthorized_host(&direct.unwrap_err());
         assert_eq!(source_pulls.load(Ordering::Acquire), 2);
         assert_eq!(target_pulls.load(Ordering::Acquire), 3);
 
@@ -272,7 +340,7 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
         let ungranted = RemoteCaller::new(Arc::clone(&unsynced), source, PROTOCOL)
             .call::<_, u64>("increment", ())
             .await;
-        assert_unauthorized_host(&ungranted);
+        assert_unauthorized_host(&ungranted.unwrap_err());
         assert_eq!(source_pulls.load(Ordering::Acquire), 3);
         assert_eq!(target_pulls.load(Ordering::Acquire), 4);
 
@@ -292,58 +360,57 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
 async fn a_direct_route_to_a_host_the_grant_does_not_name_is_rechecked_once_not_on_every_call() {
     const CALLS: usize = 4;
     timeout(BOUND, async {
-        let target: NodeAid = OTHER.parse().unwrap();
-        let host = open(OTHER, listening(), |d| d).await;
-        let address = bound_locator(&host).await;
-        let native = host.session.native();
-
-        let target_key = String::from(node_key(&deployment(), &target).unwrap());
-        let actor = String::from(actor_key(&deployment(), &target, PROTOCOL).unwrap());
-        let target_pulls = Arc::new(AtomicUsize::new(0));
-        let executions = Arc::new(AtomicUsize::new(0));
-        let serving = [
-            serve_counting(
-                native.declare_queryable(target_key.clone()).await.unwrap(),
-                Some(
-                    sign_advertisement_for(
-                        &target,
-                        &host.runtime,
-                        ForwardingSupport::Disabled,
-                        VOLATILE_V0,
-                    )
-                    .await,
-                ),
-                Arc::clone(&target_pulls),
-            ),
-            serve_counting(
-                native.declare_queryable(actor.clone()).await.unwrap(),
-                None,
-                Arc::clone(&executions),
-            ),
-        ];
-
-        let authority = grant_elsewhere().await;
-        let synced = open_placed_caller(address, &authority, true).await;
-        for key in [&target_key, &actor] {
-            await_route_ready(synced.session.native(), key).await;
-        }
+        let wrong_host = WrongHostTarget::open().await;
 
         // The first call pulls the target once to resolve it and once more to recheck it
         // against the grant; every later call reuses that rechecked entry.
         for _ in 0..CALLS {
-            let direct = RemoteCaller::new(Arc::clone(&synced), target.clone(), PROTOCOL)
-                .call::<_, u64>("increment", ())
-                .await;
-            assert_unauthorized_host(&direct);
-            assert_eq!(target_pulls.load(Ordering::Acquire), 2);
+            let direct = RemoteCaller::new(
+                Arc::clone(&wrong_host.caller),
+                wrong_host.target.clone(),
+                PROTOCOL,
+            )
+            .call::<_, u64>("increment", ())
+            .await;
+            assert_unauthorized_host(&direct.unwrap_err());
+            assert_eq!(wrong_host.target_pulls.load(Ordering::Acquire), 2);
         }
 
-        assert_eq!(executions.load(Ordering::Acquire), 0);
-        synced.close().await.unwrap();
-        for task in serving {
-            task.abort();
+        assert_eq!(wrong_host.executions.load(Ordering::Acquire), 0);
+        wrong_host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fan_out_read_to_a_host_the_grant_does_not_name_is_rechecked_once_not_on_every_read() {
+    const READS: usize = 4;
+    timeout(BOUND, async {
+        let wrong_host = WrongHostTarget::open().await;
+        let fan_out = FanOutCaller::new(
+            Arc::clone(&wrong_host.caller),
+            vec![wrong_host.target.clone()],
+            PROTOCOL,
+            NonZeroU64::MIN,
+            counter_operation_policy,
+        )
+        .unwrap();
+
+        // Fan-out shares the caller's recheck: one resolve pull plus one recheck pull, then
+        // every later read reuses the rechecked entry.
+        for _ in 0..READS {
+            let outcome = fan_out.read_fan_out::<_, u64>("value", ()).await.unwrap();
+            assert!(outcome.replies.is_empty(), "{outcome:?}");
+            assert!(outcome.denials.is_empty(), "{outcome:?}");
+            assert_eq!(outcome.failures.len(), 1, "{outcome:?}");
+            assert_eq!(outcome.failures[0].peer, wrong_host.target);
+            assert_unauthorized_host(&outcome.failures[0].error);
+            assert_eq!(wrong_host.target_pulls.load(Ordering::Acquire), 2);
         }
-        host.close().await.unwrap();
+
+        assert_eq!(wrong_host.executions.load(Ordering::Acquire), 0);
+        wrong_host.close().await;
     })
     .await
     .unwrap();

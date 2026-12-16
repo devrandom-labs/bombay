@@ -34,6 +34,7 @@ use super::super::forwarding::{
     GatewayReplayGuard, ReplayAdmission, gateway_discover_key, gateway_forward_key,
 };
 use super::super::key_cases::refused_keys;
+use super::super::query_execution::OperationPolicy;
 use super::{
     Admission, CallOutput, InboundCall, InboundRefusal, Mesh, MeshIdentity, REPLAY_SESSIONS,
     RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder, Sealed, actor_key,
@@ -41,6 +42,7 @@ use super::{
 };
 use crate::application::{App, DispatchError, RemoteActor};
 use crate::domain::auth::ReplayRefusal;
+use crate::domain::wire::query::OperationMutability;
 use crate::ports::identity::{
     ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits,
     AdvertisementRouteInput, AdvertisementVersion, AuthorityTime, AuthorizationDenial,
@@ -305,6 +307,19 @@ fn counter_permission(method: &str) -> Option<OperationPermission> {
         "reconfigure" => Some(OperationPermission::Administer),
         _ => None,
     }
+}
+
+fn counter_operation_policy(method: &str) -> Option<OperationPolicy> {
+    let permission = counter_permission(method)?;
+    let mutability = match method {
+        "value" => OperationMutability::ReadOnly,
+        "increment" | "halt" | "reconfigure" => OperationMutability::Mutating,
+        _ => return None,
+    };
+    Some(OperationPolicy {
+        permission,
+        mutability,
+    })
 }
 
 /// The host admitting and a distinct caller sealing, as a delegation requires.
