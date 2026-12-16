@@ -1,0 +1,770 @@
+//! Late handover callbacks and cross-host effects after a planned cutover (`FAIL-08`, `REM-06`,
+//! `F-39`, `OUT-05`).
+//!
+//! HOST holds epoch 1 and REPLACEMENT adopts the scope at epoch 2 through the planned cutover.
+//! HOST's dispatcher and relay pause at a gate across the cutover, then resume with their epoch-1
+//! work.
+
+use core::future::Future;
+use core::num::NonZeroUsize;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use crate::domain::durable::StreamVersion;
+use crate::durable::placement::{InMemoryAssignmentError, PlacementClaim};
+use crate::durable::{
+    AuthorityError, EntityError, Handled, HostingEpoch, MnesisReminders, MnesisRemindersError,
+    OutboxDelivery, QuiesceError, ReminderRefusal, Resolution,
+};
+use crate::ports::outbox::{
+    OutboxDispatch, OutboxDraft, OutboxRelay, OutboxRelayConfig, OutboxTime, OutboxTransportPort,
+    OwnedOutboxRoute, PublicationAck, PublicationConfirmation, PublicationOutcome,
+};
+use crate::ports::placement::{
+    AbortOutcome, GrantRenewal, MigrationAuthorityPort, MigrationPortError, MigrationRefusal,
+    PlacementAuthorityPort, PlacementPortError, SourceFreeze,
+};
+use crate::ports::reminder::{
+    ActionableReminders, OwnedReminderKey, OwnedStreamScope, PersistentTimestamp,
+    ReminderClaimProposal, ReminderCommit, ReminderConsumptionProposal, ReminderCycleReport,
+    ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch, ReminderDispatcher,
+    ReminderDraft, ReminderItemFailure, ReminderPort, ReminderSchedule, ReminderSnapshot,
+};
+
+use super::super::super::Gate;
+use super::super::super::native::{CHANGE, Command, Observations};
+use super::{
+    DEADLINE, Failure, Fault, Observed, PlannedScenario, TERM, Wallets, attempt, changed, cut_over,
+    reserve_refusal,
+};
+
+/// When the witnesses' reminder falls due, in persistent-clock milliseconds.
+const DUE: u64 = 1_000;
+/// When a rescheduled reminder falls due.
+const RESCHEDULED: u64 = 5_000;
+/// Past the outbox relay's standard initial retry backoff after `DUE`.
+const RETRY: u64 = 2_000;
+
+type Cycle = ReminderCycleReport<MnesisRemindersError<Fault>, Failure>;
+
+fn hosting(value: u64) -> HostingEpoch {
+    HostingEpoch::new(attempt(value))
+}
+
+fn at(millis: u64) -> PersistentTimestamp {
+    PersistentTimestamp::from_unix_millis(millis)
+}
+
+fn once(due: u64) -> ReminderDraft {
+    ReminderDraft::upsert(
+        b"tick".as_slice(),
+        ReminderSchedule::Once { due: at(due) },
+        b"tick".as_slice(),
+    )
+    .expect("a valid once schedule")
+}
+
+/// Whether HOST keeps the wallet's actor resident across the cutover.
+#[derive(Clone, Copy, Debug)]
+enum Residency {
+    Resident,
+    Cold,
+}
+
+/// A reminder store whose record reload waits at `gate`.
+struct PausedReload {
+    reminders: MnesisReminders<Observed>,
+    gate: Arc<Gate>,
+}
+
+impl ReminderPort for PausedReload {
+    type Error = MnesisRemindersError<Fault>;
+
+    fn load_actionable(
+        &self,
+        scope: &OwnedStreamScope,
+        now: PersistentTimestamp,
+        after: Option<&OwnedReminderKey>,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<ActionableReminders, Self::Error>> + Send {
+        self.reminders.load_actionable(scope, now, after, limit)
+    }
+
+    async fn load_record(&self, key: &OwnedReminderKey) -> Result<ReminderSnapshot, Self::Error> {
+        self.gate.wait().await;
+        self.reminders.load_record(key).await
+    }
+
+    fn commit_claim(
+        &self,
+        proposal: &ReminderClaimProposal,
+    ) -> impl Future<Output = Result<ReminderCommit, Self::Error>> + Send {
+        self.reminders.commit_claim(proposal)
+    }
+
+    fn commit_consumption(
+        &self,
+        proposal: &ReminderConsumptionProposal,
+    ) -> impl Future<Output = Result<ReminderCommit, Self::Error>> + Send {
+        self.reminders.commit_consumption(proposal)
+    }
+}
+
+/// Delivers each claimed reminder into one host's wallet, after `pause` when one is set.
+struct WalletReminders {
+    wallet: Arc<Wallets>,
+    applied: Arc<Observations>,
+    pause: Option<Arc<Gate>>,
+    delivered: Mutex<Vec<ReminderDispatch>>,
+}
+
+impl WalletReminders {
+    fn new(wallet: Arc<Wallets>, pause: Option<Arc<Gate>>) -> Arc<Self> {
+        Arc::new(Self {
+            wallet,
+            applied: Arc::default(),
+            pause,
+            delivered: Mutex::default(),
+        })
+    }
+
+    fn applied(&self) -> usize {
+        self.applied.decisions()
+    }
+
+    fn generations(&self) -> Vec<u64> {
+        self.delivered
+            .lock()
+            .iter()
+            .map(|dispatch| dispatch.token().generation().get().get())
+            .collect()
+    }
+}
+
+impl ReminderDeliveryPort for WalletReminders {
+    type Error = Failure;
+
+    async fn deliver(
+        &self,
+        dispatch: &ReminderDispatch,
+    ) -> Result<ReminderDeliveryOutcome, Self::Error> {
+        if let Some(pause) = &self.pause {
+            pause.wait().await;
+        }
+        self.delivered.lock().push(dispatch.clone());
+        let command = Command::of(CHANGE, &self.applied);
+        match self
+            .wallet
+            .deliver_reminder::<Command, 0>(dispatch, command)
+            .await
+        {
+            Ok(Handled::Decided(_)) => Ok(ReminderDeliveryOutcome::Consumed),
+            Ok(Handled::Recorded(_)) => Ok(ReminderDeliveryOutcome::AlreadyConsumed),
+            Err(EntityError::ReminderRefused(
+                ReminderRefusal::Absent | ReminderRefusal::StaleDelivery,
+            )) => Ok(ReminderDeliveryOutcome::Stale),
+            Err(EntityError::ReminderRefused(ReminderRefusal::EpochFenced(mismatch))) => {
+                Ok(ReminderDeliveryOutcome::EpochFenced {
+                    observed: mismatch.current(),
+                })
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+}
+
+/// Publishes each outbox intent into the recipient wallet, which deduplicates by delivery token.
+struct WalletTransport {
+    recipient: Arc<Wallets>,
+    applied: Arc<Observations>,
+    pause: Option<Arc<Gate>>,
+}
+
+impl OutboxTransportPort for WalletTransport {
+    type Error = Failure;
+
+    async fn publish(&self, dispatch: &OutboxDispatch) -> Result<PublicationOutcome, Self::Error> {
+        if let Some(pause) = &self.pause {
+            pause.wait().await;
+        }
+        let delivery = OutboxDelivery {
+            token: dispatch.intent().token(),
+            payload: dispatch.intent().payload(),
+        };
+        self.recipient
+            .deliver_outbox::<Command, 0>(delivery, Command::of(CHANGE, &self.applied))
+            .await
+            .map(|_| PublicationOutcome::Confirmed(PublicationConfirmation::RecipientCommitted))
+    }
+}
+
+impl PlannedScenario {
+    /// Freeze HOST's `wallet`, quiesce it, and let REPLACEMENT adopt it with one command.
+    async fn hand_off(&self, host: &Arc<Wallets>, expected: u32) -> SourceFreeze {
+        let freeze = self.freeze("wallet", 1).await;
+        let _image = host.quiesce(&freeze).await.expect("quiescence records");
+        let replacement = self.replacement.wallet("wallet");
+        assert_eq!(
+            changed(replacement.handle::<Command, 0>(self.change()).await),
+            expected
+        );
+        freeze
+    }
+
+    /// Schedule the reminder on HOST at epoch 1, then retire the actor when HOST runs cold.
+    async fn schedule(&self, residency: Residency) -> Arc<Wallets> {
+        let host = self.host().wallet("wallet");
+        assert_eq!(
+            changed(
+                host.handle_with_reminders::<Command, 0>(self.change(), &[once(DUE)])
+                    .await
+            ),
+            1
+        );
+        if matches!(residency, Residency::Cold) {
+            let retired = self
+                .host()
+                .family
+                .entities()
+                .retire_entity(&"wallet".to_owned())
+                .await;
+            assert!(retired.is_ok(), "{retired:?}");
+        }
+        host
+    }
+
+    fn reminders(
+        &self,
+        delivery: &Arc<WalletReminders>,
+    ) -> ReminderDispatcher<MnesisReminders<Observed>, WalletReminders> {
+        ReminderDispatcher::standard(
+            Arc::new(self.replacement.port.reminders()),
+            Arc::clone(delivery),
+        )
+    }
+
+    /// REPLACEMENT's dispatcher applies the reminder once at epoch 2, and a second cycle finds
+    /// nothing left.
+    async fn replacement_applies_once(&self, scope: &OwnedStreamScope) -> Arc<WalletReminders> {
+        let delivery = WalletReminders::new(self.replacement.wallet("wallet"), None);
+        let dispatcher = self.reminders(&delivery);
+        let first = dispatcher
+            .drain_scope(scope, hosting(2), at(DUE))
+            .await
+            .expect("REPLACEMENT's cycle");
+        assert_eq!((first.adopted, first.consumed), (1, 1), "{first:?}");
+        let second = dispatcher
+            .drain_scope(scope, hosting(2), at(DUE))
+            .await
+            .expect("REPLACEMENT's second cycle");
+        assert_eq!((second.inspected, second.consumed), (0, 0), "{second:?}");
+        assert_eq!(
+            delivery.applied(),
+            1,
+            "REPLACEMENT applies the reminder once"
+        );
+        delivery
+    }
+}
+
+fn spawn_cycle<Store, Delivery>(
+    dispatcher: ReminderDispatcher<Store, Delivery>,
+    scope: &OwnedStreamScope,
+) -> JoinHandle<ReminderCycleReport<Store::Error, Delivery::Error>>
+where
+    Store: ReminderPort,
+    Delivery: ReminderDeliveryPort,
+{
+    let scope = scope.clone();
+    tokio::spawn(async move {
+        dispatcher
+            .drain_scope(&scope, hosting(1), at(DUE))
+            .await
+            .expect("HOST's cycle")
+    })
+}
+
+fn stale(failure: &Failure) -> bool {
+    let EntityError::Store(resolution) = failure else {
+        return false;
+    };
+    matches!(
+        &**resolution,
+        Resolution::Authority(AuthorityError::Stale { .. })
+    )
+}
+
+/// `FAIL-08`: replayed quiescence records and aborts for ended attempts return the recorded end
+/// or `WrongAttempt`, and never reopen the source.
+#[tokio::test]
+async fn fail08_replayed_handover_results_return_the_recorded_end_and_never_reopen() {
+    let mut scenario = PlannedScenario::boot();
+    let host = scenario.host().wallet("wallet");
+    assert_eq!(changed(scenario.commit(&host).await), 1);
+    let freeze = scenario.freeze("wallet", 1).await;
+    let image = host.quiesce(&freeze).await.expect("quiescence records");
+    let replacement = scenario.replacement.wallet("wallet");
+    assert_eq!(
+        changed(replacement.handle::<Command, 0>(scenario.change()).await),
+        2
+    );
+    let record = cut_over(&scenario.migration("wallet").await).clone();
+
+    for offered in [1, 2] {
+        let replayed = MigrationAuthorityPort::record_quiescence(
+            &scenario.authority,
+            &freeze,
+            StreamVersion::new(offered),
+        )
+        .await
+        .expect("a replayed record answers");
+        assert_eq!(replayed, image, "the cutover's recorded image");
+    }
+    for _ in 0..2 {
+        let abort = MigrationAuthorityPort::abort(&scenario.authority, &freeze)
+            .await
+            .expect("a replayed abort answers");
+        assert_eq!(abort, AbortOutcome::CutOver(Box::new(record.clone())));
+    }
+
+    let other = scenario.host().wallet("other");
+    assert_eq!(changed(scenario.commit(&other).await), 1);
+    let aborted = scenario.freeze("other", 1).await;
+    for _ in 0..2 {
+        let abort = MigrationAuthorityPort::abort(&scenario.authority, &aborted)
+            .await
+            .expect("abort answers");
+        assert_eq!(abort, AbortOutcome::Reopened);
+    }
+    let late = MigrationAuthorityPort::record_quiescence(
+        &scenario.authority,
+        &aborted,
+        StreamVersion::new(1),
+    )
+    .await;
+    assert!(
+        matches!(
+            late,
+            Err(MigrationPortError::Refused(
+                MigrationRefusal::WrongAttempt { active: None }
+            ))
+        ),
+        "{late:?}"
+    );
+    let read = scenario.migration("other").await;
+    assert_eq!(
+        read.active, None,
+        "a late record never restarts the attempt"
+    );
+    assert_eq!(
+        scenario.claim("wallet").await.holder,
+        scenario.replacement.holder
+    );
+    drop((host, other));
+    scenario.shut_down().await;
+}
+
+/// `F-39`: the source's delayed renewal of its epoch-1 lease after the cutover is fenced.
+#[tokio::test]
+async fn f39_a_delayed_source_renewal_after_the_cutover_is_fenced() {
+    let mut scenario = PlannedScenario::boot();
+    let host = scenario.host().wallet("wallet");
+    assert_eq!(changed(scenario.commit(&host).await), 1);
+    let freeze = scenario.hand_off(&host, 2).await;
+
+    let renewed = PlacementAuthorityPort::renew(
+        &scenario.authority,
+        GrantRenewal {
+            claim: freeze.source().clone(),
+            term: TERM,
+        },
+    )
+    .await;
+    assert!(
+        matches!(renewed, Err(PlacementPortError::Fence(_))),
+        "{renewed:?}"
+    );
+    let holder: PlacementClaim = scenario.claim("wallet").await;
+    assert_eq!(holder.holder, scenario.replacement.holder);
+    assert_eq!(holder.epoch.get().get(), 2);
+    drop(host);
+    scenario.shut_down().await;
+}
+
+/// `FAIL-08`: a late HOST quiescence after REPLACEMENT confirmed does not reopen HOST. Its resident
+/// writer refuses the next command as stale, and the command after that runs cold and is fenced
+/// by the handoff.
+#[tokio::test]
+async fn fail08_a_late_quiescence_after_the_cutover_does_not_reopen_the_source() {
+    let mut scenario = PlannedScenario::boot();
+    let host = scenario.host().wallet("wallet");
+    assert_eq!(changed(scenario.commit(&host).await), 1);
+    let freeze = scenario.hand_off(&host, 2).await;
+
+    let late = host.quiesce(&freeze).await;
+    assert!(matches!(late, Err(QuiesceError::NotFrozen)), "{late:?}");
+    let refused = host
+        .handle::<Command, 0>(scenario.change())
+        .await
+        .expect_err("the resident writer's epoch is stale");
+    assert!(stale(&refused), "{refused:?}");
+    let fenced = host
+        .handle::<Command, 0>(scenario.change())
+        .await
+        .expect_err("the cold source is fenced by the handoff");
+    assert!(
+        matches!(
+            reserve_refusal(&fenced),
+            InMemoryAssignmentError::HandedOff(id) if *id == freeze.id()
+        ),
+        "{fenced:?}"
+    );
+    assert_eq!(scenario.events("wallet").await, 2);
+    assert_eq!(
+        scenario.claim("wallet").await.holder,
+        scenario.replacement.holder
+    );
+    drop(host);
+    scenario.shut_down().await;
+}
+
+/// `REM-06`: HOST's dispatcher paused between its epoch-1 claim and the record reload is fenced by
+/// its own epoch check, so HOST never delivers; REPLACEMENT applies the reminder once.
+#[tokio::test]
+async fn rem06_a_claim_paused_before_its_reload_is_fenced_across_the_cutover() {
+    for residency in [Residency::Resident, Residency::Cold] {
+        let scenario = PlannedScenario::boot_direct();
+        let host = scenario.schedule(residency).await;
+        let scope = host.reminder_scope();
+        let gate = Gate::closed();
+        let delivery = WalletReminders::new(Arc::clone(&host), None);
+        let paused = PausedReload {
+            reminders: scenario.host().port.reminders(),
+            gate: Arc::clone(&gate),
+        };
+        let cycle = spawn_cycle(
+            ReminderDispatcher::standard(Arc::new(paused), Arc::clone(&delivery)),
+            &scope,
+        );
+        gate.entered(1).await;
+        let _freeze = scenario.hand_off(&host, 2).await;
+
+        gate.release.add_permits(1);
+        let report = cycle.await.expect("joined");
+        assert_eq!(
+            (
+                report.claimed,
+                report.fenced,
+                report.fenced_by,
+                report.consumed
+            ),
+            (1, 1, Some(Some(hosting(2))), 0),
+            "{residency:?}: {report:?}"
+        );
+        assert_eq!(delivery.generations(), Vec::<u64>::new(), "{residency:?}");
+        let _replacement = scenario.replacement_applies_once(&scope).await;
+        assert_eq!(scenario.events("wallet").await, 3, "{residency:?}");
+        drop(host);
+        scenario.shut_down().await;
+    }
+}
+
+/// `REM-06`: a resident HOST's delivery paused across the cutover is refused as stale at
+/// admission; the dispatcher counts it uncertain and never consumes, and REPLACEMENT applies the
+/// reminder once.
+#[tokio::test]
+async fn rem06_a_resident_delivery_paused_across_the_cutover_is_stale_and_never_consumed() {
+    let scenario = PlannedScenario::boot_direct();
+    let host = scenario.schedule(Residency::Resident).await;
+    let scope = host.reminder_scope();
+    let gate = Gate::closed();
+    let delivery = WalletReminders::new(Arc::clone(&host), Some(Arc::clone(&gate)));
+    let cycle = spawn_cycle(
+        ReminderDispatcher::standard(
+            Arc::new(scenario.host().port.reminders()),
+            Arc::clone(&delivery),
+        ),
+        &scope,
+    );
+    gate.entered(1).await;
+    let _freeze = scenario.hand_off(&host, 2).await;
+
+    gate.release.add_permits(1);
+    let report: Cycle = cycle.await.expect("joined");
+    assert_eq!(
+        (report.claimed, report.uncertain, report.consumed),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    let [ReminderItemFailure::DeliveryFailed { cause, .. }] = report.failures.as_slice() else {
+        panic!("the stale delivery is reported: {report:?}");
+    };
+    assert!(stale(cause), "{cause:?}");
+    assert_eq!(delivery.applied(), 0);
+    let _replacement = scenario.replacement_applies_once(&scope).await;
+    assert_eq!(scenario.events("wallet").await, 3);
+    drop(host);
+    scenario.shut_down().await;
+}
+
+/// Which host's delivery reaches the store first after the cutover.
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    HostFirst,
+    ReplacementFirst,
+}
+
+/// `REM-06`: a cold HOST's delivery paused across the cutover classifies before its epoch check.
+/// Before REPLACEMENT applies the reminder it is fenced by epoch 2 and attempts no consumption;
+/// after, it is already consumed and its epoch-1 consumption commit is fenced. Either way
+/// REPLACEMENT applies the reminder once.
+#[tokio::test]
+async fn rem06_a_cold_delivery_paused_across_the_cutover_is_fenced_in_either_order() {
+    for order in [Order::HostFirst, Order::ReplacementFirst] {
+        let scenario = PlannedScenario::boot_direct();
+        let host = scenario.schedule(Residency::Cold).await;
+        let scope = host.reminder_scope();
+        let gate = Gate::closed();
+        let delivery = WalletReminders::new(Arc::clone(&host), Some(Arc::clone(&gate)));
+        let cycle = spawn_cycle(
+            ReminderDispatcher::standard(
+                Arc::new(scenario.host().port.reminders()),
+                Arc::clone(&delivery),
+            ),
+            &scope,
+        );
+        gate.entered(1).await;
+        let _freeze = scenario.hand_off(&host, 2).await;
+
+        let replacement = match order {
+            Order::HostFirst => None,
+            Order::ReplacementFirst => Some(scenario.replacement_applies_once(&scope).await),
+        };
+        gate.release.add_permits(1);
+        let report: Cycle = cycle.await.expect("joined");
+        assert_eq!(
+            (
+                report.claimed,
+                report.fenced,
+                report.fenced_by,
+                report.consumed,
+                report.deduplicated
+            ),
+            (1, 1, Some(Some(hosting(2))), 0, 0),
+            "{order:?}: {report:?}"
+        );
+        assert_eq!(delivery.applied(), 0, "{order:?}");
+        if replacement.is_none() {
+            let _replacement = scenario.replacement_applies_once(&scope).await;
+        }
+        assert_eq!(scenario.events("wallet").await, 3, "{order:?}");
+        drop(host);
+        scenario.shut_down().await;
+    }
+}
+
+/// How REPLACEMENT changes the reminder while both hosts hold a dispatch of its first generation.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Cancel,
+    Reschedule,
+}
+
+/// `REM-06`: REPLACEMENT cancels or reschedules the reminder at epoch 2 while HOST holds its
+/// epoch-1 dispatch and REPLACEMENT's own dispatcher holds the adopted one. HOST's late delivery is
+/// refused, REPLACEMENT's reports the old generation stale, and only a rescheduled generation
+/// fires.
+#[tokio::test]
+async fn rem06_cancel_and_reschedule_on_the_target_fire_only_the_new_generation() {
+    for change in [Change::Cancel, Change::Reschedule] {
+        let scenario = PlannedScenario::boot_direct();
+        let host = scenario.schedule(Residency::Resident).await;
+        let scope = host.reminder_scope();
+        let host_gate = Gate::closed();
+        let host_delivery = WalletReminders::new(Arc::clone(&host), Some(Arc::clone(&host_gate)));
+        let host_cycle = spawn_cycle(
+            ReminderDispatcher::standard(
+                Arc::new(scenario.host().port.reminders()),
+                Arc::clone(&host_delivery),
+            ),
+            &scope,
+        );
+        host_gate.entered(1).await;
+        let _freeze = scenario.hand_off(&host, 2).await;
+
+        let replacement = scenario.replacement.wallet("wallet");
+        let adopted_gate = Gate::closed();
+        let adopted =
+            WalletReminders::new(Arc::clone(&replacement), Some(Arc::clone(&adopted_gate)));
+        let adopted_dispatcher = scenario.reminders(&adopted);
+        let adopted_scope = scope.clone();
+        let adopted_cycle = tokio::spawn(async move {
+            adopted_dispatcher
+                .drain_scope(&adopted_scope, hosting(2), at(DUE))
+                .await
+                .expect("REPLACEMENT's cycle")
+        });
+        adopted_gate.entered(1).await;
+        let draft = match change {
+            Change::Cancel => ReminderDraft::cancel(b"tick".as_slice()),
+            Change::Reschedule => once(RESCHEDULED),
+        };
+        assert_eq!(
+            changed(
+                replacement
+                    .handle_with_reminders::<Command, 0>(scenario.change(), &[draft])
+                    .await
+            ),
+            3
+        );
+
+        adopted_gate.release.add_permits(1);
+        let stale_report = adopted_cycle.await.expect("joined");
+        assert_eq!(
+            (
+                stale_report.adopted,
+                stale_report.superseded,
+                stale_report.consumed
+            ),
+            (1, 1, 0),
+            "{change:?}: {stale_report:?}"
+        );
+        host_gate.release.add_permits(1);
+        let host_report: Cycle = host_cycle.await.expect("joined");
+        assert_eq!(
+            (host_report.uncertain, host_report.consumed),
+            (1, 0),
+            "{change:?}: {host_report:?}"
+        );
+
+        let fresh = WalletReminders::new(Arc::clone(&replacement), None);
+        let report = scenario
+            .reminders(&fresh)
+            .drain_scope(&scope, hosting(2), at(RESCHEDULED))
+            .await
+            .expect("REPLACEMENT's later cycle");
+        let expected = match change {
+            Change::Cancel => (0, Vec::new()),
+            Change::Reschedule => (1, vec![2]),
+        };
+        assert_eq!(
+            (report.consumed, fresh.generations()),
+            expected,
+            "{change:?}: {report:?}"
+        );
+        assert_eq!(
+            host_delivery.applied() + adopted.applied() + fresh.applied(),
+            expected.0,
+            "{change:?}"
+        );
+        drop((host, replacement));
+        scenario.shut_down().await;
+    }
+}
+
+/// `OUT-05`: an intent HOST was publishing at the transfer and one it committed before the freeze
+/// are each applied once at the recipient. HOST's paused publication is deduplicated and its
+/// epoch-1 progress is fenced, and HOST's relay then stops at epoch 2.
+#[tokio::test]
+async fn out05_intents_pending_at_the_cutover_are_applied_once_and_the_old_relay_is_fenced() {
+    let scenario = PlannedScenario::boot_direct();
+    let recipient = scenario.replacement.wallet("recipient");
+    let _activated = recipient.activate().await.expect("the recipient activates");
+    let route = OwnedOutboxRoute::Durable {
+        recipient: recipient.outbox_scope(),
+        acknowledgement: PublicationAck::RecipientCommitted,
+    };
+    let host = scenario.host().wallet("wallet");
+    for payload in [b"publishing".as_slice(), b"ready".as_slice()] {
+        let draft = OutboxDraft::new(route.clone(), payload);
+        let committed = host
+            .handle_with_outbox::<Command, 0>(scenario.change(), &[draft])
+            .await;
+        assert!(committed.is_ok(), "{committed:?}");
+    }
+    let origin = host.outbox_scope();
+    let now = OutboxTime::from_unix_millis(DUE);
+    let gate = Gate::closed();
+    let host_transport = Arc::new(WalletTransport {
+        recipient: Arc::clone(&recipient),
+        applied: Arc::default(),
+        pause: Some(Arc::clone(&gate)),
+    });
+    let host_relay = Arc::new(OutboxRelay::new(
+        Arc::new(scenario.host().port.outbox()),
+        Arc::clone(&host_transport),
+        OutboxRelayConfig::standard().with_max_in_flight(NonZeroUsize::MIN),
+    ));
+    let relay = Arc::clone(&host_relay);
+    let held_origin = origin.clone();
+    let host_cycle = tokio::spawn(async move {
+        relay
+            .drain_origin(&held_origin, hosting(1), now)
+            .await
+            .expect("HOST's cycle")
+    });
+    gate.entered(1).await;
+    let _freeze = scenario.hand_off(&host, 3).await;
+
+    let transport = Arc::new(WalletTransport {
+        recipient: Arc::clone(&recipient),
+        applied: Arc::default(),
+        pause: None,
+    });
+    let replacement_relay = OutboxRelay::standard(
+        Arc::new(scenario.replacement.port.outbox()),
+        Arc::clone(&transport),
+    );
+    let adopted = replacement_relay
+        .drain_origin(&origin, hosting(2), now)
+        .await
+        .expect("REPLACEMENT's cycle");
+    assert_eq!(
+        (
+            adopted.published,
+            adopted.retried,
+            transport.applied.decisions()
+        ),
+        (1, 1, 1),
+        "REPLACEMENT publishes the ready intent and recovers the publishing one: {adopted:?}"
+    );
+    let published = replacement_relay
+        .drain_origin(&origin, hosting(2), OutboxTime::from_unix_millis(RETRY))
+        .await
+        .expect("REPLACEMENT's retry cycle");
+    assert_eq!(published.published, 1, "{published:?}");
+
+    gate.release.add_permits(1);
+    let fenced = timeout(DEADLINE, host_cycle)
+        .await
+        .expect("HOST's cycle finishes")
+        .expect("joined");
+    assert_eq!(
+        (fenced.published, fenced.fenced, fenced.fenced_by),
+        (0, 2, Some(Some(hosting(2)))),
+        "HOST's epoch-1 progress and its next claim are fenced: {fenced:?}"
+    );
+    let stopped = host_relay
+        .drain_origin(&origin, hosting(1), now)
+        .await
+        .expect("HOST's next cycle");
+    assert_eq!(
+        (stopped.fenced, stopped.fenced_by),
+        (1, Some(Some(hosting(2)))),
+        "{stopped:?}"
+    );
+    assert_eq!(
+        (
+            transport.applied.decisions(),
+            host_transport.applied.decisions()
+        ),
+        (2, 0),
+        "each intent is applied once; HOST's late publication is deduplicated"
+    );
+    assert_eq!(scenario.events("recipient").await, 2);
+    drop((host, recipient));
+    scenario.shut_down().await;
+}
