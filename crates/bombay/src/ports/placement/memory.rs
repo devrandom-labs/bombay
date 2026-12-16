@@ -255,12 +255,13 @@ impl MigrationSlot {
         };
         let freeze = standing.freeze();
         let source = freeze.source();
-        let live = matches!(
+        let live = AuthorityView::Current {
+            scope: &source.scope,
             ownership,
-            Ownership::Held(lease) if now < lease.expires_at()
-                && lease.epoch() == source.epoch
-                && *lease.holder() == source.holder
-        );
+            now,
+        }
+        .check(source)
+        .is_ok();
         match standing {
             _ if !live => SuccessorAdmission::Open,
             _ if freeze.target() != holder => SuccessorAdmission::OtherSuccessor(freeze.id()),
@@ -288,12 +289,13 @@ impl MigrationSlot {
         let record = self.handoff.as_ref()?;
         let successor = &record.claim;
         let source = &record.source.holder;
-        let live = matches!(
+        let live = AuthorityView::Current {
+            scope: &successor.scope,
             ownership,
-            Ownership::Held(lease) if now < lease.expires_at()
-                && lease.epoch() == successor.epoch
-                && *lease.holder() == successor.holder
-        );
+            now,
+        }
+        .check(successor)
+        .is_ok();
         let fenced = if source.node == successor.holder.node {
             holder == source
         } else {
@@ -586,7 +588,8 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         Ok(())
     }
 
-    /// End the active migration attempt on `scope`, if any, as aborted.
+    /// End the active migration attempt on `scope`, if any, as aborted. A no-op while a planned
+    /// transfer is pending, whose store epoch move may already have landed.
     pub fn unfreeze_scope(&self, scope: &PlacementScope) {
         let mut state = self.state.lock();
         if let Some(slot) = state.scopes.get_mut(scope)

@@ -160,7 +160,8 @@ impl ReferencePlacementAuthority {
         self.inner.inner().freeze_scope(freeze)
     }
 
-    /// End the active migration attempt on `scope`, if any, as aborted.
+    /// End the active migration attempt on `scope`, if any, as aborted. A no-op while a planned
+    /// transfer is pending, whose store epoch move may already have landed.
     pub fn unfreeze_scope(&self, scope: &PlacementScope) {
         self.inner.inner().unfreeze_scope(scope);
     }

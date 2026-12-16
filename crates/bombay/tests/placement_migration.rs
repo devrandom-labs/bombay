@@ -214,7 +214,7 @@ impl PlacementFixture for SharedFixture {
 async fn shared_authority_passes_every_migration_law() {
     run_migration_conformance(&SharedFixture)
         .await
-        .expect("Arc<A> delegates MIG-01/02/03/06");
+        .expect("Arc<A> delegates every migration law");
 }
 
 /// One trace through a delegating wrapper: freeze, a rival refused, record, abort, read.
@@ -446,6 +446,9 @@ enum Defect {
     ReopenUnderPendingTransfer,
     CommitLeavesActive,
     AcceptRegressedRecord,
+    CutOverHidden,
+    UnquiescedTargetAdmitted,
+    FenceReportedHeld,
 }
 
 #[derive(Clone)]
@@ -494,7 +497,36 @@ impl PlacementAuthorityPort for DefectiveAuthority {
     ) -> Result<PlacementGrant, PlacementPortError<Cause>> {
         let scope = request.scope.clone();
         self.keep_active(&scope).await;
-        self.inner.acquire(request).await
+        if matches!(self.defect, Defect::UnquiescedTargetAdmitted)
+            && let Ok(MigrationRead {
+                active: Some(MigrationStanding::Frozen(freeze)),
+                ..
+            }) = self.inner.migration(&scope).await
+            && *freeze.target() == request.candidate.holder
+        {
+            let _image = self
+                .inner
+                .record_quiescence(&freeze, StreamVersion::new(0))
+                .await;
+        }
+        match (self.defect, self.inner.acquire(request).await) {
+            (
+                Defect::FenceReportedHeld,
+                Err(PlacementPortError::Refused(OwnedPlacementRefusal::HandedOff(_))),
+            ) => {
+                let observed = PlacementAuthorityPort::observe(&self.inner, &scope).await?;
+                match observed.row().map(|row| &row.ownership) {
+                    Some(Ownership::Held(lease)) => {
+                        Err(PlacementPortError::Refused(OwnedPlacementRefusal::Held {
+                            epoch: lease.epoch(),
+                            expires_at: lease.expires_at(),
+                        }))
+                    }
+                    other => panic!("a fenced scope is held by the successor: {other:?}"),
+                }
+            }
+            (_, outcome) => outcome,
+        }
     }
 
     fn renew(
@@ -596,6 +628,21 @@ impl MigrationAuthorityPort for DefectiveAuthority {
         let mut read = self.inner.migration(scope).await?;
         if let Some(standing) = self.stale.lock().get(scope) {
             read.active = Some(standing.clone());
+        }
+        if matches!(self.defect, Defect::CutOverHidden)
+            && let Some(AttemptEnd::CutOver(record)) = &read.last
+        {
+            let freeze = SourceFreeze::new(
+                record.migration.get(),
+                record.source.clone(),
+                record.claim.holder.clone(),
+            )
+            .expect("a cutover names a distinct target");
+            read.last = Some(AttemptEnd::Overtaken {
+                freeze,
+                epoch: record.claim.epoch,
+            });
+            read.handoff = None;
         }
         Ok(read)
     }
@@ -703,6 +750,12 @@ async fn each_injected_defect_fails_its_migration_law() {
             MigrationLaw::Mig03CommitsEndAttempt,
         ),
         (Defect::CommitLeavesActive, MigrationLaw::Mig06ReadCoherence),
+        (Defect::CutOverHidden, MigrationLaw::Mig03CommitsEndAttempt),
+        (
+            Defect::UnquiescedTargetAdmitted,
+            MigrationLaw::Mig04TargetGate,
+        ),
+        (Defect::FenceReportedHeld, MigrationLaw::Mig05HandoffFence),
     ];
     for (defect, law) in cases {
         let outcome = run_migration_law(&DefectiveFixture { defect }, law).await;
@@ -1058,13 +1111,24 @@ fn reserve_refusal(
     format!("{:?}", reserved.err())
 }
 
-/// An unplanned reservation of `holder` superseding the live `source`, checked against the
-/// authority's current row: the same prior and target a planned reservation of `holder` has.
+/// How an assignment built outside the authority asks for the scope.
 #[cfg(feature = "durable")]
-fn unplanned_assignment(
+#[derive(Clone, Copy)]
+enum Ask {
+    /// Supersede the live source.
+    Supersede,
+    /// Acquire after the source lease lapsed.
+    Acquire,
+}
+
+/// A reservation of `holder` checked against the authority's current row, after `source`:
+/// superseding it live, it has the same prior and target a planned reservation of `holder` has.
+#[cfg(feature = "durable")]
+fn assignment_for(
     authority: &InMemoryPlacementAuthority,
     source: &PlacementClaim,
     holder: &Holder,
+    ask: Ask,
     handoff: Option<PlannedHandoff>,
 ) -> Result<Assignment, String> {
     let row = observe(authority, &source.scope)
@@ -1093,18 +1157,22 @@ fn unplanned_assignment(
         ownership: &row.ownership,
         now: row.now,
     };
-    let request = PlacementRequest::Supersede {
-        expected: source,
-        replacement: Candidacy {
-            policy: &policy,
-            candidate: Candidate {
-                holder,
-                protocols: &protocols,
-                durability: Durability::Durable,
-                available: family.resources,
-                occupants: &occupants,
-            },
+    let candidacy = Candidacy {
+        policy: &policy,
+        candidate: Candidate {
+            holder,
+            protocols: &protocols,
+            durability: Durability::Durable,
+            available: family.resources,
+            occupants: &occupants,
         },
+    };
+    let request = match ask {
+        Ask::Supersede => PlacementRequest::Supersede {
+            expected: source,
+            replacement: candidacy,
+        },
+        Ask::Acquire => PlacementRequest::Acquire(candidacy),
     };
     match handoff {
         Some(handoff) => Assignment::planned(&view, request, Some(source.epoch), handoff),
@@ -1115,8 +1183,9 @@ fn unplanned_assignment(
 
 /// Before quiescence the target's reservation is refused `SourceNotQuiesced` and a non-target's
 /// `FrozenForOtherSuccessor`; after it the target's reservation binds the planned handoff, the
-/// hooks cannot clear it, `confirm` refuses an unplanned reservation with the same prior and
-/// target, and the planned `confirm` records the cutover from the authority's saved handoff.
+/// hooks cannot clear it, `confirm` refuses an unplanned reservation and a planned one with
+/// another recovery (same prior and target), and the planned `confirm` records the cutover from
+/// the authority's saved handoff.
 #[cfg(feature = "durable")]
 #[tokio::test]
 async fn planned_reservation_binds_the_handoff_and_its_confirm_cuts_over() {
@@ -1129,8 +1198,9 @@ async fn planned_reservation_binds_the_handoff_and_its_confirm_cuts_over() {
         .into_claim();
     let freeze = freeze_of(1, &source, &b);
     authority.freeze(freeze.clone()).await.expect("freeze");
+    let unquiesced = reserve_refusal(&authority, &sc, &b);
     assert_eq!(
-        reserve_refusal(&authority, &sc, &b),
+        unquiesced,
         format!(
             "{:?}",
             Some(InMemoryAssignmentError::SourceNotQuiesced(freeze.id()))
@@ -1141,8 +1211,9 @@ async fn planned_reservation_binds_the_handoff_and_its_confirm_cuts_over() {
         .record_quiescence(&freeze, recovery)
         .await
         .expect("record");
+    let other = reserve_refusal(&authority, &sc, &c);
     assert_eq!(
-        reserve_refusal(&authority, &sc, &c),
+        other,
         format!(
             "{:?}",
             Some(InMemoryAssignmentError::FrozenForOtherSuccessor(
@@ -1155,13 +1226,27 @@ async fn planned_reservation_binds_the_handoff_and_its_confirm_cuts_over() {
         source: source.clone(),
         recovery,
     };
-    let unplanned = unplanned_assignment(&authority, &source, &b, None).expect("unplanned");
+    let unplanned =
+        assignment_for(&authority, &source, &b, Ask::Supersede, None).expect("unplanned");
+    let altered = assignment_for(
+        &authority,
+        &source,
+        &b,
+        Ask::Supersede,
+        Some(PlannedHandoff {
+            recovery: StreamVersion::new(6),
+            ..handoff.clone()
+        }),
+    )
+    .expect("altered");
     let assignment = reserve_for(&authority, &sc, &b).await.expect("reserve");
     assert_eq!(assignment.handoff(), Some(&handoff));
-    assert_eq!(
-        (unplanned.prior(), unplanned.target()),
-        (assignment.prior(), assignment.target())
-    );
+    for offered in [&unplanned, &altered] {
+        assert_eq!(
+            (offered.prior(), offered.target()),
+            (assignment.prior(), assignment.target())
+        );
+    }
 
     let pending = read_of(&authority, &sc).await.expect("read");
     let epoch = assignment.target().epoch;
@@ -1169,12 +1254,14 @@ async fn planned_reservation_binds_the_handoff_and_its_confirm_cuts_over() {
     assert!(!cleared, "the test hook cleared a planned transfer");
     authority.unfreeze_scope(&sc);
     assert_eq!(read_of(&authority, &sc).await.expect("read"), pending);
-    let mismatch = authority.confirm(unplanned, epoch).await;
-    assert!(
-        matches!(mismatch, Err(InMemoryAssignmentError::HandoffMismatch)),
-        "{mismatch:?}"
-    );
-    assert_eq!(read_of(&authority, &sc).await.expect("read"), pending);
+    for offered in [unplanned, altered] {
+        let mismatch = authority.confirm(offered, epoch).await;
+        assert!(
+            matches!(mismatch, Err(InMemoryAssignmentError::HandoffMismatch)),
+            "{mismatch:?}"
+        );
+        assert_eq!(read_of(&authority, &sc).await.expect("read"), pending);
+    }
 
     let claim = authority.confirm(assignment, epoch).await.expect("confirm");
     let record = handoff.commit(claim);
@@ -1188,16 +1275,17 @@ async fn planned_reservation_binds_the_handoff_and_its_confirm_cuts_over() {
     );
 }
 
-/// `Assignment::planned` binds a handoff only to a supersede of exactly its source.
+/// `Assignment::planned` binds a handoff only to a supersede of exactly its source: not to a
+/// supersede of another claim, nor to an acquisition after the source lease lapsed.
 #[cfg(feature = "durable")]
 #[test]
 fn planned_assignment_refuses_a_handoff_from_another_source() {
     let authority = admitted_authority();
     let [a, b, _, _] = members();
     let sc = scope("planned-source");
-    let source = poll_ready(hold(&authority, &sc, a))
-        .expect("hold")
-        .into_claim();
+    let grant = poll_ready(hold(&authority, &sc, a)).expect("hold");
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
     let stale = PlacementClaim {
         epoch: OwnershipEpoch::new(source.epoch.get().checked_add(1).expect("epoch")),
         ..source.clone()
@@ -1207,14 +1295,65 @@ fn planned_assignment_refuses_a_handoff_from_another_source() {
         source: from.clone(),
         recovery: StreamVersion::new(0),
     };
-    let refused = unplanned_assignment(&authority, &source, &b, Some(handoff(&stale)));
-    assert_eq!(
-        refused.err(),
-        Some(format!("{:?}", AssignmentError::HandoffSourceMismatch))
+    let mismatch = Some(format!("{:?}", AssignmentError::HandoffSourceMismatch));
+    let refused = assignment_for(
+        &authority,
+        &source,
+        &b,
+        Ask::Supersede,
+        Some(handoff(&stale)),
     );
-    let planned =
-        unplanned_assignment(&authority, &source, &b, Some(handoff(&source))).expect("planned");
+    assert_eq!(refused.err(), mismatch);
+    let planned = assignment_for(
+        &authority,
+        &source,
+        &b,
+        Ask::Supersede,
+        Some(handoff(&source)),
+    )
+    .expect("planned");
     assert_eq!(planned.handoff(), Some(&handoff(&source)));
+    authority.advance_clock(expires_at).expect("advance");
+    let lapse = assignment_for(
+        &authority,
+        &source,
+        &b,
+        Ask::Acquire,
+        Some(handoff(&source)),
+    );
+    assert_eq!(lapse.err(), mismatch);
+}
+
+/// A quiesced source whose lease lapses is not handed off: the target's reservation binds no
+/// handoff, and its `confirm` ends the attempt `Overtaken` (`F-40`).
+#[cfg(feature = "durable")]
+#[tokio::test]
+async fn a_quiesced_source_that_lapses_is_overtaken_not_cut_over() {
+    let authority = admitted_authority();
+    let [a, b, _, _] = members();
+    let sc = scope("quiesced-lapse");
+    let grant = hold(&authority, &sc, a).await.expect("hold");
+    let expires_at = grant.expires_at();
+    let source = grant.into_claim();
+    let freeze = freeze_of(1, &source, &b);
+    authority.freeze(freeze.clone()).await.expect("freeze");
+    let _image = authority
+        .record_quiescence(&freeze, StreamVersion::new(2))
+        .await
+        .expect("record");
+    authority.advance_clock(expires_at).expect("advance");
+    let assignment = reserve_for(&authority, &sc, &b).await.expect("reserve");
+    assert_eq!(assignment.handoff(), None);
+    let epoch = assignment.target().epoch;
+    let _claim = authority.confirm(assignment, epoch).await.expect("confirm");
+    assert_eq!(
+        read_of(&authority, &sc).await.expect("read"),
+        MigrationRead {
+            active: None,
+            last: Some(AttemptEnd::Overtaken { freeze, epoch }),
+            handoff: None,
+        }
+    );
 }
 
 /// After the cutover a late `abort` returns it and the source's reservation is refused
@@ -1246,14 +1385,16 @@ async fn a_cutover_fences_the_source_reservation_through_a_later_abort() {
     );
     let handed_off = format!("{:?}", Some(InMemoryAssignmentError::HandedOff(first.id())));
     for fenced in [&a, &a2] {
-        assert_eq!(reserve_refusal(&authority, &sc, fenced), handed_off);
+        let refused = reserve_refusal(&authority, &sc, fenced);
+        assert_eq!(refused, handed_off);
     }
 
     let second = freeze_of(2, &successor, &c);
     authority.freeze(second.clone()).await.expect("freeze");
     let reopened = authority.abort(&second).await.expect("abort");
     assert_eq!(reopened, AbortOutcome::Reopened);
-    assert_eq!(reserve_refusal(&authority, &sc, &a), handed_off);
+    let refused = reserve_refusal(&authority, &sc, &a);
+    assert_eq!(refused, handed_off);
 
     let lease = observe(&authority, &sc);
     let Some(Ownership::Held(held)) = lease.row().map(|row| &row.ownership) else {
@@ -1510,7 +1651,7 @@ fn acquire_step(
         gate(before, &observed, claim, candidate)
     });
     let refusal = match (fenced_by(before, &observed, candidate), &gate) {
-        _ if model.transfer_pending() => None,
+        _ if model.transfer_pending() => Some(OwnedPlacementRefusal::TransferPending),
         (Some(migration), _) => Some(OwnedPlacementRefusal::HandedOff(migration)),
         (None, Gate::NotQuiesced(migration) | Gate::OtherSuccessor(migration)) => {
             Some(OwnedPlacementRefusal::Frozen(*migration))
@@ -1521,14 +1662,27 @@ fn acquire_step(
         GrantAcquisitionMode::Supersede { expected: claim }
     });
     let outcome = poll_ready(authority.acquire(acquisition(sc.clone(), candidate.clone(), mode)));
-    if let Some(refusal) = refusal {
-        prop_assert!(
-            matches!(&outcome, Err(PlacementPortError::Refused(actual)) if *actual == refusal),
+    match &refusal {
+        Some(expected) => prop_assert!(
+            matches!(&outcome, Err(PlacementPortError::Refused(actual)) if actual == expected),
             "acquire by {:?} returned {:?}, expected {:?}",
             candidate,
             outcome,
-            refusal
-        );
+            expected
+        ),
+        None => prop_assert!(
+            !matches!(
+                &outcome,
+                Err(PlacementPortError::Refused(
+                    OwnedPlacementRefusal::HandedOff(_)
+                        | OwnedPlacementRefusal::Frozen(_)
+                        | OwnedPlacementRefusal::TransferPending
+                ))
+            ) && (outcome.is_ok() || !matches!(gate, Gate::Planned(_))),
+            "acquire by {:?} returned {:?} with no gate or fence refusal predicted",
+            candidate,
+            outcome
+        ),
     }
     let Ok(grant) = outcome else {
         prop_assert_eq!(&read(authority, sc), before);
@@ -1709,7 +1863,7 @@ fn reserve_step(
         .as_ref()
         .map_or(Gate::Open, |claim| gate(before, &observed, claim, holder));
     let refusal = match (fenced_by(before, &observed, holder), &gate) {
-        _ if model.transfer_pending() => None,
+        _ if model.transfer_pending() => Some(InMemoryAssignmentError::TransferPending),
         (Some(migration), _) => Some(InMemoryAssignmentError::HandedOff(migration)),
         (None, Gate::NotQuiesced(migration)) => {
             Some(InMemoryAssignmentError::SourceNotQuiesced(*migration))
@@ -1727,11 +1881,23 @@ fn reserve_step(
         holder,
     }));
     prop_assert_eq!(&read(authority, sc), before);
-    if let Some(refusal) = refusal {
-        prop_assert_eq!(
+    match &refusal {
+        Some(expected) => prop_assert_eq!(
             format!("{:?}", reserved.as_ref().err()),
-            format!("{:?}", Some(&refusal))
-        );
+            format!("{:?}", Some(expected))
+        ),
+        None => prop_assert!(
+            !matches!(
+                &reserved,
+                Err(InMemoryAssignmentError::HandedOff(_)
+                    | InMemoryAssignmentError::SourceNotQuiesced(_)
+                    | InMemoryAssignmentError::FrozenForOtherSuccessor(_)
+                    | InMemoryAssignmentError::TransferPending)
+            ) && (reserved.is_ok() || !matches!(gate, Gate::Planned(_))),
+            "reserve by {:?} returned {:?} with no gate or fence refusal predicted",
+            holder,
+            reserved
+        ),
     }
     if let Ok(assignment) = reserved {
         let planned = match &gate {

@@ -54,8 +54,10 @@ pub trait Assignments<Id>: Send + Sync + 'static {
     ///
     /// The reservation owner must establish availability, candidate eligibility
     /// and permission to take over this source before granting a reservation.
-    /// A frozen source can be replaced by the successor authorized for that
-    /// freeze. A reservation alone does not permit writing.
+    /// While a frozen source's lease is live, only the freeze's target may replace
+    /// it, and only after the source's quiescence is recorded; that reservation is
+    /// planned and is built with [`Assignment::planned`]. A reservation alone does
+    /// not permit writing.
     fn reserve(
         &self,
         request: AssignmentRequest<'_, Id>,
@@ -66,8 +68,11 @@ pub trait Assignments<Id>: Send + Sync + 'static {
     ) -> impl Future<Output = Result<PlacementRead, Self::Error>> + Send;
     /// Publish the exact pending reservation after its store transfer is acknowledged.
     ///
-    /// The authority checks its saved scope, predecessor and target session before
-    /// publishing. Recovery of a lost acknowledgement resolves that same reservation.
+    /// The authority checks its saved scope, predecessor, target session and planned
+    /// handoff before publishing; it saves a planned reservation's
+    /// [`Assignment::handoff`] at reserve time and records that saved handoff as the
+    /// cutover, never the offered one. Recovery of a lost acknowledgement resolves
+    /// that same reservation.
     fn confirm(
         &self,
         assignment: Assignment,
