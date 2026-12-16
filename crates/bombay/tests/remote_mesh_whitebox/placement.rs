@@ -388,26 +388,39 @@ async fn a_fan_out_read_to_a_host_the_grant_does_not_name_is_rechecked_once_not_
     const READS: usize = 4;
     timeout(BOUND, async {
         let wrong_host = WrongHostTarget::open().await;
-        let fan_out = FanOutCaller::new(
-            Arc::clone(&wrong_host.caller),
-            vec![wrong_host.target.clone()],
-            PROTOCOL,
-            NonZeroU64::MIN,
-            counter_operation_policy,
-        )
-        .unwrap();
 
-        // Fan-out shares the caller's recheck: one resolve pull plus one recheck pull, then
-        // every later read reuses the rechecked entry.
+        // The first read pulls the target once to resolve it and once more to recheck it
+        // against the grant; every later read, on a fresh fan-out caller, reuses that entry.
         for _ in 0..READS {
-            let outcome = fan_out.read_fan_out::<_, u64>("value", ()).await.unwrap();
+            let outcome = FanOutCaller::new(
+                Arc::clone(&wrong_host.caller),
+                vec![wrong_host.target.clone()],
+                PROTOCOL,
+                NonZeroU64::MIN,
+                counter_operation_policy,
+            )
+            .unwrap()
+            .read_fan_out::<_, u64>("value", ())
+            .await
+            .unwrap();
             assert!(outcome.replies.is_empty(), "{outcome:?}");
             assert!(outcome.denials.is_empty(), "{outcome:?}");
             assert_eq!(outcome.failures.len(), 1, "{outcome:?}");
-            assert_eq!(outcome.failures[0].peer, wrong_host.target);
+            assert_eq!(outcome.failures[0].peer, wrong_host.target, "{outcome:?}");
             assert_unauthorized_host(&outcome.failures[0].error);
             assert_eq!(wrong_host.target_pulls.load(Ordering::Acquire), 2);
         }
+
+        // The recheck lives on the mesh, so a point call reuses the entry the reads recorded.
+        let direct = RemoteCaller::new(
+            Arc::clone(&wrong_host.caller),
+            wrong_host.target.clone(),
+            PROTOCOL,
+        )
+        .call::<_, u64>("increment", ())
+        .await;
+        assert_unauthorized_host(&direct.unwrap_err());
+        assert_eq!(wrong_host.target_pulls.load(Ordering::Acquire), 2);
 
         assert_eq!(wrong_host.executions.load(Ordering::Acquire), 0);
         wrong_host.close().await;
