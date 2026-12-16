@@ -35,6 +35,8 @@ use super::native::{
 };
 use super::{CallEntity, Codec, Gate, Live};
 
+mod planned;
+
 type Request = DurableRequest<Wallet<String>>;
 type Outcome = ResolutionOf<Observed, Wallet<String>, Codec, Authority>;
 type Response = Answer<Request, Outcome>;

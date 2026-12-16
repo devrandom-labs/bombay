@@ -16,6 +16,8 @@ use tokio::sync::Semaphore;
 
 use crate::observe::{AffineObservation, Publisher, affine_pair};
 
+#[cfg(feature = "durable")]
+use super::directory::SlotSettlement;
 use super::directory::{InstalledEffectSource, InstalledSlotDecision, Slot, SlotRow};
 use super::lifecycle::{PendingSlotRetirement, SlotDrainDisposition};
 use super::task_group::{CompletedShutdown, EntityTaskGroup, EntityTaskRecord, JoinPhase};
@@ -35,6 +37,26 @@ pub struct Activated<E, L> {
 }
 
 pub use crate::local::ingress::FenceFailure;
+
+/// Why an ordered processing barrier has not settled every admitted turn yet (`FAIL-07`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BarrierPending {
+    /// An activation is in flight; retry once it settles.
+    Activating,
+    /// The fence could not be enqueued on the active incarnation.
+    FenceEnqueue,
+    /// The fence was enqueued but its acknowledgement was lost.
+    FenceAcknowledgement,
+}
+
+impl From<FenceFailure> for BarrierPending {
+    fn from(failure: FenceFailure) -> Self {
+        match failure {
+            FenceFailure::Enqueue => Self::FenceEnqueue,
+            FenceFailure::Acknowledgement => Self::FenceAcknowledgement,
+        }
+    }
+}
 
 /// Refusal before an exact Entity retirement can be observed.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -675,6 +697,30 @@ where
         Ok(observation.await)
     }
 
+    /// Settle every turn admitted before this call without changing lifecycle state
+    /// (`FAIL-07`): fence an active incarnation, wait out a retiring one, and report an
+    /// activation in flight. An absent or inactive slot is settled.
+    ///
+    /// # Errors
+    /// Returns the exact [`BarrierPending`] stage that has not settled.
+    #[cfg(feature = "durable")]
+    pub(crate) async fn barrier(&self, entity_id: &EntityId<Id>) -> Result<(), BarrierPending> {
+        match self.inner.directory.settlement(entity_id) {
+            SlotSettlement::Settled => Ok(()),
+            SlotSettlement::Activating => Err(BarrierPending::Activating),
+            SlotSettlement::Fence(endpoint) => self
+                .inner
+                .port
+                .fence(endpoint)
+                .await
+                .map_err(BarrierPending::from),
+            SlotSettlement::Retirement(retirement) => {
+                let _mode: RetirementMode = retirement.await;
+                Ok(())
+            }
+        }
+    }
+
     /// Begin graceful passivation if the entity currently has an active incarnation.
     ///
     /// Admission closes at this call's lifecycle linearization point. Fence and
@@ -760,6 +806,18 @@ where
             inner: Arc::clone(&self.inner),
         }
         .passivate(entity_id)
+    }
+
+    pub(crate) async fn barrier(&self, entity_id: &EntityId<Id>) -> Result<(), BarrierPending> {
+        EntityRuntime {
+            inner: Arc::clone(&self.inner),
+        }
+        .barrier(entity_id)
+        .await
+    }
+
+    pub(crate) fn port(&self) -> &Port {
+        &self.inner.port
     }
 }
 

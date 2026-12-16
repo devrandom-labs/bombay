@@ -59,8 +59,8 @@ pub use retirement::{
 #[cfg(feature = "durable")]
 pub use retirement::{FamilyRetirement, FamilyRetirementParts};
 pub use runtime::{
-    Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, FenceFailure,
-    LocalEntityRuntime, Passivation, Revocation,
+    Activated, AdmissionFailure, BarrierPending, EntityRetirementError, EntityRuntime,
+    FenceFailure, LocalEntityRuntime, Passivation, Revocation,
 };
 
 /// A stable, typed identifier for a logical entity.

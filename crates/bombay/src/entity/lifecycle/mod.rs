@@ -605,6 +605,17 @@ impl<C, E: Clone, L> EntitySlot<C, E, L> {
         }
     }
 
+    /// The delivery endpoint of an active incarnation, which still admits dispatch.
+    #[cfg(feature = "durable")]
+    pub(crate) const fn active_endpoint(&self) -> Option<&E> {
+        match self {
+            Self::Active(state) => Some(&state.endpoint),
+            Self::Inactive | Self::Activating(_) | Self::Draining(_) | Self::Retiring { .. } => {
+                None
+            }
+        }
+    }
+
     /// Consume one fact and return the next state plus an effect batch.
     pub fn decide(self, event: SlotEvent<C, E, L>) -> SlotDecision<C, E, L> {
         match (self, event) {

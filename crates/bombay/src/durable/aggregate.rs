@@ -46,10 +46,10 @@ where
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
 {
-    family: Entities<Hosting<Backend, A, Codec, Authority>>,
+    pub(super) family: Entities<Hosting<Backend, A, Codec, Authority>>,
     slot: Slot<Hosting<Backend, A, Codec, Authority>>,
-    port: Mnesis<Backend, A, Codec, Authority>,
-    id: EntityId<IdOf<A>>,
+    pub(super) port: Mnesis<Backend, A, Codec, Authority>,
+    pub(super) id: EntityId<IdOf<A>>,
     allocations: ApplicationAddresses,
 }
 

@@ -212,12 +212,44 @@ struct InstalledSlotEvidence {
     activation_id: Option<ActivationId>,
 }
 
+/// What an ordered processing barrier must still wait for on one slot (`FAIL-07`).
+#[cfg(feature = "durable")]
+pub(super) enum SlotSettlement<Endpoint> {
+    /// No incarnation can run a turn.
+    Settled,
+    /// An activation is in flight; the caller retries.
+    Activating,
+    /// An active incarnation: its fence acknowledgement settles every admitted turn.
+    Fence(Endpoint),
+    /// Admission is closed and retirement is in progress.
+    Retirement(Observation<RetirementMode>),
+}
+
 pub(super) struct RetirementStart<Id, Command, HydrationErr, Joined> {
     pub(super) decision: InstalledSlotDecision<Id, Command, HydrationErr, Joined>,
     pub(super) observation: Observation<RetirementMode>,
 }
 
 impl<C, E: Clone, L> SlotExecution<C, E, L> {
+    #[cfg_attr(
+        not(any(feature = "durable", test)),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
+    fn retirement_observation(&mut self) -> Observation<RetirementMode> {
+        if let Some(notice) = &self.retirement {
+            return notice.observation.clone();
+        }
+        let (publication, observation) = pair();
+        self.retirement = Some(RetirementNotice {
+            publication,
+            observation: observation.clone(),
+        });
+        observation
+    }
+
     fn submit(&mut self, event: SlotEvent<C, E, L>) -> InstalledSlotEvidence {
         let SlotState::Ready(state) = mem::replace(&mut self.state, SlotState::Poisoned) else {
             panic!("entity slot transition poisoned");
@@ -283,20 +315,36 @@ impl<C, E: Clone, L> Slot<C, E, L> {
             },
             SlotState::Poisoned => panic!("entity slot transition poisoned"),
         };
-        let observation = if let Some(notice) = &execution.retirement {
-            notice.observation.clone()
-        } else {
-            let (publication, observation) = pair();
-            execution.retirement = Some(RetirementNotice {
-                publication,
-                observation: observation.clone(),
-            });
-            observation
-        };
+        let observation = execution.retirement_observation();
         let installed = execution.submit(SlotEvent::BeginDrain {
             activation_id: activation,
         });
         Ok((installed, observation))
+    }
+
+    /// Classify this slot for an ordered barrier without changing its lifecycle state.
+    ///
+    /// A retirement observer registered here is published by the same
+    /// [`Self::complete_retirement`] that follows `Terminated` under this lock.
+    #[cfg(feature = "durable")]
+    fn settlement(&self) -> SlotSettlement<E> {
+        let mut execution = self
+            .execution
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let SlotState::Ready(state) = &execution.state else {
+            panic!("entity slot transition poisoned");
+        };
+        if let Some(endpoint) = state.active_endpoint() {
+            return SlotSettlement::Fence(endpoint.clone());
+        }
+        match state.phase() {
+            LifecyclePhase::Inactive | LifecyclePhase::Active => SlotSettlement::Settled,
+            LifecyclePhase::Activating => SlotSettlement::Activating,
+            LifecyclePhase::Draining | LifecyclePhase::Retiring => {
+                SlotSettlement::Retirement(execution.retirement_observation())
+            }
+        }
     }
 
     pub(super) fn complete_retirement(&self, mode: RetirementMode) {
@@ -745,6 +793,17 @@ where
         })
     }
 
+    /// Classify the slot of `entity_id` for an ordered barrier; an absent slot is settled.
+    #[cfg(feature = "durable")]
+    pub(super) fn settlement(&self, entity_id: &EntityId<I>) -> SlotSettlement<E> {
+        let slot = self.shards[self.shard_index(entity_id)]
+            .lock()
+            .expect("directory shard lock poisoned")
+            .get(entity_id)
+            .cloned();
+        slot.map_or(SlotSettlement::Settled, |slot| slot.settlement())
+    }
+
     pub(crate) fn current_activation(&self, entity_id: &EntityId<I>) -> Option<ActivationId> {
         self.shards[self.shard_index(entity_id)]
             .lock()
@@ -937,6 +996,8 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
 
+    #[cfg(feature = "durable")]
+    use super::SlotSettlement;
     use super::{
         ActivationId, DispatchId, DrainFailure, RetirementMode, Slot, SlotDispatch, SlotEffect,
         SlotEvent,
@@ -1049,6 +1110,66 @@ mod tests {
         let replayed = mem::take(&mut *effects.lock().unwrap());
         assert!(replayed.is_empty(), "termination replay has no effects");
         assert_eq!(observation.try_get(), Some(mode));
+    }
+
+    /// The barrier reads each lifecycle phase without changing it; a draining or retiring slot
+    /// settles at the retirement completion that follows `Terminated` (`FAIL-07`).
+    #[cfg(feature = "durable")]
+    #[test]
+    fn barrier_settlement_follows_the_slot_without_changing_it() {
+        let activation_id = ActivationId::new(NonZeroU64::MIN);
+        let slot = Slot::<u64, u64, u64>::new();
+        let drop_effect = |_: SlotEffect<u64, u64, u64>| {};
+        assert!(matches!(slot.settlement(), SlotSettlement::Settled));
+
+        slot.submit_owned(SlotEvent::ClaimActivation {
+            activation_id,
+            dispatch_id: DispatchId::new(NonZeroU64::MIN),
+            command: 11,
+            waiter_limit: NonZeroUsize::MIN,
+        });
+        slot.dispatch_pending(&drop_effect);
+        assert!(matches!(slot.settlement(), SlotSettlement::Activating));
+        slot.submit_owned(SlotEvent::ActivationSucceeded {
+            activation_id,
+            endpoint: 7,
+            lease: 13,
+        });
+        slot.dispatch_pending(&drop_effect);
+        slot.submit_owned(SlotEvent::DeliveryResolved {
+            activation_id,
+            failure: None,
+        });
+        slot.dispatch_pending(&drop_effect);
+        assert!(matches!(slot.settlement(), SlotSettlement::Fence(7)));
+        assert!(
+            matches!(slot.settlement(), SlotSettlement::Fence(7)),
+            "the barrier leaves the active incarnation admitting"
+        );
+
+        slot.submit_owned(SlotEvent::BeginDrain { activation_id });
+        slot.dispatch_pending(&drop_effect);
+        let SlotSettlement::Retirement(draining) = slot.settlement() else {
+            panic!("a draining slot settles at retirement");
+        };
+        slot.submit_owned(SlotEvent::FenceAcknowledged { activation_id });
+        slot.dispatch_pending(&drop_effect);
+        let SlotSettlement::Retirement(retiring) = slot.settlement() else {
+            panic!("a retiring slot settles at retirement");
+        };
+        assert_eq!((draining.try_get(), retiring.try_get()), (None, None));
+
+        slot.submit_owned(SlotEvent::Terminated { activation_id });
+        slot.complete_retirement(RetirementMode::Graceful);
+        slot.dispatch_pending(&drop_effect);
+        assert_eq!(
+            (draining.try_get(), retiring.try_get()),
+            (
+                Some(RetirementMode::Graceful),
+                Some(RetirementMode::Graceful)
+            )
+        );
+        assert!(matches!(slot.settlement(), SlotSettlement::Settled));
     }
 
     #[test]
