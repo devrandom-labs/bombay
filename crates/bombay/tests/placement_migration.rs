@@ -217,27 +217,28 @@ async fn delegation_trace<Authority: MigrationAuthorityPort>(
         .into_claim();
     let freeze = freeze_of(1, &source, &b);
     authority.freeze(freeze.clone()).await.expect("freeze");
+    let rival = authority.freeze(freeze_of(2, &source, &c)).await;
     assert!(matches!(
-        authority.freeze(freeze_of(2, &source, &c)).await,
+        rival,
         Err(MigrationPortError::Refused(MigrationRefusal::AlreadyActive { active }))
             if active == freeze.id()
     ));
+    let image = authority
+        .record_quiescence(&freeze, StreamVersion::new(3))
+        .await
+        .expect("record");
     assert_eq!(
-        authority
-            .record_quiescence(&freeze, StreamVersion::new(3))
-            .await
-            .expect("record"),
+        image,
         QuiescedImage {
             migration: freeze.id(),
             recovery: StreamVersion::new(3),
         }
     );
+    let aborted = authority.abort(&freeze).await.expect("abort");
+    assert_eq!(aborted, AbortOutcome::Reopened);
+    let read = authority.migration(sc).await.expect("read");
     assert_eq!(
-        authority.abort(&freeze).await.expect("abort"),
-        AbortOutcome::Reopened
-    );
-    assert_eq!(
-        authority.migration(sc).await.expect("read"),
+        read,
         MigrationRead {
             active: None,
             last: Some(AttemptEnd::Aborted(freeze)),
@@ -267,13 +268,22 @@ async fn both_placement_modes_delegate_the_migration_port() {
     .await;
 }
 
-fn unavailable<T>(
-    outcome: &Result<T, MigrationPortError<PlacementFaultError<Infallible>>>,
-) -> bool {
+type FaultOutcome<T> = Result<T, MigrationPortError<PlacementFaultError<Infallible>>>;
+
+const fn unavailable<T>(outcome: &FaultOutcome<T>) -> bool {
     matches!(
         outcome,
         Err(MigrationPortError::Placement(
             PlacementPortError::Unavailable(PlacementFaultError::InjectedUnavailable)
+        ))
+    )
+}
+
+const fn uncertain<T>(outcome: &FaultOutcome<T>) -> bool {
+    matches!(
+        outcome,
+        Err(MigrationPortError::Placement(
+            PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
         ))
     )
 }
@@ -294,79 +304,57 @@ async fn fault_injection_conserves_unavailable_and_uncertain_migration_outcomes(
         .into_claim();
     let freeze = freeze_of(1, &source, &b);
     let recovery = StreamVersion::new(3);
+    let active = || async { authority.migration(&sc).await.expect("read").active };
 
     authority.set_fault_mode(PlacementFaultMode::Unavailable);
-    assert!(unavailable(&authority.freeze(freeze.clone()).await));
+    let frozen = authority.freeze(freeze.clone()).await;
+    assert!(unavailable(&frozen));
+    let read = authority.migration(&sc).await;
     assert!(matches!(
-        authority.migration(&sc).await,
+        read,
         Err(PlacementPortError::Unavailable(
             PlacementFaultError::InjectedUnavailable
         ))
     ));
 
     authority.set_fault_mode(PlacementFaultMode::UncertainBeforeCommit);
-    assert!(matches!(
-        authority.freeze(freeze.clone()).await,
-        Err(MigrationPortError::Placement(
-            PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
-        ))
-    ));
-    assert_eq!(authority.migration(&sc).await.expect("read").active, None);
+    let frozen = authority.freeze(freeze.clone()).await;
+    assert!(uncertain(&frozen));
+    assert_eq!(active().await, None);
 
     authority.set_fault_mode(PlacementFaultMode::UncertainAfterCommit);
-    assert!(matches!(
-        authority.freeze(freeze.clone()).await,
-        Err(MigrationPortError::Placement(
-            PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
-        ))
-    ));
+    let frozen = authority.freeze(freeze.clone()).await;
+    assert!(uncertain(&frozen));
 
     authority.set_fault_mode(PlacementFaultMode::Unavailable);
-    assert!(unavailable(
-        &authority.record_quiescence(&freeze, recovery).await
-    ));
+    let recorded = authority.record_quiescence(&freeze, recovery).await;
+    assert!(unavailable(&recorded));
     authority.set_fault_mode(PlacementFaultMode::UncertainBeforeCommit);
-    assert!(matches!(
-        authority.record_quiescence(&freeze, recovery).await,
-        Err(MigrationPortError::Placement(
-            PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
-        ))
-    ));
+    let recorded = authority.record_quiescence(&freeze, recovery).await;
+    assert!(uncertain(&recorded));
     assert_eq!(
-        authority.migration(&sc).await.expect("read").active,
+        active().await,
         Some(MigrationStanding::Frozen(freeze.clone()))
     );
     authority.set_fault_mode(PlacementFaultMode::UncertainAfterCommit);
-    assert!(matches!(
-        authority.record_quiescence(&freeze, recovery).await,
-        Err(MigrationPortError::Placement(
-            PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
-        ))
-    ));
+    let recorded = authority.record_quiescence(&freeze, recovery).await;
+    assert!(uncertain(&recorded));
     assert_eq!(
-        authority.migration(&sc).await.expect("read").active,
+        active().await,
         Some(MigrationStanding::Quiesced {
             freeze: freeze.clone(),
             recovery,
         })
     );
 
-    assert!(matches!(
-        authority.abort(&freeze).await,
-        Err(MigrationPortError::Placement(
-            PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty)
-        ))
-    ));
+    let aborted = authority.abort(&freeze).await;
+    assert!(uncertain(&aborted));
 
     authority.set_fault_mode(PlacementFaultMode::PassThrough);
-    assert_eq!(
-        authority.migration(&sc).await.expect("read").last,
-        Some(AttemptEnd::Aborted(freeze.clone()))
-    );
-    assert_eq!(
-        authority.abort(&freeze).await.expect("retry"),
-        AbortOutcome::Reopened
-    );
+    let last = authority.migration(&sc).await.expect("read").last;
+    assert_eq!(last, Some(AttemptEnd::Aborted(freeze.clone())));
+    let retried = authority.abort(&freeze).await.expect("retry");
+    assert_eq!(retried, AbortOutcome::Reopened);
 }
 
 #[test]
@@ -388,10 +376,13 @@ fn freeze_scope_hook_keeps_its_refusals_and_maps_only_new_slot_conditions() {
 
     authority.unfreeze_scope(&sc);
     assert_eq!(read(), MigrationRead::default());
-    assert_eq!(authority.freeze_scope(first.clone()), Ok(()));
-    assert_eq!(authority.freeze_scope(first.clone()), Ok(()));
+    let frozen = authority.freeze_scope(first.clone());
+    assert_eq!(frozen, Ok(()));
+    let retried = authority.freeze_scope(first.clone());
+    assert_eq!(retried, Ok(()));
+    let rival = authority.freeze_scope(freeze_of(2, &source, &c));
     assert_eq!(
-        authority.freeze_scope(freeze_of(2, &source, &c)),
+        rival,
         Err(PlacementReadError::Migration(
             MigrationRefusal::AlreadyActive { active: first.id() }
         ))
@@ -405,8 +396,9 @@ fn freeze_scope_hook_keeps_its_refusals_and_maps_only_new_slot_conditions() {
     assert_eq!(read(), aborted);
     authority.unfreeze_scope(&sc);
     assert_eq!(read(), aborted);
+    let stale = authority.freeze_scope(freeze_of(1, &source, &c));
     assert_eq!(
-        authority.freeze_scope(freeze_of(1, &source, &c)),
+        stale,
         Err(PlacementReadError::Migration(
             MigrationRefusal::StaleAttempt {
                 high_water: first.id()
@@ -415,17 +407,16 @@ fn freeze_scope_hook_keeps_its_refusals_and_maps_only_new_slot_conditions() {
     );
 
     let second = freeze_of(2, &source, &b);
-    assert_eq!(authority.freeze_scope(second.clone()), Ok(()));
+    let frozen = authority.freeze_scope(second.clone());
+    assert_eq!(frozen, Ok(()));
     let delta = expires_at
         .0
         .checked_sub(authority.now().0)
         .and_then(NonZeroU64::new)
         .expect("the lease is live");
     let _now = authority.advance_clock_by(delta).expect("advance");
-    assert_eq!(
-        authority.freeze_scope(second),
-        Err(PlacementReadError::WrongScope)
-    );
+    let expired = authority.freeze_scope(second);
+    assert_eq!(expired, Err(PlacementReadError::WrongScope));
 }
 
 // =============================================================================

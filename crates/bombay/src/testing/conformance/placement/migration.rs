@@ -486,6 +486,17 @@ where
     for (id, recorded) in IDS.into_iter().zip([0, 1, u64::MAX]) {
         mig02_first_record_wins(lab, id, version(recorded)).await?;
     }
+    mig02_lapse(lab).await?;
+    mig02_retry_after_lapse(lab).await
+}
+
+/// At the source lease end, `record_quiescence` and `release` are refused and leave the
+/// standing, and an exact `freeze` retry still succeeds.
+async fn mig02_lapse<Fixture>(lab: &Lab<'_, Fixture>) -> LawResult<Fixture>
+where
+    Fixture: PlacementFixture,
+    Fixture::Authority: MigrationAuthorityPort,
+{
     let scenario = &lab.scenario;
     let scope = scenario.scope("mig-02-lapse");
     let grant = lab.hold(&scope).await?;
@@ -503,7 +514,15 @@ where
     lab.standing(&lab.read(&scope).await?, Some(&frozen))?;
     lab.freeze(&freeze).await?;
     lab.standing(&lab.read(&scope).await?, Some(&frozen))?;
-    mig02_retry_after_lapse(lab).await
+    let released = lab.authority.release(&source).await;
+    lab.check(
+        matches!(
+            &released,
+            Err(PlacementPortError::Fence(FenceRefusal::Expired { at })) if *at == expires_at
+        ),
+        || format!("release of the source at its lease end returned {released:?}"),
+    )?;
+    lab.standing(&lab.read(&scope).await?, Some(&frozen))
 }
 
 /// Once recorded, the image survives the source lease end: record and `freeze` retries at the
@@ -671,7 +690,11 @@ where
             format!("abort of an expired source returned {outcome:?}")
         })?;
     }
-    Ok(())
+    lab.refused(
+        "abort of an attempt that ended before the last one",
+        lab.authority.abort(&first).await,
+        MigrationRefusal::WrongAttempt { active: None },
+    )
 }
 
 /// A non-target's supersede of the live frozen source is refused and leaves the attempt.
