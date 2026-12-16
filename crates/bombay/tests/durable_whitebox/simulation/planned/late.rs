@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::domain::durable::StreamVersion;
-use crate::durable::placement::{InMemoryAssignmentError, PlacementClaim};
+use crate::durable::placement::{FenceRefusal, InMemoryAssignmentError, PlacementClaim};
 use crate::durable::{
     AuthorityError, EntityError, Handled, HostingEpoch, MnesisReminders, MnesisRemindersError,
     OutboxDelivery, QuiesceError, ReminderRefusal, Resolution,
@@ -383,9 +383,12 @@ async fn f39_a_delayed_source_renewal_after_the_cutover_is_fenced() {
         },
     )
     .await;
-    assert!(
-        matches!(renewed, Err(PlacementPortError::Fence(_))),
-        "{renewed:?}"
+    let Err(PlacementPortError::Fence(FenceRefusal::Epoch(mismatch))) = renewed else {
+        panic!("the epoch-1 renewal is fenced by epoch 2: {renewed:?}");
+    };
+    assert_eq!(
+        (mismatch.offered(), mismatch.current()),
+        (hosting(1), Some(hosting(2)))
     );
     let holder: PlacementClaim = scenario.claim("wallet").await;
     assert_eq!(holder.holder, scenario.replacement.holder);
