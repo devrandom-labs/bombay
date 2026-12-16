@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.15.1...bombay-rs-v0.16.0) - 2026-12-16
+
+### Added
+
+- *(durable)* quiesce a frozen source through an ordered barrier and seed the adopted writer's floor (#511 Step 3) ([#955](https://github.com/devrandom-labs/bombay/pull/955))
+- *(placement)* [**breaking**] gate the target on quiescence, bind the planned handoff and fence the source (#511 Step 2) ([#952](https://github.com/devrandom-labs/bombay/pull/952))
+- *(placement)* [**breaking**] add the attempt-bound planned-migration slot and port (#511 Step 1) ([#950](https://github.com/devrandom-labs/bombay/pull/950))
+
+### Other
+
+- *(durable)* witness late handover callbacks and cross-host reminders after a planned cutover (#511 Step 4) ([#956](https://github.com/devrandom-labs/bombay/pull/956))
+
 ## [0.15.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.15.0...bombay-rs-v0.15.1) - 2026-12-16
 
 ### Added
