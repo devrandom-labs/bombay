@@ -16,10 +16,10 @@ pub use constraints::{
     PlacementPolicy, ReplicationMode, Resources,
 };
 pub(crate) use failover::migration::{
-    CutoverProposal, CutoverRefusal, CutoverView, MigrationCutover, MigrationGateRefusal,
-    MigrationImage, MigrationRecovery, MigrationStartRefusal, QuiescedMigration, Quiescence,
-    QuiescenceProgress, QuiescenceRefusal,
+    CutoverProposal, CutoverRefusal, CutoverView, MigrationCutover, MigrationImage,
+    MigrationRecovery, QuiescedMigration, Quiescence, QuiescenceProgress,
 };
+pub use failover::migration::{MigrationGateRefusal, MigrationStartRefusal, QuiescenceRefusal};
 pub use failover::restore::RestoreRefusal;
 pub(crate) use failover::restore::{
     CredentialHead, CredentialScope, ExternalHistory, RestoreCredential, RestoreHead,

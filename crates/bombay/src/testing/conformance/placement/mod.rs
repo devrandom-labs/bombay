@@ -2,13 +2,16 @@
 //! `03-LAPSE`, `03-RELEASE`, `03-SUCCESSOR`, `05`, `06`, `07`, `10`, `11`).
 //!
 //! Downstream placement backends (such as `selo`) implement [`PlacementFixture`]
-//! and run [`run_placement_conformance`] or [`run_placement_law`].
+//! and run [`run_placement_conformance`] or [`run_placement_law`]. Backends that also
+//! implement `MigrationAuthorityPort` run [`run_migration_conformance`] (`MIG-01`, `02`,
+//! `03`, `06`).
 
 #[cfg(all(feature = "conformance", feature = "durable", not(bombay_layer_check)))]
 mod durable_handoff;
 mod faults;
 mod laws;
 mod laws_runtime;
+mod migration;
 mod reference;
 mod retained;
 
@@ -25,6 +28,9 @@ use crate::ports::placement::{
 #[cfg(all(feature = "conformance", feature = "durable", not(bombay_layer_check)))]
 pub use durable_handoff::run_placement_durable_handoff_law;
 pub use faults::{FaultyPlacementAuthority, PlacementFaultError, PlacementFaultMode};
+pub use migration::{
+    MigrationConformanceFailure, MigrationLaw, run_migration_conformance, run_migration_law,
+};
 pub use reference::{
     ReferencePlacementAuthority, ReferencePlacementConfig, ReferencePlacementFixture,
     ReferencePlacementFixtureError,

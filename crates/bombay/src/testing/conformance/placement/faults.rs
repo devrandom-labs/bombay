@@ -1,14 +1,16 @@
 //! Generic fault-injecting decorator implementing [`PlacementAuthorityPort`] over any `Authority`.
 
 use core::error::Error;
+use core::future::Future;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use crate::ports::placement::{
-    AuthorityClock, AuthorityTime, GrantAcquisition, GrantRenewal, OwnershipEpoch,
+    AbortOutcome, AuthorityClock, AuthorityTime, GrantAcquisition, GrantRenewal,
+    MigrationAuthorityPort, MigrationPortError, MigrationRead, OwnershipEpoch,
     PlacementAuthorityPort, PlacementClaim, PlacementGrant, PlacementPortError, PlacementRead,
-    PlacementScope,
+    PlacementScope, QuiescedImage, SourceFreeze, StreamVersion,
 };
 
 /// Portable fault-injection modes exercisable against any [`PlacementAuthorityPort`].
@@ -43,6 +45,9 @@ pub enum PlacementFaultError<InnerError: Error + Send + Sync + 'static> {
 /// - `UncertainAfterCommit`: delegates mutating calls to `inner`, then returns
 ///   [`PlacementPortError::Uncertain`] on `Ok` (preserving inner errors as-is);
 ///   `observe` passes through so callers can re-observe the committed state.
+///
+/// [`MigrationAuthorityPort`] follows the same rules: `freeze`, `record_quiescence` and
+/// `abort` are mutating calls, and `migration` is a read like `observe`.
 #[derive(Clone, Debug)]
 pub struct FaultyPlacementAuthority<Authority> {
     inner: Authority,
@@ -194,6 +199,85 @@ impl<Authority: PlacementAuthorityPort> PlacementAuthorityPort
             | PlacementFaultMode::UncertainBeforeCommit
             | PlacementFaultMode::UncertainAfterCommit => {
                 self.inner.observe(scope).await.map_err(map_port_error)
+            }
+        }
+    }
+}
+
+fn map_migration_error<InnerError: Error + Send + Sync + 'static>(
+    error: MigrationPortError<InnerError>,
+) -> MigrationPortError<PlacementFaultError<InnerError>> {
+    match error {
+        MigrationPortError::Refused(refusal) => MigrationPortError::Refused(refusal),
+        MigrationPortError::Placement(placement) => {
+            MigrationPortError::Placement(map_port_error(placement))
+        }
+    }
+}
+
+impl<Authority: MigrationAuthorityPort> FaultyPlacementAuthority<Authority> {
+    /// Apply the active fault mode to one migration mutation. `commit` is only called when the
+    /// mode lets the mutation reach the inner authority, because a ready future commits when built.
+    async fn mutate<Output, Commit>(
+        &self,
+        commit: impl FnOnce() -> Commit,
+    ) -> Result<Output, MigrationPortError<PlacementFaultError<Authority::Error>>>
+    where
+        Commit: Future<Output = Result<Output, MigrationPortError<Authority::Error>>>,
+    {
+        match self.mode() {
+            PlacementFaultMode::PassThrough => commit().await.map_err(map_migration_error),
+            PlacementFaultMode::Unavailable => Err(MigrationPortError::Placement(
+                PlacementPortError::Unavailable(PlacementFaultError::InjectedUnavailable),
+            )),
+            PlacementFaultMode::UncertainBeforeCommit => Err(MigrationPortError::Placement(
+                PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty),
+            )),
+            PlacementFaultMode::UncertainAfterCommit => {
+                let _committed = commit().await.map_err(map_migration_error)?;
+                Err(MigrationPortError::Placement(
+                    PlacementPortError::Uncertain(PlacementFaultError::InjectedUncertainty),
+                ))
+            }
+        }
+    }
+}
+
+impl<Authority: MigrationAuthorityPort> MigrationAuthorityPort
+    for FaultyPlacementAuthority<Authority>
+{
+    async fn freeze(&self, freeze: SourceFreeze) -> Result<(), MigrationPortError<Self::Error>> {
+        self.mutate(|| self.inner.freeze(freeze)).await
+    }
+
+    async fn record_quiescence(
+        &self,
+        freeze: &SourceFreeze,
+        recovery: StreamVersion,
+    ) -> Result<QuiescedImage, MigrationPortError<Self::Error>> {
+        self.mutate(|| self.inner.record_quiescence(freeze, recovery))
+            .await
+    }
+
+    async fn abort(
+        &self,
+        freeze: &SourceFreeze,
+    ) -> Result<AbortOutcome, MigrationPortError<Self::Error>> {
+        self.mutate(|| self.inner.abort(freeze)).await
+    }
+
+    async fn migration(
+        &self,
+        scope: &PlacementScope,
+    ) -> Result<MigrationRead, PlacementPortError<Self::Error>> {
+        match self.mode() {
+            PlacementFaultMode::Unavailable => Err(PlacementPortError::Unavailable(
+                PlacementFaultError::InjectedUnavailable,
+            )),
+            PlacementFaultMode::PassThrough
+            | PlacementFaultMode::UncertainBeforeCommit
+            | PlacementFaultMode::UncertainAfterCommit => {
+                self.inner.migration(scope).await.map_err(map_port_error)
             }
         }
     }
