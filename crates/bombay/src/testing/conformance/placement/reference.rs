@@ -9,11 +9,12 @@ use crate::durable::placement::{
     Assignment, AssignmentRequest, Assignments, InMemoryAssignmentError,
 };
 use crate::ports::placement::{
-    AuthorityClock, AuthorityClockError, AuthorityTime, DeploymentId, DurableAssignmentConfig,
-    GrantAcquisition, GrantRenewal, Holder, InMemoryPlacementAuthority, InMemoryPlacementConfig,
-    MemberEligibility, MembershipCapacityError, OwnershipEpoch, PlacementAuthorityPort,
-    PlacementClaim, PlacementGrant, PlacementPortError, PlacementRead, PlacementReadError,
-    PlacementScope, SourceFreeze, StaticMembership,
+    AbortOutcome, AuthorityClock, AuthorityClockError, AuthorityTime, DeploymentId,
+    DurableAssignmentConfig, GrantAcquisition, GrantRenewal, Holder, InMemoryPlacementAuthority,
+    InMemoryPlacementConfig, MemberEligibility, MembershipCapacityError, MigrationAuthorityPort,
+    MigrationPortError, MigrationRead, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim,
+    PlacementGrant, PlacementPortError, PlacementRead, PlacementReadError, PlacementScope,
+    QuiescedImage, SourceFreeze, StaticMembership, StreamVersion,
 };
 
 use super::PlacementFixture;
@@ -153,12 +154,13 @@ impl ReferencePlacementAuthority {
     ///
     /// # Errors
     /// Returns [`PlacementReadError::WrongScope`] if no matching live lease exists,
-    /// or [`PlacementReadError::TransferPending`] if a two-phase transfer is pending.
+    /// [`PlacementReadError::TransferPending`] if a two-phase transfer is pending, or
+    /// [`PlacementReadError::Migration`] if another attempt is active or the id is stale.
     pub fn freeze_scope(&self, freeze: SourceFreeze) -> Result<(), PlacementReadError> {
         self.inner.inner().freeze_scope(freeze)
     }
 
-    /// Remove any migration freeze stored on `scope`.
+    /// End the active migration attempt on `scope`, if any, as aborted.
     pub fn unfreeze_scope(&self, scope: &PlacementScope) {
         self.inner.inner().unfreeze_scope(scope);
     }
@@ -209,6 +211,40 @@ impl PlacementAuthorityPort for ReferencePlacementAuthority {
     ) -> impl Future<Output = Result<PlacementRead, PlacementPortError<Self::Error>>> + Send + 'a
     {
         self.inner.observe(scope)
+    }
+}
+
+impl MigrationAuthorityPort for ReferencePlacementAuthority {
+    fn freeze(
+        &self,
+        freeze: SourceFreeze,
+    ) -> impl Future<Output = Result<(), MigrationPortError<Self::Error>>> + Send + '_ {
+        self.inner.freeze(freeze)
+    }
+
+    fn record_quiescence<'a>(
+        &'a self,
+        freeze: &'a SourceFreeze,
+        recovery: StreamVersion,
+    ) -> impl Future<Output = Result<QuiescedImage, MigrationPortError<Self::Error>>> + Send + 'a
+    {
+        self.inner.record_quiescence(freeze, recovery)
+    }
+
+    fn abort<'a>(
+        &'a self,
+        freeze: &'a SourceFreeze,
+    ) -> impl Future<Output = Result<AbortOutcome, MigrationPortError<Self::Error>>> + Send + 'a
+    {
+        self.inner.abort(freeze)
+    }
+
+    fn migration<'a>(
+        &'a self,
+        scope: &'a PlacementScope,
+    ) -> impl Future<Output = Result<MigrationRead, PlacementPortError<Self::Error>>> + Send + 'a
+    {
+        self.inner.migration(scope)
     }
 }
 

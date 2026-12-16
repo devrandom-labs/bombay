@@ -12,19 +12,24 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::domain::auth::{AuthorityTime, DeploymentId};
+use crate::domain::durable::StreamVersion;
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 use crate::domain::placement::{
     Affinity, Candidacy, Candidate, Durability, FamilyPolicy, PlacementMode, PlacementPolicy,
     ReplicationMode,
 };
 use crate::domain::placement::{
-    AuthorityView, Holder, Ownership, OwnershipEpoch, PlacementClaim, PlacementGrant,
-    PlacementRefusal, PlacementRequest, PlacementScope, Resources,
+    AuthorityView, FenceRefusal, Holder, MigrationId, Ownership, OwnershipEpoch, PlacementClaim,
+    PlacementGrant, PlacementRefusal, PlacementRequest, PlacementScope, Resources,
 };
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 use crate::durable::placement::{Assignment, AssignmentRequest, InMemoryAssignmentError};
 
 use super::membership::{MemberEligibility, MembershipPolicy, StaticMembership};
+use super::migration::{
+    AbortOutcome, AttemptEnd, HandoffRecord, MigrationAuthorityPort, MigrationPortError,
+    MigrationRead, MigrationRefusal, MigrationStanding, QuiescedImage,
+};
 use super::snapshot::{PlacementRead, PlacementReadError, PlacementRow, SourceFreeze};
 use super::{
     AuthorityClock, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, OwnedPlacementRefusal,
@@ -151,19 +156,131 @@ enum TransferSlotState {
     },
 }
 
+/// The planned-migration machine of one scope (`FAIL-07`).
+#[derive(Debug, Default, Eq, PartialEq)]
+struct MigrationSlot {
+    active: Option<MigrationStanding>,
+    high_water: Option<MigrationId>,
+    last: Option<AttemptEnd>,
+    handoff: Option<HandoffRecord>,
+}
+
+impl MigrationSlot {
+    fn freeze(&self) -> Option<&SourceFreeze> {
+        self.active.as_ref().map(MigrationStanding::freeze)
+    }
+
+    fn is_active(&self, freeze: &SourceFreeze) -> bool {
+        self.freeze() == Some(freeze)
+    }
+
+    fn active_id(&self) -> Option<MigrationId> {
+        self.freeze().map(SourceFreeze::id)
+    }
+
+    /// Refuse a new attempt while another is active or when its id does not exceed the high-water mark.
+    fn check_new(&self, freeze: &SourceFreeze) -> Result<(), MigrationRefusal> {
+        if let Some(active) = self.active_id() {
+            return Err(MigrationRefusal::AlreadyActive { active });
+        }
+        match self.high_water {
+            Some(high_water) if freeze.id() <= high_water => {
+                Err(MigrationRefusal::StaleAttempt { high_water })
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    fn begin(&mut self, freeze: SourceFreeze) {
+        self.high_water = Some(freeze.id());
+        self.active = Some(MigrationStanding::Frozen(freeze));
+    }
+
+    /// The committed cutover of exactly `freeze`, if one is recorded.
+    fn cutover_of(&self, freeze: &SourceFreeze) -> Option<&HandoffRecord> {
+        self.handoff
+            .as_ref()
+            .filter(|record| record.matches(freeze))
+            .or(match &self.last {
+                Some(AttemptEnd::CutOver(record)) if record.matches(freeze) => Some(record),
+                Some(
+                    AttemptEnd::Aborted(_) | AttemptEnd::CutOver(_) | AttemptEnd::Overtaken { .. },
+                )
+                | None => None,
+            })
+    }
+
+    /// Whether `freeze`'s attempt already ended without a cutover.
+    fn ended_without_cutover(&self, freeze: &SourceFreeze) -> bool {
+        matches!(
+            &self.last,
+            Some(AttemptEnd::Aborted(ended) | AttemptEnd::Overtaken { freeze: ended, .. })
+                if ended == freeze
+        )
+    }
+
+    /// End the active attempt because the authority committed `epoch` outside it.
+    fn overtake(&mut self, epoch: OwnershipEpoch) {
+        if let Some(standing) = self.active.take() {
+            self.last = Some(AttemptEnd::Overtaken {
+                freeze: standing.freeze().clone(),
+                epoch,
+            });
+        }
+        if self
+            .handoff
+            .as_ref()
+            .is_some_and(|record| epoch > record.claim.epoch)
+        {
+            self.handoff = None;
+        }
+    }
+
+    fn read(&self) -> MigrationRead {
+        MigrationRead {
+            active: self.active.clone(),
+            last: self.last.clone(),
+            handoff: self.handoff.clone(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ScopeSlot {
     ownership: Ownership,
-    freeze: Option<SourceFreeze>,
+    migration: MigrationSlot,
     transfer: TransferSlotState,
 }
 
 impl ScopeSlot {
-    const fn unassigned() -> Self {
+    fn unassigned() -> Self {
         Self {
             ownership: Ownership::Unassigned,
-            freeze: None,
+            migration: MigrationSlot::default(),
             transfer: TransferSlotState::Idle,
+        }
+    }
+
+    const fn view<'slot>(
+        &'slot self,
+        scope: &'slot PlacementScope,
+        now: AuthorityTime,
+    ) -> AuthorityView<'slot> {
+        AuthorityView::Current {
+            scope,
+            ownership: &self.ownership,
+            now,
+        }
+    }
+
+    /// What reopening `freeze`'s source establishes once its attempt has ended.
+    fn reopen(&self, freeze: &SourceFreeze, now: AuthorityTime) -> AbortOutcome {
+        match self
+            .view(&freeze.source().scope, now)
+            .check(freeze.source())
+        {
+            Ok(()) => AbortOutcome::Reopened,
+            Err(refusal) => AbortOutcome::SourceEnded(refusal),
         }
     }
 }
@@ -318,38 +435,45 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
 
     /// Install a migration freeze on `freeze.source().scope`, validating that the
     /// scope currently holds a live lease matching `freeze.source()` and has no
-    /// pending two-phase transfer.
+    /// pending two-phase transfer. An exact retry of the active freeze succeeds.
     ///
     /// # Errors
     /// Returns [`PlacementReadError::WrongScope`] if no matching live lease exists,
-    /// or [`PlacementReadError::TransferPending`] if a two-phase transfer is pending.
+    /// [`PlacementReadError::TransferPending`] if a two-phase transfer is pending, or
+    /// [`PlacementReadError::Migration`] if another attempt is active or the id is stale.
     pub fn freeze_scope(&self, freeze: SourceFreeze) -> Result<(), PlacementReadError> {
         let mut state = self.state.lock();
         let now = state.now;
-        let scope = freeze.source().scope.clone();
-        let Some(slot) = state.scopes.get_mut(&scope) else {
+        let Some(slot) = state.scopes.get_mut(&freeze.source().scope) else {
             return Err(PlacementReadError::WrongScope);
         };
         if !matches!(slot.transfer, TransferSlotState::Idle) {
             return Err(PlacementReadError::TransferPending);
         }
-        let view = AuthorityView::Current {
-            scope: &scope,
-            ownership: &slot.ownership,
-            now,
-        };
-        if view.check(freeze.source()).is_err() {
+        if slot
+            .view(&freeze.source().scope, now)
+            .check(freeze.source())
+            .is_err()
+        {
             return Err(PlacementReadError::WrongScope);
         }
-        slot.freeze = Some(freeze);
+        if slot.migration.is_active(&freeze) {
+            return Ok(());
+        }
+        slot.migration
+            .check_new(&freeze)
+            .map_err(PlacementReadError::Migration)?;
+        slot.migration.begin(freeze);
         Ok(())
     }
 
-    /// Remove any migration freeze stored on `scope`.
+    /// End the active migration attempt on `scope`, if any, as aborted.
     pub fn unfreeze_scope(&self, scope: &PlacementScope) {
         let mut state = self.state.lock();
-        if let Some(slot) = state.scopes.get_mut(scope) {
-            slot.freeze = None;
+        if let Some(slot) = state.scopes.get_mut(scope)
+            && let Some(standing) = slot.migration.active.take()
+        {
+            slot.migration.last = Some(AttemptEnd::Aborted(standing.freeze().clone()));
         }
     }
 
@@ -386,8 +510,8 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
                     TransferSlotState::Pending { target, .. } if target.epoch == expected_epoch
                 ) {
                 slot.transfer = TransferSlotState::Idle;
-                remove_unassigned =
-                    matches!(slot.ownership, Ownership::Unassigned) && slot.freeze.is_none();
+                remove_unassigned = matches!(slot.ownership, Ownership::Unassigned)
+                    && slot.migration == MigrationSlot::default();
                 true
             } else {
                 false
@@ -401,6 +525,137 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         {
             false
         }
+    }
+
+    fn freeze_sync(&self, freeze: SourceFreeze) -> Result<(), MigrationPortError> {
+        let mut state = self.state.lock();
+        let now = state.now;
+        let scope = &freeze.source().scope;
+        let Some(slot) = state.scopes.get_mut(scope) else {
+            return Err(MigrationPortError::Refused(MigrationRefusal::Fence(
+                FenceRefusal::Vacant { last_issued: None },
+            )));
+        };
+        if !matches!(slot.transfer, TransferSlotState::Idle) {
+            return Err(MigrationPortError::Refused(
+                MigrationRefusal::TransferPending,
+            ));
+        }
+        if slot.migration.is_active(&freeze) {
+            return Ok(());
+        }
+        slot.migration
+            .check_new(&freeze)
+            .map_err(MigrationPortError::Refused)?;
+        slot.view(scope, now)
+            .check(freeze.source())
+            .map_err(|refusal| MigrationPortError::Refused(MigrationRefusal::Fence(refusal)))?;
+        slot.migration.begin(freeze);
+        Ok(())
+    }
+
+    fn record_quiescence_sync(
+        &self,
+        freeze: &SourceFreeze,
+        recovery: StreamVersion,
+    ) -> Result<QuiescedImage, MigrationPortError> {
+        let mut state = self.state.lock();
+        let now = state.now;
+        let scope = &freeze.source().scope;
+        let Some(slot) = state.scopes.get_mut(scope) else {
+            return Err(MigrationPortError::Refused(
+                MigrationRefusal::WrongAttempt { active: None },
+            ));
+        };
+        let recorded = match &slot.migration.active {
+            Some(MigrationStanding::Frozen(active)) if active == freeze => {
+                slot.view(scope, now)
+                    .check(freeze.source())
+                    .map_err(|refusal| {
+                        MigrationPortError::Refused(MigrationRefusal::Fence(refusal))
+                    })?;
+                slot.migration.active = Some(MigrationStanding::Quiesced {
+                    freeze: freeze.clone(),
+                    recovery,
+                });
+                recovery
+            }
+            Some(MigrationStanding::Quiesced {
+                freeze: active,
+                recovery: recorded,
+            }) if active == freeze => {
+                if recovery < *recorded {
+                    return Err(MigrationPortError::Refused(
+                        MigrationRefusal::QuiescenceRegressed {
+                            recorded: *recorded,
+                            offered: recovery,
+                        },
+                    ));
+                }
+                *recorded
+            }
+            Some(MigrationStanding::Frozen(_) | MigrationStanding::Quiesced { .. }) | None => {
+                let Some(cutover) = slot.migration.cutover_of(freeze) else {
+                    return Err(MigrationPortError::Refused(
+                        MigrationRefusal::WrongAttempt {
+                            active: slot.migration.active_id(),
+                        },
+                    ));
+                };
+                cutover.recovery
+            }
+        };
+        Ok(QuiescedImage {
+            migration: freeze.id(),
+            recovery: recorded,
+        })
+    }
+
+    fn abort_sync(&self, freeze: &SourceFreeze) -> Result<AbortOutcome, MigrationPortError> {
+        let mut state = self.state.lock();
+        let now = state.now;
+        let Some(slot) = state.scopes.get_mut(&freeze.source().scope) else {
+            return Err(MigrationPortError::Refused(
+                MigrationRefusal::WrongAttempt { active: None },
+            ));
+        };
+        if let Some(cutover) = slot.migration.cutover_of(freeze) {
+            return Ok(AbortOutcome::CutOver(Box::new(cutover.clone())));
+        }
+        if let Some(active) = slot.migration.active_id()
+            && !slot.migration.is_active(freeze)
+        {
+            return Err(MigrationPortError::Refused(
+                MigrationRefusal::WrongAttempt {
+                    active: Some(active),
+                },
+            ));
+        }
+        if !matches!(slot.transfer, TransferSlotState::Idle) {
+            return Err(MigrationPortError::Refused(
+                MigrationRefusal::TransferPending,
+            ));
+        }
+        if slot.migration.ended_without_cutover(freeze) {
+            return Ok(slot.reopen(freeze, now));
+        }
+        if slot.migration.is_active(freeze) {
+            slot.migration.active = None;
+            slot.migration.last = Some(AttemptEnd::Aborted(freeze.clone()));
+            return Ok(slot.reopen(freeze, now));
+        }
+        Err(MigrationPortError::Refused(
+            MigrationRefusal::WrongAttempt { active: None },
+        ))
+    }
+
+    fn migration_sync(&self, scope: &PlacementScope) -> MigrationRead {
+        let state = self.state.lock();
+        state
+            .scopes
+            .get(scope)
+            .map(|slot| slot.migration.read())
+            .unwrap_or_default()
     }
 
     fn acquire_sync(
@@ -428,7 +683,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
                 ));
             }
             if let GrantAcquisitionMode::Supersede { expected } = &request.mode
-                && let Some(freeze) = &slot.freeze
+                && let Some(freeze) = slot.migration.freeze()
                 && let Ownership::Held(lease) = &slot.ownership
                 && now < lease.expires_at()
                 && freeze.source().epoch == lease.epoch()
@@ -478,7 +733,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             .entry(request.scope)
             .or_insert_with(ScopeSlot::unassigned);
         slot.ownership = next_ownership;
-        slot.freeze = None;
+        slot.migration.overtake(grant.claim().epoch);
         Ok(grant)
     }
 
@@ -565,7 +820,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         };
         if let Some(slot) = state.scopes.get_mut(&claim.scope) {
             slot.ownership = next_ownership;
-            slot.freeze = None;
+            slot.migration.overtake(released_epoch);
         }
         Ok(released_epoch)
     }
@@ -574,7 +829,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         let state = self.state.lock();
         let now = state.now;
         let (ownership, freeze) = match state.scopes.get(scope) {
-            Some(slot) => (slot.ownership.clone(), slot.freeze.clone()),
+            Some(slot) => (slot.ownership.clone(), slot.migration.freeze().cloned()),
             None => (Ownership::Unassigned, None),
         };
         let row = PlacementRow {
@@ -625,7 +880,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             if !matches!(slot.transfer, TransferSlotState::Idle) {
                 return Err(InMemoryAssignmentError::TransferPending);
             }
-            if let Some(freeze) = &slot.freeze
+            if let Some(freeze) = slot.migration.freeze()
                 && freeze.target() != request.holder
                 && let Ownership::Held(lease) = &slot.ownership
                 && now < lease.expires_at()
@@ -755,7 +1010,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             }
         })?;
         slot.ownership = confirmed.ownership;
-        slot.freeze = None;
+        slot.migration.overtake(confirmed.claim.epoch);
         slot.transfer = TransferSlotState::Idle;
         Ok(confirmed.claim)
     }
@@ -821,7 +1076,46 @@ impl<Membership: MembershipPolicy> PlacementAuthorityPort
             Err(PlacementReadError::TransferPending) => Err(PlacementPortError::Refused(
                 OwnedPlacementRefusal::TransferPending,
             )),
+            Err(PlacementReadError::Migration(refusal)) => Err(PlacementPortError::Refused(
+                OwnedPlacementRefusal::Migration(refusal),
+            )),
         })
+    }
+}
+
+impl<Membership: MembershipPolicy> MigrationAuthorityPort
+    for InMemoryPlacementAuthority<Membership>
+{
+    fn freeze(
+        &self,
+        freeze: SourceFreeze,
+    ) -> impl Future<Output = Result<(), MigrationPortError<Self::Error>>> + Send + '_ {
+        ready(self.freeze_sync(freeze))
+    }
+
+    fn record_quiescence<'a>(
+        &'a self,
+        freeze: &'a SourceFreeze,
+        recovery: StreamVersion,
+    ) -> impl Future<Output = Result<QuiescedImage, MigrationPortError<Self::Error>>> + Send + 'a
+    {
+        ready(self.record_quiescence_sync(freeze, recovery))
+    }
+
+    fn abort<'a>(
+        &'a self,
+        freeze: &'a SourceFreeze,
+    ) -> impl Future<Output = Result<AbortOutcome, MigrationPortError<Self::Error>>> + Send + 'a
+    {
+        ready(self.abort_sync(freeze))
+    }
+
+    fn migration<'a>(
+        &'a self,
+        scope: &'a PlacementScope,
+    ) -> impl Future<Output = Result<MigrationRead, PlacementPortError<Self::Error>>> + Send + 'a
+    {
+        ready(Ok(self.migration_sync(scope)))
     }
 }
 

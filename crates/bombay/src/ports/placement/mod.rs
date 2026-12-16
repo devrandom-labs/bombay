@@ -4,6 +4,7 @@
 mod active;
 mod membership;
 mod memory;
+mod migration;
 mod restore;
 mod snapshot;
 mod storm;
@@ -22,10 +23,10 @@ pub use crate::domain::auth::{
 pub use crate::domain::durable::{StreamHead, StreamVersion};
 pub use crate::domain::placement::{
     AdmissionRefusal, Affinity, AuthorityView, Candidate, Durability, EligibilityRefusal,
-    FamilyPolicy, FenceRefusal, Holder, Lease, MigrationId, Ownership, OwnershipEpoch,
-    PlacementClaim, PlacementGrant, PlacementMode, PlacementPolicy, PlacementRefusal,
-    PlacementScope, PriorIdentity, PriorRefusal, ReplicationMode, Resources, RestoreRefusal,
-    VolatileRefusal, VolatileState,
+    FamilyPolicy, FenceRefusal, Holder, Lease, MigrationGateRefusal, MigrationId,
+    MigrationStartRefusal, Ownership, OwnershipEpoch, PlacementClaim, PlacementGrant,
+    PlacementMode, PlacementPolicy, PlacementRefusal, PlacementScope, PriorIdentity, PriorRefusal,
+    QuiescenceRefusal, ReplicationMode, Resources, RestoreRefusal, VolatileRefusal, VolatileState,
 };
 pub use crate::ports::outbox::OwnedStreamScope;
 
@@ -40,6 +41,10 @@ pub use membership::{
 pub use memory::{
     AuthorityClockError, DurableAssignmentConfig, InMemoryPlacementAuthority,
     InMemoryPlacementConfig,
+};
+pub use migration::{
+    AbortOutcome, AttemptEnd, HandoffRecord, MigrationAuthorityPort, MigrationPortError,
+    MigrationRead, MigrationRefusal, MigrationStanding, QuiescedImage,
 };
 pub use restore::{
     ManifestId, ManifestIdError, OwnedCredentialHead, OwnedCredentialScope, OwnedExternalHistory,
@@ -156,6 +161,7 @@ pub enum OwnedPlacementRefusal {
     },
     Frozen(MigrationId),
     TransferPending,
+    Migration(MigrationRefusal),
 }
 
 impl From<PlacementRefusal<'_>> for OwnedPlacementRefusal {

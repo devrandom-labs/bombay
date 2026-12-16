@@ -10,6 +10,8 @@ use crate::domain::placement::{
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 use crate::domain::placement::{PeerHealth, PeerOwnershipObservation, SourceGate};
 
+use super::migration::MigrationRefusal;
+
 /// One coherent authority observation for an exact placement scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlacementRow {
@@ -27,6 +29,8 @@ pub enum PlacementReadError {
     SameHolder,
     #[error("cannot install a migration freeze while a two-phase transfer is pending")]
     TransferPending,
+    #[error("migration freeze refused: {0:?}")]
+    Migration(MigrationRefusal),
 }
 
 /// One migration freezing the exact source while a distinct target is prepared.
@@ -69,6 +73,12 @@ impl SourceFreeze {
     #[must_use]
     pub const fn target(&self) -> &Holder {
         &self.0.target
+    }
+
+    /// The Layer 2a attempt this freeze installs.
+    #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+    pub(crate) const fn attempt(&self) -> &MigrationAttempt {
+        &self.0
     }
 }
 
@@ -240,23 +250,30 @@ impl PlacementRead {
         }
     }
 
+    /// The Layer 2a source gate this read carries.
+    #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+    pub(crate) const fn source_gate(&self) -> SourceGate<'_> {
+        match &self.0 {
+            Read::Current {
+                source: Source::Open(claim),
+                ..
+            } => SourceGate::Open(claim),
+            Read::Current {
+                source: Source::Frozen(freeze),
+                ..
+            } => SourceGate::Frozen(freeze.attempt()),
+            Read::Current {
+                source: Source::Unavailable,
+                ..
+            }
+            | Read::Unavailable => SourceGate::Unavailable,
+        }
+    }
+
     /// Check this read against the writer's retained continuity at admission or submission.
     #[cfg(all(feature = "durable", not(bombay_layer_check)))]
     pub(crate) fn check(&self, health: PeerHealth) -> PeerOwnershipObservation {
-        let Read::Current { row, source } = &self.0 else {
-            return health.observe_ownership(&AuthorityView::Unavailable, SourceGate::Unavailable);
-        };
-        let authority = AuthorityView::Current {
-            scope: &row.scope,
-            ownership: &row.ownership,
-            now: row.now,
-        };
-        let source = match source {
-            Source::Open(claim) => SourceGate::Open(claim),
-            Source::Frozen(freeze) => SourceGate::Frozen(&freeze.0),
-            Source::Unavailable => SourceGate::Unavailable,
-        };
-        health.observe_ownership(&authority, source)
+        health.observe_ownership(&self.view(), self.source_gate())
     }
 
     /// Authoritative admission check (`PLACE-02`, `PLACE-06`).

@@ -342,7 +342,7 @@ impl PeerHealth {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub struct MigrationId(NonZeroU64);
 
 impl MigrationId {

@@ -34,8 +34,8 @@ pub(crate) struct Quiescence<'attempt> {
 }
 
 #[must_use]
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum QuiescenceRefusal {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuiescenceRefusal {
     WrongAttempt,
     Gate(MigrationGateRefusal),
     CommandsPending,
@@ -44,16 +44,16 @@ pub(crate) enum QuiescenceRefusal {
 }
 
 #[must_use]
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum MigrationGateRefusal {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MigrationGateRefusal {
     Open,
     Unavailable,
     WrongAttempt,
 }
 
 #[must_use]
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum MigrationStartRefusal {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MigrationStartRefusal {
     Fence(FenceRefusal),
     SameHolder,
 }
