@@ -63,6 +63,27 @@ impl HandoffRecord {
     }
 }
 
+/// The planned handoff a target commit binds against a live quiesced source (`FAIL-07`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedHandoff {
+    pub migration: MigrationId,
+    pub source: PlacementClaim,
+    pub recovery: StreamVersion,
+}
+
+impl PlannedHandoff {
+    /// The committed handoff once the target holds `claim`.
+    #[must_use]
+    pub fn commit(self, claim: PlacementClaim) -> HandoffRecord {
+        HandoffRecord {
+            migration: self.migration,
+            source: self.source,
+            claim,
+            recovery: self.recovery,
+        }
+    }
+}
+
 /// How the last attempt on a scope ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AttemptEnd {
@@ -149,8 +170,17 @@ pub struct MigrationRead {
 ///   outcome for the last ended attempt (an idempotent retry); ends the active attempt; and
 ///   otherwise refuses [`MigrationRefusal::WrongAttempt`]. It never reports
 ///   [`AbortOutcome::Reopened`] while another attempt is active or a transfer is pending.
-/// - Every committed `acquire`, durable `confirm` or `release` that changes the scope's holder or
-///   epoch ends the active attempt as [`AttemptEnd::Overtaken`]. `renew` does not end it.
+/// - While the source lease is live, a supersede of it is refused (`MIG-04`): a non-target's
+///   always, and the target's until quiescence is recorded. The target's commit against a live
+///   [`MigrationStanding::Quiesced`] source is planned: it ends the attempt as
+///   [`AttemptEnd::CutOver`] and records the [`HandoffRecord`]. A durable reservation binds its
+///   [`PlannedHandoff`] at reserve time, and `confirm` records the authority's saved handoff.
+/// - Every other committed `acquire`, durable `confirm` or `release` that changes the scope's
+///   holder or epoch ends the active attempt as [`AttemptEnd::Overtaken`]. `renew` does not end it.
+/// - While the successor holds exactly the handed-off claim live, the handoff fences the source
+///   (`MIG-05`, `F-41`): every holder on the source node when the handoff crossed nodes, otherwise
+///   exactly the source session. The target of an active freeze is not fenced. A commit at a higher
+///   epoch clears the handoff.
 pub trait MigrationAuthorityPort: PlacementAuthorityPort {
     /// Freeze `freeze.source()` for a handoff to `freeze.target()`.
     fn freeze(

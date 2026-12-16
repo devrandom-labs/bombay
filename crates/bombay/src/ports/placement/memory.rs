@@ -28,7 +28,7 @@ use crate::durable::placement::{Assignment, AssignmentRequest, InMemoryAssignmen
 use super::membership::{MemberEligibility, MembershipPolicy, StaticMembership};
 use super::migration::{
     AbortOutcome, AttemptEnd, HandoffRecord, MigrationAuthorityPort, MigrationPortError,
-    MigrationRead, MigrationRefusal, MigrationStanding, QuiescedImage,
+    MigrationRead, MigrationRefusal, MigrationStanding, PlannedHandoff, QuiescedImage,
 };
 use super::snapshot::{PlacementRead, PlacementReadError, PlacementRow, SourceFreeze};
 use super::{
@@ -153,7 +153,31 @@ enum TransferSlotState {
     Pending {
         prior: Option<OwnershipEpoch>,
         target: Box<PlacementClaim>,
+        handoff: Option<Box<PlannedHandoff>>,
     },
+}
+
+impl TransferSlotState {
+    /// Whether a planned transfer, whose store epoch move may already have landed, is in flight.
+    const fn is_planned(&self) -> bool {
+        match self {
+            Self::Idle => false,
+            #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+            Self::Pending { handoff, .. } => handoff.is_some(),
+        }
+    }
+}
+
+/// What the active attempt allows a successor commit against its live source (`MIG-04`).
+enum SuccessorAdmission {
+    /// No active attempt holds the scope's live lease as its source.
+    Open,
+    /// The attempt's target, against a quiesced source: the commit cuts over.
+    Planned(Box<PlannedHandoff>),
+    /// The attempt's target, before quiescence is recorded.
+    NotQuiesced(MigrationId),
+    /// A holder other than the attempt's target.
+    OtherSuccessor(MigrationId),
 }
 
 /// The planned-migration machine of one scope (`FAIL-07`).
@@ -219,6 +243,77 @@ impl MigrationSlot {
         )
     }
 
+    /// What the active attempt allows `holder`'s commit while its exact source lease is live.
+    fn admit_successor(
+        &self,
+        ownership: &Ownership,
+        now: AuthorityTime,
+        holder: &Holder,
+    ) -> SuccessorAdmission {
+        let Some(standing) = &self.active else {
+            return SuccessorAdmission::Open;
+        };
+        let freeze = standing.freeze();
+        let source = freeze.source();
+        let live = AuthorityView::Current {
+            scope: &source.scope,
+            ownership,
+            now,
+        }
+        .check(source)
+        .is_ok();
+        match standing {
+            _ if !live => SuccessorAdmission::Open,
+            _ if freeze.target() != holder => SuccessorAdmission::OtherSuccessor(freeze.id()),
+            MigrationStanding::Frozen(_) => SuccessorAdmission::NotQuiesced(freeze.id()),
+            MigrationStanding::Quiesced { recovery, .. } => {
+                SuccessorAdmission::Planned(Box::new(PlannedHandoff {
+                    migration: freeze.id(),
+                    source: source.clone(),
+                    recovery: *recovery,
+                }))
+            }
+        }
+    }
+
+    /// The migration whose committed handoff fences `holder` (`MIG-05`, `F-41`): while the
+    /// successor holds exactly the handed-off claim live, every holder on the source node when the
+    /// handoff crossed nodes, otherwise exactly the source session. An active freeze's target is
+    /// not fenced.
+    fn handed_off(
+        &self,
+        ownership: &Ownership,
+        now: AuthorityTime,
+        holder: &Holder,
+    ) -> Option<MigrationId> {
+        let record = self.handoff.as_ref()?;
+        let successor = &record.claim;
+        let source = &record.source.holder;
+        let live = AuthorityView::Current {
+            scope: &successor.scope,
+            ownership,
+            now,
+        }
+        .check(successor)
+        .is_ok();
+        let fenced = if source.node == successor.holder.node {
+            holder == source
+        } else {
+            holder.node == source.node
+        };
+        let target = self
+            .freeze()
+            .is_some_and(|freeze| freeze.target() == holder);
+        (live && fenced && !target).then_some(record.migration)
+    }
+
+    /// End the active attempt with its planned cutover.
+    fn cut_over(&mut self, record: HandoffRecord) {
+        self.active = None;
+        self.last = Some(AttemptEnd::CutOver(Box::new(record.clone())));
+        self.handoff = Some(record);
+    }
+
     /// End the active attempt because the authority committed `epoch` outside it.
     fn overtake(&mut self, epoch: OwnershipEpoch) {
         if let Some(standing) = self.active.take() {
@@ -270,6 +365,32 @@ impl ScopeSlot {
             scope,
             ownership: &self.ownership,
             now,
+        }
+    }
+
+    /// The gates a durable reservation for `holder` passes, in order (`MIG-05`, then `MIG-04`), and
+    /// the planned handoff it binds.
+    #[cfg(all(feature = "durable", not(bombay_layer_check)))]
+    fn admit_reservation(
+        &self,
+        now: AuthorityTime,
+        holder: &Holder,
+    ) -> Result<Option<PlannedHandoff>, InMemoryAssignmentError> {
+        if !matches!(self.transfer, TransferSlotState::Idle) {
+            return Err(InMemoryAssignmentError::TransferPending);
+        }
+        if let Some(migration) = self.migration.handed_off(&self.ownership, now, holder) {
+            return Err(InMemoryAssignmentError::HandedOff(migration));
+        }
+        match self.migration.admit_successor(&self.ownership, now, holder) {
+            SuccessorAdmission::Open => Ok(None),
+            SuccessorAdmission::Planned(handoff) => Ok(Some(*handoff)),
+            SuccessorAdmission::NotQuiesced(migration) => {
+                Err(InMemoryAssignmentError::SourceNotQuiesced(migration))
+            }
+            SuccessorAdmission::OtherSuccessor(migration) => {
+                Err(InMemoryAssignmentError::FrozenForOtherSuccessor(migration))
+            }
         }
     }
 
@@ -467,10 +588,12 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         Ok(())
     }
 
-    /// End the active migration attempt on `scope`, if any, as aborted.
+    /// End the active migration attempt on `scope`, if any, as aborted. A no-op while a planned
+    /// transfer is pending, whose store epoch move may already have landed.
     pub fn unfreeze_scope(&self, scope: &PlacementScope) {
         let mut state = self.state.lock();
         if let Some(slot) = state.scopes.get_mut(scope)
+            && !slot.transfer.is_planned()
             && let Some(standing) = slot.migration.active.take()
         {
             slot.migration.last = Some(AttemptEnd::Aborted(standing.freeze().clone()));
@@ -479,7 +602,8 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
 
     /// Abort a pending two-phase durable transfer matching `expected_epoch`.
     ///
-    /// Returns `true` if a matching pending transfer was cleared, `false` otherwise.
+    /// Returns `true` if a matching pending transfer was cleared, `false` otherwise. A planned
+    /// transfer is never cleared: its store epoch move may already have landed.
     #[must_use]
     pub fn abort_pending_transfer(
         &self,
@@ -507,7 +631,8 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             let cleared = if let Some(slot) = state.scopes.get_mut(scope)
                 && matches!(
                     &slot.transfer,
-                    TransferSlotState::Pending { target, .. } if target.epoch == expected_epoch
+                    TransferSlotState::Pending { target, handoff: None, .. }
+                        if target.epoch == expected_epoch
                 ) {
                 slot.transfer = TransferSlotState::Idle;
                 remove_unassigned = matches!(slot.ownership, Ownership::Unassigned)
@@ -676,24 +801,35 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             return Err(PlacementPortError::CapacityExhausted);
         }
         let now = state.now;
+        let mut planned = None;
         if let Some(slot) = state.scopes.get(&request.scope) {
             if !matches!(slot.transfer, TransferSlotState::Idle) {
                 return Err(PlacementPortError::Refused(
                     OwnedPlacementRefusal::TransferPending,
                 ));
             }
+            let holder = &request.candidate.holder;
+            if let Some(migration) = slot.migration.handed_off(&slot.ownership, now, holder) {
+                return Err(PlacementPortError::Refused(
+                    OwnedPlacementRefusal::HandedOff(migration),
+                ));
+            }
             if let GrantAcquisitionMode::Supersede { expected } = &request.mode
-                && let Some(freeze) = slot.migration.freeze()
-                && let Ownership::Held(lease) = &slot.ownership
-                && now < lease.expires_at()
-                && freeze.source().epoch == lease.epoch()
-                && freeze.source().holder == *lease.holder()
-                && freeze.source() == expected
-                && freeze.target() != &request.candidate.holder
+                && slot
+                    .migration
+                    .freeze()
+                    .is_some_and(|freeze| freeze.source() == expected)
             {
-                return Err(PlacementPortError::Refused(OwnedPlacementRefusal::Frozen(
-                    freeze.id(),
-                )));
+                match slot.migration.admit_successor(&slot.ownership, now, holder) {
+                    SuccessorAdmission::Open => {}
+                    SuccessorAdmission::Planned(handoff) => planned = Some(*handoff),
+                    SuccessorAdmission::NotQuiesced(migration)
+                    | SuccessorAdmission::OtherSuccessor(migration) => {
+                        return Err(PlacementPortError::Refused(OwnedPlacementRefusal::Frozen(
+                            migration,
+                        )));
+                    }
+                }
             }
         }
 
@@ -733,7 +869,12 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             .entry(request.scope)
             .or_insert_with(ScopeSlot::unassigned);
         slot.ownership = next_ownership;
-        slot.migration.overtake(grant.claim().epoch);
+        match planned {
+            Some(handoff) => slot
+                .migration
+                .cut_over(handoff.commit(grant.claim().clone())),
+            None => slot.migration.overtake(grant.claim().epoch),
+        }
         Ok(grant)
     }
 
@@ -876,22 +1017,12 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         }
         let now = state.now;
         let durable_config = state.durable_config.clone();
-        if let Some(slot) = state.scopes.get(request.scope) {
-            if !matches!(slot.transfer, TransferSlotState::Idle) {
-                return Err(InMemoryAssignmentError::TransferPending);
-            }
-            if let Some(freeze) = slot.migration.freeze()
-                && freeze.target() != request.holder
-                && let Ownership::Held(lease) = &slot.ownership
-                && now < lease.expires_at()
-                && freeze.source().epoch == lease.epoch()
-                && freeze.source().holder == *lease.holder()
-            {
-                return Err(InMemoryAssignmentError::FrozenForOtherSuccessor(
-                    freeze.id(),
-                ));
-            }
-        }
+        let planned = state
+            .scopes
+            .get(request.scope)
+            .map(|slot| slot.admit_reservation(now, request.holder))
+            .transpose()?
+            .flatten();
 
         let unassigned = Ownership::Unassigned;
         let current_ownership = state
@@ -950,8 +1081,11 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             },
             None => PlacementRequest::Acquire(candidacy),
         };
-        let assignment = Assignment::new(&view, placement_request, observed_prior)
-            .map_err(|err| InMemoryAssignmentError::CandidacyRefused(format!("{err:?}")))?;
+        let assignment = match planned {
+            Some(handoff) => Assignment::planned(&view, placement_request, observed_prior, handoff),
+            None => Assignment::new(&view, placement_request, observed_prior),
+        }
+        .map_err(|err| InMemoryAssignmentError::CandidacyRefused(format!("{err:?}")))?;
         let slot = state
             .scopes
             .entry(request.scope.clone())
@@ -959,6 +1093,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         slot.transfer = TransferSlotState::Pending {
             prior: assignment.prior(),
             target: Box::new(assignment.target().clone()),
+            handoff: assignment.handoff().cloned().map(Box::new),
         };
         Ok(assignment)
     }
@@ -977,11 +1112,20 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
                 offered: epoch,
             });
         };
-        match &slot.transfer {
-            TransferSlotState::Pending { prior, target }
-                if *prior == assignment.prior()
-                    && target.as_ref() == assignment.target()
-                    && target.epoch == epoch => {}
+        let planned = match &slot.transfer {
+            TransferSlotState::Pending {
+                prior,
+                target,
+                handoff,
+            } if *prior == assignment.prior()
+                && target.as_ref() == assignment.target()
+                && target.epoch == epoch =>
+            {
+                if handoff.as_deref() != assignment.handoff() {
+                    return Err(InMemoryAssignmentError::HandoffMismatch);
+                }
+                handoff.clone()
+            }
             TransferSlotState::Pending { target, .. } => {
                 return Err(InMemoryAssignmentError::ConfirmationMismatch {
                     expected: Some(target.epoch),
@@ -1002,7 +1146,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
                     offered: epoch,
                 });
             }
-        }
+        };
         let confirmed = assignment.confirm(epoch).map_err(|returned| {
             InMemoryAssignmentError::ConfirmationMismatch {
                 expected: Some(returned.target().epoch),
@@ -1010,7 +1154,12 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
             }
         })?;
         slot.ownership = confirmed.ownership;
-        slot.migration.overtake(confirmed.claim.epoch);
+        match planned {
+            Some(handoff) => slot
+                .migration
+                .cut_over(handoff.commit(confirmed.claim.clone())),
+            None => slot.migration.overtake(confirmed.claim.epoch),
+        }
         slot.transfer = TransferSlotState::Idle;
         Ok(confirmed.claim)
     }

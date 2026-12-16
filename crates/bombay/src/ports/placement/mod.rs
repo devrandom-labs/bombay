@@ -44,7 +44,7 @@ pub use memory::{
 };
 pub use migration::{
     AbortOutcome, AttemptEnd, HandoffRecord, MigrationAuthorityPort, MigrationPortError,
-    MigrationRead, MigrationRefusal, MigrationStanding, QuiescedImage,
+    MigrationRead, MigrationRefusal, MigrationStanding, PlannedHandoff, QuiescedImage,
 };
 pub use restore::{
     ManifestId, ManifestIdError, OwnedCredentialHead, OwnedCredentialScope, OwnedExternalHistory,
@@ -160,6 +160,8 @@ pub enum OwnedPlacementRefusal {
         proposed: AuthorityTime,
     },
     Frozen(MigrationId),
+    /// A committed planned handoff fences this holder while the successor lease is live (`F-41`).
+    HandedOff(MigrationId),
     TransferPending,
     Migration(MigrationRefusal),
 }
