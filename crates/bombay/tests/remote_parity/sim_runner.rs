@@ -51,14 +51,15 @@ const HOST_ID: HostId = HostId::new(0);
 const CALLER_ID: HostId = HostId::new(1);
 const ADMIN_ID: HostId = HostId::new(2);
 
-const SECRET: u64 = 0x5eed;
-const FORGED_SECRET: u64 = SECRET ^ 1;
-const PACKET_LIMIT: NonZeroUsize = NonZeroUsize::new(64).expect("positive packet limit");
-const REPLAY_CAPACITY: NonZeroUsize = NonZeroUsize::new(16).expect("positive replay capacity");
-const CALL_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const SECRET: u64 = 0x5eed;
+pub(super) const FORGED_SECRET: u64 = SECRET ^ 1;
+pub(super) const PACKET_LIMIT: NonZeroUsize = NonZeroUsize::new(64).expect("positive packet limit");
+pub(super) const REPLAY_CAPACITY: NonZeroUsize =
+    NonZeroUsize::new(16).expect("positive replay capacity");
+pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(5);
 
-const PRIMARY_PROTOCOL: &str = "Counter";
-const SIBLING_PROTOCOL: &str = "SiblingCounter";
+pub(super) const PRIMARY_PROTOCOL: &str = "Counter";
+pub(super) const SIBLING_PROTOCOL: &str = "SiblingCounter";
 
 /// Deterministic simulator implementation of [`ParityRunner`].
 pub(super) struct SimRunner;
@@ -79,7 +80,7 @@ impl ParityRunner for SimRunner {
     }
 }
 
-fn poll_immediate<Output>(future: impl Future<Output = Output>) -> Output {
+pub(super) fn poll_immediate<Output>(future: impl Future<Output = Output>) -> Output {
     let mut pinned = pin!(future);
     let mut context = Context::from_waker(Waker::noop());
     match pinned.as_mut().poll(&mut context) {
@@ -88,23 +89,23 @@ fn poll_immediate<Output>(future: impl Future<Output = Output>) -> Output {
     }
 }
 
-fn sim_deployment() -> DeploymentId {
+pub(super) fn sim_deployment() -> DeploymentId {
     DeploymentId::try_from(Box::<str>::from("remote-parity")).expect("valid deployment")
 }
 
-fn sim_network() -> Network {
+pub(super) fn sim_network() -> Network {
     Network::peer(None, None, CredentialSource::Base64(Box::from("")))
 }
 
-fn protocol_name(name: &str) -> ProtocolName {
+pub(super) fn protocol_name(name: &str) -> ProtocolName {
     ProtocolName::try_from(Box::<str>::from(name)).expect("valid protocol")
 }
 
-fn actor_name(name: &str) -> ActorName {
+pub(super) fn actor_name(name: &str) -> ActorName {
     ActorName::try_from(Box::<str>::from(name)).expect("valid actor")
 }
 
-fn operation_name(name: &str) -> OperationName {
+pub(super) fn operation_name(name: &str) -> OperationName {
     OperationName::try_from(Box::<str>::from(name)).expect("valid operation")
 }
 
@@ -113,7 +114,7 @@ fn operation_name(name: &str) -> OperationName {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-enum SimActorCommand {
+pub(super) enum SimActorCommand {
     Increment(u64),
     IncrementAndStop(u64),
     StopControl,
@@ -311,18 +312,18 @@ type CounterRetirement =
     DriverRetirement<SimCounterBehavior, Vec<Vec<Never>>, DriverError<Never, Infallible>, Never>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GateState {
+pub(super) enum GateState {
     Open,
     Held,
 }
 
-struct QueuedRequest {
-    from: Endpoint,
-    binding: RequestBinding,
-    command: SimActorCommand,
+pub(super) struct QueuedRequest {
+    pub(super) from: Endpoint,
+    pub(super) binding: RequestBinding,
+    pub(super) command: SimActorCommand,
 }
 
-struct SimActorSlot {
+pub(super) struct SimActorSlot {
     driver: Option<Driver<SimCounterBehavior, SimCounterEnv>>,
     retirement: Option<Result<CounterRetirement, Driver<SimCounterBehavior, SimCounterEnv>>>,
     inbox: Rc<RefCell<Option<SimActorCommand>>>,
@@ -337,7 +338,7 @@ struct SimActorSlot {
 }
 
 impl SimActorSlot {
-    fn boot(mailbox_capacity: usize, gate: GateState) -> Self {
+    pub(super) fn boot(mailbox_capacity: usize, gate: GateState) -> Self {
         let inbox = Rc::new(RefCell::new(None));
         let last_reply = Rc::new(RefCell::new(None));
         let behavior = SimCounterBehavior { value: 0 };
@@ -392,7 +393,10 @@ impl SimActorSlot {
         value
     }
 
-    fn admit(&mut self, request: QueuedRequest) -> Option<(Endpoint, RequestBinding, u64)> {
+    pub(super) fn admit(
+        &mut self,
+        request: QueuedRequest,
+    ) -> Option<(Endpoint, RequestBinding, u64)> {
         if self.driver.is_none() {
             self.overflow_refused = self.overflow_refused.saturating_add(1);
             return None;
