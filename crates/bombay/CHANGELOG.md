@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.16.0...bombay-rs-v0.17.0) - 2026-12-17
+
+### Fixed
+
+- *(remote)* [**breaking**] end a placed session so control acquisitions are fenced after abandon or close (#913 Step 1) ([#962](https://github.com/devrandom-labs/bombay/pull/962))
+
+### Other
+
+- *(remote)* witness that the fan-out read re-pulls a wrong-host direct route once (#920 Step 1) ([#947](https://github.com/devrandom-labs/bombay/pull/947))
+
 ## [0.16.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.15.1...bombay-rs-v0.16.0) - 2026-12-16
 
 ### Added
