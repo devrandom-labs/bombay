@@ -34,9 +34,10 @@ use crate::remote_adapter::{
     CallOutput, DuplicateResponderPolicy, ExpectedEpoch, Exposure, FanOutCaller, FanOutReadOptions,
     ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError, MeshIdentity,
     MeshStartupError, MilestoneMode, OperationMutability, OperationPolicy, OutboxExposure,
-    OutboxPeerResolver, OutboxResponder, ReadConsolidation, RemoteCaller, RemoteRefusal, Responder,
-    TopicCapabilityService, TopicPublishError, TopicPublisher, TopicSubscribeError,
-    TopicSubscriber, TopicSubscriberOpenRequest, ZenohOutboxTransport, actor_key,
+    OutboxPeerResolver, OutboxResponder, PlacedSessionEnd, ReadConsolidation, RemoteCaller,
+    RemoteRefusal, Responder, TopicCapabilityService, TopicPublishError, TopicPublisher,
+    TopicSubscribeError, TopicSubscriber, TopicSubscriberOpenRequest, ZenohOutboxTransport,
+    actor_key,
 };
 use crate::terminal::ShutdownReport;
 
@@ -55,6 +56,14 @@ pub(crate) struct MeshNode<Id: MeshIdentity> {
     forwarding: ForwardingMode,
     /// A teardown failure from a failed startup's early withdrawal, reported by `close`.
     withdraw_failure: Option<MeshCloseError>,
+}
+
+/// Ends the placement session `Closed` as soon as a running application is dropped without
+/// `shutdown`, while serve tasks and remote references still hold the mesh.
+impl<Id: MeshIdentity> Drop for MeshNode<Id> {
+    fn drop(&mut self) {
+        self.mesh.end_placed_session(PlacedSessionEnd::Closed);
+    }
 }
 
 impl<Actors, Store> App<Actors, Store, ()> {
@@ -227,6 +236,9 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             .publish::<Actors>(actors, advertised_protocols, forwarding_support)
             .await;
         if published.is_err() {
+            // Fence new acquisitions before the unbounded route drain below; installed grants
+            // stay live while routes drain under them.
+            running.mesh.end_placed_session(PlacedSessionEnd::Abandoned);
             // Every route stops serving and drains before the grants are released, so no
             // call admitted under them runs once a peer can acquire the scope; withdrawing
             // waits on each serving task even when undeclaring fails.
@@ -237,6 +249,8 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
     }
 
     async fn close(mut running: MeshNode<Id>) -> Result<(), CloseFailure> {
+        // Fence new acquisitions before the unbounded discovery withdrawal and route drain.
+        running.mesh.end_placed_session(PlacedSessionEnd::Closed);
         let mut failure = running.withdraw_failure.take();
         if let Err(error) = running.withdraw().await {
             MeshCloseError::combine(&mut failure, error);

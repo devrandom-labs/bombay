@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use parking_lot::Mutex;
 
-pub use control::{PlacedMeshControl, PlacedMeshControlError, UnreleasedClaim};
+pub use control::{PlacedMeshControl, PlacedMeshControlError, PlacedSessionEnd, UnreleasedClaim};
 pub(super) use discovery::next_advertisement_version;
 pub use identity::PlacedMeshIdentity;
 

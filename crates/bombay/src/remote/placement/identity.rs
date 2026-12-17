@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::super::mesh::MeshIdentity;
 use super::super::outbox::is_outbox_protocol;
 use super::super::{Network, json};
-use super::control::{PlacedMeshControl, PlacedState};
+use super::control::{PlacedMeshControl, PlacedSessionEnd, PlacedState};
 use super::{
     ControllerAuthorityFallback, DiscoveryPublishPhase, PlacedMeshConfig, PlacementViewCache,
     StartupPlacementMode, belongs_to,
@@ -212,6 +212,16 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
                 self.state.acquire_on_start(session, protocols).await
             }
         }
+    }
+}
+
+/// Backstop for direct `Mesh` and identity users: a cloned [`PlacedMeshControl`] outlives the
+/// identity and must not keep acquiring for a runtime whose transport is gone.
+impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClock> Drop
+    for PlacedMeshIdentity<Inner, Authority, Clock>
+{
+    fn drop(&mut self) {
+        self.end_placed_session(PlacedSessionEnd::Closed);
     }
 }
 
@@ -500,8 +510,15 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
     }
 
     async fn abandon_placed_session(&self) {
+        // `abandon_session` ends this layer first; fence the nested layers before its releases.
+        self.inner.end_placed_session(PlacedSessionEnd::Abandoned);
         self.state.abandon_session().await;
         self.inner.abandon_placed_session().await;
+    }
+
+    fn end_placed_session(&self, end: PlacedSessionEnd) {
+        self.state.end(end);
+        self.inner.end_placed_session(end);
     }
 
     fn advertisable_protocols(

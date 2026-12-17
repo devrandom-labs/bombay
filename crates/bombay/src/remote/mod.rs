@@ -40,8 +40,8 @@ pub use peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
 pub(crate) use peer_discovery::DiscoveryPublication;
 pub use placement::{
     ControllerAuthorityFallback, DiscoveryPublishPhase, PlacedMeshConfig, PlacedMeshControl,
-    PlacedMeshControlError, PlacedMeshIdentity, PlacedProtocolBinding, PlacementViewConfig,
-    StartupPlacementMode, UnreleasedClaim,
+    PlacedMeshControlError, PlacedMeshIdentity, PlacedProtocolBinding, PlacedSessionEnd,
+    PlacementViewConfig, StartupPlacementMode, UnreleasedClaim,
 };
 pub(crate) use query_execution::OperationPolicy;
 pub use query_execution::{
