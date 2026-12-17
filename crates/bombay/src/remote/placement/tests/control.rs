@@ -4,7 +4,11 @@ use super::*;
 use crate::ports::placement::{
     ActiveGrantError, AuthorityClock, FenceRefusal, GrantRenewal, MembershipRefusal,
     OwnedEligibilityRefusal, OwnedPlacementRefusal, PlacementClaim, PlacementPortError,
+    ReconcileOutcome,
 };
+use core::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 /// The fault a [`ScriptedAuthority`] reports for a scripted unavailable or uncertain call.
 #[derive(Debug, thiserror::Error)]
@@ -28,20 +32,81 @@ enum ReleaseScript {
     AlreadyExpired,
 }
 
+/// How long a gated schedule waits for its other side before the test fails instead of hanging.
+const PARK_BOUND: Duration = Duration::from_secs(10);
+
+/// A rendezvous that parks a scripted authority call until the test lets it proceed.
+struct Gate {
+    /// Only calls on this scope park; `None` parks every call.
+    scope: Option<PlacementScope>,
+    entered: Notify,
+    proceed: Notify,
+}
+
+impl Gate {
+    fn on(scope: Option<PlacementScope>) -> Self {
+        Self {
+            scope,
+            entered: Notify::new(),
+            proceed: Notify::new(),
+        }
+    }
+
+    async fn pass(&self, scope: &PlacementScope) {
+        if self.scope.as_ref().is_none_or(|parked| parked == scope) {
+            self.entered.notify_one();
+            timeout(PARK_BOUND, self.proceed.notified())
+                .await
+                .expect("the test lets a parked call proceed");
+        }
+    }
+
+    /// Wait until a call parks, run `during` while it is parked, then let it proceed.
+    async fn hold<Output>(&self, during: impl Future<Output = Output>) -> Output {
+        timeout(PARK_BOUND, self.entered.notified())
+            .await
+            .expect("the gated call parks");
+        let output = during.await;
+        self.proceed.notify_one();
+        output
+    }
+}
+
+/// The calls a [`ScriptedAuthority`] parks.
+#[derive(Default)]
+struct Gates {
+    acquire: Option<Gate>,
+    release: Option<Gate>,
+}
+
 /// An in-memory authority whose `acquire` and `release` follow a script.
 struct ScriptedAuthority {
     inner: Arc<InMemoryPlacementAuthority>,
     acquire: AcquireScript,
     release: ReleaseScript,
+    gates: Gates,
 }
 
 impl ScriptedAuthority {
     fn new(acquire: AcquireScript, release: ReleaseScript) -> Arc<Self> {
+        Self::gated(acquire, release, Gates::default())
+    }
+
+    fn gated(acquire: AcquireScript, release: ReleaseScript, gates: Gates) -> Arc<Self> {
         Arc::new(Self {
             inner: open_authority(),
             acquire,
             release,
+            gates,
         })
+    }
+
+    fn acquire_gate(&self) -> &Gate {
+        self.gates.acquire.as_ref().expect("acquire is gated")
+    }
+
+    fn release_gate(&self) -> &Gate {
+        self.gates.release.as_ref().expect("release is gated")
     }
 }
 
@@ -64,6 +129,9 @@ impl PlacementAuthorityPort for ScriptedAuthority {
         &self,
         mut request: GrantAcquisition,
     ) -> Result<PlacementGrant, PlacementPortError<ScriptedFault>> {
+        if let Some(gate) = &self.gates.acquire {
+            gate.pass(&request.scope).await;
+        }
         match self.acquire {
             AcquireScript::Grant => {}
             AcquireScript::GrantToPeer => request.candidate.holder = peer_holder(),
@@ -86,6 +154,9 @@ impl PlacementAuthorityPort for ScriptedAuthority {
         &self,
         claim: &PlacementClaim,
     ) -> Result<OwnershipEpoch, PlacementPortError<ScriptedFault>> {
+        if let Some(gate) = &self.gates.release {
+            gate.pass(&claim.scope).await;
+        }
         match self.release {
             ReleaseScript::Release => self.inner.release(claim).await.map_err(lift),
             ReleaseScript::Unavailable => Err(PlacementPortError::Unavailable(ScriptedFault)),
@@ -682,6 +753,14 @@ fn startup_refusal_classifies_local_and_rollback_failures() {
             AuthorizationRefusal::Hosting,
         ),
         (
+            PlacedMeshControlError::SessionEnded(PlacedSessionEnd::Abandoned),
+            AuthorizationRefusal::Hosting,
+        ),
+        (
+            PlacedMeshControlError::SessionEnded(PlacedSessionEnd::Closed),
+            AuthorizationRefusal::Hosting,
+        ),
+        (
             PlacedMeshControlError::UnmappedProtocol {
                 protocol: protocol("Ledger"),
             },
@@ -890,7 +969,10 @@ async fn an_unreleased_abandoned_claim_is_retained_with_the_startup_failure() {
     else {
         panic!("an unreleased abandoned claim must be retained");
     };
-    assert!(matches!(*failure, PlacedMeshControlError::StartupAbandoned));
+    assert!(matches!(
+        *failure,
+        PlacedMeshControlError::SessionEnded(PlacedSessionEnd::Abandoned)
+    ));
     let [unreleased] = unreleased.as_slice() else {
         panic!("exactly the counter claim is unreleased");
     };
@@ -926,7 +1008,10 @@ async fn abandoning_two_scopes_closes_both_and_retains_every_unreleased_claim() 
     else {
         panic!("both unreleased abandoned claims must be retained");
     };
-    assert!(matches!(*failure, PlacedMeshControlError::StartupAbandoned));
+    assert!(matches!(
+        *failure,
+        PlacedMeshControlError::SessionEnded(PlacedSessionEnd::Abandoned)
+    ));
     let claims = unreleased
         .iter()
         .map(|claim| claim.claim.clone())
@@ -945,5 +1030,564 @@ async fn abandoning_two_scopes_closes_both_and_retains_every_unreleased_claim() 
                 epoch: epoch(1),
             },
         ]
+    );
+}
+
+fn standby() -> PlacedMeshConfig {
+    PlacedMeshConfig::standard().with_startup_mode(StartupPlacementMode::Standby)
+}
+
+fn release_gated(release: ReleaseScript) -> Arc<ScriptedAuthority> {
+    ScriptedAuthority::gated(
+        AcquireScript::Grant,
+        release,
+        Gates {
+            acquire: None,
+            release: Some(Gate::on(None)),
+        },
+    )
+}
+
+async fn end_session<Inner: MeshIdentity, Authority: PlacementAuthorityPort + AuthorityClock>(
+    identity: &PlacedMeshIdentity<Inner, Authority>,
+    end: PlacedSessionEnd,
+) {
+    match end {
+        PlacedSessionEnd::Abandoned => identity.abandon_placed_session().await,
+        PlacedSessionEnd::Closed => identity.end_placed_session(end),
+    }
+}
+
+async fn acquire_counter<Authority: PlacementAuthorityPort>(
+    control: &PlacedMeshControl<Authority>,
+) -> Result<PlacementGrant, PlacedMeshControlError<Authority::Error>> {
+    control
+        .acquire_local_grant(&protocol("Counter"), GrantAcquisitionMode::Acquire)
+        .await
+}
+
+fn live_grant<Authority: PlacementAuthorityPort>(
+    control: &PlacedMeshControl<Authority>,
+    scope: &PlacementScope,
+) -> Option<PlacementGrant> {
+    control
+        .active_grants()
+        .and_then(|table| table.live_grant(scope))
+}
+
+fn host_claim(scope: PlacementScope) -> PlacementClaim {
+    PlacementClaim {
+        scope,
+        holder: host_holder(),
+        epoch: epoch(1),
+    }
+}
+
+const ENDS: [PlacedSessionEnd; 2] = [PlacedSessionEnd::Abandoned, PlacedSessionEnd::Closed];
+
+#[tokio::test]
+async fn an_acquisition_in_flight_when_the_session_ends_is_released_not_installed() {
+    for end in ENDS {
+        let authority = ScriptedAuthority::gated(
+            AcquireScript::Grant,
+            ReleaseScript::Release,
+            Gates {
+                acquire: Some(Gate::on(None)),
+                release: None,
+            },
+        );
+        let identity = scripted(&authority, standby());
+        start(&identity, &["Counter"]).await.expect("session bound");
+        let control = identity.control();
+        let (acquired, ()) = tokio::join!(
+            acquire_counter(&control),
+            authority.acquire_gate().hold(end_session(&identity, end)),
+        );
+        assert!(
+            matches!(acquired, Err(PlacedMeshControlError::SessionEnded(ended)) if ended == end),
+            "an acquisition the {end:?} overtook must be refused, got {acquired:?}"
+        );
+        assert_eq!(live_grant(&control, &counter_scope()), None, "{end:?}");
+        assert_eq!(
+            ownership(&authority.inner, &counter_scope()).await,
+            Ownership::Vacant(epoch(1)),
+            "{end:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ended_session_reports_a_grant_issued_to_another_holder_and_never_releases_it() {
+    let authority = ScriptedAuthority::gated(
+        AcquireScript::GrantToPeer,
+        ReleaseScript::Release,
+        Gates {
+            acquire: Some(Gate::on(None)),
+            release: None,
+        },
+    );
+    let identity = scripted(&authority, standby());
+    start(&identity, &["Counter"]).await.expect("session bound");
+    let control = identity.control();
+    let (acquired, ()) = tokio::join!(
+        acquire_counter(&control),
+        authority
+            .acquire_gate()
+            .hold(async { identity.end_placed_session(PlacedSessionEnd::Closed) }),
+    );
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacedMeshControlError::ActiveGrant(
+                ActiveGrantError::WrongHolder
+            ))
+        ),
+        "the authority's mismatched grant must not be erased, got {acquired:?}"
+    );
+    let Ownership::Held(lease) = ownership(&authority.inner, &counter_scope()).await else {
+        panic!("the peer's grant must stay held");
+    };
+    assert_eq!(lease.holder(), &peer_holder());
+}
+
+#[tokio::test]
+async fn an_unreleased_claim_refused_by_the_end_holds_the_slot_until_its_release_returns() {
+    let authority = ScriptedAuthority::gated(
+        AcquireScript::Grant,
+        ReleaseScript::Unavailable,
+        Gates {
+            acquire: Some(Gate::on(None)),
+            release: Some(Gate::on(None)),
+        },
+    );
+    let identity = scripted(&authority, standby());
+    start(&identity, &["Counter"]).await.expect("session bound");
+    let control = identity.control();
+    let table = control.active_grants().expect("session bound");
+    let (acquired, reserved_during_release) = tokio::join!(acquire_counter(&control), async {
+        authority
+            .acquire_gate()
+            .hold(async { identity.end_placed_session(PlacedSessionEnd::Closed) })
+            .await;
+        authority
+            .release_gate()
+            .hold(async { table.reserve_scope(counter_scope()).map(drop) })
+            .await
+    });
+    assert_eq!(
+        reserved_during_release,
+        Err(ActiveGrantError::AlreadyPresent)
+    );
+    let Err(PlacedMeshControlError::RollbackIncomplete {
+        failure,
+        unreleased,
+    }) = acquired
+    else {
+        panic!("an unreleased refused claim must be returned, got {acquired:?}");
+    };
+    assert!(
+        matches!(
+            *failure,
+            PlacedMeshControlError::SessionEnded(PlacedSessionEnd::Closed)
+        ),
+        "{failure:?}"
+    );
+    let [unreleased] = unreleased.as_slice() else {
+        panic!("exactly the refused counter claim is unreleased: {unreleased:?}");
+    };
+    assert_eq!(unreleased.claim, host_claim(counter_scope()));
+    assert!(
+        matches!(
+            unreleased.cause,
+            PlacementPortError::Unavailable(ScriptedFault)
+        ),
+        "{:?}",
+        unreleased.cause
+    );
+    assert_eq!(table.reserve_scope(counter_scope()).map(drop), Ok(()));
+}
+
+#[tokio::test]
+async fn an_ended_session_never_asks_the_authority_to_acquire() {
+    for end in ENDS {
+        let authority = open_authority();
+        let identity = placed(simulated(HOST_AID), &authority, standby());
+        start(&identity, &["Counter"]).await.expect("session bound");
+        end_session(&identity, end).await;
+        let acquired = acquire_counter(&identity.control()).await;
+        assert!(
+            matches!(acquired, Err(PlacedMeshControlError::SessionEnded(ended)) if ended == end),
+            "an ended session must refuse to acquire: {end:?}, got {acquired:?}"
+        );
+        assert_eq!(
+            ownership(&authority, &counter_scope()).await,
+            Ownership::Unassigned,
+            "{end:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn abandoning_fences_acquisitions_before_its_first_release() {
+    let authority = release_gated(ReleaseScript::Release);
+    let identity = scripted(&authority, PlacedMeshConfig::standard());
+    start(&identity, &["Counter"])
+        .await
+        .expect("counter acquired");
+    let control = identity.control();
+    let ((), acquired) = tokio::join!(
+        identity.abandon_placed_session(),
+        authority.release_gate().hold(acquire_counter(&control)),
+    );
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacedMeshControlError::SessionEnded(
+                PlacedSessionEnd::Abandoned
+            ))
+        ),
+        "an acquisition during the abandon's release must be refused, got {acquired:?}"
+    );
+    assert_eq!(live_grant(&control, &counter_scope()), None);
+    assert_eq!(
+        ownership(&authority.inner, &counter_scope()).await,
+        Ownership::Vacant(epoch(1))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_acquire_on_start_fences_acquisitions_before_its_rollback_release() {
+    let authority = release_gated(ReleaseScript::Release);
+    acquire_ledger_for_peer(&authority.inner).await;
+    let identity = scripted(
+        &authority,
+        PlacedMeshConfig::standard().with_binding(ledger_binding()),
+    );
+    let control = identity.control();
+    let (started, acquired) = tokio::join!(
+        start(&identity, &["Counter", "Ledger"]),
+        authority.release_gate().hold(acquire_counter(&control)),
+    );
+    assert_eq!(started, Err(AuthorizationRefusal::Hosting));
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacedMeshControlError::SessionEnded(
+                PlacedSessionEnd::Abandoned
+            ))
+        ),
+        "an acquisition during the rollback release must be refused, got {acquired:?}"
+    );
+    assert_eq!(live_grant(&control, &counter_scope()), None);
+    assert_eq!(
+        ownership(&authority.inner, &counter_scope()).await,
+        Ownership::Vacant(epoch(1))
+    );
+}
+
+/// Start `AcquireOnStart` for `Counter` and `Ledger` while a cloned control acquires `Ledger`
+/// during the parked `Counter` acquisition, so startup fails on `Ledger` with `AlreadyPresent`.
+async fn race_startup_with_a_ledger_acquisition(
+    release: ReleaseScript,
+) -> (Arc<ScriptedAuthority>, PlacedMeshControl<ScriptedAuthority>) {
+    let authority = ScriptedAuthority::gated(
+        AcquireScript::Grant,
+        release,
+        Gates {
+            acquire: Some(Gate::on(Some(counter_scope()))),
+            release: None,
+        },
+    );
+    let identity = scripted(
+        &authority,
+        PlacedMeshConfig::standard().with_binding(ledger_binding()),
+    );
+    let control = identity.control();
+    let ledger_protocol = protocol("Ledger");
+    let (started, ledger) = tokio::join!(
+        start(&identity, &["Counter", "Ledger"]),
+        authority
+            .acquire_gate()
+            .hold(control.acquire_local_grant(&ledger_protocol, GrantAcquisitionMode::Acquire)),
+    );
+    assert_eq!(started, Err(AuthorizationRefusal::Hosting));
+    assert_eq!(
+        ledger
+            .expect("the cloned control installs the ledger")
+            .claim(),
+        &host_claim(actor_scope("Ledger"))
+    );
+    (authority, control)
+}
+
+#[tokio::test]
+async fn a_failed_acquire_on_start_releases_a_grant_a_cloned_control_installed_meanwhile() {
+    let (authority, control) = race_startup_with_a_ledger_acquisition(ReleaseScript::Release).await;
+    assert_eq!(live_grant(&control, &actor_scope("Ledger")), None);
+    assert_eq!(
+        ownership(&authority.inner, &actor_scope("Ledger")).await,
+        Ownership::Vacant(epoch(1))
+    );
+    assert_eq!(
+        ownership(&authority.inner, &counter_scope()).await,
+        Ownership::Vacant(epoch(1))
+    );
+    let startup_failure = control.take_startup_failure();
+    assert!(
+        matches!(
+            startup_failure,
+            Some(PlacedMeshControlError::ActiveGrant(
+                ActiveGrantError::AlreadyPresent
+            ))
+        ),
+        "{startup_failure:?}"
+    );
+    let acquired = control
+        .acquire_local_grant(&protocol("Ledger"), GrantAcquisitionMode::Acquire)
+        .await;
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacedMeshControlError::SessionEnded(
+                PlacedSessionEnd::Abandoned
+            ))
+        ),
+        "{acquired:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_acquire_on_start_retains_every_claim_its_rollback_and_sweep_left_unreleased() {
+    let (_authority, control) =
+        race_startup_with_a_ledger_acquisition(ReleaseScript::Unavailable).await;
+    let startup_failure = control.take_startup_failure();
+    let Some(PlacedMeshControlError::RollbackIncomplete {
+        failure,
+        unreleased,
+    }) = startup_failure
+    else {
+        panic!("the rollback and sweep claims must be retained, got {startup_failure:?}");
+    };
+    assert!(
+        matches!(
+            *failure,
+            PlacedMeshControlError::ActiveGrant(ActiveGrantError::AlreadyPresent)
+        ),
+        "{failure:?}"
+    );
+    let claims = unreleased
+        .iter()
+        .map(|claim| claim.claim.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        claims,
+        [
+            host_claim(counter_scope()),
+            host_claim(actor_scope("Ledger"))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_closed_session_still_renews_releases_and_syncs_its_installed_grants() {
+    let authority = open_authority();
+    let identity = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard().with_binding(ledger_binding()),
+    );
+    start(&identity, &["Counter", "Ledger"])
+        .await
+        .expect("session bound");
+    let control = identity.control();
+    let counter = live_counter(&control);
+    let ledger = live_grant(&control, &actor_scope("Ledger")).expect("live ledger grant");
+    identity.end_placed_session(PlacedSessionEnd::Closed);
+    let term = LEASE_TERM
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .expect("positive term");
+    let renewed = control
+        .renew_local_grant(&counter_scope(), term)
+        .await
+        .expect("a closed session renews its installed grant");
+    assert_eq!(
+        renewed.expires_at(),
+        AuthorityTime(counter.expires_at().0.checked_add(1).expect("expiry fits"))
+    );
+    assert_eq!(
+        control
+            .release_local_grant(&counter_scope())
+            .await
+            .expect("a closed session releases its installed grant"),
+        epoch(1)
+    );
+    assert_eq!(
+        ownership(&authority, &counter_scope()).await,
+        Ownership::Vacant(epoch(1))
+    );
+    assert_eq!(
+        authority
+            .release(ledger.claim())
+            .await
+            .expect("the authority releases the ledger"),
+        epoch(1)
+    );
+    acquire_ledger_for_peer(&authority).await;
+    assert_eq!(
+        control
+            .sync_local_grant(&actor_scope("Ledger"))
+            .await
+            .expect("a closed session syncs its installed grant"),
+        ReconcileOutcome::Evicted(ledger)
+    );
+}
+
+#[tokio::test]
+async fn an_abandoned_session_has_no_local_grant_to_renew_release_or_sync() {
+    let authority = open_authority();
+    let identity = placed(
+        simulated(HOST_AID),
+        &authority,
+        PlacedMeshConfig::standard(),
+    );
+    start(&identity, &["Counter"]).await.expect("session bound");
+    identity.abandon_placed_session().await;
+    let control = identity.control();
+    let Err(PlacedMeshControlError::NoLocalGrant { scope: renewed }) = control
+        .renew_local_grant(&counter_scope(), NonZeroU64::MIN)
+        .await
+    else {
+        panic!("an abandoned session has no grant to renew");
+    };
+    assert_eq!(renewed, counter_scope());
+    let Err(PlacedMeshControlError::NoLocalGrant { scope: released }) =
+        control.release_local_grant(&counter_scope()).await
+    else {
+        panic!("an abandoned session has no grant to release");
+    };
+    assert_eq!(released, counter_scope());
+    assert_eq!(
+        control
+            .sync_local_grant(&counter_scope())
+            .await
+            .expect("synced"),
+        ReconcileOutcome::Unchanged
+    );
+    assert_eq!(live_grant(&control, &counter_scope()), None);
+}
+
+#[tokio::test]
+async fn dropping_the_identity_ends_its_session_closed() {
+    let authority = open_authority();
+    let identity = placed(simulated(HOST_AID), &authority, standby());
+    start(&identity, &["Counter"]).await.expect("session bound");
+    let control = identity.control();
+    drop(identity);
+    let acquired = acquire_counter(&control).await;
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacedMeshControlError::SessionEnded(
+                PlacedSessionEnd::Closed
+            ))
+        ),
+        "{acquired:?}"
+    );
+    assert_eq!(
+        ownership(&authority, &counter_scope()).await,
+        Ownership::Unassigned
+    );
+}
+
+#[tokio::test]
+async fn ending_a_wrapping_identity_ends_the_nested_session() {
+    let inner_authority = open_authority();
+    let inner = placed(simulated(HOST_AID), &inner_authority, standby());
+    let inner_control = inner.control();
+    let outer = placed(inner, &open_authority(), standby());
+    start(&outer, &["Counter"])
+        .await
+        .expect("both sessions bound");
+    outer.end_placed_session(PlacedSessionEnd::Closed);
+    let acquired = acquire_counter(&inner_control).await;
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacedMeshControlError::SessionEnded(
+                PlacedSessionEnd::Closed
+            ))
+        ),
+        "{acquired:?}"
+    );
+    assert_eq!(
+        ownership(&inner_authority, &counter_scope()).await,
+        Ownership::Unassigned
+    );
+}
+
+#[tokio::test]
+async fn abandoning_a_wrapping_identity_fences_the_nested_session_before_its_releases() {
+    let inner_authority = open_authority();
+    let inner = placed(simulated(HOST_AID), &inner_authority, standby());
+    let inner_control = inner.control();
+    let outer_authority = release_gated(ReleaseScript::Release);
+    let outer = PlacedMeshIdentity::new(
+        inner,
+        Arc::clone(&outer_authority),
+        PlacedMeshConfig::standard().with_binding(counter_binding()),
+    );
+    start(&outer, &["Counter"])
+        .await
+        .expect("both sessions bound");
+    let ((), acquired) = tokio::join!(
+        outer.abandon_placed_session(),
+        outer_authority
+            .release_gate()
+            .hold(acquire_counter(&inner_control)),
+    );
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacedMeshControlError::SessionEnded(
+                PlacedSessionEnd::Abandoned
+            ))
+        ),
+        "the nested session must be fenced before the outer release, got {acquired:?}"
+    );
+    assert_eq!(
+        ownership(&inner_authority, &counter_scope()).await,
+        Ownership::Unassigned
+    );
+}
+
+#[tokio::test]
+async fn a_session_ended_before_it_binds_is_refused() {
+    let authority = open_authority();
+    let identity = placed(simulated(HOST_AID), &authority, standby());
+    identity.end_placed_session(PlacedSessionEnd::Closed);
+    assert_eq!(
+        start(&identity, &["Counter"]).await,
+        Err(AuthorizationRefusal::Session)
+    );
+    assert_eq!(identity.control().local_holder(), None);
+}
+
+#[tokio::test]
+async fn the_first_end_wins() {
+    let authority = open_authority();
+    let identity = placed(simulated(HOST_AID), &authority, standby());
+    start(&identity, &["Counter"]).await.expect("session bound");
+    identity.abandon_placed_session().await;
+    identity.end_placed_session(PlacedSessionEnd::Closed);
+    let acquired = acquire_counter(&identity.control()).await;
+    assert!(
+        matches!(
+            acquired,
+            Err(PlacedMeshControlError::SessionEnded(
+                PlacedSessionEnd::Abandoned
+            ))
+        ),
+        "{acquired:?}"
     );
 }

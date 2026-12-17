@@ -15,8 +15,40 @@ use crate::ports::placement::{
     ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, FenceRefusal, GrantAcquisition,
     GrantAcquisitionMode, GrantRenewal, Holder, MembershipRefusal, OwnedCandidate,
     OwnedPlacementRefusal, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim, PlacementGrant,
-    PlacementPortError, PlacementRead, PlacementScope, ReconcileOutcome,
+    PlacementPortError, PlacementRead, PlacementScope, ReconcileOutcome, ReservedScopeSlot,
+    SlotPromotionError,
 };
+
+/// How a placed session ended. Once ended, a session never acquires a grant again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PlacedSessionEnd {
+    /// Mesh startup failed, in its own `AcquireOnStart` acquisition or in a later stage. No
+    /// grant is acquired again; the abandon path then releases installed grants, and a start
+    /// cancelled before that leaves them held until `release_local_grant` or expiry.
+    #[error("the session was abandoned after mesh startup failed")]
+    Abandoned,
+    /// The mesh closed; installed grants stay held until released or expired.
+    #[error("the session's mesh closed")]
+    Closed,
+}
+
+/// Lifecycle of one placed state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionLifecycle {
+    Active,
+    Ended(PlacedSessionEnd),
+}
+
+/// Why [`PlacedState::acquire_scope`] did not install a freshly acquired grant.
+enum PromotionRefusal {
+    /// The session ended during the acquisition. The reservation is handed back so the
+    /// `Acquiring` slot stays held until the rollback release completes.
+    Ended {
+        end: PlacedSessionEnd,
+        reservation: Box<ReservedScopeSlot>,
+    },
+    Table(SlotPromotionError),
+}
 
 /// A placement claim the authority did not release because it was unreachable or its outcome is
 /// uncertain; retry [`PlacementAuthorityPort::release`] with `claim` so its lease is not stranded
@@ -47,8 +79,8 @@ pub enum PlacedMeshControlError<Cause: Error + Send + Sync + 'static> {
     Port(#[source] PlacementPortError<Cause>),
     #[error("local admission closed but the placement authority did not release the grant")]
     Release(#[source] Box<UnreleasedClaim<Cause>>),
-    #[error("a later mesh startup stage failed after placement grants were acquired")]
-    StartupAbandoned,
+    #[error("placed mesh session has ended: {0}")]
+    SessionEnded(PlacedSessionEnd),
     #[error(
         "rolling back a failed placement acquisition left {} claim(s) unreleased",
         .unreleased.len()
@@ -75,6 +107,9 @@ pub(super) struct PlacedState<Authority: PlacementAuthorityPort> {
     pub(super) views: PlacementViewCache,
     active_grants: ActiveGrantConfig,
     startup_failure: Mutex<Option<PlacedMeshControlError<Authority::Error>>>,
+    /// Lives on the state, not inside the session, so an end that runs before `bind` is never
+    /// lost.
+    lifecycle: Mutex<SessionLifecycle>,
 }
 
 impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
@@ -91,6 +126,44 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
             views,
             active_grants,
             startup_failure: Mutex::new(None),
+            lifecycle: Mutex::new(SessionLifecycle::Active),
+        }
+    }
+
+    /// End the session; the first end wins. Takes only `lifecycle`, never the table lock.
+    pub(super) fn end(&self, end: PlacedSessionEnd) {
+        let mut lifecycle = self.lifecycle.lock();
+        if *lifecycle == SessionLifecycle::Active {
+            *lifecycle = SessionLifecycle::Ended(end);
+        }
+    }
+
+    fn check_active<Cause: Error + Send + Sync + 'static>(
+        &self,
+    ) -> Result<(), PlacedMeshControlError<Cause>> {
+        let lifecycle = *self.lifecycle.lock();
+        match lifecycle {
+            SessionLifecycle::Active => Ok(()),
+            SessionLifecycle::Ended(end) => Err(PlacedMeshControlError::SessionEnded(end)),
+        }
+    }
+
+    /// Promote `reservation` only while the session is active, holding `lifecycle` across the
+    /// synchronous promotion so it is ordered strictly before or after any end.
+    fn promote_if_active(
+        &self,
+        reservation: ReservedScopeSlot,
+        grant: PlacementGrant,
+    ) -> Result<(), PromotionRefusal> {
+        let lifecycle = self.lifecycle.lock();
+        match *lifecycle {
+            SessionLifecycle::Active => reservation
+                .promote_live(grant)
+                .map_err(PromotionRefusal::Table),
+            SessionLifecycle::Ended(end) => Err(PromotionRefusal::Ended {
+                end,
+                reservation: Box::new(reservation),
+            }),
         }
     }
 
@@ -118,19 +191,26 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
         })
     }
 
-    /// Bind the session to `holder` once; a different later holder is refused.
+    /// Bind the session to `holder` once; a different later holder, or any holder once the
+    /// session has ended, is refused.
     pub(super) fn bind(
         &self,
         holder: &Holder,
         declared: &[AdvertisedProtocol],
     ) -> Result<&PlacedSession, AuthorizationRefusal> {
-        let session = self.session.get_or_init(|| PlacedSession {
-            table: ActiveGrantTable::new(holder.clone(), self.active_grants),
-            candidate_protocols: declared
-                .iter()
-                .map(|entry| entry.protocol.clone())
-                .collect(),
-        });
+        // Held across initialization so an end between the check and the bind cannot be lost.
+        let lifecycle = self.lifecycle.lock();
+        let session = match *lifecycle {
+            SessionLifecycle::Active => self.session.get_or_init(|| PlacedSession {
+                table: ActiveGrantTable::new(holder.clone(), self.active_grants),
+                candidate_protocols: declared
+                    .iter()
+                    .map(|entry| entry.protocol.clone())
+                    .collect(),
+            }),
+            SessionLifecycle::Ended(_) => return Err(AuthorizationRefusal::Session),
+        };
+        drop(lifecycle);
         if session.table.local_holder() == *holder {
             Ok(session)
         } else {
@@ -144,14 +224,16 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
         self.session.get().ok_or(PlacedMeshControlError::NotStarted)
     }
 
-    /// Reserve the binding's scope, acquire it, and promote the grant live. When promotion
-    /// fails, release the lease only if it is this holder's claim on this binding's scope.
+    /// Reserve the binding's scope, acquire it, and promote the grant live while the session is
+    /// active. When promotion fails, release the lease only if it is this holder's claim on this
+    /// binding's scope.
     async fn acquire_scope(
         &self,
         session: &PlacedSession,
         binding: &PlacedProtocolBinding,
         mode: GrantAcquisitionMode,
     ) -> Result<PlacementGrant, PlacedMeshControlError<Authority::Error>> {
+        self.check_active()?;
         let table = &session.table;
         let reservation = table
             .reserve_scope(binding.scope.clone())
@@ -172,23 +254,36 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
             })
             .await
             .map_err(PlacedMeshControlError::Port)?;
-        let Err(promotion) = reservation.promote_live(grant.clone()) else {
+        let Err(refusal) = self.promote_if_active(reservation, grant.clone()) else {
             return Ok(grant);
         };
         let claim = grant.into_claim();
-        let unreleased = if claim.holder == table.local_holder() && claim.scope == binding.scope {
-            self.release_claim(claim).await
+        // The same order `promote_live` checks, so an ended session still reports a grant the
+        // authority issued for another scope or holder instead of erasing it.
+        let mismatch = if claim.scope != binding.scope {
+            Some(ActiveGrantError::WrongScope)
+        } else if claim.holder != table.local_holder() {
+            Some(ActiveGrantError::WrongHolder)
         } else {
             None
         };
-        let failure = PlacedMeshControlError::ActiveGrant(promotion.release_reservation());
-        Err(match unreleased {
-            Some(unreleased) => PlacedMeshControlError::RollbackIncomplete {
-                failure: Box::new(failure),
-                unreleased: vec![unreleased],
-            },
-            None => failure,
-        })
+        let unreleased = match mismatch {
+            None => self.release_claim(claim).await,
+            Some(_) => None,
+        };
+        let failure = match refusal {
+            PromotionRefusal::Ended { end, reservation } => {
+                drop(reservation);
+                mismatch.map_or(
+                    PlacedMeshControlError::SessionEnded(end),
+                    PlacedMeshControlError::ActiveGrant,
+                )
+            }
+            PromotionRefusal::Table(promotion) => {
+                PlacedMeshControlError::ActiveGrant(promotion.release_reservation())
+            }
+        };
+        Err(fold_unreleased(failure, unreleased.into_iter().collect()))
     }
 
     /// Release `claim` at the authority, returning it when the authority did not and the claim
@@ -214,13 +309,37 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
         refusal
     }
 
-    /// Acquire every declared bound protocol, rolling back earlier grants when one fails and
+    /// Acquire every declared bound protocol. When one fails, end the session `Abandoned`, roll
+    /// back earlier grants, then release any grant a concurrent control promoted before the end,
     /// retaining the typed failure for [`PlacedMeshControl::take_startup_failure`].
     pub(super) async fn acquire_on_start(
         &self,
         session: &PlacedSession,
         protocols: &[AdvertisedProtocol],
     ) -> Result<(), AuthorizationRefusal> {
+        let mut acquired = Vec::with_capacity(protocols.len());
+        let Err(error) = self
+            .acquire_declared(session, protocols, &mut acquired)
+            .await
+        else {
+            return Ok(());
+        };
+        self.end(PlacedSessionEnd::Abandoned);
+        // Strictly after the rollback, which removes each acquired grant before releasing it,
+        // so the sweep never releases a claim twice.
+        let failure = self.roll_back(&session.table, acquired, error).await;
+        let swept = self.release_bound_grants(session).await;
+        Err(self.refuse_startup(fold_unreleased(failure, swept)))
+    }
+
+    /// Map every declared protocol to its binding, then acquire each in order, pushing every
+    /// installed grant onto `acquired` for the caller's rollback.
+    async fn acquire_declared(
+        &self,
+        session: &PlacedSession,
+        protocols: &[AdvertisedProtocol],
+        acquired: &mut Vec<PlacementGrant>,
+    ) -> Result<(), PlacedMeshControlError<Authority::Error>> {
         let bindings = protocols
             .iter()
             .map(|declared| {
@@ -230,32 +349,42 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
                     }
                 })
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|failure| self.refuse_startup(failure))?;
-        let mut acquired: Vec<PlacementGrant> = Vec::with_capacity(bindings.len());
+            .collect::<Result<Vec<_>, _>>()?;
         for binding in bindings {
-            match self
-                .acquire_scope(session, binding, binding.acquisition_mode.clone())
-                .await
-            {
-                Ok(grant) => acquired.push(grant),
-                Err(error) => {
-                    let failure = self.roll_back(&session.table, acquired, error).await;
-                    return Err(self.refuse_startup(failure));
-                }
-            }
+            acquired.push(
+                self.acquire_scope(session, binding, binding.acquisition_mode.clone())
+                    .await?,
+            );
         }
         Ok(())
     }
 
-    /// Abandon a session whose later mesh startup stage failed: close local admission for every
-    /// bound scope's live grant before the first release, then release each at the authority,
-    /// retaining any claim the authority did not release for
+    /// Abandon a session whose later mesh startup stage failed: end it first so no acquisition
+    /// promotes after the scan, then close local admission for every bound scope's live grant
+    /// and release each at the authority, retaining any claim the authority did not release for
     /// [`PlacedMeshControl::take_startup_failure`].
     pub(super) async fn abandon_session(&self) {
+        self.end(PlacedSessionEnd::Abandoned);
         let Some(session) = self.session.get() else {
             return;
         };
+        let unreleased = self.release_bound_grants(session).await;
+        if !unreleased.is_empty() {
+            *self.startup_failure.lock() = Some(PlacedMeshControlError::RollbackIncomplete {
+                failure: Box::new(PlacedMeshControlError::SessionEnded(
+                    PlacedSessionEnd::Abandoned,
+                )),
+                unreleased,
+            });
+        }
+    }
+
+    /// Close local admission for every bound scope's live grant before the first release, then
+    /// release each at the authority, returning every claim the authority did not release.
+    async fn release_bound_grants(
+        &self,
+        session: &PlacedSession,
+    ) -> Vec<UnreleasedClaim<Authority::Error>> {
         let removed = self
             .bindings
             .values()
@@ -275,12 +404,7 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
                 unreleased.push(claim);
             }
         }
-        if !unreleased.is_empty() {
-            *self.startup_failure.lock() = Some(PlacedMeshControlError::RollbackIncomplete {
-                failure: Box::new(PlacedMeshControlError::StartupAbandoned),
-                unreleased,
-            });
-        }
+        unreleased
     }
 
     /// Close local admission for each earlier grant, newest first, then release it at the
@@ -298,25 +422,34 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
                 unreleased.push(claim);
             }
         }
-        if unreleased.is_empty() {
-            return error;
-        }
-        match error {
+        fold_unreleased(error, unreleased)
+    }
+}
+
+/// Fold `unreleased` into `failure`, keeping the original cause primary: appended to an
+/// existing [`PlacedMeshControlError::RollbackIncomplete`], or wrapping any other failure.
+fn fold_unreleased<Cause: Error + Send + Sync + 'static>(
+    failure: PlacedMeshControlError<Cause>,
+    mut unreleased: Vec<UnreleasedClaim<Cause>>,
+) -> PlacedMeshControlError<Cause> {
+    if unreleased.is_empty() {
+        return failure;
+    }
+    match failure {
+        PlacedMeshControlError::RollbackIncomplete {
+            failure,
+            unreleased: mut earlier,
+        } => {
+            earlier.append(&mut unreleased);
             PlacedMeshControlError::RollbackIncomplete {
                 failure,
-                unreleased: mut earlier,
-            } => {
-                earlier.append(&mut unreleased);
-                PlacedMeshControlError::RollbackIncomplete {
-                    failure,
-                    unreleased: earlier,
-                }
+                unreleased: earlier,
             }
-            failure => PlacedMeshControlError::RollbackIncomplete {
-                failure: Box::new(failure),
-                unreleased,
-            },
         }
+        failure => PlacedMeshControlError::RollbackIncomplete {
+            failure: Box::new(failure),
+            unreleased,
+        },
     }
 }
 
@@ -334,7 +467,7 @@ pub(super) fn startup_refusal<Cause: Error + Send + Sync + 'static>(
         }
         PlacedMeshControlError::RollbackIncomplete { failure, .. } => startup_refusal(failure),
         PlacedMeshControlError::NotStarted
-        | PlacedMeshControlError::StartupAbandoned
+        | PlacedMeshControlError::SessionEnded(_)
         | PlacedMeshControlError::UnmappedProtocol { .. }
         | PlacedMeshControlError::NoLocalGrant { .. }
         | PlacedMeshControlError::ActiveGrant(_) => AuthorizationRefusal::Hosting,
@@ -375,6 +508,12 @@ const fn fence_refusal(fence: FenceRefusal) -> AuthorizationRefusal {
 /// Nothing reconciles automatically: a host superseded at the authority keeps admitting under
 /// its installed grant until [`Self::sync_local_grant`] observes the supersession or the
 /// grant's lease expires on the authority clock.
+///
+/// Once a bound session ends (`PlacedSessionEnd`: a failed startup or a closed mesh),
+/// [`Self::acquire_local_grant`] returns [`PlacedMeshControlError::SessionEnded`]; a startup
+/// that failed before binding leaves it [`PlacedMeshControlError::NotStarted`]. A closed
+/// session's installed grants stay held, renewable, and syncable until
+/// [`Self::release_local_grant`] or expiry.
 pub struct PlacedMeshControl<Authority: PlacementAuthorityPort> {
     state: Arc<PlacedState<Authority>>,
 }
@@ -413,9 +552,10 @@ impl<Authority: PlacementAuthorityPort> PlacedMeshControl<Authority> {
     /// Take the typed failure behind the last refused `AcquireOnStart` startup, including any
     /// claim its rollback could not release. A startup refused by a later mesh stage after
     /// acquisition releases its grants and retains only unreleased claims, under
-    /// [`PlacedMeshControlError::StartupAbandoned`]. The startup hook can report only an
-    /// `AuthorizationRefusal`, so an `Uncertain` acquire is distinguishable only here; the
-    /// error is moved out because its authority cause need not be `Clone`.
+    /// [`PlacedMeshControlError::SessionEnded`] with `PlacedSessionEnd::Abandoned`. The
+    /// startup hook can report only an `AuthorizationRefusal`, so an `Uncertain` acquire is
+    /// distinguishable only here; the error is moved out because its authority cause need not
+    /// be `Clone`.
     #[must_use]
     pub fn take_startup_failure(&self) -> Option<PlacedMeshControlError<Authority::Error>> {
         self.state.startup_failure.lock().take()
@@ -460,8 +600,8 @@ impl<Authority: PlacementAuthorityPort> PlacedMeshControl<Authority> {
     /// protocols this node declared at startup.
     ///
     /// # Errors
-    /// Returns [`PlacedMeshControlError`] for an unstarted session, an unmapped protocol, an
-    /// active table refusal, or the authority port's error.
+    /// Returns [`PlacedMeshControlError`] for an unstarted or ended session, an unmapped
+    /// protocol, an active table refusal, or the authority port's error.
     pub async fn acquire_local_grant(
         &self,
         protocol: &ProtocolName,

@@ -6,7 +6,7 @@ use std::sync::PoisonError;
 use super::super::mesh::{Mesh, MeshIdentity, MeshStartupError};
 use super::super::outbox::{OUTBOX_WIRE_SCHEMA_VERSION, OutboxExposures};
 use super::super::peer_discovery::{DiscoveryPublication, DiscoveryWithdrawnError};
-use super::{DeclaredDiscovery, DiscoveryPublishPhase};
+use super::{DeclaredDiscovery, DiscoveryPublishPhase, PlacedSessionEnd};
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementVersion, AuthorizationRefusal, DiscoveryEpoch,
     ForwardingSupport,
@@ -53,6 +53,11 @@ impl<Id: MeshIdentity> Mesh<Id> {
     /// startup stage failed.
     pub(crate) async fn abandon_placed_session(&self) {
         self.identity_ref().abandon_placed_session().await;
+    }
+
+    /// Fence placement acquisitions before a route drain starts (sync; idempotent).
+    pub(crate) fn end_placed_session(&self, end: PlacedSessionEnd) {
+        self.identity_ref().end_placed_session(end);
     }
 
     /// Remember the unfiltered declared discovery and return the protocols advertisable at startup.

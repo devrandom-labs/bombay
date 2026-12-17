@@ -43,7 +43,7 @@ use super::outbox::OutboxExposures;
 use super::peer_discovery::{
     DEFAULT_DISCOVERY_TTL_MILLIS, DiscoveryPublication, PeerSubscriptions,
 };
-use super::placement::{DeclaredDiscovery, DiscoveryPublishPhase};
+use super::placement::{DeclaredDiscovery, DiscoveryPublishPhase, PlacedSessionEnd};
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::query_execution::RemoteCaller;
 use super::query_execution::WrongHostRechecks;
@@ -369,7 +369,9 @@ pub trait MeshIdentity: Send + Sync + 'static {
     }
 
     /// Bind this node's placement session once the mesh knows its real [`RuntimeSessionId`],
-    /// before discovery is prepared. Default is a no-op for non-placed identities.
+    /// before discovery is prepared. Call once per identity: repeating an `AcquireOnStart`
+    /// preparation fails and abandons the bound session, while a repeat for another runtime is
+    /// refused and leaves it intact. Default is a no-op for non-placed identities.
     fn prepare_placed_session<'a>(
         &'a self,
         _runtime: &'a RuntimeSessionId,
@@ -384,6 +386,13 @@ pub trait MeshIdentity: Send + Sync + 'static {
     fn abandon_placed_session(&self) -> impl Future<Output = ()> + Send + '_ {
         core::future::ready(())
     }
+
+    /// End the placement session bound by [`Self::prepare_placed_session`]: no later
+    /// acquisition may install a grant for this runtime. Sync and idempotent; the first end
+    /// wins. Installed grants are untouched ([`Self::abandon_placed_session`] releases them).
+    /// An identity wrapping another must forward it. Default is a no-op for non-placed
+    /// identities.
+    fn end_placed_session(&self, _end: PlacedSessionEnd) {}
 
     /// Narrow the declared exposed protocols to those this node may advertise now.
     /// Default retains every declared protocol.
@@ -842,6 +851,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
     /// Withdraw discovery (idempotently), drain all exposed outbox routes, close all peer
     /// subscriptions and topic handles, and close the session.
     pub(crate) async fn close(&self) -> Result<(), MeshCloseError> {
+        self.end_placed_session(PlacedSessionEnd::Closed);
         let mut failure = None;
         {
             let guard = self.discovery_update_ref().lock().await;
