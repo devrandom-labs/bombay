@@ -5,7 +5,6 @@ use std::env;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +149,23 @@ fn parse_u64_seed(trimmed: &str) -> Result<u64, ArtifactError> {
     })
 }
 
+/// Encode `replay` to pretty JSON bytes.
+pub(super) fn encode_replay(replay: &CampaignReplay) -> Result<Vec<u8>, ArtifactError> {
+    Ok(serde_json::to_vec_pretty(replay)?)
+}
+
+/// Decode and version-check a [`CampaignReplay`] from JSON bytes.
+pub(super) fn decode_replay(bytes: &[u8]) -> Result<CampaignReplay, ArtifactError> {
+    let replay: CampaignReplay = serde_json::from_slice(bytes)?;
+    if replay.version != REPLAY_VERSION {
+        return Err(ArtifactError::Version {
+            found: replay.version,
+            expected: REPLAY_VERSION,
+        });
+    }
+    Ok(replay)
+}
+
 /// Persist `replay` under `dir` as `<case-slug>-<seed-hex>.json`.
 pub(super) fn write_replay(dir: &Path, replay: &CampaignReplay) -> Result<PathBuf, ArtifactError> {
     fs::create_dir_all(dir).map_err(|source| ArtifactError::Io {
@@ -161,7 +177,7 @@ pub(super) fn write_replay(dir: &Path, replay: &CampaignReplay) -> Result<PathBu
         replay.seed.case.slug(),
         replay.seed.value
     ));
-    let bytes = serde_json::to_vec_pretty(replay)?;
+    let bytes = encode_replay(replay)?;
     fs::write(&path, bytes).map_err(|source| ArtifactError::Io {
         path: path.clone(),
         source,
@@ -175,44 +191,7 @@ pub(super) fn read_replay(path: &Path) -> Result<CampaignReplay, ArtifactError> 
         path: path.to_path_buf(),
         source,
     })?;
-    let replay: CampaignReplay = serde_json::from_slice(&bytes)?;
-    if replay.version != REPLAY_VERSION {
-        return Err(ArtifactError::Version {
-            found: replay.version,
-            expected: REPLAY_VERSION,
-        });
-    }
-    Ok(replay)
-}
-
-static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-// shortcut: tempfile is gated on feature = "durable" in bombay-durable-drivers (matching
-// cluster_sim/witness.rs::ScratchDir); replace with tempfile::tempdir if tempfile becomes a
-// direct non-durable dev-dependency in a Shared step.
-pub(super) struct ScopedTempDir {
-    path: PathBuf,
-}
-
-impl ScopedTempDir {
-    #[must_use]
-    pub(super) fn create(prefix: &str) -> Self {
-        let serial = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("bombay-{prefix}-{}-{serial}", std::process::id()));
-        fs::create_dir_all(&path).expect("create scoped temp dir");
-        Self { path }
-    }
-
-    #[must_use]
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedTempDir {
-    fn drop(&mut self) {
-        let _ignored = fs::remove_dir_all(&self.path);
-    }
+    decode_replay(&bytes)
 }
 
 #[cfg(test)]
@@ -329,9 +308,8 @@ mod tests {
                 },
             },
         };
-        let dir = ScopedTempDir::create("campaign-version-check");
-        let written = write_replay(dir.path(), &replay).expect("write versioned replay");
-        let err = read_replay(&written).expect_err("wrong version must fail");
+        let bytes = encode_replay(&replay).expect("encode versioned replay");
+        let err = decode_replay(&bytes).expect_err("wrong version must fail");
         assert!(matches!(
             err,
             ArtifactError::Version {
@@ -339,5 +317,53 @@ mod tests {
                 expected: 1
             }
         ));
+    }
+
+    #[cfg(feature = "durable")]
+    #[test]
+    fn write_and_read_replay_roundtrip_on_disk() {
+        let seed = CampaignSeed {
+            value: 8,
+            case: CampaignCase::InvalidIdentityAndAbsentActorFlood,
+        };
+        let plan = FaultPlan::new(vec![PlacedFault {
+            at: HEAL_ALL_STEP,
+            fault: Fault::HealAll,
+        }])
+        .expect("valid plan");
+        let replay = CampaignReplay {
+            version: REPLAY_VERSION,
+            seed,
+            expected_substrate: ExpectedSubstrate::Sim,
+            plan,
+            violation: LawViolation {
+                law: CampaignLaw::FaultsExercised,
+                seed,
+                detail: String::from("disk roundtrip"),
+            },
+            transcript: CampaignTranscript {
+                seed,
+                substrate: Substrate::DeterministicSim,
+                attempts: Vec::new(),
+                timeline: Vec::new(),
+                refusals: Vec::new(),
+                durable_after_recovery: Vec::new(),
+                wakes: Vec::new(),
+                exercised_plan: Vec::new(),
+                sim_only_skipped: Vec::new(),
+                recovery_probe: Attempt {
+                    call: CallId(1),
+                    target: Peer::Host,
+                    expected_epoch: ExpectedEpochSpec::Any,
+                    method: CampaignMethod::Increment(1),
+                    origin: AttemptOrigin::Authorized,
+                    outcome: CallerOutcome::Completed(1),
+                },
+            },
+        };
+        let dir = bombay_durable_drivers::tempdir().expect("create tempdir");
+        let written = write_replay(dir.path(), &replay).expect("write replay");
+        let loaded = read_replay(&written).expect("read replay");
+        assert_eq!(loaded, replay);
     }
 }

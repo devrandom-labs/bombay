@@ -587,7 +587,7 @@ enum ModelLink {
 /// transitions at least one real link and every packet fault executes on a connected path.
 struct LinkStateModel {
     peers: &'static [Peer],
-    links: BTreeMap<(Peer, Peer), ModelLink>,
+    links: BTreeMap<DirectedLink, ModelLink>,
 }
 
 impl LinkStateModel {
@@ -595,8 +595,8 @@ impl LinkStateModel {
         let mut links = BTreeMap::new();
         for &from in peers {
             for &to in peers {
-                if from != to {
-                    links.insert((from, to), ModelLink::Connected);
+                if let Ok(link) = DirectedLink::new(from, to) {
+                    links.insert(link, ModelLink::Connected);
                 }
             }
         }
@@ -604,7 +604,10 @@ impl LinkStateModel {
     }
 
     fn is_connected(&self, from: Peer, to: Peer) -> bool {
-        self.links.get(&(from, to)) == Some(&ModelLink::Connected)
+        DirectedLink::new(from, to)
+            .ok()
+            .and_then(|link| self.links.get(&link))
+            == Some(&ModelLink::Connected)
     }
 
     fn any_partitioned(&self) -> bool {
@@ -641,27 +644,34 @@ impl LinkStateModel {
         self.links
             .iter()
             .filter(|&(_, &state)| state == ModelLink::Connected)
-            .map(|(&(from, to), _)| DirectedLink::new(from, to).expect("distinct peers"))
+            .map(|(&link, _)| link)
             .collect()
     }
 
     fn apply_partition(&mut self, pair: DistinctPair) {
-        self.links
-            .insert((pair.left(), pair.right()), ModelLink::Partitioned);
-        self.links
-            .insert((pair.right(), pair.left()), ModelLink::Partitioned);
+        self.links.insert(
+            DirectedLink::new(pair.left(), pair.right()).expect("distinct peers"),
+            ModelLink::Partitioned,
+        );
+        self.links.insert(
+            DirectedLink::new(pair.right(), pair.left()).expect("distinct peers"),
+            ModelLink::Partitioned,
+        );
     }
 
     fn apply_cut(&mut self, link: DirectedLink) {
-        self.links
-            .insert((link.from(), link.to()), ModelLink::Partitioned);
+        self.links.insert(link, ModelLink::Partitioned);
     }
 
     fn apply_heal(&mut self, pair: DistinctPair) {
-        self.links
-            .insert((pair.left(), pair.right()), ModelLink::Connected);
-        self.links
-            .insert((pair.right(), pair.left()), ModelLink::Connected);
+        self.links.insert(
+            DirectedLink::new(pair.left(), pair.right()).expect("distinct peers"),
+            ModelLink::Connected,
+        );
+        self.links.insert(
+            DirectedLink::new(pair.right(), pair.left()).expect("distinct peers"),
+            ModelLink::Connected,
+        );
     }
 }
 
@@ -778,8 +788,23 @@ impl PlanBuilder {
     }
 
     fn emit_extra_perturbation(&mut self) {
-        let at = self.next_step(1);
-        let mut pool = vec![FaultKind::Restart, FaultKind::Delay, FaultKind::Duplicate];
+        let mut pool = vec![FaultKind::Delay, FaultKind::Duplicate];
+        if !matches!(
+            self.case,
+            CampaignCase::CommitThenCrashDuringRelocation
+                | CampaignCase::PartitionSplitBrainAttempt
+        ) {
+            pool.push(FaultKind::Restart);
+        }
+        if matches!(
+            self.case,
+            CampaignCase::CommitThenCrashDuringRelocation
+                | CampaignCase::PartitionSplitBrainAttempt
+                | CampaignCase::ShutdownDuringPendingRemoteAndDurable
+                | CampaignCase::CrashBetweenCommitAndRelay
+        ) {
+            pool.push(FaultKind::ReceiptLoss);
+        }
         if !self.model.connected_pairs().is_empty() {
             pool.push(FaultKind::Partition);
         }
@@ -790,15 +815,15 @@ impl PlanBuilder {
             pool.push(FaultKind::Heal);
         }
         let kind = pool[pick_index(&mut self.rng, pool.len())];
-        // Skip extra packet fault if healing would leave zero headroom for trailing HealAll.
-        if matches!(kind, FaultKind::Delay | FaultKind::Duplicate)
-            && (!self.model.is_connected(Peer::Caller, Peer::Host)
-                || !self.model.is_connected(Peer::Host, Peer::Caller))
-            && self.staged.len() + 2 >= FAULT_LIMIT
-        {
+        // Reserve room for auto-Heal + packet fault + final Cut + trailing HealAll.
+        let needs_caller_host_heal = matches!(
+            kind,
+            FaultKind::Delay | FaultKind::Duplicate | FaultKind::ReceiptLoss
+        ) && (!self.model.is_connected(Peer::Caller, Peer::Host)
+            || !self.model.is_connected(Peer::Host, Peer::Caller));
+        if needs_caller_host_heal && self.staged.len() + 3 >= FAULT_LIMIT {
             return;
         }
-        let _ = at;
         self.emit_kind(kind, 1);
     }
 
@@ -1062,6 +1087,27 @@ mod tests {
         let serialized = serde_json::to_string(&plan).expect("serialize plan");
         let decoded: FaultPlan = serde_json::from_str(&serialized).expect("decode plan");
         assert_eq!(decoded, plan);
+
+        // Replay LinkStateModel over the generated plan to prove HealAll always heals >= 1 link.
+        let mut model = LinkStateModel::connected(active_peers(seed.case));
+        for placed in plan.faults() {
+            match placed.fault {
+                Fault::Partition(pair) => model.apply_partition(pair),
+                Fault::Cut(link) => model.apply_cut(link),
+                Fault::Heal(pair) => model.apply_heal(pair),
+                Fault::HealAll => {
+                    assert!(
+                        model.any_partitioned(),
+                        "HealAll must heal at least one partitioned link for {seed:?}"
+                    );
+                }
+                Fault::Restart(_)
+                | Fault::SimultaneousRestart(_)
+                | Fault::DelayNext { .. }
+                | Fault::DuplicateNext
+                | Fault::LoseNextReceipt(_) => {}
+            }
+        }
         serialized
     }
 

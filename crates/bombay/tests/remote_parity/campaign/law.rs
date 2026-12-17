@@ -779,7 +779,7 @@ fn check_live_router_evidence(
     seed: CampaignSeed,
     expected_orchestrator_pid: u32,
     iso: &OsIsolation,
-    prev_router_pid: &mut Option<u32>,
+    seen_router_pids: &mut BTreeSet<u32>,
     planned: Fault,
     router_pid: u32,
     policy: &RouterPolicy,
@@ -799,14 +799,13 @@ fn check_live_router_evidence(
             format!("router PID {router_pid} collides with a peer PID"),
         ));
     }
-    if *prev_router_pid == Some(router_pid) {
+    if !seen_router_pids.insert(router_pid) {
         return Err(violate(
             seed,
             law,
-            format!("router PID {router_pid} did not change across respawn for {planned:?}"),
+            format!("router PID {router_pid} was reused across respawn for {planned:?}"),
         ));
     }
-    *prev_router_pid = Some(router_pid);
 
     match planned {
         Fault::Cut(_) => match count_acl_directions(policy) {
@@ -868,7 +867,7 @@ fn check_live_evidence(
     seed: CampaignSeed,
     expected_orchestrator_pid: u32,
     iso: &OsIsolation,
-    prev_router_pid: &mut Option<u32>,
+    seen_router_pids: &mut BTreeSet<u32>,
     planned: Fault,
     evidence: &FaultEvidence,
 ) -> Result<(), LawViolation> {
@@ -881,7 +880,7 @@ fn check_live_evidence(
             seed,
             expected_orchestrator_pid,
             iso,
-            prev_router_pid,
+            seen_router_pids,
             planned,
             *router_pid,
             policy,
@@ -1002,7 +1001,7 @@ fn check_faults_exercised(
 
     let mut exercised_kinds = BTreeSet::new();
     let mut last_restart_gen = BTreeMap::new();
-    let mut prev_router_pid = None;
+    let mut seen_router_pids = BTreeSet::new();
     for (exercised, expected_fault) in transcript.exercised_plan.iter().zip(&expected_faults) {
         if exercised.planned != *expected_fault {
             return Err(violate(
@@ -1033,7 +1032,7 @@ fn check_faults_exercised(
                     seed,
                     orchestrator_pid,
                     iso,
-                    &mut prev_router_pid,
+                    &mut seen_router_pids,
                     exercised.planned.fault,
                     &exercised.evidence,
                 )?;
@@ -2845,5 +2844,254 @@ mod tests {
         for (refusal, expected) in grant_refusals {
             assert_eq!(HostRefusal::from(&refusal), expected);
         }
+    }
+
+    #[test]
+    fn substrate_and_generation_guards_reject_inverted_defects() {
+        let plan = minimal_c10_plan();
+        // Live transcript rejected when Sim is expected.
+        let live_tx = valid_c10_live_transcript(&plan);
+        assert_eq!(
+            judge(&plan, ExpectedSubstrate::Sim, &live_tx)
+                .expect_err("must reject Live transcript under Sim")
+                .law,
+            CampaignLaw::SubstrateGenuine
+        );
+
+        // Generation 0 rejected.
+        let mut zero_gen = valid_c10_live_transcript(&plan);
+        let Substrate::SeparateOsBinaries(iso) = &mut zero_gen.substrate else {
+            panic!("expected live substrate");
+        };
+        iso.generations[0].generation = 0;
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &zero_gen)
+                .expect_err("must reject generation 0")
+                .law,
+            CampaignLaw::SubstrateGenuine
+        );
+
+        // First generation != 1 rejected.
+        let mut starts_at_two = valid_c10_live_transcript(&plan);
+        let Substrate::SeparateOsBinaries(iso2) = &mut starts_at_two.substrate else {
+            panic!("expected live substrate");
+        };
+        iso2.generations[0].generation = 2;
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &starts_at_two)
+                .expect_err("must reject first generation != 1")
+                .law,
+            CampaignLaw::SubstrateGenuine
+        );
+    }
+
+    #[test]
+    fn fault_evidence_guards_reject_zero_counts_inactive_peers_and_router_collisions() {
+        let p01 = minimal_c01_plan();
+        let mut zero_links = valid_c01_sim_transcript(&p01);
+        zero_links.exercised_plan[0].evidence = FaultEvidence::SimLinkToggled { links: 0 };
+        assert_eq!(
+            judge(&p01, ExpectedSubstrate::Sim, &zero_links)
+                .expect_err("must reject links: 0")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        let mut zero_packets = valid_c01_sim_transcript(&p01);
+        zero_packets.exercised_plan[4].evidence = FaultEvidence::SimPacketFault { packets: 0 };
+        assert_eq!(
+            judge(&p01, ExpectedSubstrate::Sim, &zero_packets)
+                .expect_err("must reject packets: 0")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        // Inactive peer in plan rejected for C-10.
+        let bad_peer_pair = DistinctPair::new(Peer::Standby, Peer::Authority).expect("distinct");
+        let inactive_plan = FaultPlan::new(vec![
+            PlacedFault {
+                at: SkeletonStep(0),
+                fault: Fault::Partition(bad_peer_pair),
+            },
+            PlacedFault {
+                at: HEAL_ALL_STEP,
+                fault: Fault::HealAll,
+            },
+        ])
+        .expect("valid plan");
+        let mut inactive_tx = valid_c10_live_transcript(&minimal_c10_plan());
+        inactive_tx.sim_only_skipped.clear();
+        inactive_tx.exercised_plan = live_c10_evidence(
+            inactive_plan.faults(),
+            PeerGeneration {
+                peer: Peer::Host,
+                generation: 2,
+                pid: 43_003,
+            },
+        );
+        assert_eq!(
+            judge(&inactive_plan, EXPECTED_LIVE, &inactive_tx)
+                .expect_err("must reject inactive peer in fault plan")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        // Router PID colliding with a peer PID rejected.
+        let p10 = minimal_c10_plan();
+        let mut router_collides = valid_c10_live_transcript(&p10);
+        if let FaultEvidence::RouterRespawned { router_pid, .. } =
+            &mut router_collides.exercised_plan[0].evidence
+        {
+            *router_pid = 43_001;
+        }
+        assert_eq!(
+            judge(&p10, EXPECTED_LIVE, &router_collides)
+                .expect_err("must reject router PID colliding with peer PID")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        // Pairwise Partition on 4-peer C-01 with RouterPolicy::Open rejected.
+        let mut live_c01 = valid_c01_sim_transcript(&p01);
+        let projected_plan = for_live(&p01);
+        let gens = vec![
+            PeerGeneration {
+                peer: Peer::Caller,
+                generation: 1,
+                pid: 44_001,
+            },
+            PeerGeneration {
+                peer: Peer::Host,
+                generation: 1,
+                pid: 44_002,
+            },
+            PeerGeneration {
+                peer: Peer::Standby,
+                generation: 1,
+                pid: 44_003,
+            },
+            PeerGeneration {
+                peer: Peer::Authority,
+                generation: 1,
+                pid: 44_004,
+            },
+            PeerGeneration {
+                peer: Peer::Host,
+                generation: 2,
+                pid: 44_005,
+            },
+        ];
+        live_c01.substrate = Substrate::SeparateOsBinaries(OsIsolation {
+            orchestrator_pid: ORCHESTRATOR_PID,
+            generations: gens.clone(),
+        });
+        live_c01.sim_only_skipped = projected_plan.sim_only;
+        live_c01.exercised_plan = live_c10_evidence(&projected_plan.faults, gens[4]);
+        assert_eq!(
+            judge(&p01, EXPECTED_LIVE, &live_c01)
+                .expect_err("must reject Open router policy for 4-peer Partition")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+    }
+
+    #[test]
+    fn origin_writer_observer_and_durable_guards_reject_inverted_defects() {
+        let p10 = minimal_c10_plan();
+        // Forged call settling as Denied must be rejected.
+        let mut forged_denied = valid_c10_live_transcript(&p10);
+        forged_denied.attempts[0].outcome = CallerOutcome::Denied;
+        assert_eq!(
+            judge(&p10, EXPECTED_LIVE, &forged_denied)
+                .expect_err("must reject ForgedIdentity settling as Denied")
+                .law,
+            CampaignLaw::ForgedNeverApplied
+        );
+
+        // Unverified refusal with observer != attempt.target rejected.
+        let mut wrong_observer = valid_c10_live_transcript(&p10);
+        wrong_observer.refusals[0].observer = Peer::Caller;
+        assert_eq!(
+            judge(&p10, EXPECTED_LIVE, &wrong_observer)
+                .expect_err("must reject Unverified observer mismatch")
+                .law,
+            CampaignLaw::ForgedNeverApplied
+        );
+
+        // Missing AbsentActor on C-10 rejected.
+        let mut no_absent = valid_c10_live_transcript(&p10);
+        no_absent.attempts[1].origin = AttemptOrigin::Authorized;
+        assert_eq!(
+            judge(&p10, EXPECTED_LIVE, &no_absent)
+                .expect_err("must reject C-10 with zero AbsentActor attempts")
+                .law,
+            CampaignLaw::ForgedNeverApplied
+        );
+
+        // Missing ForgedIdentity on C-10 rejected.
+        let mut no_forged = valid_c10_live_transcript(&p10);
+        no_forged.attempts.remove(0);
+        no_forged.refusals.clear();
+        assert_eq!(
+            judge(&p10, EXPECTED_LIVE, &no_forged)
+                .expect_err("must reject C-10 with zero ForgedIdentity attempts")
+                .law,
+            CampaignLaw::ForgedNeverApplied
+        );
+
+        let p01 = minimal_c01_plan();
+        // Refusal observer != attempt target rejected.
+        let mut bad_refusal_obs = valid_c01_sim_transcript(&p01);
+        bad_refusal_obs.refusals[0].observer = Peer::Host;
+        assert_eq!(
+            judge(&p01, ExpectedSubstrate::Sim, &bad_refusal_obs)
+                .expect_err("must reject refusal observer != target")
+                .law,
+            CampaignLaw::CaseRefusalsTyped
+        );
+
+        // Unknown CallId in durable_after_recovery rejected.
+        let mut unknown_durable = valid_c01_sim_transcript(&p01);
+        unknown_durable.durable_after_recovery.push(CallId(777));
+        assert_eq!(
+            judge(&p01, ExpectedSubstrate::Sim, &unknown_durable)
+                .expect_err("must reject unknown durable_after_recovery CallId")
+                .law,
+            CampaignLaw::AcknowledgedSurvivesRestart
+        );
+
+        // Non-durable CallId in durable_after_recovery rejected.
+        let mut non_durable = valid_c01_sim_transcript(&p01);
+        non_durable.attempts.push(Attempt {
+            call: CallId(88),
+            target: Peer::Standby,
+            expected_epoch: ExpectedEpochSpec::Exact(2),
+            method: CampaignMethod::Read,
+            origin: AttemptOrigin::Authorized,
+            outcome: CallerOutcome::Completed(10),
+        });
+        non_durable.durable_after_recovery.push(CallId(88));
+        assert_eq!(
+            judge(&p01, ExpectedSubstrate::Sim, &non_durable)
+                .expect_err("must reject non-durable CallId in durable_after_recovery")
+                .law,
+            CampaignLaw::AcknowledgedSurvivesRestart
+        );
+
+        // Completed effect writer != attempt target rejected.
+        let mut wrong_writer = valid_c06_sim_transcript(&minimal_c06_plan());
+        wrong_writer.timeline[0].kind = TimelineEventKind::EffectApplied(AppliedEffect {
+            call: CallId(2),
+            writer: Peer::Caller,
+            session: 2,
+            epoch: 0,
+            value: 4,
+        });
+        assert_eq!(
+            judge(&minimal_c06_plan(), ExpectedSubstrate::Sim, &wrong_writer)
+                .expect_err("must reject effect writer != attempt target")
+                .law,
+            CampaignLaw::CompletedImpliesAppliedOnce
+        );
     }
 }

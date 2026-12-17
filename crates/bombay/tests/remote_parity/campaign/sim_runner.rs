@@ -26,7 +26,9 @@ use super::super::sim_runner::{
     PRIMARY_PROTOCOL, ParitySimConfig, ParitySimHost, ParitySimInput, ParitySimObservation,
     ProofAuthenticity, SimHostPolicy, protocol_name, sim_deployment, start_host,
 };
-use super::fault::{Fault, FaultPlan, HEAL_ALL_STEP, Peer, PlacedFault, SkeletonStep};
+use super::fault::{
+    DirectedLink, Fault, FaultPlan, HEAL_ALL_STEP, Peer, PlacedFault, SkeletonStep,
+};
 use super::law::{
     AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CallerOutcome, CampaignMethod,
     CampaignTranscript, ExercisedFault, ExpectedEpochSpec, FaultEvidence, HostRefusal, Refusal,
@@ -139,7 +141,7 @@ struct TwoPeerSimCluster {
     now: Duration,
     endpoints: BTreeMap<Peer, Endpoint>,
     generations: BTreeMap<Peer, u8>,
-    link_states: BTreeMap<(Peer, Peer), LinkState>,
+    link_states: BTreeMap<DirectedLink, LinkState>,
     host_adv: NodeAdvertisement,
     next_call_id: u32,
     barrier: u32,
@@ -181,8 +183,14 @@ impl TwoPeerSimCluster {
         generations.insert(Peer::Host, 1);
 
         let mut link_states = BTreeMap::new();
-        link_states.insert((Peer::Caller, Peer::Host), LinkState::Connected);
-        link_states.insert((Peer::Host, Peer::Caller), LinkState::Connected);
+        link_states.insert(
+            DirectedLink::new(Peer::Caller, Peer::Host).expect("distinct"),
+            LinkState::Connected,
+        );
+        link_states.insert(
+            DirectedLink::new(Peer::Host, Peer::Caller).expect("distinct"),
+            LinkState::Connected,
+        );
 
         Self {
             sim,
@@ -322,6 +330,7 @@ impl TwoPeerSimCluster {
             authenticity,
             call_id: Some(call.0),
             compatibility: Some(Box::new(CompatibilityProbe {
+                call_id: call.0,
                 advertisement: self.host_adv.clone(),
                 required_protocol,
                 wire_version: NonZeroU64::MIN,
@@ -400,11 +409,13 @@ impl TwoPeerSimCluster {
         self.attempts[before]
     }
 
-    /// Toggle a directed link and return `1` iff the simulator actually changed its state.
+    /// Toggle a directed link and return `1` iff the tracked link state changed
+    /// (simulator crashes preserve link state per `src/sim/mod.rs:501-519`).
     fn toggle_link(&mut self, from: Peer, to: Peer, desired: LinkState) -> u8 {
+        let link = DirectedLink::new(from, to).expect("distinct peers");
         let prev = self
             .link_states
-            .get(&(from, to))
+            .get(&link)
             .copied()
             .unwrap_or(LinkState::Connected);
         let events = self
@@ -415,15 +426,9 @@ impl TwoPeerSimCluster {
                 state: desired,
             })
             .expect("toggle link state");
-        let changed = events.iter().any(|event| {
-            matches!(
-                event,
-                ScenarioEvent::LinkChanged { state, .. } if *state == desired
-            )
-        });
         self.record_events(&events);
-        self.link_states.insert((from, to), desired);
-        u8::from(changed && prev != desired)
+        self.link_states.insert(link, desired);
+        u8::from(prev != desired)
     }
 
     fn record_reboot(&mut self, peer: Peer, endpoint: Endpoint) -> PeerGeneration {
@@ -604,11 +609,7 @@ impl TwoPeerSimCluster {
         }
     }
 
-    fn execute_receipt_loss_fault(
-        &mut self,
-        link: super::fault::DirectedLink,
-        delta: u64,
-    ) -> FaultEvidence {
+    fn execute_receipt_loss_fault(&mut self, link: DirectedLink, delta: u64) -> FaultEvidence {
         let before_losses = self.receipt_losses;
         let _events = self
             .sim
@@ -676,5 +677,67 @@ fn run_c10_sim(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
         exercised_plan: cluster.exercised_plan,
         sim_only_skipped: Vec::new(),
         recovery_probe,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fault::DistinctPair;
+    use super::super::law::{CampaignLaw, ExpectedSubstrate, judge};
+    use super::*;
+
+    #[test]
+    fn sim_runner_reports_zero_evidence_for_unexercisable_faults() {
+        let seed = CampaignSeed {
+            value: 0x0486_0001,
+            case: CampaignCase::InvalidIdentityAndAbsentActorFlood,
+        };
+        let pair = DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct");
+
+        // DuplicateNext while partitioned cannot deliver to Host, so packets == 0 and judge rejects.
+        let partitioned_dup = FaultPlan::new(vec![
+            PlacedFault {
+                at: SkeletonStep(0),
+                fault: Fault::Partition(pair),
+            },
+            PlacedFault {
+                at: SkeletonStep(0),
+                fault: Fault::DuplicateNext,
+            },
+            PlacedFault {
+                at: HEAL_ALL_STEP,
+                fault: Fault::HealAll,
+            },
+        ])
+        .expect("valid plan");
+        let tx_dup = CampaignSimRunner.run(seed, &partitioned_dup);
+        assert_eq!(
+            tx_dup.exercised_plan[1].evidence,
+            FaultEvidence::SimPacketFault { packets: 0 }
+        );
+        let err_dup = judge(&partitioned_dup, ExpectedSubstrate::Sim, &tx_dup)
+            .expect_err("judge must reject zero packet fault evidence");
+        assert_eq!(err_dup.law, CampaignLaw::FaultsExercised);
+
+        // Heal on an already-connected pair toggles 0 links, so links == 0 and judge rejects.
+        let noop_heal = FaultPlan::new(vec![
+            PlacedFault {
+                at: SkeletonStep(0),
+                fault: Fault::Heal(pair),
+            },
+            PlacedFault {
+                at: HEAL_ALL_STEP,
+                fault: Fault::HealAll,
+            },
+        ])
+        .expect("valid plan");
+        let tx_heal = CampaignSimRunner.run(seed, &noop_heal);
+        assert_eq!(
+            tx_heal.exercised_plan[0].evidence,
+            FaultEvidence::SimLinkToggled { links: 0 }
+        );
+        let err_heal = judge(&noop_heal, ExpectedSubstrate::Sim, &tx_heal)
+            .expect_err("judge must reject zero link toggle evidence");
+        assert_eq!(err_heal.law, CampaignLaw::FaultsExercised);
     }
 }

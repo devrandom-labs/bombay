@@ -505,6 +505,7 @@ pub(super) enum ActorLifecycle {
 
 #[derive(Clone, Debug)]
 pub(super) struct CompatibilityProbe {
+    pub(super) call_id: u32,
     pub(super) advertisement: NodeAdvertisement,
     pub(super) required_protocol: ProtocolName,
     pub(super) wire_version: NonZeroU64,
@@ -733,14 +734,10 @@ impl ParitySimHost {
                 schema_version: probe.schema_version,
             };
             if let Err(refusal) = check_compatibility(&probe.advertisement, &requirement) {
-                if let Some(call_id) = spec.call_id {
-                    step.observe(ParitySimObservation::CallIncompatible { call_id, refusal });
-                } else {
-                    step.observe(ParitySimObservation::CallSettled {
-                        sequence: 0,
-                        settlement: CallSettlement::RefusedPreSend,
-                    });
-                }
+                step.observe(ParitySimObservation::CallIncompatible {
+                    call_id: probe.call_id,
+                    refusal,
+                });
                 return;
             }
         }

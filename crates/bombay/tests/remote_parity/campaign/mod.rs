@@ -10,7 +10,10 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use artifact::{CampaignEnv, CampaignReplay, REPLAY_VERSION, read_replay, write_replay};
+use artifact::{
+    CampaignEnv, CampaignReplay, REPLAY_VERSION, decode_replay, encode_replay, read_replay,
+    write_replay,
+};
 use fault::{FaultPlan, Peer, plan_for};
 use law::{CampaignTranscript, ExpectedSubstrate, judge};
 use sim_runner::CampaignSimRunner;
@@ -238,9 +241,8 @@ fn sim_replays_an_explicit_artifact() {
         violation: expected_violation.clone(),
         transcript,
     };
-    let temp_dir = artifact::ScopedTempDir::create("campaign-replay-roundtrip");
-    let written = write_replay(temp_dir.path(), &replay).expect("write synthetic replay");
-    let loaded = read_replay(&written).expect("read synthetic replay");
+    let encoded = encode_replay(&replay).expect("encode synthetic replay");
+    let loaded = decode_replay(&encoded).expect("decode synthetic replay");
     assert_eq!(loaded, replay);
     let reproduced = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript)
         .expect_err("replayed artifact must reproduce stored violation");
