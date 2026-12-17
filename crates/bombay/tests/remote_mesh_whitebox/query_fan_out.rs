@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use super::super::super::discovery;
 use super::super::super::envelope::SignedDiscovery;
-use super::super::super::query_execution::{FanOutCaller, OperationPolicy};
+use super::super::super::query_execution::FanOutCaller;
 use super::super::{
     CallOutput, InboundCall, Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty,
     Responder, actor_key, node_key,
@@ -22,7 +22,8 @@ use super::super::{
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::{
     BOUND, CALLER, Double, NODE, OTHER, PROTOCOL, await_route_ready, bound_locator,
-    counter_permission, deployment, listening, open, publish_protocols_discovery,
+    counter_operation_policy, counter_permission, deployment, listening, open,
+    publish_protocols_discovery,
 };
 use crate::domain::wire::query::{
     CollectionCompleteness, OperationMutability, QueryCollectionError, QueryRefusal,
@@ -40,19 +41,6 @@ use crate::testing::SimulatedMeshIdentity;
 const ALIAS_ONE: &str = "EGVsaWFzLTEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const ALIAS_TWO: &str = "EGVsaWFzLTIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-fn counter_policy(method: &str) -> Option<OperationPolicy> {
-    let permission = counter_permission(method)?;
-    let mutability = match method {
-        "value" => OperationMutability::ReadOnly,
-        "increment" | "halt" | "reconfigure" => OperationMutability::Mutating,
-        _ => return None,
-    };
-    Some(OperationPolicy {
-        permission,
-        mutability,
-    })
-}
-
 struct ConstantValueResponder {
     value: u64,
 }
@@ -65,7 +53,7 @@ impl Responder for ConstantValueResponder {
     }
 
     fn mutability(&self, method: &str) -> Option<OperationMutability> {
-        counter_policy(method).map(|policy| policy.mutability)
+        counter_operation_policy(method).map(|policy| policy.mutability)
     }
 
     fn respond(&self, _call: InboundCall) -> impl Future<Output = Result<CallOutput, Infallible>> {
@@ -157,7 +145,7 @@ async fn assert_forged_accepted_isolation(
         vec![node_aid.clone(), other_aid.clone()],
         PROTOCOL,
         NonZeroU64::MIN,
-        counter_policy,
+        counter_operation_policy,
     )
     .unwrap()
     .read_fan_out::<_, u64>("value", ())
@@ -221,7 +209,7 @@ async fn assert_single_winner_duplicate_redirect(
         peers,
         PROTOCOL,
         NonZeroU64::MIN,
-        counter_policy,
+        counter_operation_policy,
     )
     .unwrap()
     .read_fan_out::<_, u64>("value", ())
