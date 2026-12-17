@@ -32,7 +32,7 @@ expect_code() {
 
 # 1. Status on an absent state directory writes nothing and reports defaults.
 unset HARNESS_CLAUDE_DAILY_LIMIT HARNESS_AGY_DAILY_LIMIT HARNESS_FABLE_DAILY_LIMIT HARNESS_FABLE_COOLDOWN_SECONDS
-expect $'claude: 0/800 in 24h (ok)\nagy: 0/25 in 24h (ok)\nclaude-fable: 0/15 in 24h (ok)' "$("$BASH" "$budget" status "$state")"
+expect $'claude: 0/800 in 24h (ok)\nagy: 0/120 in 24h (ok)\nclaude-fable: 0/15 in 24h (ok)' "$("$BASH" "$budget" status "$state")"
 [ ! -e "$state" ]
 
 # 2. Rolling 24-hour reservation limits and expiry.
