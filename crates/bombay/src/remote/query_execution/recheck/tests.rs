@@ -5,15 +5,21 @@
 
 use core::num::NonZeroUsize;
 
-use super::{CachedRouteCheck, RouteStanding, WrongHostRechecks};
+use super::super::{ResolvedRoute, synthetic_test_authority};
+use super::{CachedRouteCheck, RouteStanding, WrongHostRechecks, standing};
+use crate::domain::wire::key::QueryKey;
 use crate::ports::identity::{
-    ActorHost, ActorName, HostedActor, NodeAid, PrincipalAid, RuntimeSessionId, ScopedActorId,
+    ActorHost, ActorName, CallerSession, DeploymentId, DiscoveryEpoch, ForwardingProvenance,
+    HostedActor, NodeAid, Operation, OperationName, OperationPermission, PrincipalAid,
+    ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
 };
 
 const TARGET: &str = "EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECOND_TARGET: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const HOLDER: &str = "EGdhdGV3YXktMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CONTROLLER: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const CALLER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const GATEWAY: &str = "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao";
 
 fn node(aid: &str) -> NodeAid {
     aid.parse().unwrap()
@@ -39,6 +45,47 @@ fn grant(actor: &str, placement: ActorHost) -> HostedActor {
 
 fn rechecks(max_nodes: usize) -> WrongHostRechecks {
     WrongHostRechecks::new(NonZeroUsize::new(max_nodes).unwrap())
+}
+
+fn binding(target: ActorHost) -> RequestBinding {
+    RequestBinding {
+        caller: CallerSession {
+            principal: CALLER.parse::<PrincipalAid>().unwrap(),
+            runtime: RuntimeSessionId::try_from(Box::<str>::from("caller-rt")).unwrap(),
+        },
+        deployment: DeploymentId::try_from(Box::<str>::from("recheck-unit")).unwrap(),
+        scope: RequestScope {
+            tenant: TenantId::try_from(Box::<str>::from("default")).unwrap(),
+            actor: ScopedActorId {
+                controller: CONTROLLER.parse::<PrincipalAid>().unwrap(),
+                name: ActorName::try_from(Box::<str>::from("counter")).unwrap(),
+            },
+            protocol: ProtocolName::try_from(Box::<str>::from("counter")).unwrap(),
+            operation: Operation {
+                name: OperationName::try_from(Box::<str>::from("value")).unwrap(),
+                permission: OperationPermission::Send,
+            },
+        },
+        target,
+        sequence: 0,
+        grant_issuer: CONTROLLER.parse::<PrincipalAid>().unwrap(),
+        authority_revision: 0,
+        forwarding: None,
+    }
+}
+
+fn forwarded_route(target: &ActorHost) -> ResolvedRoute {
+    ResolvedRoute {
+        target_node: target.node.clone(),
+        host_runtime: target.runtime.clone(),
+        target_epoch: DiscoveryEpoch::Volatile,
+        forwarding: Some(ForwardingProvenance::single_hop(
+            node(GATEWAY),
+            RuntimeSessionId::try_from(Box::<str>::from("gateway-rt")).unwrap(),
+        )),
+        send_key: QueryKey::try_from("bombay/v1-gw/recheck-unit/gateway/forward").unwrap(),
+        redirect_hops: Vec::new(),
+    }
 }
 
 #[test]
@@ -151,4 +198,30 @@ fn a_new_node_past_capacity_evicts_one_while_a_known_node_takes_more_actors() {
         CachedRouteCheck::Refresh
     );
     assert_eq!(rechecks.routes.len(), 1);
+}
+
+#[test]
+fn a_forwarded_route_with_no_redirect_hops_is_indirect_and_never_recorded() {
+    let mut rechecks = rechecks(4);
+    let target = host(TARGET, "target-rt", 0);
+    let route = forwarded_route(&target);
+    let mut binding = binding(target);
+    binding.forwarding = route.forwarding.clone();
+    let mut auth = synthetic_test_authority(&binding);
+    auth.hosting.target.placement = host(HOLDER, "holder-rt", 1);
+
+    assert_eq!(
+        standing(&route, &binding, &auth),
+        RouteStanding::WrongHostIndirect
+    );
+    assert_eq!(
+        rechecks.check(&route, &binding, &auth),
+        CachedRouteCheck::Refresh
+    );
+    rechecks.record_refreshed(&route, &binding, &auth);
+    assert!(rechecks.routes.is_empty());
+    assert_eq!(
+        rechecks.check(&route, &binding, &auth),
+        CachedRouteCheck::Refresh
+    );
 }
