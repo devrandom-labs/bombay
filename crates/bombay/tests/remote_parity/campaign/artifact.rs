@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::fault::FaultPlan;
-use super::law::{CampaignTranscript, LawViolation};
+use super::law::{CampaignTranscript, ExpectedSubstrate, LawViolation};
 use super::{CampaignSeed, LiveSeeds};
 
 pub(super) const REPLAY_VERSION: u16 = 1;
@@ -25,12 +25,13 @@ pub(super) const DEFAULT_ARTIFACT_DIR: &str = "target/sim-campaign/remote";
 pub(super) struct CampaignReplay {
     pub(super) version: u16,
     pub(super) seed: CampaignSeed,
+    pub(super) expected_substrate: ExpectedSubstrate,
     pub(super) plan: FaultPlan,
     pub(super) violation: LawViolation,
     pub(super) transcript: CampaignTranscript,
 }
 
-/// Errors returned while reading or writing a [`CampaignReplay`] artifact.
+/// Errors returned while reading, writing, or configuring campaign artifacts.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ArtifactError {
     #[error("artifact io at {path}")]
@@ -43,9 +44,21 @@ pub(super) enum ArtifactError {
     Json(#[from] serde_json::Error),
     #[error("artifact version {found} is not {expected}")]
     Version { found: u16, expected: u16 },
+    #[error("invalid environment variable {var}: {detail}")]
+    Env { var: &'static str, detail: String },
 }
 
-/// Parsed environment contract shared with CI (`#966`):
+/// Raw unvalidated campaign environment inputs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct RawCampaignEnv {
+    pub(super) seed: Option<String>,
+    pub(super) sim_seeds: Option<String>,
+    pub(super) live: Option<String>,
+    pub(super) artifact_dir: Option<String>,
+    pub(super) replay: Option<String>,
+}
+
+/// Validated environment contract shared with CI (`#966`):
 /// - `BOMBAY_CAMPAIGN_SEED` (`u64`, decimal or `0x` hex)
 /// - `BOMBAY_CAMPAIGN_SIM_SEEDS` (`NonZeroU32`)
 /// - `BOMBAY_CAMPAIGN_LIVE` (`pr` | `nightly`)
@@ -61,69 +74,80 @@ pub(super) struct CampaignEnv {
 }
 
 impl CampaignEnv {
-    #[must_use]
-    pub(super) fn from_process() -> Self {
-        Self::parse(
-            env::var("BOMBAY_CAMPAIGN_SEED").ok().as_deref(),
-            env::var("BOMBAY_CAMPAIGN_SIM_SEEDS").ok().as_deref(),
-            env::var("BOMBAY_CAMPAIGN_LIVE").ok().as_deref(),
-            env::var("BOMBAY_CAMPAIGN_ARTIFACT_DIR").ok().as_deref(),
-            env::var("BOMBAY_CAMPAIGN_REPLAY").ok().as_deref(),
-        )
+    pub(super) fn from_process() -> Result<Self, ArtifactError> {
+        Self::try_from(RawCampaignEnv {
+            seed: env::var("BOMBAY_CAMPAIGN_SEED").ok(),
+            sim_seeds: env::var("BOMBAY_CAMPAIGN_SIM_SEEDS").ok(),
+            live: env::var("BOMBAY_CAMPAIGN_LIVE").ok(),
+            artifact_dir: env::var("BOMBAY_CAMPAIGN_ARTIFACT_DIR").ok(),
+            replay: env::var("BOMBAY_CAMPAIGN_REPLAY").ok(),
+        })
     }
+}
 
-    #[must_use]
-    pub(super) fn parse(
-        seed: Option<&str>,
-        sim_seeds: Option<&str>,
-        live: Option<&str>,
-        artifact_dir: Option<&str>,
-        replay: Option<&str>,
-    ) -> Self {
-        let base_seed = seed.map_or(DEFAULT_CAMPAIGN_SEED, parse_u64_seed);
-        let sim_seeds = sim_seeds.map_or(
-            NonZeroU32::new(SIM_SEEDS_PER_CASE).expect("positive default SIM seed count"),
-            |raw| {
-                raw.trim()
-                    .parse::<NonZeroU32>()
-                    .expect("BOMBAY_CAMPAIGN_SIM_SEEDS must be a positive u32")
-            },
-        );
-        let live_seeds = match live.map(str::trim) {
+impl TryFrom<RawCampaignEnv> for CampaignEnv {
+    type Error = ArtifactError;
+
+    fn try_from(raw: RawCampaignEnv) -> Result<Self, Self::Error> {
+        let base_seed = match raw.seed.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => DEFAULT_CAMPAIGN_SEED,
+            Some(value) => parse_u64_seed(value)?,
+        };
+        let sim_seeds = match raw
+            .sim_seeds
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => NonZeroU32::new(SIM_SEEDS_PER_CASE).expect("positive default SIM seed count"),
+            Some(value) => value
+                .parse::<NonZeroU32>()
+                .map_err(|err| ArtifactError::Env {
+                    var: "BOMBAY_CAMPAIGN_SIM_SEEDS",
+                    detail: format!("{value:?}: {err}"),
+                })?,
+        };
+        let live_seeds = match raw.live.as_deref().map(str::trim) {
             None | Some("" | "pr") => LiveSeeds::PullRequest,
             Some("nightly") => LiveSeeds::Nightly,
             Some(other) => {
-                panic!("BOMBAY_CAMPAIGN_LIVE must be 'pr' or 'nightly', got {other:?}")
+                return Err(ArtifactError::Env {
+                    var: "BOMBAY_CAMPAIGN_LIVE",
+                    detail: format!("expected 'pr' or 'nightly', got {other:?}"),
+                });
             }
         };
-        let artifact_dir = artifact_dir
-            .filter(|raw| !raw.trim().is_empty())
+        let artifact_dir = raw
+            .artifact_dir
+            .filter(|value| !value.trim().is_empty())
             .map_or_else(|| PathBuf::from(DEFAULT_ARTIFACT_DIR), PathBuf::from);
-        let replay_path = replay
-            .filter(|raw| !raw.trim().is_empty())
+        let replay_path = raw
+            .replay
+            .filter(|value| !value.trim().is_empty())
             .map(PathBuf::from);
-        Self {
+        Ok(Self {
             base_seed,
             sim_seeds,
             live_seeds,
             artifact_dir,
             replay_path,
-        }
+        })
     }
 }
 
-fn parse_u64_seed(raw: &str) -> u64 {
-    let trimmed = raw.trim();
-    if let Some(hex) = trimmed
+fn parse_u64_seed(trimmed: &str) -> Result<u64, ArtifactError> {
+    let parsed = if let Some(hex) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
-        u64::from_str_radix(hex, 16).expect("BOMBAY_CAMPAIGN_SEED hex must be a valid u64")
+        u64::from_str_radix(hex, 16)
     } else {
-        trimmed
-            .parse::<u64>()
-            .expect("BOMBAY_CAMPAIGN_SEED must be a valid u64")
-    }
+        trimmed.parse::<u64>()
+    };
+    parsed.map_err(|err| ArtifactError::Env {
+        var: "BOMBAY_CAMPAIGN_SEED",
+        detail: format!("{trimmed:?}: {err}"),
+    })
 }
 
 /// Persist `replay` under `dir` as `<case-slug>-<seed-hex>.json`.
@@ -163,7 +187,9 @@ pub(super) fn read_replay(path: &Path) -> Result<CampaignReplay, ArtifactError> 
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// RAII temporary directory removed on drop for self-contained artifact unit tests.
+// shortcut: tempfile is gated on feature = "durable" in bombay-durable-drivers (matching
+// cluster_sim/witness.rs::ScratchDir); replace with tempfile::tempdir if tempfile becomes a
+// direct non-durable dev-dependency in a Shared step.
 pub(super) struct ScopedTempDir {
     path: PathBuf,
 }
@@ -191,7 +217,7 @@ impl Drop for ScopedTempDir {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fault::{HEAL_ALL_STEP, PlacedFault};
+    use super::super::fault::{Fault, HEAL_ALL_STEP, Peer, PlacedFault};
     use super::super::law::{
         Attempt, AttemptOrigin, CallId, CallerOutcome, CampaignLaw, CampaignMethod,
         ExpectedEpochSpec,
@@ -201,7 +227,7 @@ mod tests {
 
     #[test]
     fn campaign_env_parses_defaults_hex_seeds_and_live_modes() {
-        let defaults = CampaignEnv::parse(None, None, None, None, None);
+        let defaults = CampaignEnv::try_from(RawCampaignEnv::default()).expect("defaults");
         assert_eq!(defaults.base_seed, DEFAULT_CAMPAIGN_SEED);
         assert_eq!(defaults.sim_seeds.get(), SIM_SEEDS_PER_CASE);
         assert_eq!(defaults.live_seeds, LiveSeeds::PullRequest);
@@ -209,19 +235,57 @@ mod tests {
         assert_eq!(defaults.artifact_dir, PathBuf::from(DEFAULT_ARTIFACT_DIR));
         assert_eq!(defaults.replay_path, None);
 
-        let nightly = CampaignEnv::parse(
-            Some("0xdead_beef".replace('_', "").as_str()),
-            Some("1024"),
-            Some("nightly"),
-            Some("custom/out"),
-            Some("custom/fail.json"),
-        );
+        let nightly = CampaignEnv::try_from(RawCampaignEnv {
+            seed: Some(String::from("0xdeadbeef")),
+            sim_seeds: Some(String::from("1024")),
+            live: Some(String::from("nightly")),
+            artifact_dir: Some(String::from("custom/out")),
+            replay: Some(String::from("custom/fail.json")),
+        })
+        .expect("nightly env");
         assert_eq!(nightly.base_seed, 0xdead_beef);
         assert_eq!(nightly.sim_seeds.get(), 1024);
         assert_eq!(nightly.live_seeds, LiveSeeds::Nightly);
         assert_eq!(nightly.live_seeds.seed_count(), LIVE_SEEDS_NIGHTLY);
         assert_eq!(nightly.artifact_dir, PathBuf::from("custom/out"));
         assert_eq!(nightly.replay_path, Some(PathBuf::from("custom/fail.json")));
+    }
+
+    #[test]
+    fn campaign_env_rejects_invalid_values() {
+        let bad_seed = CampaignEnv::try_from(RawCampaignEnv {
+            seed: Some(String::from("not-a-seed")),
+            ..RawCampaignEnv::default()
+        });
+        assert!(matches!(
+            bad_seed,
+            Err(ArtifactError::Env {
+                var: "BOMBAY_CAMPAIGN_SEED",
+                ..
+            })
+        ));
+        let bad_count = CampaignEnv::try_from(RawCampaignEnv {
+            sim_seeds: Some(String::from("0")),
+            ..RawCampaignEnv::default()
+        });
+        assert!(matches!(
+            bad_count,
+            Err(ArtifactError::Env {
+                var: "BOMBAY_CAMPAIGN_SIM_SEEDS",
+                ..
+            })
+        ));
+        let bad_live = CampaignEnv::try_from(RawCampaignEnv {
+            live: Some(String::from("weekly")),
+            ..RawCampaignEnv::default()
+        });
+        assert!(matches!(
+            bad_live,
+            Err(ArtifactError::Env {
+                var: "BOMBAY_CAMPAIGN_LIVE",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -232,12 +296,13 @@ mod tests {
         };
         let plan = FaultPlan::new(vec![PlacedFault {
             at: HEAL_ALL_STEP,
-            fault: super::super::fault::Fault::HealAll,
+            fault: Fault::HealAll,
         }])
         .expect("valid plan");
         let replay = CampaignReplay {
             version: REPLAY_VERSION + 1,
             seed,
+            expected_substrate: ExpectedSubstrate::Sim,
             plan,
             violation: LawViolation {
                 law: CampaignLaw::FaultsExercised,
@@ -256,7 +321,7 @@ mod tests {
                 sim_only_skipped: Vec::new(),
                 recovery_probe: Attempt {
                     call: CallId(1),
-                    target: super::super::fault::Peer::Host,
+                    target: Peer::Host,
                     expected_epoch: ExpectedEpochSpec::Any,
                     method: CampaignMethod::Increment(1),
                     origin: AttemptOrigin::Authorized,

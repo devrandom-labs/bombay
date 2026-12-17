@@ -1,7 +1,7 @@
 //! `FAIL-10` fault vocabulary, validated ACL/plan constructors, and seeded
 //! `FaultPlan` generator over `ChaCha` [`TestRng`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 
 use proptest::prelude::RngCore;
@@ -47,6 +47,20 @@ pub(super) enum FaultPlanError {
     TooMany { len: usize, limit: usize },
     #[error("fault plan must end with HealAll")]
     MissingTrailingHeal,
+    #[error("fault {index} step {found:?} precedes previous step {previous:?}")]
+    NonMonotonicStep {
+        index: usize,
+        previous: SkeletonStep,
+        found: SkeletonStep,
+    },
+    #[error("fault {index} step {found:?} exceeds max step {max:?}")]
+    StepOutOfBounds {
+        index: usize,
+        found: SkeletonStep,
+        max: SkeletonStep,
+    },
+    #[error("HealAll may only appear once at the end of a fault plan, found at index {index}")]
+    EmbeddedHealAll { index: usize },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -163,6 +177,8 @@ pub(super) enum RestrictedAclError {
     EmptyRules,
     #[error("ACL rule {index} requires at least one subject ZenohId")]
     EmptySubjects { index: usize },
+    #[error("ACL rule {index} requires a non-empty target node AID")]
+    MissingTargetAid { index: usize },
 }
 
 /// Direction of one Zenoh `access_control` deny block.
@@ -197,6 +213,9 @@ impl RestrictedAcl {
         for (index, block) in rules.iter().enumerate() {
             if block.subject_zids.is_empty() {
                 return Err(RestrictedAclError::EmptySubjects { index });
+            }
+            if block.target_node_aid.trim().is_empty() {
+                return Err(RestrictedAclError::MissingTargetAid { index });
             }
         }
         Ok(Self { rules })
@@ -307,14 +326,34 @@ impl FaultPlan {
                 limit: FAULT_LIMIT,
             });
         }
-        if !matches!(
-            faults.last(),
-            Some(PlacedFault {
-                fault: Fault::HealAll,
-                ..
-            })
-        ) {
+        let Some(last_idx) = faults.len().checked_sub(1) else {
             return Err(FaultPlanError::MissingTrailingHeal);
+        };
+        if faults[last_idx].fault != Fault::HealAll {
+            return Err(FaultPlanError::MissingTrailingHeal);
+        }
+        let mut prev_step: Option<SkeletonStep> = None;
+        for (index, placed) in faults.iter().enumerate() {
+            if placed.at > HEAL_ALL_STEP {
+                return Err(FaultPlanError::StepOutOfBounds {
+                    index,
+                    found: placed.at,
+                    max: HEAL_ALL_STEP,
+                });
+            }
+            if let Some(previous) = prev_step
+                && placed.at < previous
+            {
+                return Err(FaultPlanError::NonMonotonicStep {
+                    index,
+                    previous,
+                    found: placed.at,
+                });
+            }
+            if index < last_idx && placed.fault == Fault::HealAll {
+                return Err(FaultPlanError::EmbeddedHealAll { index });
+            }
+            prev_step = Some(placed.at);
         }
         Ok(Self { faults })
     }
@@ -475,6 +514,22 @@ pub(super) const fn active_peers(case: CampaignCase) -> &'static [Peer] {
     }
 }
 
+/// Verify that every peer named inside `fault` belongs to `active_peers(case)`.
+#[must_use]
+pub(super) fn fault_peers_active(case: CampaignCase, fault: Fault) -> bool {
+    let peers = active_peers(case);
+    match fault {
+        Fault::Partition(pair) | Fault::Heal(pair) | Fault::SimultaneousRestart(pair) => {
+            peers.contains(&pair.left()) && peers.contains(&pair.right())
+        }
+        Fault::Cut(link) | Fault::LoseNextReceipt(link) => {
+            peers.contains(&link.from()) && peers.contains(&link.to())
+        }
+        Fault::Restart(peer) => peers.contains(&peer),
+        Fault::HealAll | Fault::DelayNext { .. } | Fault::DuplicateNext => true,
+    }
+}
+
 fn rng_for(seed: CampaignSeed) -> TestRng {
     let mut bytes = [0_u8; 32];
     let word = seed.value.to_le_bytes();
@@ -494,20 +549,6 @@ fn pick_index(rng: &mut TestRng, len: usize) -> usize {
     assert!(len > 0, "cannot select from empty slice");
     let raw = u64::from(rng.next_u32());
     usize::try_from(raw % u64::try_from(len).expect("len fits in u64")).expect("index fits")
-}
-
-fn pick_distinct_pair(rng: &mut TestRng, peers: &[Peer]) -> DistinctPair {
-    let left_idx = pick_index(rng, peers.len());
-    let offset = 1 + pick_index(rng, peers.len() - 1);
-    let right_idx = (left_idx + offset) % peers.len();
-    DistinctPair::new(peers[left_idx], peers[right_idx]).expect("indices are distinct")
-}
-
-fn pick_directed_link(rng: &mut TestRng, peers: &[Peer]) -> DirectedLink {
-    let from_idx = pick_index(rng, peers.len());
-    let offset = 1 + pick_index(rng, peers.len() - 1);
-    let to_idx = (from_idx + offset) % peers.len();
-    DirectedLink::new(peers[from_idx], peers[to_idx]).expect("indices are distinct")
 }
 
 fn pick_restart_peer(rng: &mut TestRng, case: CampaignCase) -> Peer {
@@ -536,115 +577,286 @@ fn pick_delay_seconds(rng: &mut TestRng) -> NonZeroU8 {
     NonZeroU8::new(raw).expect("1..=3 is nonzero")
 }
 
-fn instantiate_fault(rng: &mut TestRng, case: CampaignCase, kind: FaultKind) -> Fault {
-    let peers = active_peers(case);
-    match kind {
-        FaultKind::Partition => Fault::Partition(pick_distinct_pair(rng, peers)),
-        FaultKind::Cut => Fault::Cut(pick_directed_link(rng, peers)),
-        FaultKind::Heal => Fault::Heal(pick_distinct_pair(rng, peers)),
-        FaultKind::Restart => Fault::Restart(pick_restart_peer(rng, case)),
-        FaultKind::SimultaneousRestart => {
-            let pair = DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct peers");
-            Fault::SimultaneousRestart(pair)
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ModelLink {
+    Connected,
+    Partitioned,
+}
+
+/// Lightweight directed link model used by [`plan_for`] so every generated link fault
+/// transitions at least one real link and every packet fault executes on a connected path.
+struct LinkStateModel {
+    peers: &'static [Peer],
+    links: BTreeMap<(Peer, Peer), ModelLink>,
+}
+
+impl LinkStateModel {
+    fn connected(peers: &'static [Peer]) -> Self {
+        let mut links = BTreeMap::new();
+        for &from in peers {
+            for &to in peers {
+                if from != to {
+                    links.insert((from, to), ModelLink::Connected);
+                }
+            }
         }
-        FaultKind::Delay => Fault::DelayNext {
-            seconds: pick_delay_seconds(rng),
-        },
-        FaultKind::Duplicate => Fault::DuplicateNext,
-        FaultKind::ReceiptLoss => Fault::LoseNextReceipt(pick_directed_link(rng, peers)),
+        Self { peers, links }
+    }
+
+    fn is_connected(&self, from: Peer, to: Peer) -> bool {
+        self.links.get(&(from, to)) == Some(&ModelLink::Connected)
+    }
+
+    fn any_partitioned(&self) -> bool {
+        self.links
+            .values()
+            .any(|state| *state == ModelLink::Partitioned)
+    }
+
+    fn connected_pairs(&self) -> Vec<DistinctPair> {
+        let mut out = Vec::new();
+        for (idx, &left) in self.peers.iter().enumerate() {
+            for &right in &self.peers[idx + 1..] {
+                if self.is_connected(left, right) && self.is_connected(right, left) {
+                    out.push(DistinctPair::new(left, right).expect("distinct peers"));
+                }
+            }
+        }
+        out
+    }
+
+    fn partitioned_pairs(&self) -> Vec<DistinctPair> {
+        let mut out = Vec::new();
+        for (idx, &left) in self.peers.iter().enumerate() {
+            for &right in &self.peers[idx + 1..] {
+                if !self.is_connected(left, right) || !self.is_connected(right, left) {
+                    out.push(DistinctPair::new(left, right).expect("distinct peers"));
+                }
+            }
+        }
+        out
+    }
+
+    fn connected_links(&self) -> Vec<DirectedLink> {
+        self.links
+            .iter()
+            .filter(|&(_, &state)| state == ModelLink::Connected)
+            .map(|(&(from, to), _)| DirectedLink::new(from, to).expect("distinct peers"))
+            .collect()
+    }
+
+    fn apply_partition(&mut self, pair: DistinctPair) {
+        self.links
+            .insert((pair.left(), pair.right()), ModelLink::Partitioned);
+        self.links
+            .insert((pair.right(), pair.left()), ModelLink::Partitioned);
+    }
+
+    fn apply_cut(&mut self, link: DirectedLink) {
+        self.links
+            .insert((link.from(), link.to()), ModelLink::Partitioned);
+    }
+
+    fn apply_heal(&mut self, pair: DistinctPair) {
+        self.links
+            .insert((pair.left(), pair.right()), ModelLink::Connected);
+        self.links
+            .insert((pair.right(), pair.left()), ModelLink::Connected);
     }
 }
 
-fn draw_extra_fault(rng: &mut TestRng, case: CampaignCase) -> Fault {
-    let pool: &[FaultKind] = match case {
-        CampaignCase::CommitThenCrashDuringRelocation
-        | CampaignCase::PartitionSplitBrainAttempt => &[
-            FaultKind::Partition,
-            FaultKind::Cut,
-            FaultKind::Heal,
-            FaultKind::Delay,
-            FaultKind::Duplicate,
-            FaultKind::ReceiptLoss,
-        ],
-        CampaignCase::ShutdownDuringPendingRemoteAndDurable
-        | CampaignCase::CrashBetweenCommitAndRelay => &[
-            FaultKind::Partition,
-            FaultKind::Cut,
-            FaultKind::Heal,
-            FaultKind::Restart,
-            FaultKind::Delay,
-            FaultKind::Duplicate,
-            FaultKind::ReceiptLoss,
-        ],
-        CampaignCase::RevocationDuringSaturatedWait
-        | CampaignCase::IncompatiblePersistedStateAndMissedWake
-        | CampaignCase::DuplicateNodeKeyMount
-        | CampaignCase::RollingVersionSkew
-        | CampaignCase::StaleBackupRestore
-        | CampaignCase::InvalidIdentityAndAbsentActorFlood => &[
-            FaultKind::Partition,
-            FaultKind::Cut,
-            FaultKind::Heal,
-            FaultKind::Restart,
-            FaultKind::Delay,
-            FaultKind::Duplicate,
-        ],
-    };
-    let kind = pool[pick_index(rng, pool.len())];
-    instantiate_fault(rng, case, kind)
+struct PlanBuilder {
+    case: CampaignCase,
+    rng: TestRng,
+    model: LinkStateModel,
+    staged: Vec<PlacedFault>,
+    cursor_step: u8,
+}
+
+impl PlanBuilder {
+    fn new(seed: CampaignSeed) -> Self {
+        Self {
+            case: seed.case,
+            rng: rng_for(seed),
+            model: LinkStateModel::connected(active_peers(seed.case)),
+            staged: Vec::with_capacity(FAULT_LIMIT),
+            cursor_step: 0,
+        }
+    }
+
+    fn next_step(&mut self, remaining_items: usize) -> SkeletonStep {
+        let max_advance = usize::from(MAX_ACTIVE_STEP.saturating_sub(self.cursor_step));
+        let headroom = max_advance.saturating_sub(remaining_items.saturating_sub(1));
+        if headroom > 0 && pick_index(&mut self.rng, 2) == 1 {
+            self.cursor_step = self.cursor_step.saturating_add(1).min(MAX_ACTIVE_STEP);
+        }
+        SkeletonStep(self.cursor_step)
+    }
+
+    fn push_fault(&mut self, at: SkeletonStep, fault: Fault) {
+        match fault {
+            Fault::Partition(pair) => self.model.apply_partition(pair),
+            Fault::Cut(link) => self.model.apply_cut(link),
+            Fault::Heal(pair) => self.model.apply_heal(pair),
+            Fault::HealAll
+            | Fault::Restart(_)
+            | Fault::SimultaneousRestart(_)
+            | Fault::DelayNext { .. }
+            | Fault::DuplicateNext
+            | Fault::LoseNextReceipt(_) => {}
+        }
+        self.staged.push(PlacedFault { at, fault });
+    }
+
+    fn ensure_connected_pair(&mut self, pair: DistinctPair, at: SkeletonStep) {
+        if !self.model.is_connected(pair.left(), pair.right())
+            || !self.model.is_connected(pair.right(), pair.left())
+        {
+            self.push_fault(at, Fault::Heal(pair));
+        }
+    }
+
+    fn emit_kind(&mut self, kind: FaultKind, remaining_required: usize) {
+        let at = self.next_step(remaining_required);
+        let caller_host = DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct");
+        match kind {
+            FaultKind::Partition => {
+                let candidates = self.model.connected_pairs();
+                let pair = if candidates.is_empty() {
+                    let partitioned = self.model.partitioned_pairs();
+                    let chosen = partitioned[pick_index(&mut self.rng, partitioned.len())];
+                    self.push_fault(at, Fault::Heal(chosen));
+                    chosen
+                } else {
+                    candidates[pick_index(&mut self.rng, candidates.len())]
+                };
+                self.push_fault(at, Fault::Partition(pair));
+            }
+            FaultKind::Cut => {
+                let candidates = self.model.connected_links();
+                let link = if candidates.is_empty() {
+                    let partitioned = self.model.partitioned_pairs();
+                    let chosen = partitioned[pick_index(&mut self.rng, partitioned.len())];
+                    self.push_fault(at, Fault::Heal(chosen));
+                    let refreshed = self.model.connected_links();
+                    refreshed[pick_index(&mut self.rng, refreshed.len())]
+                } else {
+                    candidates[pick_index(&mut self.rng, candidates.len())]
+                };
+                self.push_fault(at, Fault::Cut(link));
+            }
+            FaultKind::Heal => {
+                let partitioned = self.model.partitioned_pairs();
+                if !partitioned.is_empty() {
+                    let chosen = partitioned[pick_index(&mut self.rng, partitioned.len())];
+                    self.push_fault(at, Fault::Heal(chosen));
+                }
+            }
+            FaultKind::Restart => {
+                let peer = pick_restart_peer(&mut self.rng, self.case);
+                self.push_fault(at, Fault::Restart(peer));
+            }
+            FaultKind::SimultaneousRestart => {
+                self.push_fault(at, Fault::SimultaneousRestart(caller_host));
+            }
+            FaultKind::Delay => {
+                self.ensure_connected_pair(caller_host, at);
+                let seconds = pick_delay_seconds(&mut self.rng);
+                self.push_fault(at, Fault::DelayNext { seconds });
+            }
+            FaultKind::Duplicate => {
+                self.ensure_connected_pair(caller_host, at);
+                self.push_fault(at, Fault::DuplicateNext);
+            }
+            FaultKind::ReceiptLoss => {
+                self.ensure_connected_pair(caller_host, at);
+                let candidates = self.model.connected_links();
+                let link = candidates[pick_index(&mut self.rng, candidates.len())];
+                self.push_fault(at, Fault::LoseNextReceipt(link));
+            }
+        }
+    }
+
+    fn emit_extra_perturbation(&mut self) {
+        let at = self.next_step(1);
+        let mut pool = vec![FaultKind::Restart, FaultKind::Delay, FaultKind::Duplicate];
+        if !self.model.connected_pairs().is_empty() {
+            pool.push(FaultKind::Partition);
+        }
+        if !self.model.connected_links().is_empty() {
+            pool.push(FaultKind::Cut);
+        }
+        if !self.model.partitioned_pairs().is_empty() {
+            pool.push(FaultKind::Heal);
+        }
+        let kind = pool[pick_index(&mut self.rng, pool.len())];
+        // Skip extra packet fault if healing would leave zero headroom for trailing HealAll.
+        if matches!(kind, FaultKind::Delay | FaultKind::Duplicate)
+            && (!self.model.is_connected(Peer::Caller, Peer::Host)
+                || !self.model.is_connected(Peer::Host, Peer::Caller))
+            && self.staged.len() + 2 >= FAULT_LIMIT
+        {
+            return;
+        }
+        let _ = at;
+        self.emit_kind(kind, 1);
+    }
+
+    fn finish(mut self) -> FaultPlan {
+        // Ensure HealAll always heals at least one partitioned link when budget permits.
+        if !self.model.any_partitioned() && self.staged.len() + 1 < FAULT_LIMIT {
+            let at = SkeletonStep(MAX_ACTIVE_STEP);
+            let links = self.model.connected_links();
+            if !links.is_empty() {
+                let link = links[pick_index(&mut self.rng, links.len())];
+                self.push_fault(at, Fault::Cut(link));
+            }
+        }
+        self.push_fault(HEAL_ALL_STEP, Fault::HealAll);
+        FaultPlan::new(self.staged)
+            .expect("generated fault plan satisfies bounds, ordering, and trailing HealAll")
+    }
 }
 
 /// Deterministically draw a [`FaultPlan`] covering every required fault for `seed.case`
 /// plus seeded perturbations, bounded by [`FAULT_LIMIT`] and terminated by [`Fault::HealAll`].
 #[must_use]
 pub(super) fn plan_for(seed: CampaignSeed) -> FaultPlan {
-    let mut rng = rng_for(seed);
+    let mut builder = PlanBuilder::new(seed);
     let required = required_faults(seed.case, SubstrateKind::Sim);
-    let mut staged: Vec<PlacedFault> = Vec::with_capacity(FAULT_LIMIT);
 
-    // Every required kind except Heal (which trailing HealAll already provides, though
-    // intermediate Heals may also be drawn as perturbations) is emitted deterministically.
+    // Every required kind except Heal (which trailing HealAll provides) is shuffled and placed;
+    // packet faults precede or follow heals cleanly so every planned fault genuinely exercises
+    // a real substrate transition.
     let mut kinds: Vec<FaultKind> = required
         .into_iter()
         .filter(|kind| *kind != FaultKind::Heal)
         .collect();
-    // Deterministic Fisher-Yates shuffle so fault ordering varies across seeds.
     for upper in (1..kinds.len()).rev() {
-        let swap_idx = pick_index(&mut rng, upper + 1);
+        let swap_idx = pick_index(&mut builder.rng, upper + 1);
         kinds.swap(upper, swap_idx);
     }
 
-    for kind in kinds {
-        let step = u8::try_from(pick_index(&mut rng, usize::from(MAX_ACTIVE_STEP) + 1))
-            .expect("step fits in u8");
-        staged.push(PlacedFault {
-            at: SkeletonStep(step),
-            fault: instantiate_fault(&mut rng, seed.case, kind),
-        });
+    let total = kinds.len();
+    for (idx, kind) in kinds.into_iter().enumerate() {
+        builder.emit_kind(kind, total - idx);
     }
 
-    let max_extra = (FAULT_LIMIT - 1).saturating_sub(staged.len()).min(3);
-    let extra_count = if max_extra == 0 {
+    // Reserve at least 2 slots for an optional final cut + mandatory trailing HealAll.
+    let headroom = FAULT_LIMIT.saturating_sub(builder.staged.len() + 2).min(2);
+    let extra_count = if headroom == 0 {
         0
     } else {
-        pick_index(&mut rng, max_extra + 1)
+        pick_index(&mut builder.rng, headroom + 1)
     };
     for _ in 0..extra_count {
-        let step = u8::try_from(pick_index(&mut rng, usize::from(MAX_ACTIVE_STEP) + 1))
-            .expect("step fits in u8");
-        staged.push(PlacedFault {
-            at: SkeletonStep(step),
-            fault: draw_extra_fault(&mut rng, seed.case),
-        });
+        if builder.staged.len() + 2 >= FAULT_LIMIT {
+            break;
+        }
+        builder.emit_extra_perturbation();
     }
 
-    staged.sort_by_key(|placed| placed.at);
-    staged.push(PlacedFault {
-        at: HEAL_ALL_STEP,
-        fault: Fault::HealAll,
-    });
-
-    FaultPlan::new(staged).expect("generated fault plan satisfies bounds and trailing HealAll")
+    builder.finish()
 }
 
 #[cfg(test)]
@@ -701,6 +913,52 @@ mod tests {
             }]),
             Err(FaultPlanError::MissingTrailingHeal)
         );
+        assert_eq!(
+            FaultPlan::new(vec![
+                PlacedFault {
+                    at: SkeletonStep(3),
+                    fault: Fault::DuplicateNext,
+                },
+                PlacedFault {
+                    at: SkeletonStep(1),
+                    fault: Fault::Restart(Peer::Host),
+                },
+                PlacedFault {
+                    at: HEAL_ALL_STEP,
+                    fault: Fault::HealAll,
+                },
+            ]),
+            Err(FaultPlanError::NonMonotonicStep {
+                index: 1,
+                previous: SkeletonStep(3),
+                found: SkeletonStep(1),
+            })
+        );
+        assert_eq!(
+            FaultPlan::new(vec![PlacedFault {
+                at: SkeletonStep(HEAL_ALL_STEP.0 + 1),
+                fault: Fault::HealAll,
+            }]),
+            Err(FaultPlanError::StepOutOfBounds {
+                index: 0,
+                found: SkeletonStep(HEAL_ALL_STEP.0 + 1),
+                max: HEAL_ALL_STEP,
+            })
+        );
+        assert_eq!(
+            FaultPlan::new(vec![
+                PlacedFault {
+                    at: SkeletonStep(0),
+                    fault: Fault::HealAll,
+                },
+                PlacedFault {
+                    at: HEAL_ALL_STEP,
+                    fault: Fault::HealAll,
+                },
+            ]),
+            Err(FaultPlanError::EmbeddedHealAll { index: 0 })
+        );
+
         let mut oversized = vec![
             PlacedFault {
                 at: SkeletonStep(0),
@@ -722,7 +980,10 @@ mod tests {
 
         let bad_plan_json: Result<FaultPlan, _> = serde_json::from_str("[]");
         assert!(bad_plan_json.is_err());
+    }
 
+    #[test]
+    fn restricted_acl_enforces_invariants_on_new_and_serde() {
         assert_eq!(
             RestrictedAcl::new(Vec::new()),
             Err(RestrictedAclError::EmptyRules)
@@ -734,6 +995,14 @@ mod tests {
                 direction: AclDirection::DenyIngress,
             }]),
             Err(RestrictedAclError::EmptySubjects { index: 0 })
+        );
+        assert_eq!(
+            RestrictedAcl::new(vec![AclBlock {
+                subject_zids: vec![String::from("zid-caller")],
+                target_node_aid: String::from("  "),
+                direction: AclDirection::DenyIngress,
+            }]),
+            Err(RestrictedAclError::MissingTargetAid { index: 0 })
         );
         let valid_acl = RestrictedAcl::new(vec![AclBlock {
             subject_zids: vec![String::from("zid-caller")],
@@ -749,28 +1018,8 @@ mod tests {
         assert!(bad_acl_json.is_err());
     }
 
-    fn assert_plan_peers_valid(plan: &FaultPlan, valid_peers: &BTreeSet<Peer>) {
-        for placed in plan.faults() {
-            match placed.fault {
-                Fault::Partition(pair) | Fault::Heal(pair) | Fault::SimultaneousRestart(pair) => {
-                    assert!(valid_peers.contains(&pair.left()));
-                    assert!(valid_peers.contains(&pair.right()));
-                }
-                Fault::Cut(link) | Fault::LoseNextReceipt(link) => {
-                    assert!(valid_peers.contains(&link.from()));
-                    assert!(valid_peers.contains(&link.to()));
-                }
-                Fault::Restart(peer) => {
-                    assert!(valid_peers.contains(&peer));
-                }
-                Fault::HealAll | Fault::DelayNext { .. } | Fault::DuplicateNext => {}
-            }
-        }
-    }
-
     fn verify_seeded_plan(
         seed: CampaignSeed,
-        valid_peers: &BTreeSet<Peer>,
         req_sim: &BTreeSet<FaultKind>,
         req_live: &BTreeSet<FaultKind>,
     ) -> String {
@@ -778,7 +1027,14 @@ mod tests {
         assert_eq!(plan, plan_for(seed), "plan_for must be deterministic");
         assert!(plan.faults().len() <= FAULT_LIMIT);
         assert_eq!(plan.faults().last().map(|p| p.fault), Some(Fault::HealAll));
-        assert_plan_peers_valid(&plan, valid_peers);
+        for placed in plan.faults() {
+            assert!(
+                fault_peers_active(seed.case, placed.fault),
+                "inactive peer in {:?} for {:?}",
+                placed.fault,
+                seed.case
+            );
+        }
 
         let sim_kinds: BTreeSet<FaultKind> = plan.faults().iter().map(|p| p.fault.kind()).collect();
         assert!(
@@ -812,7 +1068,6 @@ mod tests {
     #[test]
     fn plan_for_is_deterministic_covers_required_faults_and_varies_across_seeds() {
         for case in CampaignCase::ALL {
-            let valid_peers: BTreeSet<Peer> = active_peers(case).iter().copied().collect();
             let req_sim = required_faults(case, SubstrateKind::Sim);
             let req_live = required_faults(case, SubstrateKind::Live);
             let mut distinct_plans = BTreeSet::new();
@@ -822,7 +1077,7 @@ mod tests {
                     value: 0x0486_ca11_5eed_0001_u64.wrapping_add(offset),
                     case,
                 };
-                distinct_plans.insert(verify_seeded_plan(seed, &valid_peers, &req_sim, &req_live));
+                distinct_plans.insert(verify_seeded_plan(seed, &req_sim, &req_live));
             }
             assert!(
                 distinct_plans.len() > 16,

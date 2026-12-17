@@ -12,7 +12,7 @@ use crate::remote::{RemoteCallError, RemoteRefusal, ResponderGrantRefusal};
 
 use super::fault::{
     AclDirection, DistinctPair, Fault, FaultPlan, Peer, PlacedFault, RouterPolicy, SubstrateKind,
-    for_live, required_faults,
+    active_peers, fault_peers_active, for_live, required_faults,
 };
 use super::{CampaignCase, CampaignSeed, OsIsolation, PeerGeneration, Substrate};
 
@@ -23,6 +23,14 @@ pub(super) const C06_RECOVERED_AT_MS: u64 = 4_500;
 pub(super) const C06_CATCH_UP_POLICY: CatchUpPolicy = CatchUpPolicy::BoundedReplay {
     max_ticks: NonZeroUsize::new(2).expect("positive replay bound"),
 };
+
+/// Substrate expected by the caller of [`judge`], preventing a Live runner from
+/// spoofing `DeterministicSim` and allowing exact cross-process replay of Live artifacts.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum ExpectedSubstrate {
+    Sim,
+    Live { orchestrator_pid: u32 },
+}
 
 /// Unique per-run identifier correlating caller attempts, host applies, and refusals.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -197,7 +205,7 @@ pub(super) struct Refusal {
 }
 
 /// Placement authority grant issuance record.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) struct Grant {
     pub(super) epoch: u64,
     pub(super) holder: Peer,
@@ -555,10 +563,10 @@ fn violate(seed: CampaignSeed, law: CampaignLaw, detail: impl Into<String>) -> L
     }
 }
 
-fn substrate_kind(substrate: &Substrate) -> SubstrateKind {
-    match substrate {
-        Substrate::DeterministicSim => SubstrateKind::Sim,
-        Substrate::SeparateOsBinaries(_) => SubstrateKind::Live,
+fn substrate_kind(expected: ExpectedSubstrate) -> SubstrateKind {
+    match expected {
+        ExpectedSubstrate::Sim => SubstrateKind::Sim,
+        ExpectedSubstrate::Live { .. } => SubstrateKind::Live,
     }
 }
 
@@ -567,6 +575,26 @@ fn all_attempts(transcript: &CampaignTranscript) -> impl Iterator<Item = &Attemp
         .attempts
         .iter()
         .chain(std::iter::once(&transcript.recovery_probe))
+}
+
+fn build_attempt_map(
+    transcript: &CampaignTranscript,
+) -> Result<BTreeMap<CallId, Attempt>, LawViolation> {
+    let seed = transcript.seed;
+    let mut map = BTreeMap::new();
+    for attempt in all_attempts(transcript) {
+        if map.insert(attempt.call, *attempt).is_some() {
+            return Err(violate(
+                seed,
+                CampaignLaw::CompletedImpliesAppliedOnce,
+                format!(
+                    "duplicate CallId {:?} across transcript attempts",
+                    attempt.call
+                ),
+            ));
+        }
+    }
+    Ok(map)
 }
 
 fn applied_call_ids(transcript: &CampaignTranscript) -> BTreeSet<CallId> {
@@ -581,32 +609,44 @@ fn applied_call_ids(transcript: &CampaignTranscript) -> BTreeSet<CallId> {
 }
 
 fn check_substrate_genuine(
-    expected_orchestrator_pid: u32,
+    expected: ExpectedSubstrate,
     transcript: &CampaignTranscript,
 ) -> Result<(), LawViolation> {
-    let Substrate::SeparateOsBinaries(iso) = &transcript.substrate else {
-        return Ok(());
-    };
     let seed = transcript.seed;
     let law = CampaignLaw::SubstrateGenuine;
-    if iso.orchestrator_pid == 0 || iso.orchestrator_pid != expected_orchestrator_pid {
-        return Err(violate(
+    match (expected, &transcript.substrate) {
+        (ExpectedSubstrate::Sim, Substrate::DeterministicSim) => Ok(()),
+        (ExpectedSubstrate::Sim, Substrate::SeparateOsBinaries(_)) => Err(violate(
             seed,
             law,
-            format!(
-                "orchestrator PID {} does not match expected {}",
-                iso.orchestrator_pid, expected_orchestrator_pid
-            ),
-        ));
-    }
-    if iso.generations.is_empty() {
-        return Err(violate(
+            "expected DeterministicSim substrate, got SeparateOsBinaries",
+        )),
+        (ExpectedSubstrate::Live { .. }, Substrate::DeterministicSim) => Err(violate(
             seed,
             law,
-            "OsIsolation recorded zero peer generations",
-        ));
+            "expected SeparateOsBinaries substrate, got DeterministicSim",
+        )),
+        (ExpectedSubstrate::Live { orchestrator_pid }, Substrate::SeparateOsBinaries(iso)) => {
+            if iso.orchestrator_pid == 0 || iso.orchestrator_pid != orchestrator_pid {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "orchestrator PID {} does not match expected {}",
+                        iso.orchestrator_pid, orchestrator_pid
+                    ),
+                ));
+            }
+            if iso.generations.is_empty() {
+                return Err(violate(
+                    seed,
+                    law,
+                    "OsIsolation recorded zero peer generations",
+                ));
+            }
+            check_os_generations(seed, orchestrator_pid, iso)
+        }
     }
-    check_os_generations(seed, expected_orchestrator_pid, iso)
 }
 
 fn check_os_generations(
@@ -618,6 +658,16 @@ fn check_os_generations(
     let mut seen_pids = BTreeSet::new();
     let mut last_gen_by_peer: BTreeMap<Peer, u8> = BTreeMap::new();
     for entry in &iso.generations {
+        if entry.generation == 0 {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "peer {:?} recorded generation 0 (must start at 1)",
+                    entry.peer
+                ),
+            ));
+        }
         if entry.pid == 0 || entry.pid == expected_orchestrator_pid {
             return Err(violate(
                 seed,
@@ -635,19 +685,39 @@ fn check_os_generations(
                 ),
             ));
         }
-        if let Some(&prev) = last_gen_by_peer.get(&entry.peer)
-            && entry.generation <= prev
-        {
+        match last_gen_by_peer.get(&entry.peer) {
+            None if entry.generation != 1 => {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "first generation for {:?} must be 1, got {}",
+                        entry.peer, entry.generation
+                    ),
+                ));
+            }
+            Some(&prev) if entry.generation <= prev => {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "non-monotonic generation {} after {} for {:?}",
+                        entry.generation, prev, entry.peer
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        last_gen_by_peer.insert(entry.peer, entry.generation);
+    }
+    for &peer in active_peers(seed.case) {
+        if !last_gen_by_peer.contains_key(&peer) {
             return Err(violate(
                 seed,
                 law,
-                format!(
-                    "non-monotonic generation {} after {} for {:?}",
-                    entry.generation, prev, entry.peer
-                ),
+                format!("active peer {peer:?} missing from OsIsolation generations"),
             ));
         }
-        last_gen_by_peer.insert(entry.peer, entry.generation);
     }
     Ok(())
 }
@@ -659,16 +729,10 @@ fn check_sim_evidence(
 ) -> Result<(), LawViolation> {
     let law = CampaignLaw::FaultsExercised;
     match (planned, evidence) {
-        (Fault::Partition(_) | Fault::Heal(_), FaultEvidence::SimLinkToggled { links })
-            if *links >= 2 =>
-        {
-            Ok(())
-        }
-        (Fault::Cut(_) | Fault::HealAll, FaultEvidence::SimLinkToggled { links })
-            if *links >= 1 =>
-        {
-            Ok(())
-        }
+        (
+            Fault::Partition(_) | Fault::Cut(_) | Fault::Heal(_) | Fault::HealAll,
+            FaultEvidence::SimLinkToggled { links },
+        ) if *links >= 1 => Ok(()),
         (
             Fault::DelayNext { .. } | Fault::DuplicateNext | Fault::LoseNextReceipt(_),
             FaultEvidence::SimPacketFault { packets },
@@ -694,24 +758,28 @@ fn check_sim_evidence(
     }
 }
 
-fn has_directed_cut_acl(policy: &RouterPolicy) -> bool {
+fn count_acl_directions(policy: &RouterPolicy) -> Option<(usize, usize)> {
     let RouterPolicy::Restricted(acl) = policy else {
-        return false;
+        return None;
     };
-    let has_ingress = acl
+    let ingress = acl
         .rules()
         .iter()
-        .any(|rule| rule.direction == AclDirection::DenyIngress);
-    let has_egress = acl
+        .filter(|rule| rule.direction == AclDirection::DenyIngress)
+        .count();
+    let egress = acl
         .rules()
         .iter()
-        .any(|rule| rule.direction == AclDirection::DenyEgress);
-    has_ingress && has_egress
+        .filter(|rule| rule.direction == AclDirection::DenyEgress)
+        .count();
+    Some((ingress, egress))
 }
 
 fn check_live_router_evidence(
     seed: CampaignSeed,
     expected_orchestrator_pid: u32,
+    iso: &OsIsolation,
+    prev_router_pid: &mut Option<u32>,
     planned: Fault,
     router_pid: u32,
     policy: &RouterPolicy,
@@ -724,14 +792,46 @@ fn check_live_router_evidence(
             format!("invalid router PID {router_pid} for {planned:?}"),
         ));
     }
-    match planned {
-        Fault::Cut(_) if !has_directed_cut_acl(policy) => Err(violate(
+    if iso.generations.iter().any(|entry| entry.pid == router_pid) {
+        return Err(violate(
             seed,
             law,
-            format!(
-                "directed Cut requires Restricted ACL with ingress and egress rules, got {policy:?}"
-            ),
-        )),
+            format!("router PID {router_pid} collides with a peer PID"),
+        ));
+    }
+    if *prev_router_pid == Some(router_pid) {
+        return Err(violate(
+            seed,
+            law,
+            format!("router PID {router_pid} did not change across respawn for {planned:?}"),
+        ));
+    }
+    *prev_router_pid = Some(router_pid);
+
+    match planned {
+        Fault::Cut(_) => match count_acl_directions(policy) {
+            Some((ingress, egress)) if ingress >= 1 && egress >= 1 => Ok(()),
+            _ => Err(violate(
+                seed,
+                law,
+                format!(
+                    "directed Cut requires Restricted ACL with ingress and egress rules, got {policy:?}"
+                ),
+            )),
+        },
+        Fault::Partition(_) if active_peers(seed.case).len() > 2 => {
+            match count_acl_directions(policy) {
+                Some((ingress, egress)) if ingress >= 2 && egress >= 2 => Ok(()),
+                _ => Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "pairwise Partition on {:?} requires Restricted ACL with >=2 ingress and >=2 egress rules, got {policy:?}",
+                        seed.case
+                    ),
+                )),
+            }
+        }
         Fault::HealAll if *policy != RouterPolicy::Open => Err(violate(
             seed,
             law,
@@ -768,6 +868,7 @@ fn check_live_evidence(
     seed: CampaignSeed,
     expected_orchestrator_pid: u32,
     iso: &OsIsolation,
+    prev_router_pid: &mut Option<u32>,
     planned: Fault,
     evidence: &FaultEvidence,
 ) -> Result<(), LawViolation> {
@@ -779,6 +880,8 @@ fn check_live_evidence(
         ) => check_live_router_evidence(
             seed,
             expected_orchestrator_pid,
+            iso,
+            prev_router_pid,
             planned,
             *router_pid,
             policy,
@@ -839,15 +942,13 @@ fn record_restart_generations(
     Ok(())
 }
 
-fn check_faults_exercised(
+fn expected_fault_sequence(
     plan: &FaultPlan,
-    expected_orchestrator_pid: u32,
     transcript: &CampaignTranscript,
-) -> Result<(), LawViolation> {
+) -> Result<Vec<PlacedFault>, LawViolation> {
     let seed = transcript.seed;
     let law = CampaignLaw::FaultsExercised;
-    let kind = substrate_kind(&transcript.substrate);
-    let expected_faults: Vec<PlacedFault> = match &transcript.substrate {
+    match &transcript.substrate {
         Substrate::DeterministicSim => {
             if !transcript.sim_only_skipped.is_empty() {
                 return Err(violate(
@@ -859,7 +960,7 @@ fn check_faults_exercised(
                     ),
                 ));
             }
-            plan.faults().to_vec()
+            Ok(plan.faults().to_vec())
         }
         Substrate::SeparateOsBinaries(_) => {
             let live = for_live(plan);
@@ -873,10 +974,20 @@ fn check_faults_exercised(
                     ),
                 ));
             }
-            live.faults
+            Ok(live.faults)
         }
-    };
+    }
+}
 
+fn check_faults_exercised(
+    plan: &FaultPlan,
+    expected: ExpectedSubstrate,
+    transcript: &CampaignTranscript,
+) -> Result<(), LawViolation> {
+    let seed = transcript.seed;
+    let law = CampaignLaw::FaultsExercised;
+    let kind = substrate_kind(expected);
+    let expected_faults = expected_fault_sequence(plan, transcript)?;
     if transcript.exercised_plan.len() != expected_faults.len() {
         return Err(violate(
             seed,
@@ -891,29 +1002,48 @@ fn check_faults_exercised(
 
     let mut exercised_kinds = BTreeSet::new();
     let mut last_restart_gen = BTreeMap::new();
-    for (exercised, expected) in transcript.exercised_plan.iter().zip(&expected_faults) {
-        if exercised.planned != *expected {
+    let mut prev_router_pid = None;
+    for (exercised, expected_fault) in transcript.exercised_plan.iter().zip(&expected_faults) {
+        if exercised.planned != *expected_fault {
             return Err(violate(
                 seed,
                 law,
                 format!(
                     "exercised fault {:?} does not match planned {:?}",
-                    exercised.planned, expected
+                    exercised.planned, expected_fault
                 ),
             ));
         }
-        match &transcript.substrate {
-            Substrate::DeterministicSim => {
+        if !fault_peers_active(seed.case, exercised.planned.fault) {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "planned fault {:?} names a peer outside {:?} topology",
+                    exercised.planned.fault, seed.case
+                ),
+            ));
+        }
+        match (expected, &transcript.substrate) {
+            (ExpectedSubstrate::Sim, Substrate::DeterministicSim) => {
                 check_sim_evidence(seed, exercised.planned.fault, &exercised.evidence)?;
             }
-            Substrate::SeparateOsBinaries(iso) => {
+            (ExpectedSubstrate::Live { orchestrator_pid }, Substrate::SeparateOsBinaries(iso)) => {
                 check_live_evidence(
                     seed,
-                    expected_orchestrator_pid,
+                    orchestrator_pid,
                     iso,
+                    &mut prev_router_pid,
                     exercised.planned.fault,
                     &exercised.evidence,
                 )?;
+            }
+            _ => {
+                return Err(violate(
+                    seed,
+                    CampaignLaw::SubstrateGenuine,
+                    "substrate mismatch during FaultsExercised",
+                ));
             }
         }
         record_restart_generations(seed, &exercised.evidence, &mut last_restart_gen)?;
@@ -982,12 +1112,44 @@ fn check_monotonic_grants(transcript: &CampaignTranscript) -> Result<(), LawViol
     Ok(())
 }
 
-fn check_no_effect_after_supersession(transcript: &CampaignTranscript) -> Result<(), LawViolation> {
+fn check_expected_epoch_match(
+    seed: CampaignSeed,
+    attempt: Attempt,
+    effect: AppliedEffect,
+) -> Result<(), LawViolation> {
+    let law = CampaignLaw::NoEffectAfterSupersession;
+    match attempt.expected_epoch {
+        ExpectedEpochSpec::Exact(expected) if effect.epoch != expected => Err(violate(
+            seed,
+            law,
+            format!(
+                "call {:?} required ExpectedEpoch::Exact({expected}), but applied at epoch {}",
+                effect.call, effect.epoch
+            ),
+        )),
+        ExpectedEpochSpec::AtLeast(min_epoch) if effect.epoch < min_epoch => Err(violate(
+            seed,
+            law,
+            format!(
+                "call {:?} required ExpectedEpoch::AtLeast({min_epoch}), but applied at epoch {}",
+                effect.call, effect.epoch
+            ),
+        )),
+        ExpectedEpochSpec::Any | ExpectedEpochSpec::Exact(_) | ExpectedEpochSpec::AtLeast(_) => {
+            Ok(())
+        }
+    }
+}
+
+fn check_no_effect_after_supersession(
+    attempt_map: &BTreeMap<CallId, Attempt>,
+    transcript: &CampaignTranscript,
+) -> Result<(), LawViolation> {
     let seed = transcript.seed;
     let law = CampaignLaw::NoEffectAfterSupersession;
     let mut prev_barrier: Option<Barrier> = None;
     let mut highest_epoch: Option<u64> = None;
-    let mut issued_grants: BTreeSet<(u64, Peer, u64)> = BTreeSet::new();
+    let mut issued_grants: BTreeSet<Grant> = BTreeSet::new();
 
     for event in &transcript.timeline {
         if let Some(prev) = prev_barrier
@@ -1006,17 +1168,22 @@ fn check_no_effect_after_supersession(transcript: &CampaignTranscript) -> Result
 
         match event.kind {
             TimelineEventKind::GrantIssued(grant) => {
-                issued_grants.insert((grant.epoch, grant.holder, grant.session));
+                issued_grants.insert(grant);
                 highest_epoch = Some(highest_epoch.map_or(grant.epoch, |h| h.max(grant.epoch)));
             }
             TimelineEventKind::EffectApplied(effect) => {
-                if !issued_grants.contains(&(effect.epoch, effect.writer, effect.session)) {
+                let expected_grant = Grant {
+                    epoch: effect.epoch,
+                    holder: effect.writer,
+                    session: effect.session,
+                };
+                if !issued_grants.contains(&expected_grant) {
                     return Err(violate(
                         seed,
                         law,
                         format!(
-                            "effect {:?} applied without matching issued grant ({}, {:?}, {})",
-                            effect.call, effect.epoch, effect.writer, effect.session
+                            "effect {:?} applied without matching issued grant {expected_grant:?}",
+                            effect.call
                         ),
                     ));
                 }
@@ -1032,10 +1199,66 @@ fn check_no_effect_after_supersession(transcript: &CampaignTranscript) -> Result
                         ),
                     ));
                 }
+                if let Some(&attempt) = attempt_map.get(&effect.call) {
+                    check_expected_epoch_match(seed, attempt, effect)?;
+                }
             }
         }
     }
     Ok(())
+}
+
+fn check_non_authorized_attempt(
+    seed: CampaignSeed,
+    attempt: Attempt,
+    applied: &BTreeSet<CallId>,
+) -> Result<(), LawViolation> {
+    if attempt.origin == AttemptOrigin::Authorized {
+        return Ok(());
+    }
+    let law = CampaignLaw::ForgedNeverApplied;
+    if applied.contains(&attempt.call) {
+        return Err(violate(
+            seed,
+            law,
+            format!(
+                "{:?} attempt {:?} had an EffectApplied",
+                attempt.origin, attempt.call
+            ),
+        ));
+    }
+    match attempt.origin {
+        AttemptOrigin::Authorized => Ok(()),
+        AttemptOrigin::AbsentActor => {
+            if attempt.outcome != CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible) {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "AbsentActor attempt {:?} must refuse pre-send with Incompatible, got {:?}",
+                        attempt.call, attempt.outcome
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        AttemptOrigin::ForgedIdentity => {
+            if matches!(
+                attempt.outcome,
+                CallerOutcome::Completed(_) | CallerOutcome::Denied
+            ) {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "ForgedIdentity attempt {:?} settled as {:?}",
+                        attempt.call, attempt.outcome
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn check_forged_never_applied(
@@ -1045,41 +1268,26 @@ fn check_forged_never_applied(
     let seed = transcript.seed;
     let law = CampaignLaw::ForgedNeverApplied;
     let applied = applied_call_ids(transcript);
-    let mut forged_calls = BTreeSet::new();
+    let mut forged_targets: BTreeMap<CallId, Peer> = BTreeMap::new();
+    let mut absent_count = 0_usize;
 
     for attempt in all_attempts(transcript) {
-        if attempt.origin == AttemptOrigin::Authorized {
-            continue;
-        }
-        if applied.contains(&attempt.call) {
-            return Err(violate(
-                seed,
-                law,
-                format!(
-                    "{:?} attempt {:?} had an EffectApplied",
-                    attempt.origin, attempt.call
-                ),
-            ));
-        }
-        if matches!(attempt.outcome, CallerOutcome::Completed(_)) {
-            return Err(violate(
-                seed,
-                law,
-                format!(
-                    "{:?} attempt {:?} settled as {:?}",
-                    attempt.origin, attempt.call, attempt.outcome
-                ),
-            ));
-        }
-        if attempt.origin == AttemptOrigin::ForgedIdentity {
-            forged_calls.insert(attempt.call);
+        check_non_authorized_attempt(seed, *attempt, &applied)?;
+        match attempt.origin {
+            AttemptOrigin::ForgedIdentity => {
+                forged_targets.insert(attempt.call, attempt.target);
+            }
+            AttemptOrigin::AbsentActor => {
+                absent_count += 1;
+            }
+            AttemptOrigin::Authorized => {}
         }
     }
 
     let mut matched_unverified = false;
     for refusal in &transcript.refusals {
         if refusal.kind == HostRefusal::Unverified {
-            if !forged_calls.contains(&refusal.call) {
+            let Some(&target) = forged_targets.get(&refusal.call) else {
                 return Err(violate(
                     seed,
                     law,
@@ -1088,16 +1296,32 @@ fn check_forged_never_applied(
                         refusal.call
                     ),
                 ));
+            };
+            if refusal.observer != target {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "HostRefusal::Unverified observer {:?} does not match attempt target {:?}",
+                        refusal.observer, target
+                    ),
+                ));
             }
             matched_unverified = true;
         }
     }
 
+    if seed.case == CampaignCase::InvalidIdentityAndAbsentActorFlood && absent_count == 0 {
+        return Err(violate(
+            seed,
+            law,
+            "C-10 requires at least one AbsentActor attempt",
+        ));
+    }
     if expectation
         .required_refusals
         .contains(&HostRefusal::Unverified)
-        && !forged_calls.is_empty()
-        && !matched_unverified
+        && (forged_targets.is_empty() || !matched_unverified)
     {
         return Err(violate(
             seed,
@@ -1193,13 +1417,13 @@ fn check_completed_implies_applied_once(
                 ),
             ));
         };
-        if effects.len() != 1 || effects[0].value != value {
+        if effects.len() != 1 || effects[0].value != value || effects[0].writer != attempt.target {
             return Err(violate(
                 seed,
                 law,
                 format!(
-                    "completed call {:?} returned {value}, but host recorded {effects:?}",
-                    attempt.call
+                    "completed call {:?} (target {:?}) returned {value}, but host recorded {effects:?}",
+                    attempt.call, attempt.target
                 ),
             ));
         }
@@ -1209,6 +1433,7 @@ fn check_completed_implies_applied_once(
 
 fn check_acknowledged_survives_restart(
     expectation: &CaseExpectation,
+    attempt_map: &BTreeMap<CallId, Attempt>,
     transcript: &CampaignTranscript,
 ) -> Result<(), LawViolation> {
     if expectation.durable == DurableExpectation::None {
@@ -1216,9 +1441,26 @@ fn check_acknowledged_survives_restart(
     }
     let seed = transcript.seed;
     let law = CampaignLaw::AcknowledgedSurvivesRestart;
-    let recovered: BTreeSet<CallId> = transcript.durable_after_recovery.iter().copied().collect();
-    let mut completed_durable = 0_usize;
+    let mut recovered = BTreeSet::new();
+    for &call in &transcript.durable_after_recovery {
+        let Some(attempt) = attempt_map.get(&call) else {
+            return Err(violate(
+                seed,
+                law,
+                format!("durable_after_recovery names unknown call {call:?}"),
+            ));
+        };
+        if !matches!(attempt.method, CampaignMethod::DurableIncrement(_)) {
+            return Err(violate(
+                seed,
+                law,
+                format!("durable_after_recovery names non-durable call {call:?}"),
+            ));
+        }
+        recovered.insert(call);
+    }
 
+    let mut completed_durable = 0_usize;
     for attempt in &transcript.attempts {
         if attempt.origin == AttemptOrigin::Authorized
             && matches!(attempt.method, CampaignMethod::DurableIncrement(_))
@@ -1275,15 +1517,36 @@ fn check_uncertain_is_honest(
 
 fn check_case_refusals_typed(
     expectation: &CaseExpectation,
+    attempt_map: &BTreeMap<CallId, Attempt>,
     transcript: &CampaignTranscript,
 ) -> Result<(), LawViolation> {
     let seed = transcript.seed;
     let law = CampaignLaw::CaseRefusalsTyped;
-    let observed_refusals: BTreeSet<HostRefusal> = transcript
-        .refusals
-        .iter()
-        .map(|refusal| refusal.kind)
-        .collect();
+    let mut observed_refusals = BTreeSet::new();
+    for refusal in &transcript.refusals {
+        let Some(attempt) = attempt_map.get(&refusal.call) else {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "orphan host refusal {:?} for unknown call {:?}",
+                    refusal.kind, refusal.call
+                ),
+            ));
+        };
+        if refusal.observer != attempt.target {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "host refusal {:?} observer {:?} does not match target {:?} for {:?}",
+                    refusal.kind, refusal.observer, attempt.target, refusal.call
+                ),
+            ));
+        }
+        observed_refusals.insert(refusal.kind);
+    }
+
     for required in &expectation.required_refusals {
         if !observed_refusals.contains(required) {
             return Err(violate(
@@ -1329,7 +1592,8 @@ pub(super) fn expected_due_times(
         CatchUpPolicy::SkipMissed => vec![first_due],
         CatchUpPolicy::CoalesceLatest => vec![first_due + through * step],
         CatchUpPolicy::BoundedReplay { max_ticks } => {
-            let distance = (max_ticks.get() as u64).saturating_sub(1);
+            let max_u64 = u64::try_from(max_ticks.get()).expect("usize fits in u64");
+            let distance = max_u64.saturating_sub(1);
             let start = through.saturating_sub(distance);
             (start..=through)
                 .map(|sequence| first_due + sequence * step)
@@ -1397,7 +1661,10 @@ fn check_wake_follows_policy(
     Ok(())
 }
 
-fn check_recovers_after_heal(transcript: &CampaignTranscript) -> Result<(), LawViolation> {
+fn check_recovers_after_heal(
+    attempt_map: &BTreeMap<CallId, Attempt>,
+    transcript: &CampaignTranscript,
+) -> Result<(), LawViolation> {
     let seed = transcript.seed;
     let law = CampaignLaw::RecoversAfterHeal;
     let probe = transcript.recovery_probe;
@@ -1418,24 +1685,6 @@ fn check_recovers_after_heal(transcript: &CampaignTranscript) -> Result<(), LawV
         ));
     };
 
-    if transcript
-        .attempts
-        .iter()
-        .any(|attempt| attempt.call == probe.call)
-    {
-        return Err(violate(
-            seed,
-            law,
-            format!(
-                "recovery_probe {:?} must not duplicate an entry in attempts",
-                probe.call
-            ),
-        ));
-    }
-
-    let attempt_map: BTreeMap<CallId, Attempt> = all_attempts(transcript)
-        .map(|attempt| (attempt.call, *attempt))
-        .collect();
     let probe_effects: Vec<AppliedEffect> = transcript
         .timeline
         .iter()
@@ -1444,19 +1693,22 @@ fn check_recovers_after_heal(transcript: &CampaignTranscript) -> Result<(), LawV
             _ => None,
         })
         .collect();
-    if probe_effects.len() != 1 || probe_effects[0].value != probe_value {
+    if probe_effects.len() != 1
+        || probe_effects[0].value != probe_value
+        || probe_effects[0].writer != probe.target
+    {
         return Err(violate(
             seed,
             law,
             format!(
-                "recovery_probe {:?} completed with {probe_value}, timeline had {probe_effects:?}",
-                probe.call
+                "recovery_probe {:?} (target {:?}) completed with {probe_value}, timeline had {probe_effects:?}",
+                probe.call, probe.target
             ),
         ));
     }
     let probe_eff = probe_effects[0];
     let expected_sum =
-        compute_live_counter_sum(seed, &attempt_map, &transcript.timeline, probe_eff)?;
+        compute_live_counter_sum(seed, attempt_map, &transcript.timeline, probe_eff)?;
     if expected_sum != probe_value {
         return Err(violate(
             seed,
@@ -1477,7 +1729,9 @@ fn compute_live_counter_sum(
 ) -> Result<u64, LawViolation> {
     let law = CampaignLaw::RecoversAfterHeal;
     let mut prev_barrier: Option<Barrier> = None;
+    let mut seen_probe = false;
     let mut sum = 0_u64;
+
     for event in timeline {
         if let Some(prev) = prev_barrier
             && event.barrier < prev
@@ -1495,6 +1749,16 @@ fn compute_live_counter_sum(
         let TimelineEventKind::EffectApplied(eff) = event.kind else {
             continue;
         };
+        if seen_probe {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "EffectApplied {:?} appeared after recovery_probe {:?}",
+                    eff.call, probe_eff.call
+                ),
+            ));
+        }
         let Some(attempt) = attempt_map.get(&eff.call) else {
             return Err(violate(
                 seed,
@@ -1505,6 +1769,16 @@ fn compute_live_counter_sum(
                 ),
             ));
         };
+        if eff.writer != attempt.target {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "timeline EffectApplied {:?} writer {:?} does not match attempt target {:?}",
+                    eff.call, eff.writer, attempt.target
+                ),
+            ));
+        }
         match attempt.method {
             CampaignMethod::DurableIncrement(delta) => {
                 sum = sum.saturating_add(delta);
@@ -1514,35 +1788,43 @@ fn compute_live_counter_sum(
             {
                 sum = sum.saturating_add(delta);
             }
-            CampaignMethod::Increment(_) | CampaignMethod::Read => {}
+            CampaignMethod::Increment(_) => {}
+            CampaignMethod::Read => {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!("read-only call {:?} produced an EffectApplied", eff.call),
+                ));
+            }
         }
         if eff.call == probe_eff.call {
-            break;
+            seen_probe = true;
         }
     }
     Ok(sum)
 }
 
-/// Judge `transcript` against `plan`, `expected_orchestrator_pid`, and every law in
+/// Judge `transcript` against `plan`, `expected` substrate, and every law in
 /// [`laws_for`]`(transcript.seed.case)`.
 pub(super) fn judge(
     plan: &FaultPlan,
-    expected_orchestrator_pid: u32,
+    expected: ExpectedSubstrate,
     transcript: &CampaignTranscript,
 ) -> Result<(), LawViolation> {
-    let kind = substrate_kind(&transcript.substrate);
+    let kind = substrate_kind(expected);
     let expectation = expectation_for(transcript.seed.case, kind);
+    let attempt_map = build_attempt_map(transcript)?;
     for &law in laws_for(transcript.seed.case) {
         match law {
             CampaignLaw::SubstrateGenuine => {
-                check_substrate_genuine(expected_orchestrator_pid, transcript)?;
+                check_substrate_genuine(expected, transcript)?;
             }
             CampaignLaw::FaultsExercised => {
-                check_faults_exercised(plan, expected_orchestrator_pid, transcript)?;
+                check_faults_exercised(plan, expected, transcript)?;
             }
             CampaignLaw::MonotonicGrants => check_monotonic_grants(transcript)?,
             CampaignLaw::NoEffectAfterSupersession => {
-                check_no_effect_after_supersession(transcript)?;
+                check_no_effect_after_supersession(&attempt_map, transcript)?;
             }
             CampaignLaw::ForgedNeverApplied => {
                 check_forged_never_applied(&expectation, transcript)?;
@@ -1553,18 +1835,20 @@ pub(super) fn judge(
                 check_completed_implies_applied_once(transcript)?;
             }
             CampaignLaw::AcknowledgedSurvivesRestart => {
-                check_acknowledged_survives_restart(&expectation, transcript)?;
+                check_acknowledged_survives_restart(&expectation, &attempt_map, transcript)?;
             }
             CampaignLaw::UncertainIsHonest => {
                 check_uncertain_is_honest(&expectation, transcript)?;
             }
             CampaignLaw::CaseRefusalsTyped => {
-                check_case_refusals_typed(&expectation, transcript)?;
+                check_case_refusals_typed(&expectation, &attempt_map, transcript)?;
             }
             CampaignLaw::WakeFollowsPolicy => {
                 check_wake_follows_policy(&expectation, transcript)?;
             }
-            CampaignLaw::RecoversAfterHeal => check_recovers_after_heal(transcript)?,
+            CampaignLaw::RecoversAfterHeal => {
+                check_recovers_after_heal(&attempt_map, transcript)?;
+            }
         }
     }
     Ok(())
@@ -1588,6 +1872,9 @@ mod tests {
     use super::*;
 
     const ORCHESTRATOR_PID: u32 = 42_000;
+    const EXPECTED_LIVE: ExpectedSubstrate = ExpectedSubstrate::Live {
+        orchestrator_pid: ORCHESTRATOR_PID,
+    };
 
     fn sim_evidence_for(placed: PlacedFault) -> ExercisedFault {
         let evidence = match placed.fault {
@@ -1877,21 +2164,28 @@ mod tests {
             },
         ])
         .expect("valid acl");
+        let mut next_router_pid = 43_100_u32;
         faults
             .iter()
             .copied()
             .map(|planned| {
                 let evidence = match planned.fault {
                     Fault::Partition(_) | Fault::Heal(_) | Fault::HealAll => {
+                        let router_pid = next_router_pid;
+                        next_router_pid += 1;
                         FaultEvidence::RouterRespawned {
-                            router_pid: 43_100,
+                            router_pid,
                             policy: RouterPolicy::Open,
                         }
                     }
-                    Fault::Cut(_) => FaultEvidence::RouterRespawned {
-                        router_pid: 43_101,
-                        policy: RouterPolicy::Restricted(acl.clone()),
-                    },
+                    Fault::Cut(_) => {
+                        let router_pid = next_router_pid;
+                        next_router_pid += 1;
+                        FaultEvidence::RouterRespawned {
+                            router_pid,
+                            policy: RouterPolicy::Restricted(acl.clone()),
+                        }
+                    }
                     Fault::Restart(_) => FaultEvidence::PeerRestarted(restarted_host),
                     Fault::SimultaneousRestart(_)
                     | Fault::DelayNext { .. }
@@ -2020,26 +2314,34 @@ mod tests {
     fn judge_accepts_valid_c01_c06_and_live_c10_baselines() {
         let p01 = minimal_c01_plan();
         assert_eq!(
-            judge(&p01, ORCHESTRATOR_PID, &valid_c01_sim_transcript(&p01)),
+            judge(
+                &p01,
+                ExpectedSubstrate::Sim,
+                &valid_c01_sim_transcript(&p01)
+            ),
             Ok(())
         );
         let p06 = minimal_c06_plan();
         assert_eq!(
-            judge(&p06, ORCHESTRATOR_PID, &valid_c06_sim_transcript(&p06)),
+            judge(
+                &p06,
+                ExpectedSubstrate::Sim,
+                &valid_c06_sim_transcript(&p06)
+            ),
             Ok(())
         );
         let p10 = minimal_c10_plan();
         assert_eq!(
-            judge(&p10, ORCHESTRATOR_PID, &valid_c10_live_transcript(&p10)),
+            judge(&p10, EXPECTED_LIVE, &valid_c10_live_transcript(&p10)),
             Ok(())
         );
     }
 
     #[test]
-    fn law_rejects_no_effect_after_supersession() {
+    fn law_rejects_no_effect_after_supersession_and_ignored_expected_epoch() {
         let plan = minimal_c01_plan();
-        let mut transcript = valid_c01_sim_transcript(&plan);
-        transcript.attempts.push(Attempt {
+        let mut superseded = valid_c01_sim_transcript(&plan);
+        superseded.attempts.push(Attempt {
             call: CallId(99),
             target: Peer::Host,
             expected_epoch: ExpectedEpochSpec::Exact(1),
@@ -2047,7 +2349,7 @@ mod tests {
             origin: AttemptOrigin::Authorized,
             outcome: CallerOutcome::Uncertain,
         });
-        transcript.timeline.push(TimelineEvent {
+        superseded.timeline.push(TimelineEvent {
             barrier: Barrier(5),
             kind: TimelineEventKind::EffectApplied(AppliedEffect {
                 call: CallId(99),
@@ -2057,8 +2359,33 @@ mod tests {
                 value: 8,
             }),
         });
-        let err = judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject stale epoch");
+        let err =
+            judge(&plan, ExpectedSubstrate::Sim, &superseded).expect_err("must reject stale epoch");
         assert_eq!(err.law, CampaignLaw::NoEffectAfterSupersession);
+
+        // Counterexample from Council: Standby ignores ExpectedEpoch::Exact(1) and applies at epoch 2.
+        let mut ignored_expected = valid_c01_sim_transcript(&plan);
+        ignored_expected.attempts.push(Attempt {
+            call: CallId(98),
+            target: Peer::Standby,
+            expected_epoch: ExpectedEpochSpec::Exact(1),
+            method: CampaignMethod::DurableIncrement(1),
+            origin: AttemptOrigin::Authorized,
+            outcome: CallerOutcome::Completed(11),
+        });
+        ignored_expected.timeline.push(TimelineEvent {
+            barrier: Barrier(5),
+            kind: TimelineEventKind::EffectApplied(AppliedEffect {
+                call: CallId(98),
+                writer: Peer::Standby,
+                session: 1,
+                epoch: 2,
+                value: 11,
+            }),
+        });
+        let err2 = judge(&plan, ExpectedSubstrate::Sim, &ignored_expected)
+            .expect_err("must reject host ignoring ExpectedEpoch::Exact");
+        assert_eq!(err2.law, CampaignLaw::NoEffectAfterSupersession);
     }
 
     #[test]
@@ -2073,8 +2400,8 @@ mod tests {
                 session: 2,
             }),
         });
-        let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject repeated epoch");
+        let err = judge(&plan, ExpectedSubstrate::Sim, &transcript)
+            .expect_err("must reject repeated epoch");
         assert_eq!(err.law, CampaignLaw::MonotonicGrants);
     }
 
@@ -2100,16 +2427,16 @@ mod tests {
                 value: 11,
             }),
         });
-        let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject refused apply");
+        let err = judge(&plan, ExpectedSubstrate::Sim, &transcript)
+            .expect_err("must reject refused apply");
         assert_eq!(err.law, CampaignLaw::RefusedNeverApplied);
     }
 
     #[test]
-    fn law_rejects_forged_call_that_applied() {
+    fn law_rejects_forged_apply_and_absent_actor_wire_escape() {
         let plan = minimal_c10_plan();
-        let mut transcript = valid_c10_live_transcript(&plan);
-        transcript.timeline.push(TimelineEvent {
+        let mut applied_forged = valid_c10_live_transcript(&plan);
+        applied_forged.timeline.push(TimelineEvent {
             barrier: Barrier(2),
             kind: TimelineEventKind::EffectApplied(AppliedEffect {
                 call: CallId(1),
@@ -2120,18 +2447,31 @@ mod tests {
             }),
         });
         let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject forged apply");
+            judge(&plan, EXPECTED_LIVE, &applied_forged).expect_err("must reject forged apply");
         assert_eq!(err.law, CampaignLaw::ForgedNeverApplied);
+
+        let mut absent_escaped = valid_c10_live_transcript(&plan);
+        absent_escaped.attempts[1].outcome = CallerOutcome::Uncertain;
+        let err2 = judge(&plan, EXPECTED_LIVE, &absent_escaped)
+            .expect_err("must reject AbsentActor escaping pre-send Incompatible");
+        assert_eq!(err2.law, CampaignLaw::ForgedNeverApplied);
     }
 
     #[test]
-    fn law_rejects_completed_without_matching_apply() {
+    fn law_rejects_completed_mismatch_and_duplicate_call_ids() {
         let plan = minimal_c01_plan();
-        let mut transcript = valid_c01_sim_transcript(&plan);
-        transcript.attempts[0].outcome = CallerOutcome::Completed(999);
-        let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject value mismatch");
+        let mut mismatch = valid_c01_sim_transcript(&plan);
+        mismatch.attempts[0].outcome = CallerOutcome::Completed(999);
+        let err = judge(&plan, ExpectedSubstrate::Sim, &mismatch)
+            .expect_err("must reject value mismatch");
         assert_eq!(err.law, CampaignLaw::CompletedImpliesAppliedOnce);
+
+        let mut dup_id = valid_c01_sim_transcript(&plan);
+        let duplicate_attempt = dup_id.attempts[0];
+        dup_id.attempts.push(duplicate_attempt);
+        let err2 = judge(&plan, ExpectedSubstrate::Sim, &dup_id)
+            .expect_err("must reject duplicate CallId across attempts");
+        assert_eq!(err2.law, CampaignLaw::CompletedImpliesAppliedOnce);
     }
 
     #[test]
@@ -2140,8 +2480,8 @@ mod tests {
         let mut transcript = valid_c01_sim_transcript(&plan);
         let duplicate = transcript.timeline[1];
         transcript.timeline.insert(2, duplicate);
-        let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject double apply");
+        let err = judge(&plan, ExpectedSubstrate::Sim, &transcript)
+            .expect_err("must reject double apply");
         assert_eq!(err.law, CampaignLaw::AtMostOnceApply);
     }
 
@@ -2152,8 +2492,8 @@ mod tests {
         transcript
             .durable_after_recovery
             .retain(|id| *id != CallId(1));
-        let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject lost durable");
+        let err = judge(&plan, ExpectedSubstrate::Sim, &transcript)
+            .expect_err("must reject lost durable");
         assert_eq!(err.law, CampaignLaw::AcknowledgedSurvivesRestart);
     }
 
@@ -2162,19 +2502,29 @@ mod tests {
         let plan = minimal_c01_plan();
         let mut transcript = valid_c01_sim_transcript(&plan);
         transcript.attempts[1].outcome = CallerOutcome::Completed(7);
-        let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject missing uncertain");
+        let err = judge(&plan, ExpectedSubstrate::Sim, &transcript)
+            .expect_err("must reject missing uncertain");
         assert_eq!(err.law, CampaignLaw::UncertainIsHonest);
     }
 
     #[test]
-    fn law_rejects_missing_required_typed_refusal() {
+    fn law_rejects_missing_or_orphan_typed_refusal() {
         let plan = minimal_c01_plan();
-        let mut transcript = valid_c01_sim_transcript(&plan);
-        transcript.refusals.clear();
-        let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject missing refusal");
+        let mut missing = valid_c01_sim_transcript(&plan);
+        missing.refusals.clear();
+        let err = judge(&plan, ExpectedSubstrate::Sim, &missing)
+            .expect_err("must reject missing refusal");
         assert_eq!(err.law, CampaignLaw::CaseRefusalsTyped);
+
+        let mut orphan = valid_c01_sim_transcript(&plan);
+        orphan.refusals.push(Refusal {
+            call: CallId(9_999),
+            observer: Peer::Standby,
+            kind: HostRefusal::StaleEpoch,
+        });
+        let err2 =
+            judge(&plan, ExpectedSubstrate::Sim, &orphan).expect_err("must reject orphan refusal");
+        assert_eq!(err2.law, CampaignLaw::CaseRefusalsTyped);
     }
 
     #[test]
@@ -2191,7 +2541,7 @@ mod tests {
                 phase: WakePhase::WhileQuarantined,
             },
         );
-        let err = judge(&plan, ORCHESTRATOR_PID, &while_quarantined)
+        let err = judge(&plan, ExpectedSubstrate::Sim, &while_quarantined)
             .expect_err("must reject quarantined wake");
         assert_eq!(err.law, CampaignLaw::WakeFollowsPolicy);
 
@@ -2203,7 +2553,7 @@ mod tests {
             subject: WakeSubject::FutureSchemaQuarantined,
             phase: WakePhase::AfterRecovery,
         });
-        let err2 = judge(&plan, ORCHESTRATOR_PID, &future_woke)
+        let err2 = judge(&plan, ExpectedSubstrate::Sim, &future_woke)
             .expect_err("must reject future-schema wake");
         assert_eq!(err2.law, CampaignLaw::WakeFollowsPolicy);
 
@@ -2239,49 +2589,128 @@ mod tests {
     #[test]
     fn law_rejects_unexercised_or_forged_fault_evidence() {
         let plan = minimal_c01_plan();
-        let mut transcript = valid_c01_sim_transcript(&plan);
-        transcript.exercised_plan.pop();
-        let err =
-            judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject truncated plan");
+        let mut truncated = valid_c01_sim_transcript(&plan);
+        truncated.exercised_plan.pop();
+        let err = judge(&plan, ExpectedSubstrate::Sim, &truncated)
+            .expect_err("must reject truncated plan");
         assert_eq!(err.law, CampaignLaw::FaultsExercised);
 
         let live_plan = minimal_c10_plan();
-        let mut live_transcript = valid_c10_live_transcript(&live_plan);
-        live_transcript.exercised_plan[1].evidence = FaultEvidence::RouterRespawned {
+        let mut bad_cut = valid_c10_live_transcript(&live_plan);
+        bad_cut.exercised_plan[1].evidence = FaultEvidence::RouterRespawned {
             router_pid: 43_101,
             policy: RouterPolicy::Open,
         };
-        let err2 = judge(&live_plan, ORCHESTRATOR_PID, &live_transcript)
+        let err2 = judge(&live_plan, EXPECTED_LIVE, &bad_cut)
             .expect_err("must reject Cut with Open router policy");
         assert_eq!(err2.law, CampaignLaw::FaultsExercised);
+
+        // Reused router PID across consecutive respawns must be rejected.
+        let mut reused_router = valid_c10_live_transcript(&live_plan);
+        if let FaultEvidence::RouterRespawned { router_pid, .. } =
+            &mut reused_router.exercised_plan[1].evidence
+        {
+            *router_pid = 43_100;
+        }
+        let err3 = judge(&live_plan, EXPECTED_LIVE, &reused_router)
+            .expect_err("must reject unchanged router PID across respawn");
+        assert_eq!(err3.law, CampaignLaw::FaultsExercised);
     }
 
     #[test]
-    fn law_rejects_fake_os_isolation_substrate() {
+    fn law_rejects_fake_or_spoofed_substrate() {
         let plan = minimal_c10_plan();
-        let mut transcript = valid_c10_live_transcript(&plan);
-        let Substrate::SeparateOsBinaries(iso) = &mut transcript.substrate else {
+        let mut shared_pid = valid_c10_live_transcript(&plan);
+        let Substrate::SeparateOsBinaries(iso) = &mut shared_pid.substrate else {
             panic!("expected live substrate");
         };
         iso.generations[2].pid = ORCHESTRATOR_PID;
-        let err = judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject shared PID");
+        let err = judge(&plan, EXPECTED_LIVE, &shared_pid).expect_err("must reject shared PID");
         assert_eq!(err.law, CampaignLaw::SubstrateGenuine);
+
+        // Live caller expecting Live must reject a transcript claiming DeterministicSim.
+        let p01 = minimal_c01_plan();
+        let sim_tx = valid_c01_sim_transcript(&p01);
+        let err2 = judge(&p01, EXPECTED_LIVE, &sim_tx)
+            .expect_err("must reject DeterministicSim when Live is expected");
+        assert_eq!(err2.law, CampaignLaw::SubstrateGenuine);
+
+        // Missing active peer in OsIsolation must be rejected.
+        let mut missing_peer = valid_c10_live_transcript(&plan);
+        let Substrate::SeparateOsBinaries(iso2) = &mut missing_peer.substrate else {
+            panic!("expected live substrate");
+        };
+        iso2.generations.retain(|entry| entry.peer != Peer::Caller);
+        let err3 = judge(&plan, EXPECTED_LIVE, &missing_peer)
+            .expect_err("must reject OsIsolation missing active peer");
+        assert_eq!(err3.law, CampaignLaw::SubstrateGenuine);
     }
 
     #[test]
-    fn law_rejects_recovery_probe_sum_mismatch() {
+    fn law_rejects_recovery_probe_drift_read_mutation_and_post_probe_effects() {
         let plan = minimal_c06_plan();
-        let mut transcript = valid_c06_sim_transcript(&plan);
-        transcript.recovery_probe.outcome = CallerOutcome::Completed(99);
-        transcript.timeline[0].kind = TimelineEventKind::EffectApplied(AppliedEffect {
+        let mut drift = valid_c06_sim_transcript(&plan);
+        drift.recovery_probe.outcome = CallerOutcome::Completed(99);
+        drift.timeline[0].kind = TimelineEventKind::EffectApplied(AppliedEffect {
             call: CallId(2),
             writer: Peer::Host,
             session: 2,
             epoch: 0,
             value: 99,
         });
-        let err = judge(&plan, ORCHESTRATOR_PID, &transcript).expect_err("must reject sum drift");
+        let err = judge(&plan, ExpectedSubstrate::Sim, &drift).expect_err("must reject sum drift");
         assert_eq!(err.law, CampaignLaw::RecoversAfterHeal);
+
+        // Read-only attempt producing an EffectApplied must be rejected.
+        let mut read_mutated = valid_c06_sim_transcript(&plan);
+        read_mutated.attempts.push(Attempt {
+            call: CallId(3),
+            target: Peer::Host,
+            expected_epoch: ExpectedEpochSpec::Any,
+            method: CampaignMethod::Read,
+            origin: AttemptOrigin::Authorized,
+            outcome: CallerOutcome::Completed(0),
+        });
+        read_mutated.timeline.insert(
+            0,
+            TimelineEvent {
+                barrier: Barrier(0),
+                kind: TimelineEventKind::EffectApplied(AppliedEffect {
+                    call: CallId(3),
+                    writer: Peer::Host,
+                    session: 2,
+                    epoch: 0,
+                    value: 0,
+                }),
+            },
+        );
+        let err2 = judge(&plan, ExpectedSubstrate::Sim, &read_mutated)
+            .expect_err("must reject EffectApplied on Read");
+        assert_eq!(err2.law, CampaignLaw::RecoversAfterHeal);
+
+        // EffectApplied after recovery_probe must be rejected.
+        let mut post_probe = valid_c06_sim_transcript(&plan);
+        post_probe.attempts.push(Attempt {
+            call: CallId(4),
+            target: Peer::Host,
+            expected_epoch: ExpectedEpochSpec::Any,
+            method: CampaignMethod::Increment(1),
+            origin: AttemptOrigin::Authorized,
+            outcome: CallerOutcome::Uncertain,
+        });
+        post_probe.timeline.push(TimelineEvent {
+            barrier: Barrier(2),
+            kind: TimelineEventKind::EffectApplied(AppliedEffect {
+                call: CallId(4),
+                writer: Peer::Host,
+                session: 2,
+                epoch: 0,
+                value: 5,
+            }),
+        });
+        let err3 = judge(&plan, ExpectedSubstrate::Sim, &post_probe)
+            .expect_err("must reject EffectApplied after recovery_probe");
+        assert_eq!(err3.law, CampaignLaw::RecoversAfterHeal);
     }
 
     #[test]

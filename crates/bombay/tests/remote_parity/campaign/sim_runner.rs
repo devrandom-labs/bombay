@@ -1,46 +1,36 @@
 //! Deterministic [`ClusterSimulator`] backend for the `C-01..C-10` campaign suite.
 //!
-//! Reuses [`SimActorSlot`] (real [`bombay_engine::Driver`]), [`SimulatedMeshIdentity`],
-//! [`ReplayWindow`], [`RequestSequence`], wire `envelope`, and
-//! [`check_compatibility`] over [`NodeAdvertisement`] with zero Tokio runtime.
+//! Directly reuses [`ParitySimHost`] (`SimActorSlot`/`bombay_engine::Driver`,
+//! [`SimulatedMeshIdentity`], [`ReplayWindow`], [`RequestSequence`], wire `envelope`,
+//! and [`check_compatibility`] over [`NodeAdvertisement`]) with zero Tokio runtime.
 
 use core::convert::Infallible;
 use core::num::NonZeroU64;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::domain::auth::{ReplayWindow, RequestSequence};
 use crate::ports::identity::{
-    ActorHost, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits,
-    AdvertisementRouteInput, AdvertisementVersion, AuthorityTime, CallerSession,
-    CompatibilityRequirement, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, NodeAdvertisement,
-    NodeAdvertisementInput, Operation, OperationPermission, PrincipalAid, ProofSubject,
-    ProtectionInput, RequestBinding, RequestScope, ScopedActorId, TenantId, VerificationContext,
-    VerificationInput, check_compatibility,
+    AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput,
+    AdvertisementVersion, AuthorityTime, DiscoveryEpoch, ForwardingSupport, NodeAdvertisement,
+    NodeAdvertisementInput, TenantId,
 };
-use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use crate::remote::{MeshIdentity, RemoteCallError, RemoteRefusal};
-use crate::remote_adapter::envelope;
+use crate::ports::transport::Endpoint;
+use crate::remote::{RemoteCallError, RemoteRefusal};
 use crate::sim::{
-    ClusterSimulator, HostId, HostInput, HostStep, LinkState, PacketAction, PacketId,
-    ScenarioEvent, ScenarioInput, SimHost,
+    ClusterSimulator, HostId, LinkState, PacketAction, PacketId, ScenarioEvent, ScenarioInput,
 };
-use crate::testing::SimulatedMeshIdentity;
 
+use super::super::scenario::CallSettlement;
 use super::super::sim_runner::{
-    CALL_DEADLINE, FORGED_SECRET, GateState, PACKET_LIMIT, PRIMARY_PROTOCOL, QueuedRequest,
-    REPLAY_CAPACITY, SECRET, SimActorCommand, SimActorSlot, actor_name, operation_name,
-    poll_immediate, protocol_name, sim_deployment, sim_network,
+    CALL_DEADLINE, CallMethod, CallTargetActor, CompatibilityProbe, OutboundCallSpec, PACKET_LIMIT,
+    PRIMARY_PROTOCOL, ParitySimConfig, ParitySimHost, ParitySimInput, ParitySimObservation,
+    ProofAuthenticity, SimHostPolicy, protocol_name, sim_deployment, start_host,
 };
 use super::fault::{Fault, FaultPlan, HEAL_ALL_STEP, Peer, PlacedFault, SkeletonStep};
 use super::law::{
     AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CallerOutcome, CampaignMethod,
-    CampaignTranscript, ExercisedFault, ExpectedEpochSpec, FaultEvidence, HostRefusal,
-    PreSendRefusal, Refusal, TimelineEvent, TimelineEventKind, classify_remote_call,
+    CampaignTranscript, ExercisedFault, ExpectedEpochSpec, FaultEvidence, HostRefusal, Refusal,
+    TimelineEvent, TimelineEventKind, classify_remote_call,
 };
 use super::{CampaignCase, CampaignRunner, CampaignSeed, PeerGeneration, Substrate};
 
@@ -66,73 +56,9 @@ impl CampaignRunner for CampaignSimRunner {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-struct WireCallArgs {
-    call_id: u32,
-    delta: u64,
-}
-
-#[derive(Clone, Debug)]
-struct CampaignHostConfig {
-    peer: Peer,
-}
-
-#[derive(Clone, Debug)]
-struct SimCallRequest {
-    call: CallId,
-    target_peer: Peer,
-    target_endpoint: Endpoint,
-    target_advertisement: NodeAdvertisement,
-    expected_epoch: ExpectedEpochSpec,
-    method: CampaignMethod,
-    origin: AttemptOrigin,
-}
-
-#[derive(Debug)]
-enum CampaignHostInput {
-    SendCall(SimCallRequest),
-}
-
-#[derive(Debug)]
-enum CampaignHostObservation {
-    AttemptSettled(Attempt),
-    EffectApplied(AppliedEffect),
-    HostRefused(Refusal),
-    StaleOrReplayDropped,
-}
-
-struct PendingSimCall {
-    call: CallId,
-    target: Peer,
-    expected_epoch: ExpectedEpochSpec,
-    method: CampaignMethod,
-    origin: AttemptOrigin,
-    binding: RequestBinding,
-    deadline: Duration,
-}
-
-struct CampaignSimHost {
-    peer: Peer,
-    endpoint: Endpoint,
-    session_number: u64,
-    now: Duration,
-    identity: SimulatedMeshIdentity,
-    forged_identity: SimulatedMeshIdentity,
-    sequence: RequestSequence,
-    replay: ReplayWindow,
-    primary: SimActorSlot,
-    outstanding: BTreeMap<u64, PendingSimCall>,
-}
-
-fn parse_session_generation(endpoint: &Endpoint) -> u64 {
-    endpoint
-        .session()
-        .as_str()
-        .rsplit('-')
-        .next()
-        .and_then(|suffix| suffix.parse::<u64>().ok())
-        .unwrap_or(1)
-}
+#[derive(Debug, thiserror::Error)]
+#[error("SIM transport handoff refused")]
+struct SimTransportRefusal;
 
 fn host_advertisement(endpoint: &Endpoint, generation: u8) -> NodeAdvertisement {
     let ep_name = format!(
@@ -169,343 +95,6 @@ fn host_advertisement(endpoint: &Endpoint, generation: u8) -> NodeAdvertisement 
     .expect("valid SIM host advertisement")
 }
 
-impl CampaignSimHost {
-    fn build_binding(&mut self, req: &SimCallRequest) -> RequestBinding {
-        let sequence = self
-            .sequence
-            .issue()
-            .expect("simulator sequence never exhausts");
-        let op_name = match req.method {
-            CampaignMethod::Increment(_) | CampaignMethod::DurableIncrement(_) => "increment",
-            CampaignMethod::Read => "value",
-        };
-        RequestBinding {
-            caller: CallerSession {
-                principal: PrincipalAid::from(self.endpoint.node().clone()),
-                runtime: self.endpoint.session().clone(),
-            },
-            deployment: sim_deployment(),
-            scope: RequestScope {
-                tenant: TenantId::default(),
-                actor: ScopedActorId {
-                    controller: PrincipalAid::from(req.target_endpoint.node().clone()),
-                    name: actor_name(PRIMARY_PROTOCOL),
-                },
-                protocol: protocol_name(PRIMARY_PROTOCOL),
-                operation: Operation {
-                    name: operation_name(op_name),
-                    permission: OperationPermission::Send,
-                },
-            },
-            target: ActorHost {
-                node: req.target_endpoint.node().clone(),
-                runtime: req.target_endpoint.session().clone(),
-                generation: 0,
-            },
-            sequence,
-            grant_issuer: PrincipalAid::from(req.target_endpoint.node().clone()),
-            authority_revision: 0,
-            forwarding: None,
-        }
-    }
-
-    fn send_call(
-        &mut self,
-        req: &SimCallRequest,
-        step: &mut HostStep<'_, CampaignHostObservation>,
-    ) {
-        let required_protocol = match req.origin {
-            AttemptOrigin::AbsentActor => protocol_name(ABSENT_PROTOCOL),
-            AttemptOrigin::Authorized | AttemptOrigin::ForgedIdentity => {
-                protocol_name(PRIMARY_PROTOCOL)
-            }
-        };
-        let deployment = sim_deployment();
-        let tenant = TenantId::default();
-        let requirement = CompatibilityRequirement {
-            deployment: &deployment,
-            tenant: &tenant,
-            wire_version: NonZeroU64::MIN,
-            protocol: &required_protocol,
-            schema_version: NonZeroU64::MIN,
-        };
-        if let Err(compat) = check_compatibility(&req.target_advertisement, &requirement) {
-            let outcome = classify_remote_call::<Infallible>(Err(RemoteCallError::Refused(
-                RemoteRefusal::Incompatible(compat),
-            )));
-            step.observe(CampaignHostObservation::AttemptSettled(Attempt {
-                call: req.call,
-                target: req.target_peer,
-                expected_epoch: req.expected_epoch,
-                method: req.method,
-                origin: req.origin,
-                outcome,
-            }));
-            return;
-        }
-
-        let binding = self.build_binding(req);
-        let wire_args = WireCallArgs {
-            call_id: req.call.0,
-            delta: req.method.mutation_delta().unwrap_or(0),
-        };
-        let args = serde_json::to_value(wire_args).expect("encode wire call args");
-        let protected = envelope::encode_request(&binding, &args).expect("encode request");
-        let signer = match req.origin {
-            AttemptOrigin::ForgedIdentity => &self.forged_identity,
-            AttemptOrigin::Authorized | AttemptOrigin::AbsentActor => &self.identity,
-        };
-        let proof = poll_immediate(signer.protect(ProtectionInput {
-            protected: &protected,
-            subject: ProofSubject::Request(&binding),
-        }))
-        .expect("protect request");
-        let datagram = Datagram::new(Arc::from(protected), Arc::from(proof));
-
-        match step.try_send(&req.target_endpoint, datagram) {
-            Handoff::Enqueued | Handoff::Uncertain { .. } => {
-                self.outstanding.insert(
-                    binding.sequence,
-                    PendingSimCall {
-                        call: req.call,
-                        target: req.target_peer,
-                        expected_epoch: req.expected_epoch,
-                        method: req.method,
-                        origin: req.origin,
-                        binding,
-                        deadline: self.now + CALL_DEADLINE,
-                    },
-                );
-            }
-            Handoff::Refused { .. } => {
-                step.observe(CampaignHostObservation::AttemptSettled(Attempt {
-                    call: req.call,
-                    target: req.target_peer,
-                    expected_epoch: req.expected_epoch,
-                    method: req.method,
-                    origin: req.origin,
-                    outcome: CallerOutcome::RefusedPreSend(PreSendRefusal::Transport),
-                }));
-            }
-        }
-    }
-
-    fn send_reply(
-        &self,
-        to: &Endpoint,
-        binding: &RequestBinding,
-        value: u64,
-        step: &mut HostStep<'_, CampaignHostObservation>,
-    ) {
-        let output = Value::from(value);
-        let protected = envelope::encode_reply(binding, &output).expect("encode reply");
-        let proof = poll_immediate(self.identity.protect(ProtectionInput {
-            protected: &protected,
-            subject: ProofSubject::Reply(binding),
-        }))
-        .expect("protect reply");
-        let _handoff = step.try_send(to, Datagram::new(Arc::from(protected), Arc::from(proof)));
-    }
-
-    fn try_settle_outstanding(
-        &mut self,
-        datagram: &Datagram,
-        step: &mut HostStep<'_, CampaignHostObservation>,
-    ) -> bool {
-        if self.outstanding.is_empty() {
-            return false;
-        }
-        let matched = self.outstanding.iter().find_map(|(seq, pending)| {
-            let verified = poll_immediate(self.identity.verify(VerificationInput {
-                protected: datagram.protected(),
-                proof: datagram.proof(),
-                context: VerificationContext::Expected(ProofSubject::Reply(&pending.binding)),
-            }))
-            .ok()?;
-            if verified.request_binding() != Some(&pending.binding) {
-                return None;
-            }
-            let value: u64 = envelope::decode_reply(datagram.protected(), &pending.binding).ok()?;
-            Some((*seq, value))
-        });
-        if let Some((sequence, value)) = matched {
-            let pending = self
-                .outstanding
-                .remove(&sequence)
-                .expect("matched sequence must exist");
-            step.observe(CampaignHostObservation::AttemptSettled(Attempt {
-                call: pending.call,
-                target: pending.target,
-                expected_epoch: pending.expected_epoch,
-                method: pending.method,
-                origin: pending.origin,
-                outcome: CallerOutcome::Completed(value),
-            }));
-            return true;
-        }
-        false
-    }
-
-    fn handle_inbound_packet(
-        &mut self,
-        from: &Endpoint,
-        datagram: &Datagram,
-        step: &mut HostStep<'_, CampaignHostObservation>,
-    ) {
-        if self.try_settle_outstanding(datagram, step) {
-            return;
-        }
-        let Ok(decoded) = envelope::decode_request(datagram.protected()) else {
-            step.observe(CampaignHostObservation::StaleOrReplayDropped);
-            return;
-        };
-        let Ok(wire_args) = serde_json::from_value::<WireCallArgs>(decoded.arguments) else {
-            step.observe(CampaignHostObservation::StaleOrReplayDropped);
-            return;
-        };
-        let binding = decoded.binding;
-        if binding.deployment != sim_deployment()
-            || binding.target.node != *self.endpoint.node()
-            || binding.target.runtime != *self.endpoint.session()
-            || binding.target.generation != 0
-        {
-            step.observe(CampaignHostObservation::StaleOrReplayDropped);
-            return;
-        }
-        let deployment = sim_deployment();
-        let verified: Result<Arc<EvidenceClaims>, _> =
-            poll_immediate(self.identity.verify(VerificationInput {
-                protected: datagram.protected(),
-                proof: datagram.proof(),
-                context: VerificationContext::InboundRequest {
-                    deployment: &deployment,
-                },
-            }));
-        let Ok(claims) = verified else {
-            step.observe(CampaignHostObservation::HostRefused(Refusal {
-                call: CallId(wire_args.call_id),
-                observer: self.peer,
-                kind: HostRefusal::Unverified,
-            }));
-            return;
-        };
-        if claims.request_binding() != Some(&binding) {
-            step.observe(CampaignHostObservation::HostRefused(Refusal {
-                call: CallId(wire_args.call_id),
-                observer: self.peer,
-                kind: HostRefusal::Unverified,
-            }));
-            return;
-        }
-        if self
-            .replay
-            .inspect(&binding.caller, binding.sequence)
-            .is_err()
-            || self
-                .replay
-                .reserve(&binding.caller, binding.sequence)
-                .is_err()
-        {
-            step.observe(CampaignHostObservation::StaleOrReplayDropped);
-            return;
-        }
-        let command = if binding.scope.operation.name.as_str() == "increment" {
-            SimActorCommand::Increment(wire_args.delta)
-        } else {
-            SimActorCommand::ReadValue
-        };
-        let request = QueuedRequest {
-            from: from.clone(),
-            binding,
-            command,
-        };
-        if let Some((reply_to, reply_binding, value)) = self.primary.admit(request) {
-            if matches!(command, SimActorCommand::Increment(_)) {
-                step.observe(CampaignHostObservation::EffectApplied(AppliedEffect {
-                    call: CallId(wire_args.call_id),
-                    writer: self.peer,
-                    session: self.session_number,
-                    epoch: 0,
-                    value,
-                }));
-            }
-            self.send_reply(&reply_to, &reply_binding, value, step);
-        }
-    }
-
-    fn expire_timeouts(&mut self, now: Duration, step: &mut HostStep<'_, CampaignHostObservation>) {
-        self.now = now;
-        let expired: Vec<u64> = self
-            .outstanding
-            .iter()
-            .filter(|(_, pending)| pending.deadline <= now)
-            .map(|(seq, _)| *seq)
-            .collect();
-        for sequence in expired {
-            let pending = self
-                .outstanding
-                .remove(&sequence)
-                .expect("expired sequence must exist");
-            step.observe(CampaignHostObservation::AttemptSettled(Attempt {
-                call: pending.call,
-                target: pending.target,
-                expected_epoch: pending.expected_epoch,
-                method: pending.method,
-                origin: pending.origin,
-                outcome: CallerOutcome::Uncertain,
-            }));
-        }
-    }
-}
-
-impl SimHost for CampaignSimHost {
-    type Config = CampaignHostConfig;
-    type Input = CampaignHostInput;
-    type Observation = CampaignHostObservation;
-    type StartupError = Infallible;
-
-    fn boot(config: &Self::Config, endpoint: &Endpoint, now: Duration) -> Result<Self, Infallible> {
-        let identity = SimulatedMeshIdentity::new(
-            endpoint.node().clone(),
-            sim_deployment(),
-            sim_network(),
-            SECRET,
-        );
-        let forged_identity = SimulatedMeshIdentity::new(
-            endpoint.node().clone(),
-            sim_deployment(),
-            sim_network(),
-            FORGED_SECRET,
-        );
-        Ok(Self {
-            peer: config.peer,
-            endpoint: endpoint.clone(),
-            session_number: parse_session_generation(endpoint),
-            now,
-            identity,
-            forged_identity,
-            sequence: RequestSequence::default(),
-            replay: ReplayWindow::new(REPLAY_CAPACITY),
-            primary: SimActorSlot::boot(16, GateState::Open),
-            outstanding: BTreeMap::new(),
-        })
-    }
-
-    fn advance(
-        &mut self,
-        input: HostInput<Self::Input>,
-        step: &mut HostStep<'_, Self::Observation>,
-    ) {
-        match input {
-            HostInput::Local(CampaignHostInput::SendCall(req)) => self.send_call(&req, step),
-            HostInput::Packet { from, datagram } => {
-                self.handle_inbound_packet(&from, &datagram, step);
-            }
-            HostInput::Tick(now) => self.expire_timeouts(now, step),
-        }
-    }
-}
-
 fn peer_host_id(peer: Peer) -> HostId {
     match peer {
         Peer::Caller => CALLER_HOST_ID,
@@ -516,44 +105,71 @@ fn peer_host_id(peer: Peer) -> HostId {
     }
 }
 
-fn start_sim_host(sim: &mut ClusterSimulator<CampaignSimHost>, host: HostId) -> Endpoint {
-    let events = sim
-        .advance(ScenarioInput::Start(host))
-        .expect("SIM host starts");
-    for event in events {
-        if let ScenarioEvent::Started { endpoint, .. } = event {
-            return endpoint;
-        }
+fn host_id_peer(host: HostId) -> Peer {
+    if host == CALLER_HOST_ID {
+        Peer::Caller
+    } else if host == PRIMARY_HOST_ID {
+        Peer::Host
+    } else {
+        panic!("unknown 2-peer HostId {host:?}")
     }
-    panic!("Start must emit Started event")
+}
+
+fn settlement_to_outcome(settlement: CallSettlement) -> CallerOutcome {
+    match settlement {
+        CallSettlement::Completed(value) => CallerOutcome::Completed(value),
+        CallSettlement::Denied => CallerOutcome::Denied,
+        CallSettlement::RefusedPreSend => classify_remote_call::<Infallible>(Err(
+            RemoteCallError::Refused(RemoteRefusal::Transport(Box::new(SimTransportRefusal))),
+        )),
+        CallSettlement::Uncertain => CallerOutcome::Uncertain,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingAttemptMeta {
+    target: Peer,
+    expected_epoch: ExpectedEpochSpec,
+    method: CampaignMethod,
+    origin: AttemptOrigin,
 }
 
 struct TwoPeerSimCluster {
-    sim: ClusterSimulator<CampaignSimHost>,
+    sim: ClusterSimulator<ParitySimHost>,
     now: Duration,
     endpoints: BTreeMap<Peer, Endpoint>,
     generations: BTreeMap<Peer, u8>,
+    link_states: BTreeMap<(Peer, Peer), LinkState>,
     host_adv: NodeAdvertisement,
     next_call_id: u32,
     barrier: u32,
+    pending_meta: BTreeMap<CallId, PendingAttemptMeta>,
     attempts: Vec<Attempt>,
     timeline: Vec<TimelineEvent>,
     refusals: Vec<Refusal>,
     exercised_plan: Vec<ExercisedFault>,
+    replay_rejections: u32,
+    receipt_losses: u32,
 }
 
 impl TwoPeerSimCluster {
     fn boot() -> Self {
         let mut sim = ClusterSimulator::new(
             vec![
-                CampaignHostConfig { peer: Peer::Caller },
-                CampaignHostConfig { peer: Peer::Host },
+                ParitySimConfig {
+                    policy: SimHostPolicy::Standard,
+                    admin_principal: None,
+                },
+                ParitySimConfig {
+                    policy: SimHostPolicy::Standard,
+                    admin_principal: None,
+                },
             ],
             PACKET_LIMIT,
         )
-        .expect("2-peer SIM boots");
-        let caller_ep = start_sim_host(&mut sim, CALLER_HOST_ID);
-        let host_ep = start_sim_host(&mut sim, PRIMARY_HOST_ID);
+        .expect("2-peer ParitySimHost cluster boots");
+        let caller_ep = start_host(&mut sim, CALLER_HOST_ID);
+        let host_ep = start_host(&mut sim, PRIMARY_HOST_ID);
         let host_adv = host_advertisement(&host_ep, 1);
 
         let mut endpoints = BTreeMap::new();
@@ -564,18 +180,26 @@ impl TwoPeerSimCluster {
         generations.insert(Peer::Caller, 1);
         generations.insert(Peer::Host, 1);
 
+        let mut link_states = BTreeMap::new();
+        link_states.insert((Peer::Caller, Peer::Host), LinkState::Connected);
+        link_states.insert((Peer::Host, Peer::Caller), LinkState::Connected);
+
         Self {
             sim,
             now: Duration::ZERO,
             endpoints,
             generations,
+            link_states,
             host_adv,
             next_call_id: 1,
             barrier: 0,
+            pending_meta: BTreeMap::new(),
             attempts: Vec::new(),
             timeline: Vec::new(),
             refusals: Vec::new(),
             exercised_plan: Vec::new(),
+            replay_rejections: 0,
+            receipt_losses: 0,
         }
     }
 
@@ -585,50 +209,135 @@ impl TwoPeerSimCluster {
         id
     }
 
-    fn record_events(&mut self, events: &[ScenarioEvent<CampaignHostObservation>]) {
+    fn record_events(&mut self, events: &[ScenarioEvent<ParitySimObservation>]) {
         for event in events {
-            let ScenarioEvent::Observed { observation, .. } = event else {
+            let ScenarioEvent::Observed {
+                host, observation, ..
+            } = event
+            else {
                 continue;
             };
-            match *observation {
-                CampaignHostObservation::AttemptSettled(attempt) => {
-                    self.attempts.push(attempt);
-                }
-                CampaignHostObservation::EffectApplied(effect) => {
-                    self.timeline.push(TimelineEvent {
-                        barrier: Barrier(self.barrier),
-                        kind: TimelineEventKind::EffectApplied(effect),
-                    });
-                }
-                CampaignHostObservation::HostRefused(refusal) => {
-                    self.refusals.push(refusal);
-                }
-                CampaignHostObservation::StaleOrReplayDropped => {}
+            self.record_observation(host_id_peer(*host), observation);
+        }
+    }
+
+    fn record_observation(&mut self, observer: Peer, observation: &ParitySimObservation) {
+        match observation {
+            ParitySimObservation::CampaignCallSettled {
+                call_id,
+                settlement,
+            } => {
+                let call = CallId(*call_id);
+                let meta = self
+                    .pending_meta
+                    .remove(&call)
+                    .expect("settled campaign call must have pending metadata");
+                self.attempts.push(Attempt {
+                    call,
+                    target: meta.target,
+                    expected_epoch: meta.expected_epoch,
+                    method: meta.method,
+                    origin: meta.origin,
+                    outcome: settlement_to_outcome(*settlement),
+                });
             }
+            ParitySimObservation::CallIncompatible { call_id, refusal } => {
+                let call = CallId(*call_id);
+                let meta = self
+                    .pending_meta
+                    .remove(&call)
+                    .expect("incompatible campaign call must have pending metadata");
+                let outcome = classify_remote_call::<Infallible>(Err(RemoteCallError::Refused(
+                    RemoteRefusal::Incompatible(*refusal),
+                )));
+                self.attempts.push(Attempt {
+                    call,
+                    target: meta.target,
+                    expected_epoch: meta.expected_epoch,
+                    method: meta.method,
+                    origin: meta.origin,
+                    outcome,
+                });
+            }
+            ParitySimObservation::UnverifiedInbound { call_id } => {
+                self.refusals.push(Refusal {
+                    call: CallId(*call_id),
+                    observer,
+                    kind: HostRefusal::Unverified,
+                });
+            }
+            ParitySimObservation::EffectApplied { call_id, value } => {
+                let session = u64::from(*self.generations.get(&observer).expect("peer generation"));
+                self.timeline.push(TimelineEvent {
+                    barrier: Barrier(self.barrier),
+                    kind: TimelineEventKind::EffectApplied(AppliedEffect {
+                        call: CallId(*call_id),
+                        writer: observer,
+                        session,
+                        epoch: 0,
+                        value: *value,
+                    }),
+                });
+            }
+            ParitySimObservation::ReplayRejected => {
+                self.replay_rejections = self.replay_rejections.saturating_add(1);
+            }
+            ParitySimObservation::ReceiptLost { .. } => {
+                self.receipt_losses = self.receipt_losses.saturating_add(1);
+            }
+            ParitySimObservation::CallSettled { .. }
+            | ParitySimObservation::HostState { .. }
+            | ParitySimObservation::TimerFired(_)
+            | ParitySimObservation::StaleOrInvalidDropped => {}
         }
     }
 
     fn submit_call(&mut self, origin: AttemptOrigin, delta: u64) -> Vec<PacketId> {
         let call = self.alloc_call_id();
+        self.pending_meta.insert(
+            call,
+            PendingAttemptMeta {
+                target: Peer::Host,
+                expected_epoch: ExpectedEpochSpec::Any,
+                method: CampaignMethod::Increment(delta),
+                origin,
+            },
+        );
         let host_ep = self
             .endpoints
             .get(&Peer::Host)
             .expect("host endpoint")
             .clone();
-        let req = SimCallRequest {
-            call,
-            target_peer: Peer::Host,
-            target_endpoint: host_ep,
-            target_advertisement: self.host_adv.clone(),
-            expected_epoch: ExpectedEpochSpec::Any,
-            method: CampaignMethod::Increment(delta),
-            origin,
+        let required_protocol = match origin {
+            AttemptOrigin::AbsentActor => protocol_name(ABSENT_PROTOCOL),
+            AttemptOrigin::Authorized | AttemptOrigin::ForgedIdentity => {
+                protocol_name(PRIMARY_PROTOCOL)
+            }
+        };
+        let authenticity = match origin {
+            AttemptOrigin::ForgedIdentity => ProofAuthenticity::Forged,
+            AttemptOrigin::Authorized | AttemptOrigin::AbsentActor => ProofAuthenticity::Authentic,
+        };
+        let spec = OutboundCallSpec {
+            authenticity,
+            call_id: Some(call.0),
+            compatibility: Some(Box::new(CompatibilityProbe {
+                advertisement: self.host_adv.clone(),
+                required_protocol,
+                wire_version: NonZeroU64::MIN,
+                schema_version: NonZeroU64::MIN,
+            })),
+            ..OutboundCallSpec::authentic(
+                host_ep,
+                CallTargetActor::Primary,
+                CallMethod::Increment(delta),
+            )
         };
         let events = self
             .sim
             .advance(ScenarioInput::Local {
                 host: CALLER_HOST_ID,
-                input: CampaignHostInput::SendCall(req),
+                input: ParitySimInput::SendCall(spec),
             })
             .expect("caller accepts SendCall");
         self.record_events(&events);
@@ -641,7 +350,8 @@ impl TwoPeerSimCluster {
             .collect()
     }
 
-    fn deliver_all_due(&mut self) {
+    fn deliver_all_due(&mut self) -> Vec<PacketId> {
+        let mut delivered = Vec::new();
         loop {
             let pending: Vec<PacketId> = self.sim.pending().collect();
             if pending.is_empty() {
@@ -655,9 +365,15 @@ impl TwoPeerSimCluster {
                         action: PacketAction::Deliver,
                     })
                     .expect("deliver pending packet");
+                for event in &events {
+                    if let ScenarioEvent::Delivered { packet, .. } = event {
+                        delivered.push(*packet);
+                    }
+                }
                 self.record_events(&events);
             }
         }
+        delivered
     }
 
     fn advance_past_deadline(&mut self) {
@@ -672,7 +388,7 @@ impl TwoPeerSimCluster {
     fn call_and_settle(&mut self, origin: AttemptOrigin, delta: u64) -> Attempt {
         let before = self.attempts.len();
         let _packets = self.submit_call(origin, delta);
-        self.deliver_all_due();
+        let _delivered = self.deliver_all_due();
         if self.attempts.len() == before {
             self.advance_past_deadline();
         }
@@ -684,109 +400,30 @@ impl TwoPeerSimCluster {
         self.attempts[before]
     }
 
-    fn set_link(&mut self, from: Peer, to: Peer, state: LinkState) {
+    /// Toggle a directed link and return `1` iff the simulator actually changed its state.
+    fn toggle_link(&mut self, from: Peer, to: Peer, desired: LinkState) -> u8 {
+        let prev = self
+            .link_states
+            .get(&(from, to))
+            .copied()
+            .unwrap_or(LinkState::Connected);
         let events = self
             .sim
             .advance(ScenarioInput::SetLink {
                 from: peer_host_id(from),
                 to: peer_host_id(to),
-                state,
+                state: desired,
             })
             .expect("toggle link state");
-        self.record_events(&events);
-    }
-
-    fn restart_peer(&mut self, peer: Peer) -> PeerGeneration {
-        let host_id = peer_host_id(peer);
-        let crashed = self
-            .sim
-            .advance(ScenarioInput::Crash(host_id))
-            .expect("crash peer");
-        self.record_events(&crashed);
-        let new_ep = start_sim_host(&mut self.sim, host_id);
-        self.record_reboot(peer, new_ep)
-    }
-
-    fn execute_fault(&mut self, placed: PlacedFault, delta: u64) {
-        self.barrier = self.barrier.checked_add(1).expect("barrier fits");
-        let evidence = match placed.fault {
-            Fault::Partition(pair) => {
-                self.set_link(pair.left(), pair.right(), LinkState::Partitioned);
-                self.set_link(pair.right(), pair.left(), LinkState::Partitioned);
-                FaultEvidence::SimLinkToggled { links: 2 }
-            }
-            Fault::Cut(link) => {
-                self.set_link(link.from(), link.to(), LinkState::Partitioned);
-                FaultEvidence::SimLinkToggled { links: 1 }
-            }
-            Fault::Heal(pair) => {
-                self.set_link(pair.left(), pair.right(), LinkState::Connected);
-                self.set_link(pair.right(), pair.left(), LinkState::Connected);
-                FaultEvidence::SimLinkToggled { links: 2 }
-            }
-            Fault::HealAll => {
-                self.set_link(Peer::Caller, Peer::Host, LinkState::Connected);
-                self.set_link(Peer::Host, Peer::Caller, LinkState::Connected);
-                FaultEvidence::SimLinkToggled { links: 2 }
-            }
-            Fault::Restart(peer) => {
-                let in_flight = if peer == Peer::Host {
-                    let before = self.attempts.len();
-                    let _packets = self.submit_call(AttemptOrigin::Authorized, delta);
-                    Some(before)
-                } else {
-                    None
-                };
-                let restarted = self.restart_peer(peer);
-                if let Some(before) = in_flight {
-                    self.deliver_all_due();
-                    if self.attempts.len() == before {
-                        self.advance_past_deadline();
-                    }
-                }
-                FaultEvidence::SimCrashed {
-                    peers: vec![restarted],
-                }
-            }
-            Fault::SimultaneousRestart(pair) => {
-                let left_id = peer_host_id(pair.left());
-                let right_id = peer_host_id(pair.right());
-                let c1 = self
-                    .sim
-                    .advance(ScenarioInput::Crash(left_id))
-                    .expect("crash left");
-                let c2 = self
-                    .sim
-                    .advance(ScenarioInput::Crash(right_id))
-                    .expect("crash right");
-                self.record_events(&c1);
-                self.record_events(&c2);
-                let left_ep = start_sim_host(&mut self.sim, left_id);
-                let right_ep = start_sim_host(&mut self.sim, right_id);
-                let left_gen = self.record_reboot(pair.left(), left_ep);
-                let right_gen = self.record_reboot(pair.right(), right_ep);
-                FaultEvidence::SimCrashed {
-                    peers: vec![left_gen, right_gen],
-                }
-            }
-            Fault::DelayNext { seconds } => self.execute_delay_fault(seconds.get(), delta),
-            Fault::DuplicateNext => self.execute_duplicate_fault(delta),
-            Fault::LoseNextReceipt(link) => {
-                let _events = self
-                    .sim
-                    .advance(ScenarioInput::LoseNextReceipt {
-                        from: peer_host_id(link.from()),
-                        to: peer_host_id(link.to()),
-                    })
-                    .expect("arm LoseNextReceipt");
-                let _attempt = self.call_and_settle(AttemptOrigin::Authorized, delta);
-                FaultEvidence::SimPacketFault { packets: 1 }
-            }
-        };
-        self.exercised_plan.push(ExercisedFault {
-            planned: placed,
-            evidence,
+        let changed = events.iter().any(|event| {
+            matches!(
+                event,
+                ScenarioEvent::LinkChanged { state, .. } if *state == desired
+            )
         });
+        self.record_events(&events);
+        self.link_states.insert((from, to), desired);
+        u8::from(changed && prev != desired)
     }
 
     fn record_reboot(&mut self, peer: Peer, endpoint: Endpoint) -> PeerGeneration {
@@ -804,6 +441,91 @@ impl TwoPeerSimCluster {
         }
     }
 
+    fn restart_peer(&mut self, peer: Peer) -> PeerGeneration {
+        let host_id = peer_host_id(peer);
+        let crashed = self
+            .sim
+            .advance(ScenarioInput::Crash(host_id))
+            .expect("crash peer");
+        self.record_events(&crashed);
+        let new_ep = start_host(&mut self.sim, host_id);
+        self.record_reboot(peer, new_ep)
+    }
+
+    fn execute_fault(&mut self, placed: PlacedFault, delta: u64) {
+        self.barrier = self.barrier.checked_add(1).expect("barrier fits");
+        let evidence = match placed.fault {
+            Fault::Partition(pair) => {
+                let a = self.toggle_link(pair.left(), pair.right(), LinkState::Partitioned);
+                let b = self.toggle_link(pair.right(), pair.left(), LinkState::Partitioned);
+                FaultEvidence::SimLinkToggled { links: a + b }
+            }
+            Fault::Cut(link) => {
+                let toggled = self.toggle_link(link.from(), link.to(), LinkState::Partitioned);
+                FaultEvidence::SimLinkToggled { links: toggled }
+            }
+            Fault::Heal(pair) => {
+                let a = self.toggle_link(pair.left(), pair.right(), LinkState::Connected);
+                let b = self.toggle_link(pair.right(), pair.left(), LinkState::Connected);
+                FaultEvidence::SimLinkToggled { links: a + b }
+            }
+            Fault::HealAll => {
+                let a = self.toggle_link(Peer::Caller, Peer::Host, LinkState::Connected);
+                let b = self.toggle_link(Peer::Host, Peer::Caller, LinkState::Connected);
+                FaultEvidence::SimLinkToggled { links: a + b }
+            }
+            Fault::Restart(peer) => self.execute_restart_fault(peer, delta),
+            Fault::SimultaneousRestart(pair) => {
+                let left_id = peer_host_id(pair.left());
+                let right_id = peer_host_id(pair.right());
+                let c1 = self
+                    .sim
+                    .advance(ScenarioInput::Crash(left_id))
+                    .expect("crash left");
+                let c2 = self
+                    .sim
+                    .advance(ScenarioInput::Crash(right_id))
+                    .expect("crash right");
+                self.record_events(&c1);
+                self.record_events(&c2);
+                let left_ep = start_host(&mut self.sim, left_id);
+                let right_ep = start_host(&mut self.sim, right_id);
+                let left_gen = self.record_reboot(pair.left(), left_ep);
+                let right_gen = self.record_reboot(pair.right(), right_ep);
+                FaultEvidence::SimCrashed {
+                    peers: vec![left_gen, right_gen],
+                }
+            }
+            Fault::DelayNext { seconds } => self.execute_delay_fault(seconds.get(), delta),
+            Fault::DuplicateNext => self.execute_duplicate_fault(delta),
+            Fault::LoseNextReceipt(link) => self.execute_receipt_loss_fault(link, delta),
+        };
+        self.exercised_plan.push(ExercisedFault {
+            planned: placed,
+            evidence,
+        });
+    }
+
+    fn execute_restart_fault(&mut self, peer: Peer, delta: u64) -> FaultEvidence {
+        let in_flight = if peer == Peer::Host {
+            let before = self.attempts.len();
+            let _packets = self.submit_call(AttemptOrigin::Authorized, delta);
+            Some(before)
+        } else {
+            None
+        };
+        let restarted = self.restart_peer(peer);
+        if let Some(before) = in_flight {
+            let _delivered = self.deliver_all_due();
+            if self.attempts.len() == before {
+                self.advance_past_deadline();
+            }
+        }
+        FaultEvidence::SimCrashed {
+            peers: vec![restarted],
+        }
+    }
+
     fn execute_delay_fault(&mut self, seconds: u8, delta: u64) -> FaultEvidence {
         let before = self.attempts.len();
         let packets = self.submit_call(AttemptOrigin::Authorized, delta);
@@ -816,6 +538,9 @@ impl TwoPeerSimCluster {
                 action: PacketAction::Delay { until },
             })
             .expect("delay packet");
+        let saw_delay = delayed.iter().any(
+            |event| matches!(event, ScenarioEvent::Delayed { packet, .. } if *packet == packet_id),
+        );
         self.record_events(&delayed);
         self.now = until;
         let ticked = self
@@ -823,15 +548,19 @@ impl TwoPeerSimCluster {
             .advance(ScenarioInput::AdvanceMonotonic(self.now))
             .expect("advance to delayed delivery time");
         self.record_events(&ticked);
-        self.deliver_all_due();
+        let delivered = self.deliver_all_due();
         if self.attempts.len() == before {
             self.advance_past_deadline();
         }
-        FaultEvidence::SimPacketFault { packets: 1 }
+        let delivered_delayed = u32::from(saw_delay && delivered.contains(&packet_id));
+        FaultEvidence::SimPacketFault {
+            packets: delivered_delayed,
+        }
     }
 
     fn execute_duplicate_fault(&mut self, delta: u64) -> FaultEvidence {
-        let before = self.attempts.len();
+        let before_attempts = self.attempts.len();
+        let before_replays = self.replay_rejections;
         let packets = self.submit_call(AttemptOrigin::Authorized, delta);
         let packet_id = *packets.first().expect("authorized call enqueues a request");
         let duplicated = self
@@ -841,12 +570,56 @@ impl TwoPeerSimCluster {
                 action: PacketAction::Duplicate,
             })
             .expect("duplicate packet");
+        let copy_id = duplicated.iter().find_map(|event| match event {
+            ScenarioEvent::Duplicated { copy, .. } => Some(*copy),
+            _ => None,
+        });
         self.record_events(&duplicated);
-        self.deliver_all_due();
-        if self.attempts.len() == before {
+        let delivered = self.deliver_all_due();
+        if self.attempts.len() == before_attempts {
             self.advance_past_deadline();
         }
-        FaultEvidence::SimPacketFault { packets: 1 }
+        let copy_delivered = copy_id.is_some_and(|copy| delivered.contains(&copy));
+        let replay_hit = self.replay_rejections > before_replays;
+
+        // Also duplicate a forged request to prove forged duplicates are rejected too.
+        let before_forged = self.attempts.len();
+        let forged_packets = self.submit_call(AttemptOrigin::ForgedIdentity, delta);
+        if let Some(&forged_id) = forged_packets.first() {
+            let _dup = self
+                .sim
+                .advance(ScenarioInput::Packet {
+                    id: forged_id,
+                    action: PacketAction::Duplicate,
+                })
+                .expect("duplicate forged packet");
+        }
+        let _delivered = self.deliver_all_due();
+        if self.attempts.len() == before_forged {
+            self.advance_past_deadline();
+        }
+
+        FaultEvidence::SimPacketFault {
+            packets: u32::from(copy_delivered && replay_hit),
+        }
+    }
+
+    fn execute_receipt_loss_fault(
+        &mut self,
+        link: super::fault::DirectedLink,
+        delta: u64,
+    ) -> FaultEvidence {
+        let before_losses = self.receipt_losses;
+        let _events = self
+            .sim
+            .advance(ScenarioInput::LoseNextReceipt {
+                from: peer_host_id(link.from()),
+                to: peer_host_id(link.to()),
+            })
+            .expect("arm LoseNextReceipt");
+        let _attempt = self.call_and_settle(AttemptOrigin::Authorized, delta);
+        let observed = self.receipt_losses.saturating_sub(before_losses);
+        FaultEvidence::SimPacketFault { packets: observed }
     }
 
     fn run_c10_flood_burst(&mut self, delta: u64) {
@@ -862,10 +635,6 @@ fn step_delta(seed: CampaignSeed, step_index: u8) -> u64 {
 
 fn run_c10_sim(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
     let mut cluster = TwoPeerSimCluster::boot();
-
-    // Baseline connected flood guarantees ForgedIdentity reaches Host (HostRefusal::Unverified)
-    // and AbsentActor fails discovery pre-send (PreSendRefusal::Incompatible).
-    cluster.run_c10_flood_burst(step_delta(seed, 0));
 
     let mut next_fault = 0_usize;
     let faults = plan.faults();
@@ -886,8 +655,11 @@ fn run_c10_sim(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
         next_fault += 1;
     }
 
-    // Fresh post-heal recovery probe (stored in recovery_probe, disjoint from attempts).
+    // Post-heal flood burst ensures forged and absent-actor traffic also runs after HealAll,
+    // followed by the fresh Authorized recovery probe.
     cluster.barrier = cluster.barrier.checked_add(1).expect("barrier fits");
+    let _post_heal_forged = cluster.call_and_settle(AttemptOrigin::ForgedIdentity, 1);
+    let _post_heal_absent = cluster.call_and_settle(AttemptOrigin::AbsentActor, 1);
     let probe_delta = 1 + (seed.value % 7);
     let recovery_probe = cluster.call_and_settle(AttemptOrigin::Authorized, probe_delta);
     let popped = cluster.attempts.pop().expect("recovery probe settled");

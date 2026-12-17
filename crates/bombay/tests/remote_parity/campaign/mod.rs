@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use artifact::{CampaignEnv, CampaignReplay, REPLAY_VERSION, read_replay, write_replay};
 use fault::{FaultPlan, Peer, plan_for};
-use law::{CampaignTranscript, judge};
+use law::{CampaignTranscript, ExpectedSubstrate, judge};
 use sim_runner::CampaignSimRunner;
 
 /// Closed set of combined-failure scenarios (`C-01..C-10`).
@@ -129,9 +129,8 @@ trait CampaignRunner {
 }
 
 fn run_sim_campaign_case(case: CampaignCase) {
-    let env = CampaignEnv::from_process();
+    let env = CampaignEnv::from_process().expect("valid BOMBAY_CAMPAIGN_* environment");
     let count = env.sim_seeds.get();
-    let orchestrator_pid = std::process::id();
     let started = Instant::now();
 
     for offset in 0..count {
@@ -148,22 +147,24 @@ fn run_sim_campaign_case(case: CampaignCase) {
                 "SIM campaign must be deterministic across fresh topologies for {seed:?}"
             );
         }
-        if let Err(violation) = judge(&plan, orchestrator_pid, &transcript) {
+        if let Err(violation) = judge(&plan, ExpectedSubstrate::Sim, &transcript) {
             let replay = CampaignReplay {
                 version: REPLAY_VERSION,
                 seed,
+                expected_substrate: ExpectedSubstrate::Sim,
                 plan,
                 violation: violation.clone(),
                 transcript,
             };
-            let artifact_path =
-                write_replay(&env.artifact_dir, &replay).expect("write campaign replay artifact");
             let json = serde_json::to_string_pretty(&replay)
                 .expect("serialize campaign replay for stderr");
-            eprintln!(
-                "campaign replay written to {}:\n{json}",
-                artifact_path.display()
-            );
+            // Always emit the self-contained replay to stderr before attempting disk IO
+            // so read-only Nix sandboxes never lose the failing artifact.
+            eprintln!("campaign replay json:\n{json}");
+            match write_replay(&env.artifact_dir, &replay) {
+                Ok(path) => eprintln!("campaign replay written to {}", path.display()),
+                Err(error) => eprintln!("campaign replay write skipped: {error}"),
+            }
             panic!("campaign law violation: {violation}");
         }
     }
@@ -184,18 +185,10 @@ fn sim_invalid_identity_and_absent_actor_flood() {
 
 #[test]
 fn sim_replays_an_explicit_artifact() {
-    let env = CampaignEnv::from_process();
+    let env = CampaignEnv::from_process().expect("valid BOMBAY_CAMPAIGN_* environment");
     if let Some(path) = env.replay_path {
         let loaded = read_replay(&path).expect("read BOMBAY_CAMPAIGN_REPLAY artifact");
-        let expected_pid = match &loaded.transcript.substrate {
-            Substrate::SeparateOsBinaries(iso)
-                if loaded.violation.law != law::CampaignLaw::SubstrateGenuine =>
-            {
-                iso.orchestrator_pid
-            }
-            Substrate::DeterministicSim | Substrate::SeparateOsBinaries(_) => std::process::id(),
-        };
-        let rerun = judge(&loaded.plan, expected_pid, &loaded.transcript)
+        let rerun = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript)
             .expect_err("stored replay transcript must reproduce a LawViolation");
         assert_eq!(rerun, loaded.violation);
         if loaded.transcript.substrate == Substrate::DeterministicSim
@@ -233,13 +226,14 @@ fn sim_replays_an_explicit_artifact() {
             value: 999,
         }),
     });
-    let expected_violation = judge(&plan, std::process::id(), &transcript)
+    let expected_violation = judge(&plan, ExpectedSubstrate::Sim, &transcript)
         .expect_err("mutated C-10 transcript must violate ForgedNeverApplied");
     assert_eq!(expected_violation.law, law::CampaignLaw::ForgedNeverApplied);
 
     let replay = CampaignReplay {
         version: REPLAY_VERSION,
         seed,
+        expected_substrate: ExpectedSubstrate::Sim,
         plan,
         violation: expected_violation.clone(),
         transcript,
@@ -248,7 +242,7 @@ fn sim_replays_an_explicit_artifact() {
     let written = write_replay(temp_dir.path(), &replay).expect("write synthetic replay");
     let loaded = read_replay(&written).expect("read synthetic replay");
     assert_eq!(loaded, replay);
-    let reproduced = judge(&loaded.plan, std::process::id(), &loaded.transcript)
+    let reproduced = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript)
         .expect_err("replayed artifact must reproduce stored violation");
     assert_eq!(reproduced, expected_violation);
 }
