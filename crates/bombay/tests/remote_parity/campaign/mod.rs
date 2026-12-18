@@ -142,22 +142,28 @@ fn run_sim_campaign_case(case: CampaignCase) {
             case,
         };
         let plan = plan_for(seed);
-        let transcript = CampaignSimRunner.run(seed, &plan);
+        let outcome = CampaignSimRunner::run_checked(seed, &plan);
         if offset == 0 {
-            let second = CampaignSimRunner.run(seed, &plan);
+            let second = CampaignSimRunner::run_checked(seed, &plan);
             assert_eq!(
-                transcript, second,
+                outcome.transcript, second.transcript,
                 "SIM campaign must be deterministic across fresh topologies for {seed:?}"
             );
+            assert_eq!(
+                outcome.scenario_check, second.scenario_check,
+                "SIM scenario checks must be deterministic across fresh topologies for {seed:?}"
+            );
         }
-        if let Err(violation) = judge(&plan, ExpectedSubstrate::Sim, &transcript) {
+        let verdict =
+            judge(&plan, ExpectedSubstrate::Sim, &outcome.transcript).and(outcome.scenario_check);
+        if let Err(violation) = verdict {
             let replay = CampaignReplay {
                 version: REPLAY_VERSION,
                 seed,
                 expected_substrate: ExpectedSubstrate::Sim,
                 plan,
                 violation: violation.clone(),
-                transcript,
+                transcript: outcome.transcript,
             };
             let json = serde_json::to_string_pretty(&replay)
                 .expect("serialize campaign replay for stderr");

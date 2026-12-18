@@ -29,12 +29,13 @@ use super::super::sim_runner::{
     sim_deployment, start_host,
 };
 use super::fault::{
-    DirectedLink, Fault, FaultPlan, HEAL_ALL_STEP, Peer, PlacedFault, SkeletonStep,
+    DirectedLink, DistinctPair, Fault, FaultPlan, HEAL_ALL_STEP, Peer, PlacedFault, SkeletonStep,
 };
 use super::law::{
-    AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CallerOutcome, CampaignMethod,
-    CampaignTranscript, ExercisedFault, ExpectedEpochSpec, FaultEvidence, HostRefusal,
-    PreSendRefusal, Refusal, TimelineEvent, TimelineEventKind, classify_remote_call,
+    AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CallerOutcome, CampaignLaw,
+    CampaignMethod, CampaignTranscript, ExercisedFault, ExpectedEpochSpec, FaultEvidence,
+    HostRefusal, LawViolation, PreSendRefusal, Refusal, TimelineEvent, TimelineEventKind,
+    classify_remote_call,
 };
 use super::{CampaignCase, CampaignRunner, CampaignSeed, PeerGeneration, Substrate};
 
@@ -84,24 +85,59 @@ pub(super) const fn supports_case(case: CampaignCase) -> bool {
     )
 }
 
+/// Output of one deterministic SIM campaign run, pairing its [`CampaignTranscript`]
+/// with any case-specific invariant check so every failure produces a [`CampaignReplay`].
+pub(super) struct SimRunOutcome {
+    pub(super) transcript: CampaignTranscript,
+    pub(super) scenario_check: Result<(), LawViolation>,
+}
+
 /// Deterministic simulator implementation of [`CampaignRunner`].
 pub(super) struct CampaignSimRunner;
 
-impl CampaignRunner for CampaignSimRunner {
-    fn run(&self, seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
+impl CampaignSimRunner {
+    pub(super) fn run_checked(seed: CampaignSeed, plan: &FaultPlan) -> SimRunOutcome {
         match seed.case {
-            CampaignCase::RevocationDuringSaturatedWait => run_c03_sim(seed, plan),
-            CampaignCase::ShutdownDuringPendingRemoteAndDurable => {
-                run_c04_sim(seed, plan, ReplayEnforcement::Enforced).transcript
+            CampaignCase::RevocationDuringSaturatedWait => {
+                let report = run_c03_sim(seed, plan);
+                let scenario_check = report.verify(seed);
+                SimRunOutcome {
+                    transcript: report.transcript,
+                    scenario_check,
+                }
             }
-            CampaignCase::RollingVersionSkew => run_c08_sim(seed, plan).transcript,
-            CampaignCase::InvalidIdentityAndAbsentActorFlood => run_c10_sim(seed, plan),
+            CampaignCase::ShutdownDuringPendingRemoteAndDurable => {
+                let report = run_c04_sim(seed, plan, ReplayEnforcement::Enforced);
+                let scenario_check = report.verify(seed);
+                SimRunOutcome {
+                    transcript: report.transcript,
+                    scenario_check,
+                }
+            }
+            CampaignCase::RollingVersionSkew => {
+                let report = run_c08_sim(seed, plan);
+                let scenario_check = report.verify(seed);
+                SimRunOutcome {
+                    transcript: report.transcript,
+                    scenario_check,
+                }
+            }
+            CampaignCase::InvalidIdentityAndAbsentActorFlood => SimRunOutcome {
+                transcript: run_c10_sim(seed, plan),
+                scenario_check: Ok(()),
+            },
             other => {
                 panic!(
                     "CampaignSimRunner does not yet implement {other:?} in Step 1b (lands in Steps 3-5)"
                 )
             }
         }
+    }
+}
+
+impl CampaignRunner for CampaignSimRunner {
+    fn run(&self, seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
+        Self::run_checked(seed, plan).transcript
     }
 }
 
@@ -762,16 +798,17 @@ impl TwoPeerSimCluster {
 
     fn execute_simultaneous_restart_fault(
         &mut self,
-        pair: super::fault::DistinctPair,
+        pair: DistinctPair,
         delta: u64,
     ) -> FaultEvidence {
-        // In C-04, submit pending calls right before simultaneous crash so both an
-        // in-flight request (never delivered before crash) and, when connected, an
-        // applied-but-unreplied call experience simultaneous Caller+Host restart.
+        // In C-04, submit pending calls immediately before simultaneous crash so both
+        // a pre-crash delivered call (applied if primary is still active, or rejected as
+        // retired if pre-crash stop already ran) and an in-flight wire request experience
+        // consecutive Caller+Host crashes.
         if self.case == CampaignCase::ShutdownDuringPendingRemoteAndDurable {
             if self.is_connected(Peer::Caller, Peer::Host) {
-                let applied_packets = self.submit_call(AttemptOrigin::Authorized, delta);
-                if let Some(&req_id) = applied_packets.first() {
+                let pre_crash_packets = self.submit_call(AttemptOrigin::Authorized, delta);
+                if let Some(&req_id) = pre_crash_packets.first() {
                     let events = self
                         .sim
                         .advance(ScenarioInput::Packet {
@@ -798,7 +835,9 @@ impl TwoPeerSimCluster {
         self.record_events(&c2);
         // Any call that was still outstanding on Caller when Caller crashed has no
         // observed completion or denial; settle it honestly as Uncertain.
-        self.settle_crashed_caller_pending();
+        if pair.left() == Peer::Caller || pair.right() == Peer::Caller {
+            self.settle_crashed_caller_pending();
+        }
         let left_ep = start_host(&mut self.sim, left_id);
         let right_ep = start_host(&mut self.sim, right_id);
         let left_gen = self.record_reboot(pair.left(), left_ep);
@@ -960,7 +999,29 @@ fn step_delta(seed: CampaignSeed, step_index: u8) -> u64 {
     1 + (seed.value.wrapping_add(u64::from(step_index)) % 5)
 }
 
-fn run_c03_sim(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
+struct C03SimReport {
+    transcript: CampaignTranscript,
+    revoked_while_saturated: CallerOutcome,
+    overlapped_link_fault: ObservationCheck,
+}
+
+impl C03SimReport {
+    fn verify(&self, seed: CampaignSeed) -> Result<(), LawViolation> {
+        if self.revoked_while_saturated != CallerOutcome::Denied {
+            return Err(LawViolation {
+                law: CampaignLaw::CaseRefusalsTyped,
+                seed,
+                detail: format!(
+                    "C-03 revoked caller during saturated wait must settle Denied, got {:?}",
+                    self.revoked_while_saturated
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn run_c03_sim(seed: CampaignSeed, plan: &FaultPlan) -> C03SimReport {
     let mut cluster = TwoPeerSimCluster::boot(seed.case);
     let faults = plan.faults();
     let mut next_fault = 0_usize;
@@ -977,19 +1038,21 @@ fn run_c03_sim(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
     let _delivered = cluster.deliver_all_due();
 
     cluster.set_caller_grant(CallerGrantState::Revoked);
-    let _denied = cluster.call_and_settle(AttemptOrigin::Authorized, step_delta(seed, 4));
+    let denied = cluster.call_and_settle(AttemptOrigin::Authorized, step_delta(seed, 4));
 
-    if next_fault < faults.len()
+    let overlapped_link_fault = if next_fault < faults.len()
         && faults[next_fault].at == SkeletonStep(0)
         && matches!(
             faults[next_fault].fault,
             Fault::Partition(_) | Fault::Cut(_)
-        )
-    {
+        ) {
         let delta = step_delta(seed, 1);
         cluster.execute_fault(faults[next_fault], delta);
         next_fault += 1;
-    }
+        ObservationCheck::Witnessed
+    } else {
+        ObservationCheck::Missed
+    };
 
     cluster.advance_past_deadline();
     let _late_replies = cluster.release_primary_gate();
@@ -1018,7 +1081,11 @@ fn run_c03_sim(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
         next_fault += 1;
     }
 
-    cluster.finish_with_recovery_probe(seed)
+    C03SimReport {
+        transcript: cluster.finish_with_recovery_probe(seed),
+        revoked_while_saturated: denied.outcome,
+        overlapped_link_fault,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1048,6 +1115,76 @@ struct C04SimReport {
     unread_on_stop: usize,
     retired_before_crash: PrimaryStopPhase,
     isolation: C04IsolationSummary,
+}
+
+impl C04SimReport {
+    fn verify(&self, seed: CampaignSeed) -> Result<(), LawViolation> {
+        if self.timers_fired != 0 {
+            return Err(LawViolation {
+                law: CampaignLaw::RefusedNeverApplied,
+                seed,
+                detail: format!(
+                    "C-04 volatile gen-1 timer fired {} times after host restart",
+                    self.timers_fired
+                ),
+            });
+        }
+        if self.isolation.stale_req_dropped != ObservationCheck::Witnessed {
+            return Err(LawViolation {
+                law: CampaignLaw::RefusedNeverApplied,
+                seed,
+                detail: String::from(
+                    "C-04 delayed gen-1 request did not drop cleanly as StaleDestination",
+                ),
+            });
+        }
+        if self.isolation.stale_runtime_fenced != ObservationCheck::Witnessed {
+            return Err(LawViolation {
+                law: CampaignLaw::RefusedNeverApplied,
+                seed,
+                detail: String::from(
+                    "C-04 call bound to stale gen-1 runtime was not fenced on rebooted host",
+                ),
+            });
+        }
+        if self.isolation.cross_restart_reply_dropped != ObservationCheck::Witnessed {
+            return Err(LawViolation {
+                law: CampaignLaw::RefusedNeverApplied,
+                seed,
+                detail: String::from(
+                    "C-04 cross-restart delayed gen-1 reply was not dropped after restart",
+                ),
+            });
+        }
+        if self.isolation.live_stale_reply_rejected != ObservationCheck::Witnessed {
+            return Err(LawViolation {
+                law: CampaignLaw::RefusedNeverApplied,
+                seed,
+                detail: String::from(
+                    "C-04 live caller did not reject duplicate reply while Read #2 was outstanding",
+                ),
+            });
+        }
+        if self.isolation.live_read_completed != ObservationCheck::Witnessed {
+            return Err(LawViolation {
+                law: CampaignLaw::RecoversAfterHeal,
+                seed,
+                detail: String::from(
+                    "C-04 post-heal Read #2 did not complete after stale reply rejection",
+                ),
+            });
+        }
+        if self.retired_before_crash == PrimaryStopPhase::Done && self.unread_on_stop == 0 {
+            return Err(LawViolation {
+                law: CampaignLaw::RefusedNeverApplied,
+                seed,
+                detail: String::from(
+                    "C-04 pre-crash saturated IncrementAndStop failed to leave queued call unread",
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 struct C04StaleArtifacts {
@@ -1166,8 +1303,9 @@ fn verify_c04_live_caller_stale_reply_rejection(
 ) -> LiveStaleReplyCheck {
     // Capture a genuine reply from the current live host to the current live caller,
     // duplicate it before settling Read #1, then deliver the duplicate while Read #2 is
-    // outstanding on the SAME caller session so ParitySimHost::try_settle_outstanding
-    // genuinely runs ProofSubject::Reply verification and rejects it as StaleOrInvalidDropped.
+    // outstanding on the SAME caller session. `ParitySimHost::try_settle_outstanding`
+    // declines the mismatched reply against Read #2's binding, leaving Read #2 unsettled
+    // and letting request-decode fallback emit `StaleOrInvalidDropped`.
     let read1_reply = send_read_and_deliver_to_host(cluster);
     let dup_events = cluster
         .sim
@@ -1393,28 +1531,86 @@ fn run_c04_sim(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VersionProbeOutcome {
+    requested: VersionPair,
+    advertised: VersionPair,
+    outcome: CallerOutcome,
+}
+
 struct C08SimReport {
     transcript: CampaignTranscript,
     incompatibilities: Vec<CompatibilityRefusal>,
+    probes: Vec<VersionProbeOutcome>,
     adv_sequence: u64,
+    host_restarts: u64,
+}
+
+impl C08SimReport {
+    fn verify(&self, seed: CampaignSeed) -> Result<(), LawViolation> {
+        for probe in &self.probes {
+            if probe.requested != probe.advertised {
+                if probe.outcome != CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible) {
+                    return Err(LawViolation {
+                        law: CampaignLaw::CaseRefusalsTyped,
+                        seed,
+                        detail: format!(
+                            "C-08 skewed probe requested {:?} against advertised {:?} must refuse Incompatible, got {:?}",
+                            probe.requested, probe.advertised, probe.outcome
+                        ),
+                    });
+                }
+            } else if probe.outcome == CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible) {
+                return Err(LawViolation {
+                    law: CampaignLaw::CaseRefusalsTyped,
+                    seed,
+                    detail: format!(
+                        "C-08 matched probe {:?} was wrongly refused as Incompatible",
+                        probe.requested
+                    ),
+                });
+            }
+        }
+        let expected_sequence = 1 + 2 + self.host_restarts;
+        if self.adv_sequence != expected_sequence {
+            return Err(LawViolation {
+                law: CampaignLaw::RecoversAfterHeal,
+                seed,
+                detail: format!(
+                    "C-08 advertisement sequence {} did not match expected {expected_sequence}",
+                    self.adv_sequence
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn send_version_probe(
     cluster: &mut TwoPeerSimCluster,
+    probes: &mut Vec<VersionProbeOutcome>,
     versions: VersionPair,
     delta: u64,
 ) -> Attempt {
-    cluster.call_request_and_settle(SimCallRequest {
+    let advertised = cluster.host_versions;
+    let attempt = cluster.call_request_and_settle(SimCallRequest {
         origin: AttemptOrigin::Authorized,
         method: CampaignMethod::Increment(delta),
         versions,
         binding_runtime_override: None,
         stop_primary_after: StopAfterApply::Continue,
-    })
+    });
+    probes.push(VersionProbeOutcome {
+        requested: versions,
+        advertised,
+        outcome: attempt.outcome,
+    });
+    attempt
 }
 
 fn run_c08_sim(seed: CampaignSeed, plan: &FaultPlan) -> C08SimReport {
     let mut cluster = TwoPeerSimCluster::boot(seed.case);
+    let mut probes = Vec::new();
     let roll_schema_step = u8::try_from(1 + (seed.value % 3)).expect("1..=3 fits in u8");
     let roll_wire_step = u8::try_from(
         u64::from(roll_schema_step) + 1 + ((seed.value / 3) % u64::from(5 - roll_schema_step)),
@@ -1438,19 +1634,26 @@ fn run_c08_sim(seed: CampaignSeed, plan: &FaultPlan) -> C08SimReport {
 
         let delta = step_delta(seed, step_idx.wrapping_add(2));
         if step_idx == 0 {
-            let _wire_skew = send_version_probe(&mut cluster, VersionPair::V2_V1, delta);
-            let _schema_skew = send_version_probe(&mut cluster, VersionPair::V1_V2, delta);
-            let _matched = send_version_probe(&mut cluster, VersionPair::V1_V1, delta);
+            let _wire_skew =
+                send_version_probe(&mut cluster, &mut probes, VersionPair::V2_V1, delta);
+            let _schema_skew =
+                send_version_probe(&mut cluster, &mut probes, VersionPair::V1_V2, delta);
+            let _matched = send_version_probe(&mut cluster, &mut probes, VersionPair::V1_V1, delta);
         } else if step_idx == roll_schema_step {
-            let _old_schema = send_version_probe(&mut cluster, VersionPair::V1_V1, delta);
-            let _wire_skew = send_version_probe(&mut cluster, VersionPair::V2_V2, delta);
-            let _matched = send_version_probe(&mut cluster, VersionPair::V1_V2, delta);
+            let _old_schema =
+                send_version_probe(&mut cluster, &mut probes, VersionPair::V1_V1, delta);
+            let _wire_skew =
+                send_version_probe(&mut cluster, &mut probes, VersionPair::V2_V2, delta);
+            let _matched = send_version_probe(&mut cluster, &mut probes, VersionPair::V1_V2, delta);
         } else if step_idx == roll_wire_step {
-            let _old_wire = send_version_probe(&mut cluster, VersionPair::V1_V2, delta);
-            let _old_schema = send_version_probe(&mut cluster, VersionPair::V2_V1, delta);
-            let _matched = send_version_probe(&mut cluster, VersionPair::V2_V2, delta);
+            let _old_wire =
+                send_version_probe(&mut cluster, &mut probes, VersionPair::V1_V2, delta);
+            let _old_schema =
+                send_version_probe(&mut cluster, &mut probes, VersionPair::V2_V1, delta);
+            let _matched = send_version_probe(&mut cluster, &mut probes, VersionPair::V2_V2, delta);
         } else {
-            let _matched = cluster.call_and_settle(AttemptOrigin::Authorized, delta);
+            let current = cluster.host_versions;
+            let _matched = send_version_probe(&mut cluster, &mut probes, current, delta);
         }
     }
 
@@ -1462,11 +1665,21 @@ fn run_c08_sim(seed: CampaignSeed, plan: &FaultPlan) -> C08SimReport {
 
     let incompatibilities = cluster.incompatibilities.clone();
     let adv_sequence = cluster.adv_sequence;
+    let host_restarts = u64::from(
+        cluster
+            .generations
+            .get(&Peer::Host)
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1),
+    );
     let transcript = cluster.finish_with_recovery_probe(seed);
     C08SimReport {
         transcript,
         incompatibilities,
+        probes,
         adv_sequence,
+        host_restarts,
     }
 }
 
@@ -1502,8 +1715,8 @@ fn run_c10_sim(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fault::{DistinctPair, plan_for};
-    use super::super::law::{CampaignLaw, ExpectedSubstrate, judge};
+    use super::super::fault::plan_for;
+    use super::super::law::{ExpectedSubstrate, judge};
     use super::*;
 
     #[test]
@@ -1563,29 +1776,43 @@ mod tests {
 
     #[test]
     fn sim_c03_exercises_revocation_denial_and_saturated_wait() {
-        for offset in 0_u64..8 {
+        let mut saw_overlap = false;
+        for offset in 0_u64..16 {
             let seed = CampaignSeed {
                 value: 0x0486_0003_u64.wrapping_add(offset),
                 case: CampaignCase::RevocationDuringSaturatedWait,
             };
             let plan = plan_for(seed);
-            let transcript = CampaignSimRunner.run(seed, &plan);
-            judge(&plan, ExpectedSubstrate::Sim, &transcript).expect("C-03 satisfies all laws");
+            let report = run_c03_sim(seed, &plan);
+            judge(&plan, ExpectedSubstrate::Sim, &report.transcript)
+                .unwrap_or_else(|err| panic!("C-03 law violation for {seed:?}: {err}"));
+            report
+                .verify(seed)
+                .unwrap_or_else(|err| panic!("C-03 scenario violation for {seed:?}: {err}"));
             assert!(
-                transcript
+                report
+                    .transcript
                     .attempts
                     .iter()
                     .any(|attempt| attempt.outcome == CallerOutcome::Denied),
                 "C-03 must witness an authenticated Denied outcome under revocation for {seed:?}"
             );
             assert!(
-                transcript
+                report
+                    .transcript
                     .refusals
                     .iter()
                     .any(|refusal| refusal.kind == HostRefusal::Saturated),
                 "C-03 must witness HostRefusal::Saturated on mailbox overflow for {seed:?}"
             );
+            if report.overlapped_link_fault == ObservationCheck::Witnessed {
+                saw_overlap = true;
+            }
         }
+        assert!(
+            saw_overlap,
+            "C-03 must witness at least one seed where a step-0 Partition/Cut overlaps held mailbox saturation"
+        );
     }
 
     #[test]
@@ -1599,28 +1826,38 @@ mod tests {
             let plan = plan_for(seed);
             let report = run_c04_sim(seed, &plan, ReplayEnforcement::Enforced);
             judge(&plan, ExpectedSubstrate::Sim, &report.transcript)
-                .expect("C-04 satisfies all laws");
-            assert_eq!(report.timers_fired, 0);
+                .unwrap_or_else(|err| panic!("C-04 law violation for {seed:?}: {err}"));
+            report
+                .verify(seed)
+                .unwrap_or_else(|err| panic!("C-04 scenario violation for {seed:?}: {err}"));
+            assert_eq!(
+                report.timers_fired, 0,
+                "gen-1 volatile timer must not fire for {seed:?}"
+            );
             assert_eq!(
                 report.isolation.stale_req_dropped,
-                ObservationCheck::Witnessed
+                ObservationCheck::Witnessed,
+                "delayed gen-1 request must drop as StaleDestination for {seed:?}"
             );
             assert_eq!(
                 report.isolation.stale_runtime_fenced,
-                ObservationCheck::Witnessed
+                ObservationCheck::Witnessed,
+                "stale gen-1 runtime call must be fenced for {seed:?}"
             );
             assert_eq!(
                 report.isolation.cross_restart_reply_dropped,
-                ObservationCheck::Witnessed
+                ObservationCheck::Witnessed,
+                "cross-restart delayed gen-1 reply must be dropped for {seed:?}"
             );
             assert_eq!(
                 report.isolation.live_stale_reply_rejected,
                 ObservationCheck::Witnessed,
-                "live Caller must reject duplicate reply via ProofSubject::Reply verification for {seed:?}"
+                "live Caller must reject duplicate reply while Read #2 is outstanding for {seed:?}"
             );
             assert_eq!(
                 report.isolation.live_read_completed,
-                ObservationCheck::Witnessed
+                ObservationCheck::Witnessed,
+                "post-heal Read #2 must complete for {seed:?}"
             );
             if report.retired_before_crash == PrimaryStopPhase::Done && report.unread_on_stop >= 1 {
                 saw_pre_crash_retirement_with_unread = true;
@@ -1634,7 +1871,7 @@ mod tests {
 
     #[test]
     fn sim_c08_exercises_both_wire_and_schema_version_skew() {
-        let mut saw_matched_completed = false;
+        let mut saw_matched_probe_completed = false;
         for offset in 0_u64..8 {
             let seed = CampaignSeed {
                 value: 0x0486_0008_u64.wrapping_add(offset),
@@ -1643,11 +1880,10 @@ mod tests {
             let plan = plan_for(seed);
             let report = run_c08_sim(seed, &plan);
             judge(&plan, ExpectedSubstrate::Sim, &report.transcript)
-                .expect("C-08 satisfies all laws");
-            assert!(
-                report.adv_sequence >= 3,
-                "C-08 version rolls must monotonically bump AdvertisementVersion.sequence"
-            );
+                .unwrap_or_else(|err| panic!("C-08 law violation for {seed:?}: {err}"));
+            report
+                .verify(seed)
+                .unwrap_or_else(|err| panic!("C-08 scenario violation for {seed:?}: {err}"));
             assert!(
                 report.incompatibilities.iter().any(|refusal| matches!(
                     refusal,
@@ -1662,21 +1898,16 @@ mod tests {
                 )),
                 "C-08 SIM must witness SchemaVersionMismatch for {seed:?}"
             );
-            assert!(report.transcript.attempts.iter().any(|attempt| {
-                attempt.outcome == CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible)
-            }));
-            if report
-                .transcript
-                .attempts
-                .iter()
-                .any(|attempt| matches!(attempt.outcome, CallerOutcome::Completed(_)))
-            {
-                saw_matched_completed = true;
+            if report.probes.iter().any(|probe| {
+                probe.requested == probe.advertised
+                    && matches!(probe.outcome, CallerOutcome::Completed(_))
+            }) {
+                saw_matched_probe_completed = true;
             }
         }
         assert!(
-            saw_matched_completed,
-            "C-08 must complete matched-version calls during the rolling upgrade"
+            saw_matched_probe_completed,
+            "C-08 must complete matched-version probes during the rolling upgrade"
         );
     }
 
