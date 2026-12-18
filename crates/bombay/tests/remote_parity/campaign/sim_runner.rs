@@ -238,7 +238,7 @@ struct PendingAttemptMeta {
 }
 
 struct TwoPeerSimCluster {
-    case: CampaignCase,
+    seed: CampaignSeed,
     sim: ClusterSimulator<ParitySimHost>,
     now: Duration,
     endpoints: BTreeMap<Peer, Endpoint>,
@@ -264,11 +264,11 @@ struct TwoPeerSimCluster {
 }
 
 impl TwoPeerSimCluster {
-    fn boot(case: CampaignCase) -> Self {
-        Self::boot_with_replay(case, ReplayEnforcement::Enforced)
+    fn boot(seed: CampaignSeed) -> Self {
+        Self::boot_with_replay(seed, ReplayEnforcement::Enforced)
     }
 
-    fn boot_with_replay(case: CampaignCase, replay_enforcement: ReplayEnforcement) -> Self {
+    fn boot_with_replay(seed: CampaignSeed, replay_enforcement: ReplayEnforcement) -> Self {
         let mut sim = ClusterSimulator::new(
             vec![
                 ParitySimConfig::standard(),
@@ -303,7 +303,7 @@ impl TwoPeerSimCluster {
         );
 
         Self {
-            case,
+            seed,
             sim,
             now: Duration::ZERO,
             endpoints,
@@ -701,7 +701,8 @@ impl TwoPeerSimCluster {
         assert_eq!(
             self.attempts.len(),
             before + 1,
-            "single call must settle exactly once"
+            "single call must settle exactly once for {:?}",
+            self.seed
         );
         self.attempts[before]
     }
@@ -805,7 +806,7 @@ impl TwoPeerSimCluster {
         // a pre-crash delivered call (applied if primary is still active, or rejected as
         // retired if pre-crash stop already ran) and an in-flight wire request experience
         // consecutive Caller+Host crashes.
-        if self.case == CampaignCase::ShutdownDuringPendingRemoteAndDurable {
+        if self.seed.case == CampaignCase::ShutdownDuringPendingRemoteAndDurable {
             if self.is_connected(Peer::Caller, Peer::Host) {
                 let pre_crash_packets = self.submit_call(AttemptOrigin::Authorized, delta);
                 if let Some(&req_id) = pre_crash_packets.first() {
@@ -923,7 +924,7 @@ impl TwoPeerSimCluster {
         let orig_delivered = delivered.contains(&packet_id);
         let copy_delivered = copy_id.is_some_and(|copy| delivered.contains(&copy));
 
-        if self.case == CampaignCase::InvalidIdentityAndAbsentActorFlood {
+        if self.seed.case == CampaignCase::InvalidIdentityAndAbsentActorFlood {
             // Also duplicate a forged request to prove forged duplicates are rejected too.
             let before_forged = self.attempts.len();
             let forged_packets = self.submit_call(AttemptOrigin::ForgedIdentity, delta);
@@ -1022,7 +1023,7 @@ impl C03SimReport {
 }
 
 fn run_c03_sim(seed: CampaignSeed, plan: &FaultPlan) -> C03SimReport {
-    let mut cluster = TwoPeerSimCluster::boot(seed.case);
+    let mut cluster = TwoPeerSimCluster::boot(seed);
     let faults = plan.faults();
     let mut next_fault = 0_usize;
 
@@ -1121,7 +1122,7 @@ impl C04SimReport {
     fn verify(&self, seed: CampaignSeed) -> Result<(), LawViolation> {
         if self.timers_fired != 0 {
             return Err(LawViolation {
-                law: CampaignLaw::RefusedNeverApplied,
+                law: CampaignLaw::FaultsExercised,
                 seed,
                 detail: format!(
                     "C-04 volatile gen-1 timer fired {} times after host restart",
@@ -1482,7 +1483,7 @@ fn run_c04_sim(
     plan: &FaultPlan,
     replay_enforcement: ReplayEnforcement,
 ) -> C04SimReport {
-    let mut cluster = TwoPeerSimCluster::boot_with_replay(seed.case, replay_enforcement);
+    let mut cluster = TwoPeerSimCluster::boot_with_replay(seed, replay_enforcement);
     let stale = prepare_c04_saturated_phase(&mut cluster, seed);
     let mut retired_before_crash = PrimaryStopPhase::Pending;
     let mut unread_on_stop = 0_usize;
@@ -1536,6 +1537,7 @@ struct VersionProbeOutcome {
     requested: VersionPair,
     advertised: VersionPair,
     outcome: CallerOutcome,
+    refusal: Option<CompatibilityRefusal>,
 }
 
 struct C08SimReport {
@@ -1549,24 +1551,47 @@ struct C08SimReport {
 impl C08SimReport {
     fn verify(&self, seed: CampaignSeed) -> Result<(), LawViolation> {
         for probe in &self.probes {
-            if probe.requested != probe.advertised {
-                if probe.outcome != CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible) {
+            if probe.requested.wire != probe.advertised.wire {
+                if probe.outcome != CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible)
+                    || !matches!(
+                        probe.refusal,
+                        Some(CompatibilityRefusal::WireVersionMismatch { .. })
+                    )
+                {
                     return Err(LawViolation {
                         law: CampaignLaw::CaseRefusalsTyped,
                         seed,
                         detail: format!(
-                            "C-08 skewed probe requested {:?} against advertised {:?} must refuse Incompatible, got {:?}",
-                            probe.requested, probe.advertised, probe.outcome
+                            "C-08 wire-skewed probe requested {:?} against advertised {:?} must refuse WireVersionMismatch, got outcome {:?} refusal {:?}",
+                            probe.requested, probe.advertised, probe.outcome, probe.refusal
                         ),
                     });
                 }
-            } else if probe.outcome == CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible) {
+            } else if probe.requested.schema != probe.advertised.schema {
+                if probe.outcome != CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible)
+                    || !matches!(
+                        probe.refusal,
+                        Some(CompatibilityRefusal::SchemaVersionMismatch { .. })
+                    )
+                {
+                    return Err(LawViolation {
+                        law: CampaignLaw::CaseRefusalsTyped,
+                        seed,
+                        detail: format!(
+                            "C-08 schema-skewed probe requested {:?} against advertised {:?} must refuse SchemaVersionMismatch, got outcome {:?} refusal {:?}",
+                            probe.requested, probe.advertised, probe.outcome, probe.refusal
+                        ),
+                    });
+                }
+            } else if probe.outcome == CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible)
+                || probe.refusal.is_some()
+            {
                 return Err(LawViolation {
                     law: CampaignLaw::CaseRefusalsTyped,
                     seed,
                     detail: format!(
-                        "C-08 matched probe {:?} was wrongly refused as Incompatible",
-                        probe.requested
+                        "C-08 matched probe {:?} was wrongly refused as Incompatible ({:?})",
+                        probe.requested, probe.refusal
                     ),
                 });
             }
@@ -1574,7 +1599,7 @@ impl C08SimReport {
         let expected_sequence = 1 + 2 + self.host_restarts;
         if self.adv_sequence != expected_sequence {
             return Err(LawViolation {
-                law: CampaignLaw::RecoversAfterHeal,
+                law: CampaignLaw::FaultsExercised,
                 seed,
                 detail: format!(
                     "C-08 advertisement sequence {} did not match expected {expected_sequence}",
@@ -1593,6 +1618,7 @@ fn send_version_probe(
     delta: u64,
 ) -> Attempt {
     let advertised = cluster.host_versions;
+    let before_incompat = cluster.incompatibilities.len();
     let attempt = cluster.call_request_and_settle(SimCallRequest {
         origin: AttemptOrigin::Authorized,
         method: CampaignMethod::Increment(delta),
@@ -1600,16 +1626,22 @@ fn send_version_probe(
         binding_runtime_override: None,
         stop_primary_after: StopAfterApply::Continue,
     });
+    let refusal = if cluster.incompatibilities.len() > before_incompat {
+        cluster.incompatibilities.last().copied()
+    } else {
+        None
+    };
     probes.push(VersionProbeOutcome {
         requested: versions,
         advertised,
         outcome: attempt.outcome,
+        refusal,
     });
     attempt
 }
 
 fn run_c08_sim(seed: CampaignSeed, plan: &FaultPlan) -> C08SimReport {
-    let mut cluster = TwoPeerSimCluster::boot(seed.case);
+    let mut cluster = TwoPeerSimCluster::boot(seed);
     let mut probes = Vec::new();
     let roll_schema_step = u8::try_from(1 + (seed.value % 3)).expect("1..=3 fits in u8");
     let roll_wire_step = u8::try_from(
@@ -1684,7 +1716,7 @@ fn run_c08_sim(seed: CampaignSeed, plan: &FaultPlan) -> C08SimReport {
 }
 
 fn run_c10_sim(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
-    let mut cluster = TwoPeerSimCluster::boot(seed.case);
+    let mut cluster = TwoPeerSimCluster::boot(seed);
 
     let mut next_fault = 0_usize;
     let faults = plan.faults();
@@ -1923,8 +1955,9 @@ mod tests {
             };
             let plan = plan_for(seed);
             let healthy = run_c04_sim(seed, &plan, ReplayEnforcement::Enforced);
-            judge(&plan, ExpectedSubstrate::Sim, &healthy.transcript)
-                .expect("enforced replay window must pass C-04");
+            judge(&plan, ExpectedSubstrate::Sim, &healthy.transcript).unwrap_or_else(|err| {
+                panic!("enforced replay window must pass C-04 for {seed:?}: {err}")
+            });
             assert!(
                 healthy.replay_rejections >= 1,
                 "healthy C-04 run must record >= 1 ReplayRejected for {seed:?}"
@@ -1935,13 +1968,134 @@ mod tests {
                 inverted.replay_rejections, 0,
                 "bypassed C-04 run must record 0 ReplayRejected for {seed:?}"
             );
-            let violation = judge(&plan, ExpectedSubstrate::Sim, &inverted.transcript)
-                .expect_err("bypassing replay window must fail campaign oracle");
+            let Err(violation) = judge(&plan, ExpectedSubstrate::Sim, &inverted.transcript) else {
+                panic!("bypassing replay window must fail campaign oracle for {seed:?}");
+            };
             assert_eq!(
                 violation.law,
                 CampaignLaw::AtMostOnceApply,
                 "replay-window acceptance inversion must violate AtMostOnceApply for {seed:?}, got {violation}"
             );
         }
+    }
+
+    #[test]
+    fn sim_c03_c04_scenario_checks_reject_inverted_reports() {
+        // C-03: verify rejects a revoked call that did not settle as Denied.
+        let c03_seed = CampaignSeed {
+            value: 0x0486_0003,
+            case: CampaignCase::RevocationDuringSaturatedWait,
+        };
+        let mut c03_bad = run_c03_sim(c03_seed, &plan_for(c03_seed));
+        c03_bad.revoked_while_saturated = CallerOutcome::Uncertain;
+        assert_eq!(
+            c03_bad
+                .verify(c03_seed)
+                .expect_err("C-03 verify must reject non-Denied revoked outcome")
+                .law,
+            CampaignLaw::CaseRefusalsTyped
+        );
+
+        // C-04: verify rejects timer leakage, missed isolation checks, and zero unread on stop.
+        let c04_seed = CampaignSeed {
+            value: 0x0486_0004,
+            case: CampaignCase::ShutdownDuringPendingRemoteAndDurable,
+        };
+        let c04_base = run_c04_sim(c04_seed, &plan_for(c04_seed), ReplayEnforcement::Enforced);
+        let mut c04_timer = C04SimReport {
+            timers_fired: 1,
+            transcript: c04_base.transcript.clone(),
+            ..c04_base
+        };
+        assert_eq!(
+            c04_timer
+                .verify(c04_seed)
+                .expect_err("C-04 verify must reject fired gen-1 timer")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+        c04_timer.timers_fired = 0;
+        c04_timer.isolation.live_stale_reply_rejected = ObservationCheck::Missed;
+        assert_eq!(
+            c04_timer
+                .verify(c04_seed)
+                .expect_err("C-04 verify must reject missed live stale reply check")
+                .law,
+            CampaignLaw::RefusedNeverApplied
+        );
+        c04_timer.isolation.live_stale_reply_rejected = ObservationCheck::Witnessed;
+        c04_timer.retired_before_crash = PrimaryStopPhase::Done;
+        c04_timer.unread_on_stop = 0;
+        assert_eq!(
+            c04_timer
+                .verify(c04_seed)
+                .expect_err("C-04 verify must reject zero unread_on_stop after saturated stop")
+                .law,
+            CampaignLaw::RefusedNeverApplied
+        );
+    }
+
+    #[test]
+    fn sim_c08_scenario_check_rejects_inverted_reports() {
+        // C-08: verify rejects accepted skew, wrong mismatch variant, refused match, and sequence drift.
+        let c08_seed = CampaignSeed {
+            value: 0x0486_0008,
+            case: CampaignCase::RollingVersionSkew,
+        };
+        let mut c08_bad = run_c08_sim(c08_seed, &plan_for(c08_seed));
+        let wire_idx = c08_bad
+            .probes
+            .iter()
+            .position(|probe| probe.requested.wire != probe.advertised.wire)
+            .expect("C-08 report includes wire-skewed probe");
+        let saved_wire = c08_bad.probes[wire_idx];
+        c08_bad.probes[wire_idx].outcome = CallerOutcome::Completed(1);
+        assert_eq!(
+            c08_bad
+                .verify(c08_seed)
+                .expect_err("C-08 verify must reject accepted wire-skewed probe")
+                .law,
+            CampaignLaw::CaseRefusalsTyped
+        );
+        c08_bad.probes[wire_idx].outcome =
+            CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible);
+        c08_bad.probes[wire_idx].refusal = Some(CompatibilityRefusal::SchemaVersionMismatch {
+            expected: VERSION_V2,
+            advertised: VERSION_V1,
+        });
+        assert_eq!(
+            c08_bad
+                .verify(c08_seed)
+                .expect_err("C-08 verify must reject wrong refusal variant for wire skew")
+                .law,
+            CampaignLaw::CaseRefusalsTyped
+        );
+        c08_bad.probes[wire_idx] = saved_wire;
+
+        let matched_idx = c08_bad
+            .probes
+            .iter()
+            .position(|probe| probe.requested == probe.advertised)
+            .expect("C-08 report includes matched probe");
+        let saved_matched = c08_bad.probes[matched_idx];
+        c08_bad.probes[matched_idx].outcome =
+            CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible);
+        assert_eq!(
+            c08_bad
+                .verify(c08_seed)
+                .expect_err("C-08 verify must reject refused matched-version probe")
+                .law,
+            CampaignLaw::CaseRefusalsTyped
+        );
+        c08_bad.probes[matched_idx] = saved_matched;
+
+        c08_bad.adv_sequence = c08_bad.adv_sequence.saturating_sub(1);
+        assert_eq!(
+            c08_bad
+                .verify(c08_seed)
+                .expect_err("C-08 verify must reject advertisement sequence drift")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
     }
 }

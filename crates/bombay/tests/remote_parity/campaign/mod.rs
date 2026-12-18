@@ -212,18 +212,33 @@ fn sim_replays_an_explicit_artifact() {
     let env = CampaignEnv::from_process().expect("valid BOMBAY_CAMPAIGN_* environment");
     if let Some(path) = env.replay_path {
         let loaded = read_replay(&path).expect("read BOMBAY_CAMPAIGN_REPLAY artifact");
-        let rerun = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript)
-            .expect_err("stored replay transcript must reproduce a LawViolation");
-        assert_eq!(rerun, loaded.violation);
+        let stored_verdict = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript);
         if loaded.transcript.substrate == Substrate::DeterministicSim
             && sim_runner::supports_case(loaded.seed.case)
         {
-            let first = CampaignSimRunner.run(loaded.seed, &loaded.plan);
-            let second = CampaignSimRunner.run(loaded.seed, &loaded.plan);
+            let first = CampaignSimRunner::run_checked(loaded.seed, &loaded.plan);
+            let second = CampaignSimRunner::run_checked(loaded.seed, &loaded.plan);
             assert_eq!(
-                first, second,
-                "explicit SIM replay must remain deterministic"
+                first.transcript, second.transcript,
+                "explicit SIM replay must remain deterministic for {:?}",
+                loaded.seed
             );
+            assert_eq!(
+                first.scenario_check, second.scenario_check,
+                "explicit SIM scenario check must remain deterministic for {:?}",
+                loaded.seed
+            );
+            let reproduced = match stored_verdict {
+                Err(violation) => violation,
+                Ok(()) => judge(&loaded.plan, loaded.expected_substrate, &first.transcript)
+                    .and(first.scenario_check)
+                    .expect_err("re-executed SIM replay must reproduce scenario LawViolation"),
+            };
+            assert_eq!(reproduced, loaded.violation);
+        } else {
+            let rerun =
+                stored_verdict.expect_err("stored replay transcript must reproduce a LawViolation");
+            assert_eq!(rerun, loaded.violation);
         }
         return;
     }
