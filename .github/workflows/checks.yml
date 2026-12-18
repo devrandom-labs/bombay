@@ -208,6 +208,10 @@ jobs:
             verify_exhaustiveness: "false"
             derivations: >-
               bombay-remote-release
+          - shard: remote-campaign
+            verify_exhaustiveness: "false"
+            derivations: >-
+              bombay-remote-campaign
           - shard: protected-counter
             verify_exhaustiveness: "false"
             derivations: >-
@@ -273,7 +277,7 @@ jobs:
             bombay-example-remote-counter bombay-example-remote-topic \
             bombay-example-supervision bombay-example-worker-pool \
             bombay-minimum-compiler bombay-minimum-remote \
-            bombay-remote-debug bombay-remote-release \
+            bombay-remote-debug bombay-remote-release bombay-remote-campaign \
             bombay-protected-counter bombay-owner-coverage \
             bombay-entity-loom bombay-observe-loom \
             bombay-driver-law-evidence bombay-actor-execution-law-evidence domain-mutants \
@@ -502,6 +506,49 @@ jobs:
         with:
           name: sim-campaign-scheduled-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/sim-campaign/scheduled/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build offline Crane-cached remote campaign test binary
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix build -L --out-link "$RUNNER_TEMP/remote-campaign" .#packages.x86_64-linux.remote-campaign
+          test -x "$RUNNER_TEMP/remote-campaign/bin/bombay-remote-campaign"
+
+      # The campaign writes replay JSON only on a law violation; the run log is always retained.
+      - name: Scheduled remote combined-failure campaign (DIST1, 1024 SIM seeds + nightly live, UTC-day seed)
+        id: scheduled_remote_campaign
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/remote-campaign/bin/bombay-remote-campaign"
+          artifact_dir="target/sim-campaign/remote"
+          seed="$(date -u +%Y%m%d)"
+          log="$artifact_dir/campaign-run-${seed}.log"
+          mkdir -p "$artifact_dir"
+          BOMBAY_CAMPAIGN_SEED="$seed" \
+          BOMBAY_CAMPAIGN_SIM_SEEDS="1024" \
+          BOMBAY_CAMPAIGN_LIVE="nightly" \
+          BOMBAY_CAMPAIGN_ARTIFACT_DIR="$artifact_dir" \
+            "$bin" remote_adapter::parity::campaign:: --nocapture 2>&1 | tee "$log"
+          zero_status=0
+          grep -aFxq 'running 0 tests' "$log" || zero_status=$?
+          if [[ "$zero_status" -eq 0 ]]; then
+            echo "error: remote combined-failure campaign matched 0 tests for seed $seed" >&2
+            exit 1
+          elif [[ "$zero_status" -ne 1 ]]; then
+            exit "$zero_status"
+          fi
+
+      - name: Retain scheduled remote campaign artifacts
+        if: always() && (steps.scheduled_remote_campaign.outcome == 'success' || steps.scheduled_remote_campaign.outcome == 'failure')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: remote-campaign-scheduled-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/sim-campaign/remote/
           if-no-files-found: error
           retention-days: 14
 

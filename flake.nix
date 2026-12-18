@@ -176,6 +176,46 @@
             exit "$status"
           fi
         '';
+        # #486 live campaign legs spawn peer processes; only the dedicated
+        # campaign check and the scheduled campaign run them.
+        campaignLiveFilter = "remote_adapter::parity::campaign::live_";
+        campaignFeatureArgs = "--features remote,durable,conformance";
+        # Offline Crane-cached bombay-rs --lib test binary for scheduled campaigns.
+        libTestBinary =
+          { name, cargoFeatureArgs }:
+          craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              pnameSuffix = "-${name}";
+              nativeBuildInputs = [ pkgs.jq ];
+              buildPhaseCargoCommand = ''
+                cargoWithProfile test --locked --no-run -p bombay-rs ${cargoFeatureArgs} --lib --message-format=json-render-diagnostics \
+                  > "$TMPDIR/${name}-artifacts.json"
+                bin="$(jq -ers '
+                  [
+                    .[]
+                    | select(
+                        .reason == "compiler-artifact"
+                        and .target.name == "bombay"
+                        and (.target.kind | index("lib") != null)
+                        and .profile.test == true
+                        and (.executable | type == "string")
+                      )
+                    | .executable
+                  ]
+                  | if length == 1 then
+                      .[0]
+                    else
+                      error("expected one bombay-rs --lib test binary, found \(length)")
+                    end
+                ' "$TMPDIR/${name}-artifacts.json")"
+                test -x "$bin"
+                install -Dm755 "$bin" "$out/bin/bombay-${name}"
+              '';
+              doCheck = false;
+            }
+          );
         harnessTools = [
           pkgs.ast-grep
           pkgs.oxigraph
@@ -195,7 +235,8 @@
               nativeBuildInputs = [ pkgs.cargo-nextest ];
               buildPhaseCargoCommand = ''
                 cargo nextest run --locked --workspace --all-targets --no-fail-fast --cargo-profile "$CARGO_PROFILE" \
-                  --partition hash:${toString partition}/3 -E 'not kind(bench)'
+                  --partition hash:${toString partition}/3 \
+                  -E 'not kind(bench) and not test(/${campaignLiveFilter}/)'
               ''
               # Standalone benchmarks do not implement Nextest's test-list protocol.
               + pkgs.lib.optionalString (partition == 3) ''
@@ -394,7 +435,7 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test actor_interface --test fixed_supervisor_recovery -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test actor_interface --test fixed_supervisor_recovery -- --nocapture --skip ${campaignLiveFilter}
                 ${remoteTests} --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
                 ${remoteTests} --locked -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
                 ${remoteTests} --locked -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
@@ -409,10 +450,21 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test actor_interface --test fixed_supervisor_recovery
+                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test actor_interface --test fixed_supervisor_recovery -- --skip ${campaignLiveFilter}
                 ${remoteTests} --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
                 ${remoteTests} --locked --release -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
                 ${remoteTests} --locked --release -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
+              '';
+            }
+          );
+          # #486 DIST1 combined-failure campaign, without the trace RUST_LOG of remote-debug.
+          bombay-remote-campaign = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              pnameSuffix = "-remote-campaign";
+              buildPhaseCargoCommand = ''
+                ${remoteTests} --locked --release -p bombay-rs ${campaignFeatureArgs} --lib remote_adapter::parity::campaign::
               '';
             }
           );
@@ -452,8 +504,12 @@
               ];
               buildPhaseCargoCommand = ''
                 mkdir -p "$out"
-                cargo llvm-cov --locked --workspace --all-targets \
-                  --json --output-path "$out/coverage.json"
+                # Criterion benches reject libtest's --skip, so they run separately
+                # and both runs merge into one report.
+                cargo llvm-cov --no-report --locked --workspace --lib --bins --tests --examples \
+                  -- --skip ${campaignLiveFilter}
+                cargo llvm-cov --no-report --locked --workspace --benches
+                cargo llvm-cov report --json --output-path "$out/coverage.json"
                 set -o pipefail
                 jq -ers '
                   if length != 1 then error("expected one coverage JSON document") else .[0] end
@@ -708,40 +764,14 @@
           };
           driver-law-evidence = self.checks.${system}.bombay-driver-law-evidence;
           actor-execution-law-evidence = self.checks.${system}.bombay-actor-execution-law-evidence;
-          # Offline Crane-cached bombay-rs --lib test binary for SIM-10 campaigns.
-          sim-campaign = craneLib.mkCargoDerivation (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              pnameSuffix = "-sim-campaign";
-              nativeBuildInputs = [ pkgs.jq ];
-              buildPhaseCargoCommand = ''
-                cargoWithProfile test --locked --no-run -p bombay-rs --lib --message-format=json-render-diagnostics \
-                  > "$TMPDIR/sim-campaign-artifacts.json"
-                bin="$(jq -ers '
-                  [
-                    .[]
-                    | select(
-                        .reason == "compiler-artifact"
-                        and .target.name == "bombay"
-                        and (.target.kind | index("lib") != null)
-                        and .profile.test == true
-                        and (.executable | type == "string")
-                      )
-                    | .executable
-                  ]
-                  | if length == 1 then
-                      .[0]
-                    else
-                      error("expected one bombay-rs --lib test binary, found \(length)")
-                    end
-                ' "$TMPDIR/sim-campaign-artifacts.json")"
-                test -x "$bin"
-                install -Dm755 "$bin" "$out/bin/bombay-sim-campaign"
-              '';
-              doCheck = false;
-            }
-          );
+          sim-campaign = libTestBinary {
+            name = "sim-campaign";
+            cargoFeatureArgs = "";
+          };
+          remote-campaign = libTestBinary {
+            name = "remote-campaign";
+            cargoFeatureArgs = campaignFeatureArgs;
+          };
           coverage = craneLib.cargoLlvmCov (
             commonArgs
             // {
