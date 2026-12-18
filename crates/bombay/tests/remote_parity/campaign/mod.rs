@@ -142,22 +142,28 @@ fn run_sim_campaign_case(case: CampaignCase) {
             case,
         };
         let plan = plan_for(seed);
-        let transcript = CampaignSimRunner.run(seed, &plan);
+        let outcome = CampaignSimRunner::run_checked(seed, &plan);
         if offset == 0 {
-            let second = CampaignSimRunner.run(seed, &plan);
+            let second = CampaignSimRunner::run_checked(seed, &plan);
             assert_eq!(
-                transcript, second,
+                outcome.transcript, second.transcript,
                 "SIM campaign must be deterministic across fresh topologies for {seed:?}"
             );
+            assert_eq!(
+                outcome.scenario_check, second.scenario_check,
+                "SIM scenario checks must be deterministic across fresh topologies for {seed:?}"
+            );
         }
-        if let Err(violation) = judge(&plan, ExpectedSubstrate::Sim, &transcript) {
+        let verdict =
+            judge(&plan, ExpectedSubstrate::Sim, &outcome.transcript).and(outcome.scenario_check);
+        if let Err(violation) = verdict {
             let replay = CampaignReplay {
                 version: REPLAY_VERSION,
                 seed,
                 expected_substrate: ExpectedSubstrate::Sim,
                 plan,
                 violation: violation.clone(),
-                transcript,
+                transcript: outcome.transcript,
             };
             let json = serde_json::to_string_pretty(&replay)
                 .expect("serialize campaign replay for stderr");
@@ -182,6 +188,21 @@ fn run_sim_campaign_case(case: CampaignCase) {
 }
 
 #[test]
+fn sim_revocation_during_saturated_wait() {
+    run_sim_campaign_case(CampaignCase::RevocationDuringSaturatedWait);
+}
+
+#[test]
+fn sim_shutdown_during_pending_remote_and_durable() {
+    run_sim_campaign_case(CampaignCase::ShutdownDuringPendingRemoteAndDurable);
+}
+
+#[test]
+fn sim_rolling_version_skew() {
+    run_sim_campaign_case(CampaignCase::RollingVersionSkew);
+}
+
+#[test]
 fn sim_invalid_identity_and_absent_actor_flood() {
     run_sim_campaign_case(CampaignCase::InvalidIdentityAndAbsentActorFlood);
 }
@@ -191,18 +212,33 @@ fn sim_replays_an_explicit_artifact() {
     let env = CampaignEnv::from_process().expect("valid BOMBAY_CAMPAIGN_* environment");
     if let Some(path) = env.replay_path {
         let loaded = read_replay(&path).expect("read BOMBAY_CAMPAIGN_REPLAY artifact");
-        let rerun = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript)
-            .expect_err("stored replay transcript must reproduce a LawViolation");
-        assert_eq!(rerun, loaded.violation);
+        let stored_verdict = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript);
         if loaded.transcript.substrate == Substrate::DeterministicSim
-            && loaded.seed.case == CampaignCase::InvalidIdentityAndAbsentActorFlood
+            && sim_runner::supports_case(loaded.seed.case)
         {
-            let first = CampaignSimRunner.run(loaded.seed, &loaded.plan);
-            let second = CampaignSimRunner.run(loaded.seed, &loaded.plan);
+            let first = CampaignSimRunner::run_checked(loaded.seed, &loaded.plan);
+            let second = CampaignSimRunner::run_checked(loaded.seed, &loaded.plan);
             assert_eq!(
-                first, second,
-                "explicit SIM replay must remain deterministic"
+                first.transcript, second.transcript,
+                "explicit SIM replay must remain deterministic for {:?}",
+                loaded.seed
             );
+            assert_eq!(
+                first.scenario_check, second.scenario_check,
+                "explicit SIM scenario check must remain deterministic for {:?}",
+                loaded.seed
+            );
+            let reproduced = match stored_verdict {
+                Err(violation) => violation,
+                Ok(()) => judge(&loaded.plan, loaded.expected_substrate, &first.transcript)
+                    .and(first.scenario_check)
+                    .expect_err("re-executed SIM replay must reproduce scenario LawViolation"),
+            };
+            assert_eq!(reproduced, loaded.violation);
+        } else {
+            let rerun =
+                stored_verdict.expect_err("stored replay transcript must reproduce a LawViolation");
+            assert_eq!(rerun, loaded.violation);
         }
         return;
     }
