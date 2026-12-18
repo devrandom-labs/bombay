@@ -57,8 +57,12 @@ async fn wait_for_transport(router: &TransportSession, expected_client: ZenohId)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn priority_failover_immediately_falls_over_on_connection_refused() {
-    let [unused_primary] = reserve_localhost_addresses::<1>();
     let (secondary_router, secondary_addr) = open_router().await;
+    let [unused_primary] = reserve_localhost_addresses::<1>();
+    assert_ne!(
+        unused_primary, secondary_addr,
+        "unused primary port must not collide with secondary router"
+    );
 
     let client_network = Network::client_with_strategy(
         endpoints(&Holder::Caller, vec![unused_primary, secondary_addr]),

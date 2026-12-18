@@ -207,6 +207,15 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
             vec![],
         ),
         (
+            NetworkLayout::Client {
+                connect: connecting(),
+                strategy: ConnectStrategy::PriorityFailover,
+            },
+            WhatAmI::Client,
+            vec!["router.example.test:7447", "[::1]:7448"],
+            vec![],
+        ),
+        (
             NetworkLayout::Router {
                 listen: listening(),
                 connect: None,
@@ -237,11 +246,28 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
             &Some(network.max_retained_queries)
         );
         let connect = config.connect().endpoints().get(expected_mode).unwrap();
-        let endpoints = match connect.as_slice() {
-            [] => &[][..],
-            [EndPoints::Locators(group)] => {
+        let endpoints: Vec<&EndPoint> = match (&network.layout, connect.as_slice()) {
+            (_, []) => Vec::new(),
+            (
+                NetworkLayout::Client {
+                    strategy: ConnectStrategy::PriorityFailover,
+                    ..
+                },
+                entries,
+            ) => entries
+                .iter()
+                .map(|entry| match entry {
+                    EndPoints::Single(endpoint) => endpoint,
+                    EndPoints::Locators(other) => {
+                        panic!(
+                            "PriorityFailover must emit EndPoints::Single entries, got {other:?}"
+                        )
+                    }
+                })
+                .collect(),
+            (_, [EndPoints::Locators(group)]) => {
                 assert_eq!(group.strategy, LocatorsStrategy::AllOf);
-                group.locators.as_slice()
+                group.locators.iter().collect()
             }
             _ => panic!("outgoing addresses must form one native all-of group"),
         };
@@ -256,7 +282,7 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
             .collect();
         assert_eq!(actual_connect, expected_connect);
         assert_eq!(actual_listen, expected_listen);
-        for endpoint in endpoints.iter().chain(listen) {
+        for endpoint in endpoints.into_iter().chain(listen) {
             assert_eq!(endpoint.protocol().as_ref(), "tls");
             assert!(endpoint.metadata().is_empty());
             assert!(endpoint.config().is_empty());
@@ -1052,6 +1078,21 @@ fn link_keep_alive_refuses_every_invalid_boundary() {
     }
 }
 
+fn assert_bounded_defaults(network: &Network) {
+    assert_eq!(
+        (
+            network.max_retained_queries.get(),
+            network.max_sessions.get(),
+            network.max_pending_links.get(),
+            network.max_tls_connections.get(),
+            network.batch_bytes.get(),
+            network.receive_buffer_bytes.get(),
+            network.reassembly_bytes.get(),
+        ),
+        (64, 16, 16, 16, 8_192, 1 << 20, 1 << 16)
+    );
+}
+
 #[test]
 fn client_and_client_with_strategy_presets_set_expected_strategy_and_standard_keepalive() {
     let roots = || CredentialSource::File("unopened-deployment-roots.pem".into());
@@ -1065,6 +1106,7 @@ fn client_and_client_with_strategy_presets_set_expected_strategy_and_standard_ke
         }
     ));
     assert_eq!(standard.link_keep_alive, LinkKeepAlive::standard());
+    assert_bounded_defaults(&standard);
 
     let custom_failover =
         Network::client_with_strategy(connecting(), ConnectStrategy::PriorityFailover, roots());
@@ -1076,6 +1118,7 @@ fn client_and_client_with_strategy_presets_set_expected_strategy_and_standard_ke
         }
     ));
     assert_eq!(custom_failover.link_keep_alive, LinkKeepAlive::standard());
+    assert_bounded_defaults(&custom_failover);
 }
 
 #[test]
@@ -1092,18 +1135,7 @@ fn mobile_client_preset_configures_priority_failover_cellular_keepalive_and_boun
         }
     ));
     assert_eq!(mobile.link_keep_alive, LinkKeepAlive::cellular());
-    assert_eq!(
-        (
-            mobile.max_retained_queries.get(),
-            mobile.max_sessions.get(),
-            mobile.max_pending_links.get(),
-            mobile.max_tls_connections.get(),
-            mobile.batch_bytes.get(),
-            mobile.receive_buffer_bytes.get(),
-            mobile.reassembly_bytes.get(),
-        ),
-        (64, 16, 16, 16, 8_192, 1 << 20, 1 << 16)
-    );
+    assert_bounded_defaults(&mobile);
 
     let config = mobile.to_configuration().unwrap();
     let tx = config.transport().link().tx();

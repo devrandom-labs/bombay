@@ -1,11 +1,11 @@
 //! Shared concrete TLS inputs for public remote application tests.
 use super::certificates::{Holder, deployment_roots, endpoints};
-use bombay::remote::{ConnectionEndpoints, Network, NetworkLayout};
+use bombay::remote::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 use std::net::TcpListener;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 
 pub(crate) fn client_layout(connect: ConnectionEndpoints) -> NetworkLayout {
-    Network::client(connect, deployment_roots()).layout
+    Network::client(connect, CredentialSource::Base64(Box::from(""))).layout
 }
 
 pub(crate) fn network(layout: NetworkLayout) -> Network {

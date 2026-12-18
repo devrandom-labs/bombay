@@ -31,7 +31,10 @@ pub(crate) use mesh::{Exposure, Mesh, Responder, actor_key};
 pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 #[cfg_attr(
     not(bombay_layer_check),
-    expect(unused_imports, reason = "pending #971 public re-export in lib.rs")
+    allow(
+        unused_imports,
+        reason = "pending #971 public re-export in lib.rs; removed in #964 Step 2"
+    )
 )]
 pub use network::{ConnectStrategy, LinkKeepAlive, LinkKeepAliveError};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};

@@ -266,7 +266,8 @@ pub enum CredentialSource {
 
 impl Network {
     /// An outbound-only client connecting to explicit TLS routers or peers
-    /// with `ConnectStrategy::All` and the bounded defaults of [`Self::with_defaults`].
+    /// with `ConnectStrategy::All`, `LinkKeepAlive::standard()`, and the bounded
+    /// defaults of [`Self::with_defaults`].
     #[must_use]
     pub const fn client(connect: ConnectionEndpoints, deployment_roots: CredentialSource) -> Self {
         Self::client_with_strategy(connect, ConnectStrategy::All, deployment_roots)
