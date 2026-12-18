@@ -533,7 +533,7 @@ jobs:
           BOMBAY_CAMPAIGN_SIM_SEEDS="1024" \
           BOMBAY_CAMPAIGN_LIVE="nightly" \
           BOMBAY_CAMPAIGN_ARTIFACT_DIR="$artifact_dir" \
-            "$bin" remote_adapter::parity::campaign:: 2>&1 | tee "$log"
+            "$bin" remote_adapter::parity::campaign:: --nocapture 2>&1 | tee "$log"
           zero_status=0
           grep -aFxq 'running 0 tests' "$log" || zero_status=$?
           if [[ "$zero_status" -eq 0 ]]; then
