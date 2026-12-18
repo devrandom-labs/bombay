@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.17.0...bombay-rs-v0.18.0) - 2026-12-18
+
+### Added
+
+- *(remote)* [**breaking**] add ConnectStrategy::PriorityFailover, LinkKeepAlive, and unconditional SHM disablement (#964 Step 1) ([#975](https://github.com/devrandom-labs/bombay/pull/975))
+
+### Other
+
+- *(remote)* implement SIM C-03, C-04, C-08 campaigns and replay-window inversion (#486 Step 1b) ([#976](https://github.com/devrandom-labs/bombay/pull/976))
+- *(remote)* witness that standing() classifies a forwarded route without redirect hops as indirect (#920 Step 2) ([#970](https://github.com/devrandom-labs/bombay/pull/970))
+- *(remote)* add C-01..C-10 campaign vocabulary, FaultPlan, oracle, replay artifacts, and SIM C-10 (#486 Step 1a) ([#969](https://github.com/devrandom-labs/bombay/pull/969))
+
 ## [0.17.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.16.0...bombay-rs-v0.17.0) - 2026-12-17
 
 ### Fixed
