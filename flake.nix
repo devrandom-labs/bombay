@@ -504,8 +504,12 @@
               ];
               buildPhaseCargoCommand = ''
                 mkdir -p "$out"
-                cargo llvm-cov --locked --workspace --all-targets \
-                  --json --output-path "$out/coverage.json" -- --skip ${campaignLiveFilter}
+                # Criterion benches reject libtest's --skip, so they run separately
+                # and both runs merge into one report.
+                cargo llvm-cov --no-report --locked --workspace --lib --bins --tests --examples \
+                  -- --skip ${campaignLiveFilter}
+                cargo llvm-cov --no-report --locked --workspace --benches
+                cargo llvm-cov report --json --output-path "$out/coverage.json"
                 set -o pipefail
                 jq -ers '
                   if length != 1 then error("expected one coverage JSON document") else .[0] end
