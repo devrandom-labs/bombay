@@ -1,0 +1,250 @@
+//! `C-01..C-10` combined-failure and `FAIL-10` repeated partition, reunion,
+//! and simultaneous host-restart campaign suite (`#486`, `DIST1`).
+
+mod artifact;
+mod fault;
+mod law;
+mod sim_runner;
+
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use artifact::{
+    CampaignEnv, CampaignReplay, REPLAY_VERSION, decode_replay, encode_replay, read_replay,
+    write_replay,
+};
+use fault::{FaultPlan, Peer, plan_for};
+use law::{CampaignTranscript, ExpectedSubstrate, judge};
+use sim_runner::CampaignSimRunner;
+
+/// Closed set of combined-failure scenarios (`C-01..C-10`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+enum CampaignCase {
+    CommitThenCrashDuringRelocation,         // C-01
+    PartitionSplitBrainAttempt,              // C-02
+    RevocationDuringSaturatedWait,           // C-03
+    ShutdownDuringPendingRemoteAndDurable,   // C-04
+    CrashBetweenCommitAndRelay,              // C-05
+    IncompatiblePersistedStateAndMissedWake, // C-06
+    DuplicateNodeKeyMount,                   // C-07 (Step 5, after #513)
+    RollingVersionSkew,                      // C-08
+    StaleBackupRestore,                      // C-09
+    InvalidIdentityAndAbsentActorFlood,      // C-10
+}
+
+impl CampaignCase {
+    const ALL: [Self; 10] = [
+        Self::CommitThenCrashDuringRelocation,
+        Self::PartitionSplitBrainAttempt,
+        Self::RevocationDuringSaturatedWait,
+        Self::ShutdownDuringPendingRemoteAndDurable,
+        Self::CrashBetweenCommitAndRelay,
+        Self::IncompatiblePersistedStateAndMissedWake,
+        Self::DuplicateNodeKeyMount,
+        Self::RollingVersionSkew,
+        Self::StaleBackupRestore,
+        Self::InvalidIdentityAndAbsentActorFlood,
+    ];
+
+    #[must_use]
+    const fn slug(self) -> &'static str {
+        match self {
+            Self::CommitThenCrashDuringRelocation => "c01",
+            Self::PartitionSplitBrainAttempt => "c02",
+            Self::RevocationDuringSaturatedWait => "c03",
+            Self::ShutdownDuringPendingRemoteAndDurable => "c04",
+            Self::CrashBetweenCommitAndRelay => "c05",
+            Self::IncompatiblePersistedStateAndMissedWake => "c06",
+            Self::DuplicateNodeKeyMount => "c07",
+            Self::RollingVersionSkew => "c08",
+            Self::StaleBackupRestore => "c09",
+            Self::InvalidIdentityAndAbsentActorFlood => "c10",
+        }
+    }
+
+    #[must_use]
+    const fn tag(self) -> u8 {
+        match self {
+            Self::CommitThenCrashDuringRelocation => 1,
+            Self::PartitionSplitBrainAttempt => 2,
+            Self::RevocationDuringSaturatedWait => 3,
+            Self::ShutdownDuringPendingRemoteAndDurable => 4,
+            Self::CrashBetweenCommitAndRelay => 5,
+            Self::IncompatiblePersistedStateAndMissedWake => 6,
+            Self::DuplicateNodeKeyMount => 7,
+            Self::RollingVersionSkew => 8,
+            Self::StaleBackupRestore => 9,
+            Self::InvalidIdentityAndAbsentActorFlood => 10,
+        }
+    }
+}
+
+/// Deterministic seed selecting a campaign case and fault perturbation stream.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct CampaignSeed {
+    value: u64,
+    case: CampaignCase,
+}
+
+/// Execution substrate proof carried inside every [`CampaignTranscript`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum Substrate {
+    DeterministicSim,
+    SeparateOsBinaries(OsIsolation),
+}
+
+/// One record per peer generation, so a restart shows a distinct PID.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct OsIsolation {
+    orchestrator_pid: u32,
+    generations: Vec<PeerGeneration>,
+}
+
+/// Generation and OS process identity of one peer instance.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct PeerGeneration {
+    peer: Peer,
+    generation: u8,
+    pid: u32,
+}
+
+/// Seed budget tier for live multi-process campaigns (`BOMBAY_CAMPAIGN_LIVE`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LiveSeeds {
+    PullRequest,
+    Nightly,
+}
+
+impl LiveSeeds {
+    #[must_use]
+    const fn seed_count(self) -> u32 {
+        match self {
+            Self::PullRequest => artifact::LIVE_SEEDS_PR,
+            Self::Nightly => artifact::LIVE_SEEDS_NIGHTLY,
+        }
+    }
+}
+
+/// Backend capable of executing one seeded campaign plan to a [`CampaignTranscript`].
+trait CampaignRunner {
+    fn run(&self, seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript;
+}
+
+fn run_sim_campaign_case(case: CampaignCase) {
+    let env = CampaignEnv::from_process().expect("valid BOMBAY_CAMPAIGN_* environment");
+    let count = env.sim_seeds.get();
+    let started = Instant::now();
+
+    for offset in 0..count {
+        let seed = CampaignSeed {
+            value: env.base_seed.wrapping_add(u64::from(offset)),
+            case,
+        };
+        let plan = plan_for(seed);
+        let transcript = CampaignSimRunner.run(seed, &plan);
+        if offset == 0 {
+            let second = CampaignSimRunner.run(seed, &plan);
+            assert_eq!(
+                transcript, second,
+                "SIM campaign must be deterministic across fresh topologies for {seed:?}"
+            );
+        }
+        if let Err(violation) = judge(&plan, ExpectedSubstrate::Sim, &transcript) {
+            let replay = CampaignReplay {
+                version: REPLAY_VERSION,
+                seed,
+                expected_substrate: ExpectedSubstrate::Sim,
+                plan,
+                violation: violation.clone(),
+                transcript,
+            };
+            let json = serde_json::to_string_pretty(&replay)
+                .expect("serialize campaign replay for stderr");
+            // Always emit the self-contained replay to stderr before attempting disk IO
+            // so read-only Nix sandboxes never lose the failing artifact.
+            eprintln!("campaign replay json:\n{json}");
+            match write_replay(&env.artifact_dir, &replay) {
+                Ok(path) => eprintln!("campaign replay written to {}", path.display()),
+                Err(error) => eprintln!("campaign replay write skipped: {error}"),
+            }
+            panic!("campaign law violation: {violation}");
+        }
+    }
+
+    let elapsed = started.elapsed();
+    eprintln!(
+        "campaign sim {} passed {} seeds in {:.3}s",
+        case.slug(),
+        count,
+        elapsed.as_secs_f64()
+    );
+}
+
+#[test]
+fn sim_invalid_identity_and_absent_actor_flood() {
+    run_sim_campaign_case(CampaignCase::InvalidIdentityAndAbsentActorFlood);
+}
+
+#[test]
+fn sim_replays_an_explicit_artifact() {
+    let env = CampaignEnv::from_process().expect("valid BOMBAY_CAMPAIGN_* environment");
+    if let Some(path) = env.replay_path {
+        let loaded = read_replay(&path).expect("read BOMBAY_CAMPAIGN_REPLAY artifact");
+        let rerun = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript)
+            .expect_err("stored replay transcript must reproduce a LawViolation");
+        assert_eq!(rerun, loaded.violation);
+        if loaded.transcript.substrate == Substrate::DeterministicSim
+            && loaded.seed.case == CampaignCase::InvalidIdentityAndAbsentActorFlood
+        {
+            let first = CampaignSimRunner.run(loaded.seed, &loaded.plan);
+            let second = CampaignSimRunner.run(loaded.seed, &loaded.plan);
+            assert_eq!(
+                first, second,
+                "explicit SIM replay must remain deterministic"
+            );
+        }
+        return;
+    }
+
+    let seed = CampaignSeed {
+        value: artifact::DEFAULT_CAMPAIGN_SEED,
+        case: CampaignCase::InvalidIdentityAndAbsentActorFlood,
+    };
+    let plan = plan_for(seed);
+    let mut transcript = CampaignSimRunner.run(seed, &plan);
+    let forged_call = transcript
+        .attempts
+        .iter()
+        .find(|attempt| attempt.origin == law::AttemptOrigin::ForgedIdentity)
+        .expect("C-10 transcript must include a forged attempt")
+        .call;
+    transcript.timeline.push(law::TimelineEvent {
+        barrier: law::Barrier(999),
+        kind: law::TimelineEventKind::EffectApplied(law::AppliedEffect {
+            call: forged_call,
+            writer: Peer::Host,
+            session: 1,
+            epoch: 0,
+            value: 999,
+        }),
+    });
+    let expected_violation = judge(&plan, ExpectedSubstrate::Sim, &transcript)
+        .expect_err("mutated C-10 transcript must violate ForgedNeverApplied");
+    assert_eq!(expected_violation.law, law::CampaignLaw::ForgedNeverApplied);
+
+    let replay = CampaignReplay {
+        version: REPLAY_VERSION,
+        seed,
+        expected_substrate: ExpectedSubstrate::Sim,
+        plan,
+        violation: expected_violation.clone(),
+        transcript,
+    };
+    let encoded = encode_replay(&replay).expect("encode synthetic replay");
+    let loaded = decode_replay(&encoded).expect("decode synthetic replay");
+    assert_eq!(loaded, replay);
+    let reproduced = judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript)
+        .expect_err("replayed artifact must reproduce stored violation");
+    assert_eq!(reproduced, expected_violation);
+}

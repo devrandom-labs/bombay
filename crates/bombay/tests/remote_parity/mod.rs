@@ -2,6 +2,7 @@
 //! acceptance scenarios over [`crate::sim::ClusterSimulator`] and genuine
 //! separate OS binaries over mutual-TLS Zenoh.
 
+mod campaign;
 #[path = "../network_support/mod.rs"]
 #[allow(
     clippy::duplicate_mod,

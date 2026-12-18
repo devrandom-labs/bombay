@@ -7,7 +7,7 @@
 use core::cell::RefCell;
 use core::convert::Infallible;
 use core::future::{Future, poll_fn};
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::ops::ControlFlow;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -28,10 +28,11 @@ use timers::TimerQueue;
 
 use crate::domain::auth::{ReplayWindow, RequestSequence};
 use crate::ports::identity::{
-    ActorHost, ActorName, AuthorizationDenial, CallerSession, DeploymentId, EvidenceClaims,
-    Operation, OperationName, OperationPermission, PrincipalAid, ProofSubject, ProtectionInput,
-    ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
-    VerificationContext, VerificationInput,
+    ActorHost, ActorName, AuthorizationDenial, CallerSession, CompatibilityRefusal,
+    CompatibilityRequirement, DeploymentId, EvidenceClaims, NodeAdvertisement, Operation,
+    OperationName, OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
+    VerificationInput, check_compatibility,
 };
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 use crate::remote::{CredentialSource, MeshIdentity, Network};
@@ -51,14 +52,15 @@ const HOST_ID: HostId = HostId::new(0);
 const CALLER_ID: HostId = HostId::new(1);
 const ADMIN_ID: HostId = HostId::new(2);
 
-const SECRET: u64 = 0x5eed;
-const FORGED_SECRET: u64 = SECRET ^ 1;
-const PACKET_LIMIT: NonZeroUsize = NonZeroUsize::new(64).expect("positive packet limit");
-const REPLAY_CAPACITY: NonZeroUsize = NonZeroUsize::new(16).expect("positive replay capacity");
-const CALL_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const SECRET: u64 = 0x5eed;
+pub(super) const FORGED_SECRET: u64 = SECRET ^ 1;
+pub(super) const PACKET_LIMIT: NonZeroUsize = NonZeroUsize::new(64).expect("positive packet limit");
+pub(super) const REPLAY_CAPACITY: NonZeroUsize =
+    NonZeroUsize::new(16).expect("positive replay capacity");
+pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(5);
 
-const PRIMARY_PROTOCOL: &str = "Counter";
-const SIBLING_PROTOCOL: &str = "SiblingCounter";
+pub(super) const PRIMARY_PROTOCOL: &str = "Counter";
+pub(super) const SIBLING_PROTOCOL: &str = "SiblingCounter";
 
 /// Deterministic simulator implementation of [`ParityRunner`].
 pub(super) struct SimRunner;
@@ -79,7 +81,7 @@ impl ParityRunner for SimRunner {
     }
 }
 
-fn poll_immediate<Output>(future: impl Future<Output = Output>) -> Output {
+pub(super) fn poll_immediate<Output>(future: impl Future<Output = Output>) -> Output {
     let mut pinned = pin!(future);
     let mut context = Context::from_waker(Waker::noop());
     match pinned.as_mut().poll(&mut context) {
@@ -88,23 +90,23 @@ fn poll_immediate<Output>(future: impl Future<Output = Output>) -> Output {
     }
 }
 
-fn sim_deployment() -> DeploymentId {
+pub(super) fn sim_deployment() -> DeploymentId {
     DeploymentId::try_from(Box::<str>::from("remote-parity")).expect("valid deployment")
 }
 
-fn sim_network() -> Network {
+pub(super) fn sim_network() -> Network {
     Network::peer(None, None, CredentialSource::Base64(Box::from("")))
 }
 
-fn protocol_name(name: &str) -> ProtocolName {
+pub(super) fn protocol_name(name: &str) -> ProtocolName {
     ProtocolName::try_from(Box::<str>::from(name)).expect("valid protocol")
 }
 
-fn actor_name(name: &str) -> ActorName {
+pub(super) fn actor_name(name: &str) -> ActorName {
     ActorName::try_from(Box::<str>::from(name)).expect("valid actor")
 }
 
-fn operation_name(name: &str) -> OperationName {
+pub(super) fn operation_name(name: &str) -> OperationName {
     OperationName::try_from(Box::<str>::from(name)).expect("valid operation")
 }
 
@@ -113,7 +115,7 @@ fn operation_name(name: &str) -> OperationName {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-enum SimActorCommand {
+pub(super) enum SimActorCommand {
     Increment(u64),
     IncrementAndStop(u64),
     StopControl,
@@ -311,18 +313,18 @@ type CounterRetirement =
     DriverRetirement<SimCounterBehavior, Vec<Vec<Never>>, DriverError<Never, Infallible>, Never>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GateState {
+pub(super) enum GateState {
     Open,
     Held,
 }
 
-struct QueuedRequest {
-    from: Endpoint,
-    binding: RequestBinding,
-    command: SimActorCommand,
+pub(super) struct QueuedRequest {
+    pub(super) from: Endpoint,
+    pub(super) binding: RequestBinding,
+    pub(super) command: SimActorCommand,
 }
 
-struct SimActorSlot {
+pub(super) struct SimActorSlot {
     driver: Option<Driver<SimCounterBehavior, SimCounterEnv>>,
     retirement: Option<Result<CounterRetirement, Driver<SimCounterBehavior, SimCounterEnv>>>,
     inbox: Rc<RefCell<Option<SimActorCommand>>>,
@@ -337,7 +339,7 @@ struct SimActorSlot {
 }
 
 impl SimActorSlot {
-    fn boot(mailbox_capacity: usize, gate: GateState) -> Self {
+    pub(super) fn boot(mailbox_capacity: usize, gate: GateState) -> Self {
         let inbox = Rc::new(RefCell::new(None));
         let last_reply = Rc::new(RefCell::new(None));
         let behavior = SimCounterBehavior { value: 0 };
@@ -392,7 +394,10 @@ impl SimActorSlot {
         value
     }
 
-    fn admit(&mut self, request: QueuedRequest) -> Option<(Endpoint, RequestBinding, u64)> {
+    pub(super) fn admit(
+        &mut self,
+        request: QueuedRequest,
+    ) -> Option<(Endpoint, RequestBinding, u64)> {
         if self.driver.is_none() {
             self.overflow_refused = self.overflow_refused.saturating_add(1);
             return None;
@@ -459,7 +464,7 @@ impl SimActorSlot {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-enum SimHostPolicy {
+pub(super) enum SimHostPolicy {
     Standard,
     DenyPrimaryIncrement,
     StopRequiresAdmin,
@@ -467,25 +472,25 @@ enum SimHostPolicy {
 }
 
 #[derive(Clone, Debug)]
-struct ParitySimConfig {
-    policy: SimHostPolicy,
-    admin_principal: Option<PrincipalAid>,
+pub(super) struct ParitySimConfig {
+    pub(super) policy: SimHostPolicy,
+    pub(super) admin_principal: Option<PrincipalAid>,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ProofAuthenticity {
+pub(super) enum ProofAuthenticity {
     Authentic,
     Forged,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CallTargetActor {
+pub(super) enum CallTargetActor {
     Primary,
     Sibling,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CallMethod {
+pub(super) enum CallMethod {
     Increment(u64),
     HoldAndStop(u64),
     TriggerStop,
@@ -493,34 +498,47 @@ enum CallMethod {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ActorLifecycle {
+pub(super) enum ActorLifecycle {
     Active,
     Retired,
 }
 
 #[derive(Clone, Debug)]
-struct OutboundCallSpec {
-    target: Endpoint,
-    actor: CallTargetActor,
-    method: CallMethod,
-    authenticity: ProofAuthenticity,
-    binding_runtime_override: Option<RuntimeSessionId>,
+pub(super) struct CompatibilityProbe {
+    pub(super) call_id: u32,
+    pub(super) advertisement: NodeAdvertisement,
+    pub(super) required_protocol: ProtocolName,
+    pub(super) wire_version: NonZeroU64,
+    pub(super) schema_version: NonZeroU64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct OutboundCallSpec {
+    pub(super) target: Endpoint,
+    pub(super) actor: CallTargetActor,
+    pub(super) method: CallMethod,
+    pub(super) authenticity: ProofAuthenticity,
+    pub(super) binding_runtime_override: Option<RuntimeSessionId>,
+    pub(super) call_id: Option<u32>,
+    pub(super) compatibility: Option<Box<CompatibilityProbe>>,
 }
 
 impl OutboundCallSpec {
-    fn authentic(target: Endpoint, actor: CallTargetActor, method: CallMethod) -> Self {
+    pub(super) fn authentic(target: Endpoint, actor: CallTargetActor, method: CallMethod) -> Self {
         Self {
             target,
             actor,
             method,
             authenticity: ProofAuthenticity::Authentic,
             binding_runtime_override: None,
+            call_id: None,
+            compatibility: None,
         }
     }
 }
 
 #[derive(Debug)]
-enum ParitySimInput {
+pub(super) enum ParitySimInput {
     SendCall(OutboundCallSpec),
     ReleasePrimaryGate,
     ScheduleTimer { id: u8, at: Duration },
@@ -528,10 +546,29 @@ enum ParitySimInput {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum ParitySimObservation {
+pub(super) enum ParitySimObservation {
     CallSettled {
         sequence: u64,
         settlement: CallSettlement,
+    },
+    CampaignCallSettled {
+        call_id: u32,
+        settlement: CallSettlement,
+    },
+    CallIncompatible {
+        call_id: u32,
+        refusal: CompatibilityRefusal,
+    },
+    UnverifiedInbound {
+        call_id: u32,
+    },
+    EffectApplied {
+        call_id: u32,
+        value: u64,
+    },
+    ReplayRejected,
+    ReceiptLost {
+        sequence: u64,
     },
     HostState {
         primary: u64,
@@ -555,9 +592,10 @@ struct ObservedHostState {
 struct OutstandingCall {
     binding: RequestBinding,
     deadline: Duration,
+    call_id: Option<u32>,
 }
 
-struct ParitySimHost {
+pub(super) struct ParitySimHost {
     endpoint: Endpoint,
     now: Duration,
     policy: SimHostPolicy,
@@ -685,11 +723,26 @@ impl ParitySimHost {
         spec: &OutboundCallSpec,
         step: &mut HostStep<'_, ParitySimObservation>,
     ) {
+        if let Some(probe) = &spec.compatibility {
+            let deployment = sim_deployment();
+            let tenant = TenantId::default();
+            let requirement = CompatibilityRequirement {
+                deployment: &deployment,
+                tenant: &tenant,
+                wire_version: probe.wire_version,
+                protocol: &probe.required_protocol,
+                schema_version: probe.schema_version,
+            };
+            if let Err(refusal) = check_compatibility(&probe.advertisement, &requirement) {
+                step.observe(ParitySimObservation::CallIncompatible {
+                    call_id: probe.call_id,
+                    refusal,
+                });
+                return;
+            }
+        }
         let binding = self.build_binding(spec);
-        let args = match spec.method {
-            CallMethod::Increment(by) | CallMethod::HoldAndStop(by) => json!(by),
-            CallMethod::TriggerStop | CallMethod::Value => json!(()),
-        };
+        let args = encode_call_args(spec.method, spec.call_id);
         let protected = envelope::encode_request(&binding, &args).expect("encode request");
         let signer = match spec.authenticity {
             ProofAuthenticity::Authentic => &self.identity,
@@ -702,20 +755,36 @@ impl ParitySimHost {
         .expect("protect request");
         let datagram = Datagram::new(Arc::from(protected), Arc::from(proof));
         match step.try_send(&spec.target, datagram) {
-            Handoff::Enqueued | Handoff::Uncertain { .. } => {
+            Handoff::Enqueued => {
                 self.outstanding.insert(
                     binding.sequence,
                     OutstandingCall {
                         binding,
                         deadline: self.now + CALL_DEADLINE,
+                        call_id: spec.call_id,
+                    },
+                );
+            }
+            Handoff::Uncertain { .. } => {
+                step.observe(ParitySimObservation::ReceiptLost {
+                    sequence: binding.sequence,
+                });
+                self.outstanding.insert(
+                    binding.sequence,
+                    OutstandingCall {
+                        binding,
+                        deadline: self.now + CALL_DEADLINE,
+                        call_id: spec.call_id,
                     },
                 );
             }
             Handoff::Refused { .. } => {
-                step.observe(ParitySimObservation::CallSettled {
-                    sequence: binding.sequence,
-                    settlement: CallSettlement::RefusedPreSend,
-                });
+                emit_settlement(
+                    step,
+                    binding.sequence,
+                    spec.call_id,
+                    CallSettlement::RefusedPreSend,
+                );
             }
         }
     }
@@ -734,7 +803,14 @@ impl ParitySimHost {
             subject: ProofSubject::Reply(binding),
         }))
         .expect("protect reply");
-        let _handoff = step.try_send(to, Datagram::new(Arc::from(protected), Arc::from(proof)));
+        if matches!(
+            step.try_send(to, Datagram::new(Arc::from(protected), Arc::from(proof))),
+            Handoff::Uncertain { .. }
+        ) {
+            step.observe(ParitySimObservation::ReceiptLost {
+                sequence: binding.sequence,
+            });
+        }
     }
 
     fn send_denial(
@@ -769,6 +845,7 @@ impl ParitySimHost {
             return;
         };
         let binding = decoded.binding;
+        let call_id = extract_call_id(&decoded.arguments);
         if binding.deployment != sim_deployment()
             || binding.target.node != *self.endpoint.node()
             || binding.target.runtime != *self.endpoint.session()
@@ -787,11 +864,11 @@ impl ParitySimHost {
                 },
             }));
         let Ok(claims) = verified else {
-            step.observe(ParitySimObservation::StaleOrInvalidDropped);
+            observe_unverified(step, call_id);
             return;
         };
         if claims.request_binding() != Some(&binding) {
-            step.observe(ParitySimObservation::StaleOrInvalidDropped);
+            observe_unverified(step, call_id);
             return;
         }
         // Check replay window BEFORE authorize_inbound; reserve ONLY after authorization succeeds.
@@ -800,7 +877,7 @@ impl ParitySimHost {
             .inspect(&binding.caller, binding.sequence)
             .is_err()
         {
-            step.observe(ParitySimObservation::StaleOrInvalidDropped);
+            observe_replay_rejected(step, call_id);
             return;
         }
         if let Err(denial) = self.authorize_inbound_policy(&binding) {
@@ -812,10 +889,10 @@ impl ParitySimHost {
             .reserve(&binding.caller, binding.sequence)
             .is_err()
         {
-            step.observe(ParitySimObservation::StaleOrInvalidDropped);
+            observe_replay_rejected(step, call_id);
             return;
         }
-        self.dispatch_verified(from, binding, &decoded.arguments, step);
+        self.dispatch_verified(from, binding, &decoded.arguments, call_id, step);
     }
 
     fn dispatch_verified(
@@ -823,6 +900,7 @@ impl ParitySimHost {
         from: &Endpoint,
         binding: RequestBinding,
         arguments: &Value,
+        call_id: Option<u32>,
         step: &mut HostStep<'_, ParitySimObservation>,
     ) {
         let command = match (
@@ -831,11 +909,11 @@ impl ParitySimHost {
             binding.scope.operation.permission,
         ) {
             (PRIMARY_PROTOCOL, "increment", OperationPermission::Send) => {
-                let by = arguments.as_u64().expect("increment u64 arg");
+                let by = extract_delta(arguments).expect("increment u64 arg");
                 SimActorCommand::Increment(by)
             }
             (PRIMARY_PROTOCOL, "hold", OperationPermission::Send) => {
-                let by = arguments.as_u64().expect("hold u64 arg");
+                let by = extract_delta(arguments).expect("hold u64 arg");
                 match self.policy {
                     SimHostPolicy::SaturatedGatedGen1 => SimActorCommand::IncrementAndStop(by),
                     _ => SimActorCommand::Increment(by),
@@ -848,7 +926,7 @@ impl ParitySimHost {
                 SimActorCommand::ReadValue
             }
             (SIBLING_PROTOCOL, "increment", OperationPermission::Send) => {
-                let by = arguments.as_u64().expect("sibling increment u64 arg");
+                let by = extract_delta(arguments).expect("sibling increment u64 arg");
                 SimActorCommand::Increment(by)
             }
             _ => {
@@ -861,12 +939,21 @@ impl ParitySimHost {
         } else {
             &mut self.primary
         };
+        let is_mutation = matches!(
+            command,
+            SimActorCommand::Increment(_) | SimActorCommand::IncrementAndStop(_)
+        );
         let request = QueuedRequest {
             from: from.clone(),
             binding,
             command,
         };
         if let Some((reply_to, reply_binding, value)) = slot.admit(request) {
+            if let Some(id) = call_id
+                && is_mutation
+            {
+                step.observe(ParitySimObservation::EffectApplied { call_id: id, value });
+            }
             self.send_reply(&reply_to, &reply_binding, value, step);
         }
     }
@@ -894,11 +981,9 @@ impl ParitySimHost {
                 })
                 .map(|(seq, _)| *seq);
             if let Some(sequence) = matched {
-                self.outstanding.remove(&sequence);
-                step.observe(ParitySimObservation::CallSettled {
-                    sequence,
-                    settlement: CallSettlement::Denied,
-                });
+                let removed = self.outstanding.remove(&sequence);
+                let call_id = removed.and_then(|entry| entry.call_id);
+                emit_settlement(step, sequence, call_id, CallSettlement::Denied);
                 return true;
             }
             return false;
@@ -918,11 +1003,9 @@ impl ParitySimHost {
             Some((*seq, value))
         });
         if let Some((sequence, value)) = matched {
-            self.outstanding.remove(&sequence);
-            step.observe(ParitySimObservation::CallSettled {
-                sequence,
-                settlement: CallSettlement::Completed(value),
-            });
+            let removed = self.outstanding.remove(&sequence);
+            let call_id = removed.and_then(|entry| entry.call_id);
+            emit_settlement(step, sequence, call_id, CallSettlement::Completed(value));
             return true;
         }
         false
@@ -940,13 +1023,67 @@ impl ParitySimHost {
             .map(|(seq, _)| *seq)
             .collect();
         for sequence in expired {
-            self.outstanding.remove(&sequence);
-            step.observe(ParitySimObservation::CallSettled {
-                sequence,
-                settlement: CallSettlement::Uncertain,
-            });
+            let removed = self.outstanding.remove(&sequence);
+            let call_id = removed.and_then(|entry| entry.call_id);
+            emit_settlement(step, sequence, call_id, CallSettlement::Uncertain);
         }
     }
+}
+
+fn encode_call_args(method: CallMethod, call_id: Option<u32>) -> Value {
+    match (method, call_id) {
+        (CallMethod::Increment(by) | CallMethod::HoldAndStop(by), Some(id)) => {
+            json!({ "call_id": id, "delta": by })
+        }
+        (CallMethod::TriggerStop | CallMethod::Value, Some(id)) => json!({ "call_id": id }),
+        (CallMethod::Increment(by) | CallMethod::HoldAndStop(by), None) => json!(by),
+        (CallMethod::TriggerStop | CallMethod::Value, None) => json!(()),
+    }
+}
+
+fn extract_call_id(arguments: &Value) -> Option<u32> {
+    arguments
+        .get("call_id")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+}
+
+fn extract_delta(arguments: &Value) -> Option<u64> {
+    arguments
+        .as_u64()
+        .or_else(|| arguments.get("delta").and_then(Value::as_u64))
+}
+
+fn emit_settlement(
+    step: &mut HostStep<'_, ParitySimObservation>,
+    sequence: u64,
+    call_id: Option<u32>,
+    settlement: CallSettlement,
+) {
+    step.observe(ParitySimObservation::CallSettled {
+        sequence,
+        settlement,
+    });
+    if let Some(id) = call_id {
+        step.observe(ParitySimObservation::CampaignCallSettled {
+            call_id: id,
+            settlement,
+        });
+    }
+}
+
+fn observe_unverified(step: &mut HostStep<'_, ParitySimObservation>, call_id: Option<u32>) {
+    if let Some(id) = call_id {
+        step.observe(ParitySimObservation::UnverifiedInbound { call_id: id });
+    }
+    step.observe(ParitySimObservation::StaleOrInvalidDropped);
+}
+
+fn observe_replay_rejected(step: &mut HostStep<'_, ParitySimObservation>, call_id: Option<u32>) {
+    if call_id.is_some() {
+        step.observe(ParitySimObservation::ReplayRejected);
+    }
+    step.observe(ParitySimObservation::StaleOrInvalidDropped);
 }
 
 impl SimHost for ParitySimHost {
@@ -1251,7 +1388,7 @@ impl SimCluster {
     }
 }
 
-fn start_host(sim: &mut ClusterSimulator<ParitySimHost>, host: HostId) -> Endpoint {
+pub(super) fn start_host(sim: &mut ClusterSimulator<ParitySimHost>, host: HostId) -> Endpoint {
     let events = sim
         .advance(ScenarioInput::Start(host))
         .expect("host starts");
