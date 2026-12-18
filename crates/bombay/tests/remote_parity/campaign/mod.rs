@@ -182,6 +182,21 @@ fn run_sim_campaign_case(case: CampaignCase) {
 }
 
 #[test]
+fn sim_revocation_during_saturated_wait() {
+    run_sim_campaign_case(CampaignCase::RevocationDuringSaturatedWait);
+}
+
+#[test]
+fn sim_shutdown_during_pending_remote_and_durable() {
+    run_sim_campaign_case(CampaignCase::ShutdownDuringPendingRemoteAndDurable);
+}
+
+#[test]
+fn sim_rolling_version_skew() {
+    run_sim_campaign_case(CampaignCase::RollingVersionSkew);
+}
+
+#[test]
 fn sim_invalid_identity_and_absent_actor_flood() {
     run_sim_campaign_case(CampaignCase::InvalidIdentityAndAbsentActorFlood);
 }
@@ -195,7 +210,7 @@ fn sim_replays_an_explicit_artifact() {
             .expect_err("stored replay transcript must reproduce a LawViolation");
         assert_eq!(rerun, loaded.violation);
         if loaded.transcript.substrate == Substrate::DeterministicSim
-            && loaded.seed.case == CampaignCase::InvalidIdentityAndAbsentActorFlood
+            && sim_runner::supports_case(loaded.seed.case)
         {
             let first = CampaignSimRunner.run(loaded.seed, &loaded.plan);
             let second = CampaignSimRunner.run(loaded.seed, &loaded.plan);

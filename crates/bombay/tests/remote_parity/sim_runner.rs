@@ -318,10 +318,41 @@ pub(super) enum GateState {
     Held,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EffectClass {
+    Mutation,
+    ReadOnly,
+}
+
+impl SimActorCommand {
+    const fn effect_class(self) -> EffectClass {
+        match self {
+            Self::Increment(_) | Self::IncrementAndStop(_) => EffectClass::Mutation,
+            Self::StopControl | Self::ReadValue => EffectClass::ReadOnly,
+        }
+    }
+}
+
 pub(super) struct QueuedRequest {
     pub(super) from: Endpoint,
     pub(super) binding: RequestBinding,
     pub(super) command: SimActorCommand,
+    pub(super) call_id: Option<u32>,
+}
+
+pub(super) struct ActorDelivery {
+    pub(super) reply_to: Endpoint,
+    pub(super) binding: RequestBinding,
+    pub(super) call_id: Option<u32>,
+    pub(super) effect_class: EffectClass,
+    pub(super) value: u64,
+}
+
+pub(super) enum AdmitOutcome {
+    Applied(Box<ActorDelivery>),
+    Queued,
+    SaturatedOverflow,
+    Retired,
 }
 
 pub(super) struct SimActorSlot {
@@ -394,46 +425,73 @@ impl SimActorSlot {
         value
     }
 
-    pub(super) fn admit(
-        &mut self,
-        request: QueuedRequest,
-    ) -> Option<(Endpoint, RequestBinding, u64)> {
+    pub(super) fn hold_gate(&mut self, mailbox_capacity: usize) {
+        self.gate = GateState::Held;
+        self.mailbox_capacity = mailbox_capacity;
+    }
+
+    pub(super) fn admit(&mut self, request: QueuedRequest) -> AdmitOutcome {
         if self.driver.is_none() {
             self.overflow_refused = self.overflow_refused.saturating_add(1);
-            return None;
+            return AdmitOutcome::Retired;
         }
         match self.gate {
             GateState::Open => {
-                let value = self.execute_one(request.command)?;
-                Some((request.from, request.binding, value))
+                let effect_class = request.command.effect_class();
+                let Some(value) = self.execute_one(request.command) else {
+                    return AdmitOutcome::Retired;
+                };
+                AdmitOutcome::Applied(Box::new(ActorDelivery {
+                    reply_to: request.from,
+                    binding: request.binding,
+                    call_id: request.call_id,
+                    effect_class,
+                    value,
+                }))
             }
             GateState::Held => {
                 if self.held_active.is_none() {
                     self.held_active = Some(request);
+                    AdmitOutcome::Queued
                 } else if self.queued.len() < self.mailbox_capacity {
                     self.queued.push_back(request);
+                    AdmitOutcome::Queued
                 } else {
                     self.overflow_refused = self.overflow_refused.saturating_add(1);
+                    AdmitOutcome::SaturatedOverflow
                 }
-                None
             }
         }
     }
 
-    fn release_gate(&mut self) -> Vec<(Endpoint, RequestBinding, u64)> {
+    fn release_gate(&mut self) -> Vec<ActorDelivery> {
         self.gate = GateState::Open;
         let mut replies = Vec::new();
-        if let Some(active) = self.held_active.take()
-            && let Some(value) = self.execute_one(active.command)
-        {
-            replies.push((active.from, active.binding, value));
+        if let Some(active) = self.held_active.take() {
+            let effect_class = active.command.effect_class();
+            if let Some(value) = self.execute_one(active.command) {
+                replies.push(ActorDelivery {
+                    reply_to: active.from,
+                    binding: active.binding,
+                    call_id: active.call_id,
+                    effect_class,
+                    value,
+                });
+            }
         }
         while self.driver.is_some() {
             let Some(next_req) = self.queued.pop_front() else {
                 break;
             };
+            let effect_class = next_req.command.effect_class();
             if let Some(value) = self.execute_one(next_req.command) {
-                replies.push((next_req.from, next_req.binding, value));
+                replies.push(ActorDelivery {
+                    reply_to: next_req.from,
+                    binding: next_req.binding,
+                    call_id: next_req.call_id,
+                    effect_class,
+                    value,
+                });
             }
         }
         replies
@@ -471,10 +529,33 @@ pub(super) enum SimHostPolicy {
     SaturatedGatedGen1,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CallerGrantState {
+    Authorized,
+    Revoked,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReplayEnforcement {
+    Enforced,
+    BypassedForInversion,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ParitySimConfig {
     pub(super) policy: SimHostPolicy,
     pub(super) admin_principal: Option<PrincipalAid>,
+    pub(super) replay_enforcement: ReplayEnforcement,
+}
+
+impl ParitySimConfig {
+    pub(super) const fn standard() -> Self {
+        Self {
+            policy: SimHostPolicy::Standard,
+            admin_principal: None,
+            replay_enforcement: ReplayEnforcement::Enforced,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -493,6 +574,7 @@ pub(super) enum CallTargetActor {
 pub(super) enum CallMethod {
     Increment(u64),
     HoldAndStop(u64),
+    IncrementAndStop(u64),
     TriggerStop,
     Value,
 }
@@ -540,7 +622,9 @@ impl OutboundCallSpec {
 #[derive(Debug)]
 pub(super) enum ParitySimInput {
     SendCall(OutboundCallSpec),
+    HoldPrimaryGate { capacity: usize },
     ReleasePrimaryGate,
+    SetCallerGrant(CallerGrantState),
     ScheduleTimer { id: u8, at: Duration },
     ReadState,
 }
@@ -560,6 +644,9 @@ pub(super) enum ParitySimObservation {
         refusal: CompatibilityRefusal,
     },
     UnverifiedInbound {
+        call_id: u32,
+    },
+    MailboxSaturated {
         call_id: u32,
     },
     EffectApplied {
@@ -599,6 +686,8 @@ pub(super) struct ParitySimHost {
     endpoint: Endpoint,
     now: Duration,
     policy: SimHostPolicy,
+    caller_grant: CallerGrantState,
+    replay_enforcement: ReplayEnforcement,
     admin_principal: Option<PrincipalAid>,
     identity: SimulatedMeshIdentity,
     forged_identity: SimulatedMeshIdentity,
@@ -615,6 +704,9 @@ impl ParitySimHost {
         &self,
         binding: &RequestBinding,
     ) -> Result<(), AuthorizationDenial> {
+        if self.caller_grant == CallerGrantState::Revoked {
+            return Err(AuthorizationDenial::Forbidden);
+        }
         match self.policy {
             SimHostPolicy::Standard | SimHostPolicy::SaturatedGatedGen1 => Ok(()),
             SimHostPolicy::DenyPrimaryIncrement => {
@@ -656,6 +748,12 @@ impl ParitySimHost {
                 "hold",
                 OperationPermission::Send,
             ),
+            (CallTargetActor::Primary, CallMethod::IncrementAndStop(_)) => (
+                PRIMARY_PROTOCOL,
+                PRIMARY_PROTOCOL,
+                "increment_and_stop",
+                OperationPermission::Send,
+            ),
             (CallTargetActor::Primary, CallMethod::TriggerStop) => (
                 PRIMARY_PROTOCOL,
                 PRIMARY_PROTOCOL,
@@ -680,7 +778,12 @@ impl ParitySimHost {
                 "value",
                 OperationPermission::Send,
             ),
-            (CallTargetActor::Sibling, CallMethod::HoldAndStop(_) | CallMethod::TriggerStop) => {
+            (
+                CallTargetActor::Sibling,
+                CallMethod::HoldAndStop(_)
+                | CallMethod::IncrementAndStop(_)
+                | CallMethod::TriggerStop,
+            ) => {
                 panic!("sibling only supports increment and value")
             }
         };
@@ -872,10 +975,11 @@ impl ParitySimHost {
             return;
         }
         // Check replay window BEFORE authorize_inbound; reserve ONLY after authorization succeeds.
-        if self
-            .replay
-            .inspect(&binding.caller, binding.sequence)
-            .is_err()
+        if self.replay_enforcement == ReplayEnforcement::Enforced
+            && self
+                .replay
+                .inspect(&binding.caller, binding.sequence)
+                .is_err()
         {
             observe_replay_rejected(step, call_id);
             return;
@@ -884,15 +988,32 @@ impl ParitySimHost {
             self.send_denial(from, &binding, denial, step);
             return;
         }
-        if self
-            .replay
-            .reserve(&binding.caller, binding.sequence)
-            .is_err()
+        if self.replay_enforcement == ReplayEnforcement::Enforced
+            && self
+                .replay
+                .reserve(&binding.caller, binding.sequence)
+                .is_err()
         {
             observe_replay_rejected(step, call_id);
             return;
         }
         self.dispatch_verified(from, binding, &decoded.arguments, call_id, step);
+    }
+
+    fn emit_delivery(
+        &self,
+        delivery: &ActorDelivery,
+        step: &mut HostStep<'_, ParitySimObservation>,
+    ) {
+        if let Some(id) = delivery.call_id
+            && delivery.effect_class == EffectClass::Mutation
+        {
+            step.observe(ParitySimObservation::EffectApplied {
+                call_id: id,
+                value: delivery.value,
+            });
+        }
+        self.send_reply(&delivery.reply_to, &delivery.binding, delivery.value, step);
     }
 
     fn dispatch_verified(
@@ -919,6 +1040,10 @@ impl ParitySimHost {
                     _ => SimActorCommand::Increment(by),
                 }
             }
+            (PRIMARY_PROTOCOL, "increment_and_stop", OperationPermission::Send) => {
+                let by = extract_delta(arguments).expect("increment_and_stop u64 arg");
+                SimActorCommand::IncrementAndStop(by)
+            }
             (PRIMARY_PROTOCOL, "trigger_stop", OperationPermission::Stop) => {
                 SimActorCommand::StopControl
             }
@@ -939,22 +1064,20 @@ impl ParitySimHost {
         } else {
             &mut self.primary
         };
-        let is_mutation = matches!(
-            command,
-            SimActorCommand::Increment(_) | SimActorCommand::IncrementAndStop(_)
-        );
         let request = QueuedRequest {
             from: from.clone(),
             binding,
             command,
+            call_id,
         };
-        if let Some((reply_to, reply_binding, value)) = slot.admit(request) {
-            if let Some(id) = call_id
-                && is_mutation
-            {
-                step.observe(ParitySimObservation::EffectApplied { call_id: id, value });
+        match slot.admit(request) {
+            AdmitOutcome::Applied(delivery) => self.emit_delivery(&delivery, step),
+            AdmitOutcome::Queued | AdmitOutcome::Retired => {}
+            AdmitOutcome::SaturatedOverflow => {
+                if let Some(id) = call_id {
+                    step.observe(ParitySimObservation::MailboxSaturated { call_id: id });
+                }
             }
-            self.send_reply(&reply_to, &reply_binding, value, step);
         }
     }
 
@@ -1032,11 +1155,21 @@ impl ParitySimHost {
 
 fn encode_call_args(method: CallMethod, call_id: Option<u32>) -> Value {
     match (method, call_id) {
-        (CallMethod::Increment(by) | CallMethod::HoldAndStop(by), Some(id)) => {
+        (
+            CallMethod::Increment(by)
+            | CallMethod::HoldAndStop(by)
+            | CallMethod::IncrementAndStop(by),
+            Some(id),
+        ) => {
             json!({ "call_id": id, "delta": by })
         }
         (CallMethod::TriggerStop | CallMethod::Value, Some(id)) => json!({ "call_id": id }),
-        (CallMethod::Increment(by) | CallMethod::HoldAndStop(by), None) => json!(by),
+        (
+            CallMethod::Increment(by)
+            | CallMethod::HoldAndStop(by)
+            | CallMethod::IncrementAndStop(by),
+            None,
+        ) => json!(by),
         (CallMethod::TriggerStop | CallMethod::Value, None) => json!(()),
     }
 }
@@ -1121,6 +1254,8 @@ impl SimHost for ParitySimHost {
             endpoint: endpoint.clone(),
             now,
             policy: effective_policy,
+            caller_grant: CallerGrantState::Authorized,
+            replay_enforcement: config.replay_enforcement,
             admin_principal: config.admin_principal.clone(),
             identity,
             forged_identity,
@@ -1140,11 +1275,17 @@ impl SimHost for ParitySimHost {
     ) {
         match input {
             HostInput::Local(ParitySimInput::SendCall(spec)) => self.send_call(&spec, step),
+            HostInput::Local(ParitySimInput::HoldPrimaryGate { capacity }) => {
+                self.primary.hold_gate(capacity);
+            }
             HostInput::Local(ParitySimInput::ReleasePrimaryGate) => {
                 let replies = self.primary.release_gate();
-                for (to, binding, value) in replies {
-                    self.send_reply(&to, &binding, value, step);
+                for delivery in &replies {
+                    self.emit_delivery(delivery, step);
                 }
+            }
+            HostInput::Local(ParitySimInput::SetCallerGrant(state)) => {
+                self.caller_grant = state;
             }
             HostInput::Local(ParitySimInput::ScheduleTimer { id, at }) => {
                 let _token = self
@@ -1189,16 +1330,10 @@ impl SimCluster {
             vec![
                 ParitySimConfig {
                     policy: host_policy,
-                    admin_principal: None,
+                    ..ParitySimConfig::standard()
                 },
-                ParitySimConfig {
-                    policy: SimHostPolicy::Standard,
-                    admin_principal: None,
-                },
-                ParitySimConfig {
-                    policy: SimHostPolicy::Standard,
-                    admin_principal: None,
-                },
+                ParitySimConfig::standard(),
+                ParitySimConfig::standard(),
             ],
             PACKET_LIMIT,
         )
@@ -1213,15 +1348,10 @@ impl SimCluster {
                     ParitySimConfig {
                         policy: host_policy,
                         admin_principal: Some(admin_principal),
+                        replay_enforcement: ReplayEnforcement::Enforced,
                     },
-                    ParitySimConfig {
-                        policy: SimHostPolicy::Standard,
-                        admin_principal: None,
-                    },
-                    ParitySimConfig {
-                        policy: SimHostPolicy::Standard,
-                        admin_principal: None,
-                    },
+                    ParitySimConfig::standard(),
+                    ParitySimConfig::standard(),
                 ],
                 PACKET_LIMIT,
             )
