@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.18.0...bombay-rs-v0.18.1) - 2026-12-18
+
+### Added
+
+- *(remote)* re-export PlacedSessionEnd from bombay::remote ([#959](https://github.com/devrandom-labs/bombay/pull/959)) ([#978](https://github.com/devrandom-labs/bombay/pull/978))
+
 ## [0.18.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.17.0...bombay-rs-v0.18.0) - 2026-12-18
 
 ### Added
