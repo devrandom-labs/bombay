@@ -1,13 +1,15 @@
 //! Shared concrete TLS inputs for public remote application tests.
 use super::certificates::{Holder, deployment_roots, endpoints};
-use bombay::remote::{Network, NetworkLayout};
+use bombay::remote::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 use std::net::TcpListener;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 
+pub(crate) fn client_layout(connect: ConnectionEndpoints) -> NetworkLayout {
+    Network::client(connect, CredentialSource::Base64(Box::from(""))).layout
+}
+
 pub(crate) fn network(layout: NetworkLayout) -> Network {
     Network {
-        layout,
-        deployment_roots: deployment_roots(),
         max_retained_queries: NonZeroUsize::new(2).expect("positive fixture limit"),
         max_sessions: NonZeroUsize::new(1_000).expect("positive fixture limit"),
         max_pending_links: NonZeroUsize::new(100).expect("positive fixture limit"),
@@ -15,6 +17,7 @@ pub(crate) fn network(layout: NetworkLayout) -> Network {
         batch_bytes: NonZeroU16::MAX,
         receive_buffer_bytes: NonZeroU32::new(1 << 20).expect("positive fixture limit"),
         reassembly_bytes: NonZeroUsize::new(1 << 30).expect("positive fixture limit"),
+        ..Network::with_defaults(layout, deployment_roots())
     }
 }
 

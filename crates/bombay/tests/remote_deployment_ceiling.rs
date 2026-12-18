@@ -36,7 +36,7 @@ use core::mem::size_of;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use network_support::certificates::{self, Holder, deployment_roots, endpoints};
-use network_support::network::reserve_listener;
+use network_support::network::{client_layout, reserve_listener};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -625,6 +625,7 @@ fn network_buffer_bytes(
     let Network {
         layout: _,
         deployment_roots: _,
+        link_keep_alive: _,
         max_retained_queries,
         max_sessions,
         max_pending_links,
@@ -837,6 +838,7 @@ fn clone_network(source: &Network, layout: NetworkLayout) -> Network {
     Network {
         layout,
         deployment_roots: deployment_roots(),
+        link_keep_alive: source.link_keep_alive,
         max_retained_queries: source.max_retained_queries,
         max_sessions: source.max_sessions,
         max_pending_links: source.max_pending_links,
@@ -974,9 +976,7 @@ async fn exercise_link_limit(limit: Limit, target_links: usize) -> LinkOutcome {
     for index in 0..target_links {
         let client_network = clone_network(
             &calling_limits,
-            NetworkLayout::Client {
-                connect: endpoints(&Holder::Caller, vec![endpoint.locator.clone()]),
-            },
+            client_layout(endpoints(&Holder::Caller, vec![endpoint.locator.clone()])),
         );
         match try_start_caller(
             caller_aid_for(index),
@@ -1153,9 +1153,7 @@ async fn start_query_callers(
     for caller_aid in caller_aids {
         let network = clone_network(
             calling_limits,
-            NetworkLayout::Client {
-                connect: endpoints(&Holder::Caller, vec![locator.to_owned()]),
-            },
+            client_layout(endpoints(&Holder::Caller, vec![locator.to_owned()])),
         );
         callers.push(
             try_start_caller(caller_aid, network, wire, VerifyHook::PassThrough, None)
@@ -1385,9 +1383,7 @@ async fn start_client_from_template(
 ) -> RunningApp<(), (), ControlledMesh> {
     let network = clone_network(
         template,
-        NetworkLayout::Client {
-            connect: endpoints(&Holder::Caller, vec![locator.to_owned()]),
-        },
+        client_layout(endpoints(&Holder::Caller, vec![locator.to_owned()])),
     );
     try_start_caller(caller_aid, network, wire, hook, None)
         .await
@@ -1408,9 +1404,7 @@ async fn connect_recovering_slot(
     loop {
         let network = clone_network(
             template,
-            NetworkLayout::Client {
-                connect: endpoints(&Holder::Caller, vec![locator.to_owned()]),
-            },
+            client_layout(endpoints(&Holder::Caller, vec![locator.to_owned()])),
         );
         match try_start_caller(caller_aid, network, wire, VerifyHook::PassThrough, None).await {
             Ok(peer) => {

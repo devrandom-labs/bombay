@@ -6,10 +6,11 @@ use serde_json::Value;
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
+use std::time::Duration;
 use zenoh_config::qos::{CongestionControlConf, QosOverwriteMessage, QosOverwrites};
 use zenoh_config::{
-    Config, EndPoint, EndPoints, InterceptorFlow, ModeDependentValue, QosOverwriteItemConf,
-    SecretValue, TLSConf, WhatAmI,
+    Config, EndPoint, EndPoints, InterceptorFlow, LinkTxConf, ModeDependentValue,
+    QosOverwriteItemConf, SecretValue, ShmConf, TLSConf, WhatAmI,
 };
 use zenoh_protocol::core::{Locators, LocatorsStrategy};
 
@@ -22,12 +23,193 @@ const DEFAULT_LINKS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const DEFAULT_BATCH_BYTES: NonZeroU16 = NonZeroU16::new(8_192).unwrap();
 const DEFAULT_RECEIVE_BUFFER_BYTES: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
 const DEFAULT_REASSEMBLY_BYTES: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
+const MIN_LINK_LEASE_MILLIS: u64 = 1_000;
+const MAX_LINK_LEASE_MILLIS: u64 = 600_000;
+const MIN_KEEP_ALIVES_PER_LEASE: u16 = 2;
+const MIN_KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(100);
+const STANDARD_LINK_LEASE_MILLIS: u64 = 10_000;
+const CELLULAR_LINK_LEASE_MILLIS: u64 = 60_000;
+const DEFAULT_KEEP_ALIVES_PER_LEASE: NonZeroU16 = NonZeroU16::new(4).unwrap();
+
+/// How an outbound-only client dials the addresses in its `ConnectionEndpoints`.
+///
+/// Endpoint connection failover here is distinct from placement ownership failover.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConnectStrategy {
+    /// Dial every outgoing address in one `LocatorsStrategy::AllOf` group (default).
+    #[default]
+    All,
+    /// Dial outgoing addresses in listed priority order (for example
+    /// `[lan_router, cloud_hub]`), stopping at the first endpoint that connects.
+    ///
+    /// Each address is emitted as an independent `EndPoints::Single` entry so Zenoh's
+    /// single-link client connector skips lower-priority endpoints once a higher-priority
+    /// endpoint connects.
+    ///
+    /// Startup latency: TCP connection refusals fail over immediately, while a silently
+    /// blackholed primary IP or stalled TLS handshake waits up to Zenoh's unicast
+    /// `open_timeout` (10 s default) before trying the next endpoint.
+    ///
+    /// Reconnection: if an established session later closes, Zenoh retries the configured
+    /// endpoints in unspecified order with per-endpoint backoff (a blackholed endpoint can
+    /// still cost up to `open_timeout`) and stops on the first reconnection. There is no
+    /// automatic fail-back to a higher-priority endpoint while connected to a
+    /// lower-priority endpoint.
+    PriorityFailover,
+}
+
+/// Why a `LinkKeepAlive` configuration was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum LinkKeepAliveError {
+    /// `lease` is shorter than `LinkKeepAlive::MIN_LEASE` (1 s).
+    #[error("link lease is below the minimum supported duration (1s)")]
+    LeaseTooShort,
+    /// `lease` exceeds `LinkKeepAlive::MAX_LEASE` (600 s).
+    #[error("link lease exceeds the maximum supported duration (600s)")]
+    LeaseTooLong,
+    /// `lease` contains sub-millisecond nanoseconds that Zenoh's millisecond
+    /// config and wire representation would truncate.
+    #[error("link lease must have whole-millisecond precision")]
+    SubMillisecondLease,
+    /// `keep_alives_per_lease` is below `LinkKeepAlive::MIN_KEEP_ALIVES_PER_LEASE` (2).
+    #[error("keep-alives per lease must be at least 2")]
+    TooFewKeepAlives,
+    /// `lease / keep_alives_per_lease` is shorter than `LinkKeepAlive::MIN_INTERVAL` (100 ms).
+    #[error("keep-alive interval (lease / keep_alives_per_lease) is below the minimum (100ms)")]
+    KeepAliveIntervalTooShort,
+}
+
+/// Validated unicast transport link lease and keep-alive cadence.
+///
+/// This transport liveness lease is unrelated to Bombay's placement authority leases.
+///
+/// Zenoh link leases are unidirectional:
+/// - `lease` is the duration **this node advertises** to its peer; the **remote peer**
+///   expires the link if it receives no traffic from this node for `lease`.
+/// - This node sends a `KeepAlive` frame whenever it has written no outbound traffic
+///   for `lease / keep_alives_per_lease`.
+/// - This node's own RX expiry of the peer follows the **remote peer's** advertised lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinkKeepAlive {
+    lease_millis: u64,                 // invariant: 1_000..=600_000
+    keep_alives_per_lease: NonZeroU16, // invariant: 2..=6_000
+}
+
+impl LinkKeepAlive {
+    /// Minimum allowed unicast link lease (1 second).
+    pub const MIN_LEASE: Duration = Duration::from_millis(MIN_LINK_LEASE_MILLIS);
+    /// Maximum allowed unicast link lease (10 minutes).
+    pub const MAX_LEASE: Duration = Duration::from_millis(MAX_LINK_LEASE_MILLIS);
+    /// Minimum keep-alive probes per lease (2, ensuring transmission strictly before expiry).
+    pub const MIN_KEEP_ALIVES_PER_LEASE: u16 = MIN_KEEP_ALIVES_PER_LEASE;
+    /// Minimum interval between keep-alive probes (100 ms).
+    pub const MIN_INTERVAL: Duration = MIN_KEEP_ALIVE_INTERVAL;
+
+    /// Standard Zenoh unicast lease and keep-alive cadence: 10 s lease, 4 probes
+    /// per lease (2.5 s outbound probe interval).
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            lease_millis: STANDARD_LINK_LEASE_MILLIS,
+            keep_alives_per_lease: DEFAULT_KEEP_ALIVES_PER_LEASE,
+        }
+    }
+
+    /// Cellular / CGNAT unicast lease and keep-alive cadence: 60 s lease, 4 probes
+    /// per lease (15 s outbound probe interval).
+    ///
+    /// Reduces outbound radio wakeups from 2.5 s to 15 s while remaining inside typical
+    /// 30–60 s carrier NAT idle timeouts. Because Zenoh leases are unidirectional,
+    /// configure `LinkKeepAlive::cellular()` on **both** the mobile client and the
+    /// serving router for bidirectional 60 s radio-handoff tolerance, and account for
+    /// up to 60 s of router session-slot retention when a cellular client vanishes.
+    #[must_use]
+    pub const fn cellular() -> Self {
+        Self {
+            lease_millis: CELLULAR_LINK_LEASE_MILLIS,
+            keep_alives_per_lease: DEFAULT_KEEP_ALIVES_PER_LEASE,
+        }
+    }
+
+    /// Construct validated unicast link lease and keep-alive settings.
+    ///
+    /// # Errors
+    /// Returns `LinkKeepAliveError` if `lease` is outside `[MIN_LEASE, MAX_LEASE]`,
+    /// has sub-millisecond precision, `keep_alives_per_lease < 2`, or
+    /// `lease / u32::from(keep_alives_per_lease) < MIN_INTERVAL`.
+    pub fn new(lease: Duration, keep_alives_per_lease: u16) -> Result<Self, LinkKeepAliveError> {
+        if lease < Self::MIN_LEASE {
+            return Err(LinkKeepAliveError::LeaseTooShort);
+        }
+        if lease > Self::MAX_LEASE {
+            return Err(LinkKeepAliveError::LeaseTooLong);
+        }
+        if !lease.subsec_nanos().is_multiple_of(1_000_000) {
+            return Err(LinkKeepAliveError::SubMillisecondLease);
+        }
+        let Some(probes) = NonZeroU16::new(keep_alives_per_lease)
+            .filter(|count| count.get() >= Self::MIN_KEEP_ALIVES_PER_LEASE)
+        else {
+            return Err(LinkKeepAliveError::TooFewKeepAlives);
+        };
+        if lease / u32::from(probes.get()) < Self::MIN_INTERVAL {
+            return Err(LinkKeepAliveError::KeepAliveIntervalTooShort);
+        }
+        let lease_millis = lease
+            .as_secs()
+            .saturating_mul(1_000)
+            .saturating_add(u64::from(lease.subsec_millis()));
+        Ok(Self {
+            lease_millis,
+            keep_alives_per_lease: probes,
+        })
+    }
+
+    /// Configured advertised link lease duration (exact whole milliseconds).
+    #[must_use]
+    pub const fn lease(self) -> Duration {
+        Duration::from_millis(self.lease_millis)
+    }
+
+    /// Configured number of outbound keep-alive probes per lease duration (`>= 2`).
+    #[must_use]
+    pub const fn keep_alives_per_lease(self) -> u16 {
+        self.keep_alives_per_lease.get()
+    }
+
+    /// Nominal outbound keep-alive transmission interval (`lease / keep_alives_per_lease`),
+    /// using the exact `Duration / u32` arithmetic Zenoh uses at link startup.
+    #[must_use]
+    pub fn interval(self) -> Duration {
+        self.lease() / u32::from(self.keep_alives_per_lease.get())
+    }
+
+    fn apply(self, tx: &mut LinkTxConf) -> Result<(), TransportStartupError> {
+        tx.set_lease(self.lease_millis)
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+                field: "transport/link/tx/lease",
+            })?;
+        tx.set_keep_alive(usize::from(self.keep_alives_per_lease.get()))
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+                field: "transport/link/tx/keep_alive",
+            })?;
+        Ok(())
+    }
+}
+
+impl Default for LinkKeepAlive {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
 
 /// Explicit addresses, identities and native capacity for one Application.
 #[derive(Debug)]
 pub struct Network {
     pub layout: NetworkLayout,
     pub deployment_roots: CredentialSource,
+    /// Unicast transport link lease and outbound keep-alive cadence (`LinkKeepAlive`).
+    pub link_keep_alive: LinkKeepAlive,
     pub max_retained_queries: NonZeroUsize,
     /// Maximum registered unicast transports in this Node's native session.
     pub max_sessions: NonZeroUsize,
@@ -50,7 +232,11 @@ pub struct Network {
 #[derive(Debug)]
 pub enum NetworkLayout {
     /// Outbound-only client (phones, laptops, NAT'd edge nodes) connecting to routers or peers.
-    Client { connect: ConnectionEndpoints },
+    Client {
+        connect: ConnectionEndpoints,
+        /// How the client dials `connect.addresses` (`ConnectStrategy`).
+        strategy: ConnectStrategy,
+    },
     /// Peer-to-peer mesh node listening, connecting, or both.
     Peer {
         connect: Option<ConnectionEndpoints>,
@@ -79,11 +265,48 @@ pub enum CredentialSource {
 }
 
 impl Network {
-    /// An outbound-only client connecting to explicit TLS routers or peers,
-    /// with the bounded defaults of [`Self::with_defaults`].
+    /// An outbound-only client connecting to explicit TLS routers or peers
+    /// with `ConnectStrategy::All`, `LinkKeepAlive::standard()`, and the bounded
+    /// defaults of [`Self::with_defaults`].
     #[must_use]
     pub const fn client(connect: ConnectionEndpoints, deployment_roots: CredentialSource) -> Self {
-        Self::with_defaults(NetworkLayout::Client { connect }, deployment_roots)
+        Self::client_with_strategy(connect, ConnectStrategy::All, deployment_roots)
+    }
+
+    /// An outbound-only client with an explicit `ConnectStrategy`, `LinkKeepAlive::standard()`,
+    /// and the bounded defaults of [`Self::with_defaults`].
+    #[must_use]
+    pub const fn client_with_strategy(
+        connect: ConnectionEndpoints,
+        strategy: ConnectStrategy,
+        deployment_roots: CredentialSource,
+    ) -> Self {
+        Self::with_defaults(
+            NetworkLayout::Client { connect, strategy },
+            deployment_roots,
+        )
+    }
+
+    /// An outbound-only mobile / roaming client using `ConnectStrategy::PriorityFailover`,
+    /// `LinkKeepAlive::cellular()` (60 s lease, 4 probes = 15 s outbound interval), and
+    /// the bounded defaults of [`Self::with_defaults`].
+    ///
+    /// Because Zenoh link leases are unidirectional, routers serving cellular clients
+    /// should also configure `link_keep_alive: LinkKeepAlive::cellular()` for
+    /// bidirectional 60 s radio-handoff tolerance.
+    #[must_use]
+    pub const fn mobile_client(
+        connect: ConnectionEndpoints,
+        deployment_roots: CredentialSource,
+    ) -> Self {
+        Self::with_link_keep_alive(
+            NetworkLayout::Client {
+                connect,
+                strategy: ConnectStrategy::PriorityFailover,
+            },
+            deployment_roots,
+            LinkKeepAlive::cellular(),
+        )
     }
 
     /// A peer that listens on and connects to explicit TLS endpoints, with
@@ -112,14 +335,23 @@ impl Network {
         Self::with_defaults(NetworkLayout::Router { listen, connect }, deployment_roots)
     }
 
-    /// `layout` with bounded native capacity: 64 retained queries, 16
-    /// sessions, pending links and TLS connections, an 8 KiB batch offer,
-    /// a 1 MiB receive buffer and 64 KiB reassembly. Every field stays public.
+    /// `layout` with `LinkKeepAlive::standard()` and bounded native capacity: 64
+    /// retained queries, 16 sessions, pending links and TLS connections, an 8 KiB
+    /// batch offer, a 1 MiB receive buffer and 64 KiB reassembly. Every field stays public.
     #[must_use]
     pub const fn with_defaults(layout: NetworkLayout, deployment_roots: CredentialSource) -> Self {
+        Self::with_link_keep_alive(layout, deployment_roots, LinkKeepAlive::standard())
+    }
+
+    const fn with_link_keep_alive(
+        layout: NetworkLayout,
+        deployment_roots: CredentialSource,
+        link_keep_alive: LinkKeepAlive,
+    ) -> Self {
         Self {
             layout,
             deployment_roots,
+            link_keep_alive,
             max_retained_queries: DEFAULT_RETAINED_QUERIES,
             max_sessions: DEFAULT_LINKS,
             max_pending_links: DEFAULT_LINKS,
@@ -137,14 +369,22 @@ impl Network {
         reason = "one coherent connection profile preserves every supplied direction and credential"
     )]
     pub(super) fn to_configuration(&self) -> Result<Config, TransportStartupError> {
-        let (mode, connect, listen) = match &self.layout {
-            NetworkLayout::Client { connect } => (WhatAmI::Client, Some(connect), None),
-            NetworkLayout::Peer { connect, listen } => {
-                (WhatAmI::Peer, connect.as_ref(), listen.as_ref())
+        let (mode, connect, strategy, listen) = match &self.layout {
+            NetworkLayout::Client { connect, strategy } => {
+                (WhatAmI::Client, Some(connect), *strategy, None)
             }
-            NetworkLayout::Router { listen, connect } => {
-                (WhatAmI::Router, connect.as_ref(), Some(listen))
-            }
+            NetworkLayout::Peer { connect, listen } => (
+                WhatAmI::Peer,
+                connect.as_ref(),
+                ConnectStrategy::All,
+                listen.as_ref(),
+            ),
+            NetworkLayout::Router { listen, connect } => (
+                WhatAmI::Router,
+                connect.as_ref(),
+                ConnectStrategy::All,
+                Some(listen),
+            ),
         };
         if connect.is_none() && listen.is_none() {
             return Err(TransportStartupError::Unsupported {
@@ -186,6 +426,8 @@ impl Network {
             .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/unicast/accept_pending",
             })?;
+        self.link_keep_alive.apply(&mut transport.link.tx)?;
+        disable_shared_memory(&mut transport.shared_memory)?;
         transport
             .link
             .tx
@@ -250,13 +492,7 @@ impl Network {
             .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "qos/network",
             })?;
-        let outgoing = match connect {
-            Some(direction) => vec![EndPoints::Locators(Locators {
-                strategy: LocatorsStrategy::AllOf,
-                locators: direction.endpoints("connect/endpoints")?,
-            })],
-            None => Vec::new(),
-        };
+        let outgoing = outgoing_endpoints(connect, strategy)?;
         let incoming = match listen {
             Some(direction) => direction.endpoints("listen/endpoints")?,
             None => Vec::new(),
@@ -364,6 +600,36 @@ impl Network {
         }
         Ok(config)
     }
+}
+
+fn outgoing_endpoints(
+    connect: Option<&ConnectionEndpoints>,
+    strategy: ConnectStrategy,
+) -> Result<Vec<EndPoints>, TransportStartupError> {
+    let Some(direction) = connect else {
+        return Ok(Vec::new());
+    };
+    let locators = direction.endpoints("connect/endpoints")?;
+    Ok(match strategy {
+        ConnectStrategy::All => vec![EndPoints::Locators(Locators {
+            strategy: LocatorsStrategy::AllOf,
+            locators,
+        })],
+        ConnectStrategy::PriorityFailover => locators.into_iter().map(EndPoints::Single).collect(),
+    })
+}
+
+fn disable_shared_memory(shm: &mut ShmConf) -> Result<(), TransportStartupError> {
+    shm.set_enabled(false)
+        .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+            field: "transport/shared_memory/enabled",
+        })?;
+    shm.transport_optimization
+        .set_enabled(false)
+        .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+            field: "transport/shared_memory/transport_optimization/enabled",
+        })?;
+    Ok(())
 }
 
 impl ConnectionEndpoints {

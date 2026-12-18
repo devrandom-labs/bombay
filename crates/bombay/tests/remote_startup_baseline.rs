@@ -18,11 +18,11 @@ use core::future::{Future, ready};
 use core::mem;
 use core::time::Duration;
 use network_support::certificates::{self, Holder, endpoints};
-use network_support::network::{network, reserve_listener};
+use network_support::network::{client_layout, network, reserve_listener};
+use network_support::silent_peer::SilentPeer;
 use std::fs;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::thread;
 use tokio::task;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -229,67 +229,6 @@ async fn bind_refusal() {
     rebind(address).expect("only the fixture held the refused port");
 }
 
-/// A peer that accepts TCP and never answers the TLS `ClientHello`.
-struct SilentPeer {
-    listener: TcpListener,
-    address: SocketAddr,
-}
-
-impl SilentPeer {
-    /// The TLS client refuses a bracketed IPv6 address as its server name.
-    fn locator(&self) -> String {
-        format!("localhost:{}", self.address.port())
-    }
-
-    fn bind() -> Self {
-        let listener = reserve_listener();
-        let address = listener.local_addr().expect("the silent peer address");
-        Self { listener, address }
-    }
-
-    async fn accept_client_hello(self) -> TcpStream {
-        let accepting = task::spawn_blocking(move || {
-            let mut stream = accept_within_deadline(&self.listener);
-            stream
-                .set_read_timeout(Some(HANDSHAKE_EXPIRY))
-                .expect("a bounded handshake read");
-            let mut record = [0_u8; 1];
-            stream
-                .read_exact(&mut record)
-                .expect("the opening sends its ClientHello");
-            assert_eq!(record, [0x16], "a TLS handshake record");
-            stream
-        });
-        accepting.await.expect("the accepting task joins")
-    }
-}
-
-/// A blocking `accept` would hold the runtime open after a failed assertion.
-fn accept_within_deadline(listener: &TcpListener) -> TcpStream {
-    listener
-        .set_nonblocking(true)
-        .expect("a pollable silent peer");
-    let started = std::time::Instant::now();
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream
-                    .set_nonblocking(false)
-                    .expect("a blocking handshake stream");
-                return stream;
-            }
-            Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {
-                assert!(
-                    started.elapsed() < QUIESCENCE_DEADLINE,
-                    "the opening never connected"
-                );
-                thread::sleep(QUIESCENCE_POLL);
-            }
-            Err(cause) => panic!("the silent peer accept failed: {cause}"),
-        }
-    }
-}
-
 /// Reads the rest of the handshake until the opening's socket closes.
 async fn closed_by_opening(mut stream: TcpStream) -> io::Result<()> {
     task::spawn_blocking(move || stream.read_to_end(&mut Vec::new()).map(drop))
@@ -300,9 +239,10 @@ async fn closed_by_opening(mut stream: TcpStream) -> io::Result<()> {
 /// Only a client waits for its connection until the transport gives up; a
 /// peer's open returns after the 500 ms scouting delay.
 fn client_connecting(peer: &SilentPeer) -> Network {
-    network(NetworkLayout::Client {
-        connect: endpoints(&Holder::Caller, vec![peer.locator()]),
-    })
+    network(client_layout(endpoints(
+        &Holder::Caller,
+        vec![peer.locator()],
+    )))
 }
 
 /// Drops a pending opening once it is inside the TLS handshake. The socket
@@ -319,7 +259,7 @@ async fn cancelled_mid_handshake() -> TcpStream {
     );
     let stream = tokio::select! {
         _ = &mut opening => panic!("the opening finished against a silent peer"),
-        stream = peer.accept_client_hello() => stream,
+        stream = peer.accept_client_hello(QUIESCENCE_DEADLINE, HANDSHAKE_EXPIRY) => stream,
     };
     drop(opening);
     stream
@@ -366,7 +306,9 @@ async fn cancelled_listening_peer() -> CancelledPeer {
         }
         () = ready(()) => {}
     }
-    let stream = peer.accept_client_hello().await;
+    let stream = peer
+        .accept_client_hello(QUIESCENCE_DEADLINE, HANDSHAKE_EXPIRY)
+        .await;
     let held_port = rebind(listen).expect_err("the pending opening holds its listener");
     assert_eq!(held_port.kind(), io::ErrorKind::AddrInUse);
     drop(opening);

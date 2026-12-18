@@ -1,7 +1,10 @@
 //! Configuration mapping and finite native ingress controls; no full service-lifetime proof.
 
 use super::super::startup::TransportStartupError;
-use super::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
+use super::{
+    ConnectStrategy, ConnectionEndpoints, CredentialSource, LinkKeepAlive, LinkKeepAliveError,
+    Network, NetworkLayout,
+};
 use serde_json::{Value, json};
 use std::error::Error;
 #[cfg(unix)]
@@ -11,9 +14,17 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use zenoh_config::{EndPoint, EndPoints, ModeDependent, WhatAmI};
 use zenoh_protocol::core::LocatorsStrategy;
+
+#[path = "../network_support/mod.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "every compile root mounts the same shared TLS fixture"
+)]
+mod network_support;
 
 fn connecting() -> ConnectionEndpoints {
     ConnectionEndpoints {
@@ -38,6 +49,7 @@ fn peer() -> Network {
             listen: Some(listening()),
         },
         deployment_roots: CredentialSource::File("unopened-deployment-roots.pem".into()),
+        link_keep_alive: LinkKeepAlive::standard(),
         max_retained_queries: NonZeroUsize::new(7).unwrap(),
         max_sessions: NonZeroUsize::new(1_000).unwrap(),
         max_pending_links: NonZeroUsize::new(100).unwrap(),
@@ -122,7 +134,7 @@ fn unsupported_transport_limits_refuse_before_opening() {
 // Observe every original address/path/secret allocation without copying contents.
 fn originals(network: &Network) -> Vec<(*const u8, usize)> {
     let directions = match &network.layout {
-        NetworkLayout::Client { connect } => [Some(connect), None],
+        NetworkLayout::Client { connect, .. } => [Some(connect), None],
         NetworkLayout::Peer { connect, listen } => [connect.as_ref(), listen.as_ref()],
         NetworkLayout::Router { listen, connect } => [connect.as_ref(), Some(listen)],
     };
@@ -188,6 +200,16 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
         (
             NetworkLayout::Client {
                 connect: connecting(),
+                strategy: ConnectStrategy::All,
+            },
+            WhatAmI::Client,
+            vec!["router.example.test:7447", "[::1]:7448"],
+            vec![],
+        ),
+        (
+            NetworkLayout::Client {
+                connect: connecting(),
+                strategy: ConnectStrategy::PriorityFailover,
             },
             WhatAmI::Client,
             vec!["router.example.test:7447", "[::1]:7448"],
@@ -224,11 +246,28 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
             &Some(network.max_retained_queries)
         );
         let connect = config.connect().endpoints().get(expected_mode).unwrap();
-        let endpoints = match connect.as_slice() {
-            [] => &[][..],
-            [EndPoints::Locators(group)] => {
+        let endpoints: Vec<&EndPoint> = match (&network.layout, connect.as_slice()) {
+            (_, []) => Vec::new(),
+            (
+                NetworkLayout::Client {
+                    strategy: ConnectStrategy::PriorityFailover,
+                    ..
+                },
+                entries,
+            ) => entries
+                .iter()
+                .map(|entry| match entry {
+                    EndPoints::Single(endpoint) => endpoint,
+                    EndPoints::Locators(other) => {
+                        panic!(
+                            "PriorityFailover must emit EndPoints::Single entries, got {other:?}"
+                        )
+                    }
+                })
+                .collect(),
+            (_, [EndPoints::Locators(group)]) => {
                 assert_eq!(group.strategy, LocatorsStrategy::AllOf);
-                group.locators.as_slice()
+                group.locators.iter().collect()
             }
             _ => panic!("outgoing addresses must form one native all-of group"),
         };
@@ -243,7 +282,7 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
             .collect();
         assert_eq!(actual_connect, expected_connect);
         assert_eq!(actual_listen, expected_listen);
-        for endpoint in endpoints.iter().chain(listen) {
+        for endpoint in endpoints.into_iter().chain(listen) {
             assert_eq!(endpoint.protocol().as_ref(), "tls");
             assert!(endpoint.metadata().is_empty());
             assert!(endpoint.config().is_empty());
@@ -469,6 +508,7 @@ fn empty_directions_and_absent_peer_connections_refuse_without_consuming_inputs(
         (
             NetworkLayout::Client {
                 connect: empty_client,
+                strategy: ConnectStrategy::All,
             },
             "connect/endpoints",
         ),
@@ -527,7 +567,13 @@ fn injected_endpoint_metadata_and_configuration_are_not_plain_addresses() {
         let mut router_connect = connecting();
         router_connect.addresses = vec![address.into()];
         for (layout, expected_field) in [
-            (NetworkLayout::Client { connect }, "connect/endpoints"),
+            (
+                NetworkLayout::Client {
+                    connect,
+                    strategy: ConnectStrategy::All,
+                },
+                "connect/endpoints",
+            ),
             (
                 NetworkLayout::Peer {
                     connect: None,
@@ -571,7 +617,10 @@ fn native_address_failures_preserve_the_actual_error_source_and_input() {
         let mut connect = connecting();
         connect.addresses = vec![address];
         let network = Network {
-            layout: NetworkLayout::Client { connect },
+            layout: NetworkLayout::Client {
+                connect,
+                strategy: ConnectStrategy::All,
+            },
             ..peer()
         };
         let before = originals(&network);
@@ -677,6 +726,7 @@ fn query_layouts() -> [NetworkLayout; 6] {
         },
         NetworkLayout::Client {
             connect: connecting(),
+            strategy: ConnectStrategy::All,
         },
         NetworkLayout::Router {
             listen: listening(),
@@ -825,4 +875,284 @@ fn query_publication_overwrites_all_incoming_queries_without_other_filters() {
     }
 }
 
+#[test]
+fn priority_failover_emits_ordered_single_endpoints_and_preserves_tls_validation() {
+    let network = Network {
+        layout: NetworkLayout::Client {
+            connect: connecting(),
+            strategy: ConnectStrategy::PriorityFailover,
+        },
+        ..peer()
+    };
+    let config = network.to_configuration().unwrap();
+    assert_eq!(config.mode(), &Some(WhatAmI::Client));
+    assert_eq!(config.connect().timeout_ms().get(WhatAmI::Client), None);
+
+    let entries = config.connect().endpoints().get(WhatAmI::Client).unwrap();
+    let actual_addresses: Vec<String> = entries
+        .iter()
+        .map(|entry| match entry {
+            EndPoints::Single(endpoint) => {
+                assert_eq!(endpoint.protocol().as_ref(), "tls");
+                assert!(endpoint.metadata().is_empty());
+                assert!(endpoint.config().is_empty());
+                endpoint.address().to_string()
+            }
+            EndPoints::Locators(other) => {
+                panic!("PriorityFailover must emit EndPoints::Single entries, got {other:?}")
+            }
+        })
+        .collect();
+    assert_eq!(
+        actual_addresses,
+        vec!["router.example.test:7447", "[::1]:7448"]
+    );
+
+    let mut empty = connecting();
+    empty.addresses.clear();
+    let empty_refusal = Network::client_with_strategy(
+        empty,
+        ConnectStrategy::PriorityFailover,
+        CredentialSource::File("unopened-deployment-roots.pem".into()),
+    )
+    .to_configuration()
+    .unwrap_err();
+    assert!(matches!(
+        empty_refusal,
+        TransportStartupError::Unsupported {
+            field: "connect/endpoints"
+        }
+    ));
+
+    for injected in [
+        "localhost:7447?priority=1",
+        "localhost:7447#server_name=other",
+    ] {
+        let mut connect = connecting();
+        connect.addresses = vec![injected.into()];
+        let refusal = Network::client_with_strategy(
+            connect,
+            ConnectStrategy::PriorityFailover,
+            CredentialSource::File("unopened-deployment-roots.pem".into()),
+        )
+        .to_configuration()
+        .unwrap_err();
+        assert!(matches!(
+            refusal,
+            TransportStartupError::Unsupported {
+                field: "connect/endpoints"
+            }
+        ));
+    }
+}
+
+#[test]
+fn shared_memory_and_transport_optimization_are_unconditionally_disabled() {
+    let failover_client = NetworkLayout::Client {
+        connect: connecting(),
+        strategy: ConnectStrategy::PriorityFailover,
+    };
+    for layout in query_layouts().into_iter().chain([failover_client]) {
+        let network = Network { layout, ..peer() };
+        let config = network.to_configuration().unwrap();
+        let shm = config.transport().shared_memory();
+        assert_eq!(shm.enabled(), &false);
+        assert_eq!(shm.transport_optimization().enabled(), &false);
+    }
+}
+
+#[test]
+fn link_keep_alive_presets_and_boundaries_propagate_to_zenoh_config() {
+    let valid_cases = [
+        (LinkKeepAlive::standard(), 10_000_u64, 4_usize, 2_500_u64),
+        (LinkKeepAlive::default(), 10_000, 4, 2_500),
+        (LinkKeepAlive::cellular(), 60_000, 4, 15_000),
+        (
+            LinkKeepAlive::new(Duration::from_secs(1), 2).unwrap(),
+            1_000,
+            2,
+            500,
+        ),
+        (
+            LinkKeepAlive::new(Duration::from_secs(1), 10).unwrap(),
+            1_000,
+            10,
+            100,
+        ),
+        (
+            LinkKeepAlive::new(Duration::from_secs(600), 2).unwrap(),
+            600_000,
+            2,
+            300_000,
+        ),
+        (
+            LinkKeepAlive::new(Duration::from_secs(600), 6_000).unwrap(),
+            600_000,
+            6_000,
+            100,
+        ),
+    ];
+
+    for (keep_alive, expected_lease_ms, expected_probes, expected_interval_ms) in valid_cases {
+        assert_eq!(keep_alive.lease(), Duration::from_millis(expected_lease_ms));
+        assert_eq!(
+            usize::from(keep_alive.keep_alives_per_lease()),
+            expected_probes
+        );
+        assert_eq!(
+            keep_alive.interval(),
+            Duration::from_millis(expected_interval_ms)
+        );
+        let network = Network {
+            link_keep_alive: keep_alive,
+            ..peer()
+        };
+        let config = network.to_configuration().unwrap();
+        let tx = config.transport().link().tx();
+        assert_eq!(*tx.lease(), expected_lease_ms);
+        assert_eq!(*tx.keep_alive(), expected_probes);
+    }
+
+    let non_divisible = LinkKeepAlive::new(Duration::from_secs(1), 3).unwrap();
+    assert_eq!(non_divisible.interval(), Duration::from_secs(1) / 3);
+}
+
+#[test]
+fn link_keep_alive_refuses_every_invalid_boundary() {
+    let cases = [
+        (Duration::ZERO, 4_u16, LinkKeepAliveError::LeaseTooShort),
+        (
+            Duration::from_millis(999),
+            4,
+            LinkKeepAliveError::LeaseTooShort,
+        ),
+        (
+            Duration::from_millis(600_001),
+            4,
+            LinkKeepAliveError::LeaseTooLong,
+        ),
+        (Duration::MAX, 4, LinkKeepAliveError::LeaseTooLong),
+        (
+            Duration::from_millis(1_000) + Duration::from_nanos(1),
+            4,
+            LinkKeepAliveError::SubMillisecondLease,
+        ),
+        (
+            Duration::from_millis(600_000) - Duration::from_nanos(1),
+            4,
+            LinkKeepAliveError::SubMillisecondLease,
+        ),
+        (
+            Duration::from_secs(10),
+            0,
+            LinkKeepAliveError::TooFewKeepAlives,
+        ),
+        (
+            Duration::from_secs(10),
+            1,
+            LinkKeepAliveError::TooFewKeepAlives,
+        ),
+        (
+            Duration::from_millis(1_000),
+            11,
+            LinkKeepAliveError::KeepAliveIntervalTooShort,
+        ),
+        (
+            Duration::from_secs(600),
+            6_001,
+            LinkKeepAliveError::KeepAliveIntervalTooShort,
+        ),
+        (
+            Duration::from_secs(600),
+            u16::MAX,
+            LinkKeepAliveError::KeepAliveIntervalTooShort,
+        ),
+    ];
+
+    for (lease, probes, expected) in cases {
+        assert_eq!(
+            LinkKeepAlive::new(lease, probes),
+            Err(expected),
+            "lease={lease:?}, probes={probes}"
+        );
+    }
+}
+
+fn assert_bounded_defaults(network: &Network) {
+    assert_eq!(
+        (
+            network.max_retained_queries.get(),
+            network.max_sessions.get(),
+            network.max_pending_links.get(),
+            network.max_tls_connections.get(),
+            network.batch_bytes.get(),
+            network.receive_buffer_bytes.get(),
+            network.reassembly_bytes.get(),
+        ),
+        (64, 16, 16, 16, 8_192, 1 << 20, 1 << 16)
+    );
+}
+
+#[test]
+fn client_and_client_with_strategy_presets_set_expected_strategy_and_standard_keepalive() {
+    let roots = || CredentialSource::File("unopened-deployment-roots.pem".into());
+
+    let standard = Network::client(connecting(), roots());
+    assert!(matches!(
+        standard.layout,
+        NetworkLayout::Client {
+            strategy: ConnectStrategy::All,
+            ..
+        }
+    ));
+    assert_eq!(standard.link_keep_alive, LinkKeepAlive::standard());
+    assert_bounded_defaults(&standard);
+
+    let custom_failover =
+        Network::client_with_strategy(connecting(), ConnectStrategy::PriorityFailover, roots());
+    assert!(matches!(
+        custom_failover.layout,
+        NetworkLayout::Client {
+            strategy: ConnectStrategy::PriorityFailover,
+            ..
+        }
+    ));
+    assert_eq!(custom_failover.link_keep_alive, LinkKeepAlive::standard());
+    assert_bounded_defaults(&custom_failover);
+}
+
+#[test]
+fn mobile_client_preset_configures_priority_failover_cellular_keepalive_and_bounded_defaults() {
+    let mobile = Network::mobile_client(
+        connecting(),
+        CredentialSource::File("unopened-deployment-roots.pem".into()),
+    );
+    assert!(matches!(
+        mobile.layout,
+        NetworkLayout::Client {
+            strategy: ConnectStrategy::PriorityFailover,
+            ..
+        }
+    ));
+    assert_eq!(mobile.link_keep_alive, LinkKeepAlive::cellular());
+    assert_bounded_defaults(&mobile);
+
+    let config = mobile.to_configuration().unwrap();
+    let tx = config.transport().link().tx();
+    let shm = config.transport().shared_memory();
+    assert_eq!((*tx.lease(), *tx.keep_alive()), (60_000, 4));
+    assert_eq!(
+        (*shm.enabled(), *shm.transport_optimization().enabled()),
+        (false, false)
+    );
+    let entries = config.connect().endpoints().get(WhatAmI::Client).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| matches!(entry, EndPoints::Single(_)))
+    );
+}
+
+mod failover;
 mod ingress;

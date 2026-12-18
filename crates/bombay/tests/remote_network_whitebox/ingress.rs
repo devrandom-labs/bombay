@@ -1,8 +1,8 @@
 //! Finite native count/disposal controls; no actor, flood or stalled-egress claim.
 use super::super::super::ingress::{Charged, IngressError, try_retain_charged};
-use super::super::{ConnectionEndpoints, Network, NetworkLayout};
-use network_support::certificates::{Holder, endpoints};
-use network_support::network::network as shared_network;
+use super::super::{ConnectStrategy, ConnectionEndpoints, Network, NetworkLayout};
+use super::network_support::certificates::{Holder, endpoints};
+use super::network_support::network::network as shared_network;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::net::TcpListener;
@@ -17,13 +17,6 @@ use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Reply};
 use zenoh::{Error as ZenohError, Session};
 use zenoh_config::WhatAmI;
-
-#[path = "../network_support/mod.rs"]
-#[allow(
-    clippy::duplicate_mod,
-    reason = "every compile root mounts the same shared TLS fixture"
-)]
-mod network_support;
 
 #[derive(Debug, PartialEq)]
 enum Refusal {
@@ -209,6 +202,7 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
             let connect = || {
                 let layout = NetworkLayout::Client {
                     connect: caller(locator.address().as_str().to_owned()),
+                    strategy: ConnectStrategy::All,
                 };
                 zenoh::open(network(layout).to_configuration().unwrap())
             };
@@ -313,6 +307,7 @@ async fn tls_connection_limit_refuses_an_extra_client_and_preserves_the_original
         let connect = || {
             let layout = NetworkLayout::Client {
                 connect: caller(locator.address().as_str().to_owned()),
+                strategy: ConnectStrategy::All,
             };
             zenoh::open(network(layout).to_configuration().unwrap())
         };
@@ -402,6 +397,7 @@ async fn refused_queries_complete_while_accepted_queries_remain_retained() {
                     },
                     NetworkLayout::Client {
                         connect: connection,
+                        strategy: ConnectStrategy::All,
                     },
                 )
             } else {
