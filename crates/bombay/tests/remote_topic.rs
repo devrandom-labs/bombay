@@ -576,6 +576,12 @@ async fn actor_retirement_automatically_tears_down_publisher_and_subscriber() {
         .await
         .expect("sibling actor stays live");
     assert_eq!(pub_ping, 0);
+    // The ask's Err does not happen-before the publisher observing the owner's
+    // Termination, so await that observation before the refused publish.
+    let pub_end = within(publisher.wait_for_subscribers(Duration::from_secs(10)))
+        .await
+        .expect_err("publisher must observe owner retirement");
+    assert!(matches!(pub_end, TopicMatchError::OwnerRetired));
     let pub_err = within(publisher.publish(&OrderEvent {
         id: 1,
         label: String::from("after-actor-retirement"),
