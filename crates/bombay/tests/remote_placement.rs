@@ -32,9 +32,9 @@ use bombay::prelude::*;
 use bombay::remote::{
     AuthorizationRefusal, ConfiguredIdentity, ControllerAuthorityFallback, ExpectedEpoch, Exposed,
     InboundOutboxDelivery, MeshStartupError, Meshed, Network, OutboxDeliveryOutcome,
-    OutboxResponder, PlacedMeshConfig, PlacedMeshControl, PlacedMeshIdentity,
-    PlacedProtocolBinding, RemoteRefusal, RemoteUncertainty, ResponderGrantRefusal,
-    StartupPlacementMode, TopicRecv, TopicSubscriberMatch,
+    OutboxResponder, PlacedMeshConfig, PlacedMeshControl, PlacedMeshControlError,
+    PlacedMeshIdentity, PlacedProtocolBinding, PlacedSessionEnd, RemoteRefusal, RemoteUncertainty,
+    ResponderGrantRefusal, StartupPlacementMode, TopicRecv, TopicSubscriberMatch,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{RunningApp, StartupError};
@@ -345,6 +345,24 @@ async fn observed_ownership(authority: &InMemoryPlacementAuthority) -> Ownership
         .expect("an authority row")
 }
 
+/// An ended session refuses `acquire_local_grant` with `end` and leaves `authority` at `ownership`.
+async fn assert_acquire_fenced(
+    control: &Control,
+    authority: &InMemoryPlacementAuthority,
+    end: PlacedSessionEnd,
+    ownership: Ownership,
+    label: &str,
+) {
+    let outcome = control
+        .acquire_local_grant(&protocol(), GrantAcquisitionMode::Acquire)
+        .await;
+    assert!(
+        matches!(&outcome, Err(PlacedMeshControlError::SessionEnded(ended)) if *ended == end),
+        "{label}: expected SessionEnded({end:?}), got {outcome:?}"
+    );
+    assert_eq!(observed_ownership(authority).await, ownership, "{label}");
+}
+
 fn assert_never_answered<T: Debug, E: Error>(outcome: &Result<T, RemoteCallError<E>>, label: &str) {
     assert!(
         matches!(
@@ -380,12 +398,14 @@ async fn require_live_grant_refuses_startup_and_acquire_on_start_binds_the_real_
         let (router, address) = start_router().await;
         let authority = open_authority();
 
+        let refused_identity = placed(
+            simulated(NODE_A, client_network(&Certificate::Recipient, &address)),
+            &authority,
+            StartupPlacementMode::RequireLiveGrant,
+        );
+        let refused_control = refused_identity.control();
         let refused = App::new()
-            .test_identity(placed(
-                simulated(NODE_A, client_network(&Certificate::Recipient, &address)),
-                &authority,
-                StartupPlacementMode::RequireLiveGrant,
-            ))
+            .test_identity(refused_identity)
             .actor(Counter::default().expose())
             .start()
             .await;
@@ -401,6 +421,15 @@ async fn require_live_grant_refuses_startup_and_acquire_on_start_binds_the_real_
         );
         assert_eq!(started.actors().len(), 1);
         assert_eq!(observed_ownership(&authority).await, Ownership::Unassigned);
+        // The refused publish abandons the session before startup closes it; the first end wins.
+        assert_acquire_fenced(
+            &refused_control,
+            &authority,
+            PlacedSessionEnd::Abandoned,
+            Ownership::Unassigned,
+            "refused start",
+        )
+        .await;
 
         let (host, control) = start_placed_host(
             NODE_A,
@@ -435,7 +464,53 @@ async fn require_live_grant_refuses_startup_and_acquire_on_start_binds_the_real_
         assert_eq!(executed(&host).await, 1);
 
         caller.shutdown().await.expect("the caller retires");
+        // A remote reference outlives shutdown and keeps host A's identity alive, so only the
+        // close path can fence it.
+        let outliving_a = host.remote::<Counter>(aid(NODE_B));
         host.shutdown().await.expect("host A retires");
+        assert_eq!(
+            control
+                .release_local_grant(&counter_scope())
+                .await
+                .expect("a closed session hands off its grant"),
+            epoch(1)
+        );
+        assert_eq!(
+            observed_ownership(&authority).await,
+            Ownership::Vacant(epoch(1))
+        );
+        assert_acquire_fenced(
+            &control,
+            &authority,
+            PlacedSessionEnd::Closed,
+            Ownership::Vacant(epoch(1)),
+            "shutdown",
+        )
+        .await;
+        drop(outliving_a);
+
+        // An app dropped without `shutdown` is fenced at once, while a remote reference still
+        // holds its mesh and identity.
+        let (dropped, dropped_control) = start_placed_host(
+            NODE_B,
+            &address,
+            &authority,
+            StartupPlacementMode::Standby,
+            Counter::default(),
+        )
+        .await;
+        let outliving_b = dropped.remote::<Counter>(aid(NODE_A));
+        drop(dropped);
+        assert_acquire_fenced(
+            &dropped_control,
+            &authority,
+            PlacedSessionEnd::Closed,
+            Ownership::Vacant(epoch(1)),
+            "dropped app",
+        )
+        .await;
+        drop(outliving_b);
+
         router.shutdown().await.expect("the router retires");
     })
     .await
