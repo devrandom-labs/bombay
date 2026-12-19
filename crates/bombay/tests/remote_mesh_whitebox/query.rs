@@ -36,8 +36,8 @@ use super::super::{
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::{
     BOUND, CALLER, Double, GATEWAY, Meshes, NODE, OTHER, PROTOCOL, await_route_ready,
-    bound_locator, connecting_to, counter_permission, deployment, listening, open, protocol,
-    publish_counter_discovery, publish_protocols_discovery,
+    await_route_withdrawn, bound_locator, connecting_to, counter_permission, deployment, listening,
+    open, protocol, publish_counter_discovery, publish_protocols_discovery,
 };
 use crate::domain::wire::query::{
     CommittedFraming, DuplicateResponderPolicy, ExpectedEpoch, OperationMutability,
@@ -1559,6 +1559,7 @@ async fn assert_admit_revocation_and_mid_call_transition(
     );
 
     vexp_c.withdraw().await.unwrap();
+    await_route_withdrawn(vcaller.session.native(), counter_route).await;
     let (mid_tx, mut mid_rx) = mpsc::channel(2);
     let mid_release = Arc::new(Notify::new());
     let mid_committed = Arc::new(AtomicU64::new(0));
