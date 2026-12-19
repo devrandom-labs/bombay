@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.18.1...bombay-rs-v0.18.2) - 2026-12-19
+
+### Other
+
+- *(remote)* await owner retirement before the refused publish in the retirement witness (#982 Step 1) ([#983](https://github.com/devrandom-labs/bombay/pull/983))
+
 ## [0.18.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.18.0...bombay-rs-v0.18.1) - 2026-12-18
 
 ### Added
