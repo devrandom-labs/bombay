@@ -11,10 +11,13 @@ use crate::domain::durable::CatchUpPolicy;
 use crate::remote::{RemoteCallError, RemoteRefusal, ResponderGrantRefusal};
 
 use super::fault::{
-    AclDirection, DistinctPair, Fault, FaultPlan, Peer, PlacedFault, RouterPolicy, SubstrateKind,
-    active_peers, fault_peers_active, for_live, required_faults,
+    AclBlock, AclDirection, DistinctPair, Fault, FaultPlan, LinkStateModel, Peer, PlacedFault,
+    RouterPolicy, SubstrateKind, active_peers, fault_peers_active, for_live, required_faults,
 };
-use super::{CampaignCase, CampaignSeed, OsIsolation, PeerGeneration, Substrate};
+use super::{
+    CampaignCase, CampaignSeed, LiveIdentity, LiveStep, OsIsolation, PeerGeneration, RouteWarmth,
+    Substrate,
+};
 
 /// Canonical C-06 schedule parameters for missed-wake catch-up verification.
 pub(super) const C06_FIRST_DUE_MS: u64 = 1_000;
@@ -157,6 +160,9 @@ pub(super) enum HostRefusal {
     Saturated,
     Quarantined,
     Unverified,
+    /// The verifier answered `Stale` or `Unavailable`: the request is refused without any
+    /// proof that it was forged.
+    VerificationInconclusive,
     DuplicateNodeKey,
 }
 
@@ -758,23 +764,6 @@ fn check_sim_evidence(
     }
 }
 
-fn count_acl_directions(policy: &RouterPolicy) -> Option<(usize, usize)> {
-    let RouterPolicy::Restricted(acl) = policy else {
-        return None;
-    };
-    let ingress = acl
-        .rules()
-        .iter()
-        .filter(|rule| rule.direction == AclDirection::DenyIngress)
-        .count();
-    let egress = acl
-        .rules()
-        .iter()
-        .filter(|rule| rule.direction == AclDirection::DenyEgress)
-        .count();
-    Some((ingress, egress))
-}
-
 fn check_live_router_evidence(
     seed: CampaignSeed,
     expected_orchestrator_pid: u32,
@@ -782,7 +771,6 @@ fn check_live_router_evidence(
     seen_router_pids: &mut BTreeSet<u32>,
     planned: Fault,
     router_pid: u32,
-    policy: &RouterPolicy,
 ) -> Result<(), LawViolation> {
     let law = CampaignLaw::FaultsExercised;
     if router_pid == 0 || router_pid == expected_orchestrator_pid {
@@ -806,38 +794,7 @@ fn check_live_router_evidence(
             format!("router PID {router_pid} was reused across respawn for {planned:?}"),
         ));
     }
-
-    match planned {
-        Fault::Cut(_) => match count_acl_directions(policy) {
-            Some((ingress, egress)) if ingress >= 1 && egress >= 1 => Ok(()),
-            _ => Err(violate(
-                seed,
-                law,
-                format!(
-                    "directed Cut requires Restricted ACL with ingress and egress rules, got {policy:?}"
-                ),
-            )),
-        },
-        Fault::Partition(_) if active_peers(seed.case).len() > 2 => {
-            match count_acl_directions(policy) {
-                Some((ingress, egress)) if ingress >= 2 && egress >= 2 => Ok(()),
-                _ => Err(violate(
-                    seed,
-                    law,
-                    format!(
-                        "pairwise Partition on {:?} requires Restricted ACL with >=2 ingress and >=2 egress rules, got {policy:?}",
-                        seed.case
-                    ),
-                )),
-            }
-        }
-        Fault::HealAll if *policy != RouterPolicy::Open => Err(violate(
-            seed,
-            law,
-            format!("HealAll requires RouterPolicy::Open, got {policy:?}"),
-        )),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 fn check_live_peer_restart(
@@ -875,7 +832,7 @@ fn check_live_evidence(
     match (planned, evidence) {
         (
             Fault::Partition(_) | Fault::Cut(_) | Fault::Heal(_) | Fault::HealAll,
-            FaultEvidence::RouterRespawned { router_pid, policy },
+            FaultEvidence::RouterRespawned { router_pid, .. },
         ) => check_live_router_evidence(
             seed,
             expected_orchestrator_pid,
@@ -883,7 +840,6 @@ fn check_live_evidence(
             seen_router_pids,
             planned,
             *router_pid,
-            policy,
         ),
         (Fault::Restart(peer), FaultEvidence::PeerRestarted(generation)) => {
             check_live_peer_restart(seed, expected_orchestrator_pid, iso, peer, *generation)
@@ -978,6 +934,434 @@ fn expected_fault_sequence(
     }
 }
 
+/// Router ACL block resolved to peers: `subject`'s sessions are denied `direction` traffic
+/// on `target`'s keys.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct AclEdge {
+    direction: AclDirection,
+    subject: Peer,
+    target: Peer,
+}
+
+/// Which half of a `Caller -> target` exchange the replayed cut set drops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CallReach {
+    Open,
+    /// `Caller -> target` is cut: the request never reaches the target.
+    Request,
+    /// Only `target -> Caller` is cut: the target may apply, but the reply never arrives.
+    Reply,
+}
+
+/// Peer resolution for router ACL zids and AIDs, built from [`OsIsolation::identities`] and
+/// advanced to each peer's current generation as restart evidence replays.
+struct LiveIdentityTable<'iso> {
+    generations: BTreeMap<Peer, BTreeMap<u8, &'iso LiveIdentity>>,
+    peer_by_aid: BTreeMap<&'iso str, Peer>,
+    peer_by_zid: BTreeMap<&'iso str, Peer>,
+    current: BTreeMap<Peer, u8>,
+}
+
+impl<'iso> LiveIdentityTable<'iso> {
+    fn build(seed: CampaignSeed, iso: &'iso OsIsolation) -> Result<Self, LawViolation> {
+        let law = CampaignLaw::FaultsExercised;
+        let mut table = Self {
+            generations: BTreeMap::new(),
+            peer_by_aid: BTreeMap::new(),
+            peer_by_zid: BTreeMap::new(),
+            current: BTreeMap::new(),
+        };
+        for identity in &iso.identities {
+            if identity.zids.is_empty() {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!("{identity:?} reported no ZenohIds"),
+                ));
+            }
+            for zid in &identity.zids {
+                if table.peer_by_zid.insert(zid, identity.peer).is_some() {
+                    return Err(violate(
+                        seed,
+                        law,
+                        format!("ZenohId {zid} is reported by more than one peer generation"),
+                    ));
+                }
+            }
+            let aid_owner = *table
+                .peer_by_aid
+                .entry(&identity.node_aid)
+                .or_insert(identity.peer);
+            let peer_aid = table
+                .generations
+                .get(&identity.peer)
+                .and_then(|generations| generations.values().next())
+                .map(|first| first.node_aid.as_str());
+            if aid_owner != identity.peer || peer_aid.is_some_and(|aid| aid != identity.node_aid) {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "node AID {} does not name exactly one peer",
+                        identity.node_aid
+                    ),
+                ));
+            }
+            if table
+                .generations
+                .entry(identity.peer)
+                .or_default()
+                .insert(identity.generation, identity)
+                .is_some()
+            {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "{:?} generation {} has two identities",
+                        identity.peer, identity.generation
+                    ),
+                ));
+            }
+        }
+        let mut recorded: BTreeMap<Peer, BTreeSet<u8>> = BTreeMap::new();
+        for entry in &iso.generations {
+            recorded
+                .entry(entry.peer)
+                .or_default()
+                .insert(entry.generation);
+        }
+        let identified: BTreeMap<Peer, BTreeSet<u8>> = table
+            .generations
+            .iter()
+            .map(|(&peer, generations)| (peer, generations.keys().copied().collect()))
+            .collect();
+        if recorded != identified {
+            return Err(violate(
+                seed,
+                law,
+                format!("identities cover {identified:?} but OsIsolation records {recorded:?}"),
+            ));
+        }
+        table.current = table
+            .generations
+            .iter()
+            .filter_map(|(&peer, generations)| {
+                generations.keys().next().map(|&first| (peer, first))
+            })
+            .collect();
+        Ok(table)
+    }
+
+    fn restart(&mut self, entry: PeerGeneration) {
+        self.current.insert(entry.peer, entry.generation);
+    }
+
+    fn current_identity(&self, peer: Peer) -> Option<&'iso LiveIdentity> {
+        let generation = self.current.get(&peer)?;
+        self.generations.get(&peer)?.get(generation).copied()
+    }
+
+    fn resolve(&self, seed: CampaignSeed, block: &AclBlock) -> Result<AclEdge, LawViolation> {
+        let law = CampaignLaw::FaultsExercised;
+        let target = self
+            .peer_by_aid
+            .get(block.target_node_aid.as_str())
+            .copied()
+            .ok_or_else(|| {
+                violate(
+                    seed,
+                    law,
+                    format!(
+                        "ACL target AID {} names no live peer",
+                        block.target_node_aid
+                    ),
+                )
+            })?;
+        let subject = block
+            .subject_zids
+            .first()
+            .and_then(|zid| self.peer_by_zid.get(zid.as_str()).copied())
+            .ok_or_else(|| {
+                violate(
+                    seed,
+                    law,
+                    format!("ACL subjects {:?} name no live peer", block.subject_zids),
+                )
+            })?;
+        let named: BTreeSet<&str> = block.subject_zids.iter().map(String::as_str).collect();
+        let current: Option<BTreeSet<&str>> = self
+            .current_identity(subject)
+            .map(|identity| identity.zids.iter().map(String::as_str).collect());
+        if current.as_ref() != Some(&named) {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "ACL subjects {named:?} are not exactly {subject:?}'s current ZenohIds {current:?}"
+                ),
+            ));
+        }
+        Ok(AclEdge {
+            direction: block.direction,
+            subject,
+            target,
+        })
+    }
+}
+
+/// Per cut link `from -> to`, the router denies `from`'s queries and puts on `to`'s keys
+/// (ingress) and denies delivering replies and puts on `from`'s keys to `to` (egress).
+fn expected_acl_edges(model: &LinkStateModel) -> BTreeSet<AclEdge> {
+    model
+        .partitioned_links()
+        .flat_map(|link| {
+            [
+                AclEdge {
+                    direction: AclDirection::DenyIngress,
+                    subject: link.from(),
+                    target: link.to(),
+                },
+                AclEdge {
+                    direction: AclDirection::DenyEgress,
+                    subject: link.to(),
+                    target: link.from(),
+                },
+            ]
+        })
+        .collect()
+}
+
+fn check_router_policy(
+    seed: CampaignSeed,
+    table: &LiveIdentityTable<'_>,
+    model: &LinkStateModel,
+    planned: PlacedFault,
+    policy: &RouterPolicy,
+) -> Result<(), LawViolation> {
+    let law = CampaignLaw::FaultsExercised;
+    let expected = expected_acl_edges(model);
+    let actual = match policy {
+        RouterPolicy::Open => BTreeSet::new(),
+        RouterPolicy::Restricted(acl) => {
+            let edges = acl
+                .rules()
+                .iter()
+                .map(|block| table.resolve(seed, block))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if edges.len() != acl.rules().len() || edges.is_empty() {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!("router ACL after {planned:?} repeats a block: {acl:?}"),
+                ));
+            }
+            edges
+        }
+    };
+    if actual != expected {
+        return Err(violate(
+            seed,
+            law,
+            format!(
+                "router policy after {planned:?} enforces {actual:?}, but the replayed plan cuts {expected:?}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Caller and target evidence of every attempt, keyed by [`CallId`].
+struct ScheduledCallEvidence {
+    attempts: BTreeMap<CallId, Attempt>,
+    applied: BTreeSet<CallId>,
+    target_refused: BTreeSet<CallId>,
+}
+
+impl ScheduledCallEvidence {
+    fn collect(transcript: &CampaignTranscript) -> Result<Self, LawViolation> {
+        Ok(Self {
+            attempts: build_attempt_map(transcript)?,
+            applied: applied_call_ids(transcript),
+            target_refused: transcript
+                .refusals
+                .iter()
+                .map(|refusal| refusal.call)
+                .collect(),
+        })
+    }
+
+    /// The cut `call` ran under, rejecting a call that crossed it: nothing completes across
+    /// a cut, and a request across a `Caller -> target` cut is neither applied nor refused.
+    fn reach(
+        &self,
+        seed: CampaignSeed,
+        model: &LinkStateModel,
+        call: CallId,
+    ) -> Result<CallReach, LawViolation> {
+        let law = CampaignLaw::FaultsExercised;
+        let attempt = self.attempts.get(&call).ok_or_else(|| {
+            violate(
+                seed,
+                law,
+                format!("schedule names {call:?}, which no attempt records"),
+            )
+        })?;
+        let reach = if model.is_cut(Peer::Caller, attempt.target) {
+            CallReach::Request
+        } else if model.is_cut(attempt.target, Peer::Caller) {
+            CallReach::Reply
+        } else {
+            CallReach::Open
+        };
+        let completed = matches!(attempt.outcome, CallerOutcome::Completed(_));
+        let reached_target = self.applied.contains(&call) || self.target_refused.contains(&call);
+        let crossed = match reach {
+            CallReach::Open => false,
+            CallReach::Request => completed || reached_target,
+            CallReach::Reply => completed,
+        };
+        if crossed {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "{call:?} to {:?} crossed an active router cut ({reach:?}): {:?}",
+                    attempt.target, attempt.outcome
+                ),
+            ));
+        }
+        Ok(reach)
+    }
+}
+
+/// Replay [`OsIsolation::schedule`] through the plan's link model: after every router fault
+/// the respawned policy enforces exactly the replayed cut set, no call completes across a
+/// cut, no request sent across a `Caller -> target` cut reaches the target, and at least one
+/// call ran under a cut whenever the plan cut a link. Live calls originate at `Caller`.
+fn check_live_cut_isolation(
+    transcript: &CampaignTranscript,
+    iso: &OsIsolation,
+) -> Result<(), LawViolation> {
+    let seed = transcript.seed;
+    let law = CampaignLaw::FaultsExercised;
+    let mut table = LiveIdentityTable::build(seed, iso)?;
+    let calls = ScheduledCallEvidence::collect(transcript)?;
+    let mut model = LinkStateModel::connected(active_peers(seed.case));
+    let mut exercised = transcript.exercised_plan.iter();
+    let mut scheduled = BTreeSet::new();
+    let mut link_faults = 0_usize;
+    let mut calls_under_cut = 0_usize;
+    for step in &iso.schedule {
+        match *step {
+            LiveStep::Fault(placed) => {
+                let Some(fault) = exercised.next().filter(|fault| fault.planned == placed) else {
+                    return Err(violate(
+                        seed,
+                        law,
+                        format!("schedule fault {placed:?} is not the next exercised fault"),
+                    ));
+                };
+                model.apply(placed.fault);
+                if cuts_a_caller_link(placed.fault) {
+                    link_faults = link_faults
+                        .checked_add(1)
+                        .ok_or_else(|| violate(seed, law, "link fault count overflowed usize"))?;
+                }
+                match &fault.evidence {
+                    FaultEvidence::RouterRespawned { policy, .. } => {
+                        check_router_policy(seed, &table, &model, placed, policy)?;
+                    }
+                    FaultEvidence::PeerRestarted(entry) => table.restart(*entry),
+                    FaultEvidence::PairRestarted(pair) => {
+                        for entry in pair {
+                            table.restart(*entry);
+                        }
+                    }
+                    FaultEvidence::SimLinkToggled { .. }
+                    | FaultEvidence::SimPacketFault { .. }
+                    | FaultEvidence::SimCrashed { .. } => {}
+                }
+            }
+            LiveStep::WarmRoute(_) => {}
+            LiveStep::Call(call) => {
+                if !scheduled.insert(call) {
+                    return Err(violate(seed, law, format!("schedule names {call:?} twice")));
+                }
+                if calls.reach(seed, &model, call)? != CallReach::Open {
+                    calls_under_cut = calls_under_cut
+                        .checked_add(1)
+                        .ok_or_else(|| violate(seed, law, "cut call count overflowed usize"))?;
+                }
+            }
+        }
+    }
+    if let Some(missing) = exercised.next() {
+        return Err(violate(
+            seed,
+            law,
+            format!("schedule omits exercised fault {:?}", missing.planned),
+        ));
+    }
+    if let Some(missing) = calls.attempts.keys().find(|call| !scheduled.contains(call)) {
+        return Err(violate(seed, law, format!("schedule omits {missing:?}")));
+    }
+    if link_faults > 0 && calls_under_cut == 0 {
+        return Err(violate(
+            seed,
+            law,
+            format!("{link_faults} link faults ran, but no call was issued under a router cut"),
+        ));
+    }
+    Ok(())
+}
+
+/// Live calls originate at `Caller`, so only a cut touching `Caller` can sit under a call.
+fn cuts_a_caller_link(fault: Fault) -> bool {
+    match fault {
+        Fault::Partition(pair) => pair.left() == Peer::Caller || pair.right() == Peer::Caller,
+        Fault::Cut(link) => link.from() == Peer::Caller || link.to() == Peer::Caller,
+        Fault::Heal(_)
+        | Fault::HealAll
+        | Fault::Restart(_)
+        | Fault::SimultaneousRestart(_)
+        | Fault::DelayNext { .. }
+        | Fault::DuplicateNext
+        | Fault::LoseNextReceipt(_) => false,
+    }
+}
+
+/// On separate OS binaries the caller warms its route after `HealAll`; at least one warm-up
+/// is scheduled and none stayed cold.
+fn check_live_route_rewarmed(seed: CampaignSeed, iso: &OsIsolation) -> Result<(), LawViolation> {
+    let law = CampaignLaw::RecoversAfterHeal;
+    if let Some(outcome) = iso.schedule.iter().find_map(|step| {
+        if let LiveStep::WarmRoute(RouteWarmth::Cold(outcome)) = step {
+            Some(*outcome)
+        } else {
+            None
+        }
+    }) {
+        return Err(violate(
+            seed,
+            law,
+            format!("caller route stayed cold after HealAll: warm-up read settled {outcome:?}"),
+        ));
+    }
+    if !iso
+        .schedule
+        .iter()
+        .any(|step| matches!(step, LiveStep::WarmRoute(_)))
+    {
+        return Err(violate(
+            seed,
+            law,
+            "live schedule records no post-heal route warm-up",
+        ));
+    }
+    Ok(())
+}
+
 fn check_faults_exercised(
     plan: &FaultPlan,
     expected: ExpectedSubstrate,
@@ -1047,6 +1431,9 @@ fn check_faults_exercised(
         }
         record_restart_generations(seed, &exercised.evidence, &mut last_restart_gen)?;
         exercised_kinds.insert(exercised.planned.fault.kind());
+    }
+    if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
+        check_live_cut_isolation(transcript, iso)?;
     }
 
     let required = required_faults(seed.case, kind);
@@ -1846,6 +2233,9 @@ pub(super) fn judge(
                 check_wake_follows_policy(&expectation, transcript)?;
             }
             CampaignLaw::RecoversAfterHeal => {
+                if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
+                    check_live_route_rewarmed(transcript.seed, iso)?;
+                }
                 check_recovers_after_heal(&attempt_map, transcript)?;
             }
         }
@@ -2146,56 +2536,129 @@ mod tests {
         }
     }
 
+    fn fixture_zid(peer: Peer, generation: u8) -> String {
+        format!("zid-{peer:?}-{generation}")
+    }
+
+    fn fixture_aid(peer: Peer) -> String {
+        format!("E{peer:?}")
+    }
+
+    fn fixture_identities(generations: &[PeerGeneration]) -> Vec<LiveIdentity> {
+        generations
+            .iter()
+            .map(|entry| LiveIdentity {
+                peer: entry.peer,
+                generation: entry.generation,
+                node_aid: fixture_aid(entry.peer),
+                zids: vec![fixture_zid(entry.peer, entry.generation)],
+            })
+            .collect()
+    }
+
+    /// The router policy a correct live runner renders for `cuts`, using fixture identities.
+    fn fixture_policy(cuts: &[DirectedLink], current: &BTreeMap<Peer, u8>) -> RouterPolicy {
+        let generation = |peer: Peer| current.get(&peer).copied().unwrap_or(1);
+        let blocks: Vec<AclBlock> = cuts
+            .iter()
+            .flat_map(|link| {
+                [
+                    AclBlock {
+                        subject_zids: vec![fixture_zid(link.from(), generation(link.from()))],
+                        target_node_aid: fixture_aid(link.to()),
+                        direction: AclDirection::DenyIngress,
+                    },
+                    AclBlock {
+                        subject_zids: vec![fixture_zid(link.to(), generation(link.to()))],
+                        target_node_aid: fixture_aid(link.from()),
+                        direction: AclDirection::DenyEgress,
+                    },
+                ]
+            })
+            .collect();
+        if blocks.is_empty() {
+            RouterPolicy::Open
+        } else {
+            RouterPolicy::Restricted(RestrictedAcl::new(blocks).expect("valid acl"))
+        }
+    }
+
     fn live_c10_evidence(
         faults: &[PlacedFault],
         restarted_host: PeerGeneration,
     ) -> Vec<ExercisedFault> {
-        let acl = RestrictedAcl::new(vec![
-            AclBlock {
-                subject_zids: vec![String::from("zid-host")],
-                target_node_aid: String::from("ECaller"),
-                direction: AclDirection::DenyIngress,
-            },
-            AclBlock {
-                subject_zids: vec![String::from("zid-caller")],
-                target_node_aid: String::from("EHost"),
-                direction: AclDirection::DenyEgress,
-            },
-        ])
-        .expect("valid acl");
         let mut next_router_pid = 43_100_u32;
+        let mut cuts: BTreeSet<DirectedLink> = BTreeSet::new();
+        let mut current: BTreeMap<Peer, u8> = BTreeMap::new();
         faults
             .iter()
             .copied()
             .map(|planned| {
-                let evidence = match planned.fault {
-                    Fault::Partition(_) | Fault::Heal(_) | Fault::HealAll => {
-                        let router_pid = next_router_pid;
-                        next_router_pid += 1;
-                        FaultEvidence::RouterRespawned {
-                            router_pid,
-                            policy: RouterPolicy::Open,
+                match planned.fault {
+                    Fault::Partition(pair) => {
+                        cuts.extend(both_links(pair));
+                    }
+                    Fault::Cut(link) => {
+                        cuts.insert(link);
+                    }
+                    Fault::Heal(pair) => {
+                        for link in both_links(pair) {
+                            cuts.remove(&link);
                         }
                     }
-                    Fault::Cut(_) => {
-                        let router_pid = next_router_pid;
-                        next_router_pid += 1;
-                        FaultEvidence::RouterRespawned {
-                            router_pid,
-                            policy: RouterPolicy::Restricted(acl.clone()),
-                        }
+                    Fault::HealAll => cuts.clear(),
+                    Fault::Restart(_) => {
+                        current.insert(restarted_host.peer, restarted_host.generation);
                     }
-                    Fault::Restart(_) => FaultEvidence::PeerRestarted(restarted_host),
                     Fault::SimultaneousRestart(_)
                     | Fault::DelayNext { .. }
                     | Fault::DuplicateNext
                     | Fault::LoseNextReceipt(_) => {
                         panic!("unexpected fault in live C-10 fixture")
                     }
+                }
+                let evidence = if let Fault::Restart(_) = planned.fault {
+                    FaultEvidence::PeerRestarted(restarted_host)
+                } else {
+                    let router_pid = next_router_pid;
+                    next_router_pid += 1;
+                    let cut_links: Vec<DirectedLink> = cuts.iter().copied().collect();
+                    FaultEvidence::RouterRespawned {
+                        router_pid,
+                        policy: fixture_policy(&cut_links, &current),
+                    }
                 };
                 ExercisedFault { planned, evidence }
             })
             .collect()
+    }
+
+    fn both_links(pair: DistinctPair) -> [DirectedLink; 2] {
+        [
+            DirectedLink::new(pair.left(), pair.right()).expect("distinct"),
+            DirectedLink::new(pair.right(), pair.left()).expect("distinct"),
+        ]
+    }
+
+    /// Live faults in plan order with `CallId(2)` issued under the first fault's cut and
+    /// every other call after `HealAll`.
+    fn c10_live_schedule(faults: &[PlacedFault]) -> Vec<LiveStep> {
+        let mut schedule: Vec<LiveStep> = faults.iter().copied().map(LiveStep::Fault).collect();
+        schedule.insert(1, LiveStep::Call(CallId(2)));
+        schedule.extend([
+            LiveStep::WarmRoute(RouteWarmth::Warm),
+            LiveStep::Call(CallId(1)),
+            LiveStep::WarmRoute(RouteWarmth::Warm),
+            LiveStep::Call(CallId(3)),
+        ]);
+        schedule
+    }
+
+    fn live_iso_mut(transcript: &mut CampaignTranscript) -> &mut OsIsolation {
+        let Substrate::SeparateOsBinaries(iso) = &mut transcript.substrate else {
+            panic!("expected live substrate");
+        };
+        iso
     }
 
     fn valid_c10_live_transcript(plan: &FaultPlan) -> CampaignTranscript {
@@ -2225,6 +2688,8 @@ mod tests {
             },
             substrate: Substrate::SeparateOsBinaries(OsIsolation {
                 orchestrator_pid: ORCHESTRATOR_PID,
+                identities: fixture_identities(&gens),
+                schedule: c10_live_schedule(&live.faults),
                 generations: gens,
             }),
             attempts: vec![
@@ -2616,6 +3081,234 @@ mod tests {
         assert_eq!(err3.law, CampaignLaw::FaultsExercised);
     }
 
+    /// The C-01 SIM baseline re-dressed as a 4-peer live transcript with exact router policies.
+    fn live_c01_transcript(plan: &FaultPlan) -> CampaignTranscript {
+        let mut live_c01 = valid_c01_sim_transcript(plan);
+        let projected_plan = for_live(plan);
+        let gens = vec![
+            PeerGeneration {
+                peer: Peer::Caller,
+                generation: 1,
+                pid: 44_001,
+            },
+            PeerGeneration {
+                peer: Peer::Host,
+                generation: 1,
+                pid: 44_002,
+            },
+            PeerGeneration {
+                peer: Peer::Standby,
+                generation: 1,
+                pid: 44_003,
+            },
+            PeerGeneration {
+                peer: Peer::Authority,
+                generation: 1,
+                pid: 44_004,
+            },
+            PeerGeneration {
+                peer: Peer::Host,
+                generation: 2,
+                pid: 44_005,
+            },
+        ];
+        let restarted_host = gens[4];
+        let mut c01_schedule: Vec<LiveStep> = projected_plan
+            .faults
+            .iter()
+            .copied()
+            .map(LiveStep::Fault)
+            .collect();
+        c01_schedule.push(LiveStep::WarmRoute(RouteWarmth::Warm));
+        c01_schedule.extend(all_attempts(&live_c01).map(|attempt| LiveStep::Call(attempt.call)));
+        live_c01.substrate = Substrate::SeparateOsBinaries(OsIsolation {
+            orchestrator_pid: ORCHESTRATOR_PID,
+            identities: fixture_identities(&gens),
+            schedule: c01_schedule,
+            generations: gens,
+        });
+        live_c01.sim_only_skipped = projected_plan.sim_only;
+        live_c01.exercised_plan = live_c10_evidence(&projected_plan.faults, restarted_host);
+        live_c01
+    }
+
+    /// Live C-10 plan whose first fault is a lone `Caller -> Host` cut followed by a heal.
+    fn directed_cut_c10_plan() -> FaultPlan {
+        let ch = DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct");
+        let caller_to_host = DirectedLink::new(Peer::Caller, Peer::Host).expect("distinct");
+        FaultPlan::new(vec![
+            PlacedFault {
+                at: SkeletonStep(0),
+                fault: Fault::Cut(caller_to_host),
+            },
+            PlacedFault {
+                at: SkeletonStep(1),
+                fault: Fault::Heal(ch),
+            },
+            PlacedFault {
+                at: SkeletonStep(2),
+                fault: Fault::Partition(ch),
+            },
+            PlacedFault {
+                at: SkeletonStep(3),
+                fault: Fault::Restart(Peer::Host),
+            },
+            PlacedFault {
+                at: HEAL_ALL_STEP,
+                fault: Fault::HealAll,
+            },
+        ])
+        .expect("valid C-10 plan")
+    }
+
+    fn set_router_policy(transcript: &mut CampaignTranscript, index: usize, policy: RouterPolicy) {
+        let FaultEvidence::RouterRespawned {
+            policy: recorded, ..
+        } = &mut transcript.exercised_plan[index].evidence
+        else {
+            panic!("fault {index} is router evidence");
+        };
+        *recorded = policy;
+    }
+
+    #[test]
+    fn live_judge_rejects_router_policy_that_misses_the_replayed_cut_set() {
+        let minimal = minimal_c10_plan();
+        let directed = directed_cut_c10_plan();
+        assert_eq!(
+            judge(
+                &directed,
+                EXPECTED_LIVE,
+                &valid_c10_live_transcript(&directed)
+            ),
+            Ok(())
+        );
+        let first_generation = BTreeMap::from([(Peer::Caller, 1), (Peer::Host, 1)]);
+
+        let mut partition_open = valid_c10_live_transcript(&minimal);
+        set_router_policy(&mut partition_open, 0, RouterPolicy::Open);
+        assert_eq!(
+            judge(&minimal, EXPECTED_LIVE, &partition_open)
+                .expect_err("must reject a C-10 Partition evidenced by an Open router")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        let mut reversed_cut = valid_c10_live_transcript(&directed);
+        let host_to_caller = DirectedLink::new(Peer::Host, Peer::Caller).expect("distinct");
+        set_router_policy(
+            &mut reversed_cut,
+            0,
+            fixture_policy(&[host_to_caller], &first_generation),
+        );
+        assert_eq!(
+            judge(&directed, EXPECTED_LIVE, &reversed_cut)
+                .expect_err("must reject Cut(Caller -> Host) rendered as Host -> Caller")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        let mut heal_keeps_cut = valid_c10_live_transcript(&directed);
+        let caller_to_host = DirectedLink::new(Peer::Caller, Peer::Host).expect("distinct");
+        set_router_policy(
+            &mut heal_keeps_cut,
+            1,
+            fixture_policy(&[caller_to_host], &first_generation),
+        );
+        assert_eq!(
+            judge(&directed, EXPECTED_LIVE, &heal_keeps_cut)
+                .expect_err("must reject a Heal whose router still enforces the cut")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+    }
+
+    #[test]
+    fn live_judge_rejects_a_cold_or_missing_route_warm_up_after_heal() {
+        let plan = minimal_c10_plan();
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &valid_c10_live_transcript(&plan)),
+            Ok(())
+        );
+
+        let mut cold = valid_c10_live_transcript(&plan);
+        let warmup = live_iso_mut(&mut cold)
+            .schedule
+            .iter_mut()
+            .find(|step| matches!(step, LiveStep::WarmRoute(_)))
+            .expect("fixture warms the route after HealAll");
+        *warmup = LiveStep::WarmRoute(RouteWarmth::Cold(CallerOutcome::Uncertain));
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &cold)
+                .expect_err("must reject a route that stayed cold after HealAll")
+                .law,
+            CampaignLaw::RecoversAfterHeal
+        );
+
+        let mut unwarmed = valid_c10_live_transcript(&plan);
+        live_iso_mut(&mut unwarmed)
+            .schedule
+            .retain(|step| !matches!(step, LiveStep::WarmRoute(_)));
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &unwarmed)
+                .expect_err("must reject a live schedule without a post-heal warm-up")
+                .law,
+            CampaignLaw::RecoversAfterHeal
+        );
+    }
+
+    #[test]
+    fn live_judge_rejects_cut_schedules_without_isolation_evidence() {
+        let plan = minimal_c10_plan();
+        let live = for_live(&plan);
+
+        let mut no_cut_calls = valid_c10_live_transcript(&plan);
+        let mut after_heal: Vec<LiveStep> =
+            live.faults.iter().copied().map(LiveStep::Fault).collect();
+        after_heal.extend([CallId(2), CallId(1), CallId(3)].map(LiveStep::Call));
+        live_iso_mut(&mut no_cut_calls).schedule = after_heal;
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &no_cut_calls)
+                .expect_err("must reject cuts exercised with zero calls under a cut")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        let mut crossed_cut = valid_c10_live_transcript(&plan);
+        let mut forged_under_cut: Vec<LiveStep> =
+            live.faults.iter().copied().map(LiveStep::Fault).collect();
+        forged_under_cut.insert(1, LiveStep::Call(CallId(1)));
+        forged_under_cut.extend([CallId(2), CallId(3)].map(LiveStep::Call));
+        live_iso_mut(&mut crossed_cut).schedule = forged_under_cut;
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &crossed_cut)
+                .expect_err("must reject a host refusal for a request sent across a cut")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        let mut unscheduled_probe = valid_c10_live_transcript(&plan);
+        live_iso_mut(&mut unscheduled_probe)
+            .schedule
+            .retain(|step| *step != LiveStep::Call(CallId(3)));
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &unscheduled_probe)
+                .expect_err("must reject a schedule that omits the recovery probe")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+
+        let mut shared_zid = valid_c10_live_transcript(&plan);
+        let iso = live_iso_mut(&mut shared_zid);
+        iso.identities[1].zids = iso.identities[0].zids.clone();
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &shared_zid)
+                .expect_err("must reject one ZenohId reported by two peers")
+                .law,
+            CampaignLaw::FaultsExercised
+        );
+    }
+
     #[test]
     fn law_rejects_fake_or_spoofed_substrate() {
         let plan = minimal_c10_plan();
@@ -2951,47 +3644,29 @@ mod tests {
             CampaignLaw::FaultsExercised
         );
 
-        // Pairwise Partition on 4-peer C-01 with RouterPolicy::Open rejected.
-        let mut live_c01 = valid_c01_sim_transcript(&p01);
-        let projected_plan = for_live(&p01);
-        let gens = vec![
-            PeerGeneration {
-                peer: Peer::Caller,
-                generation: 1,
-                pid: 44_001,
-            },
-            PeerGeneration {
-                peer: Peer::Host,
-                generation: 1,
-                pid: 44_002,
-            },
-            PeerGeneration {
-                peer: Peer::Standby,
-                generation: 1,
-                pid: 44_003,
-            },
-            PeerGeneration {
-                peer: Peer::Authority,
-                generation: 1,
-                pid: 44_004,
-            },
-            PeerGeneration {
-                peer: Peer::Host,
-                generation: 2,
-                pid: 44_005,
-            },
-        ];
-        live_c01.substrate = Substrate::SeparateOsBinaries(OsIsolation {
-            orchestrator_pid: ORCHESTRATOR_PID,
-            generations: gens.clone(),
-        });
-        live_c01.sim_only_skipped = projected_plan.sim_only;
-        live_c01.exercised_plan = live_c10_evidence(&projected_plan.faults, gens[4]);
+        // Pairwise Partition on 4-peer C-01 with RouterPolicy::Open rejected. Every Host call
+        // in the C-01 fixture applied or completed, so none can sit under a Caller cut and the
+        // baseline fails the end-of-schedule check; the policy check runs during the walk, so
+        // the Open policy must fail first, with its own violation.
+        let baseline = judge(&p01, EXPECTED_LIVE, &live_c01_transcript(&p01))
+            .expect_err("C-01 fixture issues no call under a cut");
         assert_eq!(
-            judge(&p01, EXPECTED_LIVE, &live_c01)
-                .expect_err("must reject Open router policy for 4-peer Partition")
-                .law,
-            CampaignLaw::FaultsExercised
+            baseline.detail,
+            "2 link faults ran, but no call was issued under a router cut"
+        );
+        let mut live_c01 = live_c01_transcript(&p01);
+        let FaultEvidence::RouterRespawned { policy, .. } =
+            &mut live_c01.exercised_plan[0].evidence
+        else {
+            panic!("C-01 Partition is router evidence");
+        };
+        *policy = RouterPolicy::Open;
+        let open = judge(&p01, EXPECTED_LIVE, &live_c01)
+            .expect_err("must reject Open router policy for 4-peer Partition");
+        assert_eq!(open.law, CampaignLaw::FaultsExercised);
+        assert_ne!(
+            open, baseline,
+            "the router policy check must reject Open first"
         );
     }
 
@@ -3032,6 +3707,9 @@ mod tests {
         let mut no_forged = valid_c10_live_transcript(&p10);
         no_forged.attempts.remove(0);
         no_forged.refusals.clear();
+        live_iso_mut(&mut no_forged)
+            .schedule
+            .retain(|step| *step != LiveStep::Call(CallId(1)));
         assert_eq!(
             judge(&p10, EXPECTED_LIVE, &no_forged)
                 .expect_err("must reject C-10 with zero ForgedIdentity attempts")

@@ -3,6 +3,7 @@
 use super::{Network, TransportStartupError};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use zenoh::{Session, config::ZenohId};
+use zenoh_config::Config;
 
 /// The local Zenoh runtime id as the transport reports it; never a route key or AID.
 #[derive(Clone, Debug)]
@@ -21,12 +22,22 @@ impl RemoteRuntimeId {
 pub(crate) struct TransportSession(Session);
 
 impl TransportSession {
+    pub(crate) async fn open(network: &Network) -> Result<Self, TransportStartupError> {
+        Self::open_rendered(network.to_configuration()?).await
+    }
+
+    /// Open a session from an already rendered configuration; the campaign router child
+    /// adds its `access_control` block here so `tests/` never call `zenoh::open` directly.
+    #[cfg(test)]
+    pub(crate) async fn open_config(config: Config) -> Result<Self, TransportStartupError> {
+        Self::open_rendered(config).await
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "the remote adapter owns native session startup"
     )]
-    pub(crate) async fn open(network: &Network) -> Result<Self, TransportStartupError> {
-        let config = network.to_configuration()?;
+    async fn open_rendered(config: Config) -> Result<Self, TransportStartupError> {
         let host = Handle::try_current().map_err(|cause| TransportStartupError::Host { cause })?;
         let flavor = host.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {

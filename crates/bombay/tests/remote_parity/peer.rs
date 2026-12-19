@@ -50,8 +50,8 @@ pub(super) const READY_PREFIX: &str = "BOMBAY_PARITY_READY:";
 pub(super) const EVENT_PREFIX: &str = "BOMBAY_PARITY_EVENT:";
 pub(super) const REPORT_PREFIX: &str = "BOMBAY_PARITY_REPORT:";
 
-const HOST_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const CALLER_AID: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+pub(super) const HOST_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+pub(super) const CALLER_AID: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const ADMIN_AID: &str = "DGFkbWluAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECRET: u64 = 0x5eed;
 const FORGED_SECRET: u64 = SECRET ^ 1;
@@ -108,14 +108,14 @@ pub(super) enum CallerCommand {
     VerifyGen2StaleFenced,
 }
 
-fn emit_line<Payload: Serialize>(prefix: &str, payload: &Payload) {
+pub(super) fn emit_line<Payload: Serialize>(prefix: &str, payload: &Payload) {
     let encoded = serde_json::to_string(payload).expect("parity control payload serializes");
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "\n{prefix}{encoded}").expect("write parity control line");
     stdout.flush().expect("flush parity control line");
 }
 
-fn spawn_stdin_lines() -> mpsc::Receiver<String> {
+pub(super) fn spawn_stdin_lines() -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel(32);
     thread::spawn(move || {
         let stdin = io::stdin();
@@ -141,15 +141,15 @@ async fn read_command<Command: serde::de::DeserializeOwned>(
     serde_json::from_str(&raw).expect("valid parity control command JSON")
 }
 
-fn parse_aid(qb64: &str) -> NodeAid {
+pub(super) fn parse_aid(qb64: &str) -> NodeAid {
     qb64.parse().expect("valid test node AID")
 }
 
-fn parity_deployment() -> DeploymentId {
+pub(super) fn parity_deployment() -> DeploymentId {
     DeploymentId::try_from(Box::<str>::from("remote-parity")).expect("valid deployment")
 }
 
-fn endpoints_for(certs: &Path, stem: &str, addr: &str) -> ConnectionEndpoints {
+pub(super) fn endpoints_for(certs: &Path, stem: &str, addr: &str) -> ConnectionEndpoints {
     ConnectionEndpoints {
         addresses: vec![addr.to_owned()],
         certificate: CredentialSource::File(certs.join(format!("{stem}-certificate.pem"))),
@@ -157,7 +157,7 @@ fn endpoints_for(certs: &Path, stem: &str, addr: &str) -> ConnectionEndpoints {
     }
 }
 
-fn roots_for(certs: &Path) -> CredentialSource {
+pub(super) fn roots_for(certs: &Path) -> CredentialSource {
     CredentialSource::File(certs.join("root-ca.pem"))
 }
 
@@ -166,13 +166,13 @@ fn roots_for(certs: &Path) -> CredentialSource {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-enum HostPolicy {
+pub(super) enum HostPolicy {
     AllowAll,
     DenyPrimaryIncrement,
     StopRequiresAdmin,
 }
 
-struct ParityHostIdentity {
+pub(super) struct ParityHostIdentity {
     inner: SimulatedMeshIdentity,
     policy: HostPolicy,
     admin_principal: PrincipalAid,
@@ -246,20 +246,20 @@ impl MeshIdentity for ParityHostIdentity {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
-enum ProofMode {
+pub(super) enum ProofMode {
     Authentic = 0,
     Forged = 1,
     FrozenDiscovery = 2,
 }
 
-struct ParityCallerIdentity {
+pub(super) struct ParityCallerIdentity {
     authentic: SimulatedMeshIdentity,
     forged: SimulatedMeshIdentity,
     mode: Arc<AtomicU8>,
 }
 
 impl ParityCallerIdentity {
-    fn new(node: NodeAid, network: Network, mode: Arc<AtomicU8>) -> Self {
+    pub(super) fn new(node: NodeAid, network: Network, mode: Arc<AtomicU8>) -> Self {
         let deployment = parity_deployment();
         let forged_network = Network::peer(None, None, CredentialSource::Base64(Box::from("")));
         Self {
@@ -352,18 +352,18 @@ impl ParityCounter {
 }
 
 #[derive(Clone, Debug, Default)]
-struct SiblingParityCounter {
+pub(super) struct SiblingParityCounter {
     value: u64,
 }
 
 #[bombay::actor(remote)]
 impl SiblingParityCounter {
-    fn increment(&mut self, by: u64) -> u64 {
+    pub(super) fn increment(&mut self, by: u64) -> u64 {
         self.value = self.value.saturating_add(by);
         self.value
     }
 
-    const fn value(&self) -> u64 {
+    pub(super) const fn value(&self) -> u64 {
         self.value
     }
 }
@@ -866,7 +866,7 @@ async fn start_caller_router_with_retry(
     }
 }
 
-fn host_identity(addr: &str, certs: &Path, policy: HostPolicy) -> ParityHostIdentity {
+pub(super) fn host_identity(addr: &str, certs: &Path, policy: HostPolicy) -> ParityHostIdentity {
     let network = Network::client(endpoints_for(certs, "recipient", addr), roots_for(certs));
     ParityHostIdentity {
         inner: SimulatedMeshIdentity::new(

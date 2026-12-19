@@ -761,7 +761,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.identity
     }
 
-    #[cfg(feature = "durable")]
+    #[cfg(any(test, feature = "durable"))]
     pub(crate) const fn runtime(&self) -> &RuntimeSessionId {
         &self.runtime
     }

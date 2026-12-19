@@ -182,7 +182,7 @@ pub(super) enum RestrictedAclError {
 }
 
 /// Direction of one Zenoh `access_control` deny block.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) enum AclDirection {
     DenyIngress,
     DenyEgress,
@@ -584,14 +584,15 @@ enum ModelLink {
 }
 
 /// Lightweight directed link model used by [`plan_for`] so every generated link fault
-/// transitions at least one real link and every packet fault executes on a connected path.
-struct LinkStateModel {
+/// transitions at least one real link and every packet fault executes on a connected path,
+/// and replayed by `judge` to derive the exact router cut set after every live fault.
+pub(super) struct LinkStateModel {
     peers: &'static [Peer],
     links: BTreeMap<DirectedLink, ModelLink>,
 }
 
 impl LinkStateModel {
-    fn connected(peers: &'static [Peer]) -> Self {
+    pub(super) fn connected(peers: &'static [Peer]) -> Self {
         let mut links = BTreeMap::new();
         for &from in peers {
             for &to in peers {
@@ -601,6 +602,40 @@ impl LinkStateModel {
             }
         }
         Self { peers, links }
+    }
+
+    /// Whether `from -> to` is a modelled link that is currently partitioned.
+    pub(super) fn is_cut(&self, from: Peer, to: Peer) -> bool {
+        DirectedLink::new(from, to)
+            .ok()
+            .and_then(|link| self.links.get(&link))
+            == Some(&ModelLink::Partitioned)
+    }
+
+    /// Every currently partitioned directed link, in `DirectedLink` order.
+    pub(super) fn partitioned_links(&self) -> impl Iterator<Item = DirectedLink> + '_ {
+        self.links
+            .iter()
+            .filter(|&(_, &state)| state == ModelLink::Partitioned)
+            .map(|(&link, _)| link)
+    }
+
+    /// Apply one link fault; crash and packet faults leave every link unchanged.
+    pub(super) fn apply(&mut self, fault: Fault) {
+        match fault {
+            Fault::Partition(pair) => self.apply_partition(pair),
+            Fault::Cut(link) => self.apply_cut(link),
+            Fault::Heal(pair) => self.apply_heal(pair),
+            Fault::HealAll => self
+                .links
+                .values_mut()
+                .for_each(|state| *state = ModelLink::Connected),
+            Fault::Restart(_)
+            | Fault::SimultaneousRestart(_)
+            | Fault::DelayNext { .. }
+            | Fault::DuplicateNext
+            | Fault::LoseNextReceipt(_) => {}
+        }
     }
 
     fn is_connected(&self, from: Peer, to: Peer) -> bool {
