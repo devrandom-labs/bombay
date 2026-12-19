@@ -14,9 +14,8 @@ use super::fault::{
     PlacedFault, RestrictedAcl, RouterPolicy, SkeletonStep, for_live,
 };
 use super::law::{
-    AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CallerOutcome, CampaignLaw,
-    CampaignMethod, CampaignTranscript, ExercisedFault, ExpectedEpochSpec, FaultEvidence,
-    LawViolation, Refusal, TimelineEvent, TimelineEventKind,
+    AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CampaignMethod, CampaignTranscript,
+    ExercisedFault, ExpectedEpochSpec, FaultEvidence, Refusal, TimelineEvent, TimelineEventKind,
 };
 use super::live_peer::{
     CallBudget, CampaignLine, CampaignPeerReady, CampaignRole, ENV_ADDR, ENV_CERTS, ENV_ROLE,
@@ -26,7 +25,7 @@ use super::live_peer::{
 use super::sim_runner::step_delta;
 use super::{
     CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, LiveIdentity, LiveStep,
-    OsIsolation, PeerGeneration, Substrate,
+    OsIsolation, PeerGeneration, RouteWarmth, Substrate,
 };
 
 const CHILD_TEST_NAME: &str = "remote_adapter::parity::campaign::campaign_live_peer";
@@ -41,8 +40,8 @@ pub(super) const fn supports_case(case: CampaignCase) -> bool {
 pub(super) struct CampaignLiveRunner;
 
 impl CampaignLiveRunner {
-    /// Run `plan` over separate OS binaries; a caller route that stays cold after `HealAll`
-    /// is a `RecoversAfterHeal` violation, reported with the transcript so it replays.
+    /// Run `plan` over separate OS binaries; every post-`HealAll` warm-up read is a schedule
+    /// step, so [`judge`](super::law::judge) reports a cold route from the stored transcript.
     pub(super) fn run_checked(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcome {
         assert!(
             supports_case(seed.case),
@@ -169,7 +168,7 @@ impl LiveCluster {
             cluster.peers.insert(peer, started);
         }
         cluster.await_router_ready();
-        if let Err(outcome) = cluster.warm_caller_route() {
+        if let RouteWarmth::Cold(outcome) = cluster.warm_caller_route() {
             let diagnostics = cluster
                 .peer_mut(Peer::Caller)
                 .child
@@ -274,13 +273,13 @@ impl LiveCluster {
         );
     }
 
-    /// Read the host's counter until the route answers; `Err` carries the last read's outcome.
-    fn warm_caller_route(&mut self) -> Result<(), CallerOutcome> {
+    /// Read the host's counter until the route answers or the caller's bound runs out.
+    fn warm_caller_route(&mut self) -> RouteWarmth {
         let caller = &mut self.peer_mut(Peer::Caller).child;
         caller.send_command(&LiveCallerCommand::WarmRoute);
         match next_line(caller) {
-            CampaignLine::RouteWarm => Ok(()),
-            CampaignLine::RouteCold(outcome) => Err(outcome),
+            CampaignLine::RouteWarm => RouteWarmth::Warm,
+            CampaignLine::RouteCold(outcome) => RouteWarmth::Cold(outcome),
             other => {
                 let diagnostics = caller.kill_and_collect_diagnostics();
                 panic!(
@@ -288,6 +287,11 @@ impl LiveCluster {
                 );
             }
         }
+    }
+
+    fn record_warm_route(&mut self) {
+        let warmth = self.warm_caller_route();
+        self.schedule.push(LiveStep::WarmRoute(warmth));
     }
 
     /// One router ACL block pair per cut link, matching SIM's directed `SetLink`.
@@ -500,23 +504,15 @@ impl LiveCluster {
             self.execute_fault(placed);
         }
 
-        let healed = self.warm_caller_route();
+        self.record_warm_route();
         self.next_barrier();
         self.record_call(AttemptOrigin::ForgedIdentity, 1);
         self.record_call(AttemptOrigin::AbsentActor, 1);
-        let rewarmed = self.warm_caller_route();
+        self.record_warm_route();
         self.next_barrier();
         let probe_delta = 1 + (self.seed.value % 7);
         let recovery_probe =
             self.call(AttemptOrigin::Authorized, probe_delta, CallBudget::Recovery);
-        let seed = self.seed;
-        let scenario_check = healed.and(rewarmed).map_err(|outcome| LawViolation {
-            law: CampaignLaw::RecoversAfterHeal,
-            seed,
-            detail: format!(
-                "caller route stayed cold after HealAll: warm-up read settled {outcome:?}"
-            ),
-        });
 
         let transcript = CampaignTranscript {
             seed: self.seed,
@@ -537,7 +533,7 @@ impl LiveCluster {
         };
         CampaignRunOutcome {
             transcript,
-            scenario_check,
+            scenario_check: Ok(()),
         }
     }
 }

@@ -18,6 +18,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 use zenoh_config::Config;
 
+#[cfg(test)]
+use crate::ports::identity::InvalidEvidence;
 use crate::ports::identity::{
     AdvertisedProtocol, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, DeploymentId,
     DiscoveryEpoch, EvidenceClaims, ForwardingRefusal, IdentityAssurance, NodeAdvertisement,
@@ -146,11 +148,6 @@ pub(super) enum CampaignLine {
     RouteWarm,
     /// The caller's last warm-up read settled with this outcome instead of completing.
     RouteCold(CallerOutcome),
-    /// The host's verifier answered `Stale` or `Unavailable` for a campaign call, which is
-    /// neither a proven forgery nor an accepted request.
-    VerifyInconclusive {
-        call: CallId,
-    },
     Synced,
 }
 
@@ -210,6 +207,17 @@ impl CampaignCounter {
 struct RecordingHostIdentity<Inner: MeshIdentity> {
     inner: Inner,
     observed: Arc<Mutex<Vec<CampaignLine>>>,
+}
+
+/// Only a definitive `Invalid` verdict proves a forged request; `Stale` and `Unavailable`
+/// refuse it without proving anything about its proof.
+const fn verification_refusal<Cause>(failure: &VerificationFailure<Cause>) -> HostRefusal {
+    match failure {
+        VerificationFailure::Invalid(_) => HostRefusal::Unverified,
+        VerificationFailure::Stale(_) | VerificationFailure::Unavailable(_) => {
+            HostRefusal::VerificationInconclusive
+        }
+    }
 }
 
 /// The campaign `CallId` carried in a decoded `CampaignCounter::increment` request, if any.
@@ -277,19 +285,13 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
             && matches!(input.context, VerificationContext::InboundRequest { .. })
             && let Some(call) = campaign_call_id(input.protected)
         {
-            let line = match failure {
-                VerificationFailure::Invalid(_) => CampaignLine::Refused(HostObservedRefusal {
-                    call,
-                    kind: HostRefusal::Unverified,
-                }),
-                VerificationFailure::Stale(_) | VerificationFailure::Unavailable(_) => {
-                    CampaignLine::VerifyInconclusive { call }
-                }
-            };
             self.observed
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(line);
+                .push(CampaignLine::Refused(HostObservedRefusal {
+                    call,
+                    kind: verification_refusal(failure),
+                }));
         }
         verdict
     }
@@ -800,13 +802,33 @@ fn rendered_access_control_passes_the_zenoh_config_schema() {
         assert_eq!(inserted, Ok(()), "{policy:?}");
     }
     let mut config = Config::default();
+    let misspelled = config.insert_json5(
+        "access_control",
+        r#"{ "enabled": true, "default_permision": "allow" }"#,
+    );
     assert!(
-        config
-            .insert_json5(
-                "access_control",
-                r#"{ "enabled": true, "default_permision": "allow" }"#
-            )
-            .is_err(),
+        misspelled.is_err(),
         "the schema rejects a misspelled access_control field"
+    );
+}
+
+#[test]
+fn only_an_invalid_verdict_is_recorded_as_a_forged_refusal() {
+    let verdicts: [VerificationFailure; 5] = [
+        VerificationFailure::Invalid(InvalidEvidence::Proof(None)),
+        VerificationFailure::Invalid(InvalidEvidence::Binding),
+        VerificationFailure::Invalid(InvalidEvidence::Assurance),
+        VerificationFailure::Stale(None),
+        VerificationFailure::Unavailable(None),
+    ];
+    assert_eq!(
+        verdicts.each_ref().map(verification_refusal),
+        [
+            HostRefusal::Unverified,
+            HostRefusal::Unverified,
+            HostRefusal::Unverified,
+            HostRefusal::VerificationInconclusive,
+            HostRefusal::VerificationInconclusive,
+        ]
     );
 }

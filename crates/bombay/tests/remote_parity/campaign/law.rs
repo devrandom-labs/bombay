@@ -15,7 +15,8 @@ use super::fault::{
     RouterPolicy, SubstrateKind, active_peers, fault_peers_active, for_live, required_faults,
 };
 use super::{
-    CampaignCase, CampaignSeed, LiveIdentity, LiveStep, OsIsolation, PeerGeneration, Substrate,
+    CampaignCase, CampaignSeed, LiveIdentity, LiveStep, OsIsolation, PeerGeneration, RouteWarmth,
+    Substrate,
 };
 
 /// Canonical C-06 schedule parameters for missed-wake catch-up verification.
@@ -159,6 +160,9 @@ pub(super) enum HostRefusal {
     Saturated,
     Quarantined,
     Unverified,
+    /// The verifier answered `Stale` or `Unavailable`: the request is refused without any
+    /// proof that it was forged.
+    VerificationInconclusive,
     DuplicateNodeKey,
 }
 
@@ -1259,7 +1263,7 @@ fn check_live_cut_isolation(
                     ));
                 };
                 model.apply(placed.fault);
-                if matches!(placed.fault, Fault::Partition(_) | Fault::Cut(_)) {
+                if cuts_a_caller_link(placed.fault) {
                     link_faults = link_faults
                         .checked_add(1)
                         .ok_or_else(|| violate(seed, law, "link fault count overflowed usize"))?;
@@ -1279,6 +1283,7 @@ fn check_live_cut_isolation(
                     | FaultEvidence::SimCrashed { .. } => {}
                 }
             }
+            LiveStep::WarmRoute(_) => {}
             LiveStep::Call(call) => {
                 if !scheduled.insert(call) {
                     return Err(violate(seed, law, format!("schedule names {call:?} twice")));
@@ -1306,6 +1311,52 @@ fn check_live_cut_isolation(
             seed,
             law,
             format!("{link_faults} link faults ran, but no call was issued under a router cut"),
+        ));
+    }
+    Ok(())
+}
+
+/// Live calls originate at `Caller`, so only a cut touching `Caller` can sit under a call.
+fn cuts_a_caller_link(fault: Fault) -> bool {
+    match fault {
+        Fault::Partition(pair) => pair.left() == Peer::Caller || pair.right() == Peer::Caller,
+        Fault::Cut(link) => link.from() == Peer::Caller || link.to() == Peer::Caller,
+        Fault::Heal(_)
+        | Fault::HealAll
+        | Fault::Restart(_)
+        | Fault::SimultaneousRestart(_)
+        | Fault::DelayNext { .. }
+        | Fault::DuplicateNext
+        | Fault::LoseNextReceipt(_) => false,
+    }
+}
+
+/// On separate OS binaries the caller warms its route after `HealAll`; at least one warm-up
+/// is scheduled and none stayed cold.
+fn check_live_route_rewarmed(seed: CampaignSeed, iso: &OsIsolation) -> Result<(), LawViolation> {
+    let law = CampaignLaw::RecoversAfterHeal;
+    if let Some(outcome) = iso.schedule.iter().find_map(|step| {
+        if let LiveStep::WarmRoute(RouteWarmth::Cold(outcome)) = step {
+            Some(*outcome)
+        } else {
+            None
+        }
+    }) {
+        return Err(violate(
+            seed,
+            law,
+            format!("caller route stayed cold after HealAll: warm-up read settled {outcome:?}"),
+        ));
+    }
+    if !iso
+        .schedule
+        .iter()
+        .any(|step| matches!(step, LiveStep::WarmRoute(_)))
+    {
+        return Err(violate(
+            seed,
+            law,
+            "live schedule records no post-heal route warm-up",
         ));
     }
     Ok(())
@@ -2182,6 +2233,9 @@ pub(super) fn judge(
                 check_wake_follows_policy(&expectation, transcript)?;
             }
             CampaignLaw::RecoversAfterHeal => {
+                if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
+                    check_live_route_rewarmed(transcript.seed, iso)?;
+                }
                 check_recovers_after_heal(&attempt_map, transcript)?;
             }
         }
@@ -2591,7 +2645,12 @@ mod tests {
     fn c10_live_schedule(faults: &[PlacedFault]) -> Vec<LiveStep> {
         let mut schedule: Vec<LiveStep> = faults.iter().copied().map(LiveStep::Fault).collect();
         schedule.insert(1, LiveStep::Call(CallId(2)));
-        schedule.extend([LiveStep::Call(CallId(1)), LiveStep::Call(CallId(3))]);
+        schedule.extend([
+            LiveStep::WarmRoute(RouteWarmth::Warm),
+            LiveStep::Call(CallId(1)),
+            LiveStep::WarmRoute(RouteWarmth::Warm),
+            LiveStep::Call(CallId(3)),
+        ]);
         schedule
     }
 
@@ -3060,6 +3119,7 @@ mod tests {
             .copied()
             .map(LiveStep::Fault)
             .collect();
+        c01_schedule.push(LiveStep::WarmRoute(RouteWarmth::Warm));
         c01_schedule.extend(all_attempts(&live_c01).map(|attempt| LiveStep::Call(attempt.call)));
         live_c01.substrate = Substrate::SeparateOsBinaries(OsIsolation {
             orchestrator_pid: ORCHESTRATOR_PID,
@@ -3160,6 +3220,40 @@ mod tests {
                 .expect_err("must reject a Heal whose router still enforces the cut")
                 .law,
             CampaignLaw::FaultsExercised
+        );
+    }
+
+    #[test]
+    fn live_judge_rejects_a_cold_or_missing_route_warm_up_after_heal() {
+        let plan = minimal_c10_plan();
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &valid_c10_live_transcript(&plan)),
+            Ok(())
+        );
+
+        let mut cold = valid_c10_live_transcript(&plan);
+        let warmup = live_iso_mut(&mut cold)
+            .schedule
+            .iter_mut()
+            .find(|step| matches!(step, LiveStep::WarmRoute(_)))
+            .expect("fixture warms the route after HealAll");
+        *warmup = LiveStep::WarmRoute(RouteWarmth::Cold(CallerOutcome::Uncertain));
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &cold)
+                .expect_err("must reject a route that stayed cold after HealAll")
+                .law,
+            CampaignLaw::RecoversAfterHeal
+        );
+
+        let mut unwarmed = valid_c10_live_transcript(&plan);
+        live_iso_mut(&mut unwarmed)
+            .schedule
+            .retain(|step| !matches!(step, LiveStep::WarmRoute(_)));
+        assert_eq!(
+            judge(&plan, EXPECTED_LIVE, &unwarmed)
+                .expect_err("must reject a live schedule without a post-heal warm-up")
+                .law,
+            CampaignLaw::RecoversAfterHeal
         );
     }
 
@@ -3550,7 +3644,16 @@ mod tests {
             CampaignLaw::FaultsExercised
         );
 
-        // Pairwise Partition on 4-peer C-01 with RouterPolicy::Open rejected.
+        // Pairwise Partition on 4-peer C-01 with RouterPolicy::Open rejected. Every Host call
+        // in the C-01 fixture applied or completed, so none can sit under a Caller cut and the
+        // baseline fails the end-of-schedule check; the policy check runs during the walk, so
+        // the Open policy must fail first, with its own violation.
+        let baseline = judge(&p01, EXPECTED_LIVE, &live_c01_transcript(&p01))
+            .expect_err("C-01 fixture issues no call under a cut");
+        assert_eq!(
+            baseline.detail,
+            "2 link faults ran, but no call was issued under a router cut"
+        );
         let mut live_c01 = live_c01_transcript(&p01);
         let FaultEvidence::RouterRespawned { policy, .. } =
             &mut live_c01.exercised_plan[0].evidence
@@ -3558,11 +3661,12 @@ mod tests {
             panic!("C-01 Partition is router evidence");
         };
         *policy = RouterPolicy::Open;
-        assert_eq!(
-            judge(&p01, EXPECTED_LIVE, &live_c01)
-                .expect_err("must reject Open router policy for 4-peer Partition")
-                .law,
-            CampaignLaw::FaultsExercised
+        let open = judge(&p01, EXPECTED_LIVE, &live_c01)
+            .expect_err("must reject Open router policy for 4-peer Partition");
+        assert_eq!(open.law, CampaignLaw::FaultsExercised);
+        assert_ne!(
+            open, baseline,
+            "the router policy check must reject Open first"
         );
     }
 

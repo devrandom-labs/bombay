@@ -17,7 +17,7 @@ use artifact::{
     write_replay,
 };
 use fault::{FaultPlan, Peer, PlacedFault, plan_for};
-use law::{CallId, CampaignTranscript, ExpectedSubstrate, LawViolation, judge};
+use law::{CallId, CallerOutcome, CampaignTranscript, ExpectedSubstrate, LawViolation, judge};
 use live_runner::CampaignLiveRunner;
 use sim_runner::CampaignSimRunner;
 
@@ -117,11 +117,20 @@ struct LiveIdentity {
     zids: Vec<String>,
 }
 
-/// One orchestrator step in execution order: a planned fault or a caller call.
+/// One orchestrator step in execution order: a planned fault, a caller call, or a caller
+/// warm-up read of the host counter route.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum LiveStep {
     Fault(PlacedFault),
     Call(CallId),
+    WarmRoute(RouteWarmth),
+}
+
+/// Result of one caller warm-up read: the route answered, or the last read settled cold.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum RouteWarmth {
+    Warm,
+    Cold(CallerOutcome),
 }
 
 /// Generation and OS process identity of one peer instance.
