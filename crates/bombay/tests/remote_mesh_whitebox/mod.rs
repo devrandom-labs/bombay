@@ -1742,15 +1742,44 @@ async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
     caller_node.close().await.unwrap();
 }
 
-/// Wait until `session`'s Zenoh routing table observes a matching queryable for `key`.
-async fn await_route_ready(session: &zenoh::Session, key: &str) {
+/// Whether a session's Zenoh routing table holds a queryable matching a key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteMatch {
+    Matched,
+    Unmatched,
+}
+
+impl RouteMatch {
+    const fn observed(matching: bool) -> Self {
+        if matching {
+            Self::Matched
+        } else {
+            Self::Unmatched
+        }
+    }
+}
+
+async fn await_route_match(session: &zenoh::Session, key: &str, wanted: RouteMatch) {
     let querier = session.declare_querier(key).await.unwrap();
     let matching = querier.matching_listener().await.unwrap();
-    if !querier.matching_status().await.unwrap().matching() {
-        while !matching.recv_async().await.unwrap().matching() {}
+    if RouteMatch::observed(querier.matching_status().await.unwrap().matching()) != wanted {
+        while RouteMatch::observed(matching.recv_async().await.unwrap().matching()) != wanted {}
     }
     matching.undeclare().await.unwrap();
     querier.undeclare().await.unwrap();
+}
+
+/// Wait until `session`'s Zenoh routing table observes a matching queryable for `key`.
+async fn await_route_ready(session: &zenoh::Session, key: &str) {
+    await_route_match(session, key, RouteMatch::Matched).await;
+}
+
+/// Wait until `session`'s Zenoh routing table has dropped every queryable for `key`.
+///
+/// A withdraw is local to the host; until the undeclaration reaches `session`, the stale
+/// route still satisfies [`await_route_ready`] for a re-exposure on the same key.
+async fn await_route_withdrawn(session: &zenoh::Session, key: &str) {
+    await_route_match(session, key, RouteMatch::Unmatched).await;
 }
 
 /// Wait until both hops (`caller -> gateway` and `gateway -> target`) have propagated their

@@ -48,9 +48,9 @@ use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::network_support::network::reserve_listener;
 use super::{
     BOUND, CALLER, Counting, Double, GATEWAY, Gated, Meshes, NODE, Node, OTHER, OTHER_GATEWAY,
-    PROTOCOL, ROOT_ISSUER, await_route_ready, bound_locator, connecting_to, counter_permission,
-    deployment, listening, open, protocol, publish_counter_discovery, publish_protocols_discovery,
-    runtime, sign_advertisement_for,
+    PROTOCOL, ROOT_ISSUER, await_route_ready, await_route_withdrawn, bound_locator, connecting_to,
+    counter_permission, deployment, listening, open, protocol, publish_counter_discovery,
+    publish_protocols_discovery, runtime, sign_advertisement_for,
 };
 use crate::actors::ActorExt as _;
 use crate::behavior::{
@@ -2159,6 +2159,7 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
 
         target_exposure.withdraw().await.unwrap();
         sibling_exposure.withdraw().await.unwrap();
+        await_route_withdrawn(admin_caller.session.native(), &target_key).await;
         r11_assert_failing_actor_stop(&host, &admin_caller, &target_key, &target_increments).await;
 
         admin_caller.close().await.unwrap();
@@ -2915,6 +2916,7 @@ async fn c04_old_generation_sealed_replay_and_stale_reply_cannot_mutate_new_gene
             "stale gen-1 reply on gen-2 call must fail Uncertain(Unverified): {stale_outcome:?}"
         );
         stale_injector.await.unwrap();
+        await_route_withdrawn(gen2_caller.session.native(), &route).await;
 
         // 3. Genuine gen-2 exposure serves cleanly with zero prior mutation.
         let calls = Arc::new(Mutex::new(0_u64));
