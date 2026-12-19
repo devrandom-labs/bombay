@@ -6,7 +6,7 @@
 //! logging, and enforces bounded per-phase timeouts with `Drop`-safe child cleanup.
 
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
@@ -25,7 +25,7 @@ use super::scenario::{
 };
 
 const PEER_TEST_NAME: &str = "remote_adapter::parity::zenoh_parity_peer";
-const PHASE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const PHASE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const STDOUT_CHANNEL_CAPACITY: usize = 256;
 
@@ -55,7 +55,7 @@ impl ParityRunner for ZenohBinaryRunner {
     }
 }
 
-fn allocate_unique_localhost_addr() -> String {
+pub(super) fn allocate_unique_localhost_addr() -> String {
     static USED_PORTS: OnceLock<Mutex<BTreeSet<u16>>> = OnceLock::new();
     let used = USED_PORTS.get_or_init(|| Mutex::new(BTreeSet::new()));
     for _ in 0..64 {
@@ -84,7 +84,7 @@ enum ChildBanner {
     RunningZero,
 }
 
-struct ChildGuard {
+pub(super) struct ChildGuard {
     label: String,
     child: Child,
     stdin: Option<ChildStdin>,
@@ -97,26 +97,42 @@ struct ChildGuard {
 
 impl ChildGuard {
     fn spawn(case: ParityCase, role: PeerRole, addr: &str, generation: u8) -> Self {
-        let exe = std::env::current_exe().expect("resolve current test binary");
         let case_json = serde_json::to_string(&case).expect("serialize ParityCase");
         let role_str = match role {
             PeerRole::Caller => "caller",
             PeerRole::Host => "host",
         };
+        let envs = BTreeMap::from([
+            (ENV_ROLE, role_str.to_owned()),
+            (ENV_CASE, case_json),
+            (ENV_ADDR, addr.to_owned()),
+            (ENV_CERTS, certs_directory().display().to_string()),
+            (ENV_GENERATION, generation.to_string()),
+        ]);
+        Self::spawn_test(
+            format!("{case:?}/{role_str}/gen{generation}"),
+            PEER_TEST_NAME,
+            &envs,
+        )
+    }
+
+    /// Re-invoke this test binary running only the ignored child entry `test_name`.
+    pub(super) fn spawn_test(
+        label: String,
+        test_name: &str,
+        envs: &BTreeMap<&'static str, String>,
+    ) -> Self {
+        let exe = std::env::current_exe().expect("resolve current test binary");
         let mut child = Command::new(exe)
             .args([
                 "--exact",
-                PEER_TEST_NAME,
+                test_name,
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",
             ])
             .env_remove("RUST_LOG")
-            .env(ENV_ROLE, role_str)
-            .env(ENV_CASE, case_json)
-            .env(ENV_ADDR, addr)
-            .env(ENV_CERTS, certs_directory())
-            .env(ENV_GENERATION, generation.to_string())
+            .envs(envs)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -142,7 +158,7 @@ impl ChildGuard {
         let stderr_thread = thread::spawn(move || drain_bounded_stderr(stderr));
 
         Self {
-            label: format!("{case:?}/{role_str}/gen{generation}"),
+            label,
             child,
             stdin,
             stdout_rx: Some(stdout_rx),
@@ -153,7 +169,7 @@ impl ChildGuard {
         }
     }
 
-    fn send_command<CommandPayload: Serialize>(&mut self, command: &CommandPayload) {
+    pub(super) fn send_command<CommandPayload: Serialize>(&mut self, command: &CommandPayload) {
         let encoded = serde_json::to_string(command).expect("serialize peer command");
         let write_result = {
             let Some(stdin) = self.stdin.as_mut() else {
@@ -174,7 +190,7 @@ impl ChildGuard {
         }
     }
 
-    fn next_stdout_line(&mut self) -> Option<String> {
+    pub(super) fn next_stdout_line(&mut self) -> Option<String> {
         let recv_result = self.stdout_rx.as_ref()?.recv_timeout(PHASE_TIMEOUT);
         match recv_result {
             Ok(line) => {
@@ -286,7 +302,7 @@ impl ChildGuard {
         }
     }
 
-    fn kill_and_collect_diagnostics(&mut self) -> String {
+    pub(super) fn kill_and_collect_diagnostics(&mut self) -> String {
         drop(self.stdin.take());
         drop(self.child.kill());
         drop(self.child.wait());

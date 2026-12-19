@@ -4,6 +4,8 @@
 mod artifact;
 mod fault;
 mod law;
+mod live_peer;
+mod live_runner;
 mod sim_runner;
 
 use std::time::Instant;
@@ -14,8 +16,9 @@ use artifact::{
     CampaignEnv, CampaignReplay, REPLAY_VERSION, decode_replay, encode_replay, read_replay,
     write_replay,
 };
-use fault::{FaultPlan, Peer, plan_for};
-use law::{CampaignTranscript, ExpectedSubstrate, judge};
+use fault::{FaultPlan, Peer, PlacedFault, plan_for};
+use law::{CallId, CampaignTranscript, ExpectedSubstrate, LawViolation, judge};
+use live_runner::CampaignLiveRunner;
 use sim_runner::CampaignSimRunner;
 
 /// Closed set of combined-failure scenarios (`C-01..C-10`).
@@ -94,11 +97,31 @@ enum Substrate {
     SeparateOsBinaries(OsIsolation),
 }
 
-/// One record per peer generation, so a restart shows a distinct PID.
+/// One record per peer generation, so a restart shows a distinct PID, plus the identities
+/// and ordered schedule that let [`judge`] re-derive every router cut from the plan alone.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct OsIsolation {
     orchestrator_pid: u32,
     generations: Vec<PeerGeneration>,
+    identities: Vec<LiveIdentity>,
+    schedule: Vec<LiveStep>,
+}
+
+/// Node AID and mesh `ZenohId`s one live peer generation reported at startup; router ACL
+/// subjects and targets resolve to peers only through these.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct LiveIdentity {
+    peer: Peer,
+    generation: u8,
+    node_aid: String,
+    zids: Vec<String>,
+}
+
+/// One orchestrator step in execution order: a planned fault or a caller call.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum LiveStep {
+    Fault(PlacedFault),
+    Call(CallId),
 }
 
 /// Generation and OS process identity of one peer instance.
@@ -124,6 +147,13 @@ impl LiveSeeds {
             Self::Nightly => artifact::LIVE_SEEDS_NIGHTLY,
         }
     }
+}
+
+/// Output of one campaign run, pairing its [`CampaignTranscript`] with any case- or
+/// substrate-specific invariant check so every failure produces a [`CampaignReplay`].
+struct CampaignRunOutcome {
+    transcript: CampaignTranscript,
+    scenario_check: Result<(), LawViolation>,
 }
 
 /// Backend capable of executing one seeded campaign plan to a [`CampaignTranscript`].
@@ -157,24 +187,17 @@ fn run_sim_campaign_case(case: CampaignCase) {
         let verdict =
             judge(&plan, ExpectedSubstrate::Sim, &outcome.transcript).and(outcome.scenario_check);
         if let Err(violation) = verdict {
-            let replay = CampaignReplay {
-                version: REPLAY_VERSION,
-                seed,
-                expected_substrate: ExpectedSubstrate::Sim,
-                plan,
-                violation: violation.clone(),
-                transcript: outcome.transcript,
-            };
-            let json = serde_json::to_string_pretty(&replay)
-                .expect("serialize campaign replay for stderr");
-            // Always emit the self-contained replay to stderr before attempting disk IO
-            // so read-only Nix sandboxes never lose the failing artifact.
-            eprintln!("campaign replay json:\n{json}");
-            match write_replay(&env.artifact_dir, &replay) {
-                Ok(path) => eprintln!("campaign replay written to {}", path.display()),
-                Err(error) => eprintln!("campaign replay write skipped: {error}"),
-            }
-            panic!("campaign law violation: {violation}");
+            fail_with_replay(
+                &env,
+                &CampaignReplay {
+                    version: REPLAY_VERSION,
+                    seed,
+                    expected_substrate: ExpectedSubstrate::Sim,
+                    plan,
+                    violation,
+                    transcript: outcome.transcript,
+                },
+            );
         }
     }
 
@@ -185,6 +208,69 @@ fn run_sim_campaign_case(case: CampaignCase) {
         count,
         elapsed.as_secs_f64()
     );
+}
+
+/// Print, then try to persist, a failing seed's self-contained replay and fail the test.
+fn fail_with_replay(env: &CampaignEnv, replay: &CampaignReplay) -> ! {
+    let json = serde_json::to_string_pretty(replay).expect("serialize campaign replay for stderr");
+    // Always emit the self-contained replay to stderr before attempting disk IO
+    // so read-only Nix sandboxes never lose the failing artifact.
+    eprintln!("campaign replay json:\n{json}");
+    match write_replay(&env.artifact_dir, replay) {
+        Ok(path) => eprintln!("campaign replay written to {}", path.display()),
+        Err(error) => eprintln!("campaign replay write skipped: {error}"),
+    }
+    panic!("campaign law violation: {}", replay.violation);
+}
+
+fn run_live_campaign_case(case: CampaignCase) {
+    let env = CampaignEnv::from_process().expect("valid BOMBAY_CAMPAIGN_* environment");
+    let count = env.live_seeds.seed_count();
+    let expected = ExpectedSubstrate::Live {
+        orchestrator_pid: std::process::id(),
+    };
+    for offset in 0..count {
+        let started = Instant::now();
+        let seed = CampaignSeed {
+            value: env.base_seed.wrapping_add(u64::from(offset)),
+            case,
+        };
+        let plan = plan_for(seed);
+        let CampaignRunOutcome {
+            transcript,
+            scenario_check,
+        } = CampaignLiveRunner::run_checked(seed, &plan);
+        if let Err(violation) = judge(&plan, expected, &transcript).and(scenario_check) {
+            fail_with_replay(
+                &env,
+                &CampaignReplay {
+                    version: REPLAY_VERSION,
+                    seed,
+                    expected_substrate: expected,
+                    plan,
+                    violation,
+                    transcript,
+                },
+            );
+        }
+        eprintln!(
+            "campaign live {} seed {:#x} passed in {:.3}s",
+            case.slug(),
+            seed.value,
+            started.elapsed().as_secs_f64()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawned by CampaignLiveRunner as an isolated OS peer or router process"]
+async fn campaign_live_peer() {
+    live_peer::run_from_env().await;
+}
+
+#[test]
+fn live_invalid_identity_and_absent_actor_flood() {
+    run_live_campaign_case(CampaignCase::InvalidIdentityAndAbsentActorFlood);
 }
 
 #[test]

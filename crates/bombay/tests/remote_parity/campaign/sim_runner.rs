@@ -37,7 +37,9 @@ use super::law::{
     HostRefusal, LawViolation, PreSendRefusal, Refusal, TimelineEvent, TimelineEventKind,
     classify_remote_call,
 };
-use super::{CampaignCase, CampaignRunner, CampaignSeed, PeerGeneration, Substrate};
+use super::{
+    CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, PeerGeneration, Substrate,
+};
 
 const CALLER_HOST_ID: HostId = HostId::new(0);
 const PRIMARY_HOST_ID: HostId = HostId::new(1);
@@ -85,23 +87,16 @@ pub(super) const fn supports_case(case: CampaignCase) -> bool {
     )
 }
 
-/// Output of one deterministic SIM campaign run, pairing its [`CampaignTranscript`]
-/// with any case-specific invariant check so every failure produces a [`CampaignReplay`].
-pub(super) struct SimRunOutcome {
-    pub(super) transcript: CampaignTranscript,
-    pub(super) scenario_check: Result<(), LawViolation>,
-}
-
 /// Deterministic simulator implementation of [`CampaignRunner`].
 pub(super) struct CampaignSimRunner;
 
 impl CampaignSimRunner {
-    pub(super) fn run_checked(seed: CampaignSeed, plan: &FaultPlan) -> SimRunOutcome {
+    pub(super) fn run_checked(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcome {
         match seed.case {
             CampaignCase::RevocationDuringSaturatedWait => {
                 let report = run_c03_sim(seed, plan);
                 let scenario_check = report.verify(seed);
-                SimRunOutcome {
+                CampaignRunOutcome {
                     transcript: report.transcript,
                     scenario_check,
                 }
@@ -109,7 +104,7 @@ impl CampaignSimRunner {
             CampaignCase::ShutdownDuringPendingRemoteAndDurable => {
                 let report = run_c04_sim(seed, plan, ReplayEnforcement::Enforced);
                 let scenario_check = report.verify(seed);
-                SimRunOutcome {
+                CampaignRunOutcome {
                     transcript: report.transcript,
                     scenario_check,
                 }
@@ -117,12 +112,12 @@ impl CampaignSimRunner {
             CampaignCase::RollingVersionSkew => {
                 let report = run_c08_sim(seed, plan);
                 let scenario_check = report.verify(seed);
-                SimRunOutcome {
+                CampaignRunOutcome {
                     transcript: report.transcript,
                     scenario_check,
                 }
             }
-            CampaignCase::InvalidIdentityAndAbsentActorFlood => SimRunOutcome {
+            CampaignCase::InvalidIdentityAndAbsentActorFlood => CampaignRunOutcome {
                 transcript: run_c10_sim(seed, plan),
                 scenario_check: Ok(()),
             },
@@ -996,7 +991,7 @@ impl TwoPeerSimCluster {
     }
 }
 
-fn step_delta(seed: CampaignSeed, step_index: u8) -> u64 {
+pub(super) fn step_delta(seed: CampaignSeed, step_index: u8) -> u64 {
     1 + (seed.value.wrapping_add(u64::from(step_index)) % 5)
 }
 
