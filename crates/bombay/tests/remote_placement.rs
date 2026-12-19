@@ -388,6 +388,30 @@ fn assert_refused_pre_send<T: Debug, E: Error>(
     );
 }
 
+/// An app dropped without `shutdown` is fenced at once, while a remote reference still
+/// holds its mesh and identity.
+async fn assert_dropped_app_is_fenced(address: &str, authority: &Arc<InMemoryPlacementAuthority>) {
+    let (dropped, dropped_control) = start_placed_host(
+        NODE_B,
+        address,
+        authority,
+        StartupPlacementMode::Standby,
+        Counter::default(),
+    )
+    .await;
+    let outliving = dropped.remote::<Counter>(aid(NODE_A));
+    drop(dropped);
+    assert_acquire_fenced(
+        &dropped_control,
+        authority,
+        PlacedSessionEnd::Closed,
+        Ownership::Vacant(epoch(1)),
+        "dropped app",
+    )
+    .await;
+    drop(outliving);
+}
+
 // ---------------------------------------------------------------------------
 // Witness 1 (`PLACE-05`): grant-gated startup.
 // ---------------------------------------------------------------------------
@@ -464,8 +488,8 @@ async fn require_live_grant_refuses_startup_and_acquire_on_start_binds_the_real_
         assert_eq!(executed(&host).await, 1);
 
         caller.shutdown().await.expect("the caller retires");
-        // A remote reference outlives shutdown and keeps host A's identity alive, so only the
-        // close path can fence it.
+        // A remote reference keeps host A's identity alive past shutdown, so the identity's own
+        // `Drop` cannot mask a missing `MeshNode` fence (the close calls or its `Drop`).
         let outliving_a = host.remote::<Counter>(aid(NODE_B));
         host.shutdown().await.expect("host A retires");
         assert_eq!(
@@ -489,27 +513,7 @@ async fn require_live_grant_refuses_startup_and_acquire_on_start_binds_the_real_
         .await;
         drop(outliving_a);
 
-        // An app dropped without `shutdown` is fenced at once, while a remote reference still
-        // holds its mesh and identity.
-        let (dropped, dropped_control) = start_placed_host(
-            NODE_B,
-            &address,
-            &authority,
-            StartupPlacementMode::Standby,
-            Counter::default(),
-        )
-        .await;
-        let outliving_b = dropped.remote::<Counter>(aid(NODE_A));
-        drop(dropped);
-        assert_acquire_fenced(
-            &dropped_control,
-            &authority,
-            PlacedSessionEnd::Closed,
-            Ownership::Vacant(epoch(1)),
-            "dropped app",
-        )
-        .await;
-        drop(outliving_b);
+        assert_dropped_app_is_fenced(&address, &authority).await;
 
         router.shutdown().await.expect("the router retires");
     })
