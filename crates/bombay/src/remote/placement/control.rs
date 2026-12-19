@@ -509,7 +509,7 @@ const fn fence_refusal(fence: FenceRefusal) -> AuthorizationRefusal {
 /// its installed grant until [`Self::sync_local_grant`] observes the supersession or the
 /// grant's lease expires on the authority clock.
 ///
-/// Once a bound session ends (`PlacedSessionEnd`: a failed startup or a closed mesh),
+/// Once a bound session ends ([`PlacedSessionEnd`]: a failed startup or a closed mesh),
 /// [`Self::acquire_local_grant`] returns [`PlacedMeshControlError::SessionEnded`]; a startup
 /// that failed before binding leaves it [`PlacedMeshControlError::NotStarted`]. A closed
 /// session's installed grants stay held, renewable, and syncable until
@@ -552,7 +552,7 @@ impl<Authority: PlacementAuthorityPort> PlacedMeshControl<Authority> {
     /// Take the typed failure behind the last refused `AcquireOnStart` startup, including any
     /// claim its rollback could not release. A startup refused by a later mesh stage after
     /// acquisition releases its grants and retains only unreleased claims, under
-    /// [`PlacedMeshControlError::SessionEnded`] with `PlacedSessionEnd::Abandoned`. The
+    /// [`PlacedMeshControlError::SessionEnded`] with [`PlacedSessionEnd::Abandoned`]. The
     /// startup hook can report only an `AuthorizationRefusal`, so an `Uncertain` acquire is
     /// distinguishable only here; the error is moved out because its authority cause need not
     /// be `Clone`.
