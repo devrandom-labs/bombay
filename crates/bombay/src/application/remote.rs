@@ -23,6 +23,8 @@ use crate::address::MailAddr;
 use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
 use crate::entity::HostIdentity;
+#[cfg(test)]
+use crate::ports::identity::RuntimeSessionId;
 use crate::ports::identity::{
     ActorName, AdvertisedProtocol, DeploymentMode, ForwardingSupport, IdentityNameError, NodeAid,
     OperationPermission, ScopedActorId,
@@ -714,6 +716,16 @@ fn resolve_topic_actor<A: RegisteredActor, Id: MeshIdentity>(
     reason = "the runtime alone opens and closes an application's identity"
 )]
 impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
+    /// The mesh session's runtime id, which the `#486` live campaign peers report so the
+    /// orchestrator can render per-`ZenohId` router ACLs after every restart.
+    #[cfg(test)]
+    pub(crate) fn remote_runtime_id(&self) -> &RuntimeSessionId
+    where
+        Identity: Meshed,
+    {
+        Identity::mesh(&self.mesh).runtime()
+    }
+
     /// The typed reference of actor `A` exposed on the peer node `peer`.
     ///
     /// Nothing is sent until a method is called. Calling this on an `App`
