@@ -36,8 +36,9 @@ use super::super::{
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::{
     BOUND, CALLER, Double, GATEWAY, Meshes, NODE, OTHER, PROTOCOL, await_route_ready,
-    await_route_withdrawn, bound_locator, connecting_to, counter_permission, deployment, listening,
-    open, protocol, publish_counter_discovery, publish_protocols_discovery,
+    await_route_withdrawn, await_two_hop_routes_ready, bound_locator, connecting_to,
+    counter_permission, deployment, listening, open, protocol, publish_counter_discovery,
+    publish_protocols_discovery,
 };
 use crate::domain::wire::query::{
     CommittedFraming, DuplicateResponderPolicy, ExpectedEpoch, OperationMutability,
@@ -151,7 +152,7 @@ impl Responder for SimpleEpochResponder {
 
     fn respond(&self, call: InboundCall) -> impl Future<Output = Result<CallOutput, Infallible>> {
         let out = if call.method() == "value" {
-            self.value.load(Ordering::Acquire)
+            self.value.fetch_add(1, Ordering::AcqRel)
         } else {
             let (delta,) = call.arguments::<(u64,)>().unwrap_or((1,));
             self.value.fetch_add(delta, Ordering::AcqRel) + delta
@@ -549,9 +550,9 @@ async fn run_gateway_fan_out_rejection_check(
         .expose_gateway(ForwardingConfig::standard())
         .await
         .unwrap();
+    await_two_hop_routes_ready(caller, gateway, target).await;
     let gw_fwd_key =
         String::from(gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
-    await_route_ready(caller.session.native(), &gw_fwd_key).await;
 
     send_forged_fan_out_over_gateway(caller, gateway, target, gw_fwd_key).await;
     assert_eq!(target_calls.load(Ordering::Acquire), 0);
@@ -636,11 +637,9 @@ async fn query03_and_05_milestones_direct_and_gateway_and_caller_deadline_vs_ser
         let route_str =
             String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
         let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
-        let gw_fwd =
-            String::from(gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
         await_route_ready(caller_direct.session.native(), &node_disc).await;
         await_route_ready(caller_direct.session.native(), &route_str).await;
-        await_route_ready(caller_gw.session.native(), &gw_fwd).await;
+        await_two_hop_routes_ready(&caller_gw, &gateway, &host).await;
 
         assert_direct_milestones_and_timeout(&caller_direct, &mut entered_rx, &release, &committed)
             .await;
@@ -855,8 +854,6 @@ async fn query02_and_04_overlapping_responders_single_stale_law2_reply_flood_and
         let route = actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap();
         let route_str = route.as_str().to_owned();
         let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
-        let gw_fwd =
-            String::from(gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
         let queryable = host
             .session
             .native()
@@ -865,7 +862,7 @@ async fn query02_and_04_overlapping_responders_single_stale_law2_reply_flood_and
             .unwrap();
         await_route_ready(caller.session.native(), &node_disc).await;
         await_route_ready(caller.session.native(), &route_str).await;
-        await_route_ready(caller_gw.session.native(), &gw_fwd).await;
+        await_two_hop_routes_ready(&caller_gw, &gateway, &host).await;
 
         let (hold_entered_tx, mut hold_entered_rx) = mpsc::channel(2);
         let hold_release = Arc::new(Notify::new());
