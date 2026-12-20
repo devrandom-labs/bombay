@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.18.1...bombay-rs-v0.18.2) - 2026-12-20
+
+### Added
+
+- *(remote)* re-export ConnectStrategy, LinkKeepAlive, and LinkKeepAliveError ([#971](https://github.com/devrandom-labs/bombay/pull/971)) ([#993](https://github.com/devrandom-labs/bombay/pull/993))
+
+### Other
+
+- *(remote)* restore Network intra-doc links, drop temp allow, and add mobile_client App witnesses (#964 Step 2) ([#995](https://github.com/devrandom-labs/bombay/pull/995))
+- *(remote)* await two-hop gateway routes before gateway calls in query02/03 whitebox witnesses (#986 Step 1) ([#987](https://github.com/devrandom-labs/bombay/pull/987))
+- *(remote)* witness App wiring that fences placed sessions on shutdown, drop, and refused start (#913 Step 2) ([#981](https://github.com/devrandom-labs/bombay/pull/981))
+- *(remote)* await route withdrawal before same-key re-exposure in whitebox witnesses (#988 Step 1) ([#989](https://github.com/devrandom-labs/bombay/pull/989))
+- *(remote)* live mTLS Zenoh campaign runner, router ACLs and live C-10 (#486 Step 2a) ([#985](https://github.com/devrandom-labs/bombay/pull/985))
+- *(remote)* await owner retirement before the refused publish in the retirement witness (#982 Step 1) ([#983](https://github.com/devrandom-labs/bombay/pull/983))
+
 ## [0.18.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.18.0...bombay-rs-v0.18.1) - 2026-12-18
 
 ### Added
