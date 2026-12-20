@@ -13,8 +13,8 @@ use bombay::ports::identity::{
 use bombay::prelude::*;
 use bombay::remote::{
     AuthorizationDenial, AuthorizationRefusal, CompatibilityRefusal, ConfiguredIdentity,
-    DeploymentId, IdentityStartupError, MeshStartupError, Network, NodeAid, OperationPermission,
-    RemoteRefusal, RemoteUncertainty,
+    ConnectStrategy, DeploymentId, IdentityStartupError, LinkKeepAlive, MeshStartupError, Network,
+    NetworkLayout, NodeAid, OperationPermission, RemoteRefusal, RemoteUncertainty,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{RunningApp, StartupError};
@@ -22,6 +22,7 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_localhost_addresses;
+use network_support::silent_peer::SilentPeer;
 use network_support::startup::ExpectStarted;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -38,6 +39,7 @@ const SECRET: u64 = 0x5eed;
 const BOUND: Duration = Duration::from_secs(30);
 const UNANSWERED: Duration = Duration::from_millis(750);
 const READY_POLL: Duration = Duration::from_millis(10);
+const NO_DIAL_WINDOW: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Default)]
 struct Counter {
@@ -872,6 +874,87 @@ async fn outbound_clients_route_across_chained_embedded_routers() {
     })
     .await
     .expect("chained router forwarding finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_client_fails_over_from_unreachable_primary_to_live_router_for_rpc() {
+    timeout(BOUND, async {
+        let [router_address] = reserve_localhost_addresses::<1>();
+        let mut router_network = Network::router(
+            endpoints(&Holder::Router, vec![router_address.clone()]),
+            None,
+            deployment_roots(),
+        );
+        router_network.link_keep_alive = LinkKeepAlive::cellular();
+        let router = exposed_node(ROUTER, router_network, |identity| identity).await;
+
+        let [unused_primary] = reserve_localhost_addresses::<1>();
+        assert_ne!(
+            unused_primary, router_address,
+            "unused primary port must not collide with live router"
+        );
+        let mobile_network = Network::mobile_client(
+            endpoints(&Holder::Caller, vec![unused_primary, router_address]),
+            deployment_roots(),
+        );
+        assert!(matches!(
+            mobile_network.layout,
+            NetworkLayout::Client {
+                strategy: ConnectStrategy::PriorityFailover,
+                ..
+            }
+        ));
+        assert_eq!(mobile_network.link_keep_alive, LinkKeepAlive::cellular());
+
+        let mobile_client = caller(mobile_network, SECRET).await;
+        let to_router = mobile_client.remote::<Counter>(aid(ROUTER));
+        await_counter_ready(&to_router).await;
+        assert_routed_increment(&to_router, &router, 3, 3, "mobile failover RPC").await;
+
+        mobile_client
+            .shutdown()
+            .await
+            .expect("mobile client retires");
+        router.shutdown().await.expect("the router retires");
+    })
+    .await
+    .expect("mobile client failover RPC finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_client_connects_to_primary_router_without_dialing_secondary() {
+    timeout(BOUND, async {
+        let [router_address] = reserve_localhost_addresses::<1>();
+        let mut router_network = Network::router(
+            endpoints(&Holder::Router, vec![router_address.clone()]),
+            None,
+            deployment_roots(),
+        );
+        router_network.link_keep_alive = LinkKeepAlive::cellular();
+        let router = exposed_node(ROUTER, router_network, |identity| identity).await;
+        let silent_secondary = SilentPeer::bind();
+
+        let mobile_network = Network::mobile_client(
+            endpoints(
+                &Holder::Caller,
+                vec![router_address, silent_secondary.locator()],
+            ),
+            deployment_roots(),
+        );
+        let mobile_client = caller(mobile_network, SECRET).await;
+        let to_router = mobile_client.remote::<Counter>(aid(ROUTER));
+        await_counter_ready(&to_router).await;
+        assert_routed_increment(&to_router, &router, 2, 2, "primary mobile RPC").await;
+        silent_secondary.assert_no_dial_within(NO_DIAL_WINDOW).await;
+
+        mobile_client
+            .shutdown()
+            .await
+            .expect("mobile client retires");
+        router.shutdown().await.expect("the router retires");
+    })
+    .await
+    .expect("mobile client primary-preference check finishes in bound");
 }
 
 #[test]

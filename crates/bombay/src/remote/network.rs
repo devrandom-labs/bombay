@@ -208,7 +208,7 @@ impl Default for LinkKeepAlive {
 pub struct Network {
     pub layout: NetworkLayout,
     pub deployment_roots: CredentialSource,
-    /// Unicast transport link lease and outbound keep-alive cadence (`LinkKeepAlive`).
+    /// Unicast transport link lease and outbound keep-alive cadence ([`LinkKeepAlive`]).
     pub link_keep_alive: LinkKeepAlive,
     pub max_retained_queries: NonZeroUsize,
     /// Maximum registered unicast transports in this Node's native session.
@@ -234,7 +234,7 @@ pub enum NetworkLayout {
     /// Outbound-only client (phones, laptops, NAT'd edge nodes) connecting to routers or peers.
     Client {
         connect: ConnectionEndpoints,
-        /// How the client dials `connect.addresses` (`ConnectStrategy`).
+        /// How the client dials `connect.addresses` ([`ConnectStrategy`]).
         strategy: ConnectStrategy,
     },
     /// Peer-to-peer mesh node listening, connecting, or both.
@@ -266,14 +266,14 @@ pub enum CredentialSource {
 
 impl Network {
     /// An outbound-only client connecting to explicit TLS routers or peers
-    /// with `ConnectStrategy::All`, `LinkKeepAlive::standard()`, and the bounded
+    /// with [`ConnectStrategy::All`], [`LinkKeepAlive::standard()`], and the bounded
     /// defaults of [`Self::with_defaults`].
     #[must_use]
     pub const fn client(connect: ConnectionEndpoints, deployment_roots: CredentialSource) -> Self {
         Self::client_with_strategy(connect, ConnectStrategy::All, deployment_roots)
     }
 
-    /// An outbound-only client with an explicit `ConnectStrategy`, `LinkKeepAlive::standard()`,
+    /// An outbound-only client with an explicit [`ConnectStrategy`], [`LinkKeepAlive::standard()`],
     /// and the bounded defaults of [`Self::with_defaults`].
     #[must_use]
     pub const fn client_with_strategy(
@@ -287,12 +287,12 @@ impl Network {
         )
     }
 
-    /// An outbound-only mobile / roaming client using `ConnectStrategy::PriorityFailover`,
-    /// `LinkKeepAlive::cellular()` (60 s lease, 4 probes = 15 s outbound interval), and
+    /// An outbound-only mobile / roaming client using [`ConnectStrategy::PriorityFailover`],
+    /// [`LinkKeepAlive::cellular()`] (60 s lease, 4 probes = 15 s outbound interval), and
     /// the bounded defaults of [`Self::with_defaults`].
     ///
     /// Because Zenoh link leases are unidirectional, routers serving cellular clients
-    /// should also configure `link_keep_alive: LinkKeepAlive::cellular()` for
+    /// should also configure [`Self::link_keep_alive`] to [`LinkKeepAlive::cellular()`] for
     /// bidirectional 60 s radio-handoff tolerance.
     #[must_use]
     pub const fn mobile_client(
@@ -335,7 +335,7 @@ impl Network {
         Self::with_defaults(NetworkLayout::Router { listen, connect }, deployment_roots)
     }
 
-    /// `layout` with `LinkKeepAlive::standard()` and bounded native capacity: 64
+    /// `layout` with [`LinkKeepAlive::standard()`] and bounded native capacity: 64
     /// retained queries, 16 sessions, pending links and TLS connections, an 8 KiB
     /// batch offer, a 1 MiB receive buffer and 64 KiB reassembly. Every field stays public.
     #[must_use]
