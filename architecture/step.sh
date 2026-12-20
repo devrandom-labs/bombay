@@ -380,6 +380,33 @@ signature_findings() {
     -f "$here/step-rules/findings.jq" "$work/head.jsonl"
 }
 
+non_test_line_count() {
+  # Count production lines outside #[cfg(test)] modules so inline unit tests do
+  # not inflate module line counts while >1000-line production monoliths fail hard.
+  local blob=$1 target="$work/count_source.rs" status=0 total_lines test_lines
+  git cat-file blob "$blob" > "$target"
+  total_lines=$(awk 'END { print NR + 0 }' "$target")
+  ast-grep scan --config "$work/mask.yml" --filter '^test-module$' --json=stream -- \
+    "$target" > "$work/count_test_mods.jsonl" 2>"$work/mask.log" || status=$?
+  if (( status > 1 )); then
+    cat "$work/mask.log" >&2
+    return 1
+  fi
+  test_lines=$(jq -rs '
+    map([.range.start.line, .range.end.line])
+    | sort_by(.[0], .[1])
+    | reduce .[] as $iv ([];
+        if (length == 0) or ($iv[0] > .[-1][1]) then . + [$iv]
+        elif $iv[1] > .[-1][1] then .[:-1] + [[.[-1][0], $iv[1]]]
+        else .
+        end
+      )
+    | map(.[1] - .[0])
+    | add // 0
+  ' "$work/count_test_mods.jsonl")
+  printf '%d\n' "$((total_lines - test_lines))"
+}
+
 design_findings() {
   # Read committed blobs and both paths of a rename. Deleted test files still
   # contribute to the base count. A move within tests keeps the same count.
@@ -409,37 +436,32 @@ design_findings() {
         head_heavy=$((head_heavy + count))
       fi
       if [[ $new_mode == 100* && $old_blob != "$new_blob" ]] && production_path "$path"; then
-        new_lines=$(git cat-file blob "$new_blob" | awk 'END { print NR + 0 }')
-        if (( new_lines > 1500 )); then
-          old_lines=0
-          if [[ $old_mode == 100* ]]; then
-            old_lines=$(git cat-file blob "$old_blob" | awk 'END { print NR + 0 }')
-          fi
-          if (( new_lines > old_lines )); then
-            god_files+=("  $path ($old_lines -> $new_lines lines)")
-          fi
-        fi
-        ranges=$(changed_ranges "$old_mode" "$old_blob" "$new_blob")
-        [[ -n $ranges ]] || continue
         if [[ -z $work ]]; then
           work=$(mktemp -d)
           jq -n --arg dir "$here/design" '{ruleDirs: [$dir]}' > "$work/mask.yml"
         fi
+        new_lines=$(non_test_line_count "$new_blob")
+        if (( new_lines > 1000 )); then
+          old_lines=0
+          if [[ $old_mode == 100* ]]; then
+            old_lines=$(non_test_line_count "$old_blob")
+          fi
+          if (( new_lines > old_lines )); then
+            god_files+=("  $path ($old_lines -> $new_lines non-test production lines)")
+          fi
+        fi
+        ranges=$(changed_ranges "$old_mode" "$old_blob" "$new_blob")
+        [[ -n $ranges ]] || continue
         hook_source "$new_blob" > "$work/source.rs"
         signature_findings "$path" "$ranges" "$old_mode" "$old_blob"
       fi
     done
     if (( ${#god_files[@]} > 0 )); then
-      design_reasons=$(git log --format='%(trailers:key=Design,valueonly,unfold)' "$base..HEAD")
-      if ! grep -q '[^[:space:]]' <<< "$design_reasons"; then
-        echo 'error[god-file]: production Rust file(s) over 1500 lines grew without decomposition:'
-        printf '%s\n' "${god_files[@]}"
-        echo 'note: Source: modular-design-principles (stop piling onto monolith modules).'
-        echo '      Fix: decompose a focused submodule, extract inline #[cfg(test)] suites to crates/*/tests/,'
-        echo '           or simplify existing boilerplate so the file shrinks or stays <= 1500 lines.'
-        echo '      If net growth is genuinely unavoidable in this step, justify with:'
-        echo '      Design: <reason>'
-      fi
+      echo 'error[god-file]: production Rust file(s) exceed 1000 non-test lines and grew (zero Design: bypass):'
+      printf '%s\n' "${god_files[@]}"
+      echo 'note: Source: AGENTS.md, Replace, Don'\''t Wrap & Thin-Ports Law (modular-design-principles).'
+      echo '      Fix: decompose into focused submodules or delete superseded wrapper layers so the'
+      echo '           non-test production file shrinks or stays <= 1000 lines. Design: trailers cannot bypass god-file.'
     fi
     if (( head_count > base_count )); then
       printf 'error[test-unreachable]: test unreachable!() calls rose from %s to %s in changed test files\n' "$base_count" "$head_count"
@@ -489,9 +511,25 @@ fi
 if [ -f "$here/design/fitness.sh" ] && git diff --name-only "$base...HEAD" -- ':(glob)crates/**/src/**/*.rs' | grep -q .; then
   base_fit=$(bash "$here/design/fitness.sh" "$base" crates)
   head_fit=$(bash "$here/design/fitness.sh" HEAD crates)
+  hard_regressions=$(awk -F '\t' '
+    NR == FNR { before[$1] = $2 + 0; next }
+    ($1 == "dyn-erasure" || $1 == "raw-lock" || $1 == "raw-tokio-spawn" || $1 == "ports-impl-lines" || $1 == "deref-polymorphism") && ($2 + 0) > (before[$1] + 0) {
+      printf "  %s: %d -> %d (+%d)\n", $1, before[$1] + 0, $2 + 0, ($2 - before[$1])
+    }
+  ' <(printf '%s\n' "$base_fit") <(printf '%s\n' "$head_fit"))
+  if [ -n "$hard_regressions" ]; then
+    echo "error[actor-purity-ratchet]: unbypassable actor-purity / thin-ports regressions detected in crates/ (zero Design: bypass):"
+    echo "$hard_regressions"
+    echo "note: Source: AGENTS.md, Replace, Don't Wrap & Thin-Ports Law."
+    echo "      Fix: replace existing wrappers instead of adding Box/Arc<dyn> erasure, Mutex/RwLock locks,"
+    echo "           raw tokio::spawn tasks, Deref polymorphism, or fat implementation lines in src/ports/."
+    failed=1
+  fi
   regressions=$(awk -F '\t' '
     NR == FNR { before[$1] = $2 + 0; next }
-    ($2 + 0) > (before[$1] + 0) { printf "  %s: %d -> %d (+%d)\n", $1, before[$1] + 0, $2 + 0, ($2 - before[$1]) }
+    !($1 == "dyn-erasure" || $1 == "raw-lock" || $1 == "raw-tokio-spawn" || $1 == "ports-impl-lines" || $1 == "deref-polymorphism") && ($2 + 0) > (before[$1] + 0) {
+      printf "  %s: %d -> %d (+%d)\n", $1, before[$1] + 0, $2 + 0, ($2 - before[$1])
+    }
   ' <(printf '%s\n' "$base_fit") <(printf '%s\n' "$head_fit"))
   if [ -n "$regressions" ]; then
     design_reasons=$(git log --format='%(trailers:key=Design,valueonly,unfold)' "$base..HEAD")

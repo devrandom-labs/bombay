@@ -1,0 +1,27 @@
+id: no-downstream-jargon
+language: Rust
+severity: error
+message: Bombay is a domain-neutral actor, persistence, IPC, and mesh runtime; downstream product jargon (`Selo`, `Agency`, `Kel`, `Escrow`, `Registrar`, `Acp`, `Mcp`, `Taint`, `Room`, `Prompt`) is forbidden in Bombay types, traits, functions, and modules.
+note: |-
+  Source: AGENTS.md, First-Principles Firewall.
+  Fix: Model and name the domain-neutral concurrency, persistence, IPC, or mesh primitive directly.
+files:
+  - crates/bombay-engine/src/**/*.rs
+  - crates/bombay-macros/src/**/*.rs
+  - crates/bombay/src/**/*.rs
+rule:
+  any:
+    - any:
+        - kind: struct_item
+        - kind: enum_item
+        - kind: trait_item
+        - kind: type_item
+      has:
+        field: name
+        regex: '(^|_)(Selo|Agency|Kel|Escrow|Registrar|Acp|Mcp|Taint|Room|Prompt)([A-Z0-9_]|$)'
+    - any:
+        - kind: function_item
+        - kind: mod_item
+      has:
+        field: name
+        regex: '(^|_)(selo|agency|kel|escrow|registrar|acp|mcp|taint|room|prompt)(_|$)'

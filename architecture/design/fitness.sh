@@ -88,6 +88,50 @@ hidden_dto() {
 seqcst=$(count_re 'Ordering::SeqCst')
 deref=$(count_re 'impl(<[^>]*>)?[[:space:]]+(std::ops::|core::ops::)?Deref[[:space:]]+for\b')
 
+# Actor-purity & thin-ports downward-only ratchets (Replace, Don't Wrap):
+# - dyn-erasure: Box<dyn ...> / Arc<dyn ...> excluding standard Error #[source] causes.
+# - raw-lock: Mutex<...> / RwLock<...> in non-test production code.
+# - raw-tokio-spawn: raw tokio::spawn / tokio::task::spawn outside Driver custody.
+# - ports-impl-lines: non-comment production lines inside crates/bombay/src/ports/
+#   so narrow hexagonal ports only shrink toward pure traits and value objects.
+dyn_erasure=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /(Box|Arc)<[[:space:]]*dyn[[:space:]]+/ {
+    line = $0
+    gsub(/(Box|Arc)<[[:space:]]*dyn[[:space:]]+(::)?(std|core)::error::Error([^>]*)/, "", line)
+    if (line ~ /(Box|Arc)<[[:space:]]*dyn[[:space:]]+/) c++
+  }
+  END { print c + 0 }
+' "${files[@]}")
+
+raw_lock=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /(^|[^[:alnum:]_])(Mutex|RwLock)</ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
+raw_spawn=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /(^|[^[:alnum:]_])tokio::(task::)?spawn([^[:alnum:]_]|$)/ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
+port_files=()
+for f in "${files[@]}"; do
+  case "$f" in
+    "$work/tree/crates/bombay/src/ports/"*.rs) port_files+=("$f") ;;
+  esac
+done
+if (( ${#port_files[@]} > 0 )); then
+  ports_lines=$(awk '
+    /^[[:space:]]*$/ || /^[[:space:]]*\/\// { next }
+    { c++ }
+    END { print c + 0 }
+  ' "${port_files[@]}")
+else
+  ports_lines=0
+fi
+
 # Ball-of-mud error enums (>= 6 #[from] attributes inside a single file).
 bom=$(awk '
   FNR == 1 { if (c >= 6) total++; c = 0 }
@@ -99,6 +143,10 @@ dto=$(hidden_dto)
 {
 printf 'seqcst-ordering\t%s\n' "$seqcst"
 printf 'deref-polymorphism\t%s\n' "$deref"
+printf 'dyn-erasure\t%s\n' "$dyn_erasure"
+printf 'raw-lock\t%s\n' "$raw_lock"
+printf 'raw-tokio-spawn\t%s\n' "$raw_spawn"
+printf 'ports-impl-lines\t%s\n' "$ports_lines"
 printf 'ball-of-mud-error\t%s\n' "$bom"
 printf '%s\n' "$dto"
 } | sort

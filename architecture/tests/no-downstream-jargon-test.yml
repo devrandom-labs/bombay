@@ -1,0 +1,15 @@
+id: no-downstream-jargon
+valid:
+  - struct ReplyHandle;
+  - struct LocalIpcServer;
+  - enum KeyRetentionPolicy { RejectWhenFull }
+  - fn reprobe_preferred_endpoints() {}
+  - mod process_port {}
+invalid:
+  - struct KelEntityBroker;
+  - struct EscrowQueue;
+  - trait RegistrarPort {}
+  - enum TaintLattice { Clean }
+  - struct McpGateway;
+  - fn spawn_acp_session() {}
+  - mod selo_bridge {}
