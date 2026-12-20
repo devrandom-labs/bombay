@@ -24,12 +24,13 @@ use super::{
     DeduplicationStop, DurabilityMode, EventCodec, Hosted, HostingEpoch, RecordedEvidence,
 };
 
-impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority>
+impl<Backend, A, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: super::replay::SnapshotPolicy<Backend, A, Codec>,
 {
     pub(super) fn select_scope(
         &self,

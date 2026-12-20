@@ -23,6 +23,7 @@ use crate::ports::reminder::{
 
 use super::mnesis_port::{IdOf, Mnesis, ResolutionOf};
 use super::placement::Assignments;
+use super::replay::{NoSnapshots, SnapshotPolicy};
 use super::{
     Accepted, AdvanceError, CommandGeneration, CommandOffer, Decision, DurableRequest, EventCodec,
     Hosted, HostingEpoch, IssueError, OrdinaryCommandId, PolicyError, Resolution, Typed,
@@ -31,24 +32,29 @@ use super::{
 /// The first command generation a pristine stream opens.
 const FIRST: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
 
-pub(crate) type Hosting<Backend, A, Codec, Authority> =
-    DurableEntity<Mnesis<Backend, A, Codec, Authority>>;
+pub(crate) type Hosting<Backend, A, Codec, Authority, Snap = NoSnapshots> =
+    DurableEntity<Mnesis<Backend, A, Codec, Authority, Snap>>;
 
 /// One aggregate Entity, addressed by its ID.
 ///
 /// Every call runs inside the Entity's single-writer actor: commands to one
 /// ID are serialized, commands to different IDs run concurrently. Obtain it
 /// from [`RunningApp::entity`](crate::RunningApp::entity).
-pub struct EntityRef<A, Backend, Codec = JsonCodec, Authority = Infallible>
+#[allow(
+    private_bounds,
+    reason = "snapshot policy implementations are sealed inside bombay::durable"
+)]
+pub struct EntityRef<A, Backend, Codec = JsonCodec, Authority = Infallible, Snap = NoSnapshots>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
-    pub(super) family: Entities<Hosting<Backend, A, Codec, Authority>>,
-    slot: Slot<Hosting<Backend, A, Codec, Authority>>,
-    pub(super) port: Mnesis<Backend, A, Codec, Authority>,
+    pub(super) family: Entities<Hosting<Backend, A, Codec, Authority, Snap>>,
+    slot: Slot<Hosting<Backend, A, Codec, Authority, Snap>>,
+    pub(super) port: Mnesis<Backend, A, Codec, Authority, Snap>,
     pub(super) id: EntityId<IdOf<A>>,
     allocations: ApplicationAddresses,
 }
@@ -285,16 +291,21 @@ where
 
 type Failed<Backend, A, Codec, Authority> = EntityError<Backend, A, Codec, Authority>;
 
-impl<A, Backend, Codec, Authority> EntityRef<A, Backend, Codec, Authority>
+#[allow(
+    private_bounds,
+    reason = "snapshot policy implementations are sealed inside bombay::durable"
+)]
+impl<A, Backend, Codec, Authority, Snap> EntityRef<A, Backend, Codec, Authority, Snap>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     pub(crate) fn new(
-        family: Entities<Hosting<Backend, A, Codec, Authority>>,
-        port: Mnesis<Backend, A, Codec, Authority>,
+        family: Entities<Hosting<Backend, A, Codec, Authority, Snap>>,
+        port: Mnesis<Backend, A, Codec, Authority, Snap>,
         id: EntityId<IdOf<A>>,
         allocations: ApplicationAddresses,
     ) -> Self {
@@ -917,12 +928,18 @@ where
     }
 }
 
-impl<A, Backend, Codec, Authority> fmt::Debug for EntityRef<A, Backend, Codec, Authority>
+#[allow(
+    private_bounds,
+    reason = "snapshot policy implementations are sealed inside bombay::durable"
+)]
+impl<A, Backend, Codec, Authority, Snap> fmt::Debug
+    for EntityRef<A, Backend, Codec, Authority, Snap>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

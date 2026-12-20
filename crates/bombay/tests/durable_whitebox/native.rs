@@ -146,7 +146,7 @@ fn hosted<Backend, Identity: Id, Authority>(
 ) -> WalletPort<Backend, Identity, Authority> {
     Mnesis::hosted(Arc::new(FamilyPort {
         store,
-        codec: Codec(Increment),
+        codec: Arc::new(Codec(Increment)),
         streams,
         fault_monitor: Arc::new(crate::durable::fault_escalation::StoreFaultMonitor::new(
             crate::durable::StoreFaultEscalation::default(),

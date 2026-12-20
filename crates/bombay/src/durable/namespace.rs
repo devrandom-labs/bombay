@@ -203,7 +203,7 @@ impl<Authority> Assigned<Authority> {
 /// One configured event store, shared by every aggregate hosted on it.
 pub(crate) struct FamilyPort<Backend, Codec, Authority> {
     pub(crate) store: Store<Backend>,
-    pub(crate) codec: Codec,
+    pub(crate) codec: Arc<Codec>,
     pub(crate) streams: Streams<Authority>,
     pub(crate) fault_monitor: Arc<StoreFaultMonitor>,
 }
@@ -217,7 +217,7 @@ impl<Backend, Codec, Authority> FamilyPort<Backend, Codec, Authority> {
     ) -> Self {
         Self {
             store,
-            codec,
+            codec: Arc::new(codec),
             streams,
             fault_monitor: Arc::new(StoreFaultMonitor::new(escalation)),
         }

@@ -3,17 +3,14 @@
 use core::any::type_name;
 use core::convert::Infallible;
 use core::fmt;
-use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use core::time::Duration;
 use std::sync::Arc;
 
 use behavior::{Here, Inside};
-use mnesis::Version;
+use mnesis_store::JsonCodec;
 use mnesis_store::inbox::PolicyInbox;
-use mnesis_store::state::{CodecSnapshotStore, SnapshotStore};
-use mnesis_store::{Decode, Encode, JsonCodec};
 
 use super::durable_drivers::{
     ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,
@@ -22,25 +19,22 @@ use super::durable_drivers::{
 #[cfg(feature = "durable")]
 use super::registration::RegisteredStreamScope;
 use super::registration::{
-    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal, start_root,
+    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal,
 };
 use super::{AppIdentity, Custody, RunningApp};
-use crate::actors::ActorExt;
 use crate::domain::auth::ProtocolName;
 use crate::durable::mnesis_port::{
     FamilyPort, IdOf, Mnesis, compute_stream_scope, resolve_aggregate_partition,
 };
 use crate::durable::placement::Assignments;
-use crate::durable::snapshots::{
-    SharedFamilyCodec, SharedSnapshotBackend, SnapshotClient, SnapshotCustodian,
-};
+use crate::durable::replay::SnapshotPolicy;
+pub use crate::durable::replay::{BackendSnapshots, CustomSnapshots, NoSnapshots};
 use crate::durable::{
     ConfiguredStore, Entities as HostedEntities, EntityRef, EventCodec, Hosted, MnesisOutbox,
     MnesisReminders, Namespace, StoreFaultEscalation,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, Entities, EntityCapacity, InstalledEntityFamily};
-use crate::launch::keep_unread;
 use crate::local::outbox_relay::OutboxRelayConfig;
 use crate::local::reminder_dispatcher::ReminderDispatcherConfig;
 use crate::ports::outbox::SystemOutboxClock;
@@ -51,111 +45,8 @@ use crate::terminal::RetiredFamily;
 /// with a store.
 pub enum AggregateRegistration {}
 
-type Family<Backend, A, Codec, Authority> = DurableEntity<Mnesis<Backend, A, Codec, Authority>>;
-
-/// Default marker when an aggregate has no automatic snapshot persistence (`B14`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoSnapshots;
-
-/// Snapshot persistence using the store backend's native `SnapshotStore<Vec<u8>, Version>` (`B14`).
-#[derive(Clone, Copy, Debug)]
-pub struct BackendSnapshots {
-    cadence: NonZeroU64,
-}
-
-/// Snapshot persistence using an explicit `SnapshotStore<A::State, Version>` (`B14`).
-pub struct CustomSnapshots<SS> {
-    cadence: NonZeroU64,
-    store: SS,
-}
-
-pub(crate) trait StartSnapshotCustodian<Backend, A: Hosted, Codec>: Send + 'static
-where
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-{
-    fn start_snapshots<Authority: Send + Sync + 'static>(
-        self,
-        store_family: &Arc<FamilyPort<Backend, Codec, Authority>>,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<Option<SnapshotClient<A>>, StartupRefusal>> + Send;
-}
-
-impl<Backend, A: Hosted, Codec> StartSnapshotCustodian<Backend, A, Codec> for NoSnapshots
-where
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-{
-    fn start_snapshots<Authority: Send + Sync + 'static>(
-        self,
-        _store_family: &Arc<FamilyPort<Backend, Codec, Authority>>,
-        _custody: &mut Custody,
-    ) -> impl Future<Output = Result<Option<SnapshotClient<A>>, StartupRefusal>> + Send {
-        core::future::ready(Ok(None))
-    }
-}
-
-impl<Backend, A, Codec> StartSnapshotCustodian<Backend, A, Codec> for BackendSnapshots
-where
-    Backend: PolicyInbox + SnapshotStore<Vec<u8>, Version> + Send + Sync + 'static,
-    A: Hosted,
-    Codec: EventCodec<A>
-        + Encode<A::State>
-        + for<'a> Decode<A::State, Output<'a> = A::State>
-        + Send
-        + Sync
-        + 'static,
-{
-    async fn start_snapshots<Authority: Send + Sync + 'static>(
-        self,
-        store_family: &Arc<FamilyPort<Backend, Codec, Authority>>,
-        custody: &mut Custody,
-    ) -> Result<Option<SnapshotClient<A>>, StartupRefusal> {
-        let bridged = CodecSnapshotStore::new(
-            SharedSnapshotBackend(store_family.store.clone()),
-            SharedFamilyCodec(Arc::clone(store_family)),
-        );
-        let custodian = SnapshotCustodian::<A, _>::new(bridged).stop_on_shutdown();
-        let label = "SnapshotCustodian";
-        let root = start_root(label, custodian, Box::new(keep_unread), custody)
-            .await
-            .map_err(|err| err.of(label))?;
-        let recipient = root.endpoint.established_recipient();
-        custody.track_internal_post_family(root.running);
-        Ok(Some(SnapshotClient::new(
-            self.cadence,
-            recipient,
-            custody.host().allocations.clone(),
-        )))
-    }
-}
-
-impl<Backend, A, Codec, SS> StartSnapshotCustodian<Backend, A, Codec> for CustomSnapshots<SS>
-where
-    Backend: PolicyInbox + 'static,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    SS: SnapshotStore<A::State, Version> + Send + Sync + 'static,
-{
-    async fn start_snapshots<Authority: Send + Sync + 'static>(
-        self,
-        _store_family: &Arc<FamilyPort<Backend, Codec, Authority>>,
-        custody: &mut Custody,
-    ) -> Result<Option<SnapshotClient<A>>, StartupRefusal> {
-        let custodian = SnapshotCustodian::<A, SS>::new(self.store).stop_on_shutdown();
-        let label = "SnapshotCustodian";
-        let root = start_root(label, custodian, Box::new(keep_unread), custody)
-            .await
-            .map_err(|err| err.of(label))?;
-        let recipient = root.endpoint.established_recipient();
-        custody.track_internal_post_family(root.running);
-        Ok(Some(SnapshotClient::new(
-            self.cadence,
-            recipient,
-            custody.host().allocations.clone(),
-        )))
-    }
-}
+type Family<Backend, A, Codec, Authority, Snap> =
+    DurableEntity<Mnesis<Backend, A, Codec, Authority, Snap>>;
 
 /// Per-aggregate hosting overrides for [`App::actor`](crate::App::actor):
 /// family isolation, namespace, resident capacity, directory shards, snapshot
@@ -268,7 +159,7 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
             idle_passivate_after: self.idle_passivate_after,
             snapshots: CustomSnapshots {
                 cadence,
-                store: snapshot_store,
+                store: Arc::new(snapshot_store),
             },
             outbox_driver: self.outbox_driver,
             reminder_driver: self.reminder_driver,
@@ -435,9 +326,9 @@ where
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
-    Snap: StartSnapshotCustodian<Backend, A, Codec>,
-    OutboxDrv: StartOutboxDriver<Backend, A, Codec, Authority>,
-    ReminderDrv: StartReminderDriver<Backend, A, Codec, Authority>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
+    OutboxDrv: StartOutboxDriver<Backend>,
+    ReminderDrv: StartReminderDriver<Backend>,
 {
     type Entry = HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>;
 
@@ -458,15 +349,16 @@ where
 }
 
 /// The installed family of one hosted aggregate.
-pub(crate) struct AggregateFamily<A, Backend, Codec, Authority>
+pub(crate) struct AggregateFamily<A, Backend, Codec, Authority, Snap = NoSnapshots>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
-    pub(crate) entities: Entities<Family<Backend, A, Codec, Authority>>,
-    pub(crate) port: Mnesis<Backend, A, Codec, Authority>,
+    pub(crate) entities: Entities<Family<Backend, A, Codec, Authority, Snap>>,
+    pub(crate) port: Mnesis<Backend, A, Codec, Authority, Snap>,
 }
 
 impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv> StartEntry
@@ -476,12 +368,12 @@ where
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
-    Snap: StartSnapshotCustodian<Backend, A, Codec>,
-    OutboxDrv: StartOutboxDriver<Backend, A, Codec, Authority>,
-    ReminderDrv: StartReminderDriver<Backend, A, Codec, Authority>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
+    OutboxDrv: StartOutboxDriver<Backend>,
+    ReminderDrv: StartReminderDriver<Backend>,
 {
     type Key = A;
-    type Started = AggregateFamily<A, Backend, Codec, Authority>;
+    type Started = AggregateFamily<A, Backend, Codec, Authority, Snap>;
 
     fn check(&self) -> Result<(), StartupRefusal> {
         Ok(())
@@ -510,16 +402,12 @@ where
 
     async fn start(self, custody: &mut Custody) -> Result<Self::Started, StartupRefusal> {
         custody.attach_store_fault_monitor(&self.store_family.fault_monitor);
-        let snapshot_client = self
-            .snapshots
-            .start_snapshots(&self.store_family, custody)
-            .await?;
         let port = Mnesis::hosted_with(
             self.store_family,
             self.family_override,
             self.namespace_override,
         )
-        .with_snapshots(snapshot_client);
+        .with_snapshots(self.snapshots);
 
         let installed = InstalledEntityFamily::install(
             DurableEntity::new(port.clone()).with_idle_passivate_after(self.idle_passivate_after),
@@ -536,10 +424,20 @@ where
         }));
 
         self.outbox_driver
-            .start_outbox_driver(&port, custody)
+            .start_outbox_driver(
+                port.family.store.clone(),
+                port.outbox_addressing(),
+                port.outbox(),
+                custody,
+            )
             .await?;
         self.reminder_driver
-            .start_reminder_driver(&port, custody)
+            .start_reminder_driver(
+                port.family.store.clone(),
+                port.outbox_addressing(),
+                port.reminders(),
+                custody,
+            )
             .await?;
 
         Ok(AggregateFamily { entities, port })
@@ -560,25 +458,51 @@ where
     reason = "only the runtime reads an installed family out of the registration list"
 )]
 pub trait HasAggregate<A, Backend, Codec, Authority, Index>:
-    SelectAggregate<A, Backend, Codec, Authority, Index>
+    SelectAggregate<A, Backend, Codec, Authority, Index, Snap = Self::Snapshot>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
 {
+    /// Static snapshot persistence strategy configured for this registered aggregate (`B14`).
+    type Snapshot: SnapshotPolicy<Backend, A, Codec>;
 }
 
-impl<A, Backend, Codec, Authority, Index, Actors> HasAggregate<A, Backend, Codec, Authority, Index>
-    for Actors
+#[allow(
+    private_bounds,
+    reason = "only the runtime reads an installed family out of the registration list"
+)]
+impl<A, Backend, Codec, Authority, Index, Snap, Actors>
+    HasAggregate<A, Backend, Codec, Authority, Index> for Actors
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
-    Actors: SelectAggregate<A, Backend, Codec, Authority, Index>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
+    Actors: SelectAggregate<A, Backend, Codec, Authority, Index, Snap = Snap>,
 {
+    type Snapshot = Snap;
 }
+
+/// Typed [`Entities`](crate::durable::Entities) handle projected for a registered aggregate.
+pub type RegisteredEntities<Actors, A, Backend, Codec, Authority, Index> = HostedEntities<
+    A,
+    Backend,
+    Codec,
+    Authority,
+    <Actors as HasAggregate<A, Backend, Codec, Authority, Index>>::Snapshot,
+>;
+
+/// Typed [`EntityRef`] handle projected for one ID of a registered aggregate.
+pub type RegisteredEntityRef<Actors, A, Backend, Codec, Authority, Index> = EntityRef<
+    A,
+    Backend,
+    Codec,
+    Authority,
+    <Actors as HasAggregate<A, Backend, Codec, Authority, Index>>::Snapshot,
+>;
 
 #[diagnostic::on_unimplemented(
     message = "aggregate `{A}` was not registered on this `App`",
@@ -593,20 +517,29 @@ where
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
 {
-    fn family(running: &Self::Running) -> &AggregateFamily<A, Backend, Codec, Authority>;
+    type Snap: SnapshotPolicy<Backend, A, Codec>;
+
+    fn family(
+        running: &Self::Running,
+    ) -> &AggregateFamily<A, Backend, Codec, Authority, Self::Snap>;
 }
 
-impl<A, Backend, Codec, Authority, Slot, Older> SelectAggregate<A, Backend, Codec, Authority, Here>
-    for (Slot, Older)
+impl<A, Backend, Codec, Authority, Snap, Slot, Older>
+    SelectAggregate<A, Backend, Codec, Authority, Here> for (Slot, Older)
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
-    Slot: RegistrationSlot<Key = A, Started = AggregateFamily<A, Backend, Codec, Authority>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
+    Slot: RegistrationSlot<Key = A, Started = AggregateFamily<A, Backend, Codec, Authority, Snap>>,
     Older: StartRegistrations,
 {
-    fn family(running: &Self::Running) -> &AggregateFamily<A, Backend, Codec, Authority> {
+    type Snap = Snap;
+
+    fn family(
+        running: &Self::Running,
+    ) -> &AggregateFamily<A, Backend, Codec, Authority, Self::Snap> {
         &running.0
     }
 }
@@ -621,7 +554,11 @@ where
     Slot: RegistrationSlot,
     Older: SelectAggregate<A, Backend, Codec, Authority, Index>,
 {
-    fn family(running: &Self::Running) -> &AggregateFamily<A, Backend, Codec, Authority> {
+    type Snap = Older::Snap;
+
+    fn family(
+        running: &Self::Running,
+    ) -> &AggregateFamily<A, Backend, Codec, Authority, Self::Snap> {
         Older::family(&running.1)
     }
 }
@@ -639,7 +576,9 @@ where
     /// Obtain the cloneable [`Entities`](crate::durable::Entities) family handle
     /// for registered aggregate `A` (`B1`).
     #[must_use]
-    pub fn entities<A, Index>(&self) -> HostedEntities<A, Backend, Codec, Authority>
+    pub fn entities<A, Index>(
+        &self,
+    ) -> RegisteredEntities<Actors, A, Backend, Codec, Authority, Index>
     where
         A: Hosted,
         Backend: PolicyInbox + 'static,
@@ -662,7 +601,10 @@ where
     /// `app.entity::<Counter, _>("counter")`. Looking up an aggregate the
     /// application did not register does not compile.
     #[must_use]
-    pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A, Backend, Codec, Authority>
+    pub fn entity<A, Index>(
+        &self,
+        id: impl Into<A::Id>,
+    ) -> RegisteredEntityRef<Actors, A, Backend, Codec, Authority, Index>
     where
         A: Hosted,
         Backend: PolicyInbox + 'static,

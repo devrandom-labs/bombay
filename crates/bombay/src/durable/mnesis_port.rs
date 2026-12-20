@@ -27,8 +27,7 @@ pub use super::namespace::{AssignedKeys, Namespace, ScopeError};
 use super::outbox::{MnesisOutbox, OutboxStreamAddressing};
 use super::placement::{Assignments, Holder, PlacementScope};
 use super::reminder::{self, MnesisReminders, ScopeCacheState};
-use super::replay::{self, ReplayError};
-use super::snapshots::SnapshotClient;
+use super::replay::{self, NoSnapshots, ReplayError, SnapshotPolicy};
 use super::{
     AdvanceError, CommandGeneration, CommandOffer, Decide, DeduplicationStop, DurabilityMode,
     DurableRequest, EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError,
@@ -102,17 +101,19 @@ pub(crate) fn compute_stream_scope<Authority>(
 ///
 /// The port needs exclusive guarded-write access to its stream namespace. Raw
 /// appends and unguarded command writes bypass the retention and fencing checks.
-pub(crate) struct Mnesis<Backend, A: Hosted, Codec, Authority = Infallible> {
+pub(crate) struct Mnesis<Backend, A: Hosted, Codec, Authority = Infallible, Snap = NoSnapshots> {
     pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority>>,
     pub(super) namespace: Option<Namespace>,
     dedicated_family: Option<ProtocolName>,
     receipts: Receipts,
     reminder_cache: Arc<Mutex<ScopeCacheState>>,
-    snapshots: Option<SnapshotClient<A>>,
+    snapshots: Snap,
     aggregate: PhantomData<fn() -> A>,
 }
 
-impl<Backend, A: Hosted, Codec, Authority> Clone for Mnesis<Backend, A, Codec, Authority> {
+impl<Backend, A: Hosted, Codec, Authority, Snap: Clone> Clone
+    for Mnesis<Backend, A, Codec, Authority, Snap>
+{
     fn clone(&self) -> Self {
         Self {
             family: Arc::clone(&self.family),
@@ -126,7 +127,7 @@ impl<Backend, A: Hosted, Codec, Authority> Clone for Mnesis<Backend, A, Codec, A
     }
 }
 
-impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority> {
+impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority, NoSnapshots> {
     /// Host one aggregate on a configured store; replies are recorded.
     #[allow(dead_code, reason = "used directly by durable whitebox harnesses")]
     pub(crate) fn hosted(family: Arc<FamilyPort<Backend, Codec, Authority>>) -> Self {
@@ -148,14 +149,26 @@ impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority> 
             dedicated_family,
             receipts: Receipts::Record,
             reminder_cache: reminder::new_shared_cache(),
-            snapshots: None,
+            snapshots: NoSnapshots,
             aggregate: PhantomData,
         }
     }
+}
 
-    pub(crate) fn with_snapshots(mut self, client: Option<SnapshotClient<A>>) -> Self {
-        self.snapshots = client;
-        self
+impl<Backend, A: Hosted, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap> {
+    pub(crate) fn with_snapshots<NextSnap>(
+        self,
+        snapshots: NextSnap,
+    ) -> Mnesis<Backend, A, Codec, Authority, NextSnap> {
+        Mnesis {
+            family: self.family,
+            namespace: self.namespace,
+            dedicated_family: self.dedicated_family,
+            receipts: self.receipts,
+            reminder_cache: self.reminder_cache,
+            snapshots,
+            aggregate: PhantomData,
+        }
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
@@ -224,8 +237,8 @@ impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority> 
     }
 }
 
-impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority>
-    Mnesis<Backend, A, Codec, Authority>
+impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap>
+    Mnesis<Backend, A, Codec, Authority, Snap>
 {
     /// Install a window on a pristine stream or advance the existing window monotonically.
     ///
@@ -358,14 +371,18 @@ pub(super) type FreshResult<Backend, A, Codec, Authority> =
 pub(super) type PointResult<Backend, A, Codec, Authority> =
     Result<Point<PositionOf<Backend>>, ResolutionOf<Backend, A, Codec, Authority>>;
 
-impl<Backend, A: Hosted, Codec, Authority> sealed::Sealed for Mnesis<Backend, A, Codec, Authority> {}
+impl<Backend, A: Hosted, Codec, Authority, Snap> sealed::Sealed
+    for Mnesis<Backend, A, Codec, Authority, Snap>
+{
+}
 
-impl<Backend, A, Codec, Authority> DurablePort for Mnesis<Backend, A, Codec, Authority>
+impl<Backend, A, Codec, Authority, Snap> DurablePort for Mnesis<Backend, A, Codec, Authority, Snap>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     type Id = IdOf<A>;
     type Request = DurableRequest<A>;
@@ -461,12 +478,13 @@ pub(super) enum RunPointMode {
     Loaded,
 }
 
-impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority>
+impl<Backend, A, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     pub(super) async fn read_run_point(
         &self,
@@ -588,7 +606,7 @@ where
                 id.get().clone(),
                 stream,
                 read.head,
-                self.snapshots.as_ref(),
+                &self.snapshots,
                 &progress.scans,
             )
             .await
@@ -749,7 +767,7 @@ where
             id.get().clone(),
             stream,
             fresh.head,
-            self.snapshots.as_ref(),
+            &self.snapshots,
             scans,
         )
         .await
@@ -844,7 +862,7 @@ where
         };
         let prepared = match command::prepare(PrepareInput {
             root,
-            codec: &self.family.codec,
+            codec: self.family.codec.as_ref(),
             offer: execution.offer.command,
             command,
             receipts: self.receipts,
@@ -891,14 +909,14 @@ where
                     writer.floor = version;
                     if cache.apply().is_err() {
                         writer.cache = Cache::Reload;
-                    } else if let (Some(snapshots), Some(new_version), Cache::Ready(root)) =
-                        (&self.snapshots, version, &writer.cache)
-                        && snapshots.should_persist(expected, new_version)
-                        && let Ok(state) = root.state()
-                    {
-                        snapshots
-                            .commit(execution.stream, new_version, state.clone())
-                            .await;
+                    } else {
+                        self.maybe_commit_snapshot(
+                            execution.stream,
+                            expected,
+                            version,
+                            &writer.cache,
+                        )
+                        .await;
                     }
                 }
                 Err(_) => writer.cache = Cache::Reload,
@@ -923,6 +941,29 @@ where
         }
         drop(discarded);
         settled
+    }
+
+    async fn maybe_commit_snapshot(
+        &self,
+        stream: &StreamKey,
+        expected: Option<Version>,
+        version: Option<Version>,
+        cache: &Cache<A, Codec>,
+    ) {
+        if let (Some(new_version), Cache::Ready(root)) = (version, cache)
+            && self.snapshots.should_persist(expected, new_version)
+            && let Ok(state) = root.state()
+        {
+            self.snapshots
+                .commit(
+                    &self.family.store,
+                    &self.family.codec,
+                    stream,
+                    new_version,
+                    state,
+                )
+                .await;
+        }
     }
 
     fn settle_refusal(

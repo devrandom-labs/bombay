@@ -2395,9 +2395,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ec09a98bfa542bd4502b976833d8e1336d4265edf9c9b3495adf022a8918fc5"
+checksum = "9874683874a06ae44620ee790a0f930bfc5736d070fcda35efab02badb38e6d1"
 dependencies = [
  "arrayvec",
  "mnesis-macros",
@@ -2406,9 +2406,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-fjall"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06668a845f76f044ee55564155107d7d2630b42ba0b04f0db82a3d0d282f6efe"
+checksum = "a42afae9ba00e076132a94d3574a0d1f4cce888d426033d1a0c896da967d6a36"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2424,9 +2424,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-inmemory"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "615447baade1d64c1b0fb0d97827cab2646a62bf2fa166d0d386528ee11d16b4"
+checksum = "dbf887041443174cb0825944d9579bb42469966f68a20994cbf0c2d428235426"
 dependencies = [
  "bytes",
  "futures",
@@ -2439,9 +2439,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-macros"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86e93a09dab21313efdbc88f886d1d31e51647eef36a48cc8e37f916741f44f8"
+checksum = "e18be97272ae1e8d69cfb50ee10caf734202fc8189188674e6fe0672058b851e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2450,9 +2450,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-store"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb052cb601089a0903d76c7ddbf462496df253538f5f7d1bd0ab9c1b153755fc"
+checksum = "39bd0ede5efbddd87f3a7dbcbfaa3dcad5e45399b5bde0158c8dfe5daec359ee"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2468,9 +2468,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-wake"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76af2158f96184dcf394cff69fa651bf12a046aea975f2aa7109ee725711006c"
+checksum = "defc2dfcb39a2bd2eb8da8c96ebdd7e137f61310247f76814f368e65709adb43"
 dependencies = [
  "foldhash 0.2.0",
  "mnesis-store",

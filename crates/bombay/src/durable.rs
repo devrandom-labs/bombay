@@ -16,8 +16,8 @@ use mnesis_store::{Decode, Encode};
 use command::DecidedEvents;
 
 pub use crate::application::{
-    AggregateHosting, BackendSnapshots, ConfiguredOutboxDriver, ConfiguredReminderDriver,
-    CustomSnapshots, NoOutboxDriver, NoReminderDriver, NoSnapshots,
+    AggregateHosting, ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver,
+    NoReminderDriver,
 };
 pub use crate::domain::durable::{
     CommandGeneration, CommandId, DeduplicationRefusal, DeduplicationStop, HorizonError,
@@ -47,7 +47,7 @@ pub use outbox::{MnesisOutbox, MnesisOutboxError, OutboxMetadataError, OutboxStr
 pub use reminder::{
     MnesisReminders, MnesisRemindersError, ReminderMetadataError, ReminderStreamAddressing,
 };
-pub use replay::{IncompatibleEvent, Quarantine};
+pub use replay::{BackendSnapshots, CustomSnapshots, IncompatibleEvent, NoSnapshots, Quarantine};
 pub use stream_source::MnesisStreamSource;
 
 mod aggregate;
@@ -63,8 +63,7 @@ pub(crate) mod mnesis_types;
 pub(crate) mod namespace;
 pub(crate) mod outbox;
 pub(crate) mod reminder;
-mod replay;
-pub(crate) mod snapshots;
+pub(crate) mod replay;
 mod stream_source;
 
 pub mod placement;

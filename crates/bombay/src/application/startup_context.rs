@@ -16,7 +16,7 @@ use mnesis_store::inbox::PolicyInbox;
 
 use super::actor::{ActorRef, MethodCalls, ProtocolOf, RegisteredActor};
 #[cfg(feature = "durable")]
-use super::aggregate::{HasAggregate, SelectAggregate};
+use super::aggregate::{HasAggregate, RegisteredEntities, RegisteredEntityRef, SelectAggregate};
 use super::dynamic_supervisor::{
     DynamicSupervisorRef, HasDynamicSupervisor, SelectDynamicSupervisor,
 };
@@ -42,7 +42,7 @@ use crate::durable::mnesis_port::IdOf;
 use crate::durable::placement::Assignments;
 #[cfg(feature = "durable")]
 use crate::durable::{
-    ConfiguredStore, Entities, EntityRef, EventCodec, Hosted, MnesisOutbox, MnesisReminders,
+    ConfiguredStore, Entities, EventCodec, Hosted, MnesisOutbox, MnesisReminders,
 };
 use crate::entity::OptionalReceiveTimeout;
 #[cfg(feature = "remote")]
@@ -280,7 +280,9 @@ where
     /// Obtain the cloneable [`Entities`] family handle for an earlier
     /// registered aggregate `Aggregate`.
     #[must_use]
-    pub fn entities<Aggregate, Index>(&self) -> Entities<Aggregate, Backend, Codec, Authority>
+    pub fn entities<Aggregate, Index>(
+        &self,
+    ) -> RegisteredEntities<Actors, Aggregate, Backend, Codec, Authority, Index>
     where
         Aggregate: Hosted,
         Backend: PolicyInbox + 'static,
@@ -304,7 +306,7 @@ where
     pub fn entity<Aggregate, Index>(
         &self,
         id: impl Into<Aggregate::Id>,
-    ) -> EntityRef<Aggregate, Backend, Codec, Authority>
+    ) -> RegisteredEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index>
     where
         Aggregate: Hosted,
         Backend: PolicyInbox + 'static,

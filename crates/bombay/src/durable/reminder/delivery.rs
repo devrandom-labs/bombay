@@ -96,12 +96,13 @@ async fn verify_active_claim<Backend: PolicyInbox + 'static>(
     Ok(())
 }
 
-impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority>
+impl<Backend, A, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: crate::durable::replay::SnapshotPolicy<Backend, A, Codec>,
 {
     async fn activate_cold_writer(
         &self,

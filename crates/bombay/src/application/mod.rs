@@ -36,10 +36,7 @@ pub use actor::{
     ReplyHandle,
 };
 #[cfg(feature = "durable")]
-pub use aggregate::{
-    AggregateHosting, AggregateRegistration, BackendSnapshots, CustomSnapshots, HasAggregate,
-    HostedAggregate, NoSnapshots,
-};
+pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
 #[cfg(feature = "durable")]
 pub use durable_drivers::{
     ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,

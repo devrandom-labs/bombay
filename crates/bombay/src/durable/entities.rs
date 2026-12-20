@@ -14,6 +14,7 @@ use crate::entity::{
 use super::aggregate::{EntityRef, Hosting};
 use super::mnesis_port::{IdOf, Mnesis};
 use super::placement::Assignments;
+use super::replay::{NoSnapshots, SnapshotPolicy};
 use super::{EventCodec, Hosted};
 
 /// Cloneable typed authority over the Entity family of hosted aggregate `A` (`B1`).
@@ -24,28 +25,38 @@ use super::{EventCodec, Hosted};
 ///
 /// Every [`Self::get`] lookup projects a typed [`EntityRef`] whose commands
 /// serialize per entity ID and execute concurrently across distinct IDs.
-pub struct Entities<A, Backend, Codec = JsonCodec, Authority = Infallible>
+#[allow(
+    private_bounds,
+    reason = "snapshot policy implementations are sealed inside bombay::durable"
+)]
+pub struct Entities<A, Backend, Codec = JsonCodec, Authority = Infallible, Snap = NoSnapshots>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
-    family: RawEntities<Hosting<Backend, A, Codec, Authority>>,
-    port: Mnesis<Backend, A, Codec, Authority>,
+    family: RawEntities<Hosting<Backend, A, Codec, Authority, Snap>>,
+    port: Mnesis<Backend, A, Codec, Authority, Snap>,
     allocations: ApplicationAddresses,
 }
 
-impl<A, Backend, Codec, Authority> Entities<A, Backend, Codec, Authority>
+#[allow(
+    private_bounds,
+    reason = "snapshot policy implementations are sealed inside bombay::durable"
+)]
+impl<A, Backend, Codec, Authority, Snap> Entities<A, Backend, Codec, Authority, Snap>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     pub(crate) const fn new(
-        family: RawEntities<Hosting<Backend, A, Codec, Authority>>,
-        port: Mnesis<Backend, A, Codec, Authority>,
+        family: RawEntities<Hosting<Backend, A, Codec, Authority, Snap>>,
+        port: Mnesis<Backend, A, Codec, Authority, Snap>,
         allocations: ApplicationAddresses,
     ) -> Self {
         Self {
@@ -57,7 +68,7 @@ where
 
     /// Obtain the typed [`EntityRef`] for `id`.
     #[must_use]
-    pub fn get(&self, id: impl Into<A::Id>) -> EntityRef<A, Backend, Codec, Authority> {
+    pub fn get(&self, id: impl Into<A::Id>) -> EntityRef<A, Backend, Codec, Authority, Snap> {
         EntityRef::new(
             self.family.clone(),
             self.port.clone(),
@@ -81,12 +92,17 @@ where
     }
 }
 
-impl<A, Backend, Codec, Authority> Clone for Entities<A, Backend, Codec, Authority>
+#[allow(
+    private_bounds,
+    reason = "snapshot policy implementations are sealed inside bombay::durable"
+)]
+impl<A, Backend, Codec, Authority, Snap> Clone for Entities<A, Backend, Codec, Authority, Snap>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -97,12 +113,17 @@ where
     }
 }
 
-impl<A, Backend, Codec, Authority> fmt::Debug for Entities<A, Backend, Codec, Authority>
+#[allow(
+    private_bounds,
+    reason = "snapshot policy implementations are sealed inside bombay::durable"
+)]
+impl<A, Backend, Codec, Authority, Snap> fmt::Debug for Entities<A, Backend, Codec, Authority, Snap>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

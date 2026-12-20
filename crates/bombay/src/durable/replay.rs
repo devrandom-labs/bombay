@@ -2,18 +2,187 @@
 //! Writer startup calls this after the guarded inbox grants authority.
 
 use core::borrow::Borrow;
+use core::future::Future;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::pin;
+use std::sync::Arc;
 
 use futures_util::TryStreamExt;
 use mnesis::{Aggregate, AggregateRoot, EventOf, KernelError, Version};
 #[cfg(test)]
 use mnesis_store::inbox::{CommandInbox, CommandKey, CommandLookup};
-use mnesis_store::{Decode, PersistedEnvelope, RawEventStore, SchemaVersion, Store, StreamKey};
+use mnesis_store::state::{
+    CodecSnapshotStore, EveryNEvents, Hydrated, PersistTrigger, SnapshotStore,
+};
+use mnesis_store::{
+    Decode, Encode, PersistedEnvelope, RawEventStore, SchemaVersion, Store, StreamKey,
+};
 
 use crate::entity::Scans;
 
 use super::Hosted;
-use super::snapshots::SnapshotClient;
+
+const SNAPSHOT_SCHEMA_V1: NonZeroU32 = NonZeroU32::MIN;
+
+/// Default zero-size marker when an aggregate has no automatic snapshot persistence (`B14`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSnapshots;
+
+/// Snapshot persistence using the store backend's native `SnapshotStore<Vec<u8>, Version>` (`B14`).
+#[derive(Clone, Copy, Debug)]
+pub struct BackendSnapshots {
+    pub(crate) cadence: NonZeroU64,
+}
+
+/// Snapshot persistence using an explicit `SnapshotStore<A::State, Version>` (`B14`).
+#[derive(Debug)]
+pub struct CustomSnapshots<SS> {
+    pub(crate) cadence: NonZeroU64,
+    pub(crate) store: Arc<SS>,
+}
+
+impl<SS> Clone for CustomSnapshots<SS> {
+    fn clone(&self) -> Self {
+        Self {
+            cadence: self.cadence,
+            store: Arc::clone(&self.store),
+        }
+    }
+}
+
+/// Static monomorphized snapshot persistence strategy (`B14`, zero `dyn`, zero custodian actor).
+pub(crate) trait SnapshotPolicy<Backend, A: Hosted, Codec>:
+    Clone + Send + Sync + 'static
+{
+    fn should_persist(&self, old_version: Option<Version>, new_version: Version) -> bool;
+
+    fn hydrate<'a>(
+        &'a self,
+        store: &'a Store<Backend>,
+        codec: &'a Arc<Codec>,
+        stream: &'a StreamKey,
+    ) -> impl Future<Output = Option<(Version, A::State)>> + Send + 'a;
+
+    fn commit<'a>(
+        &'a self,
+        store: &'a Store<Backend>,
+        codec: &'a Arc<Codec>,
+        stream: &'a StreamKey,
+        version: Version,
+        state: &'a A::State,
+    ) -> impl Future<Output = ()> + Send + 'a;
+}
+
+impl<Backend, A: Hosted, Codec> SnapshotPolicy<Backend, A, Codec> for NoSnapshots {
+    fn should_persist(&self, _old_version: Option<Version>, _new_version: Version) -> bool {
+        false
+    }
+
+    fn hydrate<'a>(
+        &'a self,
+        _store: &'a Store<Backend>,
+        _codec: &'a Arc<Codec>,
+        _stream: &'a StreamKey,
+    ) -> impl Future<Output = Option<(Version, A::State)>> + Send + 'a {
+        core::future::ready(None)
+    }
+
+    fn commit<'a>(
+        &'a self,
+        _store: &'a Store<Backend>,
+        _codec: &'a Arc<Codec>,
+        _stream: &'a StreamKey,
+        _version: Version,
+        _state: &'a A::State,
+    ) -> impl Future<Output = ()> + Send + 'a {
+        core::future::ready(())
+    }
+}
+
+impl<Backend, A, Codec> SnapshotPolicy<Backend, A, Codec> for BackendSnapshots
+where
+    Backend: SnapshotStore<Vec<u8>, Version> + Send + Sync + 'static,
+    A: Hosted,
+    Codec:
+        Encode<A::State> + for<'s> Decode<A::State, Output<'s> = A::State> + Send + Sync + 'static,
+{
+    fn should_persist(&self, old_version: Option<Version>, new_version: Version) -> bool {
+        EveryNEvents(self.cadence).should_persist(
+            old_version,
+            new_version,
+            core::iter::empty::<&str>(),
+        )
+    }
+
+    async fn hydrate<'a>(
+        &'a self,
+        store: &'a Store<Backend>,
+        codec: &'a Arc<Codec>,
+        stream: &'a StreamKey,
+    ) -> Option<(Version, A::State)> {
+        let bridged = CodecSnapshotStore::new(store, Arc::clone(codec));
+        match bridged.hydrate(stream, SNAPSHOT_SCHEMA_V1).await {
+            Ok(Hydrated::Found { position, state }) => Some((position, state)),
+            Ok(Hydrated::Absent | Hydrated::Stale { .. }) | Err(_) => None,
+        }
+    }
+
+    async fn commit<'a>(
+        &'a self,
+        store: &'a Store<Backend>,
+        codec: &'a Arc<Codec>,
+        stream: &'a StreamKey,
+        version: Version,
+        state: &'a A::State,
+    ) {
+        let bridged = CodecSnapshotStore::new(store, Arc::clone(codec));
+        let _best_effort = bridged
+            .commit(stream, SNAPSHOT_SCHEMA_V1, version, state)
+            .await;
+    }
+}
+
+impl<Backend, A, Codec, SS> SnapshotPolicy<Backend, A, Codec> for CustomSnapshots<SS>
+where
+    Backend: Send + Sync + 'static,
+    A: Hosted,
+    Codec: Send + Sync + 'static,
+    SS: SnapshotStore<A::State, Version> + Send + Sync + 'static,
+{
+    fn should_persist(&self, old_version: Option<Version>, new_version: Version) -> bool {
+        EveryNEvents(self.cadence).should_persist(
+            old_version,
+            new_version,
+            core::iter::empty::<&str>(),
+        )
+    }
+
+    async fn hydrate<'a>(
+        &'a self,
+        _store: &'a Store<Backend>,
+        _codec: &'a Arc<Codec>,
+        stream: &'a StreamKey,
+    ) -> Option<(Version, A::State)> {
+        match self.store.hydrate(stream, SNAPSHOT_SCHEMA_V1).await {
+            Ok(Hydrated::Found { position, state }) => Some((position, state)),
+            Ok(Hydrated::Absent | Hydrated::Stale { .. }) | Err(_) => None,
+        }
+    }
+
+    async fn commit<'a>(
+        &'a self,
+        _store: &'a Store<Backend>,
+        _codec: &'a Arc<Codec>,
+        stream: &'a StreamKey,
+        version: Version,
+        state: &'a A::State,
+    ) {
+        let _best_effort = self
+            .store
+            .commit(stream, SNAPSHOT_SCHEMA_V1, version, state)
+            .await;
+    }
+}
 
 pub(super) type EventError<A, Codec> = IncompatibleEvent<<Codec as Decode<EventOf<A>>>::Error>;
 type ReplayResult<Backend, A, Codec> =
@@ -67,19 +236,20 @@ pub(super) async fn lookup<Backend: CommandInbox>(
 }
 
 /// Replay into a private root, consulting `snapshots` first when configured (`B14`).
-pub(super) async fn replay_with_snapshot<Backend, A, Codec>(
+pub(super) async fn replay_with_snapshot<Backend, A, Codec, Snap>(
     store: &Store<Backend>,
-    codec: &Codec,
+    codec: &Arc<Codec>,
     id: A::Id,
     stream: &StreamKey,
     expected_head: Option<Version>,
-    snapshots: Option<&SnapshotClient<A>>,
+    snapshots: &Snap,
     scans: &Scans,
 ) -> ReplayResult<Backend, A, Codec>
 where
     Backend: RawEventStore,
     A: Hosted,
     Codec: for<'event> Decode<EventOf<A>, Output<'event>: Borrow<EventOf<A>>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     let _permit = scans.acquire().await;
     let result = read_with_snapshot(store, codec, id, stream, expected_head, snapshots).await;
@@ -111,28 +281,28 @@ where
     result
 }
 
-async fn read_with_snapshot<Backend, A, Codec>(
+async fn read_with_snapshot<Backend, A, Codec, Snap>(
     store: &Store<Backend>,
-    codec: &Codec,
+    codec: &Arc<Codec>,
     id: A::Id,
     stream: &StreamKey,
     expected_head: Option<Version>,
-    snapshots: Option<&SnapshotClient<A>>,
+    snapshots: &Snap,
 ) -> ReplayResult<Backend, A, Codec>
 where
     Backend: RawEventStore,
     A: Hosted,
     Codec: for<'event> Decode<EventOf<A>, Output<'event>: Borrow<EventOf<A>>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
 {
-    if let Some(client) = snapshots
-        && let Some(found) = client.hydrate(stream).await
-        && expected_head.is_none_or(|head| found.version <= head)
+    if let Some((snap_version, snap_state)) = snapshots.hydrate(store, codec, stream).await
+        && expected_head.is_none_or(|head| snap_version <= head)
     {
-        let mut root = AggregateRoot::<A>::restore(id, found.state, found.version);
-        if expected_head == Some(found.version) {
+        let mut root = AggregateRoot::<A>::restore(id, snap_state, snap_version);
+        if expected_head == Some(snap_version) {
             return Ok(root);
         }
-        let Some(from_version) = found.version.next() else {
+        let Some(from_version) = snap_version.next() else {
             return Ok(root);
         };
         let read_error = |cause| ReplayError::Read {
@@ -146,13 +316,13 @@ where
             .map_err(read_error)?;
         let mut history = pin!(history);
         while let Some(original) = history.try_next().await.map_err(read_error)? {
-            if let Err(cause) = apply(codec, &mut root, &original) {
+            if let Err(cause) = apply(codec.as_ref(), &mut root, &original) {
                 return Err(ReplayError::Quarantined(Quarantine { original, cause }));
             }
         }
         return Ok(root);
     }
-    read(store, codec, id, stream).await
+    read(store, codec.as_ref(), id, stream).await
 }
 
 pub(super) async fn read<Backend, A, Codec>(

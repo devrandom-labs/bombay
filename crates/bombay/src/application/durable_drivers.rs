@@ -28,9 +28,7 @@ use tokio::task::yield_now;
 use crate::address::MailAddr;
 use crate::capabilities::interpreters::{CustodyRunnable, CustodyTask};
 use crate::domain::durable::HostingEpoch;
-use crate::durable::mnesis_port::{IdOf, Mnesis};
-use crate::durable::placement::Assignments;
-use crate::durable::{EventCodec, Hosted, MnesisOutbox, MnesisReminders, OutboxStreamAddressing};
+use crate::durable::{MnesisOutbox, MnesisReminders, OutboxStreamAddressing};
 use crate::launch::keep_unread;
 use crate::local::outbox_relay::{OutboxRelay, OutboxRelayConfig};
 use crate::local::reminder_dispatcher::{
@@ -126,57 +124,50 @@ impl<Delivery, Clock> ConfiguredReminderDriver<Delivery, Clock> {
 }
 
 /// Static starter contract for optional outbox drivers on `HostedAggregate`.
-pub(crate) trait StartOutboxDriver<Backend, A, Codec, Authority>: Send + 'static
+pub(crate) trait StartOutboxDriver<Backend>: Send + 'static
 where
     Backend: PolicyInbox + 'static,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
 {
-    fn start_outbox_driver<'a>(
+    fn start_outbox_driver(
         self,
-        port: &'a Mnesis<Backend, A, Codec, Authority>,
-        custody: &'a mut Custody,
-    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + 'a;
+        store: Store<Backend>,
+        addressing: OutboxStreamAddressing,
+        outbox: MnesisOutbox<Backend>,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + '_;
 }
 
-impl<Backend, A, Codec, Authority> StartOutboxDriver<Backend, A, Codec, Authority>
-    for NoOutboxDriver
+impl<Backend> StartOutboxDriver<Backend> for NoOutboxDriver
 where
     Backend: PolicyInbox + 'static,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
 {
-    fn start_outbox_driver<'a>(
+    fn start_outbox_driver(
         self,
-        _port: &'a Mnesis<Backend, A, Codec, Authority>,
-        _custody: &'a mut Custody,
-    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + 'a {
+        _store: Store<Backend>,
+        _addressing: OutboxStreamAddressing,
+        _outbox: MnesisOutbox<Backend>,
+        _custody: &mut Custody,
+    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + '_ {
         core::future::ready(Ok(()))
     }
 }
 
-impl<Backend, A, Codec, Authority, Transport, Clock> StartOutboxDriver<Backend, A, Codec, Authority>
+impl<Backend, Transport, Clock> StartOutboxDriver<Backend>
     for ConfiguredOutboxDriver<Transport, Clock>
 where
     Backend: PolicyInbox + WakeSource<Error: Send + Sync + 'static> + 'static,
     <Backend as RawEventStore>::AllStream: Unpin,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Transport: OutboxTransportPort,
     Clock: OutboxClock,
 {
-    async fn start_outbox_driver<'a>(
+    async fn start_outbox_driver(
         self,
-        port: &'a Mnesis<Backend, A, Codec, Authority>,
-        custody: &'a mut Custody,
+        store: Store<Backend>,
+        addressing: OutboxStreamAddressing,
+        outbox: MnesisOutbox<Backend>,
+        custody: &mut Custody,
     ) -> Result<(), StartupRefusal> {
-        let store = port.family.store.clone();
-        let addressing = port.outbox_addressing();
-        let outbox = Arc::new(port.outbox());
-        let relay = OutboxRelay::new(outbox, self.transport, self.config);
+        let relay = OutboxRelay::new(Arc::new(outbox), self.transport, self.config);
         let (stop_tx, stop_rx) = watch::channel(false);
         let actor = OutboxDriverCustodian {
             job: Some(OutboxDriverJob {
@@ -198,57 +189,50 @@ where
 }
 
 /// Static starter contract for optional reminder drivers on `HostedAggregate`.
-pub(crate) trait StartReminderDriver<Backend, A, Codec, Authority>: Send + 'static
+pub(crate) trait StartReminderDriver<Backend>: Send + 'static
 where
     Backend: PolicyInbox + 'static,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
 {
-    fn start_reminder_driver<'a>(
+    fn start_reminder_driver(
         self,
-        port: &'a Mnesis<Backend, A, Codec, Authority>,
-        custody: &'a mut Custody,
-    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + 'a;
+        store: Store<Backend>,
+        addressing: OutboxStreamAddressing,
+        reminders: MnesisReminders<Backend>,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + '_;
 }
 
-impl<Backend, A, Codec, Authority> StartReminderDriver<Backend, A, Codec, Authority>
-    for NoReminderDriver
+impl<Backend> StartReminderDriver<Backend> for NoReminderDriver
 where
     Backend: PolicyInbox + 'static,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
 {
-    fn start_reminder_driver<'a>(
+    fn start_reminder_driver(
         self,
-        _port: &'a Mnesis<Backend, A, Codec, Authority>,
-        _custody: &'a mut Custody,
-    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + 'a {
+        _store: Store<Backend>,
+        _addressing: OutboxStreamAddressing,
+        _reminders: MnesisReminders<Backend>,
+        _custody: &mut Custody,
+    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + '_ {
         core::future::ready(Ok(()))
     }
 }
 
-impl<Backend, A, Codec, Authority, Delivery, Clock>
-    StartReminderDriver<Backend, A, Codec, Authority> for ConfiguredReminderDriver<Delivery, Clock>
+impl<Backend, Delivery, Clock> StartReminderDriver<Backend>
+    for ConfiguredReminderDriver<Delivery, Clock>
 where
     Backend: PolicyInbox + WakeSource<Error: Send + Sync + 'static> + 'static,
     <Backend as RawEventStore>::AllStream: Unpin,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Delivery: ReminderDeliveryPort,
     Clock: PersistentClockPort,
 {
-    async fn start_reminder_driver<'a>(
+    async fn start_reminder_driver(
         self,
-        port: &'a Mnesis<Backend, A, Codec, Authority>,
-        custody: &'a mut Custody,
+        store: Store<Backend>,
+        addressing: OutboxStreamAddressing,
+        reminders: MnesisReminders<Backend>,
+        custody: &mut Custody,
     ) -> Result<(), StartupRefusal> {
-        let store = port.family.store.clone();
-        let addressing = port.outbox_addressing();
-        let reminders = Arc::new(port.reminders());
-        let dispatcher = ReminderDispatcher::new(reminders, self.delivery, self.config);
+        let dispatcher = ReminderDispatcher::new(Arc::new(reminders), self.delivery, self.config);
         let (stop_tx, stop_rx) = watch::channel(false);
         let actor = ReminderDriverCustodian {
             job: Some(ReminderDriverJob {
