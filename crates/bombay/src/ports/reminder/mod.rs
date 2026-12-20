@@ -5,8 +5,6 @@
 //! `mnesis*`, `zenoh*`, `axum*`, or `serde*` types.
 
 mod codec;
-mod config;
-mod dispatcher;
 mod proposal;
 
 use std::cmp::Ordering;
@@ -28,17 +26,16 @@ pub use crate::domain::durable::{
     ReminderRefusal, ReminderSchedule, ReminderScheduleMachine, ReminderStop, ReminderUpdate,
     ReplayLimitOutOfRange, StreamScope,
 };
+pub use crate::local::reminder_dispatcher::{
+    PaginationStatus, ReminderConfigError, ReminderCycleReport, ReminderDispatcher,
+    ReminderDispatcherConfig, ReminderDispatcherError, ReminderDispatcherHandle,
+    ReminderItemFailure, ReminderShutdownReason, ReminderShutdownReport,
+};
 pub use crate::ports::outbox::OwnedStreamScope;
 pub use codec::{
     DecodedReminderCommand, ReminderCommandDecodeError, canonical_reminder_command_bytes,
     decode_reminder_command_bytes,
 };
-pub use config::{
-    PaginationStatus, ReminderConfigError, ReminderCycleReport, ReminderDispatcherConfig,
-    ReminderDispatcherError, ReminderDispatcherHandle, ReminderItemFailure, ReminderShutdownReason,
-    ReminderShutdownReport,
-};
-pub use dispatcher::ReminderDispatcher;
 pub use proposal::{
     OwnedReminderClaimWrite, ReminderClaimProposal, ReminderConsumptionProposal, ReminderDispatch,
 };
@@ -222,7 +219,7 @@ impl OwnedReminderClaim {
         &self.original
     }
 
-    pub(super) fn original_arc(&self) -> Arc<[u8]> {
+    pub(crate) fn original_arc(&self) -> Arc<[u8]> {
         Arc::clone(&self.original)
     }
 }
@@ -727,7 +724,7 @@ impl ReminderRecord {
         &self.payload
     }
 
-    pub(super) fn payload_arc(&self) -> Arc<[u8]> {
+    pub(crate) fn payload_arc(&self) -> Arc<[u8]> {
         Arc::clone(&self.payload)
     }
 }

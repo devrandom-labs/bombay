@@ -25,15 +25,12 @@ use crate::domain::placement::{
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 use crate::durable::placement::{Assignment, AssignmentRequest, InMemoryAssignmentError};
 
-use super::membership::{MemberEligibility, MembershipPolicy, StaticMembership};
-use super::migration::{
-    AbortOutcome, AttemptEnd, HandoffRecord, MigrationAuthorityPort, MigrationPortError,
-    MigrationRead, MigrationRefusal, MigrationStanding, PlannedHandoff, QuiescedImage,
-};
-use super::snapshot::{PlacementRead, PlacementReadError, PlacementRow, SourceFreeze};
-use super::{
-    AuthorityClock, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, OwnedPlacementRefusal,
-    PlacementAuthorityPort, PlacementPortError,
+use crate::ports::placement::{
+    AbortOutcome, AttemptEnd, AuthorityClock, GrantAcquisition, GrantAcquisitionMode, GrantRenewal,
+    HandoffRecord, MemberEligibility, MembershipPolicy, MigrationAuthorityPort, MigrationPortError,
+    MigrationRead, MigrationRefusal, MigrationStanding, OwnedPlacementRefusal,
+    PlacementAuthorityPort, PlacementPortError, PlacementRead, PlacementReadError, PlacementRow,
+    PlannedHandoff, QuiescedImage, SourceFreeze, StaticMembership,
 };
 
 /// Validated bounds for [`InMemoryPlacementAuthority`].

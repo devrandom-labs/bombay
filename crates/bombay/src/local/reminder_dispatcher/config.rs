@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::{JoinError, JoinHandle};
 
-use super::{HostingEpoch, OwnedReminderKey, PersistentTimestamp, ReminderRefusal};
+use crate::ports::reminder::{
+    HostingEpoch, OwnedReminderKey, PersistentTimestamp, ReminderRefusal,
+};
 
 const STANDARD_MAX_IN_FLIGHT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(15);
 const STANDARD_BATCH_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);

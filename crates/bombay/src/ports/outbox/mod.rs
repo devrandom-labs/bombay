@@ -4,9 +4,6 @@
 //! boundary carriers around the pure Layer 2a `domain::durable::outbox` state machine
 //! without leaking `mnesis*`, `zenoh*`, `axum*`, or `serde*` types.
 
-mod config;
-mod relay;
-
 use std::cmp::Ordering;
 use std::error::Error;
 use std::future::Future;
@@ -24,12 +21,11 @@ pub use crate::domain::durable::{
     PublicationAck, PublicationConfirmation, PublicationObservation, PublicationRefusal,
     ReconciliationObservation, StreamScope, UncertainPublication,
 };
-pub use config::{
-    OutboxConfigError, OutboxCycleReport, OutboxItemFailure, OutboxRelayConfig, OutboxRelayError,
-    OutboxRelayHandle, OutboxRetryPolicy, OutboxShutdownReason, OutboxShutdownReport,
-    TerminalPoisonDisposition,
+pub use crate::local::outbox_relay::{
+    OutboxConfigError, OutboxCycleReport, OutboxItemFailure, OutboxRelay, OutboxRelayConfig,
+    OutboxRelayError, OutboxRelayHandle, OutboxRetryPolicy, OutboxShutdownReason,
+    OutboxShutdownReport, TerminalPoisonDisposition,
 };
-pub use relay::OutboxRelay;
 
 /// Owned stream identity mirroring [`StreamScope`].
 ///
@@ -998,7 +994,7 @@ pub struct OutboxDispatch {
 }
 
 impl OutboxDispatch {
-    pub(super) const fn new(intent: OwnedOutboxIntent, epoch: HostingEpoch, revision: u64) -> Self {
+    pub(crate) const fn new(intent: OwnedOutboxIntent, epoch: HostingEpoch, revision: u64) -> Self {
         Self {
             intent,
             epoch,

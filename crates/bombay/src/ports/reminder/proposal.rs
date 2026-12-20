@@ -386,7 +386,7 @@ pub struct ReminderDispatch {
 }
 
 impl ReminderDispatch {
-    pub(super) const fn new(
+    pub(crate) const fn new(
         delivery: OwnedReminderDelivery,
         payload: Arc<[u8]>,
         original: Arc<[u8]>,
