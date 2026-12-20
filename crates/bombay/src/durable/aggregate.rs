@@ -194,6 +194,9 @@ where
     /// The guarded inbox stopped the command with typed evidence.
     #[error("the store stopped the command with typed evidence")]
     Store(Box<ResolutionOf<Backend, A, Codec, Authority>>),
+    /// The store family was fail-closed poisoned by a fatal durability fault (`B5`).
+    #[error("the store family was fail-closed poisoned by a fatal durability fault")]
+    StorePoisoned,
 }
 
 impl<Backend, A, Codec, Authority> fmt::Debug for EntityError<Backend, A, Codec, Authority>
@@ -271,9 +274,11 @@ where
                     Resolution::Quarantined(_) => "Quarantined",
                     Resolution::Prepare(_) => "Prepare",
                     Resolution::Uncertain(_) => "Uncertain",
+                    Resolution::StorePoisoned => "StorePoisoned",
                 };
                 formatter.debug_tuple("Store").field(&reason).finish()
             }
+            Self::StorePoisoned => formatter.write_str("StorePoisoned"),
         }
     }
 }
@@ -779,6 +784,9 @@ where
     pub async fn issue_command_id(
         &self,
     ) -> Result<OrdinaryCommandId, Failed<Backend, A, Codec, Authority>> {
+        if self.port.is_poisoned() {
+            return Err(EntityError::StorePoisoned);
+        }
         match self.port.issue(&self.id).await {
             Err(IssueError::Policy(PolicyError::Missing)) => {}
             issued => return issued.map_err(EntityError::Issue),
@@ -800,6 +808,9 @@ where
         issued: CommandGeneration,
         expired: Option<CommandGeneration>,
     ) -> Result<(), Failed<Backend, A, Codec, Authority>> {
+        if self.port.is_poisoned() {
+            return Err(EntityError::StorePoisoned);
+        }
         self.port
             .advance(&self.id, issued, expired)
             .await
@@ -850,6 +861,7 @@ where
             }
             (Resolution::ReminderRefused(refusal), _) => EntityError::ReminderRefused(refusal),
             (Resolution::Advance(cause), _) => EntityError::Advance(cause),
+            (Resolution::StorePoisoned, _) => EntityError::StorePoisoned,
             (other, _) => EntityError::Store(Box::new(other)),
         }
     }

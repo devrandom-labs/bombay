@@ -3,6 +3,8 @@
 mod actor;
 #[cfg(feature = "durable")]
 mod aggregate;
+#[cfg(feature = "durable")]
+mod durable_drivers;
 mod dynamic_supervisor;
 mod endpoint;
 #[cfg(feature = "axum")]
@@ -31,7 +33,14 @@ pub use actor::{
     ReplyHandle,
 };
 #[cfg(feature = "durable")]
-pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
+pub use aggregate::{
+    AggregateHosting, AggregateRegistration, BackendSnapshots, CustomSnapshots, HasAggregate,
+    HostedAggregate, NoSnapshots,
+};
+#[cfg(feature = "durable")]
+pub use durable_drivers::{
+    ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,
+};
 pub use dynamic_supervisor::{
     DynamicStopError, DynamicSupervisorEntry, DynamicSupervisorError, DynamicSupervisorKey,
     DynamicSupervisorPolicy, DynamicSupervisorRef, HasDynamicSupervisor, StartedChild,
@@ -59,6 +68,8 @@ use core::fmt;
 use core::future::{Future, IntoFuture, poll_fn};
 use core::marker::PhantomData;
 use core::pin::Pin;
+#[cfg(feature = "durable")]
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use core::task::Poll;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -250,12 +261,28 @@ where
                 mailbox_capacity: self.mailbox_capacity,
             },
             actors: Vec::new(),
+            internal_pre_family: Vec::new(),
+            internal_post_family: Vec::new(),
             #[cfg(feature = "durable")]
             families: Vec::new(),
             #[cfg(feature = "durable")]
             claimed_stream_scopes: Vec::new(),
+            #[cfg(feature = "durable")]
+            store_faulted: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "durable")]
+            mesh_withdraw_tx: None,
             stop,
         };
+        #[cfg(feature = "durable")]
+        if self.actors.needs_fault_withdrawal() {
+            match Identity::fault_withdraw_hook(&mesh, &mut custody).await {
+                Ok(tx) => custody.mesh_withdraw_tx = tx,
+                Err(refusal) => {
+                    let _closed = Identity::close(mesh).await;
+                    return Err(refusal.after_retiring(custody.retire().await));
+                }
+            }
+        }
         let actors = match self.actors.start_with_identity(&mut custody, &mesh).await {
             Ok(actors) => actors,
             Err(refusal) => {
@@ -336,12 +363,22 @@ pub(crate) struct Custody {
     entities: EntityHost,
     /// Every started root in start order; retirement walks it backwards.
     actors: Vec<RunningActor>,
+    /// Supervised runtime custodians that retire after user actors and before aggregate families.
+    internal_pre_family: Vec<RunningActor>,
+    /// Supervised runtime custodians that retire after aggregate families.
+    internal_post_family: Vec<RunningActor>,
     /// Every hosted aggregate family in start order; retires after every actor.
     #[cfg(feature = "durable")]
     families: Vec<FamilyRetiring>,
     /// Claimed aggregate stream scopes across eager and `actor_with` registrations.
     #[cfg(feature = "durable")]
     claimed_stream_scopes: Vec<RegisteredStreamScope>,
+    /// Latched when a hosted store escalates under `StoreFaultEscalation::FailClosedShutdown` (`B5`).
+    #[cfg(feature = "durable")]
+    store_faulted: Arc<AtomicBool>,
+    /// Optional mesh discovery withdrawal trigger for `FailClosedShutdown` (`B5`).
+    #[cfg(feature = "durable")]
+    mesh_withdraw_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     /// Latched once any `StopHandle` requests the stop.
     pub(crate) stop: watch::Sender<bool>,
 }
@@ -359,6 +396,42 @@ impl Custody {
     /// Own one started root's lifecycle.
     pub(crate) fn track(&mut self, actor: RunningActor) {
         self.actors.push(actor);
+    }
+
+    /// Own one internal runtime custodian retiring before aggregate families.
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(
+            dead_code,
+            reason = "used by durable idle-passivation and driver custodians"
+        )
+    )]
+    pub(crate) fn track_internal_pre_family(&mut self, actor: RunningActor) {
+        self.internal_pre_family.push(actor);
+    }
+
+    /// Own one internal runtime custodian retiring after aggregate families.
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(
+            dead_code,
+            reason = "used by durable snapshot and fault-withdraw custodians"
+        )
+    )]
+    pub(crate) fn track_internal_post_family(&mut self, actor: RunningActor) {
+        self.internal_post_family.push(actor);
+    }
+
+    #[cfg(feature = "durable")]
+    pub(crate) fn attach_store_fault_monitor(
+        &self,
+        monitor: &crate::durable::fault_escalation::StoreFaultMonitor,
+    ) {
+        monitor.attach_app_custody(
+            &self.stop,
+            &self.store_faulted,
+            self.mesh_withdraw_tx.as_ref(),
+        );
     }
 
     /// Own one hosted aggregate family's retirement.
@@ -389,65 +462,16 @@ impl Custody {
     async fn retire(self) -> Retired {
         let mut rows = Vec::with_capacity(self.actors.len());
         let mut unjoined = None;
+        let mut internal_failures = ActorFailureAssessment::NoFailuresFound;
         for running in self.actors.into_iter().rev() {
-            // A registered mailbox waker can unwind the request; the actor is
-            // still joined and every earlier actor still retires.
-            let (request, after) = match catch_unwind(AssertUnwindSafe(|| {
-                (running.request_shutdown)()
-            })) {
-                // Already stopping or stopped is the state this request asks for.
-                Ok(
-                    Ok(())
-                    | Err(ShutdownRejection::AlreadyStopping | ShutdownRejection::AlreadyStopped),
-                ) => (
-                    ActorFailureAssessment::NoFailuresFound,
-                    JoinAfter::ShutdownRequest,
-                ),
-                Err(_waker_panic) => (ActorFailureAssessment::FailuresFound, JoinAfter::Unwound),
-            };
-            let ReportedJoin {
-                joined,
-                notifications,
-                unread,
-            } = (running.join)(after).await;
-            let published = running.retirement.try_get();
-            let (disposal, join_error) = match joined {
-                Ok(Ok(())) => (ActorFailureAssessment::NoFailuresFound, None),
-                Ok(Err(actor_task)) => (ActorFailureAssessment::FailuresFound, Some(actor_task)),
-                Err(error) if published.is_none() && unjoined.is_none() => {
-                    unjoined = Some(Unjoined {
-                        actor: running.actor,
-                        address: running.address,
-                        error,
-                    });
-                    (ActorFailureAssessment::FailuresFound, None)
-                }
-                Err(error) => (ActorFailureAssessment::FailuresFound, Some(error)),
-            };
-            let retirement = published
-                .unwrap_or_else(|| {
-                    ActorRetirementReport::new(
-                        RetirementAssessment::NotEstablished,
-                        ActorFailureAssessment::Incomplete,
-                    )
-                })
-                .with_failures(disposal.combine(request));
-            let notifications = notifications.unwrap_or_else(|error| ActorNotificationReceipts {
-                termination: Err(RetirementNotificationError::ReceiptClosed {
-                    error: error.clone(),
-                }),
-                retirement: Err(RetirementNotificationError::ReceiptClosed { error }),
-            });
-            rows.push(RetiredActor::new(
-                running.actor,
-                running.address,
-                retirement,
-                notifications,
-                unread.unwrap_or_else(|_lost| UnreadMail::lost()),
-                join_error,
-            ));
+            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
+            rows.push(retired_row);
         }
         rows.reverse();
+        for running in self.internal_pre_family.into_iter().rev() {
+            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
+            internal_failures = internal_failures.combine(retired_row.retirement().failures());
+        }
         let report = ShutdownReport::new(rows);
         // Families retire after every actor that could still address them.
         #[cfg(feature = "durable")]
@@ -459,7 +483,76 @@ impl Custody {
             families.reverse();
             report.with_families(families)
         };
-        Retired { report, unjoined }
+        for running in self.internal_post_family.into_iter().rev() {
+            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
+            internal_failures = internal_failures.combine(retired_row.retirement().failures());
+        }
+        Retired {
+            report,
+            unjoined,
+            internal_failures,
+        }
+    }
+
+    async fn retire_one_actor(
+        running: RunningActor,
+        unjoined: &mut Option<Unjoined>,
+    ) -> RetiredActor {
+        // A registered mailbox waker can unwind the request; the actor is
+        // still joined and every earlier actor still retires.
+        let (request, after) = match catch_unwind(AssertUnwindSafe(|| (running.request_shutdown)()))
+        {
+            // Already stopping or stopped is the state this request asks for.
+            Ok(
+                Ok(())
+                | Err(ShutdownRejection::AlreadyStopping | ShutdownRejection::AlreadyStopped),
+            ) => (
+                ActorFailureAssessment::NoFailuresFound,
+                JoinAfter::ShutdownRequest,
+            ),
+            Err(_waker_panic) => (ActorFailureAssessment::FailuresFound, JoinAfter::Unwound),
+        };
+        let ReportedJoin {
+            joined,
+            notifications,
+            unread,
+        } = (running.join)(after).await;
+        let published = running.retirement.try_get();
+        let (disposal, join_error) = match joined {
+            Ok(Ok(())) => (ActorFailureAssessment::NoFailuresFound, None),
+            Ok(Err(actor_task)) => (ActorFailureAssessment::FailuresFound, Some(actor_task)),
+            Err(error) if published.is_none() && unjoined.is_none() => {
+                *unjoined = Some(Unjoined {
+                    actor: running.actor,
+                    address: running.address,
+                    error,
+                });
+                (ActorFailureAssessment::FailuresFound, None)
+            }
+            Err(error) => (ActorFailureAssessment::FailuresFound, Some(error)),
+        };
+        let retirement = published
+            .unwrap_or_else(|| {
+                ActorRetirementReport::new(
+                    RetirementAssessment::NotEstablished,
+                    ActorFailureAssessment::Incomplete,
+                )
+            })
+            .with_failures(disposal.combine(request));
+        let notifications = notifications.unwrap_or_else(|error| ActorNotificationReceipts {
+            termination: Err(RetirementNotificationError::ReceiptClosed {
+                error: error.clone(),
+            }),
+            retirement: Err(RetirementNotificationError::ReceiptClosed { error }),
+        });
+        RetiredActor::new(
+            running.actor,
+            running.address,
+            retirement,
+            notifications,
+            unread.unwrap_or_else(|_lost| UnreadMail::lost()),
+            join_error,
+        )
     }
 }
 
@@ -642,9 +735,31 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// [`ShutdownError::Unclean`] when any actor retired with failures or
     /// without established retirement. Both carry the complete report.
     pub async fn shutdown(self) -> Result<(), ShutdownError> {
-        let report = self.shutdown_with_report().await?;
+        #[cfg(feature = "durable")]
+        let store_faulted = self.custody.store_faulted.load(AtomicOrdering::Acquire);
+        #[cfg(not(feature = "durable"))]
+        let store_faulted = false;
+        let Self { custody, mesh, .. } = self;
+        let closed = Identity::close(mesh).await;
+        let Retired {
+            report,
+            unjoined,
+            internal_failures,
+        } = custody.retire().await;
+        if let Some(Unjoined { actor, error, .. }) = unjoined {
+            return Err(ShutdownError::Unjoined {
+                actor,
+                error,
+                report,
+            });
+        }
+        if let Err(error) = closed {
+            return Err(ShutdownError::mesh(error, report));
+        }
         let assessment = report.assessment();
-        if assessment.retirement() == RetirementAssessment::Established
+        if !store_faulted
+            && internal_failures == ActorFailureAssessment::NoFailuresFound
+            && assessment.retirement() == RetirementAssessment::Established
             && assessment.failures() == ActorFailureAssessment::NoFailuresFound
         {
             Ok(())
@@ -662,7 +777,11 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     pub async fn shutdown_with_report(self) -> Result<ShutdownReport, ShutdownError> {
         let Self { custody, mesh, .. } = self;
         let closed = Identity::close(mesh).await;
-        let Retired { report, unjoined } = custody.retire().await;
+        let Retired {
+            report,
+            unjoined,
+            internal_failures: _,
+        } = custody.retire().await;
         match (unjoined, closed) {
             (Some(Unjoined { actor, error, .. }), _) => Err(ShutdownError::Unjoined {
                 actor,
@@ -730,6 +849,7 @@ struct Unjoined {
 pub(crate) struct Retired {
     report: ShutdownReport,
     unjoined: Option<Unjoined>,
+    internal_failures: ActorFailureAssessment,
 }
 
 impl Retired {
@@ -738,6 +858,7 @@ impl Retired {
         Self {
             report: ShutdownReport::new(Vec::new()),
             unjoined: None,
+            internal_failures: ActorFailureAssessment::NoFailuresFound,
         }
     }
 
@@ -746,6 +867,7 @@ impl Retired {
         let Self {
             mut report,
             unjoined,
+            internal_failures: _,
         } = self;
         if let Some(Unjoined { address, error, .. }) = unjoined {
             report.restore_join_error(address, error);

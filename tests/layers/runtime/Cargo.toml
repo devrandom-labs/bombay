@@ -28,7 +28,7 @@ communication = { workspace = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 keri-events = { workspace = true }
 mnesis = { workspace = true, optional = true }
-mnesis-store = { workspace = true, optional = true }
+mnesis-store = { workspace = true, optional = true, features = ["json", "subscription"] }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 timers = { workspace = true }
@@ -37,7 +37,7 @@ triomphe = { workspace = true }
 
 [dev-dependencies]
 behavior-macros = { workspace = true }
-mnesis-fjall = { workspace = true }
+mnesis-fjall = { workspace = true, features = ["snapshot"] }
 mnesis-inmemory = { workspace = true }
 proptest = { workspace = true }
 

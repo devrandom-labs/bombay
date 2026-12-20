@@ -130,6 +130,11 @@ pub(crate) trait StartEntry: Send + 'static {
         None
     }
 
+    #[cfg(feature = "durable")]
+    fn needs_fault_withdrawal(&self) -> bool {
+        false
+    }
+
     fn start(
         self,
         custody: &mut Custody,
@@ -262,6 +267,11 @@ pub(crate) trait StartFor<Identity: AppIdentity>: StartRegistrations {
     #[cfg(feature = "durable")]
     fn conflicting_eager_stream_scope(&self, _scope: &StreamScope) -> Option<&'static str> {
         None
+    }
+
+    #[cfg(feature = "durable")]
+    fn needs_fault_withdrawal(&self) -> bool {
+        false
     }
 
     /// Start every registration oldest first with access to the opened identity.
@@ -398,6 +408,12 @@ where
                 .filter(|claimed| &claimed.scope == scope)
                 .map(|claimed| claimed.aggregate)
         })
+    }
+
+    #[cfg(feature = "durable")]
+    fn needs_fault_withdrawal(&self) -> bool {
+        let (newest, older) = self;
+        newest.needs_fault_withdrawal() || older.needs_fault_withdrawal()
     }
 
     fn check_entries(&self) -> Result<(), StartupRefusal> {

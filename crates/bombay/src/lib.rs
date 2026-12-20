@@ -174,7 +174,9 @@ pub mod prelude {
         Step,
     };
     #[cfg(feature = "durable")]
-    pub use crate::durable::{Decision, Entities, EntityRef, Hosted, StoreConfig};
+    pub use crate::durable::{
+        Decision, Entities, EntityRef, Hosted, StoreConfig, StoreFaultEscalation,
+    };
     #[cfg(feature = "remote")]
     pub use crate::remote::{
         HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshIdentity, MeshWireLimits, RemoteActor,

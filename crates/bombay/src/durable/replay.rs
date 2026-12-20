@@ -12,6 +12,9 @@ use mnesis_store::{Decode, PersistedEnvelope, RawEventStore, SchemaVersion, Stor
 
 use crate::entity::Scans;
 
+use super::Hosted;
+use super::snapshots::SnapshotClient;
+
 pub(super) type EventError<A, Codec> = IncompatibleEvent<<Codec as Decode<EventOf<A>>>::Error>;
 type ReplayResult<Backend, A, Codec> =
     Result<AggregateRoot<A>, ReplayError<<Backend as RawEventStore>::Error, EventError<A, Codec>>>;
@@ -63,7 +66,31 @@ pub(super) async fn lookup<Backend: CommandInbox>(
     store.raw().lookup_command(stream, key).await
 }
 
+/// Replay into a private root, consulting `snapshots` first when configured (`B14`).
+pub(super) async fn replay_with_snapshot<Backend, A, Codec>(
+    store: &Store<Backend>,
+    codec: &Codec,
+    id: A::Id,
+    stream: &StreamKey,
+    expected_head: Option<Version>,
+    snapshots: Option<&SnapshotClient<A>>,
+    scans: &Scans,
+) -> ReplayResult<Backend, A, Codec>
+where
+    Backend: RawEventStore,
+    A: Hosted,
+    Codec: for<'event> Decode<EventOf<A>, Output<'event>: Borrow<EventOf<A>>>,
+{
+    let _permit = scans.acquire().await;
+    let result = read_with_snapshot(store, codec, id, stream, expected_head, snapshots).await;
+    if result.is_err() {
+        scans.failed();
+    }
+    result
+}
+
 /// Replay into a private root. The caller can install a writer only after this returns.
+#[cfg(test)]
 pub(super) async fn replay<Backend, A, Codec>(
     store: &Store<Backend>,
     codec: &Codec,
@@ -82,6 +109,50 @@ where
         scans.failed();
     }
     result
+}
+
+async fn read_with_snapshot<Backend, A, Codec>(
+    store: &Store<Backend>,
+    codec: &Codec,
+    id: A::Id,
+    stream: &StreamKey,
+    expected_head: Option<Version>,
+    snapshots: Option<&SnapshotClient<A>>,
+) -> ReplayResult<Backend, A, Codec>
+where
+    Backend: RawEventStore,
+    A: Hosted,
+    Codec: for<'event> Decode<EventOf<A>, Output<'event>: Borrow<EventOf<A>>>,
+{
+    if let Some(client) = snapshots
+        && let Some(found) = client.hydrate(stream).await
+        && expected_head.is_none_or(|head| found.version <= head)
+    {
+        let mut root = AggregateRoot::<A>::restore(id, found.state, found.version);
+        if expected_head == Some(found.version) {
+            return Ok(root);
+        }
+        let Some(from_version) = found.version.next() else {
+            return Ok(root);
+        };
+        let read_error = |cause| ReplayError::Read {
+            stream: stream.clone(),
+            cause,
+        };
+        let history = store
+            .raw()
+            .read_stream(stream, from_version)
+            .await
+            .map_err(read_error)?;
+        let mut history = pin!(history);
+        while let Some(original) = history.try_next().await.map_err(read_error)? {
+            if let Err(cause) = apply(codec, &mut root, &original) {
+                return Err(ReplayError::Quarantined(Quarantine { original, cause }));
+            }
+        }
+        return Ok(root);
+    }
+    read(store, codec, id, stream).await
 }
 
 pub(super) async fn read<Backend, A, Codec>(

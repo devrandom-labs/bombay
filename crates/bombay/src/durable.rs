@@ -15,7 +15,10 @@ use mnesis_store::{Decode, Encode};
 
 use command::DecidedEvents;
 
-pub use crate::application::AggregateHosting;
+pub use crate::application::{
+    AggregateHosting, BackendSnapshots, ConfiguredOutboxDriver, ConfiguredReminderDriver,
+    CustomSnapshots, NoOutboxDriver, NoReminderDriver, NoSnapshots,
+};
 pub use crate::domain::durable::{
     CommandGeneration, CommandId, DeduplicationRefusal, DeduplicationStop, HorizonError,
     HostingEpoch, OrdinaryCommandId, RecordedEvidence, ReservedReminderCommand,
@@ -32,6 +35,7 @@ pub use entities::Entities;
 pub use event_store::{
     ConfiguredStore, FromBackend, FromConfig, FromStore, IntoEventStore, StoreConfig, StoreOf,
 };
+pub use fault_escalation::StoreFaultEscalation;
 pub use ledger::{
     AdvanceError, InboxViolation, IssueError, PolicyError, PolicyValueEvidence, TransferError,
 };
@@ -49,13 +53,17 @@ mod aggregate;
 pub(crate) mod command;
 mod entities;
 mod event_store;
+pub(crate) mod fault_escalation;
 pub(crate) mod ledger;
 mod migration;
+mod mnesis_claim;
 pub(crate) mod mnesis_port;
+pub(crate) mod mnesis_types;
 pub(crate) mod namespace;
 pub(crate) mod outbox;
 pub(crate) mod reminder;
 mod replay;
+pub(crate) mod snapshots;
 
 pub mod placement;
 
