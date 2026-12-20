@@ -148,8 +148,20 @@ Zenoh roles:
 
 - `Network::client(connect, roots)` (`NetworkLayout::Client`) — outbound-only
   clients (phones, laptops, NAT'd edge nodes) that dial routers or peers over
-  mTLS and remain addressable inbound by `NodeAid` without opening a listening
-  port.
+  mTLS (`ConnectStrategy::All`, `LinkKeepAlive::standard()`) and remain
+  addressable inbound by `NodeAid` without opening a listening port.
+- `Network::client_with_strategy(connect, strategy, roots)`
+  (`NetworkLayout::Client`) — outbound-only clients selecting
+  `ConnectStrategy::PriorityFailover` to dial listed addresses in priority order
+  (stopping at the first connection; no automatic fail-back while connected)
+  with `LinkKeepAlive::standard()`.
+- `Network::mobile_client(connect, roots)` (`NetworkLayout::Client`) — roaming
+  clients pairing `ConnectStrategy::PriorityFailover` with
+  `LinkKeepAlive::cellular()` (60 s lease, 15 s outbound keep-alive interval;
+  custom values validate through `LinkKeepAlive::new`). Because Zenoh link
+  leases are unidirectional, configure
+  `link_keep_alive: LinkKeepAlive::cellular()` on **both** the mobile client and
+  the serving router for bidirectional 60 s radio-handoff tolerance.
 - `Network::peer(listen, connect, roots)` (`NetworkLayout::Peer`) —
   peer-to-peer mesh nodes listening, connecting, or both.
 - `Network::router(listen, connect, roots)` (`NetworkLayout::Router`) —
