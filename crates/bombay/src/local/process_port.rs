@@ -18,11 +18,13 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 
 use behavior::{InjectEvent, ItemSettlement};
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use communication::ControlSender;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, mpsc, watch};
+use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite};
 
 use crate::capabilities::interpreters::InterpreterFactory;
 use crate::local::execution::ActivationTasks;
@@ -127,58 +129,14 @@ where
                 id,
                 spec,
                 initial_read_credit,
-            } => {
-                if self.children.contains_key(&id) {
-                    return ItemSettlement::Rejected {
-                        item: ProcessPortCommand::Spawn {
-                            id,
-                            spec,
-                            initial_read_credit,
-                        },
-                        reason: ProcessCommandRejection::DuplicateId,
-                    };
-                }
-                if tasks.len() >= mailbox_capacity.get() {
-                    return ItemSettlement::Rejected {
-                        item: ProcessPortCommand::Spawn {
-                            id,
-                            spec,
-                            initial_read_credit,
-                        },
-                        reason: ProcessCommandRejection::CapacityFull,
-                    };
-                }
-                let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_QUEUE_CAPACITY);
-                let credit = Arc::new(AtomicU32::new(initial_read_credit.get()));
-                let credit_notify = Arc::new(Notify::new());
-                let (terminate_tx, terminate_rx) = watch::channel(None);
-                let retire_rx = self.retire_tx.subscribe();
-                self.children.insert(
-                    id.clone(),
-                    ChildControlHandle {
-                        stdin_tx,
-                        credit: Arc::clone(&credit),
-                        credit_notify: Arc::clone(&credit_notify),
-                        terminate_tx,
-                    },
-                );
-                let control = control.clone();
-                tasks.spawn(async move {
-                    run_child_custodian::<Id, Event, Path>(ChildCustodianInputs {
-                        id,
-                        spec,
-                        stdin_rx,
-                        credit,
-                        credit_notify,
-                        terminate_rx,
-                        retire_rx,
-                        control,
-                    })
-                    .await;
-                    Ok(())
-                });
-                ItemSettlement::Accepted(())
-            }
+            } => self.spawn_child::<Event, Path>(
+                id,
+                spec,
+                initial_read_credit,
+                control,
+                tasks,
+                mailbox_capacity,
+            ),
             ProcessPortCommand::WriteFrame { id, bytes } => {
                 let Some(child) = self.children.get(&id) else {
                     return ItemSettlement::Rejected {
@@ -231,6 +189,70 @@ where
             }
         }
     }
+
+    fn spawn_child<Event, Path>(
+        &mut self,
+        id: Id,
+        spec: ProcessSpawnSpec,
+        initial_read_credit: NonZeroU32,
+        control: &ControlSender<Event>,
+        tasks: &mut ActivationTasks<Event>,
+        mailbox_capacity: MailboxCapacity,
+    ) -> ItemSettlement<ProcessPortCommand<Id>, (), ProcessCommandRejection, behavior::Never>
+    where
+        Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,
+    {
+        if self.children.contains_key(&id) {
+            return ItemSettlement::Rejected {
+                item: ProcessPortCommand::Spawn {
+                    id,
+                    spec,
+                    initial_read_credit,
+                },
+                reason: ProcessCommandRejection::DuplicateId,
+            };
+        }
+        if tasks.len() >= mailbox_capacity.get() {
+            return ItemSettlement::Rejected {
+                item: ProcessPortCommand::Spawn {
+                    id,
+                    spec,
+                    initial_read_credit,
+                },
+                reason: ProcessCommandRejection::CapacityFull,
+            };
+        }
+        let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_QUEUE_CAPACITY);
+        let credit = Arc::new(AtomicU32::new(initial_read_credit.get()));
+        let credit_notify = Arc::new(Notify::new());
+        let (terminate_tx, terminate_rx) = watch::channel(None);
+        let retire_rx = self.retire_tx.subscribe();
+        self.children.insert(
+            id.clone(),
+            ChildControlHandle {
+                stdin_tx,
+                credit: Arc::clone(&credit),
+                credit_notify: Arc::clone(&credit_notify),
+                terminate_tx,
+            },
+        );
+        let control = control.clone();
+        tasks.spawn(async move {
+            run_child_custodian::<Id, Event, Path>(ChildCustodianInputs {
+                id,
+                spec,
+                stdin_rx,
+                credit,
+                credit_notify,
+                terminate_rx,
+                retire_rx,
+                control,
+            })
+            .await;
+            Ok(())
+        });
+        ItemSettlement::Accepted(())
+    }
 }
 
 fn add_credit(counter: &AtomicU32, delta: NonZeroU32) {
@@ -274,19 +296,16 @@ async fn acquire_credit(counter: &AtomicU32, notify: &Notify) {
 }
 
 fn build_command(spec: &ProcessSpawnSpec) -> Command {
-    let mut command = match &spec.pre_exec_sandbox {
-        Some(sandbox) => {
-            let mut cmd = Command::new(&sandbox.wrapper_program);
-            cmd.args(&sandbox.wrapper_args);
-            cmd.arg(&spec.program);
-            cmd.args(&spec.args);
-            cmd
-        }
-        None => {
-            let mut cmd = Command::new(&spec.program);
-            cmd.args(&spec.args);
-            cmd
-        }
+    let mut command = if let Some(sandbox) = &spec.pre_exec_sandbox {
+        let mut cmd = Command::new(&sandbox.wrapper_program);
+        cmd.args(&sandbox.wrapper_args);
+        cmd.arg(&spec.program);
+        cmd.args(&spec.args);
+        cmd
+    } else {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        cmd
     };
     command
         .env_clear()
@@ -356,19 +375,16 @@ async fn terminate_and_reap(
             }
             TerminationSignal::Graceful => {
                 signal_process_group(os_pid, TerminationSignal::Graceful);
-                match tokio::time::timeout(grace_period, child.wait()).await {
-                    Ok(Ok(status)) => {
-                        // Also sweep any lingering grandchildren still in `-pgid`.
-                        signal_process_group(os_pid, TerminationSignal::ForceKill);
-                        classify_exit_status(status)
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        signal_process_group(os_pid, TerminationSignal::ForceKill);
-                        let _kill = child.start_kill();
-                        match child.wait().await {
-                            Ok(status) => classify_exit_status(status),
-                            Err(_) => ProcessExitDisposition::Signal(libc::SIGKILL),
-                        }
+                if let Ok(Ok(status)) = tokio::time::timeout(grace_period, child.wait()).await {
+                    // Also sweep any lingering grandchildren still in `-pgid`.
+                    signal_process_group(os_pid, TerminationSignal::ForceKill);
+                    classify_exit_status(status)
+                } else {
+                    signal_process_group(os_pid, TerminationSignal::ForceKill);
+                    let _kill = child.start_kill();
+                    match child.wait().await {
+                        Ok(status) => classify_exit_status(status),
+                        Err(_) => ProcessExitDisposition::Signal(libc::SIGKILL),
                     }
                 }
             }
@@ -391,108 +407,140 @@ enum StdoutReadOutcome {
     Eof,
 }
 
-async fn read_next_stdout_frame<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
+enum FrameDecodeError {
+    TooLarge(usize),
+    Io,
+}
+
+impl From<std::io::Error> for FrameDecodeError {
+    fn from(_error: std::io::Error) -> Self {
+        Self::Io
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProcessFrameCodec {
     framing: FrameCodecKind,
-) -> StdoutReadOutcome {
-    match framing {
-        FrameCodecKind::LineDelimited { max_frame_bytes } => {
-            let max = max_frame_bytes.get();
-            let mut buf = Vec::new();
-            loop {
-                let available = match reader.fill_buf().await {
-                    Ok(chunk) if chunk.is_empty() => {
-                        return if buf.is_empty() {
-                            StdoutReadOutcome::Eof
-                        } else {
-                            if buf.last() == Some(&b'\r') {
-                                buf.pop();
-                            }
-                            StdoutReadOutcome::Frame(Bytes::from(buf))
-                        };
-                    }
-                    Ok(chunk) => chunk,
-                    Err(_) => return StdoutReadOutcome::Eof,
-                };
-                if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
-                    let take = newline_pos;
-                    let observed = buf.len().saturating_add(take);
-                    if observed > max {
-                        reader.consume(newline_pos + 1);
-                        return StdoutReadOutcome::TooLarge(observed);
-                    }
-                    buf.extend_from_slice(&available[..take]);
-                    reader.consume(newline_pos + 1);
-                    if buf.last() == Some(&b'\r') {
-                        buf.pop();
-                    }
-                    return StdoutReadOutcome::Frame(Bytes::from(buf));
-                }
-                let chunk_len = available.len();
-                let observed = buf.len().saturating_add(chunk_len);
-                if observed > max {
-                    reader.consume(chunk_len);
-                    // Discard remainder of oversized line up to newline or EOF.
-                    let mut total = observed;
-                    loop {
-                        match reader.fill_buf().await {
-                            Ok([]) | Err(_) => return StdoutReadOutcome::TooLarge(total),
-                            Ok(rest) => {
-                                if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
-                                    total = total.saturating_add(pos);
-                                    reader.consume(pos + 1);
-                                    return StdoutReadOutcome::TooLarge(total);
-                                }
-                                let len = rest.len();
-                                total = total.saturating_add(len);
-                                reader.consume(len);
-                            }
-                        }
-                    }
-                }
-                buf.extend_from_slice(available);
-                reader.consume(chunk_len);
-            }
-        }
-        FrameCodecKind::LengthPrefixed { max_frame_bytes } => {
-            let mut header = [0u8; 4];
-            if reader.read_exact(&mut header).await.is_err() {
-                return StdoutReadOutcome::Eof;
-            }
-            let len = u32::from_be_bytes(header) as usize;
-            if len > max_frame_bytes.get() {
-                return StdoutReadOutcome::TooLarge(len);
-            }
-            let mut payload = BytesMut::zeroed(len);
-            if reader.read_exact(&mut payload).await.is_err() {
-                return StdoutReadOutcome::Eof;
-            }
-            StdoutReadOutcome::Frame(payload.freeze())
+    discarding_line: Option<usize>,
+}
+
+impl ProcessFrameCodec {
+    const fn new(framing: FrameCodecKind) -> Self {
+        Self {
+            framing,
+            discarding_line: None,
         }
     }
 }
 
-async fn write_framed_stdin(
-    stdin: &mut tokio::process::ChildStdin,
-    framing: FrameCodecKind,
-    bytes: Bytes,
-) -> std::io::Result<()> {
-    match framing {
-        FrameCodecKind::LineDelimited { .. } => {
-            stdin.write_all(&bytes).await?;
-            stdin.write_all(b"\n").await?;
-            stdin.flush().await
+impl Decoder for ProcessFrameCodec {
+    type Item = Bytes;
+    type Error = FrameDecodeError;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.framing {
+            FrameCodecKind::LineDelimited { max_frame_bytes } => {
+                let max = max_frame_bytes.get();
+                if let Some(discarded) = self.discarding_line {
+                    if let Some(pos) = src.iter().position(|&b| b == b'\n') {
+                        let total = discarded.saturating_add(pos);
+                        let _dropped = src.split_to(pos + 1);
+                        self.discarding_line = None;
+                        return Err(FrameDecodeError::TooLarge(total));
+                    }
+                    let total = discarded.saturating_add(src.len());
+                    src.clear();
+                    self.discarding_line = Some(total);
+                    return Ok(None);
+                }
+                if let Some(pos) = src.iter().position(|&b| b == b'\n') {
+                    let mut line = src.split_to(pos + 1);
+                    line.truncate(pos);
+                    if line.len() > max {
+                        return Err(FrameDecodeError::TooLarge(line.len()));
+                    }
+                    if line.last() == Some(&b'\r') {
+                        line.truncate(line.len() - 1);
+                    }
+                    return Ok(Some(line.freeze()));
+                }
+                if src.len() > max {
+                    let seen = src.len();
+                    src.clear();
+                    self.discarding_line = Some(seen);
+                }
+                Ok(None)
+            }
+            FrameCodecKind::LengthPrefixed { max_frame_bytes } => {
+                if src.len() < 4 {
+                    return Ok(None);
+                }
+                let len = u32::from_be_bytes([src[0], src[1], src[2], src[3]]) as usize;
+                if len > max_frame_bytes.get() {
+                    src.clear();
+                    return Err(FrameDecodeError::TooLarge(len));
+                }
+                if src.len() < 4 + len {
+                    src.reserve(4 + len - src.len());
+                    return Ok(None);
+                }
+                let _header = src.split_to(4);
+                Ok(Some(src.split_to(len).freeze()))
+            }
         }
-        FrameCodecKind::LengthPrefixed { .. } => {
-            let len = u32::try_from(bytes.len()).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "length-prefixed frame exceeds u32::MAX",
-                )
-            })?;
-            stdin.write_all(&len.to_be_bytes()).await?;
-            stdin.write_all(&bytes).await?;
-            stdin.flush().await
+    }
+
+    fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if let Some(discarded) = self.discarding_line.take() {
+            let total = discarded.saturating_add(buf.len());
+            buf.clear();
+            return Err(FrameDecodeError::TooLarge(total));
+        }
+        if let Some(frame) = self.decode(buf)? {
+            return Ok(Some(frame));
+        }
+        match self.framing {
+            FrameCodecKind::LineDelimited { max_frame_bytes } if !buf.is_empty() => {
+                let mut tail = buf.split();
+                if tail.len() > max_frame_bytes.get() {
+                    return Err(FrameDecodeError::TooLarge(tail.len()));
+                }
+                if tail.last() == Some(&b'\r') {
+                    tail.truncate(tail.len() - 1);
+                }
+                Ok(Some(tail.freeze()))
+            }
+            FrameCodecKind::LineDelimited { .. } | FrameCodecKind::LengthPrefixed { .. } => {
+                buf.clear();
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl Encoder<Bytes> for ProcessFrameCodec {
+    type Error = std::io::Error;
+
+    fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        match self.framing {
+            FrameCodecKind::LineDelimited { .. } => {
+                dst.reserve(item.len().saturating_add(1));
+                dst.put(item);
+                dst.put_u8(b'\n');
+                Ok(())
+            }
+            FrameCodecKind::LengthPrefixed { .. } => {
+                let Ok(len) = u32::try_from(item.len()) else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "length-prefixed frame exceeds u32::MAX",
+                    ));
+                };
+                dst.reserve(item.len().saturating_add(4));
+                dst.put_u32(len);
+                dst.put(item);
+                Ok(())
+            }
         }
     }
 }
@@ -509,7 +557,8 @@ async fn wait_terminate(
     terminate_rx: &mut watch::Receiver<Option<TerminationSignal>>,
 ) -> TerminationSignal {
     loop {
-        if let Some(sig) = *terminate_rx.borrow_and_update() {
+        let value = *terminate_rx.borrow_and_update();
+        if let Some(sig) = value {
             return sig;
         }
         if terminate_rx.changed().await.is_err() {
@@ -562,8 +611,14 @@ where
         os_pid,
     }));
 
-    let mut stdin = child.stdin.take();
-    let mut stdout = child.stdout.take().map(BufReader::new);
+    let mut stdin = child
+        .stdin
+        .take()
+        .map(|writer| FramedWrite::new(writer, ProcessFrameCodec::new(framing)));
+    let mut stdout = child
+        .stdout
+        .take()
+        .map(|reader| FramedRead::new(reader, ProcessFrameCodec::new(framing)));
     let mut stderr = child.stderr.take();
     let mut stderr_buf = vec![0u8; STDERR_CHUNK_BYTES];
     let mut stdout_eof = stdout.is_none();
@@ -581,75 +636,19 @@ where
                 break terminate_and_reap(&mut child, os_pid, signal, grace_period).await;
             }
             status = child.wait(), if stdout_eof && stderr_eof => {
-                let disposition = match status {
-                    Ok(exit) => classify_exit_status(exit),
-                    Err(_) => ProcessExitDisposition::Unknown,
-                };
+                let disposition = status.map_or(ProcessExitDisposition::Unknown, classify_exit_status);
                 #[cfg(unix)]
                 signal_process_group(os_pid, TerminationSignal::ForceKill);
                 break disposition;
             }
             ctrl = stdin_rx.recv(), if stdin.is_some() => {
-                match ctrl {
-                    Some(StdinControl::Write(bytes)) => {
-                        if let Some(writer) = stdin.as_mut()
-                            && write_framed_stdin(writer, framing, bytes).await.is_err()
-                        {
-                            drop(stdin.take());
-                        }
-                    }
-                    Some(StdinControl::Close) | None => {
-                        drop(stdin.take());
-                    }
-                }
+                apply_stdin_control(&mut stdin, ctrl).await;
             }
-            outcome = async {
-                acquire_credit(&credit, &credit_notify).await;
-                match stdout.as_mut() {
-                    Some(reader) => read_next_stdout_frame(reader, framing).await,
-                    None => StdoutReadOutcome::Eof,
-                }
-            }, if !stdout_eof => {
-                match outcome {
-                    StdoutReadOutcome::Frame(bytes) => {
-                        let _closed = control.send(Event::inject_at(ProcessPortEvent::StdoutFrame {
-                            id: id.clone(),
-                            bytes,
-                        }));
-                    }
-                    StdoutReadOutcome::TooLarge(observed_len) => {
-                        let _closed = control.send(Event::inject_at(ProcessPortEvent::FrameTooLarge {
-                            id: id.clone(),
-                            observed_len,
-                        }));
-                        stdout_eof = true;
-                        stdout = None;
-                    }
-                    StdoutReadOutcome::Eof => {
-                        stdout_eof = true;
-                        stdout = None;
-                    }
-                }
+            outcome = read_credited_stdout(&credit, &credit_notify, &mut stdout), if !stdout_eof => {
+                apply_stdout_outcome(&id, &control, outcome, &mut stdout_eof, &mut stdout);
             }
-            read_res = async {
-                match stderr.as_mut() {
-                    Some(reader) => reader.read(&mut stderr_buf).await,
-                    None => Ok(0),
-                }
-            }, if !stderr_eof => {
-                match read_res {
-                    Ok(0) | Err(_) => {
-                        stderr_eof = true;
-                        stderr = None;
-                    }
-                    Ok(n) => {
-                        let bytes = Bytes::copy_from_slice(&stderr_buf[..n]);
-                        let _closed = control.send(Event::inject_at(ProcessPortEvent::StderrChunk {
-                            id: id.clone(),
-                            bytes,
-                        }));
-                    }
-                }
+            read_res = read_stderr_chunk(&mut stderr, &mut stderr_buf), if !stderr_eof => {
+                apply_stderr_read(&id, &control, &stderr_buf, &read_res, &mut stderr_eof, &mut stderr);
             }
         }
     };
@@ -658,4 +657,106 @@ where
         id,
         status: exit_disposition,
     }));
+}
+
+async fn apply_stdin_control(
+    stdin: &mut Option<FramedWrite<ChildStdin, ProcessFrameCodec>>,
+    ctrl: Option<StdinControl>,
+) {
+    match ctrl {
+        Some(StdinControl::Write(bytes)) => {
+            if let Some(writer) = stdin.as_mut()
+                && writer.send(bytes).await.is_err()
+            {
+                drop(stdin.take());
+            }
+        }
+        Some(StdinControl::Close) | None => drop(stdin.take()),
+    }
+}
+
+async fn read_credited_stdout(
+    credit: &AtomicU32,
+    credit_notify: &Notify,
+    stdout: &mut Option<FramedRead<ChildStdout, ProcessFrameCodec>>,
+) -> StdoutReadOutcome {
+    acquire_credit(credit, credit_notify).await;
+    let Some(reader) = stdout.as_mut() else {
+        return StdoutReadOutcome::Eof;
+    };
+    match reader.next().await {
+        Some(Ok(bytes)) => StdoutReadOutcome::Frame(bytes),
+        Some(Err(FrameDecodeError::TooLarge(observed_len))) => {
+            StdoutReadOutcome::TooLarge(observed_len)
+        }
+        Some(Err(FrameDecodeError::Io)) | None => StdoutReadOutcome::Eof,
+    }
+}
+
+fn apply_stdout_outcome<Id, Event, Path>(
+    id: &Id,
+    control: &ControlSender<Event>,
+    outcome: StdoutReadOutcome,
+    stdout_eof: &mut bool,
+    stdout: &mut Option<FramedRead<ChildStdout, ProcessFrameCodec>>,
+) where
+    Id: Clone + Send + 'static,
+    Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,
+{
+    match outcome {
+        StdoutReadOutcome::Frame(bytes) => {
+            let _closed = control.send(Event::inject_at(ProcessPortEvent::StdoutFrame {
+                id: id.clone(),
+                bytes,
+            }));
+        }
+        StdoutReadOutcome::TooLarge(observed_len) => {
+            let _closed = control.send(Event::inject_at(ProcessPortEvent::FrameTooLarge {
+                id: id.clone(),
+                observed_len,
+            }));
+            *stdout_eof = true;
+            *stdout = None;
+        }
+        StdoutReadOutcome::Eof => {
+            *stdout_eof = true;
+            *stdout = None;
+        }
+    }
+}
+
+async fn read_stderr_chunk(
+    stderr: &mut Option<tokio::process::ChildStderr>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match stderr.as_mut() {
+        Some(reader) => reader.read(buf).await,
+        None => Ok(0),
+    }
+}
+
+fn apply_stderr_read<Id, Event, Path>(
+    id: &Id,
+    control: &ControlSender<Event>,
+    stderr_buf: &[u8],
+    read_res: &std::io::Result<usize>,
+    stderr_eof: &mut bool,
+    stderr: &mut Option<tokio::process::ChildStderr>,
+) where
+    Id: Clone + Send + 'static,
+    Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,
+{
+    match read_res {
+        Ok(0) | Err(_) => {
+            *stderr_eof = true;
+            *stderr = None;
+        }
+        Ok(n) => {
+            let bytes = Bytes::copy_from_slice(&stderr_buf[..*n]);
+            let _closed = control.send(Event::inject_at(ProcessPortEvent::StderrChunk {
+                id: id.clone(),
+                bytes,
+            }));
+        }
+    }
 }

@@ -613,7 +613,7 @@ where
             definition,
             Arc::clone(&metrics),
         ));
-        let _ = self_exit_target.set(Arc::downgrade(&entities));
+        drop(self_exit_target.set(Arc::downgrade(&entities)));
         Self {
             runtime,
             entities,

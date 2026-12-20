@@ -487,6 +487,120 @@ fn scope_from_stream_key(
     }
 }
 
+struct DriverSchedule {
+    pending: BTreeSet<OwnedStreamScope>,
+    timers: TimerQueue<Instant, OwnedStreamScope, u64>,
+    next_generation: u64,
+}
+
+impl DriverSchedule {
+    fn new() -> Self {
+        Self {
+            pending: BTreeSet::new(),
+            timers: TimerQueue::new(),
+            next_generation: 0,
+        }
+    }
+
+    fn enqueue(&mut self, scope: OwnedStreamScope) {
+        self.pending.insert(scope);
+    }
+
+    fn pop_expired(&mut self) {
+        while let Some(expired) = self.timers.pop_due(Instant::now()) {
+            self.pending.insert(expired.key);
+        }
+    }
+
+    fn schedule_after(&mut self, scope: OwnedStreamScope, delay: Duration) {
+        if let Some(deadline) = Instant::now().checked_add(delay) {
+            self.next_generation = self.next_generation.saturating_add(1);
+            let _scheduled = self.timers.schedule(scope, deadline, self.next_generation);
+        }
+    }
+}
+
+async fn catch_up_driver_scopes<Cursor, Pos, Env, Err>(
+    cursor: &mut core::pin::Pin<&mut Cursor>,
+    addressing: &OutboxStreamAddressing,
+    schedule: &mut DriverSchedule,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool
+where
+    Cursor: futures_util::Stream<Item = Result<Step<(Pos, mnesis_store::StreamKey, Env)>, Err>>,
+{
+    loop {
+        if *stop_rx.borrow() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = wait_stopped(stop_rx) => return false,
+            item = cursor.next() => {
+                match item {
+                    Some(Ok(Step::Event((_pos, stream_key, _env)))) => {
+                        if let Some(scope) = scope_from_stream_key(addressing, &stream_key) {
+                            schedule.enqueue(scope);
+                        }
+                    }
+                    Some(Ok(Step::CaughtUp) | Err(_)) | None => return true,
+                }
+            }
+        }
+    }
+}
+
+fn drain_ready_cursor_scopes<Cursor, Pos, Env, Err>(
+    cursor: &mut core::pin::Pin<&mut Cursor>,
+    addressing: &OutboxStreamAddressing,
+    schedule: &mut DriverSchedule,
+) where
+    Cursor: futures_util::Stream<Item = Result<Step<(Pos, mnesis_store::StreamKey, Env)>, Err>>,
+{
+    while let Some(Some(Ok(step))) = cursor.next().now_or_never() {
+        if let Step::Event((_pos, stream_key, _env)) = step
+            && let Some(scope) = scope_from_stream_key(addressing, &stream_key)
+        {
+            schedule.enqueue(scope);
+        }
+    }
+}
+
+async fn await_next_driver_wake<Cursor, Pos, Env, Err>(
+    cursor: &mut core::pin::Pin<&mut Cursor>,
+    addressing: &OutboxStreamAddressing,
+    schedule: &mut DriverSchedule,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool
+where
+    Cursor: futures_util::Stream<Item = Result<Step<(Pos, mnesis_store::StreamKey, Env)>, Err>>,
+{
+    let next_timer = schedule.timers.next_deadline();
+    tokio::select! {
+        biased;
+        () = wait_stopped(stop_rx) => false,
+        item = cursor.next() => match item {
+            Some(Ok(Step::Event((_pos, stream_key, _env)))) => {
+                if let Some(scope) = scope_from_stream_key(addressing, &stream_key) {
+                    schedule.enqueue(scope);
+                }
+                true
+            }
+            Some(Ok(Step::CaughtUp)) => true,
+            Some(Err(_)) | None => false,
+        },
+        () = async {
+            match next_timer {
+                Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                None => core::future::pending::<()>().await,
+            }
+        } => {
+            schedule.pop_expired();
+            true
+        }
+    }
+}
+
 async fn run_outbox_driver<Backend, Transport, Clock>(
     store: Store<Backend>,
     addressing: OutboxStreamAddressing,
@@ -503,112 +617,66 @@ async fn run_outbox_driver<Backend, Transport, Clock>(
         return;
     };
     let mut cursor = pin!(cursor);
-    let mut pending_scopes: BTreeSet<OwnedStreamScope> = BTreeSet::new();
-    let mut retry_queue: TimerQueue<Instant, OwnedStreamScope, u64> = TimerQueue::new();
-    let mut next_generation: u64 = 0;
+    let mut schedule = DriverSchedule::new();
 
-    // Phase 1: catch up existing history up to `Step::CaughtUp`.
-    loop {
-        if *stop_rx.borrow() {
-            return;
-        }
-        tokio::select! {
-            biased;
-            () = wait_stopped(&mut stop_rx) => return,
-            item = cursor.next() => {
-                match item {
-                    Some(Ok(Step::Event((_pos, stream_key, _env)))) => {
-                        if let Some(scope) = scope_from_stream_key(&addressing, &stream_key) {
-                            pending_scopes.insert(scope);
-                        }
-                    }
-                    Some(Ok(Step::CaughtUp)) | None => break,
-                    Some(Err(_read_err)) => break,
-                }
-            }
-        }
+    if !catch_up_driver_scopes(&mut cursor, &addressing, &mut schedule, &mut stop_rx).await {
+        return;
     }
 
-    // Phase 2: event-driven live drain over `WakeSource` + `TimerQueue` backoff.
-    loop {
-        if *stop_rx.borrow() {
-            return;
-        }
-
-        // Coalesce any ready subscription events without blocking.
-        while let Some(Some(Ok(step))) = cursor.next().now_or_never() {
-            if let Step::Event((_pos, stream_key, _env)) = step
-                && let Some(scope) = scope_from_stream_key(&addressing, &stream_key)
-            {
-                pending_scopes.insert(scope);
-            }
-        }
-
-        while let Some(expired) = retry_queue.pop_due(Instant::now()) {
-            pending_scopes.insert(expired.key);
-        }
-
-        if let Some(scope) = pending_scopes.pop_first() {
-            let Some(stream) = addressing.stream_key(&scope) else {
-                continue;
-            };
-            let Ok(policy_read) = store.raw().read_policy(&stream, None).await else {
-                continue;
-            };
-            let Some(epoch) = policy_read.epoch.map(HostingEpoch::new) else {
-                continue;
-            };
-            if let Ok(report) = relay.drain_origin(&scope, epoch, clock.now()).await {
-                let batch_limit = relay.config().batch_limit().get();
-                let made_progress = report.published > 0 || report.reconciling > 0;
-                if made_progress && report.inspected >= batch_limit {
-                    pending_scopes.insert(scope);
-                } else if report.retried > 0
-                    || report.awaiting > 0
-                    || report.uncertain > 0
-                    || !report.failures.is_empty()
-                {
-                    let backoff = relay
-                        .config()
-                        .retry()
-                        .backoff_for_attempt(1)
-                        .min(relay.config().poll_interval());
-                    if let Some(deadline) = Instant::now().checked_add(backoff) {
-                        next_generation = next_generation.saturating_add(1);
-                        let _scheduled = retry_queue.schedule(scope, deadline, next_generation);
-                    }
-                }
-            }
+    while !*stop_rx.borrow() {
+        drain_ready_cursor_scopes(&mut cursor, &addressing, &mut schedule);
+        schedule.pop_expired();
+        if let Some(scope) = schedule.pending.pop_first() {
+            drain_one_outbox_scope(&store, &addressing, &relay, &*clock, scope, &mut schedule)
+                .await;
             yield_now().await;
             continue;
         }
-
-        let next_timer = retry_queue.next_deadline();
-        tokio::select! {
-            biased;
-            () = wait_stopped(&mut stop_rx) => return,
-            item = cursor.next() => {
-                match item {
-                    Some(Ok(Step::Event((_pos, stream_key, _env)))) => {
-                        if let Some(scope) = scope_from_stream_key(&addressing, &stream_key) {
-                            pending_scopes.insert(scope);
-                        }
-                    }
-                    Some(Ok(Step::CaughtUp)) => {}
-                    Some(Err(_)) | None => return,
-                }
-            }
-            () = async {
-                match next_timer {
-                    Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
-                    None => core::future::pending::<()>().await,
-                }
-            } => {
-                while let Some(expired) = retry_queue.pop_due(Instant::now()) {
-                    pending_scopes.insert(expired.key);
-                }
-            }
+        if !await_next_driver_wake(&mut cursor, &addressing, &mut schedule, &mut stop_rx).await {
+            return;
         }
+    }
+}
+
+async fn drain_one_outbox_scope<Backend, Transport, Clock>(
+    store: &Store<Backend>,
+    addressing: &OutboxStreamAddressing,
+    relay: &OutboxRelay<MnesisOutbox<Backend>, Transport>,
+    clock: &Clock,
+    scope: OwnedStreamScope,
+    schedule: &mut DriverSchedule,
+) where
+    Backend: PolicyInbox + WakeSource<Error: Send + Sync + 'static> + 'static,
+    Transport: OutboxTransportPort,
+    Clock: OutboxClock,
+{
+    let Some(stream) = addressing.stream_key(&scope) else {
+        return;
+    };
+    let Ok(policy_read) = store.raw().read_policy(&stream, None).await else {
+        return;
+    };
+    let Some(epoch) = policy_read.epoch.map(HostingEpoch::new) else {
+        return;
+    };
+    let Ok(report) = relay.drain_origin(&scope, epoch, clock.now()).await else {
+        return;
+    };
+    let batch_limit = relay.config().batch_limit().get();
+    let made_progress = report.published > 0 || report.reconciling > 0;
+    if made_progress && report.inspected >= batch_limit {
+        schedule.enqueue(scope);
+    } else if report.retried > 0
+        || report.awaiting > 0
+        || report.uncertain > 0
+        || !report.failures.is_empty()
+    {
+        let backoff = relay
+            .config()
+            .retry()
+            .backoff_for_attempt(1)
+            .min(relay.config().poll_interval());
+        schedule.schedule_after(scope, backoff);
     }
 }
 
@@ -628,116 +696,73 @@ async fn run_reminder_driver<Backend, Delivery, Clock>(
         return;
     };
     let mut cursor = pin!(cursor);
-    let mut pending_scopes: BTreeSet<OwnedStreamScope> = BTreeSet::new();
-    let mut due_queue: TimerQueue<Instant, OwnedStreamScope, u64> = TimerQueue::new();
-    let mut next_generation: u64 = 0;
+    let mut schedule = DriverSchedule::new();
 
-    // Phase 1: rehydrate all scopes from history up to `Step::CaughtUp`.
-    loop {
-        if *stop_rx.borrow() {
-            return;
-        }
-        tokio::select! {
-            biased;
-            () = wait_stopped(&mut stop_rx) => return,
-            item = cursor.next() => {
-                match item {
-                    Some(Ok(Step::Event((_pos, stream_key, _env)))) => {
-                        if let Some(scope) = scope_from_stream_key(&addressing, &stream_key) {
-                            pending_scopes.insert(scope);
-                        }
-                    }
-                    Some(Ok(Step::CaughtUp)) | None => break,
-                    Some(Err(_read_err)) => break,
-                }
-            }
-        }
+    if !catch_up_driver_scopes(&mut cursor, &addressing, &mut schedule, &mut stop_rx).await {
+        return;
     }
 
-    // Phase 2: event-driven live drain over `WakeSource` + `TimerQueue` due deadlines.
-    loop {
-        if *stop_rx.borrow() {
-            return;
-        }
-
-        while let Some(Some(Ok(step))) = cursor.next().now_or_never() {
-            if let Step::Event((_pos, stream_key, _env)) = step
-                && let Some(scope) = scope_from_stream_key(&addressing, &stream_key)
-            {
-                pending_scopes.insert(scope);
-            }
-        }
-
-        while let Some(expired) = due_queue.pop_due(Instant::now()) {
-            pending_scopes.insert(expired.key);
-        }
-
-        if let Some(scope) = pending_scopes.pop_first() {
-            let Some(stream) = addressing.stream_key(&scope) else {
-                continue;
-            };
-            let Ok(policy_read) = store.raw().read_policy(&stream, None).await else {
-                continue;
-            };
-            let Some(epoch) = policy_read.epoch.map(HostingEpoch::new) else {
-                continue;
-            };
-            if let Ok(report) = dispatcher.drain_scope(&scope, epoch, clock.now()).await {
-                let made_progress = report.consumed > 0
-                    || report.rejected > 0
-                    || report.deduplicated > 0
-                    || report.replay_pending > 0;
-                if report.fenced_by.flatten().is_some()
-                    || report.replay_pending > 0
-                    || (made_progress && report.pagination == PaginationStatus::HasMore)
-                {
-                    pending_scopes.insert(scope);
-                } else if let Some(next_due) = report.next_due {
-                    let now_ms = clock.now().unix_millis();
-                    let delay_ms = next_due.unix_millis().saturating_sub(now_ms);
-                    let delay =
-                        Duration::from_millis(delay_ms).min(dispatcher.config().poll_interval());
-                    if let Some(deadline) = Instant::now().checked_add(delay) {
-                        next_generation = next_generation.saturating_add(1);
-                        let _scheduled = due_queue.schedule(scope, deadline, next_generation);
-                    }
-                } else if report.deferred > 0 || !report.failures.is_empty() {
-                    let delay = dispatcher.config().poll_interval();
-                    if let Some(deadline) = Instant::now().checked_add(delay) {
-                        next_generation = next_generation.saturating_add(1);
-                        let _scheduled = due_queue.schedule(scope, deadline, next_generation);
-                    }
-                }
-            }
+    while !*stop_rx.borrow() {
+        drain_ready_cursor_scopes(&mut cursor, &addressing, &mut schedule);
+        schedule.pop_expired();
+        if let Some(scope) = schedule.pending.pop_first() {
+            drain_one_reminder_scope(
+                &store,
+                &addressing,
+                &dispatcher,
+                &*clock,
+                scope,
+                &mut schedule,
+            )
+            .await;
             yield_now().await;
             continue;
         }
-
-        let next_timer = due_queue.next_deadline();
-        tokio::select! {
-            biased;
-            () = wait_stopped(&mut stop_rx) => return,
-            item = cursor.next() => {
-                match item {
-                    Some(Ok(Step::Event((_pos, stream_key, _env)))) => {
-                        if let Some(scope) = scope_from_stream_key(&addressing, &stream_key) {
-                            pending_scopes.insert(scope);
-                        }
-                    }
-                    Some(Ok(Step::CaughtUp)) => {}
-                    Some(Err(_)) | None => return,
-                }
-            }
-            () = async {
-                match next_timer {
-                    Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
-                    None => core::future::pending::<()>().await,
-                }
-            } => {
-                while let Some(expired) = due_queue.pop_due(Instant::now()) {
-                    pending_scopes.insert(expired.key);
-                }
-            }
+        if !await_next_driver_wake(&mut cursor, &addressing, &mut schedule, &mut stop_rx).await {
+            return;
         }
+    }
+}
+
+async fn drain_one_reminder_scope<Backend, Delivery, Clock>(
+    store: &Store<Backend>,
+    addressing: &OutboxStreamAddressing,
+    dispatcher: &ReminderDispatcher<MnesisReminders<Backend>, Delivery>,
+    clock: &Clock,
+    scope: OwnedStreamScope,
+    schedule: &mut DriverSchedule,
+) where
+    Backend: PolicyInbox + WakeSource<Error: Send + Sync + 'static> + 'static,
+    Delivery: ReminderDeliveryPort,
+    Clock: PersistentClockPort,
+{
+    let Some(stream) = addressing.stream_key(&scope) else {
+        return;
+    };
+    let Ok(policy_read) = store.raw().read_policy(&stream, None).await else {
+        return;
+    };
+    let Some(epoch) = policy_read.epoch.map(HostingEpoch::new) else {
+        return;
+    };
+    let Ok(report) = dispatcher.drain_scope(&scope, epoch, clock.now()).await else {
+        return;
+    };
+    let made_progress = report.consumed > 0
+        || report.rejected > 0
+        || report.deduplicated > 0
+        || report.replay_pending > 0;
+    if report.fenced_by.flatten().is_some()
+        || report.replay_pending > 0
+        || (made_progress && report.pagination == PaginationStatus::HasMore)
+    {
+        schedule.enqueue(scope);
+    } else if let Some(next_due) = report.next_due {
+        let now_ms = clock.now().unix_millis();
+        let delay_ms = next_due.unix_millis().saturating_sub(now_ms);
+        let delay = Duration::from_millis(delay_ms).min(dispatcher.config().poll_interval());
+        schedule.schedule_after(scope, delay);
+    } else if report.deferred > 0 || !report.failures.is_empty() {
+        schedule.schedule_after(scope, dispatcher.config().poll_interval());
     }
 }

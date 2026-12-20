@@ -474,7 +474,7 @@ where
                 if !retiring_flag.load(Ordering::Acquire)
                     && let Some(entities) = target_cell.get().and_then(Weak::upgrade)
                 {
-                    let _ = entities.passivate(watch_id.get());
+                    let _passivation = entities.passivate(watch_id.get());
                 }
             });
         }

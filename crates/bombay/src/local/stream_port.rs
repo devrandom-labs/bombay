@@ -1,8 +1,8 @@
 //! Layer 2b credit-paced [`StreamSubscription`] interpreter (`B6`).
 //!
-//! Bridges any [`StreamSource`] (including `mnesis-store::Subscription` via
+//! Bridges any [`StreamSource`] (including `mnesis_store::Subscription` via
 //! `MnesisStreamSource` or bounded channels via [`ChannelStreamSource`]) into a
-//! pure actor's `Behavior::Event` lane with explicit GenStage demand credit.
+//! pure actor's `Behavior::Event` lane with explicit `GenStage` demand credit.
 //!
 //! Runs every stream task inside the owning actor's `ActivationTasks` (zero raw
 //! `tokio::spawn`, zero `Box<dyn>`, zero `Mutex`). One single `Arc<StreamControl>`
@@ -58,7 +58,7 @@ impl StreamControl {
     }
 
     fn mark_cancelled(&self) {
-        let _ = self.state.compare_exchange(
+        let _previous = self.state.compare_exchange(
             STREAM_ACTIVE,
             STREAM_CANCELLED,
             Ordering::AcqRel,

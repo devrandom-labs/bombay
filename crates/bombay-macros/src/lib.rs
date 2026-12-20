@@ -67,6 +67,77 @@ impl ActorArgs {
     }
 }
 
+fn parse_wire_mode(input: ParseStream<'_>) -> Result<RemoteWireMode> {
+    let literal: LitStr = input.parse()?;
+    match literal.value().as_str() {
+        "json" => Ok(RemoteWireMode::Json),
+        "binary" => Ok(RemoteWireMode::Binary),
+        _ => Err(Error::new_spanned(
+            literal,
+            "unknown wire encoding; expected `\"json\"` or `\"binary\"`",
+        )),
+    }
+}
+
+fn parse_forwarded_arg(
+    key: &Ident,
+    key_name: &str,
+    input: ParseStream<'_>,
+) -> Result<TokenStream2> {
+    match key_name {
+        "error" => {
+            let ty: Type = input.parse()?;
+            Ok(quote!(error = #ty))
+        }
+        "sends" => {
+            let visibility: Visibility = input.parse()?;
+            if input.peek(syn::token::Brace) {
+                let content;
+                braced!(content in input);
+                let fields: TokenStream2 = content.parse()?;
+                Ok(quote!(sends = #visibility { #fields }))
+            } else {
+                if !matches!(visibility, Visibility::Inherited) {
+                    return Err(input.error("send-product visibility requires named lanes"));
+                }
+                let ty: Type = input.parse()?;
+                Ok(quote!(sends = #ty))
+            }
+        }
+        "births" => {
+            if input.peek(syn::token::Brace) {
+                let content;
+                braced!(content in input);
+                let fields: TokenStream2 = content.parse()?;
+                Ok(quote!(births = { #fields }))
+            } else {
+                let ty: Type = input.parse()?;
+                Ok(quote!(births = #ty))
+            }
+        }
+        "creation_settlements" => {
+            let disposition: Ident = input.parse()?;
+            Ok(quote!(creation_settlements = #disposition))
+        }
+        "addr" => Err(Error::new_spanned(
+            key,
+            "Bombay infers the actor address; remove `addr`",
+        )),
+        _ => Err(Error::new_spanned(key, "unknown actor argument")),
+    }
+}
+
+fn consume_arg_separator(input: ParseStream<'_>) -> Result<()> {
+    if input.peek(Token![,]) {
+        input.parse::<Token![,]>()?;
+        Ok(())
+    } else if !input.is_empty() {
+        Err(input.error("expected `,` between actor arguments"))
+    } else {
+        Ok(())
+    }
+}
+
 impl Parse for ActorArgs {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut message = None;
@@ -89,79 +160,17 @@ impl Parse for ActorArgs {
                     None
                 };
                 remote_key = Some((key, protocol));
-                if input.peek(Token![,]) {
-                    input.parse::<Token![,]>()?;
-                } else if !input.is_empty() {
-                    return Err(input.error("expected `,` between actor arguments"));
-                }
+                consume_arg_separator(input)?;
                 continue;
             }
             input.parse::<Token![=]>()?;
 
             match key_name.as_str() {
-                "wire" => {
-                    let literal: LitStr = input.parse()?;
-                    let mode = match literal.value().as_str() {
-                        "json" => RemoteWireMode::Json,
-                        "binary" => RemoteWireMode::Binary,
-                        _ => {
-                            return Err(Error::new_spanned(
-                                literal,
-                                "unknown wire encoding; expected `\"json\"` or `\"binary\"`",
-                            ));
-                        }
-                    };
-                    wire_arg = Some((key, mode));
-                }
+                "wire" => wire_arg = Some((key, parse_wire_mode(input)?)),
                 "message" => message = Some(input.parse()?),
-                "error" => {
-                    let ty: Type = input.parse()?;
-                    forwarded.push(quote!(error = #ty));
-                }
-                "sends" => {
-                    let visibility: Visibility = input.parse()?;
-                    if input.peek(syn::token::Brace) {
-                        let content;
-                        braced!(content in input);
-                        let fields: TokenStream2 = content.parse()?;
-                        forwarded.push(quote!(sends = #visibility { #fields }));
-                    } else {
-                        if !matches!(visibility, Visibility::Inherited) {
-                            return Err(input.error("send-product visibility requires named lanes"));
-                        }
-                        let ty: Type = input.parse()?;
-                        forwarded.push(quote!(sends = #ty));
-                    }
-                }
-                "births" => {
-                    if input.peek(syn::token::Brace) {
-                        let content;
-                        braced!(content in input);
-                        let fields: TokenStream2 = content.parse()?;
-                        forwarded.push(quote!(births = { #fields }));
-                    } else {
-                        let ty: Type = input.parse()?;
-                        forwarded.push(quote!(births = #ty));
-                    }
-                }
-                "creation_settlements" => {
-                    let disposition: Ident = input.parse()?;
-                    forwarded.push(quote!(creation_settlements = #disposition));
-                }
-                "addr" => {
-                    return Err(Error::new_spanned(
-                        key,
-                        "Bombay infers the actor address; remove `addr`",
-                    ));
-                }
-                _ => return Err(Error::new_spanned(key, "unknown actor argument")),
+                other => forwarded.push(parse_forwarded_arg(&key, other, input)?),
             }
-
-            if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-            } else if !input.is_empty() {
-                return Err(input.error("expected `,` between actor arguments"));
-            }
+            consume_arg_separator(input)?;
         }
 
         if let Some((wire_ident, _mode)) = &wire_arg

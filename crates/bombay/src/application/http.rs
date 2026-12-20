@@ -202,20 +202,20 @@ where
         endpoint: LocalIpcEndpoint,
         router: impl FnOnce(&RunningApp<Actors, Store, Identity>, &BoundLocalIpcAddr) -> Router,
     ) -> Result<(), ServeError> {
-        let server = LocalIpcServer::bind(endpoint)
+        let ipc_server = LocalIpcServer::bind(endpoint)
             .await
             .map_err(ServeError::Bind)?;
-        let bound_addr = server.local_addr();
+        let bound_addr = ipc_server.local_addr();
         let app = self.start().await?;
         let router = match catch_unwind(AssertUnwindSafe(|| router(&app, &bound_addr))) {
             Ok(router) => router,
             Err(panic) => {
-                drop(server);
+                drop(ipc_server);
                 drop(app.shutdown().await);
                 resume_unwind(panic);
             }
         };
-        let served = server.serve_until_shutdown(router, app.stopped()).await;
+        let served = ipc_server.serve_until_shutdown(router, app.stopped()).await;
         let shutdown = app.shutdown().await;
         match served {
             Ok(()) => Ok(shutdown?),

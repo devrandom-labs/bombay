@@ -39,6 +39,8 @@ repository = "https://github.com/devrandom-labs/bombay"
 
 [workspace.dependencies]
 tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread"] }
+tokio-util = { version = "0.7.19", default-features = false, features = ["codec"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 # The pure Behavior algebra (Actions/Envelope/Create/the capability stack) —
 # depended on, never copied.
 behavior = { package = "bombay-behavior", version = "0.34.0" }

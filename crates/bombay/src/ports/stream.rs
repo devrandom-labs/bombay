@@ -76,7 +76,7 @@ pub enum StreamCommand<Id, Source> {
         /// Initial number of [`StreamStep::Item`] deliveries the interpreter may pull.
         initial_credit: NonZeroU32,
     },
-    /// Grant additional GenStage demand credit to an open stream.
+    /// Grant additional `GenStage` demand credit to an open stream.
     GrantCredit {
         /// Logical stream identifier.
         id: Id,

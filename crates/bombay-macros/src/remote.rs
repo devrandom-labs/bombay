@@ -308,17 +308,17 @@ fn validate_remote_methods<'a>(calls: &'a [CallMethod<'a>]) -> Result<Option<Typ
     Ok(None)
 }
 
-fn dispatch_method_arm(
-    call: &CallMethod<'_>,
-    bombay: &TokenStream2,
-    wire_mode: RemoteWireMode,
-    keyed_pool: bool,
-) -> TokenStream2 {
-    let name = &call.method.sig.ident;
-    let method = wire_name(call);
-    let conditions = &call.conditions;
-    let permission = call.permission.tokens(bombay);
+struct WireDispatchBindings<'a> {
+    wire_bindings: Vec<Ident>,
+    wire_types: Vec<&'a Type>,
+    client_args: Vec<TokenStream2>,
+    route_key_ident: Option<Ident>,
+}
 
+fn collect_dispatch_bindings<'a>(
+    call: &'a CallMethod<'_>,
+    permission: &TokenStream2,
+) -> WireDispatchBindings<'a> {
     let mut wire_bindings = Vec::new();
     let mut wire_types = Vec::new();
     let mut client_args = Vec::new();
@@ -341,28 +341,64 @@ fn dispatch_method_arm(
         }
     }
 
-    let decode_args = match wire_mode {
-        RemoteWireMode::Json => quote! {
-            let (#(#wire_bindings,)*) = call
-                .arguments::<(#(#wire_types,)*)>()
-                .map_err(#bombay::remote::DispatchError::Arguments)?;
-        },
-        RemoteWireMode::Binary => quote! {
-            let (#(#wire_bindings,)*) = call
-                .binary_arguments::<(#(#wire_types,)*)>()
-                .map_err(#bombay::remote::DispatchError::BinaryArguments)?;
-        },
-    };
-    let encode_out = match wire_mode {
-        RemoteWireMode::Json => quote! {
-            #bombay::remote::CallOutput::encode(&output)
-                .map_err(#bombay::remote::DispatchError::Output)
-        },
-        RemoteWireMode::Binary => quote! {
-            #bombay::remote::CallOutput::encode_binary(&output)
-                .map_err(#bombay::remote::DispatchError::BinaryOutput)
-        },
-    };
+    WireDispatchBindings {
+        wire_bindings,
+        wire_types,
+        client_args,
+        route_key_ident,
+    }
+}
+
+fn wire_codec_tokens(
+    bombay: &TokenStream2,
+    wire_mode: RemoteWireMode,
+    wire_bindings: &[Ident],
+    wire_types: &[&Type],
+) -> (TokenStream2, TokenStream2) {
+    match wire_mode {
+        RemoteWireMode::Json => (
+            quote! {
+                let (#(#wire_bindings,)*) = call
+                    .arguments::<(#(#wire_types,)*)>()
+                    .map_err(#bombay::remote::DispatchError::Arguments)?;
+            },
+            quote! {
+                #bombay::remote::CallOutput::encode(&output)
+                    .map_err(#bombay::remote::DispatchError::Output)
+            },
+        ),
+        RemoteWireMode::Binary => (
+            quote! {
+                let (#(#wire_bindings,)*) = call
+                    .binary_arguments::<(#(#wire_types,)*)>()
+                    .map_err(#bombay::remote::DispatchError::BinaryArguments)?;
+            },
+            quote! {
+                #bombay::remote::CallOutput::encode_binary(&output)
+                    .map_err(#bombay::remote::DispatchError::BinaryOutput)
+            },
+        ),
+    }
+}
+
+fn dispatch_method_arm(
+    call: &CallMethod<'_>,
+    bombay: &TokenStream2,
+    wire_mode: RemoteWireMode,
+    keyed_pool: bool,
+) -> TokenStream2 {
+    let name = &call.method.sig.ident;
+    let method = wire_name(call);
+    let conditions = &call.conditions;
+    let permission = call.permission.tokens(bombay);
+    let WireDispatchBindings {
+        wire_bindings,
+        wire_types,
+        client_args,
+        route_key_ident,
+    } = collect_dispatch_bindings(call, &permission);
+    let (decode_args, encode_out) =
+        wire_codec_tokens(bombay, wire_mode, &wire_bindings, &wire_types);
     let invoke = if keyed_pool {
         let key_ident = route_key_ident.expect("validated route_key exists on every keyed method");
         quote! {

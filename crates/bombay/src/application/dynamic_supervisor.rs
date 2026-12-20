@@ -58,7 +58,10 @@ impl DynamicSupervisorPolicy {
     /// Standard dynamic supervisor policy: 1,024 max entries, 16 concurrent
     /// startups, and [`UnexpectedExit::Retire`] so finished or crashed children
     /// automatically release their key slot.
-    #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Never panics: the built-in positive capacity constants are validated statically.
     pub fn standard() -> Self {
         let entries = EntryCapacity::new(Self::DEFAULT_CAPACITY)
             .expect("default dynamic supervisor entry capacity is positive");
@@ -72,14 +75,12 @@ impl DynamicSupervisorPolicy {
     }
 
     /// Override the maximum number of simultaneously retained child entries.
-    #[must_use]
     pub const fn capacity(mut self, entries: EntryCapacity) -> Self {
         self.entries = entries;
         self
     }
 
     /// Override the maximum number of children initializing concurrently.
-    #[must_use]
     pub const fn startup_limit(mut self, startup: StartupLimit) -> Self {
         self.startup = startup;
         self
@@ -88,7 +89,6 @@ impl DynamicSupervisorPolicy {
     /// Select whether an unrequested child stop retires the key slot
     /// ([`UnexpectedExit::Retire`]) or keeps an empty stable proxy for later
     /// replacement ([`UnexpectedExit::KeepEmpty`]).
-    #[must_use]
     pub const fn unexpected_exit(mut self, unexpected_exit: UnexpectedExit) -> Self {
         self.unexpected_exit = unexpected_exit;
         self
@@ -527,7 +527,7 @@ where
             &self.allocations,
             capacity,
         )
-        .map_err(|err| LocalCallError::Allocation(err))?;
+        .map_err(LocalCallError::Allocation)?;
         let command = build(inbox.recipient());
         inbox.send(&self.directory, command).await.map_err(closed)?;
         let mut terminated = pin!(self.termination.clone().into_future());
@@ -541,6 +541,10 @@ where
 
     /// Admit `child` under `key`, returning its [`WorkerChangeReceipt`]
     /// (carrying affine [`CancelAuthority`]) as soon as admission succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicSupervisorError`] if the supervisor is closed or rejects admission.
     pub async fn start(
         &self,
         key: Key,
@@ -559,6 +563,10 @@ where
 
     /// Start `child` under `key` and wait until its stable proxy reaches
     /// `Ready`, returning [`StartedChild`] (`cancel`, `actor`, and `endpoint`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicSupervisorError`] if admission fails or the child exits before readiness.
     pub async fn start_ready(
         &self,
         key: Key,
@@ -570,6 +578,10 @@ where
 
     /// Replace the child currently retained under `key`, returning the new
     /// [`WorkerChangeReceipt`] (`cancel`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicSupervisorError`] if the supervisor is closed or rejects replacement.
     pub async fn replace(
         &self,
         key: Key,
@@ -589,6 +601,10 @@ where
 
     /// Replace the child under `key` and wait until the replacement reaches
     /// `Ready`, returning [`StartedChild`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicSupervisorError`] if replacement fails or the child exits before readiness.
     pub async fn replace_ready(
         &self,
         key: Key,
@@ -600,6 +616,10 @@ where
     }
 
     /// Request orderly stop of the child under `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DynamicStopError`] if the supervisor is closed or rejects the stop request.
     pub async fn stop(&self, key: Key) -> Result<Key, DynamicStopError<Key>> {
         let reply = self
             .exchange(|reply_to| DynamicCommand::Stop { key, reply_to })
@@ -608,6 +628,10 @@ where
     }
 
     /// Cancel an accepted start or replacement using its affine [`CancelAuthority`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalCallError`] if the supervisor cannot be reached.
     pub async fn cancel(
         &self,
         authority: CancelAuthority<Key>,
@@ -621,6 +645,10 @@ where
 
     /// Query the current [`QueryReply`] status of `key` (returning its stable
     /// proxy capability when `Ready`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalCallError`] if the supervisor cannot be reached.
     pub async fn query(
         &self,
         key: Key,

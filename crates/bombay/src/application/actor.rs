@@ -429,7 +429,6 @@ where
 
     /// Stage non-blocking delivery of `message` into this actor's mailbox
     /// outside a pure transition (`B2`).
-    #[must_use]
     pub fn deliver(&self, message: MessageOf<A>) -> Answer {
         let client = self.clone();
         Answer::effect(async move {
@@ -439,7 +438,6 @@ where
 
     /// Stage non-blocking delegation of `reply` into a call on this actor,
     /// worker pool, or keyed pool shard outside a pure transition (`B2`).
-    #[must_use]
     pub fn deliver_with_reply<Value, Build>(
         &self,
         reply: ReplyHandle<Value>,
@@ -672,7 +670,6 @@ impl<Value: Send + 'static> ReplyHandle<Value> {
 
     /// Run `compute` outside the pure actor fold under Driver capability custody
     /// and publish its resulting value to the caller (`B2`).
-    #[must_use]
     pub fn respond_async<Fut>(self, compute: Fut) -> Answer
     where
         Fut: Future<Output = Value> + Send + 'static,
@@ -850,7 +847,6 @@ pub struct Answer {
 impl Answer {
     /// Zero-allocation deferred turn marker when a [`ReplyHandle`] is retained
     /// for a subsequent turn or downstream actor.
-    #[must_use]
     pub const fn deferred() -> Self {
         Self {
             staged: AnswerKind::Deferred,
@@ -859,7 +855,6 @@ impl Answer {
 
     /// Stage an asynchronous capability effect interpreted outside the pure
     /// transition under Driver custody (`B2`).
-    #[must_use]
     pub fn effect<Fut>(effect: Fut) -> Self
     where
         Fut: Future<Output = ()> + Send + 'static,
@@ -872,7 +867,6 @@ impl Answer {
     }
 
     /// Combine multiple staged [`Answer`]s into one turn emission.
-    #[must_use]
     pub fn batch(mut answers: Vec<Self>) -> Self {
         match answers.len() {
             0 => Self::deferred(),

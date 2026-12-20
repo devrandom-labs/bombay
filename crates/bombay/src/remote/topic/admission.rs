@@ -18,12 +18,12 @@ use tokio::time::timeout_at;
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget};
 
-use super::super::envelope::{self, DecodedTypedRequest};
+use super::super::envelope::{self, InboundPayload};
 use super::super::ingress::Charged;
 use super::super::key::{self, QueryKey};
 use super::super::mesh::{
-    Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty, VerifiedReplyKind,
-    node_key,
+    Admission, Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty,
+    VerifiedReplyKind, node_key,
 };
 use super::super::{discovery, json};
 use super::bounded_deadline;
@@ -67,7 +67,7 @@ pub(super) fn topic_admission_protocol_str(topic: &TopicName) -> String {
     let digest = Sha256::digest(topic.as_str().as_bytes());
     let mut name = String::from("topic-sub-");
     for byte in &digest[..8] {
-        let _ = write!(&mut name, "{byte:02x}");
+        let _written = write!(&mut name, "{byte:02x}");
     }
     name
 }
@@ -92,8 +92,8 @@ pub(super) fn topic_admission_key(
 }
 
 /// Answer one inbound signed topic-subscribe / replay query on the publisher
-/// boundary (`B6`), enforcing [`MeshIdentity::authorize_topic_subscribe`]
-/// before returning any replay data.
+/// boundary (`B6`), delegating all wire, routing, proof, replay, and
+/// [`MeshIdentity::authorize_topic_subscribe`] verification to [`Mesh::admit_topic_subscription`].
 pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     mesh: &Mesh<Id>,
     topic: &TopicName,
@@ -110,58 +110,26 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
         return;
     }
     let (protected, proof_bytes) = (payload.to_bytes(), proof.to_bytes());
-    if !mesh.assurance_matches() || json::check(&protected, &proof_bytes, limits).is_err() {
-        return;
-    }
-    let Ok(DecodedTypedRequest {
-        binding, arguments, ..
-    }) = envelope::decode_request_as::<WireTopicAdmissionRequest>(&protected)
-    else {
-        return;
-    };
-    let identity = mesh.identity_ref();
-    if &binding.deployment != identity.deployment()
-        || &binding.target.node != identity.node_aid()
-        || &binding.target.runtime != mesh.runtime_ref()
-        || binding.target.generation != 0
-        || &binding.scope.tenant != identity.tenant()
-        || &binding.scope.actor.controller != mesh.controller_ref()
-        || binding.scope.actor.name.as_str() != gate_protocol.as_str()
-        || &binding.scope.protocol != gate_protocol
-        || binding.scope.operation.name.as_str() != TOPIC_ADMISSION_OPERATION
-        || binding.scope.operation.permission != OperationPermission::Send
-        || arguments.topic != topic.as_str()
-    {
-        return;
-    }
-    let Ok(claims) = mesh
-        .verify_inbound_proofs(&binding, &protected, &proof_bytes)
+    let Ok(admission) = mesh
+        .admit_topic_subscription(&protected, &proof_bytes, gate_protocol, topic)
         .await
     else {
         return;
     };
-    let fresh = mesh
-        .replay_ref()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .inspect(&binding.caller, binding.sequence);
-    if fresh.is_err() {
+    let (binding, call) = match admission {
+        Admission::Denied { binding, denial } => {
+            send_signed_denial(mesh, query, &binding, denial).await;
+            return;
+        }
+        Admission::Call { binding, call, .. } => (binding, call),
+    };
+    let InboundPayload::Json(raw_args) = call.arguments else {
         return;
-    }
-    if let Err(denial) = identity.authorize_inbound(&claims, &binding) {
-        send_signed_denial(mesh, query, &binding, denial).await;
+    };
+    let Ok(arguments) = serde_json::from_value::<WireTopicAdmissionRequest>(raw_args) else {
         return;
-    }
-    if let Err(denial) = identity.authorize_topic_subscribe(&binding.caller, topic) {
-        send_signed_denial(mesh, query, &binding, denial).await;
-        return;
-    }
-    let reserved = mesh
-        .replay_ref()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .reserve(&binding.caller, binding.sequence);
-    if reserved.is_err() {
+    };
+    if arguments.topic != topic.as_str() {
         return;
     }
     let replayed: Vec<TopicReplayedFrame> = replay_buffer
@@ -173,11 +141,11 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
         })
         .cloned()
         .collect();
-    let admission = TopicSubscriptionAdmission {
+    let reply = TopicSubscriptionAdmission {
         topic: topic.as_str().to_owned(),
         replayed,
     };
-    let Ok(reply_bytes) = envelope::encode_reply(&binding, &admission) else {
+    let Ok(reply_bytes) = envelope::encode_reply(&binding, &reply) else {
         return;
     };
     if reply_bytes.len() > limits.input_bytes.get() {
@@ -313,40 +281,30 @@ impl<Id: MeshIdentity> Mesh<Id> {
         }
     }
 
-    /// Send a signed topic subscription admission & replay query to `publisher`
-    /// (`B6`), evaluated on the publisher boundary through
-    /// [`MeshIdentity::authorize_topic_subscribe`].
-    pub(crate) async fn request_topic_subscription_admission(
-        self: &Arc<Self>,
+    fn build_topic_admission_binding(
+        &self,
         publisher: &NodeAid,
+        host_runtime: RuntimeSessionId,
         topic: &TopicName,
-        after_sequence: Option<u64>,
-        timeout: Duration,
-    ) -> Result<TopicSubscriptionAdmission, RemoteCallError<Id::Error>> {
-        if !self.assurance_matches() {
-            return Err(RemoteCallError::Refused(RemoteRefusal::Assurance));
-        }
+        gate_protocol: ProtocolName,
+    ) -> Result<RequestBinding, RemoteCallError<Id::Error>> {
         let identity = self.identity_ref();
-        let gate_protocol = topic_admission_protocol(topic).map_err(|_err| {
-            RemoteCallError::Refused(RemoteRefusal::Key(key::Error::ReservedCharacter))
-        })?;
-        let send_key = topic_admission_key(identity.deployment(), publisher, topic)
-            .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
-        let host_runtime = self
-            .resolve_peer_runtime_for_topic_gate(publisher, timeout)
-            .await?;
         let sequence = self
             .issue(&host_runtime)
             .map_err(|exhausted| RemoteCallError::Refused(RemoteRefusal::Sequence(exhausted)))?;
-        let actor_name =
-            ActorName::try_from(Box::<str>::from(gate_protocol.as_str())).map_err(|_err| {
-                RemoteCallError::Refused(RemoteRefusal::Key(key::Error::ReservedCharacter))
-            })?;
-        let operation_name = OperationName::try_from(Box::<str>::from(TOPIC_ADMISSION_OPERATION))
-            .map_err(|_| {
-            RemoteCallError::Refused(RemoteRefusal::Key(key::Error::ReservedCharacter))
-        })?;
-        let binding = RequestBinding {
+        let Ok(actor_name) = ActorName::try_from(Box::<str>::from(gate_protocol.as_str())) else {
+            return Err(RemoteCallError::Refused(RemoteRefusal::Key(
+                key::Error::ReservedCharacter,
+            )));
+        };
+        let Ok(operation_name) =
+            OperationName::try_from(Box::<str>::from(TOPIC_ADMISSION_OPERATION))
+        else {
+            return Err(RemoteCallError::Refused(RemoteRefusal::Key(
+                key::Error::ReservedCharacter,
+            )));
+        };
+        Ok(RequestBinding {
             deployment: identity.deployment().clone(),
             target: ActorHost {
                 node: publisher.clone(),
@@ -370,7 +328,35 @@ impl<Id: MeshIdentity> Mesh<Id> {
             grant_issuer: identity.topic_grant_issuer(topic),
             authority_revision: identity.topic_authority_revision(topic),
             forwarding: None,
+        })
+    }
+
+    /// Send a signed topic subscription admission & replay query to `publisher`
+    /// (`B6`), evaluated on the publisher boundary through
+    /// [`MeshIdentity::authorize_topic_subscribe`].
+    pub(crate) async fn request_topic_subscription_admission(
+        self: &Arc<Self>,
+        publisher: &NodeAid,
+        topic: &TopicName,
+        after_sequence: Option<u64>,
+        timeout: Duration,
+    ) -> Result<TopicSubscriptionAdmission, RemoteCallError<Id::Error>> {
+        if !self.assurance_matches() {
+            return Err(RemoteCallError::Refused(RemoteRefusal::Assurance));
+        }
+        let identity = self.identity_ref();
+        let Ok(gate_protocol) = topic_admission_protocol(topic) else {
+            return Err(RemoteCallError::Refused(RemoteRefusal::Key(
+                key::Error::ReservedCharacter,
+            )));
         };
+        let send_key = topic_admission_key(identity.deployment(), publisher, topic)
+            .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
+        let host_runtime = self
+            .resolve_peer_runtime_for_topic_gate(publisher, timeout)
+            .await?;
+        let binding =
+            self.build_topic_admission_binding(publisher, host_runtime, topic, gate_protocol)?;
         let request = WireTopicAdmissionRequest {
             topic: topic.as_str().to_owned(),
             after_sequence,
@@ -409,11 +395,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
         let mut last_uncertainty = RemoteUncertainty::NoReply;
         loop {
-            let reply = match timeout_at(deadline, replies.recv_async()).await {
-                Ok(Ok(reply)) => reply,
-                Ok(Err(_)) | Err(_) => {
-                    return Err(RemoteCallError::Uncertain(last_uncertainty));
-                }
+            let Ok(Ok(reply)) = timeout_at(deadline, replies.recv_async()).await else {
+                return Err(RemoteCallError::Uncertain(last_uncertainty));
             };
             match self.verify_reply_sample(&binding, &reply).await {
                 Ok(verified) => match verified.kind {

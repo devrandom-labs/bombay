@@ -32,6 +32,10 @@ use crate::remote_adapter::{
 impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
     /// Open an authorized, actor-scoped distributed [`TopicPublisher`] bound to
     /// registered actor `A`'s lifecycle (`TOPIC-01`, `TOPIC-02`, `TOPIC-04`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TopicPublishError`] if actor naming, authorization, or mesh declaration fails.
     pub async fn topic_publisher<A, Payload, Index>(
         &self,
         topic: TopicName,
@@ -56,6 +60,10 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
 
     /// Open an authorized, actor-scoped ephemeral [`TopicSubscriber`] bound to
     /// registered actor `A`'s lifecycle (`TOPIC-01..04`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TopicSubscribeError`] if actor naming, authorization, or mesh declaration fails.
     pub async fn topic_subscriber<A, Payload, Index>(
         &self,
         topic: TopicName,
@@ -85,6 +93,10 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
 
     /// Open an authorized, actor-scoped replayable [`TopicSubscriber`] seeded
     /// from `checkpoints` before Zenoh declaration (`TOPIC-01..05`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TopicSubscribeError`] if checkpoint loading, authorization, or mesh declaration fails.
     pub async fn replayable_topic_subscriber<A, Payload, Index, Checkpoints>(
         &self,
         topic: TopicName,
@@ -120,6 +132,10 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// Query a publisher node's signed topic subscriber admission & replay gate
     /// (`B6`), evaluated on the publisher boundary via
     /// [`MeshIdentity::authorize_topic_subscribe`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteCallError`] if the peer is unreachable, denies admission, or times out.
     pub async fn request_topic_subscription_admission(
         &self,
         publisher: &NodeAid,
@@ -140,6 +156,10 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
 
     /// Construct a wired Layer 3 [`TopicCapabilityService`] bound to registered
     /// actor `A` and delivery recipient `recipient` (`TOPIC-05`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityNameError`] if `actor_name` is invalid.
     pub fn topic_capability_service<A, P, Index>(
         &self,
         recipient: EstablishedRecipient<P>,
@@ -167,6 +187,10 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// Construct a wired Layer 3 replayable [`TopicCapabilityService`] backed
     /// by `checkpoints` and bound to registered actor `A` and `recipient`
     /// (`TOPIC-05`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityNameError`] if `actor_name` is invalid.
     pub fn replayable_topic_capability_service<A, P, Index, Checkpoints>(
         &self,
         recipient: EstablishedRecipient<P>,
@@ -207,6 +231,10 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     }
 
     /// Expose an inbound outbox delivery route on this application's live mTLS mesh.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshStartupError`] if the route key or Zenoh queryable declaration fails.
     pub async fn expose_outbox<R: OutboxResponder>(
         &self,
         family: &str,
@@ -221,6 +249,10 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     }
 
     /// Re-filter declared exposed protocols and republish the signed discovery advertisement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshStartupError`] if signing or publishing the discovery advertisement fails.
     pub async fn republish_discovery(&self) -> Result<(), MeshStartupError>
     where
         Identity: Meshed,
@@ -238,6 +270,10 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
 {
     /// Construct a wired Layer 3 [`TopicCapabilityService`] bound to earlier
     /// registered actor `A` and delivery recipient `recipient` (`B1`, `TOPIC-05`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityNameError`] if `actor_name` is invalid.
     pub fn topic_capability_service<A, P, Index>(
         &self,
         recipient: EstablishedRecipient<P>,

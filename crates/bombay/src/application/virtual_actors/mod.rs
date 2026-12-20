@@ -97,7 +97,6 @@ impl VirtualActorPolicy {
 
     /// Standard virtual actor policy: 1,024 max active keys, `OneForOne` restart
     /// recovery (`3` restarts / `5s`), and manual passivation until configured.
-    #[must_use]
     pub const fn standard() -> Self {
         Self {
             capacity: Self::DEFAULT_CAPACITY,
@@ -107,7 +106,6 @@ impl VirtualActorPolicy {
     }
 
     /// Cap the maximum number of simultaneously active keyed actors.
-    #[must_use]
     pub const fn capacity(mut self, capacity: NonZeroUsize) -> Self {
         self.capacity = capacity;
         self
@@ -115,14 +113,12 @@ impl VirtualActorPolicy {
 
     /// Automatically retire dormant keyed actors once they have had zero
     /// user messages for at least `idle_after` using native `ReceiveTimeout`.
-    #[must_use]
     pub const fn idle_passivate_after(mut self, idle_after: Duration) -> Self {
         self.idle_passivate_after = Some(idle_after);
         self
     }
 
     /// Select the per-key fault recovery policy (`NoRestart` or `OneForOne`).
-    #[must_use]
     pub const fn recovery(mut self, recovery: VirtualActorRecovery) -> Self {
         self.recovery = recovery;
         self
@@ -307,21 +303,21 @@ where
     type Behavior = StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>;
     type HydrationError = VirtualHydrationError;
 
-    async fn hydrate(
+    fn hydrate(
         &self,
         id: EntityId<Self::Id>,
-    ) -> Result<Self::Behavior, Self::HydrationError> {
+    ) -> impl Future<Output = Result<Self::Behavior, Self::HydrationError>> + Send {
         if !self
             .ledger
             .allow_activation(id.get(), self.policy.recovery_policy())
         {
-            return Err(VirtualHydrationError::RestartBudgetExhausted);
+            return core::future::ready(Err(VirtualHydrationError::RestartBudgetExhausted));
         }
         let inner = self.factory.create(id.get()).into_behavior();
-        Ok(StopOnShutdown::new(OptionalReceiveTimeout::new(
+        core::future::ready(Ok(StopOnShutdown::new(OptionalReceiveTimeout::new(
             inner,
             self.policy.idle_timeout(),
-        )))
+        ))))
     }
 
     fn retired(
@@ -426,7 +422,10 @@ where
         Ok(())
     }
 
-    async fn start(self, custody: &mut Custody) -> Result<Self::Started, StartupRefusal> {
+    fn start(
+        self,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + '_ {
         let residents = self.policy.entry_capacity();
         let max_hydrations = NonZeroUsize::new(64).expect("64 is non-zero");
         let capacity = EntityCapacity::new(residents.min(max_hydrations), residents)
@@ -454,10 +453,10 @@ where
                 )
             })
         }));
-        Ok(StartedVirtualActors {
+        core::future::ready(Ok(StartedVirtualActors {
             entities,
             allocations,
-        })
+        }))
     }
 }
 
@@ -548,12 +547,11 @@ where
     ) -> Pin<Box<dyn Future<Output = Result<(), LocalCallError>> + Send + '_>> {
         Box::pin(async move {
             let entity = self.entities.entity(self.key.clone());
-            match entity.admit_from(origin, call).await {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    refusal.respond(LocalCallError::Closed).publish();
-                    Err(LocalCallError::Closed)
-                }
+            if entity.admit_from(origin, call).await.is_ok() {
+                Ok(())
+            } else {
+                refusal.respond(LocalCallError::Closed).publish();
+                Err(LocalCallError::Closed)
             }
         })
     }
@@ -596,7 +594,11 @@ where
 
     /// Request graceful idle passivation of the currently active actor for `key`.
     /// Returns `Ok(true)` if an active instance was signalled to retire, or `Ok(false)` if dormant.
-    pub async fn passivate<Q>(&self, key: &Q) -> Result<bool, LocalCallError>
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalCallError::Closed`] when the virtual actor family is already shutting down.
+    pub fn passivate<Q>(&self, key: &Q) -> Result<bool, LocalCallError>
     where
         Key: Borrow<Q>,
         Q: ToOwned<Owned = Key> + ?Sized,
@@ -611,10 +613,21 @@ where
     }
 
     /// Query the number of currently active virtual actor activations in this family.
-    pub async fn active_count(&self) -> Result<usize, LocalCallError> {
-        Ok(self.entities.active_residents())
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.entities.active_residents()
     }
 }
+
+/// Application builder extended with one default-factory virtual actor family (`B15`).
+pub type VirtualActorsApp<Actor, Key, Actors, Store, Identity> = App<
+    (
+        VirtualActorsSpec<Actor, Key, DefaultVirtualFactory<Actor>>,
+        Actors,
+    ),
+    Store,
+    Identity,
+>;
 
 impl<Actors, Store, Identity> App<Actors, Store, Identity> {
     /// Register an Orleans/OTP virtual keyed actor family using `Actor::default()`
@@ -626,14 +639,7 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
     pub fn virtual_actors<Actor, Key>(
         self,
         policy: VirtualActorPolicy,
-    ) -> App<
-        (
-            VirtualActorsSpec<Actor, Key, DefaultVirtualFactory<Actor>>,
-            Actors,
-        ),
-        Store,
-        Identity,
-    >
+    ) -> VirtualActorsApp<Actor, Key, Actors, Store, Identity>
     where
         Actor: Default + RegisteredActor,
         VirtualActorsSpec<Actor, Key, DefaultVirtualFactory<Actor>>: StartEntry,

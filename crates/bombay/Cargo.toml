@@ -21,7 +21,7 @@ workspace = true
 [features]
 default = []
 conformance = []
-durable = ["dep:futures-util", "dep:mnesis", "dep:mnesis-store", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "bombay-durable-drivers/durable"]
+durable = ["dep:mnesis", "dep:mnesis-store", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "bombay-durable-drivers/durable"]
 remote = ["bytes/serde", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser"]
 axum = ["dep:axum", "tokio/net"]
 
@@ -39,6 +39,8 @@ keri-events = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "io-util"] }
+tokio-util = { workspace = true }
+futures-util = { workspace = true }
 timers = { workspace = true }
 triomphe = { workspace = true }
 axum = { workspace = true, optional = true }
@@ -48,7 +50,6 @@ sha2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 json-event-parser = { workspace = true, optional = true }
 zenoh = { workspace = true, optional = true }
 zenoh_config = { workspace = true, optional = true }
@@ -58,9 +59,6 @@ zenoh_protocol = { workspace = true, optional = true }
 behavior-macros = { workspace = true }
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }
-futures-util = { version = "0.3.34", default-features = false, features = [
-  "std",
-] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 trybuild = "1"

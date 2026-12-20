@@ -303,6 +303,69 @@ pub(crate) struct ExtractedMethodMeta {
     pub(crate) param_attrs: Vec<Option<ParsedParamAttr>>,
 }
 
+fn reject_non_call_bombay_attrs(method: &ImplItemFn) -> Result<()> {
+    if let Some(attr) = method
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("bombay"))
+    {
+        return Err(Error::new_spanned(
+            attr,
+            "`#[bombay(...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
+        ));
+    }
+    for input in &method.sig.inputs {
+        if let FnArg::Typed(typed) = input
+            && let Some(attr) = typed
+                .attrs
+                .iter()
+                .find(|attr| attr.path().is_ident("bombay"))
+        {
+            return Err(Error::new_spanned(
+                attr,
+                "`#[bombay(...)]` parameter attributes apply only to `&self` or `&mut self` methods",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_param_attrs(
+    method: &mut ImplItemFn,
+    is_remote: bool,
+) -> Result<Vec<Option<ParsedParamAttr>>> {
+    let mut param_attrs = Vec::new();
+    for input in method.sig.inputs.iter_mut().skip(1) {
+        let FnArg::Typed(typed) = input else {
+            param_attrs.push(None);
+            continue;
+        };
+        let mut found = None;
+        for attr in &typed.attrs {
+            if !attr.path().is_ident("bombay") {
+                continue;
+            }
+            if !is_remote {
+                return Err(Error::new_spanned(
+                    attr,
+                    "parameter `#[bombay(...)]` attributes require `#[bombay::actor(remote)]`",
+                ));
+            }
+            let parsed = parse_param_bombay_attr(attr)?;
+            if found.is_some() {
+                return Err(Error::new_spanned(
+                    attr,
+                    "duplicate `#[bombay(...)]` attribute on this parameter",
+                ));
+            }
+            found = Some(parsed);
+        }
+        typed.attrs.retain(|attr| !attr.path().is_ident("bombay"));
+        param_attrs.push(found);
+    }
+    Ok(param_attrs)
+}
+
 pub(crate) fn extract_method_meta(
     items: &mut [ImplItem],
     is_remote: bool,
@@ -321,45 +384,21 @@ pub(crate) fn extract_method_meta(
             metas.push(None);
             continue;
         };
-        let is_call = is_call_method(method);
-        if !is_call {
-            if let Some(attr) = method
-                .attrs
-                .iter()
-                .find(|attr| attr.path().is_ident("bombay"))
-            {
-                return Err(Error::new_spanned(
-                    attr,
-                    "`#[bombay(...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
-                ));
-            }
-            for input in &method.sig.inputs {
-                if let FnArg::Typed(typed) = input
-                    && let Some(attr) = typed
-                        .attrs
-                        .iter()
-                        .find(|attr| attr.path().is_ident("bombay"))
-                {
-                    return Err(Error::new_spanned(
-                        attr,
-                        "`#[bombay(...)]` parameter attributes apply only to `&self` or `&mut self` methods",
-                    ));
-                }
-            }
+        if !is_call_method(method) {
+            reject_non_call_bombay_attrs(method)?;
             metas.push(None);
             continue;
         }
-        if !is_remote {
-            if let Some(attr) = method
+        if !is_remote
+            && let Some(attr) = method
                 .attrs
                 .iter()
                 .find(|attr| attr.path().is_ident("bombay"))
-            {
-                return Err(Error::new_spanned(
-                    attr,
-                    "`#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`",
-                ));
-            }
+        {
+            return Err(Error::new_spanned(
+                attr,
+                "`#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`",
+            ));
         }
         let mut declared_perm = None;
         for attr in &method.attrs {
@@ -376,36 +415,7 @@ pub(crate) fn extract_method_meta(
             declared_perm = Some(permission);
         }
         method.attrs.retain(|attr| !attr.path().is_ident("bombay"));
-
-        let mut param_attrs = Vec::new();
-        for input in method.sig.inputs.iter_mut().skip(1) {
-            let FnArg::Typed(typed) = input else {
-                param_attrs.push(None);
-                continue;
-            };
-            let mut found = None;
-            for attr in &typed.attrs {
-                if !attr.path().is_ident("bombay") {
-                    continue;
-                }
-                if !is_remote {
-                    return Err(Error::new_spanned(
-                        attr,
-                        "parameter `#[bombay(...)]` attributes require `#[bombay::actor(remote)]`",
-                    ));
-                }
-                let parsed = parse_param_bombay_attr(attr)?;
-                if found.is_some() {
-                    return Err(Error::new_spanned(
-                        attr,
-                        "duplicate `#[bombay(...)]` attribute on this parameter",
-                    ));
-                }
-                found = Some(parsed);
-            }
-            typed.attrs.retain(|attr| !attr.path().is_ident("bombay"));
-            param_attrs.push(found);
-        }
+        let param_attrs = extract_param_attrs(method, is_remote)?;
         metas.push(Some(ExtractedMethodMeta {
             permission: declared_perm.unwrap_or(MethodPermission::Send),
             param_attrs,
@@ -444,16 +454,12 @@ fn is_call_context_type(ty: &Type) -> bool {
         .is_some_and(|segment| segment.ident == "CallContext" && segment.arguments.is_none())
 }
 
-pub(crate) fn call_method<'a>(
-    method: &'a ImplItemFn,
-    actor: &Type,
-    meta: &ExtractedMethodMeta,
-    is_remote: bool,
-) -> Result<Option<CallMethod<'a>>> {
-    if !is_call_method(method) {
-        return Ok(None);
-    }
-    let signature = &method.sig;
+struct ParsedMethodParams<'a> {
+    params: Vec<MethodParam<'a>>,
+    deferred_reply_output: Option<Type>,
+}
+
+fn validate_call_signature(signature: &syn::Signature) -> Result<()> {
     if let Some(asyncness) = &signature.asyncness {
         return Err(Error::new_spanned(
             asyncness,
@@ -481,7 +487,15 @@ pub(crate) fn call_method<'a>(
             ),
         ));
     }
+    Ok(())
+}
 
+fn parse_call_params<'a>(
+    signature: &'a syn::Signature,
+    actor: &Type,
+    meta: &ExtractedMethodMeta,
+    is_remote: bool,
+) -> Result<ParsedMethodParams<'a>> {
     let raw_inputs: Vec<&FnArg> = signature.inputs.iter().skip(1).collect();
     let total_params = raw_inputs.len();
     let mut params = Vec::new();
@@ -571,8 +585,28 @@ pub(crate) fn call_method<'a>(
             span_attr,
         });
     }
+    Ok(ParsedMethodParams {
+        params,
+        deferred_reply_output,
+    })
+}
 
-    let authored_output = match &signature.output {
+pub(crate) fn call_method<'a>(
+    method: &'a ImplItemFn,
+    actor: &Type,
+    meta: &ExtractedMethodMeta,
+    is_remote: bool,
+) -> Result<Option<CallMethod<'a>>> {
+    if !is_call_method(method) {
+        return Ok(None);
+    }
+    validate_call_signature(&method.sig)?;
+    let ParsedMethodParams {
+        params,
+        deferred_reply_output,
+    } = parse_call_params(&method.sig, actor, meta, is_remote)?;
+
+    let authored_output = match &method.sig.output {
         ReturnType::Default => parse_quote!(()),
         ReturnType::Type(_, output) => {
             owned(output)?;
@@ -692,6 +726,84 @@ pub(crate) fn call_type(
     }
 }
 
+fn client_method_tokens(
+    call: &CallMethod<'_>,
+    bombay: &TokenStream2,
+    reply: &Ident,
+) -> TokenStream2 {
+    let name = &call.method.sig.ident;
+    let visibility = &call.method.vis;
+    let conditions = &call.conditions;
+    let docs = documentation(&call.method.attrs);
+    let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
+    let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
+    let output = &call.output;
+    quote! {
+        #(#conditions)*
+        #(#docs)*
+        ///
+        /// # Errors
+        /// Returns the `LocalCallError` when the call was not delivered,
+        /// was left unread, or the actor ended it without answering.
+        #[allow(dead_code, reason = "the client mirrors every actor method")]
+        #visibility async fn #name(
+            &self
+            #(, #arguments: #argument_types)*
+        ) -> ::core::result::Result<#output, #bombay::LocalCallError> {
+            self.local
+                .call_method(move |#reply| Call::#name(#(#arguments,)* #reply))
+                .await
+        }
+    }
+}
+
+fn forward_method_tokens(
+    call: &CallMethod<'_>,
+    bombay: &TokenStream2,
+    reply: &Ident,
+    forwarded_reply: &Ident,
+) -> TokenStream2 {
+    let name = &call.method.sig.ident;
+    let visibility = &call.method.vis;
+    let conditions = &call.conditions;
+    let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
+    let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
+    let output = &call.output;
+    quote! {
+        #(#conditions)*
+        #[allow(dead_code, reason = "the forward client mirrors every actor method")]
+        #visibility fn #name(
+            &self
+            #(, #arguments: #argument_types)*,
+            #forwarded_reply: #bombay::ReplyHandle<#output>,
+        ) -> #bombay::Answer {
+            self.local
+                .deliver_with_reply(#forwarded_reply, move |#reply| {
+                    Call::#name(#(#arguments,)* #reply)
+                })
+        }
+    }
+}
+
+fn cast_method_tokens(call: &CallMethod<'_>, bombay: &TokenStream2) -> TokenStream2 {
+    let name = &call.method.sig.ident;
+    let visibility = &call.method.vis;
+    let conditions = &call.conditions;
+    let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
+    let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
+    quote! {
+        #(#conditions)*
+        #[allow(dead_code, reason = "the cast client mirrors every unit-output actor method")]
+        #visibility fn #name(
+            &self
+            #(, #arguments: #argument_types)*
+        ) -> #bombay::Answer {
+            self.local
+                .deliver(Call::#name(#(#arguments,)* #bombay::CallReply::detached()))
+        }
+    }
+}
+
 /// The local async client (`Client`), non-blocking reply-delegation client (`ForwardClient`),
 /// and fire-and-forget unit-method client (`CastClient`).
 pub(crate) fn client(
@@ -701,72 +813,16 @@ pub(crate) fn client(
     reply: &Ident,
 ) -> TokenStream2 {
     let forwarded_reply = Ident::new("__bombay_forwarded_reply", Span::mixed_site());
-    let methods = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let visibility = &call.method.vis;
-        let conditions = &call.conditions;
-        let docs = documentation(&call.method.attrs);
-        let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
-        let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
-        let output = &call.output;
-        quote! {
-            #(#conditions)*
-            #(#docs)*
-            ///
-            /// # Errors
-            /// Returns the `LocalCallError` when the call was not delivered,
-            /// was left unread, or the actor ended it without answering.
-            #[allow(dead_code, reason = "the client mirrors every actor method")]
-            #visibility async fn #name(
-                &self
-                #(, #arguments: #argument_types)*
-            ) -> ::core::result::Result<#output, #bombay::LocalCallError> {
-                self.local
-                    .call_method(move |#reply| Call::#name(#(#arguments,)* #reply))
-                    .await
-            }
-        }
-    });
-    let forward_methods = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let visibility = &call.method.vis;
-        let conditions = &call.conditions;
-        let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
-        let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
-        let output = &call.output;
-        quote! {
-            #(#conditions)*
-            #[allow(dead_code, reason = "the forward client mirrors every actor method")]
-            #visibility fn #name(
-                &self
-                #(, #arguments: #argument_types)*,
-                #forwarded_reply: #bombay::ReplyHandle<#output>,
-            ) -> #bombay::Answer {
-                self.local
-                    .deliver_with_reply(#forwarded_reply, move |#reply| {
-                        Call::#name(#(#arguments,)* #reply)
-                    })
-            }
-        }
-    });
-    let cast_methods = calls.iter().filter(|call| call.is_unit_output()).map(|call| {
-        let name = &call.method.sig.ident;
-        let visibility = &call.method.vis;
-        let conditions = &call.conditions;
-        let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
-        let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
-        quote! {
-            #(#conditions)*
-            #[allow(dead_code, reason = "the cast client mirrors every unit-output actor method")]
-            #visibility fn #name(
-                &self
-                #(, #arguments: #argument_types)*
-            ) -> #bombay::Answer {
-                self.local
-                    .deliver(Call::#name(#(#arguments,)* #bombay::CallReply::detached()))
-            }
-        }
-    });
+    let methods = calls
+        .iter()
+        .map(|call| client_method_tokens(call, bombay, reply));
+    let forward_methods = calls
+        .iter()
+        .map(|call| forward_method_tokens(call, bombay, reply, &forwarded_reply));
+    let cast_methods = calls
+        .iter()
+        .filter(|call| call.is_unit_output())
+        .map(|call| cast_method_tokens(call, bombay));
     quote! {
         #[doc(hidden)]
         #[allow(missing_docs, reason = "generated client reached through `ActorRef`")]

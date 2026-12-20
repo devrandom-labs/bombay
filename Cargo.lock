@@ -579,6 +579,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tower",
  "triomphe",
  "trybuild",
@@ -611,6 +612,7 @@ dependencies = [
  "proptest",
  "thiserror",
  "tokio",
+ "tokio-util",
  "triomphe",
 ]
 
@@ -3879,6 +3881,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

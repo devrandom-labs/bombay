@@ -98,7 +98,7 @@ async fn b15_one_for_one_panic_containment_and_recovery_leaves_siblings_uninterr
             .expect("Z=30 via StartupContext"),
         30
     );
-    assert_eq!(within(sessions.active_count()).await.expect("count"), 3);
+    assert_eq!(sessions.active_count(), 3);
 
     // Crash key X in its pure fold: X returns Unanswered.
     let crash = within(sessions.for_key("X").crash_now()).await;
@@ -306,7 +306,7 @@ async fn b15_idle_passivation_retires_dormant_keys_and_reactivates_on_demand() {
         within(sessions.for_key("cold").add(9)).await.expect("cold"),
         9
     );
-    assert_eq!(within(sessions.active_count()).await.expect("2 active"), 2);
+    assert_eq!(sessions.active_count(), 2);
 
     // Keep "hot" busy across 120ms (> 70ms idle timeout) while leaving "cold" dormant.
     for _ in 0..5 {
@@ -325,9 +325,7 @@ async fn b15_idle_passivation_retires_dormant_keys_and_reactivates_on_demand() {
         10
     );
     assert_eq!(
-        within(sessions.active_count())
-            .await
-            .expect("only hot active"),
+        sessions.active_count(),
         1,
         "dormant key `cold` must have passivated automatically"
     );
@@ -339,12 +337,7 @@ async fn b15_idle_passivation_retires_dormant_keys_and_reactivates_on_demand() {
             .expect("cold reactivated fresh"),
         0
     );
-    assert_eq!(
-        within(sessions.active_count())
-            .await
-            .expect("2 active again"),
-        2
-    );
+    assert_eq!(sessions.active_count(), 2);
 
     let _ = retired_clean(app).await;
 }

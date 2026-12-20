@@ -285,6 +285,13 @@ struct RetainingPair {
     queue: mpsc::Receiver<Charged<Query>>,
 }
 
+struct InboundAdmissionPolicy<Perm, Mutab, HostAuth, DomainAuth> {
+    required_permission: Perm,
+    required_mutability: Mutab,
+    authorize_hosting: HostAuth,
+    authorize_domain: DomainAuth,
+}
+
 impl<Id: MeshIdentity> Mesh<Id> {
     /// Check the identity against the independently selected `mode` and open
     /// the mTLS session without publishing discovery yet (`DISC-02`).
@@ -541,6 +548,75 @@ impl<Id: MeshIdentity> Mesh<Id> {
         required_permission: impl FnOnce(&str) -> Option<OperationPermission>,
         required_mutability: impl FnOnce(&str) -> Option<OperationMutability>,
     ) -> Result<Admission, InboundRefusal<Id::Error>> {
+        self.verify_and_admit_request(
+            protected,
+            proof,
+            protocol,
+            InboundAdmissionPolicy {
+                required_permission,
+                required_mutability,
+                authorize_hosting: |binding: &RequestBinding, expected_epoch| {
+                    self.identity.authorize_hosting(binding, expected_epoch)
+                },
+                authorize_domain: |_binding: &RequestBinding| Ok(()),
+            },
+        )
+        .await
+    }
+
+    /// Check one publisher-boundary signed topic subscription / replay request (`B6`)
+    /// through the canonical inbound proof, replay, and ACL pipeline.
+    pub(crate) async fn admit_topic_subscription(
+        &self,
+        protected: &[u8],
+        proof: &[u8],
+        gate_protocol: &ProtocolName,
+        topic: &crate::ports::topic::TopicName,
+    ) -> Result<Admission, InboundRefusal<Id::Error>> {
+        self.verify_and_admit_request(
+            protected,
+            proof,
+            gate_protocol,
+            InboundAdmissionPolicy {
+                required_permission: |method: &str| {
+                    (method == "subscribe").then_some(OperationPermission::Send)
+                },
+                required_mutability: |_method: &str| Some(OperationMutability::Mutating),
+                authorize_hosting: |_binding: &RequestBinding, _expected_epoch| Ok(None),
+                authorize_domain: |binding: &RequestBinding| {
+                    self.identity
+                        .authorize_topic_subscribe(&binding.caller, topic)
+                },
+            },
+        )
+        .await
+    }
+
+    async fn verify_and_admit_request<Perm, Mutab, HostAuth, DomainAuth>(
+        &self,
+        protected: &[u8],
+        proof: &[u8],
+        protocol: &ProtocolName,
+        policy: InboundAdmissionPolicy<Perm, Mutab, HostAuth, DomainAuth>,
+    ) -> Result<Admission, InboundRefusal<Id::Error>>
+    where
+        Perm: FnOnce(&str) -> Option<OperationPermission>,
+        Mutab: FnOnce(&str) -> Option<OperationMutability>,
+        HostAuth: FnOnce(
+            &RequestBinding,
+            crate::domain::wire::query::ExpectedEpoch,
+        ) -> Result<
+            Option<crate::domain::wire::query::OwnershipEpoch>,
+            crate::domain::wire::query::ResponderGrantRefusal,
+        >,
+        DomainAuth: FnOnce(&RequestBinding) -> Result<(), AuthorizationDenial>,
+    {
+        let InboundAdmissionPolicy {
+            required_permission,
+            required_mutability,
+            authorize_hosting,
+            authorize_domain,
+        } = policy;
         if !self.assurance_matches() {
             return Err(InboundRefusal::Assurance);
         }
@@ -563,9 +639,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let claims = self
             .verify_inbound_proofs(&binding, protected, proof)
             .await?;
-        let hosting_epoch = self
-            .identity
-            .authorize_hosting(&binding, directive.expected_epoch())
+        let hosting_epoch = authorize_hosting(&binding, directive.expected_epoch())
             .map_err(InboundRefusal::HostingEpoch)?;
         let fresh = self
             .replay
@@ -576,6 +650,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         // A denied caller claims no replay session, so no unauthorized peer
         // can exhaust the window; its replayed request is only denied again.
         if let Err(denial) = self.identity.authorize_inbound(&claims, &binding) {
+            return Ok(Admission::Denied { binding, denial });
+        }
+        if let Err(denial) = authorize_domain(&binding) {
             return Ok(Admission::Denied { binding, denial });
         }
         // Reserving re-checks under the lock: of two identical concurrent

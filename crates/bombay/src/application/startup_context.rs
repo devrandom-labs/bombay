@@ -445,6 +445,16 @@ where
     }
 }
 
+/// Application builder extended with one deferred [`App::actor_with`] registration.
+pub type DeferredApp<Build, Reg, Kind, Actors, Store, Identity> = App<
+    (
+        DeferredRegistration<Build, Reg, Kind, Actors, Store, Identity>,
+        Actors,
+    ),
+    Store,
+    Identity,
+>;
+
 #[allow(
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
@@ -466,14 +476,7 @@ where
     pub fn actor_with<Build, Reg, Kind>(
         self,
         build: Build,
-    ) -> App<
-        (
-            DeferredRegistration<Build, Reg, Kind, Actors, Store, Identity>,
-            Actors,
-        ),
-        Store,
-        Identity,
-    >
+    ) -> DeferredApp<Build, Reg, Kind, Actors, Store, Identity>
     where
         Build: FnOnce(&StartupContext<'_, Actors, Store, Identity>) -> Reg + Send + 'static,
         Reg: Registration<Store, Identity, Kind> + 'static,
