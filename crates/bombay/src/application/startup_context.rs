@@ -32,8 +32,7 @@ use super::remote::{
     Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef, actor_operation_policy,
 };
 use super::virtual_actors::{
-    HasVirtualActors, OptionalReceiveTimeout, SelectVirtualActors, VirtualActors,
-    VirtualEntityBehavior,
+    HasVirtualActors, SelectVirtualActors, VirtualActors, VirtualEntityBehavior,
 };
 use super::{App, Custody, Registrations, StopHandle};
 use crate::address::MailAddr;
@@ -45,6 +44,7 @@ use crate::durable::placement::Assignments;
 use crate::durable::{
     ConfiguredStore, Entities, EntityRef, EventCodec, Hosted, MnesisOutbox, MnesisReminders,
 };
+use crate::entity::OptionalReceiveTimeout;
 #[cfg(feature = "remote")]
 use crate::ports::identity::NodeAid;
 #[cfg(feature = "remote")]

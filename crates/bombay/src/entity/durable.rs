@@ -4,6 +4,7 @@ use core::fmt;
 use core::future::{Future, ready};
 use core::hash::Hash;
 use core::mem;
+use core::time::Duration;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,7 +25,9 @@ use crate::capabilities::ApplicationCapabilities;
 use crate::local::reply::{Reply, ReplyToCaller};
 
 use super::bombay::{HostIdentity, HydrationHost, Scans};
-use super::{ActivationId, EntityDefinition, EntityId, FenceFailure, HydrationTiming};
+use super::{
+    ActivationId, EntityDefinition, EntityId, FenceFailure, HydrationTiming, OptionalReceiveTimeout,
+};
 #[cfg(all(test, not(bombay_layer_check)))]
 use crate::ActorRetirementReport;
 
@@ -75,6 +78,7 @@ impl From<FenceFailure> for BarrierPending {
 /// Bind a durable port to the application's native Entity host.
 pub(crate) struct DurableEntity<Port: DurablePort> {
     port: Arc<Port>,
+    idle_passivate_after: Option<Duration>,
     #[cfg(all(test, not(bombay_layer_check)))]
     interrupt_fence: Option<()>,
     #[cfg(all(test, not(bombay_layer_check)))]
@@ -90,11 +94,19 @@ impl<Port: DurablePort> DurableEntity<Port> {
     pub(crate) fn new(port: Port) -> Self {
         Self {
             port: Arc::new(port),
+            idle_passivate_after: None,
             #[cfg(all(test, not(bombay_layer_check)))]
             interrupt_fence: None,
             #[cfg(all(test, not(bombay_layer_check)))]
             retired: None,
         }
+    }
+
+    /// Passivate dormant incarnations natively via `ReceiveTimeout` after `idle_after` (`B14`).
+    #[must_use]
+    pub(crate) const fn with_idle_passivate_after(mut self, idle_after: Option<Duration>) -> Self {
+        self.idle_passivate_after = idle_after;
+        self
     }
 
     #[cfg(all(test, not(bombay_layer_check)))]
@@ -120,18 +132,22 @@ pub(crate) type DurableProtocol<Port> = MessageProtocol<MailAddr, DurableCall<Po
 
 impl<Port: DurablePort> EntityDefinition for DurableEntity<Port> {
     type Id = Port::Id;
-    type Behavior = StopOnShutdown<DurableActor<Port>>;
+    type Behavior = StopOnShutdown<OptionalReceiveTimeout<DurableActor<Port>>>;
     type HydrationError = Never;
 
     fn hydrate(
         &self,
         id: EntityId<Self::Id>,
     ) -> impl Future<Output = Result<Self::Behavior, Self::HydrationError>> + Send {
+        let idle_after = self.idle_passivate_after;
         ready(id).map(move |id| {
-            Ok(StopOnShutdown::new(DurableActor {
-                session: Session::Ready(self.port.open(id)),
-                port: Arc::clone(&self.port),
-            }))
+            Ok(StopOnShutdown::new(OptionalReceiveTimeout::new(
+                DurableActor {
+                    session: Session::Ready(self.port.open(id)),
+                    port: Arc::clone(&self.port),
+                },
+                idle_after,
+            )))
         })
     }
 

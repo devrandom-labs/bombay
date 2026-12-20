@@ -22,13 +22,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use behavior::{
-    Actions, ActiveTurn, Address, Behavior, BehaviorActed, BehaviorBase, BehaviorSettlements,
-    BirthMode, ClassifySettlement, EventLayer, Here, InitializationTurn, InjectEvent, Inside,
-    InterpreterRequests, Never, Protocol, SendEffects, SendLayer, SendsFor,
+    BehaviorBase, BehaviorSettlements, BirthMode, ClassifySettlement, Here, InjectEvent, Inside,
+    Never, Protocol,
 };
-use behavior_actors::{
-    OwnedScheduleAfter, OwnedTimerElapsed, ReceiveTimeout, ShutdownRequested, StopOnShutdown,
-};
+use behavior_actors::{ShutdownRequested, StopOnShutdown};
 use parking_lot::Mutex;
 use tokio::task::JoinError;
 
@@ -48,7 +45,7 @@ use super::{App, AppIdentity, Custody, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::{
     ActivationId, DirectoryConfig, Entities, EntityCapacity, EntityDefinition, EntityId,
-    InstalledEntityFamily, NativeEntity, Passivation,
+    InstalledEntityFamily, NativeEntity, OptionalReceiveTimeout, Passivation,
 };
 use crate::local::reply::Reply;
 use crate::terminal::{ActorFailureAssessment, ActorRetirementReport, RetiredFamily};
@@ -185,79 +182,6 @@ impl<Actor: Default + 'static, Key> VirtualActorFactory<Actor, Key>
 {
     fn create(&self, _key: &Key) -> Actor {
         Actor::default()
-    }
-}
-
-/// Zero-overhead static wrapper adding optional native [`ReceiveTimeout`] idle
-/// passivation around any actor behavior without scheduling timers when disabled.
-pub(crate) enum OptionalReceiveTimeout<B: Behavior> {
-    Direct(B),
-    Timed(ReceiveTimeout<B>),
-}
-
-fn stop_on_idle<B: Behavior>(
-    _behavior: &mut B,
-) -> Actions<behavior::BehaviorAddr<B>, B::Ph, B::Sends, B::Birth> {
-    Actions::stop()
-}
-
-impl<B: Behavior> OptionalReceiveTimeout<B> {
-    fn new(inner: B, idle_after: Option<Duration>) -> Self {
-        match idle_after {
-            None => Self::Direct(inner),
-            Some(after) => Self::Timed(ReceiveTimeout::new(inner, after, stop_on_idle)),
-        }
-    }
-}
-
-impl<B: Behavior + BehaviorBase> BehaviorBase for OptionalReceiveTimeout<B> {
-    type Base = B::Base;
-
-    fn base(&self) -> &Self::Base {
-        match self {
-            Self::Direct(inner) => inner.base(),
-            Self::Timed(timed) => timed.base(),
-        }
-    }
-}
-
-impl<B, A, Ph, Sends, Br> Behavior for OptionalReceiveTimeout<B>
-where
-    A: Address,
-    Sends: SendEffects + SendsFor<B::Event>,
-    Br: BirthMode,
-    B: Behavior<Ph = Ph, Sends = Sends, Birth = Br>,
-    B::Protocol: Protocol<Addr = A>,
-{
-    type Protocol = B::Protocol;
-    type Event = EventLayer<OwnedTimerElapsed, B::Event>;
-    type Sends = SendLayer<InterpreterRequests<OwnedScheduleAfter>, Sends>;
-    type Ph = Ph;
-    type Error = B::Error;
-    type Birth = Br;
-
-    fn init(&mut self, turn: InitializationTurn) -> BehaviorActed<Self> {
-        match self {
-            Self::Direct(inner) => inner.init(turn).map(|actions| {
-                actions.map_sends(|sends| SendLayer::new(InterpreterRequests::empty(), sends))
-            }),
-            Self::Timed(timed) => timed.init(turn),
-        }
-    }
-
-    fn transition(&mut self, turn: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match self {
-            Self::Direct(inner) => match event {
-                EventLayer::Owned(_timer) => Ok(Actions::cont()),
-                EventLayer::Inner(inner_event) => {
-                    inner.transition(turn, inner_event).map(|actions| {
-                        actions
-                            .map_sends(|sends| SendLayer::new(InterpreterRequests::empty(), sends))
-                    })
-                }
-            },
-            Self::Timed(timed) => timed.transition(turn, event),
-        }
     }
 }
 

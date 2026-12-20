@@ -4,7 +4,7 @@ use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use mnesis::{Aggregate, AggregateRoot, Version};
 use mnesis_store::inbox::{CommandKey, CommandLookup, PolicyInbox, PolicyRevision};
@@ -28,7 +28,7 @@ use super::outbox::{MnesisOutbox, OutboxStreamAddressing};
 use super::placement::{Assignments, Holder, PlacementScope};
 use super::reminder::{self, MnesisReminders, ScopeCacheState};
 use super::replay::{self, ReplayError};
-use super::snapshots::{IdlePassivationClient, SnapshotClient};
+use super::snapshots::SnapshotClient;
 use super::{
     AdvanceError, CommandGeneration, CommandOffer, Decide, DeduplicationStop, DurabilityMode,
     DurableRequest, EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError,
@@ -109,7 +109,6 @@ pub(crate) struct Mnesis<Backend, A: Hosted, Codec, Authority = Infallible> {
     receipts: Receipts,
     reminder_cache: Arc<Mutex<ScopeCacheState>>,
     snapshots: Option<SnapshotClient<A>>,
-    idle_passivation: Arc<OnceLock<IdlePassivationClient<IdOf<A>>>>,
     aggregate: PhantomData<fn() -> A>,
 }
 
@@ -122,7 +121,6 @@ impl<Backend, A: Hosted, Codec, Authority> Clone for Mnesis<Backend, A, Codec, A
             receipts: self.receipts,
             reminder_cache: Arc::clone(&self.reminder_cache),
             snapshots: self.snapshots.clone(),
-            idle_passivation: Arc::clone(&self.idle_passivation),
             aggregate: PhantomData,
         }
     }
@@ -151,7 +149,6 @@ impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority> 
             receipts: Receipts::Record,
             reminder_cache: reminder::new_shared_cache(),
             snapshots: None,
-            idle_passivation: Arc::new(OnceLock::new()),
             aggregate: PhantomData,
         }
     }
@@ -159,10 +156,6 @@ impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority> 
     pub(crate) fn with_snapshots(mut self, client: Option<SnapshotClient<A>>) -> Self {
         self.snapshots = client;
         self
-    }
-
-    pub(crate) fn set_idle_passivation(&self, client: IdlePassivationClient<IdOf<A>>) {
-        let _already_set = self.idle_passivation.set(client);
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
@@ -410,10 +403,6 @@ where
             progress.settle(Resolution::StorePoisoned);
             return SessionUpdate::Drain;
         }
-        let idle_guard = match self.idle_passivation.get() {
-            Some(client) => Some(client.begin_turn(&session.id).await),
-            None => None,
-        };
         let run = match request {
             DurableRequest::Read => self.current(&mut session, progress).await,
             DurableRequest::HostingEpoch => Run::Done(Resolution::HostingEpoch(
@@ -440,9 +429,6 @@ where
                     .await
             }
         };
-        if let Some(guard) = idle_guard {
-            guard.finish().await;
-        }
         match run {
             Run::Done(result) => {
                 if result.is_fatal_store_fault() {

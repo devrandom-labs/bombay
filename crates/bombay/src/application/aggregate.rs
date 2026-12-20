@@ -32,8 +32,7 @@ use crate::durable::mnesis_port::{
 };
 use crate::durable::placement::Assignments;
 use crate::durable::snapshots::{
-    IdlePassivationClient, IdlePassivationCustodian, SharedFamilyCodec, SharedSnapshotBackend,
-    SnapshotClient, SnapshotCustodian,
+    SharedFamilyCodec, SharedSnapshotBackend, SnapshotClient, SnapshotCustodian,
 };
 use crate::durable::{
     ConfiguredStore, Entities as HostedEntities, EntityRef, EventCodec, Hosted, MnesisOutbox,
@@ -523,7 +522,7 @@ where
         .with_snapshots(snapshot_client);
 
         let installed = InstalledEntityFamily::install(
-            DurableEntity::new(port.clone()),
+            DurableEntity::new(port.clone()).with_idle_passivate_after(self.idle_passivate_after),
             self.directory,
             self.capacity,
             Arc::clone(&custody.host().spaces),
@@ -535,21 +534,6 @@ where
                 RetiredFamily::new::<A, IdOf<A>>(type_name::<A>(), installed.retire().await)
             })
         }));
-
-        if let Some(idle_after) = self.idle_passivate_after {
-            let custodian =
-                IdlePassivationCustodian::new(entities.clone(), idle_after).stop_on_shutdown();
-            let label = "IdlePassivationCustodian";
-            let root = start_root(label, custodian, Box::new(keep_unread), custody)
-                .await
-                .map_err(|err| err.of(label))?;
-            let endpoint = root.endpoint;
-            custody.track_internal_pre_family(root.running);
-            port.set_idle_passivation(IdlePassivationClient::new(
-                endpoint,
-                custody.host().allocations.clone(),
-            ));
-        }
 
         self.outbox_driver
             .start_outbox_driver(&port, custody)
