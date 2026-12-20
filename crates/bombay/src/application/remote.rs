@@ -2,13 +2,17 @@
 
 use core::fmt;
 use core::future::Future;
+use core::hash::Hash;
 use core::num::NonZeroU64;
 use core::ops::Deref;
 use core::time::Duration;
 use std::sync::Arc;
 
-use super::actor::{ActorRef, LocalCallError, RegisteredActor};
+use behavior::Protocol;
+
+use super::actor::{ActorRef, LocalCallError, MethodCalls, ProtocolOf, RegisteredActor};
 use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
+use super::keyed_pool::{KeyedPoolRef, KeyedPooled, StartedKeyedPool};
 use super::registration::{
     Registration, StartEntry, StartRegistration, StartRegistrations, Started, StartupError,
     StartupRefusal,
@@ -294,12 +298,18 @@ pub enum DispatchError {
     /// The actor has no remote method of this name.
     #[error("the actor has no remote method `{0}`")]
     UnknownMethod(Box<str>),
-    /// The arguments do not decode as the method's arguments.
+    /// The arguments do not decode as the method's JSON arguments.
     #[error("the call arguments did not decode")]
     Arguments(#[source] serde_json::Error),
-    /// The method's output did not encode.
+    /// The arguments do not decode as the method's binary arguments (`B12`).
+    #[error("the binary call arguments did not decode")]
+    BinaryArguments(#[source] crate::remote_adapter::BinaryWireError),
+    /// The method's JSON output did not encode.
     #[error("the method output did not encode")]
     Output(#[source] serde_json::Error),
+    /// The method's binary output did not encode (`B12`).
+    #[error("the binary method output did not encode")]
+    BinaryOutput(#[source] crate::remote_adapter::BinaryWireError),
     /// The local actor did not answer the call.
     #[error("the local actor did not answer the call")]
     Local(#[from] LocalCallError),
@@ -388,6 +398,124 @@ impl<A> Supervised<A> {
         A: RemoteActor,
     {
         Exposed { registration: self }
+    }
+}
+
+/// A [`RemoteActor`] whose methods each declare `#[bombay(route_key)]` so inbound
+/// remote calls route directly into a [`KeyedPooled`] shard (`B4`).
+pub trait KeyedRemoteActor: RemoteActor + MethodCalls {
+    /// Concrete partition key extracted from inbound method arguments.
+    type RouteKey: Ord + Hash + Clone + Send + Sync + 'static;
+
+    /// Decode an authenticated inbound call, extract [`Self::RouteKey`], and
+    /// dispatch onto `pool.for_key(key)`.
+    fn dispatch_keyed(
+        pool: &KeyedPoolRef<Self, Self::RouteKey>,
+        call: InboundCall,
+    ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_;
+}
+
+/// Key-routed remote exposure for a [`KeyedPooled`] actor (`B4`).
+#[derive(Debug)]
+pub struct ExposedKeyed<Actor, Key> {
+    registration: KeyedPooled<Actor, Key>,
+}
+
+impl<Actor, Key> KeyedPooled<Actor, Key> {
+    /// Expose this keyed worker pool on the mesh, routing each verified call
+    /// by its `#[bombay(route_key)]` parameter (`B4`).
+    pub fn expose_keyed(self) -> ExposedKeyed<Actor, Key>
+    where
+        Actor: KeyedRemoteActor<RouteKey = Key>,
+        Key: Ord + Hash + Clone + Send + Sync + 'static,
+    {
+        ExposedKeyed { registration: self }
+    }
+}
+
+impl<Actor, Key, Store, Identity> Registration<Store, Identity, ExposedRegistration>
+    for ExposedKeyed<Actor, Key>
+where
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    KeyedPooled<Actor, Key>: StartEntry<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+    Identity: Meshed,
+{
+    type Entry = Self;
+
+    fn entry(self, _store: &Store) -> Self {
+        self
+    }
+}
+
+struct KeyedDispatcher<Actor: KeyedRemoteActor> {
+    pool: KeyedPoolRef<Actor, Actor::RouteKey>,
+}
+
+impl<Actor> Responder for KeyedDispatcher<Actor>
+where
+    Actor: KeyedRemoteActor,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+{
+    type Error = DispatchError;
+
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        Actor::operation_permission(method)
+    }
+
+    fn mutability(&self, method: &str) -> Option<OperationMutability> {
+        Actor::operation_mutability(method)
+    }
+
+    fn respond(
+        &self,
+        call: InboundCall,
+    ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
+        Actor::dispatch_keyed(&self.pool, call)
+    }
+}
+
+impl<Actor, Key> StartEntry for ExposedKeyed<Actor, Key>
+where
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    KeyedPooled<Actor, Key>: StartEntry<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+{
+    type Key = Actor;
+    type Started = StartedKeyedPool<Actor, Key>;
+
+    fn check(&self) -> Result<(), StartupRefusal> {
+        StartEntry::check(&self.registration)
+    }
+
+    fn exposed_protocol() -> Option<&'static str> {
+        Some(<Actor as RemoteActor>::PROTOCOL)
+    }
+
+    fn exposed_schema_version() -> NonZeroU64 {
+        <Actor as RemoteActor>::SCHEMA_VERSION
+    }
+
+    fn start(
+        self,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<StartedKeyedPool<Actor, Key>, StartupRefusal>> + Send + '_
+    {
+        StartEntry::start(self.registration, custody)
+    }
+
+    async fn expose<Id: MeshIdentity>(
+        started: &StartedKeyedPool<Actor, Key>,
+        mesh: &Arc<Mesh<Id>>,
+    ) -> Result<Option<Exposure>, MeshStartupError> {
+        let responder = KeyedDispatcher {
+            pool: KeyedPoolRef::from_started(started, started.allocations().clone()),
+        };
+        mesh.expose(<Actor as RemoteActor>::PROTOCOL, responder)
+            .await
+            .map(Some)
     }
 }
 

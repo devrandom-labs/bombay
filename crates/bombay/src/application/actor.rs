@@ -4,8 +4,8 @@ use core::fmt;
 use core::future::{Future, poll_fn};
 use core::hash::Hash;
 use core::ops::Deref;
-use core::pin::pin;
-use core::task::Poll;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ use behavior_actors::pool::queue::{AdmissionRejection, QueuedReturnReason};
 use behavior_actors::pool::router::{KeyedAdmissionRejection, KeyedQueuedReturnReason};
 use behavior_actors::{FinalizeOnShutdown, StopOnShutdown};
 
+use super::keyed_admission::KeyReplySlot;
 use super::keyed_pool::{KeyedPooled, KeyedSubmit};
 use super::pool::{PoolRoute, Pooled};
 use super::root::RootBehavior;
@@ -79,6 +80,18 @@ pub struct ActorRef<A: RegisteredActor> {
     client: A::Client,
 }
 
+/// Non-blocking reply-delegation client projected by `#[bombay::actor]` (`B2`).
+pub trait ForwardCalls: RegisteredActor {
+    /// Typed non-blocking delegation client reached via [`ActorRef::forward`].
+    type ForwardClient: From<LocalClient<Self>>;
+}
+
+/// Non-blocking fire-and-forget cast client projected by `#[bombay::actor]` for `-> ()` methods (`B2`).
+pub trait CastCalls: RegisteredActor {
+    /// Typed fire-and-forget client reached via [`ActorRef::cast`].
+    type CastClient: From<LocalClient<Self>>;
+}
+
 impl<A: RegisteredActor> ActorRef<A> {
     pub(crate) const fn new(client: A::Client) -> Self {
         Self { client }
@@ -91,6 +104,27 @@ impl<A: RegisteredActor> ActorRef<A> {
     #[must_use]
     pub fn local(actor: &Self) -> &LocalClient<A> {
         actor.client.as_ref()
+    }
+
+    /// Non-blocking reply-delegation client for forwarding a [`ReplyHandle`] to
+    /// another actor, worker pool, or keyed pool shard without blocking the
+    /// sender's mailbox (`B2`).
+    #[must_use]
+    pub fn forward(actor: &Self) -> A::ForwardClient
+    where
+        A: ForwardCalls,
+    {
+        A::ForwardClient::from(Self::local(actor).clone())
+    }
+
+    /// Non-blocking fire-and-forget client for enqueuing `-> ()` method calls
+    /// onto another actor, worker pool, or keyed pool shard (`B2`).
+    #[must_use]
+    pub fn cast(actor: &Self) -> A::CastClient
+    where
+        A: CastCalls,
+    {
+        A::CastClient::from(Self::local(actor).clone())
     }
 }
 
@@ -310,7 +344,7 @@ where
             }
             Target::Keyed(keyed) => {
                 let (refusal, _unobserved) = correlate();
-                keyed.submit(origin, message, refusal).await
+                keyed.submit(origin, message, refusal, None).await
             }
         }
     }
@@ -350,7 +384,7 @@ where
             }
             Target::Keyed(keyed) => {
                 let (refusal, refused) = correlate();
-                keyed.submit(origin, build(reply), refusal).await?;
+                keyed.submit(origin, build(reply), refusal, None).await?;
                 await_pooled(refused, awaited, || ()).await
             }
         }
@@ -375,7 +409,73 @@ where
         Value: Send,
         Build: FnOnce(CallReply<Value>) -> MessageOf<A> + Send,
     {
-        self.call(|reply| build(CallReply::from(reply))).await?
+        match &self.target {
+            Target::Keyed(keyed) => {
+                let origin = self.origin()?;
+                let (reply, awaited) = correlate();
+                let (refusal, refused) = correlate();
+                let slot = KeyReplySlot::new();
+                let call_reply = CallReply::with_keyed_slot(reply, Arc::clone(&slot));
+                keyed
+                    .submit(origin, build(call_reply), refusal, Some(slot))
+                    .await?;
+                await_pooled(refused, awaited, || ()).await?
+            }
+            Target::Actor(_) | Target::Pool(_) => {
+                self.call(|reply| build(CallReply::from(reply))).await?
+            }
+        }
+    }
+
+    /// Stage non-blocking delivery of `message` into this actor's mailbox
+    /// outside a pure transition (`B2`).
+    #[must_use]
+    pub fn deliver(&self, message: MessageOf<A>) -> Answer {
+        let client = self.clone();
+        Answer::effect(async move {
+            drop(client.send(message).await);
+        })
+    }
+
+    /// Stage non-blocking delegation of `reply` into a call on this actor,
+    /// worker pool, or keyed pool shard outside a pure transition (`B2`).
+    #[must_use]
+    pub fn deliver_with_reply<Value, Build>(
+        &self,
+        reply: ReplyHandle<Value>,
+        build: Build,
+    ) -> Answer
+    where
+        Value: Send + 'static,
+        Build: FnOnce(CallReply<Value>) -> MessageOf<A> + Send + 'static,
+    {
+        let client = self.clone();
+        Answer::effect(async move {
+            let Ok(origin) = client.origin() else {
+                drop(reply);
+                return;
+            };
+            let mut call_reply = reply.into_call_reply();
+            match &client.target {
+                Target::Actor(actor) => {
+                    drop(actor.send_from(origin, build(call_reply)).await);
+                }
+                Target::Pool(pool) => {
+                    let (refusal, _unobserved) = correlate();
+                    drop(pool.submit(origin, build(call_reply), refusal).await);
+                }
+                Target::Keyed(keyed) => {
+                    let (refusal, _unobserved) = correlate();
+                    let slot = KeyReplySlot::new();
+                    call_reply.attach_keyed_slot(Arc::clone(&slot));
+                    drop(
+                        keyed
+                            .submit(origin, build(call_reply), refusal, Some(slot))
+                            .await,
+                    );
+                }
+            }
+        })
     }
 }
 
@@ -495,6 +595,32 @@ pub enum LocalCallError {
 /// [`LocalCallError::Unread`]. Generated actor calls carry this token.
 pub struct CallReply<Value> {
     reply: Option<Reply<Result<Value, LocalCallError>>>,
+    keyed_slots: Vec<Arc<KeyReplySlot>>,
+}
+
+impl<Value> CallReply<Value> {
+    /// Detached one-way token used by fire-and-forget [`ActorRef::cast`] sends (`B2`).
+    #[must_use]
+    pub const fn detached() -> Self {
+        Self {
+            reply: None,
+            keyed_slots: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_keyed_slot(
+        reply: Reply<Result<Value, LocalCallError>>,
+        slot: Arc<KeyReplySlot>,
+    ) -> Self {
+        Self {
+            reply: Some(reply),
+            keyed_slots: vec![slot],
+        }
+    }
+
+    pub(crate) fn attach_keyed_slot(&mut self, slot: Arc<KeyReplySlot>) {
+        self.keyed_slots.push(slot);
+    }
 }
 
 impl<Value: Send + 'static> CallReply<Value> {
@@ -504,6 +630,112 @@ impl<Value: Send + 'static> CallReply<Value> {
     /// action; dropping it unpublished answers the call as unanswered.
     pub fn respond(self, value: Value) -> Answer {
         Answer::publishing(Responded { reply: self, value })
+    }
+
+    pub(crate) fn publish_now(&mut self, value: Value) {
+        if let Some(reply) = self.reply.take() {
+            let publication = catch_unwind(AssertUnwindSafe(|| {
+                reply.respond(Ok(value)).publish();
+            }));
+            drop(publication);
+        }
+    }
+}
+
+/// Affine one-shot reply custody for deferred local and remote method calls (`!Clone`, `B2`).
+///
+/// Declare a trailing `reply: ReplyHandle<T>` parameter on a `#[bombay::actor]`
+/// or `#[bombay::actor(remote)]` method to delegate or defer answering across
+/// multi-hop actor, pool, entity, or service turns while keeping client method
+/// signatures (`async fn(...) -> Result<T, ...>`) identical.
+///
+/// Dropping `ReplyHandle<Value>` without calling [`Self::stage`] or
+/// [`Self::respond`] automatically settles local callers as
+/// [`LocalCallError::Unanswered`] (and remote callers according to wire outcome
+/// conservation), never leaving callers hung.
+#[must_use = "a ReplyHandle must be answered with .stage(value) / .respond(value) or stored for a later turn; dropping it leaves the caller unanswered"]
+pub struct ReplyHandle<Value> {
+    inner: CallReply<Value>,
+}
+
+impl<Value: Send + 'static> ReplyHandle<Value> {
+    /// Stage `value` as an [`Answer`] action published outside a pure actor turn.
+    pub fn stage(self, value: Value) -> Answer {
+        self.inner.respond(value)
+    }
+
+    /// Publish `value` immediately from outside a pure actor fold (for example,
+    /// inside an async `Service`, entity pipeline, or worker completion).
+    pub fn respond(mut self, value: Value) {
+        self.inner.publish_now(value);
+    }
+
+    /// Run `compute` outside the pure actor fold under Driver capability custody
+    /// and publish its resulting value to the caller (`B2`).
+    #[must_use]
+    pub fn respond_async<Fut>(self, compute: Fut) -> Answer
+    where
+        Fut: Future<Output = Value> + Send + 'static,
+    {
+        Answer::effect(async move {
+            let value = compute.await;
+            self.respond(value);
+        })
+    }
+
+    pub(crate) fn into_call_reply(self) -> CallReply<Value> {
+        self.inner
+    }
+}
+
+impl<Value> From<CallReply<Value>> for ReplyHandle<Value> {
+    fn from(inner: CallReply<Value>) -> Self {
+        Self { inner }
+    }
+}
+
+impl<Value> fmt::Debug for ReplyHandle<Value> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReplyHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Return contract accepted by `#[bombay::actor]` methods declaring a trailing
+/// [`ReplyHandle`] parameter (`B2`).
+pub trait IntoMethodAnswer {
+    /// Convert a deferred method turn's return value into a staged [`Answer`].
+    fn into_method_answer(self) -> Answer;
+}
+
+impl IntoMethodAnswer for () {
+    fn into_method_answer(self) -> Answer {
+        Answer::deferred()
+    }
+}
+
+impl IntoMethodAnswer for Answer {
+    fn into_method_answer(self) -> Answer {
+        self
+    }
+}
+
+impl IntoMethodAnswer for Option<Answer> {
+    fn into_method_answer(self) -> Answer {
+        self.unwrap_or_else(Answer::deferred)
+    }
+}
+
+impl IntoMethodAnswer for Vec<Answer> {
+    fn into_method_answer(self) -> Answer {
+        Answer::batch(self)
+    }
+}
+
+impl IntoMethodAnswer for InterpreterRequests<Answer> {
+    fn into_method_answer(self) -> Answer {
+        Answer::batch(self.into_iter().collect())
     }
 }
 
@@ -525,7 +757,10 @@ impl<Value> CallReply<Value> {
 
 impl<Value> From<Reply<Result<Value, LocalCallError>>> for CallReply<Value> {
     fn from(reply: Reply<Result<Value, LocalCallError>>) -> Self {
-        Self { reply: Some(reply) }
+        Self {
+            reply: Some(reply),
+            keyed_slots: Vec::new(),
+        }
     }
 }
 
@@ -554,38 +789,124 @@ struct Responded<Value> {
     value: Value,
 }
 
-/// A publication the capability interpreter runs outside the transition.
-pub(crate) trait Publish: Send {
-    fn publish(self: Box<Self>);
+/// A synchronous publication the capability interpreter runs outside the transition.
+pub(crate) trait SyncPublish: Send {
+    fn publish(self);
 }
 
-impl<Value: Send> Publish for Responded<Value> {
-    fn publish(self: Box<Self>) {
-        let Self { mut reply, value } = *self;
+/// An asynchronous or synchronous publication interpreted outside the transition.
+pub(crate) trait Publish: Send {
+    fn poll_publish(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()>;
+}
+
+struct SyncPublished<Item> {
+    item: Option<Item>,
+}
+
+impl<Item> Unpin for SyncPublished<Item> {}
+
+impl<Item: SyncPublish> Publish for SyncPublished<Item> {
+    fn poll_publish(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<()> {
+        if let Some(item) = self.item.take() {
+            item.publish();
+        }
+        Poll::Ready(())
+    }
+}
+
+struct AsyncPublished<Fut> {
+    future: Pin<Box<Fut>>,
+}
+
+impl<Fut> Unpin for AsyncPublished<Fut> {}
+
+impl<Fut: Future<Output = ()> + Send> Publish for AsyncPublished<Fut> {
+    fn poll_publish(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        self.future.as_mut().poll(context)
+    }
+}
+
+impl<Value: Send> SyncPublish for Responded<Value> {
+    fn publish(self) {
+        let Self { mut reply, value } = self;
         if let Some(reply) = reply.reply.take() {
             reply.respond(Ok(value)).publish();
         }
     }
 }
 
+enum AnswerKind {
+    Deferred,
+    Single(Pin<Box<dyn Publish>>),
+    Batch(Vec<Answer>),
+}
+
 /// One method call's staged answer, published outside the transition.
 #[must_use = "emit this answer in the actor's actions to complete the call"]
 pub struct Answer {
-    staged: Box<dyn Publish>,
+    staged: AnswerKind,
 }
 
 impl Answer {
+    /// Zero-allocation deferred turn marker when a [`ReplyHandle`] is retained
+    /// for a subsequent turn or downstream actor.
+    #[must_use]
+    pub const fn deferred() -> Self {
+        Self {
+            staged: AnswerKind::Deferred,
+        }
+    }
+
+    /// Stage an asynchronous capability effect interpreted outside the pure
+    /// transition under Driver custody (`B2`).
+    #[must_use]
+    pub fn effect<Fut>(effect: Fut) -> Self
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            staged: AnswerKind::Single(Box::pin(AsyncPublished {
+                future: Box::pin(effect),
+            })),
+        }
+    }
+
+    /// Combine multiple staged [`Answer`]s into one turn emission.
+    #[must_use]
+    pub fn batch(mut answers: Vec<Self>) -> Self {
+        match answers.len() {
+            0 => Self::deferred(),
+            1 => answers.pop().unwrap_or_else(Self::deferred),
+            _ => Self {
+                staged: AnswerKind::Batch(answers),
+            },
+        }
+    }
+
     // One allocation erases the staged type so a single lane carries every
     // method's answer.
-    pub(crate) fn publishing(staged: impl Publish + 'static) -> Self {
+    pub(crate) fn publishing(staged: impl SyncPublish + 'static) -> Self {
         Self {
-            staged: Box::new(staged),
+            staged: AnswerKind::Single(Box::pin(SyncPublished { item: Some(staged) })),
         }
     }
 
     /// Publish now; only outside every transition.
-    fn publish(self) {
-        self.staged.publish();
+    async fn publish(self) {
+        let mut stack = vec![self];
+        while let Some(next) = stack.pop() {
+            match next.staged {
+                AnswerKind::Deferred => {}
+                AnswerKind::Single(mut staged) => {
+                    poll_fn(|context| staged.as_mut().poll_publish(context)).await;
+                }
+                AnswerKind::Batch(mut answers) => {
+                    while let Some(answer) = answers.pop() {
+                        stack.push(answer);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -632,7 +953,7 @@ where
             let Some(answer) = input.take() else {
                 return;
             };
-            answer.publish();
+            answer.publish().await;
             *received = Some(ItemSettlement::Accepted(()));
         }
     }

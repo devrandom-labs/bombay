@@ -364,6 +364,19 @@ impl Network {
 }
 
 impl Network {
+    /// Size link batching (`64 KiB - 1`), fragment reassembly (`1 MiB`), and
+    /// unicast receive buffer (`2 MiB`) for [`MeshWireLimits::high_assurance`](crate::remote::MeshWireLimits::high_assurance)
+    /// binary payloads and post-quantum multisig proofs (`B12`).
+    #[must_use]
+    pub const fn with_high_assurance_buffers(mut self) -> Self {
+        self.batch_bytes = NonZeroU16::MAX;
+        self.reassembly_bytes =
+            const { NonZeroUsize::new(1 << 20).expect("1 MiB reassembly is positive") };
+        self.receive_buffer_bytes =
+            const { NonZeroU32::new(2 << 20).expect("2 MiB receive buffer is positive") };
+        self
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one coherent connection profile preserves every supplied direction and credential"

@@ -69,6 +69,49 @@ pub type Operation = crate::domain::auth::Operation;
 /// The native permission required by a selected operation.
 pub type OperationPermission = crate::domain::auth::OperationPermission;
 
+/// Verified caller session, optional forwarding provenance, and operation
+/// permission injected into `#[bombay::actor(remote)]` methods (`B3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallContext {
+    caller: CallerSession,
+    forwarding: Option<ForwardingProvenance>,
+    permission: OperationPermission,
+}
+
+impl CallContext {
+    /// Construct a verified call context from its authenticated parts.
+    #[must_use]
+    pub const fn new(
+        caller: CallerSession,
+        forwarding: Option<ForwardingProvenance>,
+        permission: OperationPermission,
+    ) -> Self {
+        Self {
+            caller,
+            forwarding,
+            permission,
+        }
+    }
+
+    /// Verified original caller session (never substituted with a gateway).
+    #[must_use]
+    pub const fn caller(&self) -> &CallerSession {
+        &self.caller
+    }
+
+    /// Validated forwarding provenance when this call traversed a gateway (`C -> G -> T`).
+    #[must_use]
+    pub const fn forwarding(&self) -> Option<&ForwardingProvenance> {
+        self.forwarding.as_ref()
+    }
+
+    /// Authorized operation permission of the invoked method.
+    #[must_use]
+    pub const fn permission(&self) -> OperationPermission {
+        self.permission
+    }
+}
+
 /// The receiving Identity's checks before it issues a receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IssuanceRefusal {

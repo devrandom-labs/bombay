@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -16,6 +17,10 @@ use tokio::time::{Instant, timeout_at};
 use zenoh::qos::CongestionControl;
 use zenoh::query::ConsolidationMode;
 
+use super::super::binary_envelope::{
+    WireEncoding, check_wire_envelope, encode_binary_request_preencoded, encode_cbor_value,
+};
+use super::super::envelope::EnvelopeError;
 use super::super::key::QueryKey;
 use super::super::mesh::{
     DEFAULT_CALL_TIMEOUT, Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty,
@@ -196,6 +201,11 @@ enum PeerTaskResult<Output, ProviderError: Error + 'static> {
     },
 }
 
+enum PreparedFanOutArgs {
+    Json(Value),
+    Binary(Bytes),
+}
+
 /// Bounded multi-peer read caller projected by `RemoteFanOutRef` (`QUERY-01..06`).
 pub struct FanOutCaller<Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
@@ -204,6 +214,7 @@ pub struct FanOutCaller<Id: MeshIdentity> {
     schema_version: NonZeroU64,
     operation_policy: fn(&str) -> Option<OperationPolicy>,
     options: FanOutReadOptions,
+    wire_encoding: WireEncoding,
 }
 
 impl<Id: MeshIdentity> FanOutCaller<Id> {
@@ -234,11 +245,19 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
             schema_version,
             operation_policy,
             options: FanOutReadOptions::standard(),
+            wire_encoding: WireEncoding::Json,
         })
     }
 
     pub(crate) const fn with_options(mut self, options: FanOutReadOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Select the wire framing (`wire = "json" | "binary"`, `B12`).
+    #[must_use]
+    pub const fn with_wire_encoding(mut self, wire_encoding: WireEncoding) -> Self {
+        self.wire_encoding = wire_encoding;
         self
     }
 
@@ -272,8 +291,15 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
         QueryWireKind::FanOutRead
             .check_operation(policy.mutability, policy.permission)
             .map_err(RemoteRefusal::Query)?;
-        let encoded_args =
-            Arc::new(serde_json::to_value(&arguments).map_err(RemoteRefusal::Encode)?);
+        let encoded_args = Arc::new(match self.wire_encoding {
+            WireEncoding::Json => PreparedFanOutArgs::Json(
+                serde_json::to_value(&arguments).map_err(RemoteRefusal::Encode)?,
+            ),
+            WireEncoding::Binary => PreparedFanOutArgs::Binary(
+                encode_cbor_value(&arguments)
+                    .map_err(|err| RemoteRefusal::Envelope(EnvelopeError::Binary(err)))?,
+            ),
+        });
         let peer_count = u32::try_from(self.peers.len())
             .map_err(|_overflow| RemoteRefusal::Query(QueryRefusal::TooManyFanOutTargets))?;
 
@@ -388,7 +414,7 @@ struct PeerFanOutContext<Id: MeshIdentity> {
     protocol: &'static str,
     schema_version: NonZeroU64,
     method: &'static str,
-    encoded_args: Arc<Value>,
+    encoded_args: Arc<PreparedFanOutArgs>,
     options: FanOutReadOptions,
     mesh_limits: QueryLimits,
     deadline: Instant,
@@ -578,11 +604,17 @@ async fn resolve_and_prepare_peer<Id: MeshIdentity>(
     let directive = QueryWireDirective::FanOutRead {
         expected_epoch: validated.effective_expected,
     };
-    let protected =
-        envelope::encode_request_with_directive(&binding, directive, &*context.encoded_args)
-            .map_err(|cause| {
-                within_deadline_err(RemoteCallError::Refused(map_envelope_encode_error(cause)))
-            })?;
+    let protected = match &*context.encoded_args {
+        PreparedFanOutArgs::Json(json_args) => {
+            envelope::encode_request_with_directive(&binding, directive, json_args)
+        }
+        PreparedFanOutArgs::Binary(cbor_args) => {
+            encode_binary_request_preencoded(&binding, directive, cbor_args)
+        }
+    }
+    .map_err(|cause| {
+        within_deadline_err(RemoteCallError::Refused(map_envelope_encode_error(cause)))
+    })?;
     if protected.len() > context.mesh.limits_ref().input_bytes.get() {
         return Err(within_deadline_err(RemoteCallError::Refused(
             RemoteRefusal::WireLimits(json::Error::InputBytes),
@@ -597,7 +629,7 @@ async fn resolve_and_prepare_peer<Id: MeshIdentity>(
         })
         .await
         .map_err(|cause| within_deadline_err(RemoteCallError::Protection(cause)))?;
-    if let Err(cause) = json::check(&protected, &proof, context.mesh.limits_ref()) {
+    if let Err(cause) = check_wire_envelope(&protected, &proof, context.mesh.limits_ref()) {
         return Err(within_deadline_err(RemoteCallError::Refused(
             RemoteRefusal::WireLimits(cause),
         )));
@@ -735,6 +767,7 @@ impl<Id: MeshIdentity> Clone for FanOutCaller<Id> {
             schema_version: self.schema_version,
             operation_policy: self.operation_policy,
             options: self.options,
+            wire_encoding: self.wire_encoding,
         }
     }
 }
@@ -747,6 +780,7 @@ impl<Id: MeshIdentity> fmt::Debug for FanOutCaller<Id> {
             .field("protocol", &self.protocol)
             .field("schema_version", &self.schema_version)
             .field("options", &self.options)
+            .field("wire_encoding", &self.wire_encoding)
             .finish_non_exhaustive()
     }
 }

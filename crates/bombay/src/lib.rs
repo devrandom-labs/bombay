@@ -29,12 +29,13 @@ pub use ::behavior_actors::{
 pub mod actors;
 pub use crate::application::{
     ActorInterface, ActorRef, ActorRegistration, Answer, App, ApplicationClient, ApplicationSender,
-    BehaviorOf, CallReply, ClientTargetError, DeferredRegistration, DynamicStopError,
+    BehaviorOf, CallReply, CastCalls, ClientTargetError, DeferredRegistration, DynamicStopError,
     DynamicSupervisorEntry, DynamicSupervisorError, DynamicSupervisorKey, DynamicSupervisorPolicy,
-    DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget, HasActor,
-    HasDynamicSupervisor, HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
-    LaunchError, LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf,
-    MethodActor, MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration, Registrations,
+    DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget,
+    ForwardCalls, HasActor, HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer,
+    KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError,
+    LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor,
+    MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration, Registrations, ReplyHandle,
     RunningApp, ShutdownError, StartedChild, StartupContext, StartupError, StopHandle, Supervised,
 };
 #[cfg(feature = "durable")]
@@ -42,6 +43,7 @@ pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregat
 #[cfg(feature = "axum")]
 pub use crate::application::{LocalHttp, ServeError};
 pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
+pub use crate::ports::identity::CallContext;
 pub use bombay_engine::{Completion, SettlementFailure};
 pub use bombay_macros::actor;
 pub use communication::TrySendError;
@@ -81,27 +83,28 @@ mod remote_adapter;
 #[cfg(feature = "remote")]
 pub mod remote {
     pub use crate::application::{
-        ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor,
-        RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
+        ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
+        KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
     };
     pub use crate::remote_adapter::{
         AcceptedMilestone, AcceptedReplyFrame, AdvertisedProtocol, AdvertisementEndpoint,
         AdvertisementError, AdvertisementLimits, AdvertisementRoute, AdvertisementVersion,
-        AdvertisementWithdrawal, AuthorizationDenial, AuthorizationRefusal, CallOutput,
-        CollectedCommand, CollectedFanOut, CollectedQuery, CollectedRead, CollectionCompleteness,
-        CollectorDecision, CommandExpectedEpoch, CommittedFraming, CommittedReplyFrame,
-        CompatibilityRefusal, CompatibilityRequirement, ConnectStrategy, ConnectionEndpoints,
-        ControllerAuthorityFallback, CredentialSource, DEFAULT_CALL_TIMEOUT,
+        AdvertisementWithdrawal, AuthorizationDenial, AuthorizationRefusal, BinaryWireError,
+        CallContext, CallOutput, CollectedCommand, CollectedFanOut, CollectedQuery, CollectedRead,
+        CollectionCompleteness, CollectorDecision, CommandExpectedEpoch, CommittedFraming,
+        CommittedReplyFrame, CompatibilityRefusal, CompatibilityRequirement, ConnectStrategy,
+        ConnectionEndpoints, ControllerAuthorityFallback, CredentialSource, DEFAULT_CALL_TIMEOUT,
         DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_DISCOVERY_TTL_MILLIS, DEFAULT_MESH_WIRE_LIMITS,
         DecodedReplyFrame, DeploymentId, DirectRoute, DiscoveryEpoch, DiscoveryPublishPhase,
         DuplicateResponderPolicy, EnvelopeError, ExpectedEpoch, FanOutCaller, FanOutCollector,
         FanOutDecision, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome,
         FanOutTargetPolicy, ForwardingConfig, ForwardingConfigError, ForwardingHop,
-        ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, HostingGrant,
-        IdentityStartupError, InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig,
-        InboundCall, InboundOutboxDelivery, IssuerAuthority, LinkKeepAlive, LinkKeepAliveError,
-        MAX_TOPIC_NAME_BYTES, MeshCloseError, MeshIdentity, MeshStartupError, MilestoneMode,
-        Network, NetworkLayout, NoCheckpoint, NodeAdvertisement, NodeAid,
+        ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
+        HIGH_ASSURANCE_MESH_WIRE_LIMITS, HostingGrant, IdentityStartupError,
+        InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig, InboundCall,
+        InboundOutboxDelivery, IssuerAuthority, LinkKeepAlive, LinkKeepAliveError,
+        MAX_TOPIC_NAME_BYTES, MeshCloseError, MeshIdentity, MeshStartupError, MeshWireLimits,
+        MilestoneMode, Network, NetworkLayout, NoCheckpoint, NodeAdvertisement, NodeAid,
         OUTBOX_WIRE_SCHEMA_VERSION, OperationMutability, OperationPermission,
         OutboxDeliveryOutcome, OutboxExposure, OutboxPeerResolver, OutboxResponder,
         OutboxRouteError, OutboxTransportConfigError, OwnedResponderAuthority, OwnershipEpoch,
@@ -127,10 +130,10 @@ pub mod remote {
         TopicSubscriberConfig, TopicSubscriberMatch, TopicSubscriptionEnd, TopicSubscriptionId,
         TopicSubscriptionReceipt, TopicUnsubscribeReceipt, TopicUnsubscribeRefusal,
         TopicUnsubscribeUncertainty, TransportStartupError, UnreleasedClaim,
-        UnsubscribeTopicEffect, VerifiedReplyFrame, WireExpectedEpoch, WireQueryDirective,
-        WireResponderGrant, WithdrawalUpdate, ZenohOutboxError, ZenohOutboxTransport,
-        decode_query_directive, decode_reply_frame, decode_responder_grant, discovery,
-        encode_query_directive, encode_responder_grant, json, key, outbox_key,
+        UnsubscribeTopicEffect, VerifiedReplyFrame, WireEncoding, WireExpectedEpoch,
+        WireQueryDirective, WireResponderGrant, WithdrawalUpdate, ZenohOutboxError,
+        ZenohOutboxTransport, decode_query_directive, decode_reply_frame, decode_responder_grant,
+        discovery, encode_query_directive, encode_responder_grant, json, key, outbox_key,
         outbox_protocol_name, query, request_binding, topic_wire, verify_denial_responder_grant,
         verify_responder_grant,
     };
@@ -160,6 +163,7 @@ pub use crate::topology::Hosts;
 pub use crate::worker_preparation::{
     WorkerFactory, WorkerPreparationSource, WorkerPreparationStart,
 };
+pub use bytes::Bytes;
 
 /// Conventional imports for Bombay applications.
 pub mod prelude {
@@ -172,15 +176,19 @@ pub mod prelude {
     #[cfg(feature = "durable")]
     pub use crate::durable::{Decision, Entities, EntityRef, Hosted, StoreConfig};
     #[cfg(feature = "remote")]
-    pub use crate::remote::{MeshIdentity, RemoteActor, RemoteCallError, RemoteRef};
+    pub use crate::remote::{
+        HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshIdentity, MeshWireLimits, RemoteActor,
+        RemoteCallError, RemoteRef, WireEncoding,
+    };
     pub use crate::{
-        ActorEndpoint, ActorInterface, ActorRef, App, ApplicationCallRefusal, ApplicationClient,
-        ApplicationSender, CallError, CallReply, ClientTargetError, Completion,
-        DynamicSupervisorPolicy, DynamicSupervisorRef, EndpointRef, ExternalActor,
-        ExternalActorError, ExternalTarget, HasActor, HasDynamicSupervisor, HasKeyedPool,
-        KeyedPoolRef, LocalCallError, MailAddr, MethodCalls, RegisteredActor, Registrations, Reply,
+        ActorEndpoint, ActorInterface, ActorRef, Answer, App, ApplicationCallRefusal,
+        ApplicationClient, ApplicationSender, Bytes, CallContext, CallError, CallReply, CastCalls,
+        ClientTargetError, Completion, DynamicSupervisorPolicy, DynamicSupervisorRef, EndpointRef,
+        ExternalActor, ExternalActorError, ExternalTarget, ForwardCalls, HasActor,
+        HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer, KeyRetentionPolicy, KeyedPoolRef,
+        LocalCallError, MailAddr, MethodCalls, RegisteredActor, Registrations, Reply, ReplyHandle,
         ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport, StartedChild,
-        StartupContext, StartupError, StopHandle,
+        StartupContext, StartupError, StopHandle, Supervised,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

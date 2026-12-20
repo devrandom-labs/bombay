@@ -8,6 +8,7 @@ mod endpoint;
 #[cfg(feature = "axum")]
 mod http;
 mod identity;
+mod keyed_admission;
 mod keyed_pool;
 mod pool;
 mod registration;
@@ -25,8 +26,9 @@ pub use crate::interface::{
 };
 pub use crate::local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use actor::{
-    ActorRef, Answer, BehaviorOf, CallReply, LocalCallError, LocalClient, MessageOf, MethodActor,
-    MethodCalls, ProtocolOf, RegisteredActor,
+    ActorRef, Answer, BehaviorOf, CallReply, CastCalls, ForwardCalls, IntoMethodAnswer,
+    LocalCallError, LocalClient, MessageOf, MethodActor, MethodCalls, ProtocolOf, RegisteredActor,
+    ReplyHandle,
 };
 #[cfg(feature = "durable")]
 pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
@@ -37,15 +39,17 @@ pub use dynamic_supervisor::{
 pub use endpoint::EndpointRef;
 #[cfg(feature = "axum")]
 pub use http::{LocalHttp, ServeError};
-pub use keyed_pool::{HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled};
+pub use keyed_pool::{
+    HasKeyedPool, KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
+};
 pub use pool::Pooled;
 pub use registration::{
     ActorRegistration, HasActor, LaunchError, Registration, Registrations, StartupError,
 };
 #[cfg(feature = "remote")]
 pub use remote::{
-    ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor,
-    RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
+    ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
+    KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
 };
 pub use startup_context::{DeferredRegistration, StartupContext};
 pub use supervision::Supervised;
@@ -88,7 +92,7 @@ use crate::topology::AppSpaces;
 use identity::{AppIdentity, CloseFailure, exposure_refused};
 #[cfg(feature = "durable")]
 use registration::RegisteredStreamScope;
-use registration::{Launch, SelectActor, StartFor, StartRegistrations};
+use registration::{Launch, SelectActor, StartRegistrations};
 use root::{RootBehavior, RootHost};
 
 /// An application under construction: the actors and aggregates it will run

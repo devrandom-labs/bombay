@@ -8,9 +8,14 @@
 use core::str::FromStr;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use super::binary_envelope::{
+    self, BinaryWireError, DecodedBinaryRequest, WireEncoding, is_binary_frame,
+};
 
 use crate::domain::wire::json;
 use crate::domain::wire::query::{
@@ -78,6 +83,9 @@ pub enum EnvelopeError {
     /// The operation permission is not valid for RPC call envelopes (e.g. topic pub/sub).
     #[error("the operation permission is not supported for RPC call envelopes")]
     UnsupportedPermission,
+    /// Binary CBOR wire framing or payload serialization failed (`B12`).
+    #[error("the binary wire envelope is malformed")]
+    Binary(#[source] BinaryWireError),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -97,7 +105,7 @@ struct WireForwardingHop {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireBinding {
+pub(crate) struct WireBinding {
     version: u64,
     deployment: Box<str>,
     caller: Box<str>,
@@ -144,11 +152,18 @@ struct CallRequestHead {
     _arguments: IgnoredAny,
 }
 
+/// Untyped inbound request arguments preserved in their native wire encoding (`B12`).
+#[derive(Debug)]
+pub(crate) enum InboundPayload {
+    Json(Value),
+    Binary(Bytes),
+}
+
 /// One decoded call: its claimed binding, validated query directive, and still-untyped arguments.
 pub(crate) struct DecodedRequest {
     pub(crate) binding: RequestBinding,
     pub(crate) directive: QueryWireDirective,
-    pub(crate) arguments: Value,
+    pub(crate) arguments: InboundPayload,
 }
 
 /// One decoded call with strongly typed arguments and zero intermediate `serde_json::Value`.
@@ -309,7 +324,9 @@ fn map_query_codec_error(cause: QueryCodecError) -> EnvelopeError {
     }
 }
 
-fn decode_directive(raw: Option<WireQueryDirective>) -> Result<QueryWireDirective, EnvelopeError> {
+pub(crate) fn decode_directive(
+    raw: Option<WireQueryDirective>,
+) -> Result<QueryWireDirective, EnvelopeError> {
     match raw {
         None => Ok(QueryWireDirective::default_command()),
         Some(wire) => QueryWireDirective::try_from(wire).map_err(map_query_codec_error),
@@ -334,6 +351,20 @@ pub(crate) fn encode_request_with_directive(
     })?)
 }
 
+pub(crate) fn encode_request_with_encoding(
+    binding: &RequestBinding,
+    directive: QueryWireDirective,
+    arguments: &impl Serialize,
+    encoding: WireEncoding,
+) -> Result<Vec<u8>, EnvelopeError> {
+    match encoding {
+        WireEncoding::Json => encode_request_with_directive(binding, directive, arguments),
+        WireEncoding::Binary => {
+            binary_envelope::encode_binary_request(binding, directive, arguments)
+        }
+    }
+}
+
 /// Encode one call's binding and arguments with the default command directive.
 pub(crate) fn encode_request(
     binding: &RequestBinding,
@@ -343,13 +374,25 @@ pub(crate) fn encode_request(
 }
 
 pub(crate) fn decode_request(protected: &[u8]) -> Result<DecodedRequest, EnvelopeError> {
+    if is_binary_frame(protected) {
+        let DecodedBinaryRequest {
+            binding,
+            directive,
+            payload,
+        } = binary_envelope::decode_binary_request(protected)?;
+        return Ok(DecodedRequest {
+            binding,
+            directive,
+            arguments: InboundPayload::Binary(payload),
+        });
+    }
     let request: CallRequest<Value> = serde_json::from_slice(protected)?;
     let binding = RequestBinding::try_from(request.bombay)?;
     let directive = decode_directive(request.query)?;
     Ok(DecodedRequest {
         binding,
         directive,
-        arguments: request.arguments,
+        arguments: InboundPayload::Json(request.arguments),
     })
 }
 
@@ -370,6 +413,9 @@ pub(crate) fn decode_request_as<Arguments: DeserializeOwned>(
 /// for `arguments`, while still validating UTF-8 across the full buffer and enforcing
 /// `deny_unknown_fields` and required `arguments`.
 pub(crate) fn decode_request_head(protected: &[u8]) -> Result<RequestHead, EnvelopeError> {
+    if is_binary_frame(protected) {
+        return binary_envelope::decode_binary_request_head(protected);
+    }
     let Ok(text) = core::str::from_utf8(protected) else {
         let decoded = decode_request(protected)?;
         return Ok(RequestHead {
@@ -436,6 +482,9 @@ pub(crate) fn decode_reply_frame<Output: DeserializeOwned>(
     protected: &[u8],
     expected: &RequestBinding,
 ) -> Result<DecodedReply<Output>, EnvelopeError> {
+    if is_binary_frame(protected) {
+        return binary_envelope::decode_binary_committed_reply(protected, expected);
+    }
     let decoded = decode_domain_reply_frame::<WireBinding, Output>(protected)
         .map_err(map_query_codec_error)?;
     match decoded {
@@ -469,6 +518,13 @@ pub(crate) fn peek_reply_head(
     protected: &[u8],
     expected: &RequestBinding,
 ) -> Result<ReplyHead, EnvelopeError> {
+    if is_binary_frame(protected) {
+        let responder = binary_envelope::peek_binary_reply_head(protected, expected)?;
+        return Ok(ReplyHead {
+            milestone: ReplyMilestoneKind::Committed,
+            responder,
+        });
+    }
     match decode_reply_frame::<IgnoredAny>(protected, expected)? {
         DecodedReply::Accepted { responder } => Ok(ReplyHead {
             milestone: ReplyMilestoneKind::Accepted,

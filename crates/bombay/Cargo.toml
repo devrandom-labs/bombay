@@ -22,7 +22,7 @@ workspace = true
 default = []
 conformance = []
 durable = ["dep:futures-util", "dep:mnesis", "dep:mnesis-store", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "bombay-durable-drivers/durable"]
-remote = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser"]
+remote = ["bytes/serde", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser"]
 axum = ["dep:axum", "tokio/net"]
 
 [dependencies]
@@ -31,7 +31,9 @@ behavior-actors = { workspace = true }
 bombay-engine = { workspace = true }
 bombay-macros = { version = "0.6.1", path = "../bombay-macros" }
 bombay-address = { workspace = true }
+bytes = { workspace = true }
 cesr = { workspace = true }
+ciborium = { workspace = true, optional = true }
 communication = { workspace = true }
 keri-events = { workspace = true }
 parking_lot = { workspace = true }

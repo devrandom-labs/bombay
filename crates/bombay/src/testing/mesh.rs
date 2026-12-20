@@ -22,8 +22,9 @@ use crate::ports::identity::{
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName};
 use crate::remote::{
-    EnvelopeError, ExpectedEpoch, MeshIdentity, Network, OwnedResponderAuthority, OwnershipEpoch,
-    QueryLimits, ResponderGrantRefusal, discovery, request_binding,
+    DEFAULT_MESH_WIRE_LIMITS, EnvelopeError, ExpectedEpoch, MeshIdentity, MeshWireLimits, Network,
+    OwnedResponderAuthority, OwnershipEpoch, QueryLimits, ResponderGrantRefusal, discovery,
+    request_binding,
 };
 
 /// The grant every simulated request delegation names.
@@ -90,6 +91,7 @@ pub struct SimulatedMeshIdentity {
     allowed_redirects: BTreeSet<RedirectEdge>,
     route_cache_config: RouteCacheConfig,
     query_limits: QueryLimits,
+    wire_limits: MeshWireLimits,
     hosting_epoch: Option<OwnershipEpoch>,
     actor_hosting: BTreeMap<Box<str>, ActorHostingState>,
     responder_grants: BTreeMap<ResponderGrantKey, SimulatedResponderGrant>,
@@ -143,6 +145,7 @@ impl SimulatedMeshIdentity {
             allowed_redirects: BTreeSet::new(),
             route_cache_config: RouteCacheConfig::standard(),
             query_limits: QueryLimits::standard(),
+            wire_limits: DEFAULT_MESH_WIRE_LIMITS,
             hosting_epoch: None,
             actor_hosting: BTreeMap::new(),
             responder_grants: BTreeMap::new(),
@@ -203,6 +206,13 @@ impl SimulatedMeshIdentity {
     #[must_use]
     pub const fn with_query_limits(mut self, limits: QueryLimits) -> Self {
         self.query_limits = limits;
+        self
+    }
+
+    /// Override the [`MeshWireLimits`] enforced by this node's mesh (`B12`).
+    #[must_use]
+    pub const fn with_wire_limits(mut self, limits: MeshWireLimits) -> Self {
+        self.wire_limits = limits;
         self
     }
 
@@ -743,6 +753,10 @@ impl MeshIdentity for SimulatedMeshIdentity {
 
     fn assurance(&self) -> IdentityAssurance {
         IdentityAssurance::SimulatedTestOnly
+    }
+
+    fn wire_limits(&self) -> MeshWireLimits {
+        self.wire_limits
     }
 
     fn protect<'a>(
