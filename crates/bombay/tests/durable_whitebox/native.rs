@@ -148,7 +148,7 @@ fn hosted<Backend, Identity: Id, Authority>(
         store,
         codec: Codec(Increment),
         streams,
-        fault_monitor: Arc::new(crate::durable::StoreFaultMonitor::new(
+        fault_monitor: Arc::new(crate::durable::fault_escalation::StoreFaultMonitor::new(
             crate::durable::StoreFaultEscalation::default(),
         )),
     }))

@@ -156,7 +156,7 @@ async fn b15_one_for_one_panic_containment_and_recovery_leaves_siblings_uninterr
         30
     );
 
-    let _ = retired_clean(app).await;
+    let _report = retired_clean(app).await;
 }
 
 // =============================================================================
@@ -279,7 +279,7 @@ async fn b15_stashed_message_in_key_x_never_delays_key_y() {
         .expect("X answered after unstash");
     assert_eq!(x_out, 70);
 
-    let _ = retired_clean(app).await;
+    let _report = retired_clean(app).await;
 }
 
 // =============================================================================
@@ -339,7 +339,7 @@ async fn b15_idle_passivation_retires_dormant_keys_and_reactivates_on_demand() {
     );
     assert_eq!(sessions.active_count(), 2);
 
-    let _ = retired_clean(app).await;
+    let _report = retired_clean(app).await;
 }
 
 // =============================================================================

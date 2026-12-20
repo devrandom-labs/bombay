@@ -51,12 +51,14 @@ impl Handle<Credit, 1> for Ledger {
 }
 
 #[derive(Clone, Default)]
-struct MultiplierWorker;
+struct MultiplierWorker {
+    factor: u64,
+}
 
 #[bombay::actor]
 impl MultiplierWorker {
     const fn scale(&self, amount: u64) -> u64 {
-        amount * 2
+        amount * (self.factor + 2)
     }
 }
 
@@ -115,7 +117,8 @@ struct Coordinator {
 
 #[bombay::actor]
 impl Coordinator {
-    const fn ready(&self) -> u64 {
+    fn ready(&self) -> u64 {
+        let _ = &self.stop;
         1
     }
 
@@ -146,7 +149,7 @@ async fn startup_context_wires_entities_pools_dynamic_supervisor_and_flat_endpoi
     let app = App::new()
         .store(InMemoryStore::new())
         .actor(Ledger)
-        .actor(MultiplierWorker.workers(2))
+        .actor(MultiplierWorker::default().workers(2))
         .actor(QuotaShard::default().keyed_workers::<String>(2))
         .actor((WrappedRawActor { bonus: 7 }).stop_on_shutdown())
         .dynamic_supervisor::<DynamicStep, String>(DynamicSupervisorPolicy::standard())
@@ -231,7 +234,7 @@ async fn startup_context_wires_entities_pools_dynamic_supervisor_and_flat_endpoi
         .await
         .expect("entity handle");
     assert_eq!(decision, Decision::Changed(LedgerTotal(40)));
-    let _ = handles.ledgers.passivate(&"acct-1".to_owned());
+    let _passivated = handles.ledgers.passivate(&"acct-1".to_owned());
     let _ = within(handles.ledgers.retire(&"acct-1".to_owned()))
         .await
         .expect("entity retires cleanly");
@@ -269,7 +272,7 @@ async fn defect_inversion_actor_with_activation_failure_rolls_back_earlier_regis
     let outcome = App::new()
         .store(InMemoryStore::new())
         .actor(Ledger)
-        .actor(MultiplierWorker.workers(2))
+        .actor(MultiplierWorker::default().workers(2))
         .actor_with(|ctx| {
             let _entities = ctx.entities::<Ledger, _>();
             let _workers = ctx.actor::<MultiplierWorker, _>();

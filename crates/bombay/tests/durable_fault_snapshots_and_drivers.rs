@@ -557,14 +557,17 @@ struct RecordingOutboxTarget {
 impl OutboxTransportPort for RecordingOutboxTarget {
     type Error = AdapterError;
 
-    async fn publish(&self, dispatch: &OutboxDispatch) -> Result<PublicationOutcome, Self::Error> {
+    fn publish(
+        &self,
+        dispatch: &OutboxDispatch,
+    ) -> impl core::future::Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
         self.published_payloads
             .lock()
             .push(dispatch.intent().payload().to_vec());
         self.notified.notify_waiters();
-        Ok(PublicationOutcome::Confirmed(
+        core::future::ready(Ok(PublicationOutcome::Confirmed(
             PublicationConfirmation::ExternalEffectConfirmed,
-        ))
+        )))
     }
 }
 
@@ -596,7 +599,7 @@ impl<Backend: PolicyInbox + 'static> ReminderDeliveryPort for EntityReminderTarg
                 Ok(ReminderDeliveryOutcome::Consumed)
             }
             Err(EntityError::WriterNotActive { .. }) => {
-                let epoch = entity.activate().await.map_err(|_| AdapterError)?;
+                let epoch = entity.activate().await.map_err(|_err| AdapterError)?;
                 Ok(ReminderDeliveryOutcome::EpochFenced {
                     observed: Some(epoch),
                 })
@@ -620,79 +623,79 @@ fn now_unix_ms() -> u64 {
 #[tokio::test]
 async fn b8_event_driven_outbox_and_reminder_drivers_fire_on_wakesource_and_rehydrate_on_reopen() {
     let dir = tempdir().expect("tempdir");
+    verify_live_wakesource_drivers(dir.path()).await;
+    verify_reopen_catchup_drivers(dir.path()).await;
+}
 
-    // 1. Live WakeSource test: commit outbox + due reminder and verify automatic delivery!
-    {
-        let payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let outbox_notify = Arc::new(Notify::new());
-        let reminder_notify = Arc::new(Notify::new());
-        let entities_slot = Arc::new(OnceLock::new());
+async fn verify_live_wakesource_drivers(path: &std::path::Path) {
+    let payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let outbox_notify = Arc::new(Notify::new());
+    let reminder_notify = Arc::new(Notify::new());
+    let entities_slot = Arc::new(OnceLock::new());
 
-        let outbox_target = RecordingOutboxTarget {
-            published_payloads: Arc::clone(&payloads),
-            notified: Arc::clone(&outbox_notify),
-        };
-        let reminder_target = EntityReminderTarget::<FjallStore> {
-            entities: Arc::clone(&entities_slot),
-            fired_notify: Arc::clone(&reminder_notify),
-        };
+    let outbox_target = RecordingOutboxTarget {
+        published_payloads: Arc::clone(&payloads),
+        notified: Arc::clone(&outbox_notify),
+    };
+    let reminder_target = EntityReminderTarget::<FjallStore> {
+        entities: Arc::clone(&entities_slot),
+        fired_notify: Arc::clone(&reminder_notify),
+    };
 
-        let fjall = FjallStore::builder(dir.path()).open().expect("open fjall");
-        let app = within(
-            App::new()
-                .store(fjall)
-                .actor(
-                    DurableCounter
-                        .hosting()
-                        .with_outbox_target(outbox_target)
-                        .with_reminder_target(reminder_target),
-                )
-                .start(),
-        )
+    let fjall = FjallStore::builder(path).open().expect("open fjall");
+    let app = within(
+        App::new()
+            .store(fjall)
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .with_outbox_target(outbox_target)
+                    .with_reminder_target(reminder_target),
+            )
+            .start(),
+    )
+    .await
+    .expect("app starts with drivers");
+    drop(entities_slot.set(app.entities::<DurableCounter, _>()));
+
+    let acct = app.entity::<DurableCounter, _>("acct-live");
+    let draft = OutboxDraft::new(
+        OwnedOutboxRoute::External {
+            destination: Arc::from(&b"webhook"[..]),
+            contract: ExternalEffectContract::Idempotent,
+        },
+        &b"hello-outbox"[..],
+    );
+    let outbox_wait = outbox_notify.notified();
+    let _decision = within(acct.handle_with_outbox(Add(10), &[draft]))
         .await
-        .expect("app starts with drivers");
-        let _ = entities_slot.set(app.entities::<DurableCounter, _>());
+        .expect("commit with outbox");
+    within(outbox_wait).await;
+    assert_eq!(payloads.lock().as_slice(), [b"hello-outbox".to_vec()]);
 
-        let acct = app.entity::<DurableCounter, _>("acct-live");
-        let draft = OutboxDraft::new(
-            OwnedOutboxRoute::External {
-                destination: Arc::from(&b"webhook"[..]),
-                contract: ExternalEffectContract::Idempotent,
-            },
-            &b"hello-outbox"[..],
-        );
-        let outbox_wait = outbox_notify.notified();
-        let _ = within(acct.handle_with_outbox(Add(10), &[draft]))
-            .await
-            .expect("commit with outbox");
-        within(outbox_wait).await;
-        assert_eq!(payloads.lock().as_slice(), [b"hello-outbox".to_vec()]);
+    let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 35);
+    let rem_draft = ReminderDraft::upsert(
+        &b"rem-1"[..],
+        ReminderSchedule::Once { due },
+        &b"live-tick"[..],
+    )
+    .expect("valid reminder draft");
+    let rem_wait = reminder_notify.notified();
+    let _rem_decision = within(acct.handle_with_reminders(Add(5), &[rem_draft]))
+        .await
+        .expect("commit with reminder");
+    within(rem_wait).await;
 
-        let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 35);
-        let rem_draft = ReminderDraft::upsert(
-            &b"rem-1"[..],
-            ReminderSchedule::Once { due },
-            &b"live-tick"[..],
-        )
-        .expect("valid reminder draft");
-        let rem_wait = reminder_notify.notified();
-        let _ = within(acct.handle_with_reminders(Add(5), &[rem_draft]))
-            .await
-            .expect("commit with reminder");
-        within(rem_wait).await;
+    let state = within(acct.state()).await.expect("state after reminder");
+    assert_eq!(state.total, 15);
+    assert_eq!(state.reminders, vec!["live-tick".to_string()]);
 
-        // Wait briefly for consumption checkpoint, then verify aggregate state recorded the reminder!
-        let state = within(acct.state()).await.expect("state after reminder");
-        assert_eq!(state.total, 15);
-        assert_eq!(state.reminders, vec!["live-tick".to_string()]);
+    within(app.shutdown()).await.expect("clean shutdown");
+}
 
-        within(app.shutdown()).await.expect("clean shutdown");
-    }
-
-    // 2. Crash/Reopen catch-up test: persist an outbox draft + reminder WITHOUT drivers running,
-    // shut down, then reopen WITH drivers and verify `Step::CaughtUp` rehydrates and delivers both!
+async fn verify_reopen_catchup_drivers(path: &std::path::Path) {
     {
-        let fjall_seed = FjallStore::builder(dir.path()).open().expect("open seed");
+        let fjall_seed = FjallStore::builder(path).open().expect("open seed");
         let seed_app = within(App::new().store(fjall_seed).actor(DurableCounter).start())
             .await
             .expect("seed app starts");
@@ -704,7 +707,7 @@ async fn b8_event_driven_outbox_and_reminder_drivers_fire_on_wakesource_and_rehy
             },
             &b"reopen-outbox"[..],
         );
-        let _ = within(acct.handle_with_outbox(Add(20), &[draft]))
+        let _seed_outbox = within(acct.handle_with_outbox(Add(20), &[draft]))
             .await
             .expect("seed outbox");
         let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 20);
@@ -714,58 +717,56 @@ async fn b8_event_driven_outbox_and_reminder_drivers_fire_on_wakesource_and_rehy
             &b"reopen-tick"[..],
         )
         .expect("valid reopen reminder");
-        let _ = within(acct.handle_with_reminders(Add(1), &[rem_draft]))
+        let _seed_rem = within(acct.handle_with_reminders(Add(1), &[rem_draft]))
             .await
             .expect("seed reminder");
         within(seed_app.shutdown()).await.expect("seed shutdown");
     }
 
-    {
-        let reopen_payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let reopen_outbox_notify = Arc::new(Notify::new());
-        let reopen_rem_notify = Arc::new(Notify::new());
-        let reopen_entities_slot = Arc::new(OnceLock::new());
+    let reopen_payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let reopen_outbox_notify = Arc::new(Notify::new());
+    let reopen_rem_notify = Arc::new(Notify::new());
+    let reopen_entities_slot = Arc::new(OnceLock::new());
 
-        let fjall_reopened = FjallStore::builder(dir.path()).open().expect("reopen");
-        let outbox_wait = reopen_outbox_notify.notified();
-        let rem_wait = reopen_rem_notify.notified();
+    let fjall_reopened = FjallStore::builder(path).open().expect("reopen");
+    let outbox_wait = reopen_outbox_notify.notified();
+    let rem_wait = reopen_rem_notify.notified();
 
-        let app = within(
-            App::new()
-                .store(fjall_reopened)
-                .actor(
-                    DurableCounter
-                        .hosting()
-                        .with_outbox_target(RecordingOutboxTarget {
-                            published_payloads: Arc::clone(&reopen_payloads),
-                            notified: Arc::clone(&reopen_outbox_notify),
-                        })
-                        .with_reminder_target(EntityReminderTarget::<FjallStore> {
-                            entities: Arc::clone(&reopen_entities_slot),
-                            fired_notify: Arc::clone(&reopen_rem_notify),
-                        }),
-                )
-                .start(),
-        )
+    let app = within(
+        App::new()
+            .store(fjall_reopened)
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .with_outbox_target(RecordingOutboxTarget {
+                        published_payloads: Arc::clone(&reopen_payloads),
+                        notified: Arc::clone(&reopen_outbox_notify),
+                    })
+                    .with_reminder_target(EntityReminderTarget::<FjallStore> {
+                        entities: Arc::clone(&reopen_entities_slot),
+                        fired_notify: Arc::clone(&reopen_rem_notify),
+                    }),
+            )
+            .start(),
+    )
+    .await
+    .expect("reopened app starts");
+    drop(reopen_entities_slot.set(app.entities::<DurableCounter, _>()));
+
+    within(outbox_wait).await;
+    within(rem_wait).await;
+
+    assert_eq!(
+        reopen_payloads.lock().as_slice(),
+        [b"reopen-outbox".to_vec()]
+    );
+    let state = within(app.entity::<DurableCounter, _>("acct-reopen").state())
         .await
-        .expect("reopened app starts");
-        let _ = reopen_entities_slot.set(app.entities::<DurableCounter, _>());
+        .expect("reopened entity state");
+    assert_eq!(state.total, 21);
+    assert_eq!(state.reminders, vec!["reopen-tick".to_string()]);
 
-        within(outbox_wait).await;
-        within(rem_wait).await;
-
-        assert_eq!(
-            reopen_payloads.lock().as_slice(),
-            [b"reopen-outbox".to_vec()]
-        );
-        let state = within(app.entity::<DurableCounter, _>("acct-reopen").state())
-            .await
-            .expect("reopened entity state");
-        assert_eq!(state.total, 21);
-        assert_eq!(state.reminders, vec!["reopen-tick".to_string()]);
-
-        within(app.shutdown())
-            .await
-            .expect("reopened clean shutdown");
-    }
+    within(app.shutdown())
+        .await
+        .expect("reopened clean shutdown");
 }

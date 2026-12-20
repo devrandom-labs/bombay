@@ -448,63 +448,66 @@ async fn peer_symmetric_starts_concurrently_and_routes_bidirectionally() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clients_via_router_handle_concurrent_bidirectional_calls_and_denial() {
-    timeout(BOUND, async {
-        let cluster = TopologyCluster::start_counters(
-            plan_topology(TopologyPattern::ClientsViaRouter),
-            Some(DeniedMethod {
-                node: CLIENT_B,
-                method: "restricted",
-            }),
-        )
-        .await;
+    timeout(
+        BOUND,
+        Box::pin(async {
+            let cluster = TopologyCluster::start_counters(
+                plan_topology(TopologyPattern::ClientsViaRouter),
+                Some(DeniedMethod {
+                    node: CLIENT_B,
+                    method: "restricted",
+                }),
+            )
+            .await;
 
-        let a_to_b = cluster
-            .member(CLIENT_A)
-            .app
-            .remote::<MatrixCounter>(aid(CLIENT_B));
-        let b_to_a = cluster
-            .member(CLIENT_B)
-            .app
-            .remote::<MatrixCounter>(aid(CLIENT_A));
-        await_counter_ready(&a_to_b).await;
-        await_counter_ready(&b_to_a).await;
+            let a_to_b = cluster
+                .member(CLIENT_A)
+                .app
+                .remote::<MatrixCounter>(aid(CLIENT_B));
+            let b_to_a = cluster
+                .member(CLIENT_B)
+                .app
+                .remote::<MatrixCounter>(aid(CLIENT_A));
+            await_counter_ready(&a_to_b).await;
+            await_counter_ready(&b_to_a).await;
 
-        let a_to_b_second = a_to_b.clone();
-        let b_to_a_second = b_to_a.clone();
-        let (ab1, ba1, ab2, ba2) = tokio::join!(
-            a_to_b.increment(3),
-            b_to_a.increment(5),
-            a_to_b_second.increment(8),
-            b_to_a_second.increment(11),
-        );
-        let ab_first = ab1.expect("concurrent A->B call 1");
-        let ba_first = ba1.expect("concurrent B->A call 1");
-        let ab_second = ab2.expect("concurrent A->B call 2");
-        let ba_second = ba2.expect("concurrent B->A call 2");
-        assert!(
-            matches!((ab_first, ab_second), (3, 11) | (11, 8)),
-            "unexpected concurrent A->B sequence: ({ab_first}, {ab_second})"
-        );
-        assert!(
-            matches!((ba_first, ba_second), (5, 16) | (16, 11)),
-            "unexpected concurrent B->A sequence: ({ba_first}, {ba_second})"
-        );
+            let a_to_b_second = a_to_b.clone();
+            let b_to_a_second = b_to_a.clone();
+            let (ab1, ba1, ab2, ba2) = tokio::join!(
+                a_to_b.increment(3),
+                b_to_a.increment(5),
+                a_to_b_second.increment(8),
+                b_to_a_second.increment(11),
+            );
+            let ab_first = ab1.expect("concurrent A->B call 1");
+            let ba_first = ba1.expect("concurrent B->A call 1");
+            let ab_second = ab2.expect("concurrent A->B call 2");
+            let ba_second = ba2.expect("concurrent B->A call 2");
+            assert!(
+                matches!((ab_first, ab_second), (3, 11) | (11, 8)),
+                "unexpected concurrent A->B sequence: ({ab_first}, {ab_second})"
+            );
+            assert!(
+                matches!((ba_first, ba_second), (5, 16) | (16, 11)),
+                "unexpected concurrent B->A sequence: ({ba_first}, {ba_second})"
+            );
 
-        assert_local_total(&cluster, CLIENT_B, 11, "concurrent A->B total").await;
-        assert_local_total(&cluster, CLIENT_A, 16, "concurrent B->A total").await;
-        assert_local_total(&cluster, ROUTER_A, 0, "router counter untouched").await;
+            assert_local_total(&cluster, CLIENT_B, 11, "concurrent A->B total").await;
+            assert_local_total(&cluster, CLIENT_A, 16, "concurrent B->A total").await;
+            assert_local_total(&cluster, ROUTER_A, 0, "router counter untouched").await;
 
-        let denied = a_to_b.restricted().await;
-        assert!(
-            matches!(
-                denied,
-                Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))
-            ),
-            "expected authenticated denial across router, got {denied:?}"
-        );
+            let denied = a_to_b.restricted().await;
+            assert!(
+                matches!(
+                    denied,
+                    Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))
+                ),
+                "expected authenticated denial across router, got {denied:?}"
+            );
 
-        cluster.shutdown().await;
-    })
+            cluster.shutdown().await;
+        }),
+    )
     .await
     .expect("ClientsViaRouter completes within bound");
 }

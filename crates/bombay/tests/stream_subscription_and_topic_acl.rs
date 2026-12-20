@@ -1,6 +1,6 @@
 //! Integration and defect-inversion tests for `B6`:
 //! - Credit-paced `StreamSubscription` over `ChannelStreamSource` and `MnesisStreamSource`
-//!   (GenStage demand pacing, zero-credit `ReachedLiveTail`, stream ID reuse after
+//!   (`GenStage` demand pacing, zero-credit `ReachedLiveTail`, stream ID reuse after
 //!   completion, and `D-RETIRE-1` retirement cancellation).
 //! - Publisher-boundary `TopicSubscriberGate::Verified` enforcing
 //!   `MeshIdentity::authorize_topic_subscribe` before admission or replay.
@@ -192,7 +192,19 @@ async fn stream_subscription_enforces_credit_pacing_live_tail_reuse_and_retireme
         })
     );
 
-    // Cancel an active stream and verify StreamEndReason::Cancelled.
+    let live_dropped = verify_cancel_and_reopen_id(local, &mut obs_rx).await;
+
+    within(app.shutdown()).await.expect("clean shutdown");
+    assert!(
+        live_dropped.load(Ordering::Acquire),
+        "D-RETIRE-1 retirement must cancel and drop open StreamSource"
+    );
+}
+
+async fn verify_cancel_and_reopen_id(
+    local: &bombay::LocalClient<StopOnShutdown<StreamConsumer<DropSignallingSource>>>,
+    obs_rx: &mut mpsc::Receiver<StreamEvent<u64, u64>>,
+) -> Arc<AtomicBool> {
     let (_cancel_tx, cancel_rx) = mpsc::channel(4);
     local
         .send(StreamActorCommand::Open {
@@ -234,12 +246,7 @@ async fn stream_subscription_enforces_credit_pacing_live_tail_reuse_and_retireme
         .expect("reopen command sent");
     sleep(Duration::from_millis(30)).await;
     assert!(!live_dropped.load(Ordering::Acquire));
-
-    within(app.shutdown()).await.expect("clean shutdown");
-    assert!(
-        live_dropped.load(Ordering::Acquire),
-        "D-RETIRE-1 retirement must cancel and drop open StreamSource"
-    );
+    live_dropped
 }
 
 #[cfg(feature = "durable")]
@@ -363,20 +370,20 @@ mod topic_subscriber_acl {
             let [listen_addr] = reserve_localhost_addresses::<1>();
             let tls_addr = format!("tls/{listen_addr}");
 
-            let subscriber_id = SimulatedMeshIdentity::new(
+            let sub_identity = SimulatedMeshIdentity::new(
                 subscriber_aid.clone(),
                 deployment.clone(),
                 configuration(&tls_addr, &EndpointRole::Receiver),
                 SECRET,
             );
             let sub_app = App::new()
-                .test_identity(subscriber_id)
+                .test_identity(sub_identity)
                 .actor(GateOwner)
                 .start()
                 .await
                 .expect("subscriber app starts");
 
-            let publisher_id = SimulatedMeshIdentity::new(
+            let pub_identity = SimulatedMeshIdentity::new(
                 publisher_aid.clone(),
                 deployment,
                 configuration(&tls_addr, &EndpointRole::Caller),
@@ -384,7 +391,7 @@ mod topic_subscriber_acl {
             )
             .with_topic_authority(authority.clone());
             let pub_app = App::new()
-                .test_identity(publisher_id)
+                .test_identity(pub_identity)
                 .actor(GateOwner)
                 .start()
                 .await

@@ -166,18 +166,6 @@ impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority> 
         self.family.fault_monitor.escalate_fatal_fault();
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "exposed for whitebox scope assertions")
-    )]
-    pub(crate) fn stream_scope(&self) -> Option<StreamScope> {
-        compute_stream_scope(
-            &self.family.streams,
-            self.namespace.as_ref(),
-            self.dedicated_family.as_ref(),
-        )
-    }
-
     pub(crate) fn outbox_addressing(&self) -> OutboxStreamAddressing {
         if let Streams::Shared {
             namespace: shared_namespace,

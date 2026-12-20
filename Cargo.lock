@@ -531,6 +531,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-util",
  "triomphe",
  "zenoh-protocol",
 ]

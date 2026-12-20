@@ -391,6 +391,11 @@ fn expand_method_calls(
         .transpose()?;
 
     Ok(quote! {
+        #[allow(
+            clippy::needless_pass_by_value,
+            clippy::unused_self,
+            reason = "method actors require &self/&mut self and owned 'static message parameters"
+        )]
         #implementation
 
         const _: () = {

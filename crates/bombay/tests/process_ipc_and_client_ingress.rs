@@ -225,11 +225,21 @@ async fn b7_framed_process_port_credit_pacing_env_clear_and_oversize_rejection()
     );
 
     // 2. Oversized frame rejection (`LengthPrefixed { max_frame_bytes: 8 }` receiving 1024-byte header).
+    verify_oversize_length_prefixed_rejection(local, &mut rx).await;
+
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+#[cfg(unix)]
+async fn verify_oversize_length_prefixed_rejection(
+    local: &bombay::LocalClient<StopOnShutdown<ProcessHarnessActor>>,
+    rx: &mut mpsc::Receiver<ProcessPortEvent<u64>>,
+) {
     let oversize_spec = ProcessSpawnSpec {
         program: PathBuf::from("/bin/sh"),
         args: vec![
             OsString::from("-c"),
-            OsString::from(r#"printf '\000\000\004\000'"#),
+            OsString::from(r"printf '\000\000\004\000'"),
         ],
         working_dir: std::env::temp_dir(),
         cleared_env_overrides: Vec::new(),
@@ -246,7 +256,7 @@ async fn b7_framed_process_port_credit_pacing_env_clear_and_oversize_rejection()
     }))
     .await
     .expect("spawn oversize");
-    let _ = within(rx.recv()).await.expect("spawned 2");
+    let _spawned = within(rx.recv()).await.expect("spawned 2");
     let too_large = within(rx.recv()).await.expect("too large");
     assert_eq!(
         too_large,
@@ -261,8 +271,6 @@ async fn b7_framed_process_port_credit_pacing_env_clear_and_oversize_rejection()
     }))
     .await
     .expect("terminate 2");
-
-    within(app.shutdown()).await.expect("clean shutdown");
 }
 
 #[cfg(unix)]
@@ -322,7 +330,7 @@ async fn b7_actor_fold_panic_kills_and_reaps_entire_process_group_including_gran
         .trim()
         .parse()
         .expect("numeric grandchild pid");
-    assert!(grandchild_pid > 0 && grandchild_pid != child_pid as i32);
+    assert!(grandchild_pid > 0 && grandchild_pid != child_pid.cast_signed());
 
     // Trigger an intentional panic inside the actor's pure transition!
     within(local.send(PortActorCommand::PanicNow))
@@ -379,14 +387,21 @@ mod ipc_and_ingress {
     use crate::network_support::network::reserve_localhost_addresses;
 
     #[derive(Default)]
-    struct EchoActor;
+    struct EchoActor {
+        calls: u64,
+    }
 
     #[bombay::actor(remote)]
     impl EchoActor {
-        pub fn echo(&self, text: String) -> String {
-            format!("echo:{text}")
+        pub fn echo(&mut self, text: String) -> String {
+            self.calls = self.calls.saturating_add(1);
+            let mut out = String::from("echo:");
+            out.push_str(&text);
+            out
         }
     }
+
+    const fn assert_no_exposed<T: NoExposedActors>() {}
 
     fn deployment(name: &str) -> DeploymentId {
         DeploymentId::try_from(Box::<str>::from(name)).expect("valid deployment")
@@ -420,14 +435,14 @@ mod ipc_and_ingress {
                     server_net,
                     0x5eed,
                 ))
-                .actor(EchoActor.expose())
+                .actor(EchoActor::default().expose())
                 .serve_local_ipc(
                     LocalIpcEndpoint::UnixDomainSocket { path: socket_path },
                     move |app, bound| {
                         assert!(matches!(bound, BoundLocalIpcAddr::UnixDomainSocket(_)));
                         let echo = app.actor::<EchoActor, _>();
                         let stop = app.stop_handle();
-                        let _ = ready_tx.send(stop);
+                        drop(ready_tx.send(stop));
                         Router::new().route(
                             "/ping",
                             routing::get(move || {
@@ -509,7 +524,7 @@ mod ipc_and_ingress {
                     router_net,
                     0x5eed,
                 ))
-                .actor(EchoActor.expose())
+                .actor(EchoActor::default().expose())
                 .start(),
         )
         .await
@@ -522,8 +537,6 @@ mod ipc_and_ingress {
             .parse()
             .expect("valid SocketAddr");
         let (ready_tx, ready_rx) = oneshot::channel::<StopHandle>();
-
-        fn assert_no_exposed<T: NoExposedActors>() {}
         assert_no_exposed::<()>();
 
         let dep_for_client = dep.clone();
@@ -538,7 +551,7 @@ mod ipc_and_ingress {
                 ))
                 .serve_client_ingress(ingress_addr, move |app| {
                     let remote = Arc::new(app.remote::<EchoActor>(router_aid_for_client));
-                    let _ = ready_tx.send(app.stop_handle());
+                    drop(ready_tx.send(app.stop_handle()));
                     Router::new().route(
                         "/remote",
                         routing::get(move || {
@@ -551,18 +564,7 @@ mod ipc_and_ingress {
         });
 
         let stop_handle = within(ready_rx).await.expect("ingress ready");
-        let mut conn = within(tokio::net::TcpStream::connect(ingress_addr))
-            .await
-            .expect("connect ingress");
-        within(
-            conn.write_all(b"GET /remote HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
-        )
-        .await
-        .expect("write HTTP request");
-        let mut response = String::new();
-        within(conn.read_to_string(&mut response))
-            .await
-            .expect("read HTTP response");
+        let response = http_get_tcp(ingress_addr, "/remote").await;
         assert!(
             response.contains("200 OK") && response.contains("echo:edge"),
             "expected 200 OK + echo:edge from client ingress, got: {response}"
@@ -575,6 +577,29 @@ mod ipc_and_ingress {
             .expect("clean ingress shutdown");
 
         // Defect inversion: `Network::peer` MUST be refused with `RequiresClientLayout { observed: "peer" }`!
+        assert_peer_layout_refused(dep, peer_net).await;
+
+        within(upstream.shutdown())
+            .await
+            .expect("upstream clean shutdown");
+    }
+
+    async fn http_get_tcp(addr: SocketAddr, path: &str) -> String {
+        let mut conn = within(tokio::net::TcpStream::connect(addr))
+            .await
+            .expect("connect ingress");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        within(conn.write_all(req.as_bytes()))
+            .await
+            .expect("write HTTP request");
+        let mut response = String::new();
+        within(conn.read_to_string(&mut response))
+            .await
+            .expect("read HTTP response");
+        response
+    }
+
+    async fn assert_peer_layout_refused(dep: DeploymentId, peer_net: Network) {
         let peer_refusal = within(
             App::new()
                 .test_identity(SimulatedMeshIdentity::new(
@@ -596,9 +621,5 @@ mod ipc_and_ingress {
             ),
             "expected RequiresClientLayout(\"peer\"), got {peer_refusal:?}"
         );
-
-        within(upstream.shutdown())
-            .await
-            .expect("upstream clean shutdown");
     }
 }
