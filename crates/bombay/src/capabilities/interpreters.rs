@@ -6,6 +6,8 @@ use super::{
 use crate::actors::external::{AsyncRequest, Outcome, Service};
 use crate::address::MailAddr;
 use crate::local::endpoint::ActorSpace;
+use crate::local::process_port::FramedProcessPort;
+use crate::ports::process::{ProcessPortCommand, ProcessPortEvent};
 use crate::topology::Hosts;
 use behavior::{
     ActionItem, Behavior, BehaviorSettlements, ChildCreationOutcome, CreationRejection,
@@ -297,6 +299,49 @@ where
                 Actor::Event::inject_at(Services::run(runner, operation).await)
             });
             *received = Some(ItemSettlement::Accepted(()));
+        }
+    }
+}
+
+impl<Actor, Spaces, Parent, Bindings, Id, Path>
+    InterpretItem<ProcessPortCommand<Id>, Actor::Event, Path>
+    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Option<FramedProcessPort<Id>>>
+where
+    Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Actor::Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,
+    Id: Clone + Eq + Hash + Send + 'static,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the interpretation loan without capturing the structural path lifetime"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <ProcessPortCommand<Id> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<ProcessPortCommand<Id> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        ProcessPortCommand<Id>: 'a,
+    {
+        async move {
+            if received.is_some() || input.is_none() {
+                return;
+            }
+            let Some(command) = input.take() else {
+                return;
+            };
+            let port = self
+                .services
+                .as_mut()
+                .expect("guarded native startup constructs FramedProcessPort before effects");
+            let tasks = self
+                .activation_tasks
+                .as_mut()
+                .expect("live activation tasks remain installed");
+            let settlement =
+                port.interpret_command(command, &self.control, tasks, self.mailbox_capacity);
+            *received = Some(settlement);
         }
     }
 }

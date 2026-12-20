@@ -44,7 +44,7 @@ pub use crate::application::{
 #[cfg(feature = "durable")]
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
 #[cfg(feature = "axum")]
-pub use crate::application::{LocalHttp, ServeError};
+pub use crate::application::{LocalHttp, NoExposedActors, ServeError};
 pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
 pub use crate::ports::identity::CallContext;
 pub use bombay_engine::{Completion, SettlementFailure};
@@ -155,6 +155,7 @@ pub(crate) use crate::actor_outcome::ActorExecutionOutcome;
 pub use crate::launch::{ActorSpace, LaunchPhase};
 pub use crate::local::endpoint::{ActorRef as ActorEndpoint, InstalledActor, SendError};
 pub use crate::local::environment::LocalActivationRejection;
+pub use crate::local::process_port::{FramedProcessPort, FramedProcessPortFactory};
 pub use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use crate::retirement::Retirement;
 #[cfg(feature = "durable")]
@@ -190,12 +191,12 @@ pub mod prelude {
         ActorEndpoint, ActorInterface, ActorRef, Answer, App, ApplicationCallRefusal,
         ApplicationClient, ApplicationSender, Bytes, CallContext, CallError, CallReply, CastCalls,
         ClientTargetError, Completion, DynamicSupervisorPolicy, DynamicSupervisorRef, EndpointRef,
-        ExternalActor, ExternalActorError, ExternalTarget, ForwardCalls, HasActor,
-        HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer, KeyRetentionPolicy, KeyedPoolRef,
-        LocalCallError, MailAddr, MethodCalls, RegisteredActor, Registrations, Reply, ReplyHandle,
-        ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport, StartedChild,
-        StartupContext, StartupError, StopHandle, Supervised, VirtualActorPolicy,
-        VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
+        ExternalActor, ExternalActorError, ExternalTarget, ForwardCalls, FramedProcessPort,
+        FramedProcessPortFactory, HasActor, HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer,
+        KeyRetentionPolicy, KeyedPoolRef, LocalCallError, MailAddr, MethodCalls, RegisteredActor,
+        Registrations, Reply, ReplyHandle, ReplyToCaller, RunningApp, SettlementFailure,
+        ShutdownError, ShutdownReport, StartedChild, StartupContext, StartupError, StopHandle,
+        Supervised, VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

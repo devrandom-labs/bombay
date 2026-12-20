@@ -208,8 +208,7 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
     fn fault_withdraw_hook(
         running: &MeshNode<Id>,
         custody: &mut Custody,
-    ) -> impl Future<Output = Result<Option<mpsc::UnboundedSender<()>>, StartupRefusal>> + Send
-    {
+    ) -> impl Future<Output = Result<Option<mpsc::Sender<()>>, StartupRefusal>> + Send {
         super::remote_fault::start_fault_withdrawal(Arc::clone(&running.mesh), custody)
     }
 

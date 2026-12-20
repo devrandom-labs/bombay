@@ -26,7 +26,7 @@ pub(crate) struct StoreFaultMonitor {
     poisoned: AtomicBool,
     stop_tx: OnceLock<watch::Sender<bool>>,
     app_fault_flag: OnceLock<Arc<AtomicBool>>,
-    mesh_withdraw_tx: OnceLock<mpsc::UnboundedSender<()>>,
+    mesh_withdraw_tx: OnceLock<mpsc::Sender<()>>,
 }
 
 impl StoreFaultMonitor {
@@ -48,7 +48,7 @@ impl StoreFaultMonitor {
         &self,
         stop_tx: &watch::Sender<bool>,
         app_fault_flag: &Arc<AtomicBool>,
-        mesh_withdraw_tx: Option<&mpsc::UnboundedSender<()>>,
+        mesh_withdraw_tx: Option<&mpsc::Sender<()>>,
     ) {
         let _already_stop = self.stop_tx.set(stop_tx.clone());
         let _already_flag = self.app_fault_flag.set(Arc::clone(app_fault_flag));
@@ -75,7 +75,7 @@ impl StoreFaultMonitor {
             flag.store(true, Ordering::Release);
         }
         if let Some(withdraw) = self.mesh_withdraw_tx.get() {
-            let _closed = withdraw.send(());
+            let _full_or_closed = withdraw.try_send(());
         }
         if let Some(stop_tx) = self.stop_tx.get() {
             stop_tx.send_replace(true);

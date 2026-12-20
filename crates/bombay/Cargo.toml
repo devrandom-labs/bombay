@@ -38,7 +38,7 @@ communication = { workspace = true }
 keri-events = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "io-util"] }
 timers = { workspace = true }
 triomphe = { workspace = true }
 axum = { workspace = true, optional = true }
@@ -68,6 +68,9 @@ dhat = "0.3"
 loom = { version = "0.7.2", features = ["futures"] }
 proptest = { workspace = true }
 bombay-durable-drivers = { path = "../../tests/durable-drivers" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [target.'cfg(bombay_entity_loom)'.dependencies]
 loom = "0.7.2"

@@ -41,8 +41,8 @@ pub(crate) trait AppIdentity: Send + 'static {
     fn fault_withdraw_hook(
         _running: &Self::Running,
         _custody: &mut super::Custody,
-    ) -> impl Future<Output = Result<Option<tokio::sync::mpsc::UnboundedSender<()>>, StartupRefusal>>
-    + Send {
+    ) -> impl Future<Output = Result<Option<tokio::sync::mpsc::Sender<()>>, StartupRefusal>> + Send
+    {
         ready(Ok(None))
     }
 

@@ -21,7 +21,7 @@ type WithdrawEvent = EventLayer<ShutdownRequested, User<MailAddr, Never>>;
 
 struct MeshFaultWithdrawJob<Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
-    withdraw_rx: mpsc::UnboundedReceiver<()>,
+    withdraw_rx: mpsc::Receiver<()>,
     stop_rx: watch::Receiver<bool>,
 }
 
@@ -94,8 +94,8 @@ impl<Id: MeshIdentity> Behavior for MeshFaultWithdrawCustodian<Id> {
 pub(super) async fn start_fault_withdrawal<Id: MeshIdentity>(
     mesh: Arc<Mesh<Id>>,
     custody: &mut Custody,
-) -> Result<Option<mpsc::UnboundedSender<()>>, StartupRefusal> {
-    let (withdraw_tx, withdraw_rx) = mpsc::unbounded_channel();
+) -> Result<Option<mpsc::Sender<()>>, StartupRefusal> {
+    let (withdraw_tx, withdraw_rx) = mpsc::channel(1);
     let (stop_tx, stop_rx) = watch::channel(false);
     let custodian = MeshFaultWithdrawCustodian {
         job: Some(MeshFaultWithdrawJob {

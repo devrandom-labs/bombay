@@ -9,8 +9,11 @@ use core::future::Future;
 use std::io;
 use std::net::SocketAddr;
 
+mod local_ipc;
+
 pub use axum;
 pub use axum::{Json, Router, extract, http as types, response, routing};
+pub use local_ipc::{BoundLocalIpcAddr, LocalIpcEndpoint, LocalIpcServer};
 pub use tokio::net::TcpListener;
 
 /// Bind a TCP listener for an HTTP server.

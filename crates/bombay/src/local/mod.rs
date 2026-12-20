@@ -7,6 +7,7 @@ pub(crate) mod mailbox;
 pub(crate) mod observation;
 pub(crate) mod outbox_relay;
 pub(crate) mod placement_memory;
+pub(crate) mod process_port;
 pub(crate) mod reminder_dispatcher;
 pub(crate) mod reply;
 pub(crate) mod reports;

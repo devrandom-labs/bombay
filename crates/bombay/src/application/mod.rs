@@ -50,7 +50,7 @@ pub use dynamic_supervisor::{
 };
 pub use endpoint::EndpointRef;
 #[cfg(feature = "axum")]
-pub use http::{LocalHttp, ServeError};
+pub use http::{LocalHttp, NoExposedActors, ServeError};
 pub use keyed_pool::{
     HasKeyedPool, KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
 };
@@ -389,7 +389,7 @@ pub(crate) struct Custody {
     store_faulted: Arc<AtomicBool>,
     /// Optional mesh discovery withdrawal trigger for `FailClosedShutdown` (`B5`).
     #[cfg(feature = "durable")]
-    mesh_withdraw_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    mesh_withdraw_tx: Option<tokio::sync::mpsc::Sender<()>>,
     /// Latched once any `StopHandle` requests the stop.
     pub(crate) stop: watch::Sender<bool>,
 }
