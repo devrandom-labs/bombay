@@ -640,6 +640,32 @@ protection and verification, and optional `authorize_inbound`,
 - `Network::client(connect, deployment_roots)` (`NetworkLayout::Client`) —
   outbound-only edge/NAT'd client dialing routers or peers over mTLS with no
   listening port, while still exposing actors addressable by its `NodeAid`.
+  Uses `ConnectStrategy::All` (dialing every listed address in one group) and
+  `LinkKeepAlive::standard()` (10 s lease, 4 probes = 2.5 s outbound interval).
+- `Network::client_with_strategy(connect, strategy, deployment_roots)`
+  (`NetworkLayout::Client`) — outbound-only client with an explicit
+  `ConnectStrategy` and `LinkKeepAlive::standard()`. Passing
+  `ConnectStrategy::PriorityFailover` dials listed addresses in priority order
+  (such as `[lan_router, cloud_hub]`) and stops at the first endpoint that
+  connects; TCP refusals fail over immediately while a silently blackholed
+  address waits up to Zenoh's 10 s unicast `open_timeout`. If an established
+  session later closes, Zenoh retries configured endpoints in unspecified order
+  with per-endpoint backoff and does not automatically fail back to a
+  higher-priority endpoint while connected. Endpoint connection failover is
+  distinct from placement ownership failover.
+- `Network::mobile_client(connect, deployment_roots)`
+  (`NetworkLayout::Client`) — outbound-only mobile / roaming client pairing
+  `ConnectStrategy::PriorityFailover` with `LinkKeepAlive::cellular()` (60 s
+  lease, 4 probes = 15 s outbound interval). Custom cadences validate through
+  `LinkKeepAlive::new(lease, keep_alives_per_lease)` (1 s–600 s, whole
+  milliseconds, at least 2 probes, interval at least 100 ms; returns
+  `LinkKeepAliveError`). Because Zenoh link leases are unidirectional — each
+  node advertises the duration before its **remote peer** expires the link on
+  RX silence — configure `link_keep_alive: LinkKeepAlive::cellular()` on
+  **both** the mobile client and the serving router for bidirectional 60 s
+  radio-handoff tolerance, and account for up to 60 s of router session-slot
+  retention when a cellular client vanishes. Transport link leases are
+  unrelated to placement authority leases.
 - `Network::peer(listen, connect, deployment_roots)` (`NetworkLayout::Peer`) —
   peer-to-peer mesh node listening, connecting, or both.
 - `Network::router(listen, connect, deployment_roots)` (`NetworkLayout::Router`) —
