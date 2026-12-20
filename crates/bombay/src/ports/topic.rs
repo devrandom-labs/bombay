@@ -262,6 +262,21 @@ pub enum TopicConfigError {
     ZeroRecheckInterval,
 }
 
+/// Publisher-boundary subscriber admission & bounded replay gate policy (`B6`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum TopicSubscriberGate {
+    /// No publisher-side admission/replay queryable is declared (default).
+    #[default]
+    Disabled,
+    /// Expose a signed subscriber-admission & replay queryable gated by
+    /// `MeshIdentity::authorize_topic_subscribe`, retaining up to
+    /// `replay_capacity` recent published frames.
+    Verified {
+        /// Maximum number of recent publications retained for authorized replay queries.
+        replay_capacity: usize,
+    },
+}
+
 /// Validated configuration for opening a distributed topic publisher.
 #[must_use]
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -270,6 +285,7 @@ pub struct TopicPublisherConfig {
     schema_version: NonZeroU64,
     actor_name: Option<ActorName>,
     authority_recheck_interval: Option<Duration>,
+    subscriber_gate: TopicSubscriberGate,
 }
 
 impl TopicPublisherConfig {
@@ -284,6 +300,7 @@ impl TopicPublisherConfig {
             schema_version: NonZeroU64::MIN,
             actor_name: None,
             authority_recheck_interval: Some(Self::DEFAULT_AUTHORITY_RECHECK_INTERVAL),
+            subscriber_gate: TopicSubscriberGate::Disabled,
         }
     }
 
@@ -299,6 +316,7 @@ impl TopicPublisherConfig {
             schema_version: NonZeroU64::MIN,
             actor_name: None,
             authority_recheck_interval: Some(Self::DEFAULT_AUTHORITY_RECHECK_INTERVAL),
+            subscriber_gate: TopicSubscriberGate::Disabled,
         }
     }
 
@@ -355,10 +373,22 @@ impl TopicPublisherConfig {
         self.actor_name.as_ref()
     }
 
+    /// Configure the publisher-boundary subscriber admission & replay gate (`B6`).
+    pub const fn with_subscriber_gate(mut self, gate: TopicSubscriberGate) -> Self {
+        self.subscriber_gate = gate;
+        self
+    }
+
     /// Read the background authority recheck interval, if enabled.
     #[must_use]
     pub const fn authority_recheck_interval(&self) -> Option<Duration> {
         self.authority_recheck_interval
+    }
+
+    /// Read the publisher-boundary subscriber admission & replay gate policy (`B6`).
+    #[must_use]
+    pub const fn subscriber_gate(&self) -> TopicSubscriberGate {
+        self.subscriber_gate
     }
 }
 

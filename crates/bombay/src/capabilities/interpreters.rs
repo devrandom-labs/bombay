@@ -7,7 +7,9 @@ use crate::actors::external::{AsyncRequest, Outcome, Service};
 use crate::address::MailAddr;
 use crate::local::endpoint::ActorSpace;
 use crate::local::process_port::FramedProcessPort;
+use crate::local::stream_port::StreamSubscription;
 use crate::ports::process::{ProcessPortCommand, ProcessPortEvent};
+use crate::ports::stream::{StreamCommand, StreamEvent, StreamSource};
 use crate::topology::Hosts;
 use behavior::{
     ActionItem, Behavior, BehaviorSettlements, ChildCreationOutcome, CreationRejection,
@@ -335,6 +337,56 @@ where
                 .services
                 .as_mut()
                 .expect("guarded native startup constructs FramedProcessPort before effects");
+            let tasks = self
+                .activation_tasks
+                .as_mut()
+                .expect("live activation tasks remain installed");
+            let settlement =
+                port.interpret_command(command, &self.control, tasks, self.mailbox_capacity);
+            *received = Some(settlement);
+        }
+    }
+}
+
+impl<Actor, Spaces, Parent, Bindings, Id, Source, Path>
+    InterpretItem<StreamCommand<Id, Source>, Actor::Event, Path>
+    for ApplicationCapabilities<
+        Actor,
+        Spaces,
+        Parent,
+        Bindings,
+        Option<StreamSubscription<Id, Source>>,
+    >
+where
+    Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Actor::Event: InjectEvent<StreamEvent<Id, Source::Item>, Path> + Send + 'static,
+    Id: Clone + Eq + Hash + Send + 'static,
+    Source: StreamSource,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the interpretation loan without capturing the structural path lifetime"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <StreamCommand<Id, Source> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<StreamCommand<Id, Source> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        StreamCommand<Id, Source>: 'a,
+    {
+        async move {
+            if received.is_some() || input.is_none() {
+                return;
+            }
+            let Some(command) = input.take() else {
+                return;
+            };
+            let port = self
+                .services
+                .as_mut()
+                .expect("guarded native startup constructs StreamSubscription before effects");
             let tasks = self
                 .activation_tasks
                 .as_mut()

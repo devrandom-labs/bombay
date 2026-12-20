@@ -5,9 +5,11 @@
 //! wired [`TopicCapabilityService`] bridging pure `Behavior` `OwnedItem`
 //! effects onto the live mTLS Zenoh mesh.
 
+mod admission;
 mod effects;
 mod publisher;
 mod subscriber;
+mod subscriber_ingress;
 
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -26,6 +28,7 @@ use crate::ports::topic::{
 };
 use crate::termination::Termination;
 
+pub use admission::{TopicReplayedFrame, TopicSubscriptionAdmission};
 pub use effects::TopicCapabilityService;
 pub use publisher::{TopicMatchError, TopicPublishError, TopicPublisher, TopicSubscriberMatch};
 pub(crate) use subscriber::TopicSubscriberOpenRequest;

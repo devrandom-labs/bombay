@@ -129,17 +129,18 @@ pub mod remote {
         TopicDelivery, TopicEffectDelivery, TopicEffectEvent, TopicMatchError, TopicName,
         TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker, TopicPublicationBinding,
         TopicPublishError, TopicPublishReceipt, TopicPublishRefusal, TopicPublishUncertainty,
-        TopicPublisher, TopicPublisherConfig, TopicPublisherId, TopicRecv, TopicSequenceProvenance,
-        TopicSubscribeError, TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriber,
-        TopicSubscriberConfig, TopicSubscriberMatch, TopicSubscriptionEnd, TopicSubscriptionId,
-        TopicSubscriptionReceipt, TopicUnsubscribeReceipt, TopicUnsubscribeRefusal,
-        TopicUnsubscribeUncertainty, TransportStartupError, UnreleasedClaim,
-        UnsubscribeTopicEffect, VerifiedReplyFrame, WireEncoding, WireExpectedEpoch,
-        WireQueryDirective, WireResponderGrant, WithdrawalUpdate, ZenohOutboxError,
-        ZenohOutboxTransport, decode_query_directive, decode_reply_frame, decode_responder_grant,
-        discovery, encode_query_directive, encode_responder_grant, json, key, outbox_key,
-        outbox_protocol_name, query, request_binding, topic_wire, verify_denial_responder_grant,
-        verify_responder_grant,
+        TopicPublisher, TopicPublisherConfig, TopicPublisherId, TopicRecv, TopicReplayedFrame,
+        TopicSequenceProvenance, TopicSubscribeError, TopicSubscribeRefusal,
+        TopicSubscribeUncertainty, TopicSubscriber, TopicSubscriberConfig, TopicSubscriberGate,
+        TopicSubscriberMatch, TopicSubscriptionAdmission, TopicSubscriptionEnd,
+        TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
+        TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, TransportStartupError,
+        UnreleasedClaim, UnsubscribeTopicEffect, VerifiedReplyFrame, WireEncoding,
+        WireExpectedEpoch, WireQueryDirective, WireResponderGrant, WithdrawalUpdate,
+        ZenohOutboxError, ZenohOutboxTransport, decode_query_directive, decode_reply_frame,
+        decode_responder_grant, discovery, encode_query_directive, encode_responder_grant, json,
+        key, outbox_key, outbox_protocol_name, query, request_binding, topic_wire,
+        verify_denial_responder_grant, verify_responder_grant,
     };
 }
 mod retirement;
@@ -157,6 +158,9 @@ pub use crate::local::endpoint::{ActorRef as ActorEndpoint, InstalledActor, Send
 pub use crate::local::environment::LocalActivationRejection;
 pub use crate::local::process_port::{FramedProcessPort, FramedProcessPortFactory};
 pub use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
+pub use crate::local::stream_port::{
+    ChannelStreamSource, StreamSubscription, StreamSubscriptionFactory,
+};
 pub(crate) use crate::retirement::Retirement;
 #[cfg(feature = "durable")]
 pub use crate::terminal::RetiredFamily;
@@ -180,7 +184,8 @@ pub mod prelude {
     };
     #[cfg(feature = "durable")]
     pub use crate::durable::{
-        Decision, Entities, EntityRef, Hosted, StoreConfig, StoreFaultEscalation,
+        Decision, Entities, EntityRef, Hosted, MnesisStreamSource, StoreConfig,
+        StoreFaultEscalation,
     };
     #[cfg(feature = "remote")]
     pub use crate::remote::{
@@ -190,13 +195,14 @@ pub mod prelude {
     pub use crate::{
         ActorEndpoint, ActorInterface, ActorRef, Answer, App, ApplicationCallRefusal,
         ApplicationClient, ApplicationSender, Bytes, CallContext, CallError, CallReply, CastCalls,
-        ClientTargetError, Completion, DynamicSupervisorPolicy, DynamicSupervisorRef, EndpointRef,
-        ExternalActor, ExternalActorError, ExternalTarget, ForwardCalls, FramedProcessPort,
-        FramedProcessPortFactory, HasActor, HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer,
-        KeyRetentionPolicy, KeyedPoolRef, LocalCallError, MailAddr, MethodCalls, RegisteredActor,
-        Registrations, Reply, ReplyHandle, ReplyToCaller, RunningApp, SettlementFailure,
-        ShutdownError, ShutdownReport, StartedChild, StartupContext, StartupError, StopHandle,
-        Supervised, VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
+        ChannelStreamSource, ClientTargetError, Completion, DynamicSupervisorPolicy,
+        DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget,
+        ForwardCalls, FramedProcessPort, FramedProcessPortFactory, HasActor, HasDynamicSupervisor,
+        HasKeyedPool, IntoMethodAnswer, KeyRetentionPolicy, KeyedPoolRef, LocalCallError, MailAddr,
+        MethodCalls, RegisteredActor, Registrations, Reply, ReplyHandle, ReplyToCaller, RunningApp,
+        SettlementFailure, ShutdownError, ShutdownReport, StartedChild, StartupContext,
+        StartupError, StopHandle, StreamSubscription, StreamSubscriptionFactory, Supervised,
+        VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

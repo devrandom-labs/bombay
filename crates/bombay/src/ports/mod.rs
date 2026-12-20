@@ -15,6 +15,9 @@ pub mod process;
 /// Durable reminder persistence, clock, delivery, and bounded dispatcher ports.
 pub mod reminder;
 
+/// Thin credit-paced stream subscription contracts, commands, and events (`B6`).
+pub mod stream;
+
 /// Distributed topic checkpoint port, validated configs, and `OwnedItem` effects.
 pub mod topic;
 

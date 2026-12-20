@@ -304,7 +304,8 @@ impl SimQueryHost {
         }
         let delta = req
             .arguments
-            .as_array()
+            .as_json()
+            .and_then(Value::as_array)
             .and_then(|arr| arr[0].as_u64())
             .unwrap_or(1);
         if self.config.commit_timing == CommitTiming::Deferred {

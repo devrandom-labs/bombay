@@ -183,6 +183,18 @@ pub trait IdentityPort {
         &'a self,
         input: ProtectionInput<'a>,
     ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a;
+
+    /// Decide whether a verified subscriber session may subscribe to or replay `topic` (`B6`).
+    ///
+    /// # Errors
+    /// Returns [`AuthorizationDenial`] when `subscriber` is not permitted to read `topic`.
+    fn authorize_topic_subscribe(
+        &self,
+        _subscriber: &CallerSession,
+        _topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        Ok(())
+    }
 }
 
 /// The original bytes and complete purpose-typed subject a provider must protect.

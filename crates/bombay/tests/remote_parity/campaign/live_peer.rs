@@ -226,7 +226,7 @@ fn campaign_call_id(protected: &[u8]) -> Option<CallId> {
     if decoded.binding.scope.protocol.as_str() != <CampaignCounter as RemoteActor>::PROTOCOL {
         return None;
     }
-    let (call, _by): (CallId, u64) = serde_json::from_value(decoded.arguments).ok()?;
+    let (call, _by): (CallId, u64) = serde_json::from_value(decoded.arguments.into_json()?).ok()?;
     Some(call)
 }
 

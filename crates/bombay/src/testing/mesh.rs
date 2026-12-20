@@ -12,9 +12,9 @@ use super::topic::SimulatedTopicAuthority;
 use crate::domain::wire::topic;
 use crate::ports::identity::{
     ActorName, AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
-    AuthorizationDenial, AuthorizationRefusal, DelegationChain, DelegationGrant, DelegationLimits,
-    DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId, GrantParent,
-    GrantRefusal, HostingGrant, IdentifierError, IdentityAssurance, InvalidEvidence,
+    AuthorizationDenial, AuthorizationRefusal, CallerSession, DelegationChain, DelegationGrant,
+    DelegationLimits, DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId,
+    GrantParent, GrantRefusal, HostingGrant, IdentifierError, IdentityAssurance, InvalidEvidence,
     IssuerAuthority, NodeAdvertisement, NodeAid, PrincipalAid, ProofEvidence, ProofPurpose,
     ProofSubject, ProtectionInput, RequestBinding, RouteCacheConfig, TenantId, TopicContract,
     TopicPublicationBinding, VerificationContext, VerificationEpoch, VerificationFailure,
@@ -878,6 +878,17 @@ impl MeshIdentity for SimulatedMeshIdentity {
     fn authorize_topic(&self, request: &TopicAuthorityRequest) -> Result<(), AuthorizationRefusal> {
         match &self.topic_authority {
             Some(authority) => authority.authorize_local(request),
+            None => Ok(()),
+        }
+    }
+
+    fn authorize_topic_subscribe(
+        &self,
+        subscriber: &CallerSession,
+        topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        match &self.topic_authority {
+            Some(authority) => authority.authorize_subscriber(subscriber, topic),
             None => Ok(()),
         }
     }

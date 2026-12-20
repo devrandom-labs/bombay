@@ -59,8 +59,8 @@ pub use startup::TransportStartupError;
 pub(crate) use topic::TopicSubscriberOpenRequest;
 pub use topic::{
     NoCheckpoint, TopicCapabilityService, TopicCheckpointCommitError, TopicDelivery,
-    TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicSubscribeError,
-    TopicSubscriber, TopicSubscriberMatch,
+    TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicReplayedFrame,
+    TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch, TopicSubscriptionAdmission,
 };
 
 pub use crate::domain::wire::query::{
@@ -97,8 +97,8 @@ pub use crate::ports::topic::{
     TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation, TopicProvenanceConfig,
     TopicProvenanceTracker, TopicPublicationBinding, TopicPublishReceipt, TopicPublishRefusal,
     TopicPublishUncertainty, TopicPublisherConfig, TopicPublisherId, TopicSequenceProvenance,
-    TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriptionEnd,
-    TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
+    TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriberGate,
+    TopicSubscriptionEnd, TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
     TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, UnsubscribeTopicEffect,
 };
 

@@ -159,6 +159,23 @@ pub(crate) enum InboundPayload {
     Binary(Bytes),
 }
 
+#[cfg(test)]
+impl InboundPayload {
+    pub(crate) const fn as_json(&self) -> Option<&Value> {
+        match self {
+            Self::Json(value) => Some(value),
+            Self::Binary(_) => None,
+        }
+    }
+
+    pub(crate) fn into_json(self) -> Option<Value> {
+        match self {
+            Self::Json(value) => Some(value),
+            Self::Binary(_) => None,
+        }
+    }
+}
+
 /// One decoded call: its claimed binding, validated query directive, and still-untyped arguments.
 pub(crate) struct DecodedRequest {
     pub(crate) binding: RequestBinding,

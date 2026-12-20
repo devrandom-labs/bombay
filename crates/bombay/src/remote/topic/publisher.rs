@@ -6,16 +6,23 @@ use core::future::IntoFuture as _;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use core::time::Duration;
+use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::sync::{RwLock, oneshot, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use zenoh::pubsub::Publisher;
 use zenoh::qos::CongestionControl;
 
-use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
+use super::super::ingress::Charged;
+use super::super::mesh::{
+    Mesh, MeshCloseError, MeshIdentity, MeshStartupError, Retaining, RouteCompleteness, retaining,
+};
+use super::admission::{
+    TopicReplayedFrame, answer_topic_admission_query, topic_admission_key, topic_admission_protocol,
+};
 use super::{
     TopicRegistrationError, bounded_deadline, build_topic_authority_request, join_topic_entry,
 };
@@ -23,11 +30,11 @@ use crate::address::MailAddr;
 use crate::domain::wire::json;
 use crate::domain::wire::topic as wire_topic;
 use crate::observe::Observation;
-use crate::ports::identity::{ProofSubject, ProtectionInput};
+use crate::ports::identity::{ProofSubject, ProtectionInput, ProtocolName};
 use crate::ports::topic::{
     AuthorizationRefusal, ScopedActorId, SequenceExhausted, TopicContract, TopicName,
     TopicOperation, TopicPublicationBinding, TopicPublishReceipt, TopicPublishUncertainty,
-    TopicPublisherConfig, TopicPublisherId,
+    TopicPublisherConfig, TopicPublisherId, TopicSubscriberGate,
 };
 use crate::termination::Termination;
 
@@ -196,6 +203,7 @@ pub struct TopicPublisher<Payload, Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
     registration_id: Option<u64>,
     inner: Arc<TopicPublisherInner>,
+    replay_tx: Option<mpsc::Sender<TopicReplayedFrame>>,
     _payload: PhantomData<fn(&Payload)>,
 }
 
@@ -544,6 +552,14 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
             .map_err(|cause| {
                 TopicPublishError::Uncertain(TopicPublishUncertainty::Transport(cause))
             })?;
+        if let Some(replay_tx) = &self.replay_tx
+            && let Ok(payload_value) = serde_json::to_value(payload)
+        {
+            let _buffered = replay_tx.try_send(TopicReplayedFrame {
+                sequence,
+                payload: payload_value,
+            });
+        }
         Ok(TopicPublishReceipt {
             topic: self.inner.topic.clone(),
             epoch,
@@ -569,12 +585,50 @@ async fn next_publisher_recheck(ticker: &mut Option<tokio::time::Interval>) {
     }
 }
 
+struct PublisherAdmissionGate {
+    retaining: Retaining,
+    gate_protocol: ProtocolName,
+    replay_rx: mpsc::Receiver<TopicReplayedFrame>,
+    replay_capacity: usize,
+    replay_buffer: VecDeque<TopicReplayedFrame>,
+}
+
+async fn next_gate_query(
+    retaining: &mut Option<Retaining>,
+) -> Option<Charged<zenoh::query::Query>> {
+    match retaining {
+        Some(active) => active.queue.recv().await,
+        None => core::future::pending().await,
+    }
+}
+
+async fn next_replay_frame(
+    replay_rx: &mut Option<mpsc::Receiver<TopicReplayedFrame>>,
+) -> Option<TopicReplayedFrame> {
+    match replay_rx {
+        Some(rx) => rx.recv().await,
+        None => core::future::pending().await,
+    }
+}
+
 async fn run_publisher_monitor<Id: MeshIdentity>(
     mesh: Weak<Mesh<Id>>,
     inner: Arc<TopicPublisherInner>,
     mut stop: oneshot::Receiver<()>,
     recheck_interval: Option<Duration>,
+    gate: Option<PublisherAdmissionGate>,
 ) -> Result<(), MeshCloseError> {
+    let (mut gate_retaining, gate_protocol, mut gate_replay_rx, replay_capacity, mut replay_buffer) =
+        match gate {
+            Some(active) => (
+                Some(active.retaining),
+                Some(active.gate_protocol),
+                Some(active.replay_rx),
+                active.replay_capacity,
+                active.replay_buffer,
+            ),
+            None => (None, None, None, 0, VecDeque::new()),
+        };
     let owner_retired = inner.owner_termination.clone().into_future();
     tokio::pin!(owner_retired);
     let mut lifecycle_rx = inner.lifecycle_tx.subscribe();
@@ -601,6 +655,37 @@ async fn run_publisher_monitor<Id: MeshIdentity>(
                     break updated;
                 }
             }
+            Some(frame) = next_replay_frame(&mut gate_replay_rx) => {
+                if replay_capacity > 0 {
+                    if replay_buffer.len() >= replay_capacity {
+                        let _evicted = replay_buffer.pop_front();
+                    }
+                    replay_buffer.push_back(frame);
+                }
+            }
+            Some(retained) = next_gate_query(&mut gate_retaining) => {
+                if let Some(rx) = gate_replay_rx.as_mut() {
+                    // Drain any newly buffered frames before answering the replay query.
+                    while let Ok(frame) = rx.try_recv() {
+                        if replay_capacity > 0 {
+                            if replay_buffer.len() >= replay_capacity {
+                                let _evicted = replay_buffer.pop_front();
+                            }
+                            replay_buffer.push_back(frame);
+                        }
+                    }
+                }
+                if let (Some(live_mesh), Some(protocol)) = (mesh.upgrade(), gate_protocol.as_ref()) {
+                    answer_topic_admission_query(
+                        &live_mesh,
+                        &inner.topic,
+                        protocol,
+                        &replay_buffer,
+                        retained,
+                    )
+                    .await;
+                }
+            }
             () = next_publisher_recheck(&mut ticker) => {
                 let Some(mesh) = mesh.upgrade() else {
                     break TopicPublisherLifecycle::Closed;
@@ -621,7 +706,16 @@ async fn run_publisher_monitor<Id: MeshIdentity>(
             }
         }
     };
-    inner.teardown_with(reason).await
+    let mut failure = None;
+    if let Some(active_retaining) = gate_retaining
+        && let Err(cause) = active_retaining.queryable.undeclare().await
+    {
+        MeshCloseError::combine(&mut failure, MeshCloseError::Withdraw(cause));
+    }
+    if let Err(cause) = inner.teardown_with(reason).await {
+        MeshCloseError::combine(&mut failure, cause);
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 impl<Id: MeshIdentity> Mesh<Id> {
@@ -656,13 +750,60 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .authorize_topic(&request)
             .map_err(TopicPublishError::Revoked)?;
 
-        let publisher = self
+        let (gate, replay_tx) = match config.subscriber_gate() {
+            TopicSubscriberGate::Disabled => (None, None),
+            TopicSubscriberGate::Verified { replay_capacity } => {
+                let gate_protocol = topic_admission_protocol(&topic)
+                    .map_err(TopicPublishError::InvalidActorName)?;
+                let gate_key =
+                    topic_admission_key(identity.deployment(), identity.node_aid(), &topic)
+                        .map_err(|_err| {
+                            TopicPublishError::Declaration(Box::new(std::io::Error::other(
+                                "invalid topic admission gate route key",
+                            )))
+                        })?;
+                let retained =
+                    retaining(self.session_ref(), gate_key, RouteCompleteness::Incomplete)
+                        .await
+                        .map_err(|err| match err {
+                            MeshStartupError::Declaration(cause) => {
+                                TopicPublishError::Declaration(cause)
+                            }
+                            other => TopicPublishError::Declaration(Box::new(other)),
+                        })?;
+                if let Err(cause) = self.ensure_discovery_published().await {
+                    drop(retained.queryable.undeclare().await);
+                    return Err(TopicPublishError::Declaration(Box::new(cause)));
+                }
+                let (tx, rx) = mpsc::channel(replay_capacity.clamp(16, 1024));
+                (
+                    Some(PublisherAdmissionGate {
+                        retaining: retained,
+                        gate_protocol,
+                        replay_rx: rx,
+                        replay_capacity,
+                        replay_buffer: VecDeque::with_capacity(replay_capacity.min(256)),
+                    }),
+                    Some(tx),
+                )
+            }
+        };
+
+        let publisher = match self
             .session_ref()
             .native()
             .declare_publisher(String::from(route_key))
             .congestion_control(CongestionControl::Drop)
             .await
-            .map_err(TopicPublishError::Declaration)?;
+        {
+            Ok(publisher) => publisher,
+            Err(cause) => {
+                if let Some(active_gate) = gate {
+                    drop(active_gate.retaining.queryable.undeclare().await);
+                }
+                return Err(TopicPublishError::Declaration(cause));
+            }
+        };
 
         let (lifecycle_tx, _lifecycle_rx) = watch::channel(TopicPublisherLifecycle::Active);
         let inner = Arc::new(TopicPublisherInner {
@@ -681,6 +822,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             Arc::clone(&inner),
             stopped,
             config.authority_recheck_interval(),
+            gate,
         ));
         let registration_id = match self.register_topic_task(&owner_termination, stop, task) {
             Ok(id) => id,
@@ -696,6 +838,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             mesh: Arc::clone(self),
             registration_id: Some(registration_id),
             inner,
+            replay_tx,
             _payload: PhantomData,
         })
     }

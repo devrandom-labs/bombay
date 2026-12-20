@@ -228,6 +228,21 @@ pub trait MeshIdentity: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Per-topic subscriber ACL evaluated with the subscriber's verified
+    /// [`CallerSession`] on subscriber open/recheck and on publisher/router
+    /// topic admission and replay queries (`B6`).
+    ///
+    /// # Errors
+    /// Returns [`AuthorizationDenial`] when `subscriber` is not authorized to
+    /// subscribe to or replay `topic`.
+    fn authorize_topic_subscribe(
+        &self,
+        _subscriber: &CallerSession,
+        _topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        Ok(())
+    }
+
     /// Inbound remote-publisher authorization evaluated after cryptographic
     /// verification of one [`TopicPublicationBinding`] (`TOPIC-02`).
     ///

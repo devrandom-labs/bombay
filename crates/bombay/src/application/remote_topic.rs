@@ -1,6 +1,7 @@
 //! Distributed topic publishers, subscribers,capability services, and outbox
 //! mesh exposure on [`RunningApp`] and [`StartupContext`] (`feature = "remote"`).
 
+use core::time::Duration;
 use std::sync::Arc;
 
 use behavior::{EstablishedRecipient, Protocol};
@@ -13,14 +14,15 @@ use super::registration::{HasActor, StartRegistrations};
 use super::remote::{Meshed, resolve_topic_actor};
 use super::{RunningApp, StartupContext};
 use crate::address::MailAddr;
-use crate::ports::identity::{ActorName, IdentityNameError};
+use crate::ports::identity::{ActorName, IdentityNameError, NodeAid};
 use crate::ports::topic::{
     TopicCheckpointPort, TopicEffectEvent, TopicName, TopicPublisherConfig, TopicSubscriberConfig,
 };
 use crate::remote_adapter::{
     MeshIdentity, MeshStartupError, OutboxExposure, OutboxPeerResolver, OutboxResponder,
-    TopicCapabilityService, TopicPublishError, TopicPublisher, TopicSubscribeError,
-    TopicSubscriber, TopicSubscriberOpenRequest, ZenohOutboxTransport,
+    RemoteCallError, TopicCapabilityService, TopicPublishError, TopicPublisher,
+    TopicSubscribeError, TopicSubscriber, TopicSubscriberOpenRequest, TopicSubscriptionAdmission,
+    ZenohOutboxTransport,
 };
 
 #[allow(
@@ -113,6 +115,27 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
             checkpoints,
         )
         .await
+    }
+
+    /// Query a publisher node's signed topic subscriber admission & replay gate
+    /// (`B6`), evaluated on the publisher boundary via
+    /// [`MeshIdentity::authorize_topic_subscribe`].
+    pub async fn request_topic_subscription_admission(
+        &self,
+        publisher: &NodeAid,
+        topic: &TopicName,
+        after_sequence: Option<u64>,
+        timeout: Duration,
+    ) -> Result<
+        TopicSubscriptionAdmission,
+        RemoteCallError<<<Identity as Meshed>::Id as MeshIdentity>::Error>,
+    >
+    where
+        Identity: Meshed,
+    {
+        Arc::clone(Identity::mesh(&self.mesh))
+            .request_topic_subscription_admission(publisher, topic, after_sequence, timeout)
+            .await
     }
 
     /// Construct a wired Layer 3 [`TopicCapabilityService`] bound to registered

@@ -48,6 +48,7 @@ pub use reminder::{
     MnesisReminders, MnesisRemindersError, ReminderMetadataError, ReminderStreamAddressing,
 };
 pub use replay::{IncompatibleEvent, Quarantine};
+pub use stream_source::MnesisStreamSource;
 
 mod aggregate;
 pub(crate) mod command;
@@ -64,6 +65,7 @@ pub(crate) mod outbox;
 pub(crate) mod reminder;
 mod replay;
 pub(crate) mod snapshots;
+mod stream_source;
 
 pub mod placement;
 
