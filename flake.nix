@@ -305,6 +305,15 @@
               "rust-std"
               "miri"
             ];
+
+        kaniBundle = import ./nix/kani.nix {
+          inherit
+            pkgs
+            fenix
+            system
+            compilerTools
+            ;
+        };
       in
       {
         checks = {
@@ -946,6 +955,22 @@
             echo "bombay fuzz shell — nightly, on-demand only."
             echo "  cd tests/engine-fuzz && cargo fuzz run causal_turns"
             echo "  cd tests/observe-fuzz && cargo fuzz run ops"
+          '';
+        };
+
+        # `nix develop .#kani` — Kani bounded model-checking toolchain, on demand.
+        devShells.kani = pkgs.mkShell {
+          packages = [
+            kaniBundle.kani
+            kaniBundle.kaniToolchain
+          ];
+          shellHook = ''
+            if [[ $- == *i* ]]; then
+              echo "bombay Kani shell — pinned Kani + CBMC + nightly toolchain, on-demand only."
+              echo "  cargo kani --version"
+              echo "  cargo kani -p bombay-domain-placement"
+              echo "  cargo kani -p bombay-domain-auth"
+            fi
           '';
         };
       }
