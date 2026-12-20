@@ -390,6 +390,7 @@ pub(crate) struct StartedKeyedPool<Actor: RegisteredActor, Key> {
 }
 
 impl<Actor: RegisteredActor, Key> StartedKeyedPool<Actor, Key> {
+    #[cfg(feature = "remote")]
     pub(crate) const fn allocations(&self) -> &ApplicationAddresses {
         &self.route.allocations
     }

@@ -162,10 +162,9 @@ pub use crate::local::stream_port::{
     ChannelStreamSource, StreamSubscription, StreamSubscriptionFactory,
 };
 pub(crate) use crate::retirement::Retirement;
-#[cfg(feature = "durable")]
-pub use crate::terminal::RetiredFamily;
 pub use crate::terminal::{
-    ActorNotificationReceipts, RetiredActor, RetirementNotificationError, ShutdownReport,
+    ActorNotificationReceipts, RetiredActor, RetiredFamily, RetirementNotificationError,
+    ShutdownReport,
 };
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use crate::topology::Hosts;

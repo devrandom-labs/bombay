@@ -339,26 +339,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
         })
     }
 
-    /// Ensure this node has a live signed discovery advertisement so peer
-    /// runtime-session lookups succeed even on topic-only nodes (`B6`).
-    pub(crate) async fn ensure_discovery_published(&self) -> Result<(), MeshStartupError> {
-        let guard = self.discovery_update_ref().lock().await;
-        let unpublished = {
-            let slot = self
-                .discovery_ref()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            matches!(&*slot, DiscoveryPublication::Unpublished)
-        };
-        if !unpublished {
-            return Ok(());
-        }
-        let prepared = self
-            .prepare_advertisement(Vec::new(), ForwardingSupport::Disabled)
-            .await?;
-        self.publish_discovery_locked(&guard, prepared).await
-    }
-
     /// Declare this node's discovery pull queryable (or atomically update it in place) and
     /// publish its signed advertisement on the targeted push channel (`DISC-02`, `DISC-07`).
     pub(crate) async fn publish_discovery(

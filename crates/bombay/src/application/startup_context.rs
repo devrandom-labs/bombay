@@ -31,7 +31,10 @@ use super::registration::{
 use super::remote::{
     Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef, actor_operation_policy,
 };
-use super::virtual_actors::{HasVirtualActors, SelectVirtualActors, VirtualActors};
+use super::virtual_actors::{
+    HasVirtualActors, OptionalReceiveTimeout, SelectVirtualActors, VirtualActors,
+    VirtualEntityBehavior,
+};
 use super::{App, Custody, Registrations, StopHandle};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
@@ -193,12 +196,18 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
 
     /// Obtain the cloneable [`VirtualActors<Actor, Key>`] handle of an earlier
     /// registered virtual keyed actor family (`B15`).
+    #[allow(
+        private_bounds,
+        reason = "virtual actor behaviors must be launchable on the application runtime"
+    )]
     #[must_use]
     pub fn virtual_actors<Actor, Key, Index>(&self) -> VirtualActors<Actor, Key>
     where
         Actor: RegisteredActor,
         ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
         Key: Clone + Eq + Hash + Send + Sync + 'static,
+        behavior_actors::StopOnShutdown<OptionalReceiveTimeout<super::actor::BehaviorOf<Actor>>>:
+            VirtualEntityBehavior<ProtocolOf<Actor>>,
         Actors: HasVirtualActors<Actor, Key, Index>,
     {
         let started = <Actors as SelectVirtualActors<Actor, Key, Index>>::started(self.actors);

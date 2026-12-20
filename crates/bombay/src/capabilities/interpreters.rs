@@ -411,6 +411,7 @@ pub(crate) struct CustodyTask<R> {
 }
 
 impl<R> CustodyTask<R> {
+    #[cfg(feature = "durable")]
     pub(crate) const fn new(runnable: R) -> Self {
         Self {
             runnable: Some(runnable),

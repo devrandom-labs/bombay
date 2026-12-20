@@ -1,6 +1,5 @@
 //! Joined retirement evidence of local actors and of one running application.
 
-#[cfg(feature = "durable")]
 use core::any::TypeId;
 use core::fmt;
 use std::any::Any;
@@ -14,7 +13,6 @@ use tokio::task::JoinError;
 
 use crate::ActorExecutionOutcome;
 use crate::address::MailAddr;
-#[cfg(feature = "durable")]
 use crate::entity::{EntityMetrics, EntityShutdown, FamilyRetirement};
 use crate::local::environment::{LocalActivationRejection, LocalResidual};
 use crate::local::execution::LocalRetirementRequest;
@@ -295,8 +293,7 @@ impl RetiredActor {
     }
 }
 
-/// Joined retirement evidence of one aggregate family the application hosted.
-#[cfg(feature = "durable")]
+/// Joined retirement evidence of one entity or aggregate family the application hosted.
 pub struct RetiredFamily {
     family: &'static str,
     definition: TypeId,
@@ -305,7 +302,6 @@ pub struct RetiredFamily {
     evidence: Box<dyn Any + Send>,
 }
 
-#[cfg(feature = "durable")]
 impl RetiredFamily {
     pub(crate) fn new<Key: 'static, Id: Send + 'static>(
         family: &'static str,
@@ -355,18 +351,26 @@ impl RetiredFamily {
         self.retirement
     }
 
-    /// The complete typed shutdown evidence, when `A` is this family's aggregate.
+    /// The complete typed shutdown evidence, when `Key` is this family's key type.
     #[must_use]
-    pub fn evidence<A: Aggregate + 'static>(&self) -> Option<&FamilyRetirement<A::Id>> {
-        if self.definition == TypeId::of::<A>() {
+    pub fn typed_evidence<Key: 'static, Id: Send + 'static>(
+        &self,
+    ) -> Option<&FamilyRetirement<Id>> {
+        if self.definition == TypeId::of::<Key>() {
             self.evidence.downcast_ref()
         } else {
             None
         }
     }
+
+    /// The complete typed shutdown evidence, when `A` is this family's aggregate.
+    #[cfg(feature = "durable")]
+    #[must_use]
+    pub fn evidence<A: Aggregate + 'static>(&self) -> Option<&FamilyRetirement<A::Id>> {
+        self.typed_evidence::<A, A::Id>()
+    }
 }
 
-#[cfg(feature = "durable")]
 impl fmt::Debug for RetiredFamily {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -387,7 +391,6 @@ impl fmt::Debug for RetiredFamily {
 #[derive(Debug, Default)]
 pub struct ShutdownReport {
     actors: Vec<RetiredActor>,
-    #[cfg(feature = "durable")]
     families: Vec<RetiredFamily>,
 }
 
@@ -395,13 +398,11 @@ impl ShutdownReport {
     pub(crate) fn new(actors: Vec<RetiredActor>) -> Self {
         Self {
             actors,
-            #[cfg(feature = "durable")]
             families: Vec::new(),
         }
     }
 
-    /// Attach every hosted aggregate family's joined evidence.
-    #[cfg(feature = "durable")]
+    /// Attach every hosted entity or aggregate family's joined evidence.
     pub(crate) fn with_families(self, families: Vec<RetiredFamily>) -> Self {
         Self { families, ..self }
     }
@@ -423,8 +424,7 @@ impl ShutdownReport {
         &self.actors
     }
 
-    /// Every hosted aggregate family's joined evidence, in registration order.
-    #[cfg(feature = "durable")]
+    /// Every hosted entity or aggregate family's joined evidence, in registration order.
     #[must_use]
     pub fn families(&self) -> &[RetiredFamily] {
         &self.families
@@ -440,7 +440,6 @@ impl ShutdownReport {
             };
             actor.retirement.with_failures(notifications)
         });
-        #[cfg(feature = "durable")]
         let actors = actors.chain(self.families.iter().map(|family| family.retirement));
         actors.fold(
             ActorRetirementReport::new(

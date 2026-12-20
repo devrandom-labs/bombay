@@ -6,8 +6,8 @@ use core::hash::Hash;
 use core::num::NonZeroUsize;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
 
@@ -25,17 +25,19 @@ use crate::topology::AppSpaces;
 
 #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
 use super::EntityShutdown;
+use super::bombay::{BombayEntityRuntime, EntityHost, NativeEntity, bombay_entity_runtime};
 #[cfg(feature = "durable")]
-use super::bombay::HydrationHost;
-use super::bombay::{
-    BombayEntityRuntime, EntityHost, HostIdentity, NativeEntity, bombay_entity_runtime,
-};
+use super::bombay::{HostIdentity, HydrationHost};
+#[cfg(feature = "durable")]
 use super::durable::BarrierPending;
+#[cfg(feature = "durable")]
 use super::runtime::EntityReceptionist;
 use super::{
-    ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRetirementError,
-    EntityRuntime, FamilyRetirement, Passivation, RetirementMode,
+    ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRuntime,
+    FamilyRetirement, Passivation,
 };
+#[cfg(feature = "durable")]
+use super::{EntityRetirementError, RetirementMode};
 
 /// One nominal, asynchronously hydrated native Entity family.
 pub trait EntityDefinition: Send + Sync + 'static {
@@ -406,11 +408,14 @@ type InstalledRuntimeFor<D> = EntityRuntime<
     BehaviorMessage<<D as EntityDefinition>::Behavior>,
     BombayEntityRuntime<D>,
 >;
+#[cfg(feature = "durable")]
 type ReceptionistFor<D> = EntityReceptionist<
     <D as EntityDefinition>::Id,
     BehaviorMessage<<D as EntityDefinition>::Behavior>,
     BombayEntityRuntime<D>,
 >;
+#[cfg(not(feature = "durable"))]
+type ReceptionistFor<D> = InstalledRuntimeFor<D>;
 
 /// Cloneable receptionist for one application-installed native family.
 pub struct Entities<D>
@@ -419,6 +424,7 @@ where
 {
     receptionist: ReceptionistFor<D>,
     definition: Arc<D>,
+    metrics: Arc<EntityMetricState>,
 }
 
 impl<D> Clone for Entities<D>
@@ -429,6 +435,7 @@ where
         Self {
             receptionist: self.receptionist.clone(),
             definition: Arc::clone(&self.definition),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -444,11 +451,26 @@ where
         self.receptionist.shutdown_for_test().await
     }
 
-    fn from_runtime(runtime: &InstalledRuntimeFor<D>, definition: Arc<D>) -> Self {
+    fn from_runtime(
+        runtime: &InstalledRuntimeFor<D>,
+        definition: Arc<D>,
+        metrics: Arc<EntityMetricState>,
+    ) -> Self {
+        #[cfg(feature = "durable")]
+        let receptionist = runtime.receptionist();
+        #[cfg(not(feature = "durable"))]
+        let receptionist = runtime.clone();
         Self {
-            receptionist: runtime.receptionist(),
+            receptionist,
             definition,
+            metrics,
         }
+    }
+
+    /// Number of currently resident (activated and not yet retired) entities in this family.
+    #[must_use]
+    pub(crate) fn active_residents(&self) -> usize {
+        self.metrics.snapshot().residents
     }
 
     /// Bind one domain identity into a stable family-specific reference.
@@ -469,6 +491,7 @@ where
     ///
     /// # Errors
     /// Returns the exact early refusal without affecting another incarnation.
+    #[cfg(feature = "durable")]
     pub(crate) async fn retire_entity(
         &self,
         id: &D::Id,
@@ -488,11 +511,13 @@ where
     ///
     /// # Errors
     /// Returns the exact [`BarrierPending`] stage that has not settled.
+    #[cfg(feature = "durable")]
     pub(crate) async fn barrier(&self, id: &EntityId<D::Id>) -> Result<(), BarrierPending> {
         self.receptionist.barrier(id).await
     }
 
     /// The host identity this family's runtime writes under, if one is configured.
+    #[cfg(feature = "durable")]
     #[must_use]
     pub(crate) fn host_identity(&self) -> Option<&HostIdentity> {
         self.receptionist.port().identity.as_deref()
@@ -547,7 +572,7 @@ where
     D: EntityDefinition,
 {
     runtime: InstalledRuntimeFor<D>,
-    entities: Entities<D>,
+    entities: Arc<Entities<D>>,
     metrics: Arc<EntityMetricState>,
 }
 
@@ -564,6 +589,7 @@ where
     ) -> Self {
         let definition = Arc::new(definition);
         let metrics = Arc::new(EntityMetricState::default());
+        let self_exit_target: Arc<OnceLock<Weak<Entities<D>>>> = Arc::new(OnceLock::new());
         let runtime = bombay_entity_runtime(
             Arc::clone(&definition),
             spaces,
@@ -572,7 +598,8 @@ where
             Arc::clone(&metrics),
             host.executor.clone(),
             host.mailbox_capacity,
-        );
+        )
+        .with_self_exit_target(Arc::clone(&self_exit_target));
         #[cfg(feature = "durable")]
         let runtime = EntityRuntime::new_cyclic(directory, capacity.residents(), |family| {
             runtime
@@ -581,7 +608,12 @@ where
         });
         #[cfg(not(feature = "durable"))]
         let runtime = EntityRuntime::new(directory, runtime);
-        let entities = Entities::from_runtime(&runtime, definition);
+        let entities = Arc::new(Entities::from_runtime(
+            &runtime,
+            definition,
+            Arc::clone(&metrics),
+        ));
+        let _ = self_exit_target.set(Arc::downgrade(&entities));
         Self {
             runtime,
             entities,
@@ -590,7 +622,7 @@ where
     }
 
     pub(crate) fn entities(&self) -> Entities<D> {
-        self.entities.clone()
+        (*self.entities).clone()
     }
 
     /// Shut the family down and join every owned incarnation.

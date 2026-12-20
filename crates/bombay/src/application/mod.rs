@@ -94,14 +94,12 @@ use tokio::task::JoinError;
 use crate::address::{ApplicationAddresses, MailAddr};
 #[cfg(feature = "durable")]
 use crate::durable::{IntoEventStore, StoreOf};
-#[cfg(feature = "durable")]
 use crate::entity::EntityHost;
 use crate::interface::call_target;
 use crate::launch::ReportedJoin;
 use crate::local::endpoint::ActorRef as Endpoint;
 use crate::local::reply::{ApplicationCallResult, Reply};
 use crate::observe::Observation;
-#[cfg(feature = "durable")]
 use crate::terminal::RetiredFamily;
 use crate::terminal::{
     ActorNotificationReceipts, RetiredActor, RetirementNotificationError, ShutdownReport,
@@ -245,13 +243,6 @@ where
     /// Otherwise everything that had already started is shut down and joined
     /// before this returns; its evidence travels in the error.
     pub async fn start(self) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
-        #[cfg_attr(
-            not(feature = "durable"),
-            expect(
-                unused_variables,
-                reason = "only hosted aggregate families run on the executor"
-            )
-        )]
         let executor = Handle::try_current().map_err(StartupError::NoRuntime)?;
         if let Err(refusal) = self.actors.check_entries() {
             return Err(refusal.after_retiring(Retired::empty()));
@@ -259,11 +250,11 @@ where
         let mut mesh = self.identity.open().await?;
         let (stop, _unobserved) = watch::channel(false);
         let mut custody = Custody {
-            #[cfg(feature = "durable")]
             entities: EntityHost {
                 allocations: self.allocations.clone(),
                 executor,
                 mailbox_capacity: self.mailbox_capacity,
+                #[cfg(feature = "durable")]
                 identity: Identity::host_identity(&mesh),
             },
             host: RootHost {
@@ -274,7 +265,6 @@ where
             actors: Vec::new(),
             internal_pre_family: Vec::new(),
             internal_post_family: Vec::new(),
-            #[cfg(feature = "durable")]
             families: Vec::new(),
             #[cfg(feature = "durable")]
             claimed_stream_scopes: Vec::new(),
@@ -340,7 +330,6 @@ impl<Actors, Store, Identity> fmt::Debug for App<Actors, Store, Identity> {
 }
 
 pub(crate) type ShutdownRequest = Arc<dyn Fn() -> Result<(), ShutdownRejection> + Send + Sync>;
-#[cfg(feature = "durable")]
 pub(crate) type FamilyRetiring =
     Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = RetiredFamily> + Send>> + Send + Sync>;
 type ActorJoin =
@@ -369,8 +358,7 @@ pub(crate) struct RunningActor {
 /// it registered.
 pub(crate) struct Custody {
     host: RootHost,
-    /// What every hosted aggregate family runs on.
-    #[cfg(feature = "durable")]
+    /// What every hosted entity or aggregate family runs on.
     entities: EntityHost,
     /// Every started root in start order; retirement walks it backwards.
     actors: Vec<RunningActor>,
@@ -378,8 +366,7 @@ pub(crate) struct Custody {
     internal_pre_family: Vec<RunningActor>,
     /// Supervised runtime custodians that retire after aggregate families.
     internal_post_family: Vec<RunningActor>,
-    /// Every hosted aggregate family in start order; retires after every actor.
-    #[cfg(feature = "durable")]
+    /// Every hosted entity or aggregate family in start order; retires after every actor.
     families: Vec<FamilyRetiring>,
     /// Claimed aggregate stream scopes across eager and `actor_with` registrations.
     #[cfg(feature = "durable")]
@@ -399,7 +386,6 @@ impl Custody {
         &self.host
     }
 
-    #[cfg(feature = "durable")]
     pub(crate) const fn entities(&self) -> &EntityHost {
         &self.entities
     }
@@ -445,8 +431,7 @@ impl Custody {
         );
     }
 
-    /// Own one hosted aggregate family's retirement.
-    #[cfg(feature = "durable")]
+    /// Own one hosted entity or aggregate family's retirement.
     pub(crate) fn retire_family(&mut self, retire: FamilyRetiring) {
         self.families.push(retire);
     }
@@ -485,7 +470,6 @@ impl Custody {
         }
         let report = ShutdownReport::new(rows);
         // Families retire after every actor that could still address them.
-        #[cfg(feature = "durable")]
         let report = {
             let mut families = Vec::with_capacity(self.families.len());
             for retire in self.families.into_iter().rev() {

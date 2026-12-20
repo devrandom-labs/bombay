@@ -1,8 +1,9 @@
 //! Native binding from Entity lifecycle effects to Bombay incarnations.
 
 use core::future::Future;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 #[cfg(feature = "durable")]
 use crate::observe::{Observation, Publisher, pair};
@@ -12,8 +13,6 @@ use behavior::{
 };
 use behavior_actors::ShutdownRequested;
 use communication::Config;
-#[cfg(feature = "durable")]
-use std::sync::Weak;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -32,7 +31,9 @@ use crate::topology::{AppSpaces, Hosts};
 
 #[cfg(feature = "durable")]
 use super::HydrationTiming;
-use super::family::{EntityCapacity, EntityDefinition, EntityMetricState, EntityRetirementFailure};
+use super::family::{
+    Entities, EntityCapacity, EntityDefinition, EntityMetricState, EntityRetirementFailure,
+};
 #[cfg(feature = "durable")]
 use super::runtime::{DurableFamilyControl, WorkRequest};
 use super::{
@@ -250,6 +251,7 @@ where
 {
     actor: NativeEntityActor<D::Behavior>,
     resident: OwnedSemaphorePermit,
+    retiring: Arc<AtomicBool>,
 }
 
 pub(crate) struct BombayEntityRuntime<D>
@@ -264,6 +266,7 @@ where
     metrics: Arc<EntityMetricState>,
     executor: Handle,
     mailbox_capacity: MailboxCapacity,
+    self_exit_target: Option<Arc<OnceLock<Weak<Entities<D>>>>>,
     #[cfg(feature = "durable")]
     pub(super) identity: Option<Arc<HostIdentity>>,
     #[cfg(feature = "durable")]
@@ -284,6 +287,7 @@ where
             metrics: Arc::clone(&self.metrics),
             executor: self.executor.clone(),
             mailbox_capacity: self.mailbox_capacity,
+            self_exit_target: self.self_exit_target.clone(),
             #[cfg(feature = "durable")]
             identity: self.identity.clone(),
             #[cfg(feature = "durable")]
@@ -313,6 +317,7 @@ where
         metrics,
         executor,
         mailbox_capacity,
+        self_exit_target: None,
         #[cfg(feature = "durable")]
         identity: None,
         #[cfg(feature = "durable")]
@@ -324,6 +329,13 @@ impl<D> BombayEntityRuntime<D>
 where
     D: EntityDefinition,
 {
+    pub(super) fn with_self_exit_target(
+        mut self,
+        target: Arc<OnceLock<Weak<Entities<D>>>>,
+    ) -> Self {
+        self.self_exit_target = Some(target);
+        self
+    }
     #[cfg(feature = "durable")]
     pub(super) fn with_identity(mut self, identity: Option<Arc<HostIdentity>>) -> Self {
         self.identity = identity;
@@ -417,6 +429,7 @@ where
         };
         #[cfg(not(feature = "durable"))]
         let hydration = Some(self.hydrate_permit().await);
+        let watch_id = entity_id.clone();
         let behavior = self.definition.hydrate(entity_id).await.map_err(|error| {
             if hydration.is_some() {
                 self.metrics.hydration_failed();
@@ -451,9 +464,27 @@ where
         })?;
         actor.acknowledge_binding();
         self.metrics.activation_succeeded();
+        let retiring = Arc::new(AtomicBool::new(false));
+        if let Some(target_cell) = &self.self_exit_target {
+            let target_cell = Arc::clone(target_cell);
+            let termination = actor.actor.termination_observation();
+            let retiring_flag = Arc::clone(&retiring);
+            self.executor.spawn(async move {
+                let _ended = termination.await;
+                if !retiring_flag.load(Ordering::Acquire)
+                    && let Some(entities) = target_cell.get().and_then(Weak::upgrade)
+                {
+                    let _ = entities.passivate(watch_id.get());
+                }
+            });
+        }
         Ok(Activated {
             endpoint: actor.actor.clone(),
-            lease: NativeEntityLease { actor, resident },
+            lease: NativeEntityLease {
+                actor,
+                resident,
+                retiring,
+            },
         })
     }
 
@@ -494,6 +525,7 @@ where
         lease: Self::Lease,
         retirement: RetirementMode,
     ) -> Result<(), Self::RetirementFailure> {
+        lease.retiring.store(true, Ordering::Release);
         // Preserve the existing forced notification before shutdown/join. The
         // original lease and identity remain owned outside this user call.
         let forced = match retirement {

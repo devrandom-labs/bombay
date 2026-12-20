@@ -219,6 +219,34 @@ async fn send_signed_denial<Id: MeshIdentity>(
 }
 
 impl<Id: MeshIdentity> Mesh<Id> {
+    /// Ensure this node has a live signed discovery advertisement so peer
+    /// runtime-session lookups succeed even on topic-only nodes (`B6`).
+    pub(super) async fn ensure_discovery_published(
+        &self,
+    ) -> Result<(), super::super::mesh::MeshStartupError> {
+        let guard = self.discovery_update_ref().lock().await;
+        let unpublished = {
+            let slot = self
+                .discovery_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            matches!(
+                &*slot,
+                super::super::peer_discovery::DiscoveryPublication::Unpublished
+            )
+        };
+        if !unpublished {
+            return Ok(());
+        }
+        let prepared = self
+            .prepare_advertisement(
+                Vec::new(),
+                crate::ports::identity::ForwardingSupport::Disabled,
+            )
+            .await?;
+        self.publish_discovery_locked(&guard, prepared).await
+    }
+
     /// Resolve a peer node's live [`RuntimeSessionId`] via its signed discovery
     /// advertisement without requiring an application protocol entry.
     async fn resolve_peer_runtime_for_topic_gate(
