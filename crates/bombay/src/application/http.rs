@@ -49,7 +49,12 @@ impl LocalHttp for () {}
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Actors: Registrations, Store: 'static, Identity: AppIdentity> App<Actors, Store, Identity> {
+impl<Actors, Store, Identity> App<Actors, Store, Identity>
+where
+    Actors: Registrations<Identity>,
+    Store: 'static,
+    Identity: AppIdentity,
+{
     /// Bind `address`, start the application, and serve the router built from
     /// the running application.
     ///

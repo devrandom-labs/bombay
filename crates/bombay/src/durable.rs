@@ -28,6 +28,7 @@ use crate::ports::reminder::{OwnedReminderToken, ReminderDispatch, ReminderDraft
 pub use aggregate::{EntityError, EntityRef, Handled, OutboxDelivery, Recorded, Uncertainty};
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{PrepareError, ReceiptMismatch};
+pub use entities::Entities;
 pub use event_store::{
     ConfiguredStore, FromBackend, FromConfig, FromStore, IntoEventStore, StoreConfig, StoreOf,
 };
@@ -46,6 +47,7 @@ pub use replay::{IncompatibleEvent, Quarantine};
 
 mod aggregate;
 pub(crate) mod command;
+mod entities;
 mod event_store;
 pub(crate) mod ledger;
 mod migration;

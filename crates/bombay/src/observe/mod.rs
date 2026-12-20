@@ -20,6 +20,12 @@ use std::time::Duration;
 #[cfg(not(loom))]
 use std::time::Instant;
 
+#[cfg(test)]
+use retained::{INLINE_CAP, RetainedKeyHasher, SLOT_POOL_CAP, SlotEntry, SmallMap};
+#[allow(
+    unused_imports,
+    reason = "keyed ObservationSpace and Subject are tested standalone in observe-tests"
+)]
 pub use retained::{ObservationSpace, Subject, SubjectExists, UnknownSubject};
 
 #[cfg(loom)]

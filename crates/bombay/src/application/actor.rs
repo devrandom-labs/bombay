@@ -274,6 +274,10 @@ impl<A: RegisteredActor> LocalClient<A> {
             Target::Pool(_) | Target::Keyed(_) => None,
         }
     }
+
+    pub(crate) const fn allocations(&self) -> &ApplicationAddresses {
+        &self.allocations
+    }
 }
 
 impl<A> LocalClient<A>

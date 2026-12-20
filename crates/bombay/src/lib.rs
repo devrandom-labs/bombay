@@ -29,11 +29,13 @@ pub use ::behavior_actors::{
 pub mod actors;
 pub use crate::application::{
     ActorInterface, ActorRef, ActorRegistration, Answer, App, ApplicationClient, ApplicationSender,
-    BehaviorOf, CallReply, ClientTargetError, ExternalActor, ExternalActorError, ExternalTarget,
-    HasActor, HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError,
-    LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor,
-    MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration, Registrations, RunningApp,
-    ShutdownError, StartupError, StopHandle, Supervised,
+    BehaviorOf, CallReply, ClientTargetError, DeferredRegistration, DynamicStopError,
+    DynamicSupervisorEntry, DynamicSupervisorError, DynamicSupervisorKey, DynamicSupervisorPolicy,
+    DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget, HasActor,
+    HasDynamicSupervisor, HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
+    LaunchError, LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf,
+    MethodActor, MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration, Registrations,
+    RunningApp, ShutdownError, StartedChild, StartupContext, StartupError, StopHandle, Supervised,
 };
 #[cfg(feature = "durable")]
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
@@ -168,15 +170,17 @@ pub mod prelude {
         Step,
     };
     #[cfg(feature = "durable")]
-    pub use crate::durable::{Decision, EntityRef, Hosted, StoreConfig};
+    pub use crate::durable::{Decision, Entities, EntityRef, Hosted, StoreConfig};
     #[cfg(feature = "remote")]
     pub use crate::remote::{MeshIdentity, RemoteActor, RemoteCallError, RemoteRef};
     pub use crate::{
         ActorEndpoint, ActorInterface, ActorRef, App, ApplicationCallRefusal, ApplicationClient,
-        ApplicationSender, CallError, CallReply, ClientTargetError, Completion, ExternalActor,
-        ExternalActorError, ExternalTarget, HasActor, HasKeyedPool, KeyedPoolRef, LocalCallError,
-        MailAddr, MethodCalls, RegisteredActor, Registrations, Reply, ReplyToCaller, RunningApp,
-        SettlementFailure, ShutdownError, ShutdownReport, StartupError,
+        ApplicationSender, CallError, CallReply, ClientTargetError, Completion,
+        DynamicSupervisorPolicy, DynamicSupervisorRef, EndpointRef, ExternalActor,
+        ExternalActorError, ExternalTarget, HasActor, HasDynamicSupervisor, HasKeyedPool,
+        KeyedPoolRef, LocalCallError, MailAddr, MethodCalls, RegisteredActor, Registrations, Reply,
+        ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport, StartedChild,
+        StartupContext, StartupError, StopHandle,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

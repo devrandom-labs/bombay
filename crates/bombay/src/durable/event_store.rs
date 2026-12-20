@@ -146,6 +146,16 @@ pub struct ConfiguredStore<Backend, Codec = JsonCodec, Authority = Infallible> {
     pub(crate) capacity: EntityCapacity,
 }
 
+impl<Backend, Codec, Authority> Clone for ConfiguredStore<Backend, Codec, Authority> {
+    fn clone(&self) -> Self {
+        Self {
+            family: Arc::clone(&self.family),
+            directory: self.directory,
+            capacity: self.capacity,
+        }
+    }
+}
+
 impl<Backend, Codec, Authority> fmt::Debug for ConfiguredStore<Backend, Codec, Authority> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

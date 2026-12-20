@@ -39,8 +39,8 @@ use super::actor::{
 };
 use super::pool::{PoolJob, PoolWorker, RestartPoolWorker};
 use super::registration::{
-    Registration, Registrations, StartEntry, StartRegistrations, StartedRoot, StartupRefusal,
-    start_root,
+    Registration, RegistrationSlot, Registrations, StartEntry, StartRegistrations, StartedRoot,
+    StartupRefusal, start_root,
 };
 use super::root::{LaunchOn, Outermost, ShutdownLane};
 use super::supervision::Supervised;
@@ -664,11 +664,11 @@ where
     fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key>;
 }
 
-impl<Actor, Key, Older> SelectKeyedPool<Actor, Key, Here> for (KeyedPooled<Actor, Key>, Older)
+impl<Actor, Key, Slot, Older> SelectKeyedPool<Actor, Key, Here> for (Slot, Older)
 where
     Actor: MethodCalls + RegisteredActor,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    KeyedPooled<Actor, Key>: StartEntry<Started = StartedKeyedPool<Actor, Key>>,
+    Slot: RegistrationSlot<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
     Older: StartRegistrations,
 {
     fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key> {
@@ -676,12 +676,11 @@ where
     }
 }
 
-impl<Actor, Key, Index, Newest, Older> SelectKeyedPool<Actor, Key, Inside<Index>>
-    for (Newest, Older)
+impl<Actor, Key, Index, Slot, Older> SelectKeyedPool<Actor, Key, Inside<Index>> for (Slot, Older)
 where
     Actor: MethodCalls + RegisteredActor,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    Newest: StartEntry,
+    Slot: RegistrationSlot,
     Older: SelectKeyedPool<Actor, Key, Index>,
 {
     fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key> {
@@ -706,6 +705,13 @@ impl<Actor: RegisteredActor, Key> KeyedPoolRef<Actor, Key> {
             allocations,
             actor: PhantomData,
         }
+    }
+
+    pub(crate) fn from_started(
+        started: &StartedKeyedPool<Actor, Key>,
+        allocations: ApplicationAddresses,
+    ) -> Self {
+        Self::new(started.route.clone(), allocations)
     }
 }
 
@@ -752,7 +758,7 @@ where
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
+impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
     /// The typed handle of a registered keyed worker pool.
     ///
     /// Name the actor and key type in the binding and the compiler infers the

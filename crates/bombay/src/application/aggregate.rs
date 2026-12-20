@@ -13,16 +13,19 @@ use mnesis_store::inbox::PolicyInbox;
 
 #[cfg(feature = "durable")]
 use super::registration::RegisteredStreamScope;
-use super::registration::{Registration, StartEntry, StartRegistrations, StartupRefusal};
-use super::{AppIdentity, Custody, Registrations, RunningApp};
+use super::registration::{
+    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal,
+};
+use super::{AppIdentity, Custody, RunningApp};
 use crate::domain::auth::ProtocolName;
 use crate::durable::mnesis_port::{IdOf, Mnesis};
 use crate::durable::placement::Assignments;
 use crate::durable::{
-    ConfiguredStore, EntityRef, EventCodec, Hosted, MnesisOutbox, MnesisReminders, Namespace,
+    ConfiguredStore, Entities as HostedEntities, EntityRef, EventCodec, Hosted, MnesisOutbox,
+    MnesisReminders, Namespace,
 };
 use crate::entity::durable::DurableEntity;
-use crate::entity::{DirectoryConfig, Entities, EntityCapacity, EntityId, InstalledEntityFamily};
+use crate::entity::{DirectoryConfig, Entities, EntityCapacity, InstalledEntityFamily};
 use crate::terminal::RetiredFamily;
 
 /// [`Registration`] kind of an `#[mnesis::aggregate]` on an application
@@ -147,8 +150,8 @@ where
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
 {
-    entities: Entities<Family<Backend, A, Codec, Authority>>,
-    port: Mnesis<Backend, A, Codec, Authority>,
+    pub(crate) entities: Entities<Family<Backend, A, Codec, Authority>>,
+    pub(crate) port: Mnesis<Backend, A, Codec, Authority>,
 }
 
 impl<A, Backend, Codec, Authority> StartEntry for HostedAggregate<A, Backend, Codec, Authority>
@@ -246,13 +249,14 @@ where
     fn family(running: &Self::Running) -> &AggregateFamily<A, Backend, Codec, Authority>;
 }
 
-impl<A, Backend, Codec, Authority, Older> SelectAggregate<A, Backend, Codec, Authority, Here>
-    for (HostedAggregate<A, Backend, Codec, Authority>, Older)
+impl<A, Backend, Codec, Authority, Slot, Older> SelectAggregate<A, Backend, Codec, Authority, Here>
+    for (Slot, Older)
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Slot: RegistrationSlot<Key = A, Started = AggregateFamily<A, Backend, Codec, Authority>>,
     Older: StartRegistrations,
 {
     fn family(running: &Self::Running) -> &AggregateFamily<A, Backend, Codec, Authority> {
@@ -260,14 +264,14 @@ where
     }
 }
 
-impl<A, Backend, Codec, Authority, Index, Newest, Older>
-    SelectAggregate<A, Backend, Codec, Authority, Inside<Index>> for (Newest, Older)
+impl<A, Backend, Codec, Authority, Index, Slot, Older>
+    SelectAggregate<A, Backend, Codec, Authority, Inside<Index>> for (Slot, Older)
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
-    Newest: StartEntry,
+    Slot: RegistrationSlot,
     Older: SelectAggregate<A, Backend, Codec, Authority, Index>,
 {
     fn family(running: &Self::Running) -> &AggregateFamily<A, Backend, Codec, Authority> {
@@ -282,9 +286,29 @@ where
 impl<Actors, Backend, Codec, Authority, Identity>
     RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>, Identity>
 where
-    Actors: Registrations,
+    Actors: StartRegistrations,
     Identity: AppIdentity,
 {
+    /// Obtain the cloneable [`Entities`](crate::durable::Entities) family handle
+    /// for registered aggregate `A` (`B1`).
+    #[must_use]
+    pub fn entities<A, Index>(&self) -> HostedEntities<A, Backend, Codec, Authority>
+    where
+        A: Hosted,
+        Backend: PolicyInbox + 'static,
+        Codec: EventCodec<A>,
+        Authority: Assignments<IdOf<A>>,
+        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+    {
+        let family =
+            <Actors as SelectAggregate<A, Backend, Codec, Authority, Index>>::family(&self.actors);
+        HostedEntities::new(
+            family.entities.clone(),
+            family.port.clone(),
+            self.custody.host().allocations.clone(),
+        )
+    }
+
     /// The Entity of registered aggregate `A` with this ID.
     ///
     /// Name the aggregate and the compiler infers the rest:
@@ -299,14 +323,7 @@ where
         Authority: Assignments<IdOf<A>>,
         Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
     {
-        let family =
-            <Actors as SelectAggregate<A, Backend, Codec, Authority, Index>>::family(&self.actors);
-        EntityRef::new(
-            family.entities.clone(),
-            family.port.clone(),
-            EntityId::new(id.into()),
-            self.custody.host().allocations.clone(),
-        )
+        self.entities::<A, Index>().get(id)
     }
 
     /// Obtain a [`MnesisOutbox`] bound to aggregate `A`'s exact store and stream addressing.

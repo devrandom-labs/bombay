@@ -16,7 +16,7 @@ use super::{Arc, Observation, RwLock, Slot, read_lock, write_lock};
 /// application rather than an adversary. The optimized contention matrix
 /// rejects a general-purpose replacement that regresses high-thread throughput.
 #[derive(Default)]
-struct RetainedKeyHasher {
+pub(super) struct RetainedKeyHasher {
     hash: u64,
 }
 
@@ -56,27 +56,27 @@ impl Hasher for RetainedKeyHasher {
 
 type BuildRetainedKeyHasher = BuildHasherDefault<RetainedKeyHasher>;
 
-struct SlotEntry<O> {
-    generation: usize,
-    slot: Arc<Slot<O>>,
+pub(super) struct SlotEntry<O> {
+    pub(super) generation: usize,
+    pub(super) slot: Arc<Slot<O>>,
 }
 
-struct InlineSlot<K, O> {
-    key: K,
-    entry: SlotEntry<O>,
+pub(super) struct InlineSlot<K, O> {
+    pub(super) key: K,
+    pub(super) entry: SlotEntry<O>,
 }
 
 /// Upper bound on recycled slots retained per space.
-const SLOT_POOL_CAP: usize = 128;
+pub(super) const SLOT_POOL_CAP: usize = 128;
 
 /// Number of inline key entries before promoting to a hash map.
-const INLINE_CAP: usize = 4;
+pub(super) const INLINE_CAP: usize = 4;
 
 /// Key-table storage: an inline vector of slots for the common transient case
 /// (few live generations at once), promoting to a hash map at [`INLINE_CAP`]
 /// entries so retention-scale workloads stay O(1). The inline path avoids
 /// hashing and probing entirely.
-enum SmallMap<K, O> {
+pub(super) enum SmallMap<K, O> {
     Inline(Vec<InlineSlot<K, O>>),
     Hash(HashMap<K, SlotEntry<O>, BuildRetainedKeyHasher>),
 }
@@ -88,7 +88,7 @@ impl<K, O> Default for SmallMap<K, O> {
 }
 
 impl<K: Eq + Hash, O> SmallMap<K, O> {
-    fn get(&self, key: &K) -> Option<&SlotEntry<O>> {
+    pub(super) fn get(&self, key: &K) -> Option<&SlotEntry<O>> {
         match self {
             Self::Inline(entries) => entries
                 .iter()
@@ -99,7 +99,7 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
     }
 
     /// Whether `key` has no entry.
-    fn is_vacant(&self, key: &K) -> bool {
+    pub(super) fn is_vacant(&self, key: &K) -> bool {
         match self {
             Self::Inline(entries) => !entries.iter().any(|slot| &slot.key == key),
             Self::Hash(map) => !map.contains_key(key),
@@ -107,7 +107,7 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
     }
 
     /// Insert at `key`; the caller guarantees the key is vacant.
-    fn insert_vacant(&mut self, key: K, entry: SlotEntry<O>) {
+    pub(super) fn insert_vacant(&mut self, key: K, entry: SlotEntry<O>) {
         match self {
             Self::Inline(entries) => {
                 if entries.len() >= INLINE_CAP {
@@ -135,7 +135,7 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
     }
 
     /// Remove the entry at `key` iff it is exactly `generation`.
-    fn remove_if(&mut self, key: &K, generation: usize) -> bool {
+    pub(super) fn remove_if(&mut self, key: &K, generation: usize) -> bool {
         match self {
             Self::Inline(entries) => {
                 if let Some(index) = entries.iter().position(|slot| &slot.key == key)
@@ -163,21 +163,21 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
 
 /// The key table plus the recycled-slot pool, guarded by one mutex so the
 /// pool needs no lock of its own (a single `&mut` through the guard).
-struct RetainedSubjects<K, O> {
-    map: SmallMap<K, O>,
+pub(super) struct RetainedSubjects<K, O> {
+    pub(super) map: SmallMap<K, O>,
     // Recycled slots without live observers, with bounded pool retention.
     // A retiring subject's Arc can remain until its fields finish dropping;
     // it no longer has publication or observation authority.
-    pool: Vec<Arc<Slot<O>>>,
+    pub(super) pool: Vec<Arc<Slot<O>>>,
 }
 
-struct Inner<K, O> {
+pub(super) struct Inner<K, O> {
     // Monotonic generation source. `fetch_add` is a read-modify-write, so
     // every call observes a distinct value regardless of ordering; the value
     // is only compared under the `entries` mutex, whose acquire/release
     // orders the entry's publication. Relaxed is therefore sufficient.
-    next_generation: AtomicUsize,
-    entries: RwLock<RetainedSubjects<K, O>>,
+    pub(super) next_generation: AtomicUsize,
+    pub(super) entries: RwLock<RetainedSubjects<K, O>>,
 }
 
 /// Shared completion namespace.
@@ -188,7 +188,7 @@ struct Inner<K, O> {
 /// rather than a randomized DoS-resistant hasher; pass only trusted runtime-owned identifiers,
 /// never raw adversary-controlled wire inputs.
 pub struct ObservationSpace<K, O> {
-    inner: Arc<Inner<K, O>>,
+    pub(super) inner: Arc<Inner<K, O>>,
 }
 
 impl<K, O> Clone for ObservationSpace<K, O> {
@@ -298,10 +298,10 @@ pub struct Subject<K, O>
 where
     K: Eq + Hash,
 {
-    inner: Arc<Inner<K, O>>,
-    key: K,
-    generation: usize,
-    slot: Arc<Slot<O>>,
+    pub(super) inner: Arc<Inner<K, O>>,
+    pub(super) key: K,
+    pub(super) generation: usize,
+    pub(super) slot: Arc<Slot<O>>,
 }
 
 impl<K, O> Subject<K, O>

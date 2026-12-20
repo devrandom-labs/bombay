@@ -11,6 +11,7 @@ use behavior::{AllocationRejection, Here, Inside};
 use tokio::runtime::TryCurrentError;
 
 use super::actor::{LocalClient, RegisteredActor};
+use super::identity::AppIdentity;
 use super::root::{InterpretedHost, LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::{Custody, JoinAfter, Retired, RunningActor, actor_name};
 use crate::address::MailAddr;
@@ -74,9 +75,9 @@ impl<R: StartRegistration, Store, Identity> Registration<Store, Identity, ActorR
     private_bounds,
     reason = "only the runtime starts registrations; applications build the list through `App::actor`"
 )]
-pub trait Registrations: StartRegistrations {}
+pub trait Registrations<Identity: AppIdentity = ()>: StartFor<Identity> {}
 
-impl<R: StartRegistrations> Registrations for R {}
+impl<Identity: AppIdentity, R: StartFor<Identity>> Registrations<Identity> for R {}
 
 /// One registered actor's started client and termination observation.
 pub(crate) struct Started<A: RegisteredActor> {
@@ -172,6 +173,58 @@ impl<R: StartRegistration> StartEntry for R {
     }
 }
 
+/// Static metadata and started output of one registration slot (direct or `actor_with`).
+pub(crate) trait RegistrationSlot: Send + 'static {
+    /// The type this entry is looked up and deduplicated by.
+    type Key: 'static;
+    /// What the started entry keeps for lookups.
+    type Started: Send + Sync + 'static;
+
+    /// The protocol this entry's actor is exposed under on the mesh, if any.
+    #[cfg(feature = "remote")]
+    fn exposed_protocol() -> Option<&'static str> {
+        None
+    }
+
+    /// The wire schema version advertised for this exposed protocol.
+    #[cfg(feature = "remote")]
+    fn exposed_schema_version() -> NonZeroU64 {
+        NonZeroU64::MIN
+    }
+
+    /// Declare this entry's mesh route, when it is exposed.
+    #[cfg(feature = "remote")]
+    fn expose<Id: MeshIdentity>(
+        _started: &Self::Started,
+        _mesh: &Arc<Mesh<Id>>,
+    ) -> impl Future<Output = Result<Option<Exposure>, MeshStartupError>> + Send {
+        ready(Ok(None))
+    }
+}
+
+impl<R: StartEntry> RegistrationSlot for R {
+    type Key = R::Key;
+    type Started = R::Started;
+
+    #[cfg(feature = "remote")]
+    fn exposed_protocol() -> Option<&'static str> {
+        R::exposed_protocol()
+    }
+
+    #[cfg(feature = "remote")]
+    fn exposed_schema_version() -> NonZeroU64 {
+        R::exposed_schema_version()
+    }
+
+    #[cfg(feature = "remote")]
+    fn expose<Id: MeshIdentity>(
+        started: &Self::Started,
+        mesh: &Arc<Mesh<Id>>,
+    ) -> impl Future<Output = Result<Option<Exposure>, MeshStartupError>> + Send {
+        R::expose(started, mesh)
+    }
+}
+
 pub(crate) trait StartRegistrations: Send + 'static {
     /// The started clients, in the same newest-first order.
     type Running: Send + Sync + 'static;
@@ -179,23 +232,14 @@ pub(crate) trait StartRegistrations: Send + 'static {
     /// Whether any of these registrations is looked up by `actor`.
     fn contains(actor: TypeId) -> bool;
 
-    /// The first aggregate among these registrations that already holds `scope`.
-    #[cfg(feature = "durable")]
-    fn conflicting_stream_scope(&self, scope: &StreamScope) -> Option<&'static str>;
-
     /// The first actor among these registrations already exposed as `protocol`.
     #[cfg(feature = "remote")]
     fn exposing(protocol: &str) -> Option<&'static str>;
 
-    /// Refuse the first registration, oldest first, that repeats an actor
-    /// type or cannot start, before anything starts.
-    fn check(&self) -> Result<(), StartupRefusal>;
-
-    /// Start every registration oldest first.
-    fn start(
-        self,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<Self::Running, StartupRefusal>> + Send + '_;
+    /// Static duplicate-actor and duplicate-protocol check for the newest slot.
+    fn check_slot_static() -> Result<(), StartupRefusal> {
+        Ok(())
+    }
 
     /// Collect every exposed registration's protocol and schema version, oldest first.
     #[cfg(feature = "remote")]
@@ -210,6 +254,24 @@ pub(crate) trait StartRegistrations: Send + 'static {
     ) -> impl Future<Output = Result<(), MeshStartupError>> + Send + 'a;
 }
 
+pub(crate) trait StartFor<Identity: AppIdentity>: StartRegistrations {
+    /// Refuse the first eager registration, oldest first, that repeats an actor
+    /// type, shares an eager stream scope, or cannot start, before anything starts.
+    fn check_entries(&self) -> Result<(), StartupRefusal>;
+
+    #[cfg(feature = "durable")]
+    fn conflicting_eager_stream_scope(&self, _scope: &StreamScope) -> Option<&'static str> {
+        None
+    }
+
+    /// Start every registration oldest first with access to the opened identity.
+    fn start_with_identity<'a>(
+        self,
+        custody: &'a mut Custody,
+        mesh: &'a Identity::Running,
+    ) -> impl Future<Output = Result<Self::Running, StartupRefusal>> + Send + 'a;
+}
+
 impl StartRegistrations for () {
     type Running = ();
 
@@ -217,25 +279,9 @@ impl StartRegistrations for () {
         false
     }
 
-    #[cfg(feature = "durable")]
-    fn conflicting_stream_scope(&self, _scope: &StreamScope) -> Option<&'static str> {
-        None
-    }
-
     #[cfg(feature = "remote")]
     fn exposing(_protocol: &str) -> Option<&'static str> {
         None
-    }
-
-    fn check(&self) -> Result<(), StartupRefusal> {
-        Ok(())
-    }
-
-    fn start(
-        self,
-        _custody: &mut Custody,
-    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + '_ {
-        ready(Ok(()))
     }
 
     #[cfg(feature = "remote")]
@@ -253,78 +299,63 @@ impl StartRegistrations for () {
     }
 }
 
-impl<R, Older> StartRegistrations for (R, Older)
-where
-    R: StartEntry,
-    Older: StartRegistrations,
-{
-    type Running = (R::Started, Older::Running);
-
-    fn contains(actor: TypeId) -> bool {
-        actor == TypeId::of::<R::Key>() || Older::contains(actor)
+impl<Identity: AppIdentity> StartFor<Identity> for () {
+    fn check_entries(&self) -> Result<(), StartupRefusal> {
+        Ok(())
     }
 
-    #[cfg(feature = "durable")]
-    fn conflicting_stream_scope(&self, scope: &StreamScope) -> Option<&'static str> {
-        let (newest, older) = self;
-        older.conflicting_stream_scope(scope).or_else(|| {
-            newest
-                .stream_scope()
-                .filter(|claimed| &claimed.scope == scope)
-                .map(|claimed| claimed.aggregate)
-        })
+    fn start_with_identity<'a>(
+        self,
+        _custody: &'a mut Custody,
+        _mesh: &'a Identity::Running,
+    ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + 'a {
+        ready(Ok(()))
+    }
+}
+
+impl<Slot, Older> StartRegistrations for (Slot, Older)
+where
+    Slot: RegistrationSlot,
+    Older: StartRegistrations,
+{
+    type Running = (Slot::Started, Older::Running);
+
+    fn contains(actor: TypeId) -> bool {
+        actor == TypeId::of::<Slot::Key>() || Older::contains(actor)
     }
 
     #[cfg(feature = "remote")]
     fn exposing(protocol: &str) -> Option<&'static str> {
         Older::exposing(protocol).or_else(|| {
-            R::exposed_protocol()
+            Slot::exposed_protocol()
                 .filter(|exposed| *exposed == protocol)
-                .map(|_exposed| actor_name::<R::Key>())
+                .map(|_exposed| actor_name::<Slot::Key>())
         })
     }
 
-    fn check(&self) -> Result<(), StartupRefusal> {
-        let (newest, older) = self;
-        older.check()?;
-        if Older::contains(TypeId::of::<R::Key>()) {
+    fn check_slot_static() -> Result<(), StartupRefusal> {
+        if Older::contains(TypeId::of::<Slot::Key>()) {
             return Err(StartupRefusal::Duplicate {
-                actor: actor_name::<R::Key>(),
-            });
-        }
-        #[cfg(feature = "durable")]
-        if let Some(claimed) = newest.stream_scope()
-            && let Some(first) = older.conflicting_stream_scope(&claimed.scope)
-        {
-            return Err(StartupRefusal::SharedStreamSpace {
-                first,
-                second: claimed.aggregate,
+                actor: actor_name::<Slot::Key>(),
             });
         }
         #[cfg(feature = "remote")]
-        if let Some(protocol) = R::exposed_protocol()
+        if let Some(protocol) = Slot::exposed_protocol()
             && let Some(first) = Older::exposing(protocol)
         {
             return Err(StartupRefusal::DuplicateProtocol {
                 protocol,
                 first,
-                second: actor_name::<R::Key>(),
+                second: actor_name::<Slot::Key>(),
             });
         }
-        newest.check()
-    }
-
-    async fn start(self, custody: &mut Custody) -> Result<Self::Running, StartupRefusal> {
-        let (newest, older) = self;
-        let older = older.start(custody).await?;
-        let newest = newest.start(custody).await?;
-        Ok((newest, older))
+        Ok(())
     }
 
     #[cfg(feature = "remote")]
     fn advertised_protocols(out: &mut Vec<AdvertisedProtocol>) -> Result<(), MeshStartupError> {
         Older::advertised_protocols(out)?;
-        if let Some(protocol) = R::exposed_protocol() {
+        if let Some(protocol) = Slot::exposed_protocol() {
             let name = ProtocolName::try_from(Box::from(protocol)).map_err(|cause| {
                 MeshStartupError::Name {
                     field: "protocol",
@@ -333,7 +364,7 @@ where
             })?;
             out.push(AdvertisedProtocol {
                 protocol: name,
-                schema_version: R::exposed_schema_version(),
+                schema_version: Slot::exposed_schema_version(),
             });
         }
         Ok(())
@@ -347,8 +378,57 @@ where
     ) -> Result<(), MeshStartupError> {
         let (newest, older) = running;
         Older::expose(older, mesh, exposures).await?;
-        exposures.extend(R::expose(newest, mesh).await?);
+        exposures.extend(Slot::expose(newest, mesh).await?);
         Ok(())
+    }
+}
+
+impl<R, Older, Identity> StartFor<Identity> for (R, Older)
+where
+    R: StartEntry,
+    Older: StartFor<Identity>,
+    Identity: AppIdentity,
+{
+    #[cfg(feature = "durable")]
+    fn conflicting_eager_stream_scope(&self, scope: &StreamScope) -> Option<&'static str> {
+        let (newest, older) = self;
+        older.conflicting_eager_stream_scope(scope).or_else(|| {
+            newest
+                .stream_scope()
+                .filter(|claimed| &claimed.scope == scope)
+                .map(|claimed| claimed.aggregate)
+        })
+    }
+
+    fn check_entries(&self) -> Result<(), StartupRefusal> {
+        let (newest, older) = self;
+        older.check_entries()?;
+        Self::check_slot_static()?;
+        #[cfg(feature = "durable")]
+        if let Some(claimed) = newest.stream_scope()
+            && let Some(first) = older.conflicting_eager_stream_scope(&claimed.scope)
+        {
+            return Err(StartupRefusal::SharedStreamSpace {
+                first,
+                second: claimed.aggregate,
+            });
+        }
+        newest.check()
+    }
+
+    async fn start_with_identity(
+        self,
+        custody: &mut Custody,
+        mesh: &Identity::Running,
+    ) -> Result<Self::Running, StartupRefusal> {
+        let (newest, older) = self;
+        let older = older.start_with_identity(custody, mesh).await?;
+        #[cfg(feature = "durable")]
+        if let Some(claimed) = newest.stream_scope() {
+            custody.claim_stream_scope(claimed)?;
+        }
+        let newest = newest.start(custody).await?;
+        Ok((newest, older))
     }
 }
 
@@ -383,21 +463,21 @@ pub(crate) trait SelectActor<A: RegisteredActor, Index>: StartRegistrations {
     fn started(running: &Self::Running) -> &Started<A>;
 }
 
-impl<R, Older> SelectActor<R::Key, Here> for (R, Older)
+impl<Slot, Older> SelectActor<Slot::Key, Here> for (Slot, Older)
 where
-    R: StartEntry<Started = Started<<R as StartEntry>::Key>>,
-    R::Key: RegisteredActor,
+    Slot: RegistrationSlot<Started = Started<<Slot as RegistrationSlot>::Key>>,
+    Slot::Key: RegisteredActor,
     Older: StartRegistrations,
 {
-    fn started(running: &Self::Running) -> &Started<R::Key> {
+    fn started(running: &Self::Running) -> &Started<Slot::Key> {
         &running.0
     }
 }
 
-impl<A, Index, R, Older> SelectActor<A, Inside<Index>> for (R, Older)
+impl<A, Index, Slot, Older> SelectActor<A, Inside<Index>> for (Slot, Older)
 where
     A: RegisteredActor,
-    R: StartEntry,
+    Slot: RegistrationSlot,
     Older: SelectActor<A, Index>,
 {
     fn started(running: &Self::Running) -> &Started<A> {

@@ -3,6 +3,8 @@
 mod actor;
 #[cfg(feature = "durable")]
 mod aggregate;
+mod dynamic_supervisor;
+mod endpoint;
 #[cfg(feature = "axum")]
 mod http;
 mod identity;
@@ -11,7 +13,10 @@ mod pool;
 mod registration;
 #[cfg(feature = "remote")]
 mod remote;
+#[cfg(feature = "remote")]
+mod remote_topic;
 mod root;
+mod startup_context;
 mod supervision;
 
 pub use crate::interface::{
@@ -25,6 +30,11 @@ pub use actor::{
 };
 #[cfg(feature = "durable")]
 pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
+pub use dynamic_supervisor::{
+    DynamicStopError, DynamicSupervisorEntry, DynamicSupervisorError, DynamicSupervisorKey,
+    DynamicSupervisorPolicy, DynamicSupervisorRef, HasDynamicSupervisor, StartedChild,
+};
+pub use endpoint::EndpointRef;
 #[cfg(feature = "axum")]
 pub use http::{LocalHttp, ServeError};
 pub use keyed_pool::{HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled};
@@ -37,6 +47,7 @@ pub use remote::{
     ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor,
     RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
 };
+pub use startup_context::{DeferredRegistration, StartupContext};
 pub use supervision::Supervised;
 
 use core::any::type_name;
@@ -75,7 +86,9 @@ use crate::termination::{
 };
 use crate::topology::AppSpaces;
 use identity::{AppIdentity, CloseFailure, exposure_refused};
-use registration::{Launch, SelectActor, StartRegistrations};
+#[cfg(feature = "durable")]
+use registration::RegisteredStreamScope;
+use registration::{Launch, SelectActor, StartFor, StartRegistrations};
 use root::{RootBehavior, RootHost};
 
 /// An application under construction: the actors and aggregates it will run
@@ -189,7 +202,11 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Actors: Registrations, Store, Identity: AppIdentity> App<Actors, Store, Identity> {
+impl<Actors, Store, Identity> App<Actors, Store, Identity>
+where
+    Actors: Registrations<Identity>,
+    Identity: AppIdentity,
+{
     /// Start every registration in order on the current Tokio runtime.
     ///
     /// With an [`identity`](Self::identity), the mesh session opens first and
@@ -210,7 +227,7 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> App<Actors, Store, Ide
             )
         )]
         let executor = Handle::try_current().map_err(StartupError::NoRuntime)?;
-        if let Err(refusal) = self.actors.check() {
+        if let Err(refusal) = self.actors.check_entries() {
             return Err(refusal.after_retiring(Retired::empty()));
         }
         let mut mesh = self.identity.open().await?;
@@ -231,9 +248,11 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> App<Actors, Store, Ide
             actors: Vec::new(),
             #[cfg(feature = "durable")]
             families: Vec::new(),
+            #[cfg(feature = "durable")]
+            claimed_stream_scopes: Vec::new(),
             stop,
         };
-        let actors = match self.actors.start(&mut custody).await {
+        let actors = match self.actors.start_with_identity(&mut custody, &mesh).await {
             Ok(actors) => actors,
             Err(refusal) => {
                 // Close the opened mesh before any started actor retires. The
@@ -316,8 +335,11 @@ pub(crate) struct Custody {
     /// Every hosted aggregate family in start order; retires after every actor.
     #[cfg(feature = "durable")]
     families: Vec<FamilyRetiring>,
+    /// Claimed aggregate stream scopes across eager and `actor_with` registrations.
+    #[cfg(feature = "durable")]
+    claimed_stream_scopes: Vec<RegisteredStreamScope>,
     /// Latched once any `StopHandle` requests the stop.
-    stop: watch::Sender<bool>,
+    pub(crate) stop: watch::Sender<bool>,
 }
 
 impl Custody {
@@ -339,6 +361,25 @@ impl Custody {
     #[cfg(feature = "durable")]
     pub(crate) fn retire_family(&mut self, retire: FamilyRetiring) {
         self.families.push(retire);
+    }
+
+    #[cfg(feature = "durable")]
+    pub(crate) fn claim_stream_scope(
+        &mut self,
+        claimed: RegisteredStreamScope,
+    ) -> Result<(), registration::StartupRefusal> {
+        if let Some(existing) = self
+            .claimed_stream_scopes
+            .iter()
+            .find(|prior| prior.scope == claimed.scope)
+        {
+            return Err(registration::StartupRefusal::SharedStreamSpace {
+                first: existing.aggregate,
+                second: claimed.aggregate,
+            });
+        }
+        self.claimed_stream_scopes.push(claimed);
+        Ok(())
     }
 
     async fn retire(self) -> Retired {
@@ -427,7 +468,7 @@ impl Custody {
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-pub struct RunningApp<Actors: Registrations = (), Store = (), Identity: AppIdentity = ()> {
+pub struct RunningApp<Actors: StartRegistrations = (), Store = (), Identity: AppIdentity = ()> {
     custody: Custody,
     actors: <Actors as StartRegistrations>::Running,
     /// [`shutdown`](RunningApp::shutdown) withdraws every route, answering
@@ -442,7 +483,7 @@ pub struct RunningApp<Actors: Registrations = (), Store = (), Identity: AppIdent
 /// shut any actor down.
 #[derive(Clone, Debug)]
 pub struct StopHandle {
-    requested: watch::Sender<bool>,
+    pub(crate) requested: watch::Sender<bool>,
 }
 
 impl StopHandle {
@@ -457,7 +498,7 @@ impl StopHandle {
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
+impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
     /// The typed reference of registered actor `A`.
     ///
     /// Name the actor in the binding and the compiler infers the rest:
