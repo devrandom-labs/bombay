@@ -428,13 +428,16 @@ pub(crate) fn remote_actor(
             impl #bombay::remote::KeyedRemoteActor for #actor {
                 type RouteKey = #key_ty;
 
-                async fn dispatch_keyed(
-                    pool: &#bombay::KeyedPoolRef<Self, Self::RouteKey>,
+                async fn dispatch_keyed<Target>(
+                    pool: &Target,
                     call: #bombay::remote::InboundCall,
                 ) -> ::core::result::Result<
                     #bombay::remote::CallOutput,
                     #bombay::remote::DispatchError,
-                > {
+                >
+                where
+                    Target: #bombay::remote::KeyedActorTarget<Self, Self::RouteKey>,
+                {
                     match call.method() {
                         #(#keyed_dispatched)*
                         other => ::core::result::Result::Err(

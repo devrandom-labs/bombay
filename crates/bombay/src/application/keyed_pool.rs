@@ -697,10 +697,10 @@ where
     /// preserving worker affinity across calls.
     #[must_use]
     pub fn for_key(&self, key: impl Into<Key>) -> ActorRef<Actor> {
-        let binding: Arc<dyn KeyedSubmit<MessageOf<Actor>>> = Arc::new(KeyedBinding {
+        let binding = KeyedBinding {
             route: self.route.clone(),
             key: key.into(),
-        });
+        };
         let client = LocalClient::<Actor>::keyed(binding, self.allocations.clone());
         ActorRef::new(client.into())
     }

@@ -8,29 +8,22 @@ use core::ops::Deref;
 use core::time::Duration;
 use std::sync::Arc;
 
-use behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, InitializationTurn,
-    InterpreterRequests, MessageProtocol, Never, NoBirths, Protocol, User,
-};
-use behavior_actors::ShutdownRequested;
-use communication::ControlSender;
-use tokio::sync::{mpsc, watch};
+use behavior::Protocol;
+#[cfg(feature = "durable")]
+use tokio::sync::mpsc;
 
 use super::actor::{ActorRef, LocalCallError, MethodCalls, ProtocolOf, RegisteredActor};
 use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
 use super::keyed_pool::{KeyedPoolRef, KeyedPooled, StartedKeyedPool};
 use super::registration::{
     Registration, StartEntry, StartRegistration, StartRegistrations, Started, StartupError,
-    StartupRefusal, start_root,
+    StartupRefusal,
 };
 use super::{App, Custody, Pooled, RunningApp, Supervised};
-use crate::address::MailAddr;
-use crate::capabilities::interpreters::{CustodyRunnable, CustodyTask};
 #[cfg(feature = "durable")]
 use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
 use crate::entity::HostIdentity;
-use crate::launch::keep_unread;
 #[cfg(test)]
 use crate::ports::identity::RuntimeSessionId;
 use crate::ports::identity::{
@@ -67,80 +60,6 @@ pub(crate) struct MeshNode<Id: MeshIdentity> {
 impl<Id: MeshIdentity> Drop for MeshNode<Id> {
     fn drop(&mut self) {
         self.mesh.end_placed_session(PlacedSessionEnd::Closed);
-    }
-}
-
-type WithdrawEvent = EventLayer<ShutdownRequested, User<MailAddr, Never>>;
-
-struct MeshFaultWithdrawJob<Id: MeshIdentity> {
-    mesh: Arc<Mesh<Id>>,
-    withdraw_rx: mpsc::UnboundedReceiver<()>,
-    stop_rx: watch::Receiver<bool>,
-}
-
-impl<Id: MeshIdentity> CustodyRunnable<WithdrawEvent> for MeshFaultWithdrawJob<Id> {
-    async fn run(mut self, _control: ControlSender<WithdrawEvent>) {
-        let mut stop_rx = self.stop_rx;
-        tokio::select! {
-            biased;
-            () = async {
-                while !*stop_rx.borrow_and_update() {
-                    if stop_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => {}
-            triggered = self.withdraw_rx.recv() => {
-                if triggered.is_some() {
-                    let _withdrawn = self.mesh.withdraw_discovery().await;
-                }
-            }
-        }
-    }
-}
-
-struct MeshFaultWithdrawCustodian<Id: MeshIdentity> {
-    job: Option<MeshFaultWithdrawJob<Id>>,
-    stop_tx: watch::Sender<bool>,
-}
-
-impl<Id: MeshIdentity> Drop for MeshFaultWithdrawCustodian<Id> {
-    fn drop(&mut self) {
-        self.stop_tx.send_replace(true);
-    }
-}
-
-impl<Id: MeshIdentity> BehaviorBase for MeshFaultWithdrawCustodian<Id> {
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl<Id: MeshIdentity> Behavior for MeshFaultWithdrawCustodian<Id> {
-    type Protocol = MessageProtocol<MailAddr, Never>;
-    type Event = WithdrawEvent;
-    type Sends = InterpreterRequests<CustodyTask<MeshFaultWithdrawJob<Id>>>;
-    type Ph = Never;
-    type Error = Never;
-    type Birth = NoBirths;
-
-    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        Ok(match self.job.take() {
-            Some(job) => Actions::send(InterpreterRequests::one(CustodyTask::new(job))),
-            None => Actions::cont(),
-        })
-    }
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event {
-            EventLayer::Owned(ShutdownRequested) => {
-                self.stop_tx.send_replace(true);
-                Ok(Actions::stop())
-            }
-            EventLayer::Inner(user) => match user.message {},
-        }
     }
 }
 
@@ -291,25 +210,7 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
         custody: &mut Custody,
     ) -> impl Future<Output = Result<Option<mpsc::UnboundedSender<()>>, StartupRefusal>> + Send
     {
-        let mesh = Arc::clone(&running.mesh);
-        async move {
-            let (withdraw_tx, withdraw_rx) = mpsc::unbounded_channel();
-            let (stop_tx, stop_rx) = watch::channel(false);
-            let custodian = MeshFaultWithdrawCustodian {
-                job: Some(MeshFaultWithdrawJob {
-                    mesh,
-                    withdraw_rx,
-                    stop_rx,
-                }),
-                stop_tx,
-            };
-            let label = "MeshFaultWithdrawCustodian";
-            let root = start_root(label, custodian, Box::new(keep_unread), custody)
-                .await
-                .map_err(|err| err.of(label))?;
-            custody.track_internal_post_family(root.running);
-            Ok(Some(withdraw_tx))
-        }
+        super::remote_fault::start_fault_withdrawal(Arc::clone(&running.mesh), custody)
     }
 
     async fn expose<'a, Actors: StartRegistrations>(
@@ -511,18 +412,38 @@ impl<A> Supervised<A> {
     }
 }
 
+/// Key-routed local actor family (`KeyedPoolRef` or `VirtualActors`) capable of
+/// projecting an [`ActorRef<Actor>`] for a decoded [`KeyedRemoteActor::RouteKey`] (`B4`, `B15`).
+pub trait KeyedActorTarget<Actor: RegisteredActor, Key>: Send + Sync {
+    /// Project an [`ActorRef<Actor>`] targeting `key`.
+    fn for_key(&self, key: Key) -> ActorRef<Actor>;
+}
+
+impl<Actor, Key> KeyedActorTarget<Actor, Key> for KeyedPoolRef<Actor, Key>
+where
+    Actor: MethodCalls + RegisteredActor,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+{
+    fn for_key(&self, key: Key) -> ActorRef<Actor> {
+        Self::for_key(self, key)
+    }
+}
+
 /// A [`RemoteActor`] whose methods each declare `#[bombay(route_key)]` so inbound
-/// remote calls route directly into a [`KeyedPooled`] shard (`B4`).
+/// remote calls route directly into a [`KeyedPooled`] shard or [`VirtualActors`](super::VirtualActors) (`B4`, `B15`).
 pub trait KeyedRemoteActor: RemoteActor + MethodCalls {
     /// Concrete partition key extracted from inbound method arguments.
     type RouteKey: Ord + Hash + Clone + Send + Sync + 'static;
 
     /// Decode an authenticated inbound call, extract [`Self::RouteKey`], and
-    /// dispatch onto `pool.for_key(key)`.
-    fn dispatch_keyed(
-        pool: &KeyedPoolRef<Self, Self::RouteKey>,
+    /// dispatch onto `target.for_key(key)`.
+    fn dispatch_keyed<Target>(
+        target: &Target,
         call: InboundCall,
-    ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_;
+    ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_
+    where
+        Target: KeyedActorTarget<Self, Self::RouteKey>;
 }
 
 /// Key-routed remote exposure for a [`KeyedPooled`] actor (`B4`).
@@ -559,13 +480,15 @@ where
     }
 }
 
-struct KeyedDispatcher<Actor: KeyedRemoteActor> {
-    pool: KeyedPoolRef<Actor, Actor::RouteKey>,
+pub(super) struct KeyedDispatcher<Actor: KeyedRemoteActor, Target> {
+    pub(super) target: Target,
+    pub(super) actor: core::marker::PhantomData<fn() -> Actor>,
 }
 
-impl<Actor> Responder for KeyedDispatcher<Actor>
+impl<Actor, Target> Responder for KeyedDispatcher<Actor, Target>
 where
     Actor: KeyedRemoteActor,
+    Target: KeyedActorTarget<Actor, Actor::RouteKey> + 'static,
     ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
 {
     type Error = DispatchError;
@@ -582,7 +505,7 @@ where
         &self,
         call: InboundCall,
     ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
-        Actor::dispatch_keyed(&self.pool, call)
+        Actor::dispatch_keyed(&self.target, call)
     }
 }
 
@@ -620,8 +543,9 @@ where
         started: &StartedKeyedPool<Actor, Key>,
         mesh: &Arc<Mesh<Id>>,
     ) -> Result<Option<Exposure>, MeshStartupError> {
-        let responder = KeyedDispatcher {
-            pool: KeyedPoolRef::from_started(started, started.allocations().clone()),
+        let responder = KeyedDispatcher::<Actor, _> {
+            target: KeyedPoolRef::from_started(started, started.allocations().clone()),
+            actor: core::marker::PhantomData,
         };
         mesh.expose(<Actor as RemoteActor>::PROTOCOL, responder)
             .await

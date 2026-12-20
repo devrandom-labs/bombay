@@ -288,11 +288,11 @@ impl<A: RegisteredActor> LocalClient<A> {
     }
 
     pub(crate) fn keyed(
-        target: Arc<dyn KeyedSubmit<MessageOf<A>>>,
+        target: impl KeyedSubmit<MessageOf<A>>,
         allocations: ApplicationAddresses,
     ) -> Self {
         Self {
-            target: Target::Keyed(target),
+            target: Target::Keyed(Arc::new(target)),
             allocations,
         }
     }

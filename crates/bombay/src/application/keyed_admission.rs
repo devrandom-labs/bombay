@@ -47,7 +47,7 @@ pub(crate) struct KeyReplyTracker {
 }
 
 impl KeyReplyTracker {
-    fn new(epoch: Instant) -> Arc<Self> {
+    pub(super) fn new(epoch: Instant) -> Arc<Self> {
         Arc::new(Self {
             in_flight: AtomicUsize::new(0),
             last_release_nanos: AtomicU64::new(0),
@@ -55,11 +55,11 @@ impl KeyReplyTracker {
         })
     }
 
-    fn in_flight(&self) -> usize {
+    pub(super) fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
 
-    fn last_release_nanos(&self) -> u64 {
+    pub(super) fn last_release_nanos(&self) -> u64 {
         self.last_release_nanos.load(Ordering::Acquire)
     }
 }
@@ -101,12 +101,12 @@ impl KeyReplySlot {
         })
     }
 
-    fn bind(&self, tracker: &Arc<KeyReplyTracker>) {
+    pub(super) fn bind(&self, tracker: &Arc<KeyReplyTracker>) {
         let _already_bound = self.guard.set(KeyReplyGuard::acquire(tracker));
     }
 }
 
-fn elapsed_nanos_since(epoch: Instant, now: Instant) -> u64 {
+pub(super) fn elapsed_nanos_since(epoch: Instant, now: Instant) -> u64 {
     u64::try_from(now.saturating_duration_since(epoch).as_nanos()).unwrap_or(u64::MAX)
 }
 

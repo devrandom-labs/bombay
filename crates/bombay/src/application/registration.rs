@@ -665,8 +665,22 @@ where
     B: LaunchOn<Host> + ShutdownLane<Path>,
     Host: Send + Sync + 'static,
 {
-    let address = custody
-        .host()
+    start_root_with_host::<B, Host, Path>(actor, behavior, host, settle, custody.host()).await
+}
+
+/// Allocate, launch and publish one root behavior on `host` using a cloned `RootHost`.
+pub(crate) async fn start_root_with_host<B, Host, Path>(
+    actor: &'static str,
+    behavior: B,
+    host: Arc<Host>,
+    settle: SettleUnread<B>,
+    root_host: &super::root::RootHost,
+) -> Result<StartedRoot<B>, LaunchError>
+where
+    B: LaunchOn<Host> + ShutdownLane<Path>,
+    Host: Send + Sync + 'static,
+{
+    let address = root_host
         .allocations
         .allocate()
         .map_err(LaunchError::Allocation)?;
@@ -675,7 +689,7 @@ where
         shutdown_control,
         task,
     } = behavior
-        .launch(address, custody.host(), host)
+        .launch(address, root_host, host)
         .await
         .map_err(launch_error)?;
     let (publication, retirement) = observe::pair();

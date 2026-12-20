@@ -29,14 +29,17 @@ pub use ::behavior_actors::{
 pub mod actors;
 pub use crate::application::{
     ActorInterface, ActorRef, ActorRegistration, Answer, App, ApplicationClient, ApplicationSender,
-    BehaviorOf, CallReply, CastCalls, ClientTargetError, DeferredRegistration, DynamicStopError,
-    DynamicSupervisorEntry, DynamicSupervisorError, DynamicSupervisorKey, DynamicSupervisorPolicy,
-    DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget,
-    ForwardCalls, HasActor, HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer,
-    KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError,
-    LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor,
-    MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration, Registrations, ReplyHandle,
-    RunningApp, ShutdownError, StartedChild, StartupContext, StartupError, StopHandle, Supervised,
+    BehaviorOf, CallReply, CastCalls, ClientTargetError, DefaultVirtualFactory,
+    DeferredRegistration, DynamicStopError, DynamicSupervisorEntry, DynamicSupervisorError,
+    DynamicSupervisorKey, DynamicSupervisorPolicy, DynamicSupervisorRef, EndpointRef,
+    ExternalActor, ExternalActorError, ExternalTarget, ForwardCalls, HasActor,
+    HasDynamicSupervisor, HasKeyedPool, HasVirtualActors, IntoMethodAnswer, KeyRetentionPolicy,
+    KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError, LocalCallError, LocalClient,
+    MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor, MethodCalls, Pooled, ProtocolOf,
+    RegisteredActor, Registration, Registrations, ReplyHandle, RunningApp, ShutdownError,
+    StartedChild, StartupContext, StartupError, StopHandle, Supervised, VirtualActorFactory,
+    VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsKey,
+    VirtualActorsRegistration, VirtualActorsSpec,
 };
 #[cfg(feature = "durable")]
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
@@ -84,7 +87,8 @@ mod remote_adapter;
 pub mod remote {
     pub use crate::application::{
         ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
-        KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
+        ExposedVirtualActors, KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor,
+        RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
     };
     pub use crate::remote_adapter::{
         AcceptedMilestone, AcceptedReplyFrame, AdvertisedProtocol, AdvertisementEndpoint,
@@ -190,7 +194,8 @@ pub mod prelude {
         HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer, KeyRetentionPolicy, KeyedPoolRef,
         LocalCallError, MailAddr, MethodCalls, RegisteredActor, Registrations, Reply, ReplyHandle,
         ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport, StartedChild,
-        StartupContext, StartupError, StopHandle, Supervised,
+        StartupContext, StartupError, StopHandle, Supervised, VirtualActorPolicy,
+        VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

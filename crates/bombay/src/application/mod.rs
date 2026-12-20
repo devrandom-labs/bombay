@@ -16,11 +16,14 @@ mod pool;
 mod registration;
 #[cfg(feature = "remote")]
 mod remote;
+#[cfg(all(feature = "remote", feature = "durable"))]
+mod remote_fault;
 #[cfg(feature = "remote")]
 mod remote_topic;
 mod root;
 mod startup_context;
 mod supervision;
+mod virtual_actors;
 
 pub use crate::interface::{
     ActorInterface, ApplicationClient, ApplicationSender, ClientTargetError, ExternalActor,
@@ -58,10 +61,18 @@ pub use registration::{
 #[cfg(feature = "remote")]
 pub use remote::{
     ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
-    KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
+    KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef,
+    RemoteRef,
 };
 pub use startup_context::{DeferredRegistration, StartupContext};
 pub use supervision::Supervised;
+#[cfg(feature = "remote")]
+pub use virtual_actors::ExposedVirtualActors;
+pub use virtual_actors::{
+    DefaultVirtualFactory, HasVirtualActors, VirtualActorFactory, VirtualActorPolicy,
+    VirtualActorRecovery, VirtualActors, VirtualActorsKey, VirtualActorsRegistration,
+    VirtualActorsSpec,
+};
 
 use core::any::type_name;
 use core::fmt;
