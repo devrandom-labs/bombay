@@ -255,8 +255,9 @@ where
             },
         );
         let control = control.clone();
+        let finished_for_task = Arc::clone(&finished);
         tasks.spawn(async move {
-            let _finish_guard = ChildFinishGuard(finished);
+            let _finish_guard = ChildFinishGuard(Arc::clone(&finished_for_task));
             run_child_custodian::<Id, Event, Path>(ChildCustodianInputs {
                 id,
                 spec,
@@ -266,6 +267,7 @@ where
                 terminate_rx,
                 retire_rx,
                 control,
+                finished: finished_for_task,
             })
             .await;
             Ok(())
@@ -595,6 +597,7 @@ struct ChildCustodianInputs<Id, Event> {
     terminate_rx: watch::Receiver<Option<TerminationSignal>>,
     retire_rx: watch::Receiver<bool>,
     control: ControlSender<Event>,
+    finished: Arc<AtomicBool>,
 }
 
 async fn run_child_custodian<Id, Event, Path>(inputs: ChildCustodianInputs<Id, Event>)
@@ -611,12 +614,15 @@ where
         mut terminate_rx,
         mut retire_rx,
         control,
+        finished,
     } = inputs;
     let ProcessGroupPolicy::NewProcessGroupKillOnRetire { grace_period } = spec.group_termination;
     let framing = spec.framing;
     let mut child = match build_command(&spec).spawn() {
         Ok(child) => child,
         Err(error) => {
+            // Release finished state before emitting SpawnFailed so immediate ID reuse succeeds.
+            finished.store(true, Ordering::Release);
             let _closed = control.send(Event::inject_at(ProcessPortEvent::SpawnFailed {
                 id,
                 error: ProcessIoError::from_io(&error),
@@ -672,6 +678,8 @@ where
         }
     };
 
+    // Release finished state before emitting Exited so immediate ID reuse succeeds.
+    finished.store(true, Ordering::Release);
     let _closed = control.send(Event::inject_at(ProcessPortEvent::Exited {
         id,
         status: exit_disposition,
