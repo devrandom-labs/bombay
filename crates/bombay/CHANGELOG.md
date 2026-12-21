@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.18.2...bombay-rs-v0.20.0) - 2026-12-21
+
+### Added
+
+- [**breaking**] holistic v0.20.0 pure-actor runtime remediation, upstream 0.8/0.35/1.12 upgrades, and wrapper deletions ([#1004](https://github.com/devrandom-labs/bombay/pull/1004))
+
+### Fixed
+
+- *(runtime)* mark FramedProcessPort child finished before emitting Exited or SpawnFailed ([#1006](https://github.com/devrandom-labs/bombay/pull/1006))
+
+### Other
+
+- *(process)* keep oversize child alive until Terminate(ForceKill) ([#1007](https://github.com/devrandom-labs/bombay/pull/1007))
+
 ## [0.18.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.18.1...bombay-rs-v0.18.2) - 2026-12-20
 
 ### Added
