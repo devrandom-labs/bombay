@@ -239,7 +239,7 @@ async fn verify_oversize_length_prefixed_rejection(
         program: PathBuf::from("/bin/sh"),
         args: vec![
             OsString::from("-c"),
-            OsString::from(r"printf '\000\000\004\000'"),
+            OsString::from(r"printf '\000\000\004\000'; exec /bin/sleep 60"),
         ],
         working_dir: std::env::temp_dir(),
         cleared_env_overrides: Vec::new(),
