@@ -25,6 +25,7 @@ use crate::local::settlement::{ActionSettlementOf, CommitActions};
 use crate::topology::{AppSpaces, Hosts};
 
 /// The shared runtime resources every registered actor launches on.
+#[derive(Clone)]
 pub(crate) struct RootHost {
     pub(crate) spaces: Arc<AppSpaces>,
     pub(crate) allocations: ApplicationAddresses,

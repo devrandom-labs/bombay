@@ -2,6 +2,7 @@
 
 use core::fmt::Write as _;
 use core::future::{Future, ready};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -12,9 +13,9 @@ use super::topic::SimulatedTopicAuthority;
 use crate::domain::wire::topic;
 use crate::ports::identity::{
     ActorName, AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
-    AuthorizationDenial, AuthorizationRefusal, DelegationChain, DelegationGrant, DelegationLimits,
-    DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId, GrantParent,
-    GrantRefusal, HostingGrant, IdentifierError, IdentityAssurance, InvalidEvidence,
+    AuthorizationDenial, AuthorizationRefusal, CallerSession, DelegationChain, DelegationGrant,
+    DelegationLimits, DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId,
+    GrantParent, GrantRefusal, HostingGrant, IdentifierError, IdentityAssurance, InvalidEvidence,
     IssuerAuthority, NodeAdvertisement, NodeAid, PrincipalAid, ProofEvidence, ProofPurpose,
     ProofSubject, ProtectionInput, RequestBinding, RouteCacheConfig, TenantId, TopicContract,
     TopicPublicationBinding, VerificationContext, VerificationEpoch, VerificationFailure,
@@ -22,8 +23,9 @@ use crate::ports::identity::{
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName};
 use crate::remote::{
-    EnvelopeError, ExpectedEpoch, MeshIdentity, Network, OwnedResponderAuthority, OwnershipEpoch,
-    QueryLimits, ResponderGrantRefusal, discovery, request_binding,
+    DEFAULT_MESH_WIRE_LIMITS, EnvelopeError, ExpectedEpoch, MeshIdentity, MeshWireLimits, Network,
+    OwnedResponderAuthority, OwnershipEpoch, QueryLimits, ResponderGrantRefusal, discovery,
+    request_binding,
 };
 
 /// The grant every simulated request delegation names.
@@ -90,10 +92,13 @@ pub struct SimulatedMeshIdentity {
     allowed_redirects: BTreeSet<RedirectEdge>,
     route_cache_config: RouteCacheConfig,
     query_limits: QueryLimits,
+    wire_limits: MeshWireLimits,
     hosting_epoch: Option<OwnershipEpoch>,
     actor_hosting: BTreeMap<Box<str>, ActorHostingState>,
     responder_grants: BTreeMap<ResponderGrantKey, SimulatedResponderGrant>,
     topic_authority: Option<SimulatedTopicAuthority>,
+    grant_issuer: Option<PrincipalAid>,
+    authority_revision: Arc<AtomicU64>,
 }
 
 /// Why a simulated proof was not issued or did not verify.
@@ -143,11 +148,28 @@ impl SimulatedMeshIdentity {
             allowed_redirects: BTreeSet::new(),
             route_cache_config: RouteCacheConfig::standard(),
             query_limits: QueryLimits::standard(),
+            wire_limits: DEFAULT_MESH_WIRE_LIMITS,
             hosting_epoch: None,
             actor_hosting: BTreeMap::new(),
             responder_grants: BTreeMap::new(),
             topic_authority: None,
+            grant_issuer: None,
+            authority_revision: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Override the outbound `grant_issuer` attached to requests from this simulated node (`B11`).
+    #[must_use]
+    pub fn with_grant_issuer(mut self, grant_issuer: PrincipalAid) -> Self {
+        self.grant_issuer = Some(grant_issuer);
+        self
+    }
+
+    /// Share an [`AtomicU64`] controlling outbound request `authority_revision` (`B11`).
+    #[must_use]
+    pub fn with_authority_revision(mut self, revision: Arc<AtomicU64>) -> Self {
+        self.authority_revision = revision;
+        self
     }
 
     /// Deny every verified inbound call of `method` with an authenticated denial.
@@ -203,6 +225,13 @@ impl SimulatedMeshIdentity {
     #[must_use]
     pub const fn with_query_limits(mut self, limits: QueryLimits) -> Self {
         self.query_limits = limits;
+        self
+    }
+
+    /// Override the [`MeshWireLimits`] enforced by this node's mesh (`B12`).
+    #[must_use]
+    pub const fn with_wire_limits(mut self, limits: MeshWireLimits) -> Self {
+        self.wire_limits = limits;
         self
     }
 
@@ -689,16 +718,16 @@ fn update_epoch(hasher: &mut Sha256, epoch: DiscoveryEpoch) {
     }
 }
 
-/// The one-link delegation from the target's controller to the caller; a
-/// node calling its own actor is delegated by a simulated root.
+/// The one-link delegation from `binding.grant_issuer` to the caller; a
+/// self-issued caller (`grant_issuer == caller.principal`) is rooted in
+/// `SIMULATED_ROOT` so `DelegationChain` stays acyclic.
 fn delegation(binding: &RequestBinding) -> Result<DelegationChain, SimulatedProofError> {
-    let controller = &binding.scope.actor.controller;
-    let issuer = if *controller == binding.caller.principal {
+    let issuer = if binding.grant_issuer == binding.caller.principal {
         SIMULATED_ROOT
             .parse::<PrincipalAid>()
             .map_err(SimulatedProofError::Root)?
     } else {
-        controller.clone()
+        binding.grant_issuer.clone()
     };
     let grant = DelegationGrant {
         id: SIMULATED_GRANT
@@ -743,6 +772,20 @@ impl MeshIdentity for SimulatedMeshIdentity {
 
     fn assurance(&self) -> IdentityAssurance {
         IdentityAssurance::SimulatedTestOnly
+    }
+
+    fn grant_issuer(&self, _target: &NodeAid) -> PrincipalAid {
+        self.grant_issuer
+            .clone()
+            .unwrap_or_else(|| self.principal())
+    }
+
+    fn authority_revision(&self, _target: &NodeAid) -> u64 {
+        self.authority_revision.load(Ordering::Acquire)
+    }
+
+    fn wire_limits(&self) -> MeshWireLimits {
+        self.wire_limits
     }
 
     fn protect<'a>(
@@ -864,6 +907,17 @@ impl MeshIdentity for SimulatedMeshIdentity {
     fn authorize_topic(&self, request: &TopicAuthorityRequest) -> Result<(), AuthorizationRefusal> {
         match &self.topic_authority {
             Some(authority) => authority.authorize_local(request),
+            None => Ok(()),
+        }
+    }
+
+    fn authorize_topic_subscribe(
+        &self,
+        subscriber: &CallerSession,
+        topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        match &self.topic_authority {
+            Some(authority) => authority.authorize_subscriber(subscriber, topic),
             None => Ok(()),
         }
     }

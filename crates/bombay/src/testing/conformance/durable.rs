@@ -583,6 +583,7 @@ where
             Self::Quarantined(_) => "Resolution::Quarantined",
             Self::Prepare(_) => "Resolution::Prepare",
             Self::Uncertain(_) => "Resolution::Uncertain",
+            Self::StorePoisoned => "Resolution::StorePoisoned",
         }
     }
 }

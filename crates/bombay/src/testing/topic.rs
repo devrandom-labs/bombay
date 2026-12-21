@@ -6,7 +6,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::ports::identity::{
-    AuthorityTime, AuthorizationDenial, AuthorizationRefusal, DiscoveryEpoch, NodeAid, PrincipalAid,
+    AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession, DiscoveryEpoch,
+    NodeAid, PrincipalAid,
 };
 use crate::ports::topic::{
     TopicAuthorityRequest, TopicName, TopicOperation, TopicPublicationBinding,
@@ -40,6 +41,12 @@ struct RemotePublisherKey {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct SubscriberAclKey {
+    topic: TopicName,
+    subscriber: PrincipalAid,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct DelegatedPublisherBinding {
     node: NodeAid,
     principal: PrincipalAid,
@@ -56,6 +63,7 @@ struct TopicGrantMetadata {
 struct TopicAuthorityState {
     revoked_local: BTreeMap<LocalTopicGrantKey, AuthorizationRefusal>,
     denied_remote: BTreeSet<RemotePublisherKey>,
+    denied_subscribers: BTreeSet<SubscriberAclKey>,
     authority_time: Option<AuthorityTime>,
     default_expires_at: Option<AuthorityTime>,
     topic_expires_at: BTreeMap<TopicName, AuthorityTime>,
@@ -129,6 +137,29 @@ impl SimulatedTopicAuthority {
         state.denied_remote.remove(&RemotePublisherKey {
             topic: topic.clone(),
             publisher: publisher.clone(),
+        });
+    }
+
+    /// Deny subscriber `principal` from subscribing to or replaying `topic` (`B6`).
+    pub fn deny_subscriber(
+        &self,
+        topic: TopicName,
+        subscriber: PrincipalAid,
+        denial: AuthorizationDenial,
+    ) {
+        let AuthorizationDenial::Forbidden = denial;
+        let mut state = self.state.lock();
+        state
+            .denied_subscribers
+            .insert(SubscriberAclKey { topic, subscriber });
+    }
+
+    /// Re-allow subscriber `principal` on `topic` (`B6`).
+    pub fn allow_subscriber(&self, topic: &TopicName, subscriber: &PrincipalAid) {
+        let mut state = self.state.lock();
+        state.denied_subscribers.remove(&SubscriberAclKey {
+            topic: topic.clone(),
+            subscriber: subscriber.clone(),
         });
     }
 
@@ -241,6 +272,22 @@ impl SimulatedTopicAuthority {
             publisher: binding.publisher.node.clone(),
         };
         if state.denied_remote.contains(&key) {
+            return Err(AuthorizationDenial::Forbidden);
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize_subscriber(
+        &self,
+        subscriber: &CallerSession,
+        topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        let state = self.state.lock();
+        let key = SubscriberAclKey {
+            topic: topic.clone(),
+            subscriber: subscriber.principal.clone(),
+        };
+        if state.denied_subscribers.contains(&key) {
             return Err(AuthorizationDenial::Forbidden);
         }
         Ok(())

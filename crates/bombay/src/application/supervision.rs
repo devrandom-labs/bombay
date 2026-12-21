@@ -148,7 +148,7 @@ pub(crate) struct LifecycleDisposal<Message> {
 }
 
 impl<Message> LifecycleDisposal<Message> {
-    const fn new(message: Message) -> Self {
+    pub(crate) const fn new(message: Message) -> Self {
         Self {
             message: Some(message),
         }
@@ -291,6 +291,12 @@ where
 /// calls outside every transition instead of routing them to `Terminate`.
 pub(crate) struct SettledSupervisor<Supervisor> {
     inner: Supervisor,
+}
+
+impl<Supervisor> SettledSupervisor<Supervisor> {
+    pub(crate) const fn new(inner: Supervisor) -> Self {
+        Self { inner }
+    }
 }
 
 impl<Supervisor> BehaviorBase for SettledSupervisor<Supervisor> {

@@ -140,19 +140,22 @@ pub(crate) fn execute<Identity: Id>(
 pub(crate) type WalletPort<Backend, Identity = String, Authority = Infallible> =
     Mnesis<Backend, Wallet<Identity>, Codec, Authority>;
 
-fn hosted<Backend, Identity, Authority>(
+fn hosted<Backend, Identity: Id, Authority>(
     store: Store<Backend>,
     streams: Streams<Authority>,
 ) -> WalletPort<Backend, Identity, Authority> {
     Mnesis::hosted(Arc::new(FamilyPort {
         store,
-        codec: Codec(Increment),
+        codec: Arc::new(Codec(Increment)),
         streams,
+        fault_monitor: Arc::new(crate::durable::fault_escalation::StoreFaultMonitor::new(
+            crate::durable::StoreFaultEscalation::default(),
+        )),
     }))
 }
 
 /// A store dedicated to wallets: each ID's bytes are its stream key.
-pub(crate) fn local<Backend, Identity>(store: Store<Backend>) -> WalletPort<Backend, Identity> {
+pub(crate) fn local<Backend, Identity: Id>(store: Store<Backend>) -> WalletPort<Backend, Identity> {
     hosted(store, Streams::Dedicated)
 }
 
@@ -171,7 +174,7 @@ pub(crate) fn scoped_local<Backend>(
 }
 
 /// A shared store whose writer `authority` assigns.
-pub(crate) fn assigned<Backend, Identity, Authority>(
+pub(crate) fn assigned<Backend, Identity: Id, Authority>(
     store: Store<Backend>,
     namespace: Namespace,
     authority: Authority,

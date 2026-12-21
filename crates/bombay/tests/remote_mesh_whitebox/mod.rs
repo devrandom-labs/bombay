@@ -2875,7 +2875,11 @@ async fn remote_actor_dispatch_reports_exact_unknown_method_and_arguments_errors
         let output = <SharedProtoV2 as RemoteActor>::dispatch(&actor, valid_call)
             .await
             .unwrap();
-        assert_eq!(output.value, serde_json::json!(47));
+        assert!(matches!(
+            output.encoded_ref(),
+            crate::remote_adapter::mesh::EncodedOutput::Json(value)
+                if value == &serde_json::json!(47)
+        ));
         let health_after_valid = actor.health().await.unwrap();
         assert_eq!(health_after_valid, 47);
 

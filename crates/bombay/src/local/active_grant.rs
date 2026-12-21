@@ -13,11 +13,10 @@ use crate::domain::placement::{
     PlacementScope,
 };
 
-use super::restore::RestoreReadiness;
-use super::snapshot::{
-    PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementRow,
+use crate::ports::placement::{
+    GrantRenewal, PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementEpochFence,
+    PlacementPortError, PlacementRead, PlacementRow, RestoreReadiness,
 };
-use super::{GrantRenewal, PlacementAuthorityPort, PlacementPortError};
 
 /// Validated bounds for [`ActiveGrantTable`].
 #[must_use]

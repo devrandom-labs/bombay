@@ -319,9 +319,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior"
-version = "0.34.0"
+version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "698dac07b8dd8e827316a151732bdc0c272cce6ea43bef98489f47cec3f35936"
+checksum = "2bf3f7ad167204c723f6e9ce12075ac0cd9d1591967ac11b76595746afe5c298"
 dependencies = [
  "bombay-behavior-macros",
  "thiserror",
@@ -329,9 +329,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior-actors"
-version = "0.34.0"
+version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0c5e7547fc0dbf859e26a4b5ff1e4afbcebc74bca1a77f467eaefb62a07f81e"
+checksum = "82d5e53ef942fcf0649b6f3e75bdbe530117411d2f33cd4ce027aec28b496150"
 dependencies = [
  "bombay-behavior",
  "bombay-behavior-macros",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-macros"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -514,10 +514,13 @@ dependencies = [
  "bombay-timers",
  "bombay-zenoh",
  "bombay-zenoh-config",
+ "bytes",
  "cesr-rs",
+ "ciborium",
  "futures-util",
  "json-event-parser",
  "keri-events",
+ "libc",
  "loom",
  "mnesis",
  "mnesis-store",
@@ -525,8 +528,10 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
+ "tokio-util",
  "triomphe",
  "zenoh-protocol",
 ]
@@ -541,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-rs"
-version = "0.18.2"
+version = "0.20.0"
 dependencies = [
  "axum",
  "bombay-address",
@@ -555,13 +560,16 @@ dependencies = [
  "bombay-timers",
  "bombay-zenoh",
  "bombay-zenoh-config",
+ "bytes",
  "cesr-rs",
+ "ciborium",
  "dhat",
  "futures-util",
  "getrandom 0.4.3",
  "http-body-util",
  "json-event-parser",
  "keri-events",
+ "libc",
  "loom",
  "mnesis",
  "mnesis-store",
@@ -572,6 +580,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tower",
  "triomphe",
  "trybuild",
@@ -590,9 +599,11 @@ dependencies = [
  "bombay-engine",
  "bombay-macros",
  "bombay-timers",
+ "bytes",
  "cesr-rs",
  "futures-util",
  "keri-events",
+ "libc",
  "loom",
  "mnesis",
  "mnesis-fjall",
@@ -602,6 +613,7 @@ dependencies = [
  "proptest",
  "thiserror",
  "tokio",
+ "tokio-util",
  "triomphe",
 ]
 
@@ -641,9 +653,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07acf8720ba3ee804972f9385202d8d52c54cc8ddaf50a9eebf666bd7b797d45"
+checksum = "08f0e4b6a4442af70bcbb84b6496725714a42a085922f666a6b9cc86c6f3ab9b"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -861,6 +873,9 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "byteview"
@@ -2380,9 +2395,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ec09a98bfa542bd4502b976833d8e1336d4265edf9c9b3495adf022a8918fc5"
+checksum = "9874683874a06ae44620ee790a0f930bfc5736d070fcda35efab02badb38e6d1"
 dependencies = [
  "arrayvec",
  "mnesis-macros",
@@ -2391,9 +2406,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-fjall"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06668a845f76f044ee55564155107d7d2630b42ba0b04f0db82a3d0d282f6efe"
+checksum = "a42afae9ba00e076132a94d3574a0d1f4cce888d426033d1a0c896da967d6a36"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2409,9 +2424,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-inmemory"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "615447baade1d64c1b0fb0d97827cab2646a62bf2fa166d0d386528ee11d16b4"
+checksum = "dbf887041443174cb0825944d9579bb42469966f68a20994cbf0c2d428235426"
 dependencies = [
  "bytes",
  "futures",
@@ -2424,9 +2439,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-macros"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86e93a09dab21313efdbc88f886d1d31e51647eef36a48cc8e37f916741f44f8"
+checksum = "e18be97272ae1e8d69cfb50ee10caf734202fc8189188674e6fe0672058b851e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2435,9 +2450,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-store"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb052cb601089a0903d76c7ddbf462496df253538f5f7d1bd0ab9c1b153755fc"
+checksum = "39bd0ede5efbddd87f3a7dbcbfaa3dcad5e45399b5bde0158c8dfe5daec359ee"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2453,9 +2468,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-wake"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76af2158f96184dcf394cff69fa651bf12a046aea975f2aa7109ee725711006c"
+checksum = "defc2dfcb39a2bd2eb8da8c96ebdd7e137f61310247f76814f368e65709adb43"
 dependencies = [
  "foldhash 0.2.0",
  "mnesis-store",
@@ -3867,6 +3882,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

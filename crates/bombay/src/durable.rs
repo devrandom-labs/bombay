@@ -15,7 +15,10 @@ use mnesis_store::{Decode, Encode};
 
 use command::DecidedEvents;
 
-pub use crate::application::AggregateHosting;
+pub use crate::application::{
+    AggregateHosting, ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver,
+    NoReminderDriver,
+};
 pub use crate::domain::durable::{
     CommandGeneration, CommandId, DeduplicationRefusal, DeduplicationStop, HorizonError,
     HostingEpoch, OrdinaryCommandId, RecordedEvidence, ReservedReminderCommand,
@@ -28,9 +31,11 @@ use crate::ports::reminder::{OwnedReminderToken, ReminderDispatch, ReminderDraft
 pub use aggregate::{EntityError, EntityRef, Handled, OutboxDelivery, Recorded, Uncertainty};
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{PrepareError, ReceiptMismatch};
+pub use entities::Entities;
 pub use event_store::{
     ConfiguredStore, FromBackend, FromConfig, FromStore, IntoEventStore, StoreConfig, StoreOf,
 };
+pub use fault_escalation::StoreFaultEscalation;
 pub use ledger::{
     AdvanceError, InboxViolation, IssueError, PolicyError, PolicyValueEvidence, TransferError,
 };
@@ -42,18 +47,24 @@ pub use outbox::{MnesisOutbox, MnesisOutboxError, OutboxMetadataError, OutboxStr
 pub use reminder::{
     MnesisReminders, MnesisRemindersError, ReminderMetadataError, ReminderStreamAddressing,
 };
-pub use replay::{IncompatibleEvent, Quarantine};
+pub use replay::{BackendSnapshots, CustomSnapshots, IncompatibleEvent, NoSnapshots, Quarantine};
+pub use stream_source::MnesisStreamSource;
 
 mod aggregate;
 pub(crate) mod command;
+mod entities;
 mod event_store;
+pub(crate) mod fault_escalation;
 pub(crate) mod ledger;
 mod migration;
+mod mnesis_claim;
 pub(crate) mod mnesis_port;
+pub(crate) mod mnesis_types;
 pub(crate) mod namespace;
 pub(crate) mod outbox;
 pub(crate) mod reminder;
-mod replay;
+pub(crate) mod replay;
+mod stream_source;
 
 pub mod placement;
 

@@ -1,9 +1,7 @@
 //! Narrow Layer 2b placement authority, cluster membership, storm limiter,
 //! active grant table, and bounded in-memory reference authority (`ADR 0001`).
 
-mod active;
 mod membership;
-mod memory;
 mod migration;
 mod restore;
 mod snapshot;
@@ -28,19 +26,19 @@ pub use crate::domain::placement::{
     PlacementMode, PlacementPolicy, PlacementRefusal, PlacementScope, PriorIdentity, PriorRefusal,
     QuiescenceRefusal, ReplicationMode, Resources, RestoreRefusal, VolatileRefusal, VolatileState,
 };
-pub use crate::ports::outbox::OwnedStreamScope;
-
-pub use active::{
+pub use crate::local::active_grant::{
     ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck, ClaimStanding,
     GrantRenewalError, ReconcileOutcome, ReservedScopeSlot, RetirementPace, SlotPromotionError,
 };
+pub use crate::local::placement_memory::{
+    AuthorityClockError, DurableAssignmentConfig, InMemoryPlacementAuthority,
+    InMemoryPlacementConfig,
+};
+pub use crate::ports::outbox::OwnedStreamScope;
+
 pub use membership::{
     MemberEligibility, MembershipCapacityError, MembershipConfig, MembershipPolicy,
     MembershipRefusal, StaticMembership,
-};
-pub use memory::{
-    AuthorityClockError, DurableAssignmentConfig, InMemoryPlacementAuthority,
-    InMemoryPlacementConfig,
 };
 pub use migration::{
     AbortOutcome, AttemptEnd, HandoffRecord, MigrationAuthorityPort, MigrationPortError,

@@ -153,8 +153,9 @@ Zenoh roles:
 - `Network::client_with_strategy(connect, strategy, roots)`
   (`NetworkLayout::Client`) — outbound-only clients selecting
   `ConnectStrategy::PriorityFailover` to dial listed addresses in priority order
-  (stopping at the first connection; no automatic fail-back while connected)
-  with `LinkKeepAlive::standard()`.
+  (stopping at the first connection; call
+  `app.mesh_control().reprobe_preferred_endpoints()` to fail back when a
+  preferred endpoint returns) with `LinkKeepAlive::standard()`.
 - `Network::mobile_client(connect, roots)` (`NetworkLayout::Client`) — roaming
   clients pairing `ConnectStrategy::PriorityFailover` with
   `LinkKeepAlive::cellular()` (60 s lease, 15 s outbound keep-alive interval;

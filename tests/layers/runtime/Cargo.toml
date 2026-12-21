@@ -12,33 +12,38 @@ workspace = true
 
 [features]
 conformance = []
-durable = ["dep:futures-util", "dep:mnesis", "dep:mnesis-store"]
+durable = ["dep:mnesis", "dep:mnesis-store"]
 # Compile feature-gated runtime code without pulling in any transport.
-remote = ["dep:futures-util"]
+remote = []
 
 [dependencies]
 behavior = { workspace = true }
 behavior-actors = { workspace = true }
 bombay-address = { workspace = true }
 bombay-engine = { workspace = true }
-bombay-macros = { version = "0.6.1", path = "../../../crates/bombay-macros" }
+bombay-macros = { version = "0.7.0", path = "../../../crates/bombay-macros" }
+bytes = { workspace = true }
 cesr = { workspace = true }
 communication = { workspace = true }
-futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+futures-util = { workspace = true }
 keri-events = { workspace = true }
 mnesis = { workspace = true, optional = true }
-mnesis-store = { workspace = true, optional = true }
+mnesis-store = { workspace = true, optional = true, features = ["json", "subscription"] }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 timers = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "io-util"] }
+tokio-util = { workspace = true }
 triomphe = { workspace = true }
 
 [dev-dependencies]
 behavior-macros = { workspace = true }
-mnesis-fjall = { workspace = true }
+mnesis-fjall = { workspace = true, features = ["snapshot"] }
 mnesis-inmemory = { workspace = true }
 proptest = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [target.'cfg(bombay_entity_loom)'.dependencies]
 loom = "0.7.2"

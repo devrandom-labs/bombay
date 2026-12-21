@@ -6,11 +6,17 @@ use super::{
 use crate::actors::external::{AsyncRequest, Outcome, Service};
 use crate::address::MailAddr;
 use crate::local::endpoint::ActorSpace;
+use crate::local::process_port::FramedProcessPort;
+use crate::local::stream_port::StreamSubscription;
+use crate::ports::process::{ProcessPortCommand, ProcessPortEvent};
+use crate::ports::stream::{StreamCommand, StreamEvent, StreamSource};
 use crate::topology::Hosts;
 use behavior::{
     ActionItem, Behavior, BehaviorSettlements, ChildCreationOutcome, CreationRejection,
-    InjectEvent, InterpretItem, ItemSettlement, Never, Protocol, RoutedCreation,
+    InjectEvent, InterpretItem, InterpreterRequest, ItemSettlement, Never, NoBirthProtocols,
+    NoReturnToEmitter, OwnedItem, Protocol, RoutedCreation,
 };
+use communication::ControlSender;
 use core::future::Future;
 use core::hash::Hash;
 use std::sync::Arc;
@@ -294,6 +300,175 @@ where
             tasks.spawn_event(async move {
                 Actor::Event::inject_at(Services::run(runner, operation).await)
             });
+            *received = Some(ItemSettlement::Accepted(()));
+        }
+    }
+}
+
+impl<Actor, Spaces, Parent, Bindings, Id, Path>
+    InterpretItem<ProcessPortCommand<Id>, Actor::Event, Path>
+    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Option<FramedProcessPort<Id>>>
+where
+    Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Actor::Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,
+    Id: Clone + Eq + Hash + Send + 'static,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the interpretation loan without capturing the structural path lifetime"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <ProcessPortCommand<Id> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<ProcessPortCommand<Id> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        ProcessPortCommand<Id>: 'a,
+    {
+        async move {
+            if received.is_some() || input.is_none() {
+                return;
+            }
+            let Some(command) = input.take() else {
+                return;
+            };
+            let port = self
+                .services
+                .as_mut()
+                .expect("guarded native startup constructs FramedProcessPort before effects");
+            let tasks = self
+                .activation_tasks
+                .as_mut()
+                .expect("live activation tasks remain installed");
+            let settlement =
+                port.interpret_command(command, &self.control, tasks, self.mailbox_capacity);
+            *received = Some(settlement);
+        }
+    }
+}
+
+impl<Actor, Spaces, Parent, Bindings, Id, Source, Path>
+    InterpretItem<StreamCommand<Id, Source>, Actor::Event, Path>
+    for ApplicationCapabilities<
+        Actor,
+        Spaces,
+        Parent,
+        Bindings,
+        Option<StreamSubscription<Id, Source>>,
+    >
+where
+    Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Actor::Event: InjectEvent<StreamEvent<Id, Source::Item>, Path> + Send + 'static,
+    Id: Clone + Eq + Hash + Send + 'static,
+    Source: StreamSource,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the interpretation loan without capturing the structural path lifetime"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <StreamCommand<Id, Source> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<StreamCommand<Id, Source> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        StreamCommand<Id, Source>: 'a,
+    {
+        async move {
+            if received.is_some() || input.is_none() {
+                return;
+            }
+            let Some(command) = input.take() else {
+                return;
+            };
+            let port = self
+                .services
+                .as_mut()
+                .expect("guarded native startup constructs StreamSubscription before effects");
+            let tasks = self
+                .activation_tasks
+                .as_mut()
+                .expect("live activation tasks remain installed");
+            let settlement =
+                port.interpret_command(command, &self.control, tasks, self.mailbox_capacity);
+            *received = Some(settlement);
+        }
+    }
+}
+
+/// Named concrete runnable executed on an actor's `ActivationTasks` without
+/// `Box<dyn>` erasure or raw `tokio::spawn`.
+pub(crate) trait CustodyRunnable<Event>: Send + 'static {
+    fn run(self, control: ControlSender<Event>) -> impl Future<Output = ()> + Send;
+}
+
+/// Internal Driver-custodied activation task request that receives a clone of
+/// the owning actor's `ControlSender` without `Box<dyn>` or raw `tokio::spawn`.
+pub(crate) struct CustodyTask<R> {
+    runnable: Option<R>,
+}
+
+impl<R> CustodyTask<R> {
+    #[cfg(feature = "durable")]
+    pub(crate) const fn new(runnable: R) -> Self {
+        Self {
+            runnable: Some(runnable),
+        }
+    }
+}
+
+impl<R: Send> OwnedItem for CustodyTask<R> {
+    type Accepted = ();
+    type Rejection = Never;
+    type Prerequisite = Never;
+}
+
+impl<R: Send> InterpreterRequest for CustodyTask<R> {
+    type ReturnToEmitter = NoReturnToEmitter;
+    type LogicalProtocols = NoBirthProtocols;
+}
+
+impl<Actor, Spaces, Parent, Bindings, Services, R, Path>
+    InterpretItem<CustodyTask<R>, Actor::Event, Path>
+    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>
+where
+    Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Actor::Event: Send + 'static,
+    R: CustodyRunnable<Actor::Event>,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the interpretation loan without capturing the structural path lifetime"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <CustodyTask<R> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<CustodyTask<R> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        CustodyTask<R>: 'a,
+    {
+        async move {
+            if received.is_some() || input.is_none() {
+                return;
+            }
+            let Some(mut item) = input.take() else {
+                return;
+            };
+            if let Some(runnable) = item.runnable.take() {
+                let control = self.control.clone();
+                let tasks = self
+                    .activation_tasks
+                    .as_mut()
+                    .expect("live activation tasks remain installed");
+                tasks.spawn(async move {
+                    runnable.run(control).await;
+                    Ok(())
+                });
+            }
             *received = Some(ItemSettlement::Accepted(()));
         }
     }

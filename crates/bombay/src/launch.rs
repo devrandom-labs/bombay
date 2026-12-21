@@ -64,13 +64,6 @@ where
         self
     }
 
-    #[cfg_attr(
-        not(any(feature = "durable", test)),
-        expect(
-            dead_code,
-            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-        )
-    )]
     pub(crate) fn acknowledge_binding(&mut self) {
         if let Some(binding) = self.binding.take() {
             let acknowledgement = binding.send(());
@@ -265,13 +258,6 @@ where
         Self::receive_finish(owned, received, termination_notification).await;
     }
 
-    #[cfg_attr(
-        not(any(feature = "durable", test)),
-        expect(
-            dead_code,
-            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-        )
-    )]
     pub(crate) async fn retire(
         self,
     ) -> (
@@ -578,13 +564,6 @@ where
     clippy::result_large_err,
     reason = "Return the complete original actor rejection by value without adding allocation."
 )]
-#[cfg_attr(
-    not(any(feature = "durable", test)),
-    expect(
-        dead_code,
-        reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-    )
-)]
 pub(crate) async fn spawn_owned_entity_with<B, I>(
     addresses: ActorSpace<B::Protocol>,
     config: Config,
@@ -623,13 +602,6 @@ where
 #[expect(
     clippy::result_large_err,
     reason = "Return the complete original actor rejection by value without adding allocation."
-)]
-#[cfg_attr(
-    not(any(feature = "durable", test)),
-    expect(
-        dead_code,
-        reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-    )
 )]
 async fn spawn_owned_with_mode<Actor, Interpreter, Ingress>(
     addresses: ActorSpace<Actor::Protocol>,

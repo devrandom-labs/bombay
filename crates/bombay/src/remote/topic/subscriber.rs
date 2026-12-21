@@ -7,21 +7,22 @@ use core::error::Error;
 use core::fmt;
 use core::future::{Future, IntoFuture as _, ready};
 use core::marker::PhantomData;
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroU64;
 use core::time::Duration;
 use std::sync::{Arc, Weak};
 
-use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::MissedTickBehavior;
 use zenoh::pubsub::Subscriber;
-use zenoh::sample::{Sample, SampleKind};
+use zenoh::sample::Sample;
 
-use super::super::ingress::{Charged, IngressError, try_charge};
+use super::super::ingress::Charged;
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
+use super::subscriber_ingress::{TopicIngressShared, admit_filtered_sample, ingress_state_to_end};
 use super::{
-    TopicRegistrationError, bounded_deadline, build_topic_authority_request, join_topic_entry,
+    RejectedTopicTask, TopicRegistrationError, TopicRevocationTarget, TopicTaskOwner,
+    bounded_deadline, build_topic_authority_request, join_topic_entry,
 };
 use crate::address::MailAddr;
 use crate::domain::wire::json;
@@ -29,11 +30,10 @@ use crate::domain::wire::topic as wire_topic;
 use crate::observe::Observation;
 use crate::ports::identity::{ProofEvidence, VerificationContext, VerificationInput};
 use crate::ports::topic::{
-    AuthorizationRefusal, BoundedTopicIngress, PublisherKey, RecycledIngressItem, ScopedActorId,
-    SequenceExhausted, SubscriberOverflowNotice, SubscriberOverflowPolicy, TopicCheckpoint,
-    TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation, TopicCheckpointKey,
-    TopicCheckpointPort, TopicCheckpointRevisionState, TopicCheckpointScope, TopicContract,
-    TopicIngressPush, TopicIngressState, TopicName, TopicOperation, TopicProvenanceTracker,
+    AuthorizationRefusal, PublisherKey, ScopedActorId, SequenceExhausted, SubscriberOverflowNotice,
+    TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation,
+    TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointRevisionState, TopicCheckpointScope,
+    TopicContract, TopicIngressState, TopicName, TopicOperation, TopicProvenanceTracker,
     TopicPublicationBinding, TopicSequenceProvenance, TopicSubscriberConfig, TopicSubscriptionEnd,
 };
 use crate::termination::Termination;
@@ -164,147 +164,6 @@ pub enum TopicCheckpointCommitError<CheckpointError: Error + Send + Sync + 'stat
     Store(#[source] TopicCheckpointError<CheckpointError>),
 }
 
-struct TopicIngressShared {
-    ingress: Mutex<BoundedTopicIngress<Charged<Sample>>>,
-    capacity: NonZeroUsize,
-    policy: SubscriberOverflowPolicy,
-    permits: Arc<Semaphore>,
-    data_notify: Notify,
-    terminal_notify: Notify,
-}
-
-impl TopicIngressShared {
-    fn new(capacity: NonZeroUsize, policy: SubscriberOverflowPolicy) -> Self {
-        // `capacity` permits for queued samples plus `1` for `&mut self` `recv()` in-flight verification.
-        let total_permits = capacity.get().saturating_add(1).min(Semaphore::MAX_PERMITS);
-        Self {
-            ingress: Mutex::new(BoundedTopicIngress::new(capacity, policy)),
-            capacity,
-            policy,
-            permits: Arc::new(Semaphore::new(total_permits)),
-            data_notify: Notify::new(),
-            terminal_notify: Notify::new(),
-        }
-    }
-
-    fn latch_terminal(&self, terminal: TopicIngressState) -> TopicSubscriptionEnd {
-        let (final_state, drained) = {
-            let mut ingress = self.ingress.lock();
-            let drained = ingress.terminate(terminal);
-            (ingress.state(), drained)
-        };
-        // Drop drained `Charged<Sample>` values strictly outside the mutex.
-        drop(drained);
-        self.terminal_notify.notify_one();
-        self.data_notify.notify_one();
-        ingress_state_to_end(final_state).unwrap_or(TopicSubscriptionEnd::Closed)
-    }
-
-    fn current_terminal(&self) -> Option<TopicSubscriptionEnd> {
-        let state = {
-            let ingress = self.ingress.lock();
-            ingress.state()
-        };
-        ingress_state_to_end(state)
-    }
-
-    fn admit_sample(&self, sample: Sample) {
-        let mut dropped_sample = None;
-        let mut evicted_sample = None;
-        let mut drained_items = Vec::new();
-        let mut wake_data = false;
-        let mut wake_terminal = false;
-        {
-            let mut ingress = self.ingress.lock();
-            if ingress.state() != TopicIngressState::Active {
-                dropped_sample = Some(sample);
-            } else if ingress.len() < self.capacity.get() {
-                match try_charge(&self.permits, sample) {
-                    Ok(charged) => match ingress.push(charged) {
-                        TopicIngressPush::Admitted => {
-                            wake_data = true;
-                        }
-                        TopicIngressPush::EvictedOldest { evicted, .. } => {
-                            drained_items.push(evicted);
-                            wake_data = true;
-                        }
-                        TopicIngressPush::DroppedNewest { .. }
-                        | TopicIngressPush::RejectedTerminal(_) => {}
-                        TopicIngressPush::TrippedOverflow { drained, .. } => {
-                            drained_items = drained;
-                            wake_terminal = true;
-                            wake_data = true;
-                        }
-                    },
-                    Err(IngressError::Capacity { original, .. }) => {
-                        dropped_sample = Some(original);
-                        if let TopicIngressPush::TrippedOverflow { drained, .. } =
-                            ingress.record_overflow::<Sample>()
-                        {
-                            drained_items = drained;
-                            wake_terminal = true;
-                            wake_data = true;
-                        }
-                    }
-                    Err(IngressError::Queue { .. }) => {}
-                }
-            } else if self.policy == SubscriberOverflowPolicy::DropOldest {
-                match ingress.evict_oldest_and_replace(|oldest| RecycledIngressItem {
-                    admitted: Charged {
-                        original: sample,
-                        permit: oldest.permit,
-                    },
-                    evicted: oldest.original,
-                }) {
-                    TopicIngressPush::EvictedOldest { evicted, .. } => {
-                        evicted_sample = Some(evicted);
-                        wake_data = true;
-                    }
-                    TopicIngressPush::TrippedOverflow { drained, .. } => {
-                        drained_items = drained;
-                        wake_terminal = true;
-                        wake_data = true;
-                    }
-                    TopicIngressPush::Admitted
-                    | TopicIngressPush::DroppedNewest { .. }
-                    | TopicIngressPush::RejectedTerminal(_) => {}
-                }
-            } else {
-                dropped_sample = Some(sample);
-                if let TopicIngressPush::TrippedOverflow { drained, .. } =
-                    ingress.record_overflow::<Sample>()
-                {
-                    drained_items = drained;
-                    wake_terminal = true;
-                    wake_data = true;
-                }
-            }
-        }
-        // Dispose rejected/evicted/drained samples strictly outside the mutex.
-        drop(dropped_sample);
-        drop(evicted_sample);
-        drop(drained_items);
-        if wake_terminal {
-            self.terminal_notify.notify_one();
-        }
-        if wake_data {
-            self.data_notify.notify_one();
-        }
-    }
-}
-
-const fn ingress_state_to_end(state: TopicIngressState) -> Option<TopicSubscriptionEnd> {
-    match state {
-        TopicIngressState::Active => None,
-        TopicIngressState::Closed => Some(TopicSubscriptionEnd::Closed),
-        TopicIngressState::OwnerRetired => Some(TopicSubscriptionEnd::OwnerRetired),
-        TopicIngressState::Revoked(refusal) => Some(TopicSubscriptionEnd::Revoked(refusal)),
-        TopicIngressState::Overflowed { dropped } => {
-            Some(TopicSubscriptionEnd::Overflowed { dropped })
-        }
-    }
-}
-
 /// Live, permission-gated, actor-scoped Zenoh topic subscriber (`TOPIC-01..05`).
 ///
 /// `Checkpoints = NoCheckpoint` represents an [`TopicContract::Ephemeral`]
@@ -400,6 +259,16 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
             return Err(self
                 .shared
                 .latch_terminal(TopicIngressState::Revoked(refusal)));
+        }
+        if self
+            .mesh
+            .identity_ref()
+            .authorize_topic_subscribe(self.mesh.caller_ref(), &self.topic)
+            .is_err()
+        {
+            return Err(self
+                .shared
+                .latch_terminal(TopicIngressState::Revoked(AuthorizationRefusal::Hosting)));
         }
         Ok(())
     }
@@ -509,6 +378,13 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         let now = identity.authority_time();
         let effective_expiry = decoded.binding.expires_at.0.min(claims.expires_at.0);
         if now.0 >= effective_expiry {
+            return None;
+        }
+        if self
+            .mesh
+            .check_topic_publication_revision(&decoded.binding)
+            .is_err()
+        {
             return None;
         }
         if identity
@@ -805,10 +681,17 @@ fn evaluate_watchdog_tick<Id: MeshIdentity>(
         TopicOperation::Subscribe,
         &context.actor,
     );
-    mesh.identity_ref()
-        .authorize_topic(&request)
-        .err()
-        .map(TopicIngressState::Revoked)
+    if let Err(refusal) = mesh.identity_ref().authorize_topic(&request) {
+        return Some(TopicIngressState::Revoked(refusal));
+    }
+    if mesh
+        .identity_ref()
+        .authorize_topic_subscribe(mesh.caller_ref(), &context.topic)
+        .is_err()
+    {
+        return Some(TopicIngressState::Revoked(AuthorizationRefusal::Hosting));
+    }
+    None
 }
 
 async fn next_recheck_tick(ticker: &mut Option<tokio::time::Interval>) {
@@ -942,6 +825,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .declare_topic_subscriber(route_key, Arc::clone(&shared))
             .await?;
 
+        let auth_request = build_topic_authority_request(
+            self,
+            &request.topic,
+            contract,
+            TopicOperation::Subscribe,
+            &request.actor,
+        );
         let (stop, stopped) = oneshot::channel();
         let watchdog_context = SubscriberWatchdogContext {
             topic: request.topic.clone(),
@@ -957,21 +847,29 @@ impl<Id: MeshIdentity> Mesh<Id> {
             watchdog_context,
             stopped,
         ));
-        let registration_id = match self.register_topic_task(&request.owner_termination, stop, task)
-        {
-            Ok(id) => id,
-            Err((reason, entry)) => {
-                let _ended = shared.latch_terminal(match reason {
-                    TopicRegistrationError::MeshClosed => TopicIngressState::Closed,
-                    TopicRegistrationError::OwnerRetired => TopicIngressState::OwnerRetired,
-                });
-                drop(join_topic_entry(entry).await);
-                return Err(match reason {
-                    TopicRegistrationError::MeshClosed => TopicSubscribeError::MeshClosed,
-                    TopicRegistrationError::OwnerRetired => TopicSubscribeError::OwnerRetired,
-                });
-            }
+        let grant_issuer = identity.topic_grant_issuer(&request.topic);
+        let owner = TopicTaskOwner {
+            principal: auth_request.principal,
+            controller: request.actor.controller.clone(),
+            grant_issuer,
+            authority_revision: auth_request.authority_revision,
+            target: TopicRevocationTarget::Subscriber(Arc::clone(&shared)),
         };
+        let registration_id =
+            match self.register_topic_task(&request.owner_termination, owner, stop, task) {
+                Ok(id) => id,
+                Err(RejectedTopicTask { reason, entry }) => {
+                    let _ended = shared.latch_terminal(match reason {
+                        TopicRegistrationError::MeshClosed => TopicIngressState::Closed,
+                        TopicRegistrationError::OwnerRetired => TopicIngressState::OwnerRetired,
+                    });
+                    drop(join_topic_entry(*entry).await);
+                    return Err(match reason {
+                        TopicRegistrationError::MeshClosed => TopicSubscribeError::MeshClosed,
+                        TopicRegistrationError::OwnerRetired => TopicSubscribeError::OwnerRetired,
+                    });
+                }
+            };
         Ok(TopicSubscriber {
             mesh: Arc::clone(self),
             registration_id: Some(registration_id),
@@ -1015,6 +913,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         identity
             .authorize_topic(&auth_request)
             .map_err(TopicSubscribeError::Revoked)?;
+        identity
+            .authorize_topic_subscribe(self.caller_ref(), &request.topic)
+            .map_err(|_denial| TopicSubscribeError::Revoked(AuthorizationRefusal::Hosting))?;
         Ok(route_key)
     }
 
@@ -1034,37 +935,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .await
             .map_err(TopicSubscribeError::Declaration)
     }
-}
-
-fn sample_header_admissible(
-    sample: &Sample,
-    expected_route_key: &str,
-    limits: &json::Limits,
-) -> bool {
-    if sample.kind() != SampleKind::Put {
-        return false;
-    }
-    // Reject mismatched/wildcard key expressions before inspecting payload or charging permits.
-    if sample.key_expr().as_str() != expected_route_key {
-        return false;
-    }
-    let Some(attachment) = sample.attachment() else {
-        return false;
-    };
-    sample.payload().len() <= limits.input_bytes.get()
-        && attachment.len() <= limits.proof_bytes.get()
-}
-
-fn admit_filtered_sample(
-    shared: &TopicIngressShared,
-    sample: Sample,
-    expected_route_key: &str,
-    limits: &json::Limits,
-) {
-    if !sample_header_admissible(&sample, expected_route_key, limits) {
-        return;
-    }
-    shared.admit_sample(sample);
 }
 
 fn seed_initial_tracker<ProviderError, CheckpointError>(
@@ -1096,71 +966,4 @@ where
             })?;
     }
     Ok(tracker)
-}
-
-#[cfg(test)]
-mod tests {
-    use core::num::NonZeroUsize;
-
-    use zenoh::key_expr::KeyExpr;
-    use zenoh::sample::SampleBuilder;
-
-    use super::*;
-
-    #[test]
-    fn filtered_ingress_rejects_wildcard_key_and_delete_without_charging_permits() {
-        let expected_key = "bombay/v1-topic/dep-a/tenant-a/orders/created";
-        let limits = json::Limits::default();
-        let shared = TopicIngressShared::new(
-            NonZeroUsize::new(1).expect("non-zero capacity"),
-            SubscriberOverflowPolicy::FailSubscription,
-        );
-
-        let wildcard_sample = SampleBuilder::put(
-            KeyExpr::try_from("bombay/v1-topic/**").expect("valid wildcard keyexpr"),
-            b"{}".as_slice(),
-        )
-        .attachment(b"proof".as_slice())
-        .into();
-        admit_filtered_sample(&shared, wildcard_sample, expected_key, &limits);
-        let state_after_wildcard = shared.current_terminal();
-        assert_eq!(state_after_wildcard, None);
-        assert_eq!(shared.permits.available_permits(), 2);
-
-        let delete_sample =
-            SampleBuilder::delete(KeyExpr::try_from(expected_key).expect("valid concrete keyexpr"))
-                .attachment(b"proof".as_slice())
-                .into();
-        admit_filtered_sample(&shared, delete_sample, expected_key, &limits);
-        let state_after_delete = shared.current_terminal();
-        assert_eq!(state_after_delete, None);
-        assert_eq!(shared.permits.available_permits(), 2);
-
-        let valid_sample = SampleBuilder::put(
-            KeyExpr::try_from(expected_key).expect("valid concrete keyexpr"),
-            b"{}".as_slice(),
-        )
-        .attachment(b"proof".as_slice())
-        .into();
-        admit_filtered_sample(&shared, valid_sample, expected_key, &limits);
-        assert_eq!(shared.permits.available_permits(), 1);
-        assert_eq!(shared.current_terminal(), None);
-
-        // Even with the 1-slot capacity saturated, another wildcard/delete frame
-        // must NOT trip FailSubscription.
-        let second_wildcard = SampleBuilder::put(
-            KeyExpr::try_from("bombay/v1-topic/**").expect("valid wildcard keyexpr"),
-            b"{}".as_slice(),
-        )
-        .attachment(b"proof".as_slice())
-        .into();
-        admit_filtered_sample(&shared, second_wildcard, expected_key, &limits);
-        let second_delete =
-            SampleBuilder::delete(KeyExpr::try_from(expected_key).expect("valid concrete keyexpr"))
-                .attachment(b"proof".as_slice())
-                .into();
-        admit_filtered_sample(&shared, second_delete, expected_key, &limits);
-        assert_eq!(shared.current_terminal(), None);
-        assert_eq!(shared.permits.available_permits(), 1);
-    }
 }

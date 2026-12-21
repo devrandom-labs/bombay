@@ -1,14 +1,10 @@
 //! Named shutdown and retirement outcomes for local entity families.
 
-#[cfg(feature = "durable")]
 use std::any::Any;
 
-#[cfg(feature = "durable")]
 use tokio::task::JoinError;
 
-use super::{ActivationId, EntityId, RetirementMode};
-#[cfg(feature = "durable")]
-use super::{EntityMetrics, EntityRetirementFailure};
+use super::{ActivationId, EntityId, EntityMetrics, EntityRetirementFailure, RetirementMode};
 
 /// Final slot state observed for one entity during family shutdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,7 +72,6 @@ pub enum EntityShutdown<TaskFailure, RetirementFailure, Id> {
 }
 
 /// Complete shutdown, metrics and original disposal failure of one Entity family.
-#[cfg(feature = "durable")]
 #[derive(Debug)]
 #[must_use = "family shutdown and independent disposal custody require explicit consumption"]
 pub struct FamilyRetirement<Id> {
@@ -86,7 +81,6 @@ pub struct FamilyRetirement<Id> {
 }
 
 /// Owned components returned by [`FamilyRetirement::into_parts`].
-#[cfg(feature = "durable")]
 #[derive(Debug)]
 #[must_use = "family shutdown and independent disposal custody require explicit consumption"]
 pub struct FamilyRetirementParts<Id> {
@@ -98,7 +92,6 @@ pub struct FamilyRetirementParts<Id> {
     pub disposal_failure: Option<Box<dyn Any + Send>>,
 }
 
-#[cfg(feature = "durable")]
 impl<Id> FamilyRetirement<Id> {
     pub(crate) fn new(
         shutdown: EntityShutdown<JoinError, EntityRetirementFailure, Id>,

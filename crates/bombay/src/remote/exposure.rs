@@ -7,10 +7,13 @@ use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use zenoh::query::{Query, Queryable};
 
+use super::binary_envelope;
 use super::envelope;
 use super::ingress::Charged;
 use super::json;
-use super::mesh::{Admission, CallOutput, Mesh, MeshCloseError, MeshIdentity, Responder, Sealed};
+use super::mesh::{
+    Admission, CallOutput, EncodedOutput, Mesh, MeshCloseError, MeshIdentity, Responder, Sealed,
+};
 use crate::domain::wire::query::{
     CommittedFraming, ExpectedEpoch, MilestoneMode, OwnershipEpoch, QueryWireDirective,
     ResponderIdentity,
@@ -163,8 +166,15 @@ async fn seal_committed_reply<Id: MeshIdentity>(
     } else {
         CommittedFraming::Explicit
     };
-    let reply =
-        envelope::encode_committed_reply(binding, responder, framing, output.value_ref()).ok()?;
+    let reply = match output.encoded_ref() {
+        EncodedOutput::Json(value) => {
+            envelope::encode_committed_reply(binding, responder, framing, value).ok()?
+        }
+        EncodedOutput::Binary(bytes) => {
+            binary_envelope::encode_binary_committed_reply(binding, responder, framing, bytes)
+                .ok()?
+        }
+    };
     // Outbound `CommittedReply` intentionally skips local `input_bytes`/`json::check` drops so
     // the caller's ingress `verify_reply_sample` surfaces exact `Uncertain(WireLimits(InputBytes |
     // ProofBytes))` instead of opaque `NoReply` (preserving pre-#476

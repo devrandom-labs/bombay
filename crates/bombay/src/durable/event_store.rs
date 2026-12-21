@@ -9,6 +9,7 @@ use mnesis_store::{JsonCodec, Store};
 
 use crate::entity::{DirectoryConfig, EntityCapacity};
 
+use super::fault_escalation::StoreFaultEscalation;
 use super::mnesis_port::{Assigned, FamilyPort, Streams};
 use super::{AssignedKeys, DurabilityMode, Namespace};
 
@@ -40,6 +41,7 @@ pub struct StoreConfig<Backend, Codec = JsonCodec, Authority = Infallible> {
     streams: Streams<Authority>,
     directory: DirectoryConfig,
     capacity: EntityCapacity,
+    fault_escalation: StoreFaultEscalation,
 }
 
 impl<Backend> StoreConfig<Backend> {
@@ -53,6 +55,7 @@ impl<Backend> StoreConfig<Backend> {
             streams: Streams::Dedicated,
             directory: DirectoryConfig::default(),
             capacity: EntityCapacity::standard(),
+            fault_escalation: StoreFaultEscalation::default(),
         }
     }
 }
@@ -73,7 +76,15 @@ impl<Backend, Codec, Authority> StoreConfig<Backend, Codec, Authority> {
             streams: self.streams,
             directory: self.directory,
             capacity: self.capacity,
+            fault_escalation: self.fault_escalation,
         }
+    }
+
+    /// Configure how the node reacts to fatal durability or persistence faults (`B5`).
+    #[must_use]
+    pub const fn fault_escalation(mut self, policy: StoreFaultEscalation) -> Self {
+        self.fault_escalation = policy;
+        self
     }
 
     /// Set the default sharded directory configuration for aggregates on this store.
@@ -126,6 +137,7 @@ impl<Backend, Codec> StoreConfig<Backend, Codec> {
             },
             directory: self.directory,
             capacity: self.capacity,
+            fault_escalation: self.fault_escalation,
         }
     }
 }
@@ -144,6 +156,16 @@ pub struct ConfiguredStore<Backend, Codec = JsonCodec, Authority = Infallible> {
     pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority>>,
     pub(crate) directory: DirectoryConfig,
     pub(crate) capacity: EntityCapacity,
+}
+
+impl<Backend, Codec, Authority> Clone for ConfiguredStore<Backend, Codec, Authority> {
+    fn clone(&self) -> Self {
+        Self {
+            family: Arc::clone(&self.family),
+            directory: self.directory,
+            capacity: self.capacity,
+        }
+    }
 }
 
 impl<Backend, Codec, Authority> fmt::Debug for ConfiguredStore<Backend, Codec, Authority> {
@@ -228,11 +250,12 @@ where
 impl<Backend, Codec, Authority> StoreConfig<Backend, Codec, Authority> {
     pub(crate) fn configure(self) -> ConfiguredStore<Backend, Codec, Authority> {
         ConfiguredStore {
-            family: Arc::new(FamilyPort {
-                store: self.store,
-                codec: self.codec,
-                streams: self.streams,
-            }),
+            family: Arc::new(FamilyPort::new(
+                self.store,
+                self.codec,
+                self.streams,
+                self.fault_escalation,
+            )),
             directory: self.directory,
             capacity: self.capacity,
         }

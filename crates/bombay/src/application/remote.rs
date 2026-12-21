@@ -2,23 +2,24 @@
 
 use core::fmt;
 use core::future::Future;
+use core::hash::Hash;
 use core::num::NonZeroU64;
 use core::ops::Deref;
 use core::time::Duration;
 use std::sync::Arc;
 
-use behavior::{EstablishedRecipient, Protocol};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use behavior::Protocol;
+#[cfg(feature = "durable")]
+use tokio::sync::mpsc;
 
-use super::actor::{ActorRef, LocalCallError, RegisteredActor};
+use super::actor::{ActorRef, LocalCallError, MethodCalls, ProtocolOf, RegisteredActor};
 use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
+use super::keyed_pool::{KeyedPoolRef, KeyedPooled, StartedKeyedPool};
 use super::registration::{
-    HasActor, Registration, StartEntry, StartRegistration, StartRegistrations, Started,
-    StartupError, StartupRefusal,
+    Registration, StartEntry, StartRegistration, StartRegistrations, Started, StartupError,
+    StartupRefusal,
 };
-use super::{App, Custody, Pooled, Registrations, RunningApp, Supervised};
-use crate::address::MailAddr;
+use super::{App, Custody, Pooled, RunningApp, Supervised};
 #[cfg(feature = "durable")]
 use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
@@ -29,17 +30,11 @@ use crate::ports::identity::{
     ActorName, AdvertisedProtocol, DeploymentMode, ForwardingSupport, IdentityNameError, NodeAid,
     OperationPermission, ScopedActorId,
 };
-use crate::ports::topic::{
-    TopicCheckpointPort, TopicEffectEvent, TopicName, TopicPublisherConfig, TopicSubscriberConfig,
-};
 use crate::remote_adapter::{
     CallOutput, DuplicateResponderPolicy, ExpectedEpoch, Exposure, FanOutCaller, FanOutReadOptions,
-    ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError, MeshIdentity,
-    MeshStartupError, MilestoneMode, OperationMutability, OperationPolicy, OutboxExposure,
-    OutboxPeerResolver, OutboxResponder, PlacedSessionEnd, ReadConsolidation, RemoteCaller,
-    RemoteRefusal, Responder, TopicCapabilityService, TopicPublishError, TopicPublisher,
-    TopicSubscribeError, TopicSubscriber, TopicSubscriberOpenRequest, ZenohOutboxTransport,
-    actor_key,
+    ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError, MeshControl, MeshIdentity,
+    MeshStartupError, MilestoneMode, OperationMutability, OperationPolicy, PlacedSessionEnd,
+    ReadConsolidation, RemoteCaller, RemoteRefusal, Responder, actor_key,
 };
 use crate::terminal::ShutdownReport;
 
@@ -209,6 +204,14 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
         }))
     }
 
+    #[cfg(feature = "durable")]
+    fn fault_withdraw_hook(
+        running: &MeshNode<Id>,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<Option<mpsc::Sender<()>>, StartupRefusal>> + Send {
+        super::remote_fault::start_fault_withdrawal(Arc::clone(&running.mesh), custody)
+    }
+
     async fn expose<'a, Actors: StartRegistrations>(
         running: &'a mut MeshNode<Id>,
         actors: &'a Actors::Running,
@@ -279,6 +282,10 @@ pub trait Meshed: AppIdentity {
     /// The configured mesh identity.
     type Id: MeshIdentity;
 
+    /// Inspect the configured mesh [`NetworkLayoutKind`](crate::remote::NetworkLayoutKind) before startup.
+    #[doc(hidden)]
+    fn configured_layout_kind(&self) -> crate::remote::NetworkLayoutKind;
+
     /// The running mesh.
     #[allow(
         private_interfaces,
@@ -289,6 +296,10 @@ pub trait Meshed: AppIdentity {
 
 impl<Id: MeshIdentity> Meshed for ConfiguredIdentity<Id> {
     type Id = Id;
+
+    fn configured_layout_kind(&self) -> crate::remote::NetworkLayoutKind {
+        self.identity.network().layout.kind()
+    }
 
     #[allow(
         private_interfaces,
@@ -305,12 +316,18 @@ pub enum DispatchError {
     /// The actor has no remote method of this name.
     #[error("the actor has no remote method `{0}`")]
     UnknownMethod(Box<str>),
-    /// The arguments do not decode as the method's arguments.
+    /// The arguments do not decode as the method's JSON arguments.
     #[error("the call arguments did not decode")]
     Arguments(#[source] serde_json::Error),
-    /// The method's output did not encode.
+    /// The arguments do not decode as the method's binary arguments (`B12`).
+    #[error("the binary call arguments did not decode")]
+    BinaryArguments(#[source] crate::remote_adapter::BinaryWireError),
+    /// The method's JSON output did not encode.
     #[error("the method output did not encode")]
     Output(#[source] serde_json::Error),
+    /// The method's binary output did not encode (`B12`).
+    #[error("the binary method output did not encode")]
+    BinaryOutput(#[source] crate::remote_adapter::BinaryWireError),
     /// The local actor did not answer the call.
     #[error("the local actor did not answer the call")]
     Local(#[from] LocalCallError),
@@ -399,6 +416,147 @@ impl<A> Supervised<A> {
         A: RemoteActor,
     {
         Exposed { registration: self }
+    }
+}
+
+/// Key-routed local actor family (`KeyedPoolRef` or `VirtualActors`) capable of
+/// projecting an [`ActorRef<Actor>`] for a decoded [`KeyedRemoteActor::RouteKey`] (`B4`, `B15`).
+pub trait KeyedActorTarget<Actor: RegisteredActor, Key>: Send + Sync {
+    /// Project an [`ActorRef<Actor>`] targeting `key`.
+    fn for_key(&self, key: Key) -> ActorRef<Actor>;
+}
+
+impl<Actor, Key> KeyedActorTarget<Actor, Key> for KeyedPoolRef<Actor, Key>
+where
+    Actor: MethodCalls + RegisteredActor,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+{
+    fn for_key(&self, key: Key) -> ActorRef<Actor> {
+        Self::for_key(self, key)
+    }
+}
+
+/// A [`RemoteActor`] whose methods each declare `#[bombay(route_key)]` so inbound
+/// remote calls route directly into a [`KeyedPooled`] shard or [`VirtualActors`](super::VirtualActors) (`B4`, `B15`).
+pub trait KeyedRemoteActor: RemoteActor + MethodCalls {
+    /// Concrete partition key extracted from inbound method arguments.
+    type RouteKey: Ord + Hash + Clone + Send + Sync + 'static;
+
+    /// Decode an authenticated inbound call, extract [`Self::RouteKey`], and
+    /// dispatch onto `target.for_key(key)`.
+    fn dispatch_keyed<Target>(
+        target: &Target,
+        call: InboundCall,
+    ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_
+    where
+        Target: KeyedActorTarget<Self, Self::RouteKey>;
+}
+
+/// Key-routed remote exposure for a [`KeyedPooled`] actor (`B4`).
+#[derive(Debug)]
+pub struct ExposedKeyed<Actor, Key> {
+    registration: KeyedPooled<Actor, Key>,
+}
+
+impl<Actor, Key> KeyedPooled<Actor, Key> {
+    /// Expose this keyed worker pool on the mesh, routing each verified call
+    /// by its `#[bombay(route_key)]` parameter (`B4`).
+    pub fn expose_keyed(self) -> ExposedKeyed<Actor, Key>
+    where
+        Actor: KeyedRemoteActor<RouteKey = Key>,
+        Key: Ord + Hash + Clone + Send + Sync + 'static,
+    {
+        ExposedKeyed { registration: self }
+    }
+}
+
+impl<Actor, Key, Store, Identity> Registration<Store, Identity, ExposedRegistration>
+    for ExposedKeyed<Actor, Key>
+where
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    KeyedPooled<Actor, Key>: StartEntry<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+    Identity: Meshed,
+{
+    type Entry = Self;
+
+    fn entry(self, _store: &Store) -> Self {
+        self
+    }
+}
+
+pub(super) struct KeyedDispatcher<Actor: KeyedRemoteActor, Target> {
+    pub(super) target: Target,
+    pub(super) actor: core::marker::PhantomData<fn() -> Actor>,
+}
+
+impl<Actor, Target> Responder for KeyedDispatcher<Actor, Target>
+where
+    Actor: KeyedRemoteActor,
+    Target: KeyedActorTarget<Actor, Actor::RouteKey> + 'static,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+{
+    type Error = DispatchError;
+
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        Actor::operation_permission(method)
+    }
+
+    fn mutability(&self, method: &str) -> Option<OperationMutability> {
+        Actor::operation_mutability(method)
+    }
+
+    fn respond(
+        &self,
+        call: InboundCall,
+    ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
+        Actor::dispatch_keyed(&self.target, call)
+    }
+}
+
+impl<Actor, Key> StartEntry for ExposedKeyed<Actor, Key>
+where
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    KeyedPooled<Actor, Key>: StartEntry<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+{
+    type Key = Actor;
+    type Started = StartedKeyedPool<Actor, Key>;
+
+    fn check(&self) -> Result<(), StartupRefusal> {
+        StartEntry::check(&self.registration)
+    }
+
+    fn exposed_protocol() -> Option<&'static str> {
+        Some(<Actor as RemoteActor>::PROTOCOL)
+    }
+
+    fn exposed_schema_version() -> NonZeroU64 {
+        <Actor as RemoteActor>::SCHEMA_VERSION
+    }
+
+    fn start(
+        self,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<StartedKeyedPool<Actor, Key>, StartupRefusal>> + Send + '_
+    {
+        StartEntry::start(self.registration, custody)
+    }
+
+    async fn expose<Id: MeshIdentity>(
+        started: &StartedKeyedPool<Actor, Key>,
+        mesh: &Arc<Mesh<Id>>,
+    ) -> Result<Option<Exposure>, MeshStartupError> {
+        let responder = KeyedDispatcher::<Actor, _> {
+            target: KeyedPoolRef::from_started(started, started.allocations().clone()),
+            actor: core::marker::PhantomData,
+        };
+        mesh.expose(<Actor as RemoteActor>::PROTOCOL, responder)
+            .await
+            .map(Some)
     }
 }
 
@@ -497,6 +655,10 @@ impl<A: RemoteActor, Id: MeshIdentity> RemoteRef<A, Id> {
             client: caller.clone().into(),
             caller,
         }
+    }
+
+    pub(crate) fn from_caller(caller: RemoteCaller<Id>) -> Self {
+        Self::new(caller)
     }
 
     /// This reference with every call waiting at most `timeout` for its reply.
@@ -656,6 +818,10 @@ impl<A: RemoteFanOutActor, Id: MeshIdentity> RemoteFanOutRef<A, Id> {
         }
     }
 
+    pub(crate) fn from_caller(caller: FanOutCaller<Id>) -> Self {
+        Self::new(caller)
+    }
+
     /// Apply explicit fan-out target, consolidation, responder bound, epoch, and timeout options.
     #[must_use]
     pub fn with_options(self, options: FanOutReadOptions) -> Self {
@@ -690,14 +856,14 @@ impl<A: RemoteFanOutActor, Id: MeshIdentity> fmt::Debug for RemoteFanOutRef<A, I
     }
 }
 
-fn actor_operation_policy<A: RemoteActor>(method: &str) -> Option<OperationPolicy> {
+pub(crate) fn actor_operation_policy<A: RemoteActor>(method: &str) -> Option<OperationPolicy> {
     Some(OperationPolicy {
         permission: A::operation_permission(method)?,
         mutability: A::operation_mutability(method)?,
     })
 }
 
-fn resolve_topic_actor<A: RegisteredActor, Id: MeshIdentity>(
+pub(crate) fn resolve_topic_actor<A: RegisteredActor, Id: MeshIdentity>(
     mesh: &Mesh<Id>,
     explicit_name: Option<ActorName>,
 ) -> Result<ScopedActorId, IdentityNameError> {
@@ -715,7 +881,7 @@ fn resolve_topic_actor<A: RegisteredActor, Id: MeshIdentity>(
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
+impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
     /// The mesh session's runtime id, which the `#486` live campaign peers report so the
     /// orchestrator can render per-`ZenohId` router ACLs after every restart.
     #[cfg(test)]
@@ -724,6 +890,16 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Sto
         Identity: Meshed,
     {
         Identity::mesh(&self.mesh).runtime()
+    }
+
+    /// Obtain a cloneable runtime [`MeshControl`] handle for roaming LAN fail-back,
+    /// dynamic connect-endpoint updates, and immediate principal revocation eviction (`B11`).
+    #[must_use]
+    pub fn mesh_control(&self) -> MeshControl<<Identity as Meshed>::Id>
+    where
+        Identity: Meshed,
+    {
+        MeshControl::new(Arc::clone(Identity::mesh(&self.mesh)))
     }
 
     /// The typed reference of actor `A` exposed on the peer node `peer`.
@@ -761,227 +937,6 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Sto
             actor_operation_policy::<A>,
         )?;
         Ok(RemoteFanOutRef::new(caller))
-    }
-
-    /// Open an authorized, actor-scoped distributed [`TopicPublisher`] bound to
-    /// registered actor `A`'s lifecycle (`TOPIC-01`, `TOPIC-02`, `TOPIC-04`).
-    ///
-    /// # Errors
-    /// Returns [`TopicPublishError`] if actor-name resolution fails, local
-    /// publish authority is refused, `A` has retired, the mesh is closed, or
-    /// Zenoh rejects declaration.
-    pub async fn topic_publisher<A, Payload, Index>(
-        &self,
-        topic: TopicName,
-        config: TopicPublisherConfig,
-    ) -> Result<
-        TopicPublisher<Payload, <Identity as Meshed>::Id>,
-        TopicPublishError<<<Identity as Meshed>::Id as MeshIdentity>::Error>,
-    >
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        Payload: Serialize + Send + Sync + 'static,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, config.actor_name().cloned())
-            .map_err(TopicPublishError::InvalidActorName)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        mesh.open_topic_publisher(topic, config, actor, termination)
-            .await
-    }
-
-    /// Open an authorized, actor-scoped
-    /// [`TopicContract::Ephemeral`](crate::ports::topic::TopicContract::Ephemeral)
-    /// [`TopicSubscriber`] bound to registered actor `A`'s lifecycle
-    /// (`TOPIC-01..04`).
-    ///
-    /// # Errors
-    /// Returns [`TopicSubscribeError`] if actor-name resolution fails, local
-    /// subscribe authority is refused, `A` has retired, the mesh is closed, or
-    /// Zenoh rejects declaration.
-    pub async fn topic_subscriber<A, Payload, Index>(
-        &self,
-        topic: TopicName,
-        config: TopicSubscriberConfig,
-    ) -> Result<
-        TopicSubscriber<Payload, <Identity as Meshed>::Id>,
-        TopicSubscribeError<<<Identity as Meshed>::Id as MeshIdentity>::Error>,
-    >
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        Payload: DeserializeOwned + Send + 'static,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, config.actor_name().cloned())
-            .map_err(TopicSubscribeError::InvalidActorName)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        mesh.open_ephemeral_topic_subscriber(TopicSubscriberOpenRequest {
-            topic,
-            config,
-            actor,
-            owner_termination: termination,
-        })
-        .await
-    }
-
-    /// Open an authorized, actor-scoped
-    /// [`TopicContract::ReplayableHistory`](crate::ports::topic::TopicContract::ReplayableHistory)
-    /// [`TopicSubscriber`] seeded from `checkpoints` before Zenoh declaration
-    /// (`TOPIC-01..05`).
-    ///
-    /// # Errors
-    /// Returns [`TopicSubscribeError`] if actor-name resolution fails, local
-    /// subscribe authority is refused, initial checkpoint loading fails, `A`
-    /// has retired, the mesh is closed, or Zenoh rejects declaration.
-    pub async fn replayable_topic_subscriber<A, Payload, Index, Checkpoints>(
-        &self,
-        topic: TopicName,
-        config: TopicSubscriberConfig,
-        checkpoints: Arc<Checkpoints>,
-    ) -> Result<
-        TopicSubscriber<Payload, <Identity as Meshed>::Id, Checkpoints>,
-        TopicSubscribeError<<<Identity as Meshed>::Id as MeshIdentity>::Error, Checkpoints::Error>,
-    >
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        Payload: DeserializeOwned + Send + 'static,
-        Checkpoints: TopicCheckpointPort,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, config.actor_name().cloned())
-            .map_err(TopicSubscribeError::InvalidActorName)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        mesh.open_replayable_topic_subscriber(
-            TopicSubscriberOpenRequest {
-                topic,
-                config,
-                actor,
-                owner_termination: termination,
-            },
-            checkpoints,
-        )
-        .await
-    }
-
-    /// Construct a wired Layer 3 [`TopicCapabilityService`] bound to registered
-    /// actor `A` and delivery recipient `recipient` (`TOPIC-05`).
-    ///
-    /// # Errors
-    /// Returns [`IdentityNameError`] when `actor_name` is `None` and
-    /// `core::any::type_name::<A>()` fails identity-name validation.
-    pub fn topic_capability_service<A, P, Index>(
-        &self,
-        recipient: EstablishedRecipient<P>,
-        actor_name: Option<ActorName>,
-    ) -> Result<TopicCapabilityService<<Identity as Meshed>::Id, P>, IdentityNameError>
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        P: Protocol<Addr = MailAddr> + 'static,
-        P::Msg: From<TopicEffectEvent> + Send + 'static,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, actor_name)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        Ok(TopicCapabilityService::new_ephemeral(
-            mesh,
-            actor,
-            termination,
-            MailAddr::APPLICATION_ROOT,
-            recipient,
-        ))
-    }
-
-    /// Construct a wired Layer 3 replayable [`TopicCapabilityService`] backed
-    /// by `checkpoints` and bound to registered actor `A` and `recipient`
-    /// (`TOPIC-05`).
-    ///
-    /// # Errors
-    /// Returns [`IdentityNameError`] when `actor_name` is `None` and
-    /// `core::any::type_name::<A>()` fails identity-name validation.
-    pub fn replayable_topic_capability_service<A, P, Index, Checkpoints>(
-        &self,
-        recipient: EstablishedRecipient<P>,
-        actor_name: Option<ActorName>,
-        checkpoints: Arc<Checkpoints>,
-    ) -> Result<TopicCapabilityService<<Identity as Meshed>::Id, P, Checkpoints>, IdentityNameError>
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        P: Protocol<Addr = MailAddr> + 'static,
-        P::Msg: From<TopicEffectEvent<Checkpoints::Error>> + Send + 'static,
-        Checkpoints: TopicCheckpointPort,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, actor_name)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        Ok(TopicCapabilityService::new_replayable(
-            mesh,
-            actor,
-            termination,
-            MailAddr::APPLICATION_ROOT,
-            recipient,
-            checkpoints,
-        ))
-    }
-
-    /// Build a Layer 3 [`ZenohOutboxTransport`] backed by this application's live mTLS mesh.
-    #[must_use]
-    pub fn outbox_transport<Resolver: OutboxPeerResolver>(
-        &self,
-        resolver: Resolver,
-    ) -> ZenohOutboxTransport<<Identity as Meshed>::Id, Resolver>
-    where
-        Identity: Meshed,
-    {
-        ZenohOutboxTransport::new(Arc::clone(Identity::mesh(&self.mesh)), resolver)
-    }
-
-    /// Expose an inbound outbox delivery route (`bombay/v1/<deployment>/<node>/outbox/<family>`)
-    /// on this application's live mTLS mesh and advertise it in this node's signed discovery
-    /// advertisement (`DISC-02`, `DISC-03`).
-    ///
-    /// An outbox route needs no placement grant. On a placed node the republished advertisement
-    /// drops any actor protocol whose grant is no longer live; [`Self::republish_discovery`]
-    /// lists it again once its grant is live.
-    ///
-    /// # Errors
-    /// Returns [`MeshStartupError`] if `family` is invalid, already exposed, discovery has been
-    /// withdrawn, the node's discovery epoch is behind its published one
-    /// (`AdvertisementDenied(Stale)`), or route declaration / discovery publication fails.
-    pub async fn expose_outbox<R: OutboxResponder>(
-        &self,
-        family: &str,
-        responder: R,
-    ) -> Result<OutboxExposure<<Identity as Meshed>::Id>, MeshStartupError>
-    where
-        Identity: Meshed,
-    {
-        Identity::mesh(&self.mesh)
-            .expose_outbox(family, responder)
-            .await
-    }
-
-    /// Re-filter this node's declared exposed protocols through its identity and republish its
-    /// signed discovery advertisement at the next strictly monotonic version, after a placement
-    /// grant is acquired, superseded, or lost. A node that declared nothing does nothing.
-    ///
-    /// # Errors
-    /// Returns [`MeshStartupError`] if the version would regress or exhaust, discovery has been
-    /// withdrawn, or the advertisement is refused, unprotected, or unpublished.
-    pub async fn republish_discovery(&self) -> Result<(), MeshStartupError>
-    where
-        Identity: Meshed,
-    {
-        Identity::mesh(&self.mesh).republish_discovery().await
     }
 }
 

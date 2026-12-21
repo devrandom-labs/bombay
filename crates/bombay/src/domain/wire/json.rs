@@ -37,6 +37,28 @@ impl Limits {
             parser_states: const { NonZeroUsize::new(32).expect("standard parser states is positive") },
         }
     }
+
+    /// High-assurance wire bounds supporting binary/zero-copy payloads and
+    /// post-quantum multisig proofs (`512 KiB` input ceiling, `128 KiB` proof
+    /// ceiling, `128 KiB` token ceiling, 16 nested containers, 64 parser states, `B12`).
+    #[must_use]
+    pub const fn high_assurance() -> Self {
+        Self {
+            input_bytes: const {
+                NonZeroUsize::new(524_288).expect("high-assurance input bytes is positive")
+            },
+            proof_bytes: const {
+                NonZeroUsize::new(131_072).expect("high-assurance proof bytes is positive")
+            },
+            token_bytes: const {
+                NonZeroUsize::new(131_072).expect("high-assurance token bytes is positive")
+            },
+            nesting: const { NonZeroUsize::new(16).expect("high-assurance nesting is positive") },
+            parser_states: const {
+                NonZeroUsize::new(64).expect("high-assurance parser states is positive")
+            },
+        }
+    }
 }
 
 impl Default for Limits {

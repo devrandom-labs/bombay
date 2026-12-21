@@ -2203,3 +2203,80 @@ proptest! {
         }
     }
 }
+
+fn insert_volatile_route(cache: &mut RouteCache, node: &str, runtime: &str, tick: u64) {
+    let advertisement = direct_adv(
+        node,
+        runtime,
+        DiscoveryEpoch::Volatile,
+        0,
+        ForwardingSupport::Disabled,
+        100,
+        100,
+    );
+    let outcome = cache
+        .apply_advertisement(advertisement, AuthorityTime(100), time(tick, 1))
+        .outcome;
+    assert_eq!(outcome, RouteUpdateOutcome::Accepted);
+}
+
+#[test]
+fn route_cache_evict_principal_purges_matching_slot() {
+    let mut cache = RouteCache::new(
+        dep("dep-main"),
+        tenant("tenant-main"),
+        RouteCacheConfig {
+            max_nodes: nzu(2),
+            ..RouteCacheConfig::standard()
+        },
+    );
+    let node_a = aid(NODE_A);
+    let node_b = aid(NODE_B);
+    let unknown = PrincipalAid::from(aid(NODE_E));
+
+    insert_volatile_route(&mut cache, NODE_A, "rt-a", 1);
+    insert_volatile_route(&mut cache, NODE_B, "rt-b", 2);
+    assert_eq!(cache.evict_principal(&unknown), None);
+
+    assert_eq!(
+        cache.evict_principal(&PrincipalAid::from(node_b.clone())),
+        Some(node_b.clone())
+    );
+    assert!(cache.contains_node(&node_a) && !cache.contains_node(&node_b));
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn route_cache_evict_principal_preserves_lru_order_for_remaining_slots() {
+    let mut cache = RouteCache::new(
+        dep("dep-main"),
+        tenant("tenant-main"),
+        RouteCacheConfig {
+            max_nodes: nzu(2),
+            ..RouteCacheConfig::standard()
+        },
+    );
+    let node_a = aid(NODE_A);
+    let node_b = aid(NODE_B);
+    let node_c = aid(NODE_C);
+    let node_d = aid(NODE_D);
+
+    insert_volatile_route(&mut cache, NODE_A, "rt-a", 1);
+    insert_volatile_route(&mut cache, NODE_B, "rt-b", 2);
+    let _evicted = cache.evict_principal(&PrincipalAid::from(node_b));
+
+    insert_volatile_route(&mut cache, NODE_C, "rt-c", 3);
+    let fourth_adv = direct_adv(
+        NODE_D,
+        "rt-d",
+        DiscoveryEpoch::Volatile,
+        0,
+        ForwardingSupport::Disabled,
+        100,
+        100,
+    );
+    let fourth_update = cache.apply_advertisement(fourth_adv, AuthorityTime(100), time(4, 1));
+    assert_eq!(fourth_update.evicted, Some(node_a.clone()));
+    assert!(!cache.contains_node(&node_a));
+    assert!(cache.contains_node(&node_c) && cache.contains_node(&node_d));
+}

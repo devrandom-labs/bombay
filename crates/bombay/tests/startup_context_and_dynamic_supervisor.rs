@@ -1,0 +1,296 @@
+//! Integration & defect-inversion tests for Wave 1A (`B1` `Entities<A>` +
+//! `App::actor_with` / `StartupContext` and `B10` `DynamicSupervisorRef` + `EndpointRef`).
+#![cfg(feature = "durable")]
+
+mod application_support;
+
+use core::convert::Infallible;
+
+use application_support::within;
+use bombay::durable::Decision;
+use bombay::prelude::*;
+use bombay::supervisor::directory::{DynamicStatus, QueryReply};
+use bombay_durable_drivers::memory::InMemoryStore;
+use mnesis::{AggregateState, DomainEvent, Events, Handle};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum LedgerEvent {
+    Credited(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LedgerTotal(u64);
+
+impl AggregateState for LedgerTotal {
+    type Event = LedgerEvent;
+
+    fn initial() -> Self {
+        Self(0)
+    }
+
+    fn apply(self, event: &LedgerEvent) -> Self {
+        match event {
+            LedgerEvent::Credited(delta) => Self(self.0 + *delta),
+        }
+    }
+}
+
+#[mnesis::aggregate(state = LedgerTotal, error = Infallible, id = String)]
+struct Ledger;
+
+struct Credit(u64);
+
+impl Handle<Credit, 1> for Ledger {
+    fn handle(
+        _state: &LedgerTotal,
+        command: Credit,
+    ) -> Result<Option<Events<LedgerEvent, 1>>, Infallible> {
+        Ok(Some(Events::new(LedgerEvent::Credited(command.0))))
+    }
+}
+
+#[derive(Clone, Default)]
+struct MultiplierWorker {
+    factor: u64,
+}
+
+#[bombay::actor]
+impl MultiplierWorker {
+    const fn scale(&self, amount: u64) -> u64 {
+        amount * (self.factor + 2)
+    }
+}
+
+#[derive(Clone, Default)]
+struct QuotaShard {
+    calls: u64,
+}
+
+#[bombay::actor]
+impl QuotaShard {
+    fn record(&mut self) -> u64 {
+        self.calls += 1;
+        self.calls
+    }
+}
+
+#[derive(Clone)]
+struct DynamicStep {
+    factor: u64,
+}
+
+#[bombay::actor]
+impl DynamicStep {
+    const fn compute(&self, input: u64) -> u64 {
+        input * self.factor
+    }
+}
+
+enum EchoMsg {
+    Ask(u64, CallReply<u64>),
+}
+
+struct WrappedRawActor {
+    bonus: u64,
+}
+
+#[bombay::actor(sends = bombay::behavior::InterpreterRequests<bombay::Answer>)]
+impl WrappedRawActor {
+    fn receive(&mut self, msg: EchoMsg) -> BehaviorActed<Self> {
+        match msg {
+            EchoMsg::Ask(val, reply) => Ok(Actions::send(
+                bombay::behavior::InterpreterRequests::one(reply.respond(val + self.bonus)),
+            )),
+        }
+    }
+}
+
+struct Coordinator {
+    ledgers: Entities<Ledger, InMemoryStore>,
+    workers: ActorRef<MultiplierWorker>,
+    quotas: KeyedPoolRef<QuotaShard, String>,
+    supervisor: DynamicSupervisorRef<DynamicStep, String>,
+    raw_endpoint: EndpointRef<WrappedRawActor>,
+    stop: StopHandle,
+}
+
+#[bombay::actor]
+impl Coordinator {
+    fn ready(&self) -> u64 {
+        let _ = &self.stop;
+        1
+    }
+
+    fn handles(&self) -> CoordinatorHandles {
+        CoordinatorHandles {
+            ledgers: self.ledgers.clone(),
+            workers: self.workers.clone(),
+            quotas: self.quotas.clone(),
+            supervisor: self.supervisor.clone(),
+            raw_endpoint: self.raw_endpoint.clone(),
+            stop: self.stop.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CoordinatorHandles {
+    ledgers: Entities<Ledger, InMemoryStore>,
+    workers: ActorRef<MultiplierWorker>,
+    quotas: KeyedPoolRef<QuotaShard, String>,
+    supervisor: DynamicSupervisorRef<DynamicStep, String>,
+    raw_endpoint: EndpointRef<WrappedRawActor>,
+    stop: StopHandle,
+}
+
+#[tokio::test]
+async fn startup_context_wires_entities_pools_dynamic_supervisor_and_flat_endpoint() {
+    let app = App::new()
+        .store(InMemoryStore::new())
+        .actor(Ledger)
+        .actor(MultiplierWorker::default().workers(2))
+        .actor(QuotaShard::default().keyed_workers::<String>(2))
+        .actor((WrappedRawActor { bonus: 7 }).stop_on_shutdown())
+        .dynamic_supervisor::<DynamicStep, String>(DynamicSupervisorPolicy::standard())
+        .actor_with(|ctx| Coordinator {
+            ledgers: ctx.entities::<Ledger, _>(),
+            workers: ctx.actor::<MultiplierWorker, _>(),
+            quotas: ctx.keyed_pool::<QuotaShard, String, _>(),
+            supervisor: ctx.dynamic_supervisor::<DynamicStep, String, _>(),
+            raw_endpoint: ctx
+                .endpoint::<StopOnShutdown<WrappedRawActor>, _>()
+                .expect("single wrapped raw actor exposes flat EndpointRef"),
+            stop: ctx.stop_handle(),
+        })
+        .start()
+        .await
+        .expect("app starts cleanly");
+
+    let coordinator: ActorRef<Coordinator> = app.actor();
+    assert_eq!(within(coordinator.ready()).await.expect("ready"), 1);
+    let handles = within(coordinator.handles()).await.expect("handles");
+
+    let scaled = within(handles.workers.scale(5)).await.expect("worker pool");
+    assert_eq!(scaled, 10);
+
+    let with_bonus = within(
+        handles
+            .raw_endpoint
+            .call_method(|reply| EchoMsg::Ask(scaled, reply)),
+    )
+    .await
+    .expect("flat EndpointRef call succeeds without wrapper types");
+    assert_eq!(with_bonus, 17);
+
+    let quota_count = within(handles.quotas.for_key("acct-1").record())
+        .await
+        .expect("keyed pool");
+    assert_eq!(quota_count, 1);
+
+    let started = within(
+        handles
+            .supervisor
+            .start_ready("job-1".to_owned(), DynamicStep { factor: 3 }),
+    )
+    .await
+    .expect("dynamic child starts ready");
+    assert_eq!(
+        within(started.actor.compute(with_bonus))
+            .await
+            .expect("dynamic child call"),
+        51
+    );
+
+    // Replace dynamic child cleanly without killing supervisor (`bombay-behavior#140` regression check).
+    let replaced = within(
+        handles
+            .supervisor
+            .replace_ready("job-1".to_owned(), DynamicStep { factor: 4 }),
+    )
+    .await
+    .expect("dynamic child replacement succeeds");
+    assert_eq!(
+        within(replaced.actor.compute(10))
+            .await
+            .expect("replaced child call"),
+        40
+    );
+    assert!(matches!(
+        within(handles.supervisor.query("job-1".to_owned()))
+            .await
+            .expect("query"),
+        QueryReply::Known {
+            status: DynamicStatus::Ready { .. },
+            ..
+        }
+    ));
+    let _stopped_key = within(handles.supervisor.stop("job-1".to_owned()))
+        .await
+        .expect("dynamic child stops cleanly");
+
+    // Mutate and passivate/retire aggregate via cloneable `Entities<Ledger, _>` handle.
+    let decision = within(handles.ledgers.get("acct-1").handle(Credit(40)))
+        .await
+        .expect("entity handle");
+    assert_eq!(decision, Decision::Changed(LedgerTotal(40)));
+    let _passivated = handles.ledgers.passivate(&"acct-1".to_owned());
+    let _ = within(handles.ledgers.retire(&"acct-1".to_owned()))
+        .await
+        .expect("entity retires cleanly");
+    assert_eq!(
+        within(app.entities::<Ledger, _>().get("acct-1").state())
+            .await
+            .expect("rehydrated state"),
+        LedgerTotal(40)
+    );
+
+    handles.stop.stop();
+    within(app.stopped()).await;
+    drop(handles);
+    let report = within(app.shutdown_with_report())
+        .await
+        .expect("clean reverse-order shutdown");
+    assert_eq!(report.families().len(), 1);
+}
+
+struct FailingInitActor;
+
+#[bombay::actor(error = &'static str)]
+impl FailingInitActor {
+    fn init(&mut self) -> BehaviorActed<Self> {
+        Err("simulated D-INIT-1 failure after actor_with wiring")
+    }
+
+    fn receive(&mut self, _msg: u8) -> BehaviorActed<Self> {
+        Ok(Actions::cont())
+    }
+}
+
+#[tokio::test]
+async fn defect_inversion_actor_with_activation_failure_rolls_back_earlier_registrations() {
+    let outcome = App::new()
+        .store(InMemoryStore::new())
+        .actor(Ledger)
+        .actor(MultiplierWorker::default().workers(2))
+        .actor_with(|ctx| {
+            let _entities = ctx.entities::<Ledger, _>();
+            let _workers = ctx.actor::<MultiplierWorker, _>();
+            FailingInitActor.stop_on_shutdown()
+        })
+        .start()
+        .await;
+
+    let Err(StartupError::Actor { started, .. }) = outcome else {
+        panic!("expected StartupError::Actor rollback, got {outcome:?}");
+    };
+    assert!(
+        !started.actors().is_empty(),
+        "earlier started worker pool must be retired during startup rollback"
+    );
+    assert_eq!(
+        started.families().len(),
+        1,
+        "earlier aggregate family must be retired during startup rollback"
+    );
+}

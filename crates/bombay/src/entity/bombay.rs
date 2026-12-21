@@ -1,8 +1,10 @@
 //! Native binding from Entity lifecycle effects to Bombay incarnations.
 
-use core::future::Future;
+use core::future::{Future, IntoFuture};
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 #[cfg(feature = "durable")]
 use crate::observe::{Observation, Publisher, pair};
@@ -12,8 +14,6 @@ use behavior::{
 };
 use behavior_actors::ShutdownRequested;
 use communication::Config;
-#[cfg(feature = "durable")]
-use std::sync::Weak;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -26,13 +26,16 @@ use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction, 
 use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs, NoParent};
 use crate::launch::{OwnedActor, SpawnError, spawn_owned_entity_with};
 use crate::local::endpoint::{ActorRef, request_actor_shutdown};
+use crate::local::ingress::ResidentActivity;
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::settlement::{ActionSettlementOf, CommitActions};
 use crate::topology::{AppSpaces, Hosts};
 
 #[cfg(feature = "durable")]
 use super::HydrationTiming;
-use super::family::{EntityCapacity, EntityDefinition, EntityMetricState, EntityRetirementFailure};
+use super::family::{
+    Entities, EntityCapacity, EntityDefinition, EntityMetricState, EntityRetirementFailure,
+};
 #[cfg(feature = "durable")]
 use super::runtime::{DurableFamilyControl, WorkRequest};
 use super::{
@@ -204,6 +207,7 @@ pub(crate) struct EntityWork {
     family: Box<dyn Fn(WorkRequest) + Send + Sync>,
     executor: Handle,
     jobs: Arc<Semaphore>,
+    activity: Option<Arc<ResidentActivity>>,
     pub(super) scans: Scans,
     pub(super) identity: Option<Arc<HostIdentity>>,
 }
@@ -242,6 +246,10 @@ impl EntityWork {
     pub(super) fn drain(&self) {
         (self.family)(WorkRequest::Drain);
     }
+
+    pub(super) fn begin_in_flight_work(&self) -> crate::local::ingress::InFlightWorkGuard {
+        ResidentActivity::begin_work(self.activity.as_ref())
+    }
 }
 
 pub(crate) struct NativeEntityLease<D>
@@ -250,6 +258,15 @@ where
 {
     actor: NativeEntityActor<D::Behavior>,
     resident: OwnedSemaphorePermit,
+    retiring: Arc<AtomicBool>,
+}
+
+struct ResidentWatch<Id> {
+    watch_id: EntityId<Id>,
+    termination: crate::observe::Observation<crate::termination::Termination<MailAddr>>,
+    retiring: Arc<AtomicBool>,
+    idle_after: Option<Duration>,
+    activity: Option<Arc<ResidentActivity>>,
 }
 
 pub(crate) struct BombayEntityRuntime<D>
@@ -264,6 +281,7 @@ where
     metrics: Arc<EntityMetricState>,
     executor: Handle,
     mailbox_capacity: MailboxCapacity,
+    self_exit_target: Option<Arc<OnceLock<Weak<Entities<D>>>>>,
     #[cfg(feature = "durable")]
     pub(super) identity: Option<Arc<HostIdentity>>,
     #[cfg(feature = "durable")]
@@ -284,6 +302,7 @@ where
             metrics: Arc::clone(&self.metrics),
             executor: self.executor.clone(),
             mailbox_capacity: self.mailbox_capacity,
+            self_exit_target: self.self_exit_target.clone(),
             #[cfg(feature = "durable")]
             identity: self.identity.clone(),
             #[cfg(feature = "durable")]
@@ -313,6 +332,7 @@ where
         metrics,
         executor,
         mailbox_capacity,
+        self_exit_target: None,
         #[cfg(feature = "durable")]
         identity: None,
         #[cfg(feature = "durable")]
@@ -324,6 +344,13 @@ impl<D> BombayEntityRuntime<D>
 where
     D: EntityDefinition,
 {
+    pub(super) fn with_self_exit_target(
+        mut self,
+        target: Arc<OnceLock<Weak<Entities<D>>>>,
+    ) -> Self {
+        self.self_exit_target = Some(target);
+        self
+    }
     #[cfg(feature = "durable")]
     pub(super) fn with_identity(mut self, identity: Option<Arc<HostIdentity>>) -> Self {
         self.identity = identity;
@@ -340,8 +367,49 @@ where
         Hydration::acquire(&self.hydrations, &self.metrics).await
     }
 
+    fn spawn_resident_watcher(&self, watch: ResidentWatch<D::Id>) {
+        let Some(target_cell) = &self.self_exit_target else {
+            return;
+        };
+        let target_cell = Arc::clone(target_cell);
+        let termination = watch.termination.into_future();
+        self.executor.spawn(async move {
+            tokio::pin!(termination);
+            match (watch.idle_after, watch.activity) {
+                (Some(after), Some(act)) => loop {
+                    let deadline = act.deadline(after);
+                    tokio::select! {
+                        _ended = &mut termination => break,
+                        () = tokio::time::sleep_until(deadline) => {
+                            if act.has_in_flight_work() {
+                                act.touch();
+                                continue;
+                            }
+                            if tokio::time::Instant::now() >= act.deadline(after) {
+                                break;
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    let _ended = termination.await;
+                }
+            }
+            if !watch.retiring.load(Ordering::Acquire)
+                && let Some(entities) = target_cell.get().and_then(Weak::upgrade)
+            {
+                let _passivation = entities.passivate(watch.watch_id.get());
+            }
+        });
+    }
+
     #[cfg(feature = "durable")]
-    fn entity_work(&self, id: EntityId<D::Id>, activation: ActivationId) -> Option<WorkLaunch> {
+    fn entity_work(
+        &self,
+        id: EntityId<D::Id>,
+        activation: ActivationId,
+        activity: Option<Arc<ResidentActivity>>,
+    ) -> Option<WorkLaunch> {
         let family = self.family.as_ref()?.upgrade()?;
         let binding = family.bind_work(id, activation)?;
         let (cancellation, retirement) = pair();
@@ -353,6 +421,7 @@ where
                 family: binding.family,
                 executor: self.executor.clone(),
                 jobs: binding.jobs,
+                activity,
                 identity: self.identity.clone(),
                 scans: Scans {
                     permits: Arc::clone(&self.hydrations),
@@ -399,13 +468,15 @@ where
                 self.metrics.capacity_refused();
                 EntityActivationError::ResidentCapacity
             })?;
+        let idle_after = self.definition.idle_timeout();
+        let activity = idle_after.map(|_| Arc::new(ResidentActivity::new()));
         #[cfg(not(feature = "durable"))]
         let _ = activation;
         #[cfg(feature = "durable")]
         let work = match self.definition.hydration_timing(HydrationHost(())) {
             HydrationTiming::Activation => None,
             HydrationTiming::Replay => Some(
-                self.entity_work(entity_id.clone(), activation)
+                self.entity_work(entity_id.clone(), activation, activity.clone())
                     .ok_or(EntityActivationError::ActivationEnded)?,
             ),
         };
@@ -417,6 +488,7 @@ where
         };
         #[cfg(not(feature = "durable"))]
         let hydration = Some(self.hydrate_permit().await);
+        let watch_id = entity_id.clone();
         let behavior = self.definition.hydrate(entity_id).await.map_err(|error| {
             if hydration.is_some() {
                 self.metrics.hydration_failed();
@@ -451,9 +523,21 @@ where
         })?;
         actor.acknowledge_binding();
         self.metrics.activation_succeeded();
+        let retiring = Arc::new(AtomicBool::new(false));
+        self.spawn_resident_watcher(ResidentWatch {
+            watch_id,
+            termination: actor.actor.termination_observation(),
+            retiring: Arc::clone(&retiring),
+            idle_after,
+            activity: activity.clone(),
+        });
         Ok(Activated {
-            endpoint: actor.actor.clone(),
-            lease: NativeEntityLease { actor, resident },
+            endpoint: actor.actor.clone().with_entity_activity(activity),
+            lease: NativeEntityLease {
+                actor,
+                resident,
+                retiring,
+            },
         })
     }
 
@@ -494,6 +578,7 @@ where
         lease: Self::Lease,
         retirement: RetirementMode,
     ) -> Result<(), Self::RetirementFailure> {
+        lease.retiring.store(true, Ordering::Release);
         // Preserve the existing forced notification before shutdown/join. The
         // original lease and identity remain owned outside this user call.
         let forced = match retirement {

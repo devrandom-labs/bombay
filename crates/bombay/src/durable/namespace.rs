@@ -3,6 +3,8 @@
 use core::convert::Infallible;
 use core::str;
 
+use std::sync::Arc;
+
 use mnesis_store::{Store, StreamKey};
 
 use crate::entity::EntityId;
@@ -11,6 +13,7 @@ use crate::ports::identity::{
 };
 
 use super::DurabilityMode;
+use super::fault_escalation::{StoreFaultEscalation, StoreFaultMonitor};
 use super::placement::PlacementScope;
 
 /// Trusted deployment configuration shared by issuance, receipt lookup and the writer.
@@ -83,6 +86,30 @@ impl Namespace {
         }
         key.extend_from_slice(entity_id);
         StreamKey::from_bytes(key)
+    }
+
+    pub(crate) fn entity_id_from_stream_bytes<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        let controller = self.controller.to_qb64();
+        let mut cursor = bytes.strip_prefix(b"bombay/durable/stream/v1\0")?;
+        for component in [
+            self.deployment.as_str(),
+            self.tenant.as_str(),
+            self.family.as_str(),
+            &controller,
+        ] {
+            let (len_bytes, rest) = cursor.split_at_checked(8)?;
+            let len_arr: [u8; 8] = len_bytes.try_into().ok()?;
+            let expected_len = usize::try_from(u64::from_be_bytes(len_arr)).ok()?;
+            if expected_len != component.len() {
+                return None;
+            }
+            let (matched, tail) = rest.split_at_checked(expected_len)?;
+            if matched != component.as_bytes() {
+                return None;
+            }
+            cursor = tail;
+        }
+        (!cursor.is_empty()).then_some(cursor)
     }
 
     /// Select the exact placement row for this family's entity.
@@ -176,8 +203,25 @@ impl<Authority> Assigned<Authority> {
 /// One configured event store, shared by every aggregate hosted on it.
 pub(crate) struct FamilyPort<Backend, Codec, Authority> {
     pub(crate) store: Store<Backend>,
-    pub(crate) codec: Codec,
+    pub(crate) codec: Arc<Codec>,
     pub(crate) streams: Streams<Authority>,
+    pub(crate) fault_monitor: Arc<StoreFaultMonitor>,
+}
+
+impl<Backend, Codec, Authority> FamilyPort<Backend, Codec, Authority> {
+    pub(crate) fn new(
+        store: Store<Backend>,
+        codec: Codec,
+        streams: Streams<Authority>,
+        escalation: StoreFaultEscalation,
+    ) -> Self {
+        Self {
+            store,
+            codec: Arc::new(codec),
+            streams,
+            fault_monitor: Arc::new(StoreFaultMonitor::new(escalation)),
+        }
+    }
 }
 
 /// How a configured store selects each Entity's native stream key.

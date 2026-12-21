@@ -4,6 +4,7 @@ use core::fmt;
 use core::future::{Future, ready};
 use core::hash::Hash;
 use core::mem;
+use core::time::Duration;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -75,6 +76,7 @@ impl From<FenceFailure> for BarrierPending {
 /// Bind a durable port to the application's native Entity host.
 pub(crate) struct DurableEntity<Port: DurablePort> {
     port: Arc<Port>,
+    idle_passivate_after: Option<Duration>,
     #[cfg(all(test, not(bombay_layer_check)))]
     interrupt_fence: Option<()>,
     #[cfg(all(test, not(bombay_layer_check)))]
@@ -90,11 +92,19 @@ impl<Port: DurablePort> DurableEntity<Port> {
     pub(crate) fn new(port: Port) -> Self {
         Self {
             port: Arc::new(port),
+            idle_passivate_after: None,
             #[cfg(all(test, not(bombay_layer_check)))]
             interrupt_fence: None,
             #[cfg(all(test, not(bombay_layer_check)))]
             retired: None,
         }
+    }
+
+    /// Passivate dormant activations after `idle_after` (`B14`).
+    #[must_use]
+    pub(crate) const fn with_idle_passivate_after(mut self, idle_after: Option<Duration>) -> Self {
+        self.idle_passivate_after = idle_after;
+        self
     }
 
     #[cfg(all(test, not(bombay_layer_check)))]
@@ -135,6 +145,10 @@ impl<Port: DurablePort> EntityDefinition for DurableEntity<Port> {
         })
     }
 
+    fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_passivate_after
+    }
+
     fn hydration_timing(&self, _host: HydrationHost) -> HydrationTiming {
         HydrationTiming::Replay
     }
@@ -162,20 +176,42 @@ pub(crate) type ReplyOf<Port> =
     Answer<<Port as DurablePort>::Request, <Port as DurablePort>::Outcome>;
 
 /// A request and its unique publication capability, carried by the native mailbox.
+///
+/// Declines the caller's reply automatically if dropped unread during forced
+/// retirement or panic so no `EntityRef` caller can ever hang indefinitely (`H4`).
 pub(crate) struct DurableCall<Port: DurablePort> {
-    request: Port::Request,
-    reply: Reply<ReplyOf<Port>>,
+    request: Option<Port::Request>,
+    reply: Option<Reply<ReplyOf<Port>>>,
 }
 
 impl<Port: DurablePort> DurableCall<Port> {
     /// Build the owned input to `EntityRef::call`.
     #[must_use]
     pub(crate) const fn new(request: Port::Request, reply: Reply<ReplyOf<Port>>) -> Self {
-        Self { request, reply }
+        Self {
+            request: Some(request),
+            reply: Some(reply),
+        }
     }
 
-    fn busy(self) -> ReplyToCaller<ReplyOf<Port>> {
-        self.reply.respond(Answer::Busy(self.request))
+    fn busy(mut self) -> ReplyToCaller<ReplyOf<Port>> {
+        let request = self.request.take().expect("DurableCall request taken once");
+        let reply = self.reply.take().expect("DurableCall reply taken once");
+        reply.respond(Answer::Busy(request))
+    }
+
+    fn take_request_and_reply(mut self) -> (Port::Request, Reply<ReplyOf<Port>>) {
+        let request = self.request.take().expect("DurableCall request taken once");
+        let reply = self.reply.take().expect("DurableCall reply taken once");
+        (request, reply)
+    }
+}
+
+impl<Port: DurablePort> Drop for DurableCall<Port> {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            reply.decline().publish();
+        }
     }
 }
 
@@ -459,6 +495,7 @@ struct Admission {
 struct DurableJob<Port: DurablePort> {
     completion: Completion<Port>,
     handoff: Handoff<Returned<Port::Session>>,
+    _in_flight: crate::local::ingress::InFlightWorkGuard,
     // Field order keeps publication and orphan disposal ahead of release,
     // including when the detached task unwinds or is itself dropped.
     _admission: Admission,
@@ -506,7 +543,7 @@ where
             } = input
                 .take()
                 .expect("reservation was made for the original effect");
-            let DurableCall { request, reply } = call;
+            let (request, reply) = call.take_request_and_reply();
             let completion = Completion::<Port> {
                 progress: Progress {
                     submission: Submission::Unsubmitted,
@@ -519,9 +556,11 @@ where
             let (claimed, claiming) = oneshot::channel();
             let (released, releasing) = oneshot::channel();
             let handoff = Arc::new(Mutex::new(None));
+            let in_flight = work.begin_in_flight_work();
             let mut job = DurableJob {
                 completion,
                 handoff: Handoff(Arc::clone(&handoff)),
+                _in_flight: in_flight,
                 _admission: Admission {
                     _permit: permit,
                     _released: released,

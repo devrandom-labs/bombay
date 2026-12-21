@@ -948,7 +948,11 @@ impl ParitySimHost {
             return;
         };
         let binding = decoded.binding;
-        let call_id = extract_call_id(&decoded.arguments);
+        let Some(arguments) = decoded.arguments.as_json() else {
+            step.observe(ParitySimObservation::StaleOrInvalidDropped);
+            return;
+        };
+        let call_id = extract_call_id(arguments);
         if binding.deployment != sim_deployment()
             || binding.target.node != *self.endpoint.node()
             || binding.target.runtime != *self.endpoint.session()
@@ -997,7 +1001,7 @@ impl ParitySimHost {
             observe_replay_rejected(step, call_id);
             return;
         }
-        self.dispatch_verified(from, binding, &decoded.arguments, call_id, step);
+        self.dispatch_verified(from, binding, arguments, call_id, step);
     }
 
     fn emit_delivery(

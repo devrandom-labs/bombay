@@ -24,6 +24,7 @@ use behavior::{
 use behavior_actors::StopOnShutdown;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
+pub use behavior_actors::pool::router::KeyRetentionPolicy;
 use behavior_actors::pool::router::{self, BindingCapacity, KeyedCommand, KeyedOutcome, KeyedPool};
 use behavior_actors::pool::{
     BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, RecoveryPolicy, SubmissionId,
@@ -34,12 +35,12 @@ use behavior_actors::worker::{
 use parking_lot::Mutex as ParkingMutex;
 
 use super::actor::{
-    ActorRef, Answer, LocalCallError, LocalClient, MessageOf, MethodCalls, ProtocolOf, Publish,
-    RegisteredActor, closed,
+    ActorRef, Answer, LocalCallError, LocalClient, MessageOf, MethodCalls, ProtocolOf,
+    RegisteredActor, SyncPublish, closed,
 };
 use super::pool::{PoolJob, PoolWorker, RestartPoolWorker};
 use super::registration::{
-    Registration, Registrations, StartEntry, StartRegistrations, StartedRoot, StartupRefusal,
+    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartedRoot, StartupRefusal,
     start_root,
 };
 use super::root::{LaunchOn, Outermost, ShutdownLane};
@@ -59,10 +60,8 @@ pub enum KeyedPoolRegistration {}
 /// Built by [`MethodCalls::keyed_workers`]. Each distinct key binds to one
 /// worker role selected by hashing the key; repeated calls for that key queue
 /// on its bound worker in order. The binding table retains at most
-/// [`Self::bindings`] distinct keys with no LRU eviction (use
-/// `App::store` with `#[mnesis::aggregate]` for unbounded per-ID lifecycles,
-/// or `app.launch(bombay::pool::router::new(...))` for direct `rebalance` and
-/// `unbind` management).
+/// [`Self::bindings`] distinct keys, defaulting to [`KeyRetentionPolicy::RejectWhenFull`]
+/// and optionally reclaiming quiescent idle keys under [`KeyRetentionPolicy::EvictIdleLru`].
 ///
 /// By default, a worker whose method panics retires and future calls for keys
 /// routed to that shard fail with
@@ -77,6 +76,7 @@ pub struct KeyedPooled<Actor, Key> {
     workers: usize,
     backlog: Option<usize>,
     bindings: NonZeroUsize,
+    retention: KeyRetentionPolicy,
     recovery: Option<RestartLimit>,
     keys: PhantomData<fn(Key) -> Key>,
 }
@@ -95,6 +95,7 @@ impl<Actor, Key> KeyedPooled<Actor, Key> {
             workers,
             backlog: None,
             bindings: Self::DEFAULT_BINDING_CAPACITY,
+            retention: KeyRetentionPolicy::RejectWhenFull,
             recovery: None,
             keys: PhantomData,
         }
@@ -115,6 +116,13 @@ impl<Actor, Key> KeyedPooled<Actor, Key> {
     #[must_use]
     pub const fn bindings(mut self, capacity: NonZeroUsize) -> Self {
         self.bindings = capacity;
+        self
+    }
+
+    /// Select the key retention and idle-LRU eviction policy (`B4`).
+    #[must_use]
+    pub const fn retention(mut self, retention: KeyRetentionPolicy) -> Self {
+        self.retention = retention;
         self
     }
 
@@ -143,6 +151,7 @@ impl<Actor: Clone, Key> Clone for KeyedPooled<Actor, Key> {
             workers: self.workers,
             backlog: self.backlog,
             bindings: self.bindings,
+            retention: self.retention,
             recovery: self.recovery,
             keys: PhantomData,
         }
@@ -158,6 +167,7 @@ impl<Actor, Key> fmt::Debug for KeyedPooled<Actor, Key> {
             .field("workers", &self.workers)
             .field("backlog", &self.backlog)
             .field("bindings", &self.bindings)
+            .field("retention", &self.retention)
             .field("recovery", &self.recovery)
             .finish_non_exhaustive()
     }
@@ -217,7 +227,7 @@ impl<Call> PendingSubmissionGuard<Call> {
         }
     }
 
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.id = None;
     }
 }
@@ -240,6 +250,11 @@ pub(crate) struct KeyedPoolRoute<Key, Call> {
     outcomes: EstablishedRecipient<MessageProtocol<MailAddr, KeyedPoolOutcome<Key, Call>>>,
     next_submission: Arc<AtomicU64>,
     pending_admission: PendingAdmissions<Call>,
+    #[cfg_attr(
+        not(feature = "remote"),
+        allow(dead_code, reason = "read by remote .expose_keyed() responders")
+    )]
+    allocations: ApplicationAddresses,
 }
 
 impl<Key, Call> Clone for KeyedPoolRoute<Key, Call> {
@@ -249,6 +264,7 @@ impl<Key, Call> Clone for KeyedPoolRoute<Key, Call> {
             outcomes: self.outcomes.clone(),
             next_submission: Arc::clone(&self.next_submission),
             pending_admission: Arc::clone(&self.pending_admission),
+            allocations: self.allocations.clone(),
         }
     }
 }
@@ -361,8 +377,8 @@ struct KeyedSettlement<Key, Call> {
     pending_admission: PendingAdmissions<Call>,
 }
 
-impl<Key: Send + 'static, Call: Send + 'static> Publish for KeyedSettlement<Key, Call> {
-    fn publish(self: Box<Self>) {
+impl<Key: Send + 'static, Call: Send + 'static> SyncPublish for KeyedSettlement<Key, Call> {
+    fn publish(self) {
         settle_keyed_outcome(self.outcome, &self.pending_admission);
     }
 }
@@ -444,6 +460,13 @@ fn settle_unread_keyed_outcomes<Key: Send + 'static, Call: Send + 'static>(
 pub(crate) struct StartedKeyedPool<Actor: RegisteredActor, Key> {
     route: KeyedPoolRoute<Key, MessageOf<Actor>>,
     actor: PhantomData<fn() -> Actor>,
+}
+
+impl<Actor: RegisteredActor, Key> StartedKeyedPool<Actor, Key> {
+    #[cfg(feature = "remote")]
+    pub(crate) const fn allocations(&self) -> &ApplicationAddresses {
+        &self.route.allocations
+    }
 }
 
 impl<Actor, Key, Store, Identity> Registration<Store, Identity, KeyedPoolRegistration>
@@ -554,7 +577,8 @@ where
             state,
             workers,
             backlog,
-            bindings,
+            bindings: raw_bindings,
+            retention,
             recovery,
             keys: _,
         } = self;
@@ -564,9 +588,10 @@ where
         let Ok(roles) = OrderedRoles::new(0, 1..worker_count.get()) else {
             unreachable!("consecutive integers are distinct worker roles")
         };
-        let Ok(bindings) = BindingCapacity::new(bindings.get()) else {
+        let Ok(bindings) = BindingCapacity::new(raw_bindings.get()) else {
             unreachable!("NonZeroUsize guarantees a positive binding capacity")
         };
+        let bindings = bindings.with_retention(retention);
         let backlog = backlog.unwrap_or_else(|| custody.host().mailbox_capacity.get());
         let recovery = match recovery {
             Some(limit) => PoolRecovery::permanent(
@@ -617,6 +642,7 @@ where
             outcomes: route_outcomes,
             next_submission: Arc::new(AtomicU64::new(1)),
             pending_admission,
+            allocations: custody.host().allocations.clone(),
         };
         custody.track(root.running);
         Ok(StartedKeyedPool {
@@ -664,11 +690,11 @@ where
     fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key>;
 }
 
-impl<Actor, Key, Older> SelectKeyedPool<Actor, Key, Here> for (KeyedPooled<Actor, Key>, Older)
+impl<Actor, Key, Slot, Older> SelectKeyedPool<Actor, Key, Here> for (Slot, Older)
 where
     Actor: MethodCalls + RegisteredActor,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    KeyedPooled<Actor, Key>: StartEntry<Started = StartedKeyedPool<Actor, Key>>,
+    Slot: RegistrationSlot<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
     Older: StartRegistrations,
 {
     fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key> {
@@ -676,12 +702,11 @@ where
     }
 }
 
-impl<Actor, Key, Index, Newest, Older> SelectKeyedPool<Actor, Key, Inside<Index>>
-    for (Newest, Older)
+impl<Actor, Key, Index, Slot, Older> SelectKeyedPool<Actor, Key, Inside<Index>> for (Slot, Older)
 where
     Actor: MethodCalls + RegisteredActor,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    Newest: StartEntry,
+    Slot: RegistrationSlot,
     Older: SelectKeyedPool<Actor, Key, Index>,
 {
     fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key> {
@@ -706,6 +731,13 @@ impl<Actor: RegisteredActor, Key> KeyedPoolRef<Actor, Key> {
             allocations,
             actor: PhantomData,
         }
+    }
+
+    pub(crate) fn from_started(
+        started: &StartedKeyedPool<Actor, Key>,
+        allocations: ApplicationAddresses,
+    ) -> Self {
+        Self::new(started.route.clone(), allocations)
     }
 }
 
@@ -739,10 +771,10 @@ where
     /// preserving worker affinity across calls.
     #[must_use]
     pub fn for_key(&self, key: impl Into<Key>) -> ActorRef<Actor> {
-        let binding: Arc<dyn KeyedSubmit<MessageOf<Actor>>> = Arc::new(KeyedBinding {
+        let binding = KeyedBinding {
             route: self.route.clone(),
             key: key.into(),
-        });
+        };
         let client = LocalClient::<Actor>::keyed(binding, self.allocations.clone());
         ActorRef::new(client.into())
     }
@@ -752,7 +784,7 @@ where
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
+impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
     /// The typed handle of a registered keyed worker pool.
     ///
     /// Name the actor and key type in the binding and the compiler infers the

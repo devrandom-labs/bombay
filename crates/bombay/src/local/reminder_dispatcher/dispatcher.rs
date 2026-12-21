@@ -16,14 +16,17 @@ use crate::domain::durable::DeduplicationLookup;
 
 use super::config::ShutdownSignal;
 use super::{
-    HostingEpoch, OwnedReminderClaimWrite, OwnedReminderDelivery, OwnedReminderHead,
-    OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress, OwnedStreamScope,
-    PaginationStatus, PersistentClockPort, PersistentTimestamp, ReminderAuthority,
+    PaginationStatus, ReminderCycleReport, ReminderDispatcherConfig, ReminderDispatcherError,
+    ReminderDispatcherHandle, ReminderItemFailure, ReminderShutdownReason, ReminderShutdownReport,
+};
+use crate::ports::reminder::{
+    DeduplicationWindow, HostingEpoch, OwnedReminderClaimWrite, OwnedReminderDelivery,
+    OwnedReminderHead, OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress,
+    OwnedStreamScope, PersistentClockPort, PersistentTimestamp, ReminderAuthority,
     ReminderClaimProposal, ReminderCommit, ReminderConsumptionProposal, ReminderCursor,
-    ReminderCycleReport, ReminderDecision, ReminderDeliveryOutcome, ReminderDeliveryPort,
-    ReminderDispatch, ReminderDispatcherConfig, ReminderDispatcherError, ReminderDispatcherHandle,
-    ReminderItemFailure, ReminderLookup, ReminderPort, ReminderRecord, ReminderRefusal,
-    ReminderScheduleMachine, ReminderShutdownReason, ReminderShutdownReport,
+    ReminderDecision, ReminderDelivery, ReminderDeliveryOutcome, ReminderDeliveryPort,
+    ReminderDispatch, ReminderLookup, ReminderPort, ReminderRecord, ReminderRefusal,
+    ReminderScheduleMachine,
 };
 
 struct ActiveGuard {
@@ -64,7 +67,7 @@ struct PlannedDispatch {
 struct DispatchInputs<'a> {
     machine: &'a ReminderScheduleMachine<'a>,
     authority: ReminderAuthority<'a>,
-    window: &'a super::DeduplicationWindow<'a>,
+    window: &'a DeduplicationWindow<'a>,
     now: PersistentTimestamp,
 }
 
@@ -154,7 +157,7 @@ fn plan_reloaded_poll(
 fn build_planned_dispatch(
     inputs: &DispatchInputs<'_>,
     record: &ReminderRecord,
-    delivery: &super::ReminderDelivery<'_>,
+    delivery: &ReminderDelivery<'_>,
     original: &[u8],
 ) -> Result<PlannedDispatch, ReminderRefusal> {
     let head_view = record.head().as_head();

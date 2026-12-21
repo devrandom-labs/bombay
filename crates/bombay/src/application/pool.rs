@@ -27,7 +27,8 @@ use behavior_actors::worker::{
 };
 
 use super::actor::{
-    Answer, LocalCallError, LocalClient, MethodCalls, ProtocolOf, Publish, RegisteredActor, closed,
+    Answer, LocalCallError, LocalClient, MethodCalls, ProtocolOf, RegisteredActor, SyncPublish,
+    closed,
 };
 use super::registration::{StartRegistration, Started, StartupRefusal, start_root};
 use super::root::{LaunchOn, Outermost, ShutdownLane};
@@ -362,8 +363,8 @@ struct Settlement<Call> {
     outcome: PoolOutcome<Call>,
 }
 
-impl<Call: Send + 'static> Publish for Settlement<Call> {
-    fn publish(self: Box<Self>) {
+impl<Call: Send + 'static> SyncPublish for Settlement<Call> {
+    fn publish(self) {
         settle(self.outcome);
     }
 }

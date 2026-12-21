@@ -29,17 +29,24 @@ pub use ::behavior_actors::{
 pub mod actors;
 pub use crate::application::{
     ActorInterface, ActorRef, ActorRegistration, Answer, App, ApplicationClient, ApplicationSender,
-    BehaviorOf, CallReply, ClientTargetError, ExternalActor, ExternalActorError, ExternalTarget,
-    HasActor, HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError,
-    LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor,
-    MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration, Registrations, RunningApp,
-    ShutdownError, StartupError, StopHandle, Supervised,
+    BehaviorOf, CallReply, CastCalls, ClientTargetError, DefaultVirtualFactory,
+    DeferredRegistration, DynamicStopError, DynamicSupervisorEntry, DynamicSupervisorError,
+    DynamicSupervisorKey, DynamicSupervisorPolicy, DynamicSupervisorRef, EndpointRef,
+    ExternalActor, ExternalActorError, ExternalTarget, ForwardCalls, HasActor,
+    HasDynamicSupervisor, HasKeyedPool, HasVirtualActors, IntoMethodAnswer, KeyRetentionPolicy,
+    KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError, LocalCallError, LocalClient,
+    MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor, MethodCalls, Pooled, ProtocolOf,
+    RegisteredActor, Registration, Registrations, ReplyHandle, RunningApp, ShutdownError,
+    StartedChild, StartupContext, StartupError, StopHandle, Supervised, VirtualActorFactory,
+    VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsKey,
+    VirtualActorsRegistration, VirtualActorsSpec,
 };
 #[cfg(feature = "durable")]
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
 #[cfg(feature = "axum")]
-pub use crate::application::{LocalHttp, ServeError};
+pub use crate::application::{LocalHttp, NoExposedActors, ServeError};
 pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
+pub use crate::ports::identity::CallContext;
 pub use bombay_engine::{Completion, SettlementFailure};
 pub use bombay_macros::actor;
 pub use communication::TrySendError;
@@ -79,27 +86,31 @@ mod remote_adapter;
 #[cfg(feature = "remote")]
 pub mod remote {
     pub use crate::application::{
-        ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor,
+        ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
+        ExposedVirtualActors, KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor,
         RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
     };
     pub use crate::remote_adapter::{
         AcceptedMilestone, AcceptedReplyFrame, AdvertisedProtocol, AdvertisementEndpoint,
         AdvertisementError, AdvertisementLimits, AdvertisementRoute, AdvertisementVersion,
-        AdvertisementWithdrawal, AuthorizationDenial, AuthorizationRefusal, CallOutput,
-        CollectedCommand, CollectedFanOut, CollectedQuery, CollectedRead, CollectionCompleteness,
-        CollectorDecision, CommandExpectedEpoch, CommittedFraming, CommittedReplyFrame,
-        CompatibilityRefusal, CompatibilityRequirement, ConnectStrategy, ConnectionEndpoints,
-        ControllerAuthorityFallback, CredentialSource, DEFAULT_CALL_TIMEOUT,
-        DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_DISCOVERY_TTL_MILLIS, DEFAULT_MESH_WIRE_LIMITS,
-        DecodedReplyFrame, DeploymentId, DirectRoute, DiscoveryEpoch, DiscoveryPublishPhase,
-        DuplicateResponderPolicy, EnvelopeError, ExpectedEpoch, FanOutCaller, FanOutCollector,
-        FanOutDecision, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome,
-        FanOutTargetPolicy, ForwardingConfig, ForwardingConfigError, ForwardingHop,
-        ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, HostingGrant,
-        IdentityStartupError, InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig,
-        InboundCall, InboundOutboxDelivery, IssuerAuthority, LinkKeepAlive, LinkKeepAliveError,
-        MAX_TOPIC_NAME_BYTES, MeshCloseError, MeshIdentity, MeshStartupError, MilestoneMode,
-        Network, NetworkLayout, NoCheckpoint, NodeAdvertisement, NodeAid,
+        AdvertisementWithdrawal, AuthorizationDenial, AuthorizationRefusal, BinaryWireError,
+        CallContext, CallOutput, CollectedCommand, CollectedFanOut, CollectedQuery, CollectedRead,
+        CollectionCompleteness, CollectorDecision, CommandExpectedEpoch, CommittedFraming,
+        CommittedReplyFrame, CompatibilityRefusal, CompatibilityRequirement, ConnectEndpoints,
+        ConnectStrategy, ConnectionEndpoints, ControllerAuthorityFallback, CredentialSource,
+        DEFAULT_CALL_TIMEOUT, DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_DISCOVERY_TTL_MILLIS,
+        DEFAULT_MESH_WIRE_LIMITS, DecodedReplyFrame, DeploymentId, DirectRoute, DiscoveryEpoch,
+        DiscoveryPublishPhase, DuplicateResponderPolicy, EndpointSelectionReport, EnvelopeError,
+        EvictionReport, ExpectedEpoch, FanOutCaller, FanOutCollector, FanOutDecision,
+        FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome, FanOutTargetPolicy,
+        ForwardingConfig, ForwardingConfigError, ForwardingHop, ForwardingLimits,
+        ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
+        HIGH_ASSURANCE_MESH_WIRE_LIMITS, HostingGrant, IdentityStartupError,
+        InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig, InboundCall,
+        InboundOutboxDelivery, IssuerAuthority, LinkKeepAlive, LinkKeepAliveError,
+        MAX_TOPIC_NAME_BYTES, MAX_TOPIC_REPLAY_CAPACITY, MeshCloseError, MeshControl,
+        MeshControlError, MeshIdentity, MeshStartupError, MeshWireLimits, MilestoneMode, Network,
+        NetworkLayout, NetworkLayoutKind, NoCheckpoint, NodeAdvertisement, NodeAid,
         OUTBOX_WIRE_SCHEMA_VERSION, OperationMutability, OperationPermission,
         OutboxDeliveryOutcome, OutboxExposure, OutboxPeerResolver, OutboxResponder,
         OutboxRouteError, OutboxTransportConfigError, OwnedResponderAuthority, OwnershipEpoch,
@@ -120,17 +131,19 @@ pub mod remote {
         TopicDelivery, TopicEffectDelivery, TopicEffectEvent, TopicMatchError, TopicName,
         TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker, TopicPublicationBinding,
         TopicPublishError, TopicPublishReceipt, TopicPublishRefusal, TopicPublishUncertainty,
-        TopicPublisher, TopicPublisherConfig, TopicPublisherId, TopicRecv, TopicSequenceProvenance,
-        TopicSubscribeError, TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriber,
-        TopicSubscriberConfig, TopicSubscriberMatch, TopicSubscriptionEnd, TopicSubscriptionId,
-        TopicSubscriptionReceipt, TopicUnsubscribeReceipt, TopicUnsubscribeRefusal,
-        TopicUnsubscribeUncertainty, TransportStartupError, UnreleasedClaim,
-        UnsubscribeTopicEffect, VerifiedReplyFrame, WireExpectedEpoch, WireQueryDirective,
-        WireResponderGrant, WithdrawalUpdate, ZenohOutboxError, ZenohOutboxTransport,
-        decode_query_directive, decode_reply_frame, decode_responder_grant, discovery,
-        encode_query_directive, encode_responder_grant, json, key, outbox_key,
-        outbox_protocol_name, query, request_binding, topic_wire, verify_denial_responder_grant,
-        verify_responder_grant,
+        TopicPublisher, TopicPublisherConfig, TopicPublisherId, TopicRecv, TopicReplayCapacity,
+        TopicReplayCapacityError, TopicReplayCompleteness, TopicReplayedFrame,
+        TopicSequenceProvenance, TopicSubscribeError, TopicSubscribeRefusal,
+        TopicSubscribeUncertainty, TopicSubscriber, TopicSubscriberConfig, TopicSubscriberGate,
+        TopicSubscriberMatch, TopicSubscriptionAdmission, TopicSubscriptionEnd,
+        TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
+        TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, TransportStartupError,
+        UnreleasedClaim, UnsubscribeTopicEffect, VerifiedReplyFrame, WireEncoding,
+        WireExpectedEpoch, WireQueryDirective, WireResponderGrant, WithdrawalUpdate,
+        ZenohOutboxError, ZenohOutboxTransport, decode_query_directive, decode_reply_frame,
+        decode_responder_grant, discovery, encode_query_directive, encode_responder_grant, json,
+        key, outbox_key, outbox_protocol_name, query, request_binding, topic_wire,
+        verify_denial_responder_grant, verify_responder_grant,
     };
 }
 mod retirement;
@@ -146,18 +159,22 @@ pub(crate) use crate::actor_outcome::ActorExecutionOutcome;
 pub use crate::launch::{ActorSpace, LaunchPhase};
 pub use crate::local::endpoint::{ActorRef as ActorEndpoint, InstalledActor, SendError};
 pub use crate::local::environment::LocalActivationRejection;
+pub use crate::local::process_port::{FramedProcessPort, FramedProcessPortFactory};
 pub use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
+pub use crate::local::stream_port::{
+    ChannelStreamSource, StreamSubscription, StreamSubscriptionFactory,
+};
 pub(crate) use crate::retirement::Retirement;
-#[cfg(feature = "durable")]
-pub use crate::terminal::RetiredFamily;
 pub use crate::terminal::{
-    ActorNotificationReceipts, RetiredActor, RetirementNotificationError, ShutdownReport,
+    ActorNotificationReceipts, RetiredActor, RetiredFamily, RetirementNotificationError,
+    ShutdownReport,
 };
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use crate::topology::Hosts;
 pub use crate::worker_preparation::{
     WorkerFactory, WorkerPreparationSource, WorkerPreparationStart,
 };
+pub use bytes::Bytes;
 
 /// Conventional imports for Bombay applications.
 pub mod prelude {
@@ -168,15 +185,27 @@ pub mod prelude {
         Step,
     };
     #[cfg(feature = "durable")]
-    pub use crate::durable::{Decision, EntityRef, Hosted, StoreConfig};
+    pub use crate::durable::{
+        Decision, Entities, EntityRef, Hosted, MnesisStreamSource, StoreConfig,
+        StoreFaultEscalation,
+    };
     #[cfg(feature = "remote")]
-    pub use crate::remote::{MeshIdentity, RemoteActor, RemoteCallError, RemoteRef};
+    pub use crate::remote::{
+        ConnectEndpoints, EndpointSelectionReport, EvictionReport, HIGH_ASSURANCE_MESH_WIRE_LIMITS,
+        MeshControl, MeshControlError, MeshIdentity, MeshWireLimits, RemoteActor, RemoteCallError,
+        RemoteRef, TopicReplayCapacity, TopicReplayCompleteness, WireEncoding,
+    };
     pub use crate::{
-        ActorEndpoint, ActorInterface, ActorRef, App, ApplicationCallRefusal, ApplicationClient,
-        ApplicationSender, CallError, CallReply, ClientTargetError, Completion, ExternalActor,
-        ExternalActorError, ExternalTarget, HasActor, HasKeyedPool, KeyedPoolRef, LocalCallError,
-        MailAddr, MethodCalls, RegisteredActor, Registrations, Reply, ReplyToCaller, RunningApp,
-        SettlementFailure, ShutdownError, ShutdownReport, StartupError,
+        ActorEndpoint, ActorInterface, ActorRef, Answer, App, ApplicationCallRefusal,
+        ApplicationClient, ApplicationSender, Bytes, CallContext, CallError, CallReply, CastCalls,
+        ChannelStreamSource, ClientTargetError, Completion, DynamicSupervisorPolicy,
+        DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget,
+        ForwardCalls, FramedProcessPort, FramedProcessPortFactory, HasActor, HasDynamicSupervisor,
+        HasKeyedPool, IntoMethodAnswer, KeyRetentionPolicy, KeyedPoolRef, LocalCallError, MailAddr,
+        MethodCalls, RegisteredActor, Registrations, Reply, ReplyHandle, ReplyToCaller, RunningApp,
+        SettlementFailure, ShutdownError, ShutdownReport, StartedChild, StartupContext,
+        StartupError, StopHandle, StreamSubscription, StreamSubscriptionFactory, Supervised,
+        VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

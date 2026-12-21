@@ -11,27 +11,31 @@
 //! cannot overwrite or withdraw another node's routes, and discovery never
 //! substitutes for target admission or hosting authority.
 
+mod control;
 mod errors;
+mod identity;
 
+pub(crate) use control::check_request_authority_revision;
+pub use control::{EndpointSelectionReport, EvictionReport, MeshControl, MeshControlError};
 pub use errors::{
     MeshCloseError, MeshStartupError, RemoteCallError, RemoteRefusal, RemoteUncertainty,
 };
+pub use identity::{
+    CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, HIGH_ASSURANCE_MESH_WIRE_LIMITS,
+    InboundCall, MeshIdentity, MeshWireLimits,
+};
+pub(crate) use identity::{EncodedOutput, Responder};
 
 use core::fmt;
-use core::future::Future;
-use core::num::{NonZeroU64, NonZeroUsize};
-use core::time::Duration;
+use core::num::NonZeroUsize;
 use std::collections::BTreeMap;
-use std::error::Error;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
 use zenoh::query::{Query, Queryable, Reply};
 
+use super::binary_envelope::check_wire_envelope;
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::discovery;
 use super::envelope::{self, DecodedRequest, EnvelopeError, ForwardedProofs};
@@ -40,29 +44,23 @@ use super::exposure::{Route, serve};
 use super::ingress::{Charged, try_retain_charged};
 use super::key::{self, QueryKey};
 use super::outbox::OutboxExposures;
-use super::peer_discovery::{
-    DEFAULT_DISCOVERY_TTL_MILLIS, DiscoveryPublication, PeerSubscriptions,
-};
-use super::placement::{DeclaredDiscovery, DiscoveryPublishPhase, PlacedSessionEnd};
+use super::peer_discovery::{DiscoveryPublication, PeerSubscriptions};
+use super::placement::{DeclaredDiscovery, PlacedSessionEnd};
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::query_execution::RemoteCaller;
 use super::query_execution::WrongHostRechecks;
 use super::topic::{TopicLifecycleRegistry, TopicSequenceKey};
-use super::{Network, TransportSession, json};
+use super::{TransportSession, json};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
 use crate::domain::wire::query::{
-    ExpectedEpoch, OperationMutability, OwnedResponderAuthority, OwnershipEpoch, QueryLimits,
-    QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
+    OperationMutability, OwnershipEpoch, QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
 };
 use crate::ports::identity::{
-    AdvertisedProtocol, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
-    DeploymentId, DeploymentMode, DiscoveryEpoch, EvidenceClaims, ForwardingProvenance,
-    ForwardingRefusal, IdentityAssurance, NodeAdvertisement, NodeAid, OperationPermission,
-    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
-    RouteCache, RouteCacheConfig, RuntimeSessionId, TenantId, VerificationContext,
-    VerificationFailure, VerificationInput, check_assurance,
+    AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode, EvidenceClaims,
+    ForwardingRefusal, IdentityAssurance, NodeAid, OperationPermission, PrincipalAid,
+    ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding, RouteCache,
+    RuntimeSessionId, VerificationContext, VerificationFailure, VerificationInput, check_assurance,
 };
-use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 
 const KEY_PREFIX: &str = "bombay/v1";
 /// Caller runtime sessions one node tracks for replay over its lifetime.
@@ -71,413 +69,6 @@ const KEY_PREFIX: &str = "bombay/v1";
 const REPLAY_SESSIONS: NonZeroUsize = NonZeroUsize::new(4_096).unwrap();
 /// Queries one exposed actor, or runtime discovery, retains, queued or being answered.
 pub(super) const IN_FLIGHT: usize = 64;
-/// Wire bounds of a mesh node unless its identity chooses others: the
-/// standard JSON profile with 16 KiB for a proof, room for CESR signatures
-/// and a KERI delegation chain.
-pub const DEFAULT_MESH_WIRE_LIMITS: json::Limits = json::Limits {
-    proof_bytes: NonZeroUsize::new(16_384).unwrap(),
-    ..json::Limits::standard()
-};
-/// How long a remote call waits for its reply unless its reference says otherwise.
-pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// What an application's identity supplies to its mesh node.
-///
-/// The provider owns keys and proof formats. Requests are signed by the
-/// calling principal; replies and denials by the target node. `verify` must
-/// check the exact protected bytes and proof, and return claims whose binding
-/// is the one those bytes declare (see
-/// [`request_binding`](crate::remote::request_binding)).
-///
-/// `verify` must also check that the proof's signer is the one its purpose
-/// names: `binding.caller.principal` for a request,
-/// `binding.forwarding.last_hop().gateway` for a forwarding attestation
-/// (`ProofPurpose::Forward`), `binding.target.node` for a reply or denial,
-/// `advertisement.node()` for a discovery advertisement
-/// (`ProofPurpose::NodeAdvertisement`), and `withdrawal.node` for a discovery
-/// withdrawal (`ProofPurpose::AdvertisementWithdrawal`). For discovery proofs,
-/// `verify` must bind the exact protected bytes, enforce deployment/key and
-/// hosting authority, and return matching [`ProofEvidence::NodeAdvertisement`]
-/// or [`ProofEvidence::AdvertisementWithdrawal`] claims. The claims carry no
-/// signer for the mesh to check, so a provider that accepts any deployment
-/// member's signature lets that member forge replies, denials, gateway
-/// attestations, or peer advertisements/withdrawals.
-///
-/// The protected buffer passed to `protect`/`verify` for
-/// [`ProofPurpose::Forward`](crate::ports::identity::ProofPurpose::Forward) is bounded by
-/// `26 + wire_limits().input_bytes + wire_limits().proof_bytes`; providers
-/// must not reject `Forward` inputs solely because they exceed `input_bytes`.
-///
-/// `verify` must also enforce freshness, epoch, and expiry directly for
-/// `Forward`, `Reply`, `Denial`, `NodeAdvertisement`,
-/// `AdvertisementWithdrawal`, and `TopicPublication` proofs (returning
-/// [`VerificationFailure::Stale`]), because [`authorize_inbound`](Self::authorize_inbound)
-/// receives only the original caller's `Request` claims.
-///
-/// For [`ProofPurpose::TopicPublication`](crate::ports::identity::ProofPurpose::TopicPublication),
-/// `verify` MUST authenticate `binding.publisher.node` over the exact protected
-/// bytes AND verify that `binding.publisher.principal`,
-/// `binding.publisher.actor.controller`, `binding.grant_issuer`,
-/// `binding.authority_revision`, and `binding.expires_at` are backed by
-/// authentic non-expired authority, returning matching
-/// [`ProofEvidence::TopicPublication`].
-///
-/// The provider never selects its own deployment mode: `App::identity` runs
-/// it in [`DeploymentMode::Production`], which refuses simulated proofs, and
-/// only `App::test_identity` allows them.
-pub trait MeshIdentity: Send + Sync + 'static {
-    /// The provider's original protection or verification failure.
-    type Error: Error + Send + Sync + 'static;
-
-    /// This node's cryptographic identifier; peers address it by this AID.
-    fn node_aid(&self) -> &NodeAid;
-
-    /// The principal this node's outgoing calls act as: by default the node itself.
-    fn principal(&self) -> PrincipalAid {
-        PrincipalAid::from(self.node_aid().clone())
-    }
-
-    /// Issuer of this caller's delegation for calls to `target`. Defaults to [`Self::principal`].
-    fn grant_issuer(&self, _target: &NodeAid) -> PrincipalAid {
-        self.principal()
-    }
-
-    /// Current authority revision of [`Self::grant_issuer`] for calls to `target`. Defaults to `0`.
-    fn authority_revision(&self, _target: &NodeAid) -> u64 {
-        0
-    }
-
-    /// The deployment every peer of this node belongs to.
-    fn deployment(&self) -> &DeploymentId;
-
-    /// The tenant this node's outgoing calls are scoped to.
-    fn tenant(&self) -> &TenantId;
-
-    /// The mTLS endpoints and deployment root this node connects with.
-    fn network(&self) -> &Network;
-
-    /// The assurance of this provider's proofs.
-    fn assurance(&self) -> IdentityAssurance;
-
-    /// Wire size and JSON depth bounds enforced before decoding requests or replies.
-    fn wire_limits(&self) -> json::Limits {
-        DEFAULT_MESH_WIRE_LIMITS
-    }
-
-    /// Authenticate the exact protected bytes for the bound [`ProtectionInput::subject`].
-    fn protect<'a>(
-        &'a self,
-        input: ProtectionInput<'a>,
-    ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + Send + 'a;
-
-    /// Verify the exact protected bytes and proof in the supplied context.
-    fn verify<'a>(
-        &'a self,
-        input: VerificationInput<'a>,
-    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + Send + 'a;
-
-    /// Decide whether a verified caller may run the bound operation here.
-    ///
-    /// The mesh has already checked the request's route and scope against
-    /// this node and its replay window; the provider decides the caller's
-    /// authority, including any expiry, epoch or delegation in `claims`. A
-    /// denial is protected and returned to the caller, who observes it as
-    /// proven non-execution, and claims no replay-window session. The
-    /// default admits every verified caller.
-    ///
-    /// # Errors
-    /// Returns the denial the caller receives.
-    fn authorize_inbound(
-        &self,
-        _claims: &EvidenceClaims,
-        _request: &RequestBinding,
-    ) -> Result<(), AuthorizationDenial> {
-        Ok(())
-    }
-
-    /// Decide whether this gateway node may relay a verified forwarded request.
-    ///
-    /// Gateway routing checks `request.deployment == self.deployment()` and
-    /// delegates tenant, caller, and target filtering here. Returning `Err(_)`
-    /// drops the request unanswered so the caller observes `Uncertain`, never
-    /// a gateway-fabricated `Denied`.
-    ///
-    /// # Errors
-    /// Returns the forwarding refusal that drops the relay.
-    fn authorize_forwarding(
-        &self,
-        _claims: &EvidenceClaims,
-        _request: &RequestBinding,
-    ) -> Result<(), ForwardingRefusal> {
-        Ok(())
-    }
-
-    /// Monotonic discovery epoch published in this node's advertisements and withdrawals.
-    fn discovery_epoch(&self) -> DiscoveryEpoch {
-        DiscoveryEpoch::Volatile
-    }
-
-    /// Hint TTL in milliseconds advertised by this node.
-    fn discovery_ttl_millis(&self) -> NonZeroU64 {
-        DEFAULT_DISCOVERY_TTL_MILLIS
-    }
-
-    /// Current authority clock reading used to check advertisement and proof expiry.
-    fn authority_time(&self) -> AuthorityTime {
-        AuthorityTime(0)
-    }
-
-    /// Expiry bound embedded in this node's advertisements and withdrawals.
-    ///
-    /// Default `AuthorityTime(u64::MAX)` is suitable only when `verify()`
-    /// enforces revocation/expiry; production providers should return finite
-    /// authority-clock bounds.
-    fn advertisement_expires_at(&self) -> AuthorityTime {
-        AuthorityTime(u64::MAX)
-    }
-
-    /// Bounded [`RouteCache`] configuration for peer route caching and redirect limits.
-    fn route_cache_config(&self) -> RouteCacheConfig {
-        RouteCacheConfig::standard()
-    }
-
-    /// Local startup hosting-authority check before signing or publishing a
-    /// [`NodeAdvertisement`] (`DISC-02`).
-    ///
-    /// # Errors
-    /// Returns the authorization refusal that blocks route declaration and startup.
-    fn authorize_advertisement(
-        &self,
-        _advertisement: &NodeAdvertisement,
-    ) -> Result<(), AuthorizationRefusal> {
-        Ok(())
-    }
-
-    /// Explicit policy hook governing cross-AID `Redirect` hints (`DISC-06`,
-    /// default-deny against confused deputy).
-    ///
-    /// Called before traversing, subscribing to, or pulling any redirect edge
-    /// `(from, to)` and for `(addressed, to)`. Permitting a redirect authorizes
-    /// [`super::RemoteCaller`] to re-target `send_key`, `target.node`,
-    /// `scope.actor.controller`, `grant_issuer`, and `authority_revision` to the
-    /// resolved `NodeAid` (the target node's own admission and hosting authority
-    /// remain authoritative).
-    ///
-    /// # Errors
-    /// Returns the authorization refusal that blocks redirect traversal pre-send.
-    fn authorize_redirect(
-        &self,
-        _from: &NodeAid,
-        _to: &NodeAid,
-    ) -> Result<(), AuthorizationRefusal> {
-        Err(AuthorizationRefusal::Hosting)
-    }
-
-    /// Caller-side bounds on concurrent queries, inspected replies, and fan-out responders (`QUERY-04`).
-    fn query_limits(&self) -> QueryLimits {
-        QueryLimits::standard()
-    }
-
-    /// Server-side actor-scoped hosting authority check during admission and before sealing
-    /// `Committed` (`QUERY-06`).
-    ///
-    /// Returns the exact authorized `Option<OwnershipEpoch>` for `binding.scope.actor`.
-    /// Default maps [`Self::discovery_epoch`] and validates `expected_epoch`.
-    ///
-    /// # Errors
-    /// Returns [`ResponderGrantRefusal`] when this host is not authorized for the actor or
-    /// its authoritative epoch fails `expected_epoch`.
-    fn authorize_hosting(
-        &self,
-        _binding: &RequestBinding,
-        expected_epoch: ExpectedEpoch,
-    ) -> Result<Option<OwnershipEpoch>, ResponderGrantRefusal> {
-        let hosting_epoch = match self.discovery_epoch() {
-            DiscoveryEpoch::Volatile => None,
-            DiscoveryEpoch::Fenced(value) => Some(OwnershipEpoch::new(value)),
-        };
-        match (expected_epoch, hosting_epoch) {
-            (ExpectedEpoch::Any, current) => Ok(current),
-            (ExpectedEpoch::Exact(_) | ExpectedEpoch::AtLeast(_), None) => {
-                Err(ResponderGrantRefusal::MissingEpoch)
-            }
-            (expected, Some(current)) if expected.matches(current) => Ok(Some(current)),
-            (expected, Some(offered)) => {
-                Err(ResponderGrantRefusal::EpochMismatch { expected, offered })
-            }
-        }
-    }
-
-    /// Caller-side live hosting authority (`HostingGrant`, live controller `IssuerAuthority`,
-    /// and authoritative `OwnershipEpoch`) for verifying replies to `request` (`QUERY-06`).
-    ///
-    /// Fail-closed default (`None`): in [`DeploymentMode::Production`], `None` is refused
-    /// pre-send with [`ResponderGrantRefusal::UnauthorizedHost`].
-    fn responder_authority(&self, _request: &RequestBinding) -> Option<OwnedResponderAuthority> {
-        None
-    }
-
-    /// Single local topic authorization hook (`request.operation` selects
-    /// [`TopicOperation::Publish`](crate::ports::topic::TopicOperation::Publish) vs
-    /// [`TopicOperation::Subscribe`](crate::ports::topic::TopicOperation::Subscribe), `TOPIC-02`).
-    ///
-    /// # Errors
-    /// Returns the authorization refusal blocking or revoking the topic handle.
-    fn authorize_topic(
-        &self,
-        _request: &TopicAuthorityRequest,
-    ) -> Result<(), AuthorizationRefusal> {
-        Ok(())
-    }
-
-    /// Inbound remote-publisher authorization evaluated after cryptographic
-    /// verification of one [`TopicPublicationBinding`] (`TOPIC-02`).
-    ///
-    /// # Errors
-    /// Returns the denial causing the subscriber to drop the publication without
-    /// advancing provenance or delivering it.
-    fn authorize_inbound_publication(
-        &self,
-        _claims: &EvidenceClaims,
-        _binding: &TopicPublicationBinding,
-    ) -> Result<(), AuthorizationDenial> {
-        Ok(())
-    }
-
-    /// Issuer of this node's delegation for topic `topic`. Defaults to [`Self::principal`].
-    fn topic_grant_issuer(&self, _topic: &TopicName) -> PrincipalAid {
-        self.principal()
-    }
-
-    /// Current authority revision of [`Self::topic_grant_issuer`] for `topic`. Defaults to `0`.
-    fn topic_authority_revision(&self, _topic: &TopicName) -> u64 {
-        0
-    }
-
-    /// Expiry bound embedded in this node's topic publications. Defaults to
-    /// [`Self::advertisement_expires_at`].
-    fn topic_publication_expires_at(&self, _topic: &TopicName) -> AuthorityTime {
-        self.advertisement_expires_at()
-    }
-
-    /// Epoch stamped on this node's topic publications, which subscribers fence on
-    /// (`StaleEpoch`, `EpochConflict`). It must rise only with a new incarnation of the
-    /// identity that holds topic authority, never with an actor placement grant; an identity
-    /// wrapping another must forward it. Defaults to [`Self::discovery_epoch`].
-    fn topic_publication_epoch(&self) -> DiscoveryEpoch {
-        self.discovery_epoch()
-    }
-
-    /// Bind this node's placement session once the mesh knows its real [`RuntimeSessionId`],
-    /// before discovery is prepared. Call once per identity: repeating an `AcquireOnStart`
-    /// preparation fails and abandons the bound session, while a repeat for another runtime is
-    /// refused and leaves it intact. Default is a no-op for non-placed identities.
-    fn prepare_placed_session<'a>(
-        &'a self,
-        _runtime: &'a RuntimeSessionId,
-        _protocols: &'a [AdvertisedProtocol],
-    ) -> impl Future<Output = Result<(), AuthorizationRefusal>> + Send + 'a {
-        core::future::ready(Ok(()))
-    }
-
-    /// Give up the placement session [`Self::prepare_placed_session`] bound after a later
-    /// startup stage failed, so no grant it acquired stays held until expiry. Called only after
-    /// `prepare_placed_session` succeeded. Default is a no-op for non-placed identities.
-    fn abandon_placed_session(&self) -> impl Future<Output = ()> + Send + '_ {
-        core::future::ready(())
-    }
-
-    /// End the placement session bound by [`Self::prepare_placed_session`]: no later
-    /// acquisition may install a grant for this runtime. Sync and idempotent; the first end
-    /// wins. Installed grants are untouched ([`Self::abandon_placed_session`] releases them).
-    /// An identity wrapping another must forward it. Default is a no-op for non-placed
-    /// identities.
-    fn end_placed_session(&self, _end: PlacedSessionEnd) {}
-
-    /// Narrow the declared exposed protocols to those this node may advertise now.
-    /// Default retains every declared protocol.
-    fn advertisable_protocols(
-        &self,
-        _phase: DiscoveryPublishPhase,
-        declared: Vec<AdvertisedProtocol>,
-    ) -> Vec<AdvertisedProtocol> {
-        declared
-    }
-}
-
-/// One verified, admitted call for an exposed actor.
-#[derive(Debug)]
-pub struct InboundCall {
-    method: Box<str>,
-    arguments: Value,
-    caller: CallerSession,
-    forwarding: Option<ForwardingProvenance>,
-}
-
-impl InboundCall {
-    /// The called method's name.
-    #[must_use]
-    pub fn method(&self) -> &str {
-        &self.method
-    }
-
-    /// The verified original caller session (never substituted with a gateway).
-    #[must_use]
-    pub const fn caller(&self) -> &CallerSession {
-        &self.caller
-    }
-
-    /// Validated forwarding provenance when this call arrived through a gateway.
-    #[must_use]
-    pub const fn forwarding(&self) -> Option<&ForwardingProvenance> {
-        self.forwarding.as_ref()
-    }
-
-    /// Decode the call's arguments as the method's argument tuple.
-    ///
-    /// # Errors
-    /// Returns the decoding failure.
-    pub fn arguments<Arguments: DeserializeOwned>(&self) -> Result<Arguments, serde_json::Error> {
-        Arguments::deserialize(&self.arguments)
-    }
-}
-
-/// One exposed method's output, encoded for its reply.
-#[derive(Debug)]
-pub struct CallOutput {
-    value: Value,
-}
-
-impl CallOutput {
-    /// Encode one method's output for its reply.
-    ///
-    /// # Errors
-    /// Returns the encoding failure.
-    pub fn encode(output: &impl Serialize) -> Result<Self, serde_json::Error> {
-        serde_json::to_value(output).map(|value| Self { value })
-    }
-
-    pub(super) const fn value_ref(&self) -> &Value {
-        &self.value
-    }
-}
-
-/// The local actor one exposed route calls.
-pub(crate) trait Responder: Send + Sync + 'static {
-    type Error: Error + Send + Sync + 'static;
-
-    fn required_permission(&self, method: &str) -> Option<OperationPermission>;
-
-    fn mutability(&self, method: &str) -> Option<OperationMutability> {
-        self.required_permission(method)
-            .map(|_permission| OperationMutability::Mutating)
-    }
-
-    fn respond(
-        &self,
-        call: InboundCall,
-    ) -> impl Future<Output = Result<CallOutput, Self::Error>> + Send + '_;
-}
 
 /// Why an inbound query was dropped unanswered.
 #[derive(Debug)]
@@ -559,8 +150,8 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     discovery_update: AsyncMutex<()>,
     // Active and retiring dynamic inbound outbox exposures owned by this live mesh.
     outbox_exposures: Mutex<OutboxExposures>,
-    // Unfiltered exposed protocols and forwarding declared at startup, re-filtered on republish.
-    declared_discovery: Mutex<Option<DeclaredDiscovery>>,
+    // Unfiltered exposed protocols and forwarding declared once at startup, re-filtered on republish.
+    declared_discovery: OnceLock<DeclaredDiscovery>,
 }
 
 /// A declared route and the bounded queue of the queries it retains.
@@ -697,6 +288,13 @@ struct RetainingPair {
     queue: mpsc::Receiver<Charged<Query>>,
 }
 
+struct InboundAdmissionPolicy<Perm, Mutab, HostAuth, DomainAuth> {
+    required_permission: Perm,
+    required_mutability: Mutab,
+    authorize_hosting: HostAuth,
+    authorize_domain: DomainAuth,
+}
+
 impl<Id: MeshIdentity> Mesh<Id> {
     /// Check the identity against the independently selected `mode` and open
     /// the mTLS session without publishing discovery yet (`DISC-02`).
@@ -746,7 +344,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             discovery: Mutex::new(DiscoveryPublication::Unpublished),
             discovery_update: AsyncMutex::new(()),
             outbox_exposures: Mutex::new(OutboxExposures::open()),
-            declared_discovery: Mutex::new(None),
+            declared_discovery: OnceLock::new(),
             identity,
             mode,
             session,
@@ -840,7 +438,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.replay
     }
 
-    pub(super) const fn declared_discovery_ref(&self) -> &Mutex<Option<DeclaredDiscovery>> {
+    pub(super) const fn declared_discovery_ref(&self) -> &OnceLock<DeclaredDiscovery> {
         &self.declared_discovery
     }
 
@@ -953,10 +551,79 @@ impl<Id: MeshIdentity> Mesh<Id> {
         required_permission: impl FnOnce(&str) -> Option<OperationPermission>,
         required_mutability: impl FnOnce(&str) -> Option<OperationMutability>,
     ) -> Result<Admission, InboundRefusal<Id::Error>> {
+        self.verify_and_admit_request(
+            protected,
+            proof,
+            protocol,
+            InboundAdmissionPolicy {
+                required_permission,
+                required_mutability,
+                authorize_hosting: |binding: &RequestBinding, expected_epoch| {
+                    self.identity.authorize_hosting(binding, expected_epoch)
+                },
+                authorize_domain: |_binding: &RequestBinding| Ok(()),
+            },
+        )
+        .await
+    }
+
+    /// Check one publisher-boundary signed topic subscription / replay request (`B6`)
+    /// through the canonical inbound proof, replay, and ACL pipeline.
+    pub(crate) async fn admit_topic_subscription(
+        &self,
+        protected: &[u8],
+        proof: &[u8],
+        gate_protocol: &ProtocolName,
+        topic: &crate::ports::topic::TopicName,
+    ) -> Result<Admission, InboundRefusal<Id::Error>> {
+        self.verify_and_admit_request(
+            protected,
+            proof,
+            gate_protocol,
+            InboundAdmissionPolicy {
+                required_permission: |method: &str| {
+                    (method == "subscribe").then_some(OperationPermission::Send)
+                },
+                required_mutability: |_method: &str| Some(OperationMutability::Mutating),
+                authorize_hosting: |_binding: &RequestBinding, _expected_epoch| Ok(None),
+                authorize_domain: |binding: &RequestBinding| {
+                    self.identity
+                        .authorize_topic_subscribe(&binding.caller, topic)
+                },
+            },
+        )
+        .await
+    }
+
+    async fn verify_and_admit_request<Perm, Mutab, HostAuth, DomainAuth>(
+        &self,
+        protected: &[u8],
+        proof: &[u8],
+        protocol: &ProtocolName,
+        policy: InboundAdmissionPolicy<Perm, Mutab, HostAuth, DomainAuth>,
+    ) -> Result<Admission, InboundRefusal<Id::Error>>
+    where
+        Perm: FnOnce(&str) -> Option<OperationPermission>,
+        Mutab: FnOnce(&str) -> Option<OperationMutability>,
+        HostAuth: FnOnce(
+            &RequestBinding,
+            crate::domain::wire::query::ExpectedEpoch,
+        ) -> Result<
+            Option<crate::domain::wire::query::OwnershipEpoch>,
+            crate::domain::wire::query::ResponderGrantRefusal,
+        >,
+        DomainAuth: FnOnce(&RequestBinding) -> Result<(), AuthorizationDenial>,
+    {
+        let InboundAdmissionPolicy {
+            required_permission,
+            required_mutability,
+            authorize_hosting,
+            authorize_domain,
+        } = policy;
         if !self.assurance_matches() {
             return Err(InboundRefusal::Assurance);
         }
-        json::check(protected, proof, &self.limits).map_err(InboundRefusal::WireLimits)?;
+        check_wire_envelope(protected, proof, &self.limits).map_err(InboundRefusal::WireLimits)?;
         let DecodedRequest {
             binding,
             directive,
@@ -975,28 +642,47 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let claims = self
             .verify_inbound_proofs(&binding, protected, proof)
             .await?;
-        let hosting_epoch = self
-            .identity
-            .authorize_hosting(&binding, directive.expected_epoch())
+        let hosting_epoch = authorize_hosting(&binding, directive.expected_epoch())
             .map_err(InboundRefusal::HostingEpoch)?;
-        let fresh = self
-            .replay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .inspect(&binding.caller, binding.sequence);
+        let (fresh, revision_ok) = {
+            let replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                replay.inspect(&binding.caller, binding.sequence),
+                check_request_authority_revision(&replay, &binding, &claims),
+            )
+        };
         fresh.map_err(InboundRefusal::Replay)?;
+        if revision_ok.is_err() {
+            return Ok(Admission::Denied {
+                binding,
+                denial: AuthorizationDenial::Forbidden,
+            });
+        }
         // A denied caller claims no replay session, so no unauthorized peer
         // can exhaust the window; its replayed request is only denied again.
         if let Err(denial) = self.identity.authorize_inbound(&claims, &binding) {
             return Ok(Admission::Denied { binding, denial });
         }
+        if let Err(denial) = authorize_domain(&binding) {
+            return Ok(Admission::Denied { binding, denial });
+        }
         // Reserving re-checks under the lock: of two identical concurrent
         // requests, exactly one is admitted.
-        let reserved = self
-            .replay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .reserve(&binding.caller, binding.sequence);
+        let reserved = {
+            let mut replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+            if check_request_authority_revision(&replay, &binding, &claims).is_err() {
+                return Ok(Admission::Denied {
+                    binding,
+                    denial: AuthorizationDenial::Forbidden,
+                });
+            }
+            let caller_revision = if binding.caller.principal == binding.grant_issuer {
+                binding.authority_revision
+            } else {
+                0
+            };
+            replay.reserve_at_revision(&binding.caller, binding.sequence, caller_revision)
+        };
         reserved.map_err(InboundRefusal::Replay)?;
         Ok(Admission::Call {
             call: InboundCall {
@@ -1087,7 +773,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
             return Err(RemoteUncertainty::WireLimits(json::Error::ProofBytes));
         }
         let (protected, proof) = (sample.payload().to_bytes(), proof.to_bytes());
-        json::check(&protected, &proof, &self.limits).map_err(RemoteUncertainty::WireLimits)?;
+        check_wire_envelope(&protected, &proof, &self.limits)
+            .map_err(RemoteUncertainty::WireLimits)?;
         let denial = AuthorizationDenial::Forbidden;
         let expected_subject = if *protected == *denial.protected_bytes() {
             ProofSubject::Denial(binding)

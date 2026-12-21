@@ -66,10 +66,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         protocols: Vec<AdvertisedProtocol>,
         forwarding: ForwardingSupport,
     ) -> Vec<AdvertisedProtocol> {
-        *self
-            .declared_discovery_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(DeclaredDiscovery {
+        let _already_declared = self.declared_discovery_ref().set(DeclaredDiscovery {
             protocols: protocols.clone(),
             forwarding,
         });
@@ -81,12 +78,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
     /// at the next strictly monotonic version. A node that declared nothing does nothing.
     pub(crate) async fn republish_discovery(&self) -> Result<(), MeshStartupError> {
         let guard = self.discovery_update_ref().lock().await;
-        let declared = self
-            .declared_discovery_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(declared) = declared else {
+        let Some(declared) = self.declared_discovery_ref().get() else {
             return Ok(());
         };
         loop {

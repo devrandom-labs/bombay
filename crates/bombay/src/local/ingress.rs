@@ -2,7 +2,64 @@ use crate::observe::Publisher;
 use behavior::{Behavior, BehaviorAddr, BehaviorMessage, User, UserEvent};
 use communication::{Consumer, Drained, MailboxOwner, MailboxRef, Received};
 use core::marker::PhantomData;
-use std::sync::{Mutex, PoisonError, Weak};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+/// Lock-free monotonic residency activity and per-entity in-flight work tracker
+/// for entity idle passivation (`B14`, `B15`, `H-1`).
+pub(crate) struct ResidentActivity {
+    epoch: tokio::time::Instant,
+    last_activity_nanos: AtomicU64,
+    in_flight: AtomicUsize,
+}
+
+#[cfg(feature = "durable")]
+pub(crate) struct InFlightWorkGuard(Option<Arc<ResidentActivity>>);
+
+#[cfg(feature = "durable")]
+impl Drop for InFlightWorkGuard {
+    fn drop(&mut self) {
+        if let Some(activity) = &self.0 {
+            activity.touch();
+            activity.in_flight.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+impl ResidentActivity {
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: tokio::time::Instant::now(),
+            last_activity_nanos: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(feature = "durable")]
+    pub(crate) fn begin_work(activity: Option<&Arc<Self>>) -> InFlightWorkGuard {
+        if let Some(tracker) = activity {
+            tracker.in_flight.fetch_add(1, Ordering::AcqRel);
+            tracker.touch();
+        }
+        InFlightWorkGuard(activity.cloned())
+    }
+
+    pub(crate) fn has_in_flight_work(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn touch(&self) {
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(self.epoch);
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.last_activity_nanos.fetch_max(nanos, Ordering::Release);
+    }
+
+    pub(crate) fn deadline(&self, idle_after: Duration) -> tokio::time::Instant {
+        let nanos = self.last_activity_nanos.load(Ordering::Acquire);
+        self.epoch + Duration::from_nanos(nanos) + idle_after
+    }
+}
 
 impl<A, M> Clone for EndpointMailbox<A, M> {
     fn clone(&self) -> Self {
@@ -11,9 +68,14 @@ impl<A, M> Clone for EndpointMailbox<A, M> {
                 mailbox: mailbox.clone(),
                 admission: admission.clone(),
             },
-            Self::Entity { mailbox, admission } => Self::Entity {
+            Self::Entity {
+                mailbox,
+                admission,
+                activity,
+            } => Self::Entity {
                 mailbox: mailbox.clone(),
                 admission: admission.clone(),
+                activity: activity.clone(),
             },
         }
     }
@@ -91,7 +153,11 @@ where
         mailbox: MailboxRef<Self::Item>,
         admission: Weak<Admission<Self::Item>>,
     ) -> EndpointMailbox<BehaviorAddr<B>, BehaviorMessage<B>> {
-        EndpointMailbox::Entity { mailbox, admission }
+        EndpointMailbox::Entity {
+            mailbox,
+            admission,
+            activity: None,
+        }
     }
 
     fn into_event(item: Self::Item) -> Option<B::Event> {
@@ -204,25 +270,11 @@ pub(crate) enum AdmissionClosure {
 
 pub(crate) enum LocalIngress<A, M> {
     Message(User<A, M>),
-    #[cfg_attr(
-        not(any(feature = "durable", test)),
-        expect(
-            dead_code,
-            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-        )
-    )]
     Fence(Publisher<Result<(), FenceFailure>>),
 }
 
 pub(crate) struct StandardIngress;
 
-#[cfg_attr(
-    not(any(feature = "durable", test)),
-    expect(
-        dead_code,
-        reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-    )
-)]
 pub(crate) struct EntityIngress;
 
 pub(crate) enum EndpointMailbox<A, M> {
@@ -233,6 +285,7 @@ pub(crate) enum EndpointMailbox<A, M> {
     Entity {
         mailbox: MailboxRef<LocalIngress<A, M>>,
         admission: Weak<Admission<LocalIngress<A, M>>>,
+        activity: Option<Arc<ResidentActivity>>,
     },
 }
 

@@ -8,14 +8,12 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::Future;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use behavior::{Never, OwnedItem};
-use parking_lot::Mutex;
 
 pub use crate::domain::auth::{
     ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, BoundedTopicIngress,
@@ -25,6 +23,9 @@ pub use crate::domain::auth::{
     TopicAuthorityRequest, TopicCheckpointRevisionState, TopicContract, TopicIngressPush,
     TopicIngressState, TopicName, TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker,
     TopicPublicationBinding, TopicPublisherId, TopicSequenceProvenance,
+};
+pub use crate::local::topic_checkpoints::{
+    InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig,
 };
 
 /// Composite primary key for one subscriber's durable progress checkpoint for
@@ -115,6 +116,18 @@ impl TopicCheckpointAdvance {
     #[must_use]
     pub const fn last_sequence(&self) -> u64 {
         self.last_sequence
+    }
+
+    /// Consume this validated advance into a persisted [`TopicCheckpoint`] at `revision`.
+    #[must_use]
+    pub fn into_checkpoint(self, revision: NonZeroU64) -> TopicCheckpoint {
+        TopicCheckpoint {
+            key: self.key,
+            epoch: self.epoch,
+            publisher_runtime: self.publisher_runtime,
+            last_sequence: self.last_sequence,
+            revision,
+        }
     }
 }
 
@@ -240,187 +253,6 @@ pub fn check_checkpoint_advance<Cause: Error + Send + Sync + 'static>(
     Ok(())
 }
 
-/// Bounded configuration for [`InMemoryTopicCheckpoints`].
-#[must_use]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InMemoryTopicCheckpointsConfig {
-    max_entries: NonZeroUsize,
-}
-
-impl InMemoryTopicCheckpointsConfig {
-    /// Default bounded entry limit (1,024 checkpoints).
-    pub const DEFAULT_MAX_ENTRIES: NonZeroUsize =
-        const { NonZeroUsize::new(1_024).expect("default checkpoint entry cap is non-zero") };
-
-    /// Standard bounded configuration (1,024 checkpoint entries).
-    pub const fn standard() -> Self {
-        Self {
-            max_entries: Self::DEFAULT_MAX_ENTRIES,
-        }
-    }
-
-    /// Override the maximum number of distinct checkpoint keys retained.
-    pub const fn with_max_entries(mut self, max_entries: NonZeroUsize) -> Self {
-        self.max_entries = max_entries;
-        self
-    }
-
-    /// Read the maximum number of distinct checkpoint keys retained.
-    #[must_use]
-    pub const fn max_entries(self) -> NonZeroUsize {
-        self.max_entries
-    }
-}
-
-impl Default for InMemoryTopicCheckpointsConfig {
-    fn default() -> Self {
-        Self::standard()
-    }
-}
-
-/// Bounded in-memory [`TopicCheckpointPort`] for deterministic tests, SIM
-/// scenarios, and ephemeral local runs (`TOPIC-05`).
-#[derive(Debug)]
-pub struct InMemoryTopicCheckpoints {
-    config: InMemoryTopicCheckpointsConfig,
-    entries: Mutex<BTreeMap<TopicCheckpointKey, TopicCheckpoint>>,
-}
-
-impl InMemoryTopicCheckpoints {
-    /// Construct an empty bounded in-memory checkpoint store.
-    #[must_use]
-    pub fn new(config: InMemoryTopicCheckpointsConfig) -> Self {
-        Self {
-            config,
-            entries: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// Construct an empty in-memory checkpoint store with
-    /// [`InMemoryTopicCheckpointsConfig::standard`].
-    #[must_use]
-    pub fn standard() -> Self {
-        Self::new(InMemoryTopicCheckpointsConfig::standard())
-    }
-
-    /// Number of stored checkpoint entries.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        let entries = self.entries.lock();
-        entries.len()
-    }
-
-    /// Return whether no checkpoints are stored.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        let entries = self.entries.lock();
-        entries.is_empty()
-    }
-}
-
-impl Default for InMemoryTopicCheckpoints {
-    fn default() -> Self {
-        Self::standard()
-    }
-}
-
-impl TopicCheckpointPort for InMemoryTopicCheckpoints {
-    type Error = Infallible;
-
-    fn load_topic<'a>(
-        &'a self,
-        scope: TopicCheckpointScope<'a>,
-        limit: NonZeroUsize,
-    ) -> impl Future<Output = Result<Vec<TopicCheckpoint>, TopicCheckpointError<Self::Error>>> + Send + 'a
-    {
-        let loaded = {
-            let entries = self.entries.lock();
-            entries
-                .iter()
-                .filter(|(key, _)| scope.matches(key))
-                .take(limit.get())
-                .map(|(_, checkpoint)| checkpoint.clone())
-                .collect()
-        };
-        ready(Ok(loaded))
-    }
-
-    fn load<'a>(
-        &'a self,
-        key: &'a TopicCheckpointKey,
-    ) -> impl Future<Output = Result<Option<TopicCheckpoint>, TopicCheckpointError<Self::Error>>>
-    + Send
-    + 'a {
-        let loaded = {
-            let entries = self.entries.lock();
-            entries.get(key).cloned()
-        };
-        ready(Ok(loaded))
-    }
-
-    fn commit(
-        &self,
-        expected: TopicCheckpointExpectation,
-        advance: TopicCheckpointAdvance,
-    ) -> impl Future<Output = Result<TopicCheckpoint, TopicCheckpointError<Self::Error>>> + Send + '_
-    {
-        let result = {
-            let mut entries = self.entries.lock();
-            commit_in_memory(&mut entries, self.config.max_entries, expected, advance)
-        };
-        ready(result)
-    }
-}
-
-fn commit_in_memory(
-    entries: &mut BTreeMap<TopicCheckpointKey, TopicCheckpoint>,
-    max_entries: NonZeroUsize,
-    expected: TopicCheckpointExpectation,
-    advance: TopicCheckpointAdvance,
-) -> Result<TopicCheckpoint, TopicCheckpointError<Infallible>> {
-    let next_revision = match (expected, entries.get(advance.key())) {
-        (TopicCheckpointExpectation::Initial, None) => {
-            if entries.len() >= max_entries.get() {
-                return Err(TopicCheckpointError::CapacityExhausted);
-            }
-            NonZeroU64::MIN
-        }
-        (TopicCheckpointExpectation::Initial, Some(stored)) => {
-            return Err(TopicCheckpointError::Conflict {
-                expected,
-                stored: Some(stored.revision),
-            });
-        }
-        (TopicCheckpointExpectation::Revision(_), None) => {
-            return Err(TopicCheckpointError::Conflict {
-                expected,
-                stored: None,
-            });
-        }
-        (TopicCheckpointExpectation::Revision(expected_revision), Some(stored)) => {
-            if stored.revision != expected_revision {
-                return Err(TopicCheckpointError::Conflict {
-                    expected,
-                    stored: Some(stored.revision),
-                });
-            }
-            check_checkpoint_advance::<Infallible>(stored, &advance)?;
-            expected_revision
-                .checked_add(1)
-                .ok_or(TopicCheckpointError::RevisionExhausted)?
-        }
-    };
-    let checkpoint = TopicCheckpoint {
-        key: advance.key,
-        epoch: advance.epoch,
-        publisher_runtime: advance.publisher_runtime,
-        last_sequence: advance.last_sequence,
-        revision: next_revision,
-    };
-    entries.insert(checkpoint.key.clone(), checkpoint.clone());
-    Ok(checkpoint)
-}
-
 /// Why a topic publisher or subscriber configuration value was rejected.
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -428,6 +260,98 @@ pub enum TopicConfigError {
     /// Periodic authority recheck interval cannot be `Duration::ZERO`.
     #[error("topic authority recheck interval must be non-zero when enabled")]
     ZeroRecheckInterval,
+}
+
+/// Maximum bounded replay frames a publisher-boundary [`TopicSubscriberGate`] may retain (`4,096`).
+pub const MAX_TOPIC_REPLAY_CAPACITY: usize = 4_096;
+
+/// Why a requested [`TopicReplayCapacity`] was refused.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum TopicReplayCapacityError {
+    /// Zero replay capacity must be represented as `None` on [`TopicSubscriberGate::Verified`].
+    #[error("topic replay capacity must be non-zero; use None to disable replay buffering")]
+    Zero,
+    /// Requested capacity exceeds [`MAX_TOPIC_REPLAY_CAPACITY`].
+    #[error("topic replay capacity {requested} exceeds maximum {max}")]
+    ExceedsMaximum {
+        /// Requested frame count.
+        requested: usize,
+        /// Hard upper bound ([`MAX_TOPIC_REPLAY_CAPACITY`]).
+        max: usize,
+    },
+}
+
+/// Validated, bounded non-zero frame capacity (`1..=4,096`) for publisher-side topic replay (`B6`).
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct TopicReplayCapacity(NonZeroUsize);
+
+impl TopicReplayCapacity {
+    /// Standard bounded replay capacity (`256` recent publications).
+    pub const STANDARD: Self = Self(NonZeroUsize::new(256).expect("256 is non-zero"));
+
+    /// Validate a bounded non-zero replay frame count (`1..=MAX_TOPIC_REPLAY_CAPACITY`).
+    ///
+    /// # Errors
+    /// Returns [`TopicReplayCapacityError`] if `frames == 0` or `frames > MAX_TOPIC_REPLAY_CAPACITY`.
+    pub const fn new(frames: usize) -> Result<Self, TopicReplayCapacityError> {
+        let Some(non_zero) = NonZeroUsize::new(frames) else {
+            return Err(TopicReplayCapacityError::Zero);
+        };
+        if frames > MAX_TOPIC_REPLAY_CAPACITY {
+            return Err(TopicReplayCapacityError::ExceedsMaximum {
+                requested: frames,
+                max: MAX_TOPIC_REPLAY_CAPACITY,
+            });
+        }
+        Ok(Self(non_zero))
+    }
+
+    /// Validated maximum frame count (`1..=MAX_TOPIC_REPLAY_CAPACITY`).
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
+impl Default for TopicReplayCapacity {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+/// Publisher-boundary subscriber admission & bounded replay gate policy (`B6`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum TopicSubscriberGate {
+    /// No publisher-side admission/replay queryable is declared (default).
+    #[default]
+    Disabled,
+    /// Expose a signed subscriber-admission & replay queryable gated by
+    /// `MeshIdentity::authorize_topic_subscribe`, optionally retaining up to
+    /// `replay_capacity` recent published frames.
+    Verified {
+        /// Optional bounded ring buffer of recent publications for authorized replay queries.
+        replay_capacity: Option<TopicReplayCapacity>,
+    },
+}
+
+impl TopicSubscriberGate {
+    /// Verified subscriber admission gate with no replay buffer.
+    #[must_use]
+    pub const fn verified_no_replay() -> Self {
+        Self::Verified {
+            replay_capacity: None,
+        }
+    }
+
+    /// Verified subscriber admission gate retaining `capacity` recent publications.
+    #[must_use]
+    pub const fn verified_with_replay(capacity: TopicReplayCapacity) -> Self {
+        Self::Verified {
+            replay_capacity: Some(capacity),
+        }
+    }
 }
 
 /// Validated configuration for opening a distributed topic publisher.
@@ -438,6 +362,7 @@ pub struct TopicPublisherConfig {
     schema_version: NonZeroU64,
     actor_name: Option<ActorName>,
     authority_recheck_interval: Option<Duration>,
+    subscriber_gate: TopicSubscriberGate,
 }
 
 impl TopicPublisherConfig {
@@ -452,6 +377,7 @@ impl TopicPublisherConfig {
             schema_version: NonZeroU64::MIN,
             actor_name: None,
             authority_recheck_interval: Some(Self::DEFAULT_AUTHORITY_RECHECK_INTERVAL),
+            subscriber_gate: TopicSubscriberGate::Disabled,
         }
     }
 
@@ -467,6 +393,7 @@ impl TopicPublisherConfig {
             schema_version: NonZeroU64::MIN,
             actor_name: None,
             authority_recheck_interval: Some(Self::DEFAULT_AUTHORITY_RECHECK_INTERVAL),
+            subscriber_gate: TopicSubscriberGate::Disabled,
         }
     }
 
@@ -523,10 +450,22 @@ impl TopicPublisherConfig {
         self.actor_name.as_ref()
     }
 
+    /// Configure the publisher-boundary subscriber admission & replay gate (`B6`).
+    pub const fn with_subscriber_gate(mut self, gate: TopicSubscriberGate) -> Self {
+        self.subscriber_gate = gate;
+        self
+    }
+
     /// Read the background authority recheck interval, if enabled.
     #[must_use]
     pub const fn authority_recheck_interval(&self) -> Option<Duration> {
         self.authority_recheck_interval
+    }
+
+    /// Read the publisher-boundary subscriber admission & replay gate policy (`B6`).
+    #[must_use]
+    pub const fn subscriber_gate(&self) -> TopicSubscriberGate {
+        self.subscriber_gate
     }
 }
 

@@ -5,6 +5,8 @@ use core::future::{Future, ready};
 use std::sync::Arc;
 
 use super::Retired;
+#[cfg(feature = "durable")]
+use super::registration::StartupRefusal;
 use super::registration::{StartRegistrations, StartupError};
 #[cfg(feature = "durable")]
 use crate::entity::HostIdentity;
@@ -33,6 +35,16 @@ pub(crate) trait AppIdentity: Send + 'static {
     /// The placement identity hosted aggregate families write under.
     #[cfg(feature = "durable")]
     fn host_identity(running: &Self::Running) -> Option<Arc<HostIdentity>>;
+
+    /// Optional fail-closed discovery withdrawal trigger for fatal store faults (`B5`).
+    #[cfg(feature = "durable")]
+    fn fault_withdraw_hook(
+        _running: &Self::Running,
+        _custody: &mut super::Custody,
+    ) -> impl Future<Output = Result<Option<tokio::sync::mpsc::Sender<()>>, StartupRefusal>> + Send
+    {
+        ready(Ok(None))
+    }
 
     /// Declare every exposed registration's route, once all actors started.
     fn expose<'a, Actors: StartRegistrations>(

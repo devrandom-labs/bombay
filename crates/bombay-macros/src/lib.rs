@@ -1,16 +1,20 @@
 //! The `#[bombay::actor]` projection from an ordinary `impl` to a Bombay actor.
 
+mod method;
+mod remote;
+
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
-use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::{
-    Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl, LitStr, Pat,
-    PathArguments, ReceiverKind, Result, ReturnType, Safety, Token, Type, Visibility, braced,
+    Error, FnArg, Ident, ImplItem, ItemImpl, LitStr, Result, Token, Type, Visibility, braced,
     parse_macro_input, parse_quote,
 };
+
+use method::{call_method, call_type, client, extract_method_meta, reject_bombay_attrs};
+use remote::{RemoteWireMode, remote_actor};
 
 fn crate_path(found: FoundCrate) -> TokenStream2 {
     match found {
@@ -30,12 +34,10 @@ fn crate_path(found: FoundCrate) -> TokenStream2 {
 fn bombay_crate() -> syn::Result<TokenStream2> {
     let package = std::env::var("CARGO_PKG_NAME");
     if package.as_deref() == Ok("bombay-rs") {
-        // The existing self alias also resolves in rustdoc's external crate.
         return Ok(quote!(::bombay));
     }
     match crate_name("bombay-rs") {
         Ok(found) => Ok(crate_path(found)),
-        // The standalone layer checks alias their own crate as bombay.
         Err(_) if matches!(package.as_deref(), Ok("bombay-runtime" | "bombay-remote")) => {
             Ok(quote!(::bombay))
         }
@@ -52,10 +54,11 @@ struct ActorArgs {
     remote: Option<RemoteArg>,
 }
 
-/// `remote` or `remote = "protocol"`: peers on the mesh may call the actor.
-struct RemoteArg {
-    key: Ident,
-    protocol: Option<LitStr>,
+/// `remote` or `remote = "protocol"` (+ optional `wire = "json" | "binary"`).
+pub(crate) struct RemoteArg {
+    pub(crate) key: Ident,
+    pub(crate) protocol: Option<LitStr>,
+    pub(crate) wire: RemoteWireMode,
 }
 
 impl ActorArgs {
@@ -64,11 +67,83 @@ impl ActorArgs {
     }
 }
 
+fn parse_wire_mode(input: ParseStream<'_>) -> Result<RemoteWireMode> {
+    let literal: LitStr = input.parse()?;
+    match literal.value().as_str() {
+        "json" => Ok(RemoteWireMode::Json),
+        "binary" => Ok(RemoteWireMode::Binary),
+        _ => Err(Error::new_spanned(
+            literal,
+            "unknown wire encoding; expected `\"json\"` or `\"binary\"`",
+        )),
+    }
+}
+
+fn parse_forwarded_arg(
+    key: &Ident,
+    key_name: &str,
+    input: ParseStream<'_>,
+) -> Result<TokenStream2> {
+    match key_name {
+        "error" => {
+            let ty: Type = input.parse()?;
+            Ok(quote!(error = #ty))
+        }
+        "sends" => {
+            let visibility: Visibility = input.parse()?;
+            if input.peek(syn::token::Brace) {
+                let content;
+                braced!(content in input);
+                let fields: TokenStream2 = content.parse()?;
+                Ok(quote!(sends = #visibility { #fields }))
+            } else {
+                if !matches!(visibility, Visibility::Inherited) {
+                    return Err(input.error("send-product visibility requires named lanes"));
+                }
+                let ty: Type = input.parse()?;
+                Ok(quote!(sends = #ty))
+            }
+        }
+        "births" => {
+            if input.peek(syn::token::Brace) {
+                let content;
+                braced!(content in input);
+                let fields: TokenStream2 = content.parse()?;
+                Ok(quote!(births = { #fields }))
+            } else {
+                let ty: Type = input.parse()?;
+                Ok(quote!(births = #ty))
+            }
+        }
+        "creation_settlements" => {
+            let disposition: Ident = input.parse()?;
+            Ok(quote!(creation_settlements = #disposition))
+        }
+        "addr" => Err(Error::new_spanned(
+            key,
+            "Bombay infers the actor address; remove `addr`",
+        )),
+        _ => Err(Error::new_spanned(key, "unknown actor argument")),
+    }
+}
+
+fn consume_arg_separator(input: ParseStream<'_>) -> Result<()> {
+    if input.peek(Token![,]) {
+        input.parse::<Token![,]>()?;
+        Ok(())
+    } else if !input.is_empty() {
+        Err(input.error("expected `,` between actor arguments"))
+    } else {
+        Ok(())
+    }
+}
+
 impl Parse for ActorArgs {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut message = None;
         let mut forwarded = Vec::new();
-        let mut remote = None;
+        let mut remote_key: Option<(Ident, Option<LitStr>)> = None;
+        let mut wire_arg: Option<(Ident, RemoteWireMode)> = None;
         let mut keys = std::collections::BTreeSet::new();
 
         while !input.is_empty() {
@@ -84,67 +159,33 @@ impl Parse for ActorArgs {
                 } else {
                     None
                 };
-                remote = Some(RemoteArg { key, protocol });
-                if input.peek(Token![,]) {
-                    input.parse::<Token![,]>()?;
-                } else if !input.is_empty() {
-                    return Err(input.error("expected `,` between actor arguments"));
-                }
+                remote_key = Some((key, protocol));
+                consume_arg_separator(input)?;
                 continue;
             }
             input.parse::<Token![=]>()?;
 
             match key_name.as_str() {
+                "wire" => wire_arg = Some((key, parse_wire_mode(input)?)),
                 "message" => message = Some(input.parse()?),
-                "error" => {
-                    let ty: Type = input.parse()?;
-                    forwarded.push(quote!(error = #ty));
-                }
-                "sends" => {
-                    let visibility: Visibility = input.parse()?;
-                    if input.peek(syn::token::Brace) {
-                        let content;
-                        braced!(content in input);
-                        let fields: TokenStream2 = content.parse()?;
-                        forwarded.push(quote!(sends = #visibility { #fields }));
-                    } else {
-                        if !matches!(visibility, Visibility::Inherited) {
-                            return Err(input.error("send-product visibility requires named lanes"));
-                        }
-                        let ty: Type = input.parse()?;
-                        forwarded.push(quote!(sends = #ty));
-                    }
-                }
-                "births" => {
-                    if input.peek(syn::token::Brace) {
-                        let content;
-                        braced!(content in input);
-                        let fields: TokenStream2 = content.parse()?;
-                        forwarded.push(quote!(births = { #fields }));
-                    } else {
-                        let ty: Type = input.parse()?;
-                        forwarded.push(quote!(births = #ty));
-                    }
-                }
-                "creation_settlements" => {
-                    let disposition: Ident = input.parse()?;
-                    forwarded.push(quote!(creation_settlements = #disposition));
-                }
-                "addr" => {
-                    return Err(Error::new_spanned(
-                        key,
-                        "Bombay infers the actor address; remove `addr`",
-                    ));
-                }
-                _ => return Err(Error::new_spanned(key, "unknown actor argument")),
+                other => forwarded.push(parse_forwarded_arg(&key, other, input)?),
             }
-
-            if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-            } else if !input.is_empty() {
-                return Err(input.error("expected `,` between actor arguments"));
-            }
+            consume_arg_separator(input)?;
         }
+
+        if let Some((wire_ident, _mode)) = &wire_arg
+            && remote_key.is_none()
+        {
+            return Err(Error::new_spanned(
+                wire_ident,
+                "`wire` requires `#[bombay::actor(remote)]`",
+            ));
+        }
+        let remote = remote_key.map(|(key, protocol)| RemoteArg {
+            key,
+            protocol,
+            wire: wire_arg.map_or(RemoteWireMode::Json, |(_ident, mode)| mode),
+        });
 
         Ok(Self {
             message,
@@ -162,18 +203,6 @@ fn typed_argument(argument: &FnArg, message: &str) -> Result<Type> {
 }
 
 /// Turn an ordinary `impl` into a Bombay actor.
-///
-/// An `impl` of plain `&self` and `&mut self` methods becomes an actor whose
-/// messages are calls to those methods. The methods stay untouched, so tests
-/// call them directly. The macro adds the call type, the `MethodCalls` and
-/// `RegisteredActor` implementations, and a client with one `async` method
-/// per actor method returning `Result<Output, LocalCallError>`.
-///
-/// An `impl` that defines `receive` (or names an uninhabited `message`) is a
-/// raw behavior instead: the facade infers the message and optional sender
-/// types from `receive`, supplies Bombay's `MailAddr` for a sender-free fold,
-/// and delegates all protocol, effect, birth, error, and transition
-/// semantics to the `#[behavior]` macro.
 #[proc_macro_attribute]
 pub fn actor(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let arguments = parse_macro_input!(arguments as ActorArgs);
@@ -223,7 +252,6 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
     })
 }
 
-/// Inserted first so a user `#[expect]` on the same method keeps precedence.
 fn allow_structural_init_lints(implementation: &mut ItemImpl) {
     for item in &mut implementation.items {
         if let ImplItem::Fn(init) = item
@@ -324,390 +352,6 @@ fn actor_signature(
     }
 }
 
-/// Native operation permission declared for one remote actor method.
-#[derive(Clone, Copy)]
-enum MethodPermission {
-    Send,
-    Stop,
-    Administer,
-}
-
-impl MethodPermission {
-    fn tokens(self, bombay: &TokenStream2) -> TokenStream2 {
-        match self {
-            Self::Send => quote!(#bombay::ports::identity::OperationPermission::Send),
-            Self::Stop => quote!(#bombay::ports::identity::OperationPermission::Stop),
-            Self::Administer => quote!(#bombay::ports::identity::OperationPermission::Administer),
-        }
-    }
-}
-
-/// Native operation mutability derived from receiver and permission (`QUERY-01`).
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum MethodMutability {
-    ReadOnly,
-    Mutating,
-}
-
-impl MethodMutability {
-    fn tokens(self, bombay: &TokenStream2) -> TokenStream2 {
-        match self {
-            Self::ReadOnly => quote!(#bombay::remote::OperationMutability::ReadOnly),
-            Self::Mutating => quote!(#bombay::remote::OperationMutability::Mutating),
-        }
-    }
-}
-
-fn item_attrs(item: &ImplItem) -> Option<&[Attribute]> {
-    match item {
-        ImplItem::Const(item) => Some(&item.attrs),
-        ImplItem::Fn(item) => Some(&item.attrs),
-        ImplItem::Type(item) => Some(&item.attrs),
-        ImplItem::Macro(item) => Some(&item.attrs),
-        _ => None,
-    }
-}
-
-fn reject_bombay_attrs(items: &[ImplItem], message: &str) -> Result<()> {
-    for item in items {
-        if let Some(attrs) = item_attrs(item)
-            && let Some(attr) = attrs.iter().find(|attr| attr.path().is_ident("bombay"))
-        {
-            return Err(Error::new_spanned(attr, message));
-        }
-    }
-    Ok(())
-}
-
-fn parse_method_permission_attr(attr: &Attribute) -> Result<MethodPermission> {
-    let mut parsed = None;
-    attr.parse_nested_meta(|meta| {
-        if !meta.path.is_ident("permission") {
-            return Err(meta.error(
-                "unknown `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`",
-            ));
-        }
-        if parsed.is_some() {
-            return Err(meta.error("duplicate `permission` entry in `#[bombay(...)]`"));
-        }
-        let value = meta.value()?;
-        let literal: LitStr = value.parse()?;
-        let permission = match literal.value().as_str() {
-            "send" => MethodPermission::Send,
-            "stop" => MethodPermission::Stop,
-            "administer" => MethodPermission::Administer,
-            _ => {
-                return Err(Error::new_spanned(
-                    literal,
-                    "unknown operation permission; expected `\"send\"`, `\"stop\"`, or `\"administer\"`",
-                ));
-            }
-        };
-        parsed = Some(permission);
-        Ok(())
-    })?;
-    parsed.ok_or_else(|| {
-        Error::new_spanned(
-            attr,
-            "empty `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`",
-        )
-    })
-}
-
-fn is_call_method(method: &ImplItemFn) -> bool {
-    method
-        .sig
-        .receiver()
-        .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(..)))
-}
-
-fn is_shared_receiver(method: &ImplItemFn) -> bool {
-    method
-        .sig
-        .receiver()
-        .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(_, _, None)))
-}
-
-fn extract_method_permissions(
-    items: &mut [ImplItem],
-    remote: Option<&RemoteArg>,
-) -> Result<Vec<Option<MethodPermission>>> {
-    let mut permissions = Vec::with_capacity(items.len());
-    for item in items {
-        let ImplItem::Fn(method) = item else {
-            if let Some(attrs) = item_attrs(item)
-                && let Some(attr) = attrs.iter().find(|attr| attr.path().is_ident("bombay"))
-            {
-                return Err(Error::new_spanned(
-                    attr,
-                    "`#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
-                ));
-            }
-            permissions.push(None);
-            continue;
-        };
-        let is_call = is_call_method(method);
-        if remote.is_none() {
-            if let Some(attr) = method
-                .attrs
-                .iter()
-                .find(|attr| attr.path().is_ident("bombay"))
-            {
-                return Err(Error::new_spanned(
-                    attr,
-                    "`#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`",
-                ));
-            }
-            permissions.push(is_call.then_some(MethodPermission::Send));
-            continue;
-        }
-        if !is_call {
-            if let Some(attr) = method
-                .attrs
-                .iter()
-                .find(|attr| attr.path().is_ident("bombay"))
-            {
-                return Err(Error::new_spanned(
-                    attr,
-                    "`#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
-                ));
-            }
-            permissions.push(None);
-            continue;
-        }
-        let mut declared = None;
-        for attr in &method.attrs {
-            if !attr.path().is_ident("bombay") {
-                continue;
-            }
-            let permission = parse_method_permission_attr(attr)?;
-            if declared.is_some() {
-                return Err(Error::new_spanned(
-                    attr,
-                    "duplicate `#[bombay(permission = ...)]` attribute on this method",
-                ));
-            }
-            declared = Some(permission);
-        }
-        method.attrs.retain(|attr| !attr.path().is_ident("bombay"));
-        permissions.push(Some(declared.unwrap_or(MethodPermission::Send)));
-    }
-    Ok(permissions)
-}
-
-/// One `&self` or `&mut self` method projected into a call.
-struct CallMethod<'a> {
-    method: &'a ImplItemFn,
-    /// The `#[cfg]` attributes that gate the method and everything generated
-    /// for it.
-    conditions: Vec<&'a Attribute>,
-    arguments: Vec<&'a Ident>,
-    argument_types: Vec<Type>,
-    output: Type,
-    permission: MethodPermission,
-    mutability: MethodMutability,
-}
-
-const NOT_OWNED: &str = "actor call arguments and return values must be owned concrete types";
-
-/// The trait through which `ActorRef` already answers a method named `name`
-/// before its `Deref` reaches the client.
-fn shadowing_trait(name: &Ident) -> Option<&'static str> {
-    match name.to_string().as_str() {
-        "clone" | "clone_from" => Some("Clone"),
-        "clone_into" | "to_owned" => Some("ToOwned"),
-        "into" => Some("Into"),
-        "try_into" => Some("TryInto"),
-        _ => None,
-    }
-}
-
-/// Refuse a type a call cannot carry: a borrow, an opaque `impl Trait`, or
-/// a lifetime other than `'static`.
-fn owned(ty: &Type) -> Result<()> {
-    match ty {
-        Type::Reference(reference) => match &reference.lifetime {
-            Some(lifetime) if lifetime.ident == "static" => owned(&reference.elem),
-            Some(_) | None => Err(Error::new_spanned(ty, NOT_OWNED)),
-        },
-        Type::ImplTrait(_) => Err(Error::new_spanned(ty, NOT_OWNED)),
-        Type::Array(array) => owned(&array.elem),
-        Type::Slice(slice) => owned(&slice.elem),
-        Type::Group(group) => owned(&group.elem),
-        Type::Paren(paren) => owned(&paren.elem),
-        Type::Ptr(pointer) => owned(&pointer.elem),
-        Type::Tuple(tuple) => tuple.elems.iter().try_for_each(owned),
-        Type::Path(path) => {
-            if let Some(qualified) = &path.qself {
-                owned(&qualified.ty)?;
-            }
-            path.path
-                .segments
-                .iter()
-                .try_for_each(|segment| owned_arguments(&segment.arguments))
-        }
-        _ => Ok(()),
-    }
-}
-
-fn owned_arguments(arguments: &PathArguments) -> Result<()> {
-    let PathArguments::AngleBracketed(generic) = arguments else {
-        return Ok(());
-    };
-    generic.args.iter().try_for_each(|argument| match argument {
-        GenericArgument::Lifetime(lifetime) if lifetime.ident != "static" => {
-            Err(Error::new_spanned(lifetime, NOT_OWNED))
-        }
-        GenericArgument::Type(ty) => owned(ty),
-        GenericArgument::AssocType(associated) => owned(&associated.ty),
-        _ => Ok(()),
-    })
-}
-
-/// Name the actor wherever `ty` says `Self`: the generated call and client
-/// are types of their own.
-fn without_self(ty: &Type, actor: &Type) -> Type {
-    match ty {
-        Type::Path(path) if path.qself.is_none() && path.path.is_ident("Self") => actor.clone(),
-        Type::Path(path) => {
-            let mut path = path.clone();
-            if let Some(qualified) = &mut path.qself {
-                *qualified.ty = without_self(&qualified.ty, actor);
-            }
-            for segment in &mut path.path.segments {
-                if let PathArguments::AngleBracketed(generic) = &mut segment.arguments {
-                    for argument in &mut generic.args {
-                        match argument {
-                            GenericArgument::Type(inner) => *inner = without_self(inner, actor),
-                            GenericArgument::AssocType(associated) => {
-                                associated.ty = without_self(&associated.ty, actor);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Type::Path(path)
-        }
-        Type::Array(array) => {
-            let mut array = array.clone();
-            *array.elem = without_self(&array.elem, actor);
-            Type::Array(array)
-        }
-        Type::Group(group) => without_self(&group.elem, actor),
-        Type::Paren(paren) => without_self(&paren.elem, actor),
-        Type::Tuple(tuple) => {
-            let mut tuple = tuple.clone();
-            for element in &mut tuple.elems {
-                *element = without_self(element, actor);
-            }
-            Type::Tuple(tuple)
-        }
-        _ => ty.clone(),
-    }
-}
-
-fn call_method<'a>(
-    method: &'a ImplItemFn,
-    actor: &Type,
-    permission: MethodPermission,
-) -> Result<Option<CallMethod<'a>>> {
-    if !is_call_method(method) {
-        return Ok(None);
-    }
-    let signature = &method.sig;
-    if let Some(asyncness) = &signature.asyncness {
-        return Err(Error::new_spanned(
-            asyncness,
-            "an actor method is a synchronous state transition; remove `async`",
-        ));
-    }
-    if let Safety::Unsafe(unsafety) = &signature.safety {
-        return Err(Error::new_spanned(
-            unsafety,
-            "an actor method is called from a message and cannot be `unsafe`",
-        ));
-    }
-    if !signature.generics.params.is_empty() {
-        return Err(Error::new_spanned(
-            &signature.generics,
-            "an actor method cannot be generic: its call is one concrete message",
-        ));
-    }
-    if let Some(shadowing) = shadowing_trait(&signature.ident) {
-        return Err(Error::new_spanned(
-            &signature.ident,
-            format!(
-                "`ActorRef` implements `{shadowing}`, which would shadow an actor method named `{}`; rename this method",
-                signature.ident
-            ),
-        ));
-    }
-    let mut arguments = Vec::new();
-    let mut argument_types = Vec::new();
-    for input in signature.inputs.iter().skip(1) {
-        let FnArg::Typed(argument) = input else {
-            return Err(Error::new_spanned(input, "unexpected second receiver"));
-        };
-        let Pat::Ident(name) = &*argument.pat else {
-            return Err(Error::new_spanned(
-                &argument.pat,
-                "name each actor method argument with a plain identifier",
-            ));
-        };
-        if name.by_ref.is_some() || name.subpat.is_some() {
-            return Err(Error::new_spanned(
-                name,
-                "name each actor method argument with a plain identifier",
-            ));
-        }
-        owned(&argument.ty)?;
-        arguments.push(&name.ident);
-        argument_types.push(without_self(&argument.ty, actor));
-    }
-    let output = match &signature.output {
-        ReturnType::Default => parse_quote!(()),
-        ReturnType::Type(_, output) => {
-            owned(output)?;
-            without_self(output, actor)
-        }
-    };
-    let mutability = if is_shared_receiver(method) && matches!(permission, MethodPermission::Send) {
-        MethodMutability::ReadOnly
-    } else {
-        MethodMutability::Mutating
-    };
-    Ok(Some(CallMethod {
-        method,
-        conditions: method
-            .attrs
-            .iter()
-            .filter(|attribute| attribute.path().is_ident("cfg"))
-            .collect(),
-        arguments,
-        argument_types,
-        output,
-        permission,
-        mutability,
-    }))
-}
-
-fn documentation(attributes: &[Attribute]) -> impl Iterator<Item = &Attribute> {
-    attributes
-        .iter()
-        .filter(|attribute| attribute.path().is_ident("doc"))
-}
-
-/// One hygienic binding per call argument, so no argument name can collide
-/// with the generated reply token.
-fn positions(call: &CallMethod<'_>) -> Vec<Ident> {
-    (0..call.arguments.len())
-        .map(|index| Ident::new(&format!("__bombay_arg_{index}"), Span::mixed_site()))
-        .collect()
-}
-
-/// Project every `&self` / `&mut self` method into one call, leaving the
-/// authored `impl` untouched (except stripping consumed `#[bombay(...)]` attrs).
 fn expand_method_calls(
     implementation: &mut ItemImpl,
     remote: Option<&RemoteArg>,
@@ -719,15 +363,16 @@ fn expand_method_calls(
             "a method-call actor cannot be generic; write `receive` for a generic actor",
         ));
     }
-    let permissions = extract_method_permissions(&mut implementation.items, remote)?;
+    let is_remote = remote.is_some();
+    let metas = extract_method_meta(&mut implementation.items, is_remote)?;
     let actor = &implementation.self_ty;
     let calls = implementation
         .items
         .iter()
-        .zip(permissions)
-        .filter_map(|(item, permission)| match (item, permission) {
-            (ImplItem::Fn(method), Some(permission)) => {
-                call_method(method, actor, permission).transpose()
+        .zip(metas)
+        .filter_map(|(item, meta)| match (item, meta) {
+            (ImplItem::Fn(method), Some(meta)) => {
+                call_method(method, actor, &meta, is_remote).transpose()
             }
             _ => None,
         })
@@ -746,6 +391,11 @@ fn expand_method_calls(
         .transpose()?;
 
     Ok(quote! {
+        #[allow(
+            clippy::needless_pass_by_value,
+            clippy::unused_self,
+            reason = "method actors require &self/&mut self and owned 'static message parameters"
+        )]
         #implementation
 
         const _: () = {
@@ -772,499 +422,6 @@ fn expand_method_calls(
                 }
             }
         };
-    })
-}
-
-/// The call enum and the `MethodCalls` dispatch that runs each method.
-fn call_type(
-    calls: &[CallMethod<'_>],
-    actor: &Type,
-    bombay: &TokenStream2,
-    reply: &Ident,
-) -> TokenStream2 {
-    let variants = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let conditions = &call.conditions;
-        let argument_types = &call.argument_types;
-        let output = &call.output;
-        quote! {
-            #(#conditions)*
-            #name(#(#argument_types,)* #bombay::CallReply<#output>)
-        }
-    });
-    let answers = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let conditions = &call.conditions;
-        let positions = positions(call);
-        quote! {
-            #(#conditions)*
-            Call::#name(#(#positions,)* #reply) => {
-                #reply.respond(<#actor>::#name(self #(, #positions)*))
-            }
-        }
-    });
-    let unread = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let conditions = &call.conditions;
-        quote! {
-            #(#conditions)*
-            Call::#name(.., #reply) => #reply.settle_unread(),
-        }
-    });
-    quote! {
-        #[doc(hidden)]
-        #[allow(
-            missing_docs,
-            non_camel_case_types,
-            reason = "one generated call per actor method, named after it"
-        )]
-        pub enum Call {
-            #(#variants,)*
-        }
-
-        impl #bombay::MethodCalls for #actor {
-            type Call = Call;
-
-            fn answer(&mut self, call: Call) -> #bombay::Answer {
-                match call {
-                    #(#answers)*
-                }
-            }
-
-            fn settle_unread(call: &mut Call) {
-                match call {
-                    #(#unread)*
-                }
-            }
-        }
-    }
-}
-
-/// The client whose methods mirror the actor's own.
-fn client(
-    calls: &[CallMethod<'_>],
-    actor: &Type,
-    bombay: &TokenStream2,
-    reply: &Ident,
-) -> TokenStream2 {
-    let methods = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let visibility = &call.method.vis;
-        let conditions = &call.conditions;
-        let documentation = documentation(&call.method.attrs);
-        let arguments = &call.arguments;
-        let argument_types = &call.argument_types;
-        let output = &call.output;
-        quote! {
-            #(#conditions)*
-            #(#documentation)*
-            ///
-            /// # Errors
-            /// Returns the `LocalCallError` when the call was not delivered,
-            /// was left unread, or the actor ended it without answering.
-            #[allow(dead_code, reason = "the client mirrors every actor method")]
-            #visibility async fn #name(
-                &self
-                #(, #arguments: #argument_types)*
-            ) -> ::core::result::Result<#output, #bombay::LocalCallError> {
-                self.local
-                    .call_method(move |#reply| Call::#name(#(#arguments,)* #reply))
-                    .await
-            }
-        }
-    });
-    quote! {
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated client reached through `ActorRef`")]
-        pub struct Client {
-            local: #bombay::LocalClient<#actor>,
-        }
-
-        impl ::core::clone::Clone for Client {
-            fn clone(&self) -> Self {
-                Self {
-                    local: ::core::clone::Clone::clone(&self.local),
-                }
-            }
-        }
-
-        impl ::core::convert::From<#bombay::LocalClient<#actor>> for Client {
-            fn from(local: #bombay::LocalClient<#actor>) -> Self {
-                Self { local }
-            }
-        }
-
-        impl ::core::convert::AsRef<#bombay::LocalClient<#actor>> for Client {
-            fn as_ref(&self) -> &#bombay::LocalClient<#actor> {
-                &self.local
-            }
-        }
-
-        impl Client {
-            #(#methods)*
-        }
-    }
-}
-
-/// The most bytes a protocol or method name may carry on the wire.
-const MAX_WIRE_NAME_BYTES: usize = 256;
-
-/// Whether `name` is one routable wire name: non-empty, at most
-/// [`MAX_WIRE_NAME_BYTES`], ASCII letters, digits, `_`, `-` or `.`, and not
-/// the traversal segments `.` or `..`.
-fn routable(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_WIRE_NAME_BYTES
-        && !matches!(name, "." | "..")
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-/// The name a method is called by on the wire: its identifier without `r#`.
-fn wire_name(call: &CallMethod<'_>) -> String {
-    call.method.sig.ident.unraw().to_string()
-}
-
-/// The protocol name a remote actor is addressed by: the explicit name or the
-/// actor type's own name. It is one key-expression chunk.
-fn protocol_name(actor: &Type, remote: &RemoteArg) -> Result<LitStr> {
-    let protocol = match (&remote.protocol, actor) {
-        (Some(protocol), _) => protocol.clone(),
-        (None, Type::Path(path)) => match path.path.segments.last() {
-            Some(segment) => LitStr::new(&segment.ident.unraw().to_string(), segment.ident.span()),
-            None => {
-                return Err(Error::new_spanned(
-                    actor,
-                    "name the remote protocol: `remote = \"name\"`",
-                ));
-            }
-        },
-        (None, _) => {
-            return Err(Error::new_spanned(
-                actor,
-                "name the remote protocol: `remote = \"name\"`",
-            ));
-        }
-    };
-    if !routable(&protocol.value()) {
-        return Err(Error::new_spanned(
-            &protocol,
-            "a remote protocol name is 1 to 256 ASCII letters, digits, `_`, `-` or `.`, and not `.` or `..`",
-        ));
-    }
-    Ok(protocol)
-}
-
-/// The typed client `RemoteRef` dereferences to, one method per actor method.
-fn remote_client(
-    calls: &[CallMethod<'_>],
-    bombay: &TokenStream2,
-    identity: &Ident,
-    caller: &Ident,
-) -> TokenStream2 {
-    let methods = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let method = wire_name(call);
-        let visibility = &call.method.vis;
-        let conditions = &call.conditions;
-        let documentation = documentation(&call.method.attrs);
-        let arguments = &call.arguments;
-        let argument_types = &call.argument_types;
-        let output = &call.output;
-        let invoke = match call.mutability {
-            MethodMutability::ReadOnly => quote! {
-                self.#caller
-                    .call_read(#method, (#(#arguments,)*))
-                    .await
-            },
-            MethodMutability::Mutating => {
-                let permission = call.permission.tokens(bombay);
-                quote! {
-                    self.#caller
-                        .call_with_permission(#method, #permission, (#(#arguments,)*))
-                        .await
-                }
-            }
-        };
-        quote! {
-            #(#conditions)*
-            #(#documentation)*
-            ///
-            /// # Errors
-            /// Returns `Protection`, `Refused` or `Denied` when the call
-            /// provably did not run, and `Uncertain` when it may have run.
-            #[allow(dead_code, reason = "the remote client mirrors every actor method")]
-            #visibility async fn #name(
-                &self
-                #(, #arguments: #argument_types)*
-            ) -> ::core::result::Result<
-                #output,
-                #bombay::remote::RemoteCallError<
-                    <#identity as #bombay::remote::MeshIdentity>::Error,
-                >,
-            > {
-                #invoke
-            }
-        }
-    });
-    quote! {
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated remote client reached through `RemoteRef`")]
-        pub struct RemoteClient<#identity: #bombay::remote::MeshIdentity> {
-            #caller: #bombay::remote::RemoteCaller<#identity>,
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity> ::core::clone::Clone
-            for RemoteClient<#identity>
-        {
-            fn clone(&self) -> Self {
-                Self {
-                    #caller: ::core::clone::Clone::clone(&self.#caller),
-                }
-            }
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity>
-            ::core::convert::From<#bombay::remote::RemoteCaller<#identity>>
-            for RemoteClient<#identity>
-        {
-            fn from(#caller: #bombay::remote::RemoteCaller<#identity>) -> Self {
-                Self { #caller }
-            }
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity> RemoteClient<#identity> {
-            #(#methods)*
-        }
-    }
-}
-
-/// The compile-time read-only fan-out client `RemoteFanOutRef` dereferences to (`QUERY-01`).
-fn remote_fan_out_client(
-    calls: &[CallMethod<'_>],
-    bombay: &TokenStream2,
-    identity: &Ident,
-    caller: &Ident,
-) -> TokenStream2 {
-    let methods = calls
-        .iter()
-        .filter(|call| call.mutability == MethodMutability::ReadOnly)
-        .map(|call| {
-            let name = &call.method.sig.ident;
-            let method = wire_name(call);
-            let visibility = &call.method.vis;
-            let conditions = &call.conditions;
-            let documentation = documentation(&call.method.attrs);
-            let arguments = &call.arguments;
-            let argument_types = &call.argument_types;
-            let output = &call.output;
-            quote! {
-                #(#conditions)*
-                #(#documentation)*
-                ///
-                /// # Errors
-                /// Returns `RemoteRefusal` when the fan-out read was refused before sending.
-                #[allow(dead_code, reason = "the fan-out client mirrors every read-only actor method")]
-                #visibility async fn #name(
-                    &self
-                    #(, #arguments: #argument_types)*
-                ) -> ::core::result::Result<
-                    #bombay::remote::FanOutReadOutcome<
-                        #output,
-                        <#identity as #bombay::remote::MeshIdentity>::Error,
-                    >,
-                    #bombay::remote::RemoteRefusal,
-                > {
-                    self.#caller
-                        .read_fan_out(#method, (#(#arguments,)*))
-                        .await
-                }
-            }
-        });
-    quote! {
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated read-only fan-out client reached through `RemoteFanOutRef`")]
-        pub struct RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> {
-            #[allow(
-                dead_code,
-                reason = "write-only remote actors project a zero-method fan-out client"
-            )]
-            #caller: #bombay::remote::FanOutCaller<#identity>,
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity> ::core::clone::Clone
-            for RemoteFanOutClient<#identity>
-        {
-            fn clone(&self) -> Self {
-                Self {
-                    #caller: ::core::clone::Clone::clone(&self.#caller),
-                }
-            }
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity>
-            ::core::convert::From<#bombay::remote::FanOutCaller<#identity>>
-            for RemoteFanOutClient<#identity>
-        {
-            fn from(#caller: #bombay::remote::FanOutCaller<#identity>) -> Self {
-                Self { #caller }
-            }
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity> RemoteFanOutClient<#identity> {
-            #(#methods)*
-        }
-    }
-}
-
-fn validate_remote_methods(calls: &[CallMethod<'_>]) -> Result<()> {
-    if let Some((call, shadowed)) = calls.iter().find_map(|call| {
-        let name = wire_name(call);
-        matches!(
-            name.as_str(),
-            "with_timeout"
-                | "with_schema_version"
-                | "via"
-                | "with_expected_epoch"
-                | "with_duplicate_responder_policy"
-                | "with_milestones"
-                | "with_read_consolidation"
-                | "remote_caller"
-        )
-        .then_some((call, name))
-    }) {
-        return Err(Error::new_spanned(
-            &call.method.sig.ident,
-            format!(
-                "`RemoteRef` has its own `{shadowed}`, which would shadow this remote actor method; rename this method"
-            ),
-        ));
-    }
-    if let Some(call) = calls.iter().find(|call| wire_name(call) == "with_options") {
-        return Err(Error::new_spanned(
-            &call.method.sig.ident,
-            "`RemoteFanOutRef` has its own `with_options`, which would shadow this remote actor method; rename this method",
-        ));
-    }
-    // A private helper beside public methods would be callable by every peer
-    // while it looks private; one visibility per impl makes the exposure plain.
-    if calls
-        .iter()
-        .any(|call| matches!(call.method.vis, Visibility::Public(_)))
-        && let Some(call) = calls
-            .iter()
-            .find(|call| !matches!(call.method.vis, Visibility::Public(_)))
-    {
-        return Err(Error::new_spanned(
-            &call.method.sig.ident,
-            "every method in a `#[bombay::actor(remote)]` impl is callable by peers on the mesh; move private helper methods to a separate `impl` block",
-        ));
-    }
-    if let Some(call) = calls.iter().find(|call| !routable(&wire_name(call))) {
-        return Err(Error::new_spanned(
-            &call.method.sig.ident,
-            "a remote method name is 1 to 256 ASCII letters, digits or `_`",
-        ));
-    }
-    Ok(())
-}
-
-/// `RemoteActor` & `RemoteFanOutActor`: dispatch of verified calls and typed remote clients.
-fn remote_actor(
-    calls: &[CallMethod<'_>],
-    actor: &Type,
-    remote: &RemoteArg,
-    bombay: &TokenStream2,
-) -> Result<TokenStream2> {
-    validate_remote_methods(calls)?;
-    let protocol = protocol_name(actor, remote)?;
-    let identity = Ident::new("__BombayMeshIdentity", Span::mixed_site());
-    let caller = Ident::new("__bombay_caller", Span::mixed_site());
-    let dispatched = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let method = wire_name(call);
-        let conditions = &call.conditions;
-        let positions = positions(call);
-        let argument_types = &call.argument_types;
-        quote! {
-            #(#conditions)*
-            #method => {
-                let (#(#positions,)*) = call
-                    .arguments::<(#(#argument_types,)*)>()
-                    .map_err(#bombay::remote::DispatchError::Arguments)?;
-                let output = Client::#name(::core::ops::Deref::deref(actor) #(, #positions)*).await?;
-                #bombay::remote::CallOutput::encode(&output)
-                    .map_err(#bombay::remote::DispatchError::Output)
-            }
-        }
-    });
-    let permissions = calls.iter().map(|call| {
-        let method = wire_name(call);
-        let conditions = &call.conditions;
-        let permission = call.permission.tokens(bombay);
-        quote! {
-            #(#conditions)*
-            #method => ::core::option::Option::Some(#permission),
-        }
-    });
-    let mutabilities = calls.iter().map(|call| {
-        let method = wire_name(call);
-        let conditions = &call.conditions;
-        let mutability = call.mutability.tokens(bombay);
-        quote! {
-            #(#conditions)*
-            #method => ::core::option::Option::Some(#mutability),
-        }
-    });
-    let client = remote_client(calls, bombay, &identity, &caller);
-    let fan_out_client = remote_fan_out_client(calls, bombay, &identity, &caller);
-    Ok(quote! {
-        #client
-        #fan_out_client
-
-        impl #bombay::remote::RemoteActor for #actor {
-            const PROTOCOL: &'static str = #protocol;
-            type RemoteClient<#identity: #bombay::remote::MeshIdentity> = RemoteClient<#identity>;
-
-            fn operation_permission(
-                method: &str,
-            ) -> ::core::option::Option<#bombay::ports::identity::OperationPermission> {
-                match method {
-                    #(#permissions)*
-                    _ => ::core::option::Option::None,
-                }
-            }
-
-            fn operation_mutability(
-                method: &str,
-            ) -> ::core::option::Option<#bombay::remote::OperationMutability> {
-                match method {
-                    #(#mutabilities)*
-                    _ => ::core::option::Option::None,
-                }
-            }
-
-            async fn dispatch(
-                actor: &#bombay::ActorRef<Self>,
-                call: #bombay::remote::InboundCall,
-            ) -> ::core::result::Result<
-                #bombay::remote::CallOutput,
-                #bombay::remote::DispatchError,
-            > {
-                match call.method() {
-                    #(#dispatched)*
-                    other => ::core::result::Result::Err(
-                        #bombay::remote::DispatchError::UnknownMethod(::core::convert::From::from(other)),
-                    ),
-                }
-            }
-        }
-
-        impl #bombay::remote::RemoteFanOutActor for #actor {
-            type RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> =
-                RemoteFanOutClient<#identity>;
-        }
     })
 }
 
@@ -1311,6 +468,7 @@ mod tests {
         let remote = RemoteArg {
             key: Ident::new("remote", Span::call_site()),
             protocol: None,
+            wire: RemoteWireMode::Json,
         };
         let bombay = crate_path(FoundCrate::Name("actor_runtime".to_owned()));
         let expanded = expand_method_calls(&mut implementation, Some(&remote), &bombay)
@@ -1330,7 +488,6 @@ mod tests {
         assert!(expanded.contains("call_read"));
         assert!(expanded.contains("call_with_permission"));
         assert!(expanded.contains("read_fan_out"));
-        // Fan-out client must contain ONLY `balance` (not `deposit`, `halt`, or `inspect_admin`).
         let fan_out_section = expanded
             .split("pub struct RemoteFanOutClient")
             .nth(1)
@@ -1356,6 +513,7 @@ mod tests {
         let remote = RemoteArg {
             key: Ident::new("remote", Span::call_site()),
             protocol: None,
+            wire: RemoteWireMode::Json,
         };
         let bombay = crate_path(FoundCrate::Name("actor_runtime".to_owned()));
         let expanded = expand_method_calls(&mut implementation, Some(&remote), &bombay)
@@ -1369,6 +527,7 @@ mod tests {
         let remote = RemoteArg {
             key: Ident::new("remote", Span::call_site()),
             protocol: None,
+            wire: RemoteWireMode::Json,
         };
         let bombay = crate_path(FoundCrate::Name("bombay_rs".to_owned()));
         for name in [
@@ -1408,5 +567,48 @@ mod tests {
             error.to_string(),
             "`RemoteFanOutRef` has its own `with_options`, which would shadow this remote actor method; rename this method"
         );
+    }
+
+    #[test]
+    fn reply_handle_call_context_route_key_and_binary_wire_expand_cleanly() {
+        let mut implementation: ItemImpl = parse_quote! {
+            impl KeyedIngress {
+                pub fn submit(
+                    &mut self,
+                    ctx: CallContext,
+                    #[bombay(route_key)] account: String,
+                    payload: Bytes,
+                    reply: ReplyHandle<u64>,
+                ) {
+                    let _ = (ctx, account, payload);
+                    reply.respond(7);
+                }
+
+                pub fn query(
+                    &self,
+                    #[bombay(route_key)] account: String,
+                ) -> u64 {
+                    let _ = account;
+                    0
+                }
+            }
+        };
+        let remote = RemoteArg {
+            key: Ident::new("remote", Span::call_site()),
+            protocol: None,
+            wire: RemoteWireMode::Binary,
+        };
+        let bombay = crate_path(FoundCrate::Name("actor_runtime".to_owned()));
+        let expanded = expand_method_calls(&mut implementation, Some(&remote), &bombay)
+            .expect("B2+B3+B4+B12 expansion succeeds")
+            .to_string();
+
+        assert!(expanded.contains("WireEncoding :: Binary"));
+        assert!(expanded.contains("binary_arguments"));
+        assert!(expanded.contains("CallOutput :: encode_binary"));
+        assert!(expanded.contains("KeyedRemoteActor for KeyedIngress"));
+        assert!(expanded.contains("call . call_context"));
+        assert!(expanded.contains("IntoMethodAnswer :: into_method_answer"));
+        assert!(expanded.contains("ForwardCalls for KeyedIngress"));
     }
 }

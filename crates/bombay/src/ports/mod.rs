@@ -9,8 +9,14 @@ pub mod outbox;
 /// Placement authority, cluster membership, storm limiter, and active grant ports.
 pub mod placement;
 
+/// Thin Erlang-Port-style OS child process group value types, commands, and events (`B7`).
+pub mod process;
+
 /// Durable reminder persistence, clock, delivery, and bounded dispatcher ports.
 pub mod reminder;
+
+/// Thin credit-paced stream subscription contracts, commands, and events (`B6`).
+pub mod stream;
 
 /// Distributed topic checkpoint port, validated configs, and `OwnedItem` effects.
 pub mod topic;

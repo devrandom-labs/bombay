@@ -9,12 +9,10 @@
 use core::fmt;
 use core::hash::Hash;
 
-#[cfg(feature = "durable")]
 mod bombay;
 mod directory;
 #[cfg(feature = "durable")]
 pub(crate) mod durable;
-#[cfg(feature = "durable")]
 mod family;
 mod lifecycle;
 pub mod placement;
@@ -23,22 +21,21 @@ mod runtime;
 mod task_group;
 
 #[cfg(feature = "durable")]
-pub(crate) use bombay::EntityHost;
-#[cfg(feature = "durable")]
 pub(crate) use bombay::EntityWork;
 #[cfg(feature = "durable")]
 pub(crate) use bombay::HostIdentity;
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 pub(crate) use bombay::Scans;
+pub(crate) use bombay::{EntityHost, NativeEntity};
 pub use directory::{
     DirectoryConfig, DirectoryConfigError, DirectoryError, EffectInterpreter, InstalledDispatch,
     InstalledSlotDecision, LocalDirectory,
 };
 #[cfg(feature = "durable")]
+pub(crate) use family::EntityRef;
+#[cfg(feature = "durable")]
 pub(crate) use family::HydrationTiming;
-#[cfg(feature = "durable")]
-pub(crate) use family::{Entities, EntityDefinition, EntityRef, InstalledEntityFamily};
-#[cfg(feature = "durable")]
+pub(crate) use family::{Entities, EntityDefinition, InstalledEntityFamily};
 pub use family::{
     EntityActivationError, EntityCapacity, EntityCapacityError, EntityMetrics,
     EntityRetirementFailure,
@@ -54,10 +51,9 @@ pub use placement::{
     PlacementActivationObserver, PlacementScopeResolver, VolatileFailover, VolatileStateSource,
 };
 pub use retirement::{
-    EntityShutdown, EntityShutdownDisposition, FailedRetirement, UnsettledEntity,
+    EntityShutdown, EntityShutdownDisposition, FailedRetirement, FamilyRetirement,
+    FamilyRetirementParts, UnsettledEntity,
 };
-#[cfg(feature = "durable")]
-pub use retirement::{FamilyRetirement, FamilyRetirementParts};
 pub use runtime::{
     Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, FenceFailure,
     LocalEntityRuntime, Passivation, Revocation,

@@ -1,0 +1,878 @@
+//! Integration and defect-inversion suite for Wave 1C:
+//! - `B5`: `StoreFaultEscalation::FailClosedShutdown` (and defect inversion on domain rejections & conflicts)
+//! - `B8`: Supervised event-driven `MnesisOutbox` and `MnesisReminders` drivers (`WakeSource` + `TimerQueue`)
+//! - `B14`: Declarative `.snapshot_every(NonZeroU64)` (0-event cold rehydration after 1,000 events)
+//!   and `.idle_passivate_after(Duration)` (with active-traffic defect inversion).
+#![cfg(feature = "durable")]
+
+mod application_support;
+
+use core::num::{NonZeroU64, NonZeroUsize};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use application_support::within;
+use bombay::durable::{Decision, Entities, EntityError, Hosted, StoreConfig, StoreFaultEscalation};
+use bombay::entity::EntityCapacity;
+use bombay::ports::outbox::{
+    ExternalEffectContract, OutboxDispatch, OutboxDraft, OutboxTransportPort, OwnedOutboxRoute,
+    PublicationConfirmation, PublicationOutcome,
+};
+use bombay::ports::reminder::{
+    PersistentTimestamp, ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch,
+    ReminderDraft, ReminderSchedule,
+};
+use bombay::prelude::*;
+use bombay_durable_drivers::fjall::FjallStore;
+use bombay_durable_drivers::memory::{
+    InMemoryAllPos, InMemorySnapshotStore, InMemoryStore, InMemoryStoreError,
+};
+use bombay_durable_drivers::tempdir;
+use mnesis::{AggregateState, DomainEvent, ErrorId, Events, Handle, Version};
+use mnesis_store::inbox::{
+    AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
+    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    PolicyValue,
+};
+use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+// =============================================================================
+// Shared Test Aggregate
+// =============================================================================
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum CounterEvent {
+    Added(u64),
+    ReminderFired(String),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+struct CounterState {
+    total: u64,
+    events_applied: u64,
+    reminders: Vec<String>,
+}
+
+impl AggregateState for CounterState {
+    type Event = CounterEvent;
+
+    fn initial() -> Self {
+        Self::default()
+    }
+
+    fn apply(mut self, event: &CounterEvent) -> Self {
+        match event {
+            CounterEvent::Added(delta) => {
+                self.total = self.total.saturating_add(*delta);
+                self.events_applied = self.events_applied.saturating_add(1);
+            }
+            CounterEvent::ReminderFired(tag) => {
+                self.reminders.push(tag.clone());
+                self.events_applied = self.events_applied.saturating_add(1);
+            }
+        }
+        self
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("rejected zero or negative increment")]
+struct InvalidIncrement;
+
+#[mnesis::aggregate(state = CounterState, error = InvalidIncrement, id = String)]
+struct DurableCounter;
+
+struct Add(u64);
+struct FireReminder(String);
+
+impl Handle<Add> for DurableCounter {
+    fn handle(
+        _: &CounterState,
+        Add(delta): Add,
+    ) -> Result<Option<Events<CounterEvent>>, InvalidIncrement> {
+        if delta == 0 {
+            return Err(InvalidIncrement);
+        }
+        Ok(Some(Events::new(CounterEvent::Added(delta))))
+    }
+}
+
+impl Handle<FireReminder> for DurableCounter {
+    fn handle(
+        _: &CounterState,
+        FireReminder(tag): FireReminder,
+    ) -> Result<Option<Events<CounterEvent>>, InvalidIncrement> {
+        Ok(Some(Events::new(CounterEvent::ReminderFired(tag))))
+    }
+}
+
+// =============================================================================
+// B5 + B14 Counting & Fault-Injecting Store Wrapper
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InjectedStoreMode {
+    OneOptimisticConflict,
+    FatalStorageFault,
+}
+
+struct InstrumentedStore {
+    inner: Store<InMemoryStore>,
+    read_stream_calls: Arc<AtomicUsize>,
+    last_read_from: Arc<AtomicU64>,
+    commit_delay_ms: AtomicU64,
+    inject_conflict_once: AtomicBool,
+    fatal_fault: AtomicBool,
+}
+
+impl InstrumentedStore {
+    fn new() -> (Self, Arc<AtomicUsize>, Arc<AtomicU64>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let last_from = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner: Store::new(InMemoryStore::new()),
+                read_stream_calls: Arc::clone(&reads),
+                last_read_from: Arc::clone(&last_from),
+                commit_delay_ms: AtomicU64::new(0),
+                inject_conflict_once: AtomicBool::new(false),
+                fatal_fault: AtomicBool::new(false),
+            },
+            reads,
+            last_from,
+        )
+    }
+
+    fn set_commit_delay_ms(&self, millis: u64) {
+        self.commit_delay_ms.store(millis, Ordering::Release);
+    }
+
+    fn set_mode(&self, mode: InjectedStoreMode) {
+        match mode {
+            InjectedStoreMode::OneOptimisticConflict => {
+                self.inject_conflict_once.store(true, Ordering::Release);
+            }
+            InjectedStoreMode::FatalStorageFault => {
+                self.fatal_fault.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl RawEventStore for InstrumentedStore {
+    type Error = InMemoryStoreError;
+    type Stream = <InMemoryStore as RawEventStore>::Stream;
+    type AllStream = <InMemoryStore as RawEventStore>::AllStream;
+    type AllPosition = InMemoryAllPos;
+
+    async fn append(
+        &self,
+        id: &StreamKey,
+        expected_version: Option<Version>,
+        batch: PendingBatch<'_>,
+    ) -> Result<InMemoryAllPos, AppendError<InMemoryStoreError>> {
+        self.inner.append(id, expected_version, batch).await
+    }
+
+    async fn read_stream(
+        &self,
+        id: &StreamKey,
+        from: Version,
+    ) -> Result<Self::Stream, InMemoryStoreError> {
+        self.read_stream_calls.fetch_add(1, Ordering::AcqRel);
+        self.last_read_from.store(from.as_u64(), Ordering::Release);
+        self.inner.read_stream(id, from).await
+    }
+
+    async fn read_all(
+        &self,
+        from: Option<InMemoryAllPos>,
+    ) -> Result<Self::AllStream, InMemoryStoreError> {
+        self.inner.read_all(from).await
+    }
+}
+
+impl CommandInbox for InstrumentedStore {
+    async fn transfer_authority(
+        &self,
+        stream: &StreamKey,
+        expected: Option<NonZeroU64>,
+    ) -> Result<AuthorityChange, InMemoryStoreError> {
+        self.inner.raw().transfer_authority(stream, expected).await
+    }
+
+    async fn lookup_command(
+        &self,
+        stream: &StreamKey,
+        key: CommandKey,
+    ) -> Result<CommandLookup<InMemoryAllPos>, InMemoryStoreError> {
+        self.inner.raw().lookup_command(stream, key).await
+    }
+
+    async fn commit_command(
+        &self,
+        stream: &StreamKey,
+        write: CommandWrite<'_>,
+    ) -> Result<CommandCommit<InMemoryAllPos>, AppendError<InMemoryStoreError>> {
+        self.inner.raw().commit_command(stream, write).await
+    }
+}
+
+impl PolicyInbox for InstrumentedStore {
+    async fn read_policy(
+        &self,
+        stream: &StreamKey,
+        key: Option<CommandKey>,
+    ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
+        self.inner.raw().read_policy(stream, key).await
+    }
+
+    async fn compare_policy(
+        &self,
+        stream: &StreamKey,
+        expected: Option<PolicyRevision>,
+        value: PolicyValue,
+    ) -> Result<PolicyChange, InMemoryStoreError> {
+        self.inner
+            .raw()
+            .compare_policy(stream, expected, value)
+            .await
+    }
+
+    async fn commit_guarded(
+        &self,
+        stream: &StreamKey,
+        expected_policy: Option<PolicyRevision>,
+        write: GuardedWrite<'_>,
+    ) -> Result<GuardedCommit<InMemoryAllPos>, AppendError<InMemoryStoreError>> {
+        if self.inject_conflict_once.swap(false, Ordering::AcqRel) {
+            let next_actual = match write.expected {
+                Some(prev) => prev.next(),
+                None => Some(Version::INITIAL),
+            };
+            return Err(AppendError::Conflict {
+                stream_id: ErrorId::from_display(stream),
+                expected: write.expected,
+                actual: next_actual,
+            });
+        }
+        if self.fatal_fault.load(Ordering::Acquire) {
+            return Err(AppendError::Store(InMemoryStoreError::GlobalSeqOverflow));
+        }
+        let delay_ms = self.commit_delay_ms.load(Ordering::Acquire);
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        self.inner
+            .raw()
+            .commit_guarded(stream, expected_policy, write)
+            .await
+    }
+}
+
+// =============================================================================
+// B5 Test: FailClosedShutdown + Defect Inversion on Rejected & Conflict
+// =============================================================================
+
+#[tokio::test]
+async fn b5_fail_closed_store_fault_escalates_while_rejection_and_conflict_do_not() {
+    let (instrumented, _reads, _last_from) = InstrumentedStore::new();
+    let store = Store::new(instrumented);
+    let config =
+        StoreConfig::new(store.clone()).fault_escalation(StoreFaultEscalation::FailClosedShutdown);
+
+    let app = within(App::new().store(config).actor(DurableCounter).start())
+        .await
+        .expect("app starts");
+
+    let alpha = app.entity::<DurableCounter, _>("alpha");
+    let beta = app.entity::<DurableCounter, _>("beta");
+
+    assert_eq!(
+        within(alpha.handle(Add(10))).await.expect("initial add"),
+        Decision::Changed(CounterState {
+            total: 10,
+            events_applied: 1,
+            reminders: Vec::new(),
+        })
+    );
+
+    // Defect inversion 1: domain rejection (`Add(0)`) MUST NOT escalate or poison.
+    assert_eq!(
+        within(alpha.handle(Add(0)))
+            .await
+            .expect("domain rejection is an ordinary decision"),
+        Decision::Rejected(InvalidIncrement)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), app.stopped())
+            .await
+            .is_err(),
+        "domain rejection must never latch app.stopped()"
+    );
+
+    // Defect inversion 2: optimistic concurrency conflict MUST NOT escalate or poison.
+    store
+        .raw()
+        .set_mode(InjectedStoreMode::OneOptimisticConflict);
+    let conflict_err = within(alpha.handle(Add(5)))
+        .await
+        .expect_err("injected optimistic conflict refuses write");
+    assert!(
+        !matches!(conflict_err, EntityError::StorePoisoned),
+        "conflict must not report StorePoisoned, got {conflict_err:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), app.stopped())
+            .await
+            .is_err(),
+        "optimistic conflict must never latch app.stopped()"
+    );
+    assert_eq!(
+        within(beta.handle(Add(7)))
+            .await
+            .expect("beta still healthy"),
+        Decision::Changed(CounterState {
+            total: 7,
+            events_applied: 1,
+            reminders: Vec::new(),
+        })
+    );
+
+    // Now inject a fatal persistence fault (`AppendError::Store`) on `beta`:
+    store.raw().set_mode(InjectedStoreMode::FatalStorageFault);
+    let fatal_err = within(beta.handle(Add(99)))
+        .await
+        .expect_err("fatal persistence error fails command");
+    assert!(
+        matches!(fatal_err, EntityError::Uncertain { .. }),
+        "first caller conserves Uncertain commit outcome, got {fatal_err:?}"
+    );
+
+    // `app.stopped()` must resolve immediately without calling `stop_handle().stop()`!
+    within(app.stopped()).await;
+
+    // Subsequent calls across the entire store family fail closed with `StorePoisoned`.
+    let poisoned_alpha = within(alpha.handle(Add(1)))
+        .await
+        .expect_err("poisoned alpha");
+    assert!(
+        matches!(poisoned_alpha, EntityError::StorePoisoned),
+        "expected StorePoisoned on alpha, got {poisoned_alpha:?}"
+    );
+    let poisoned_beta = within(beta.state()).await.expect_err("poisoned beta");
+    assert!(
+        matches!(poisoned_beta, EntityError::StorePoisoned),
+        "expected StorePoisoned on beta, got {poisoned_beta:?}"
+    );
+
+    // Shutdown surfaces `ShutdownError::Unclean` so process supervisor knows a fatal store fault occurred.
+    let shutdown_res = within(app.shutdown()).await;
+    assert!(
+        matches!(shutdown_res, Err(ShutdownError::Unclean { .. })),
+        "expected ShutdownError::Unclean after FailClosedShutdown, got {shutdown_res:?}"
+    );
+}
+
+// =============================================================================
+// B14 Test: `.snapshot_every` (0-event cold replay after 1,000 events) + `.idle_passivate_after`
+// =============================================================================
+
+#[tokio::test]
+async fn b14_snapshot_every_rehydrates_1000_events_with_zero_replays_and_fjall_persistence() {
+    // Part A: Instrumented store proving exact 0 `read_stream` calls when snapshot == head (1,000 events).
+    let (instrumented, read_calls, last_from) = InstrumentedStore::new();
+    let store = Store::new(instrumented);
+    let snap_store = InMemorySnapshotStore::<CounterState, Version>::new();
+
+    let app = within(
+        App::new()
+            .store(store)
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .snapshot_every_with(NonZeroU64::new(100).expect("cadence"), snap_store),
+            )
+            .start(),
+    )
+    .await
+    .expect("app starts");
+
+    let entity = app.entity::<DurableCounter, _>("thousand");
+    for _ in 0..1_000 {
+        let _decision = within(entity.handle(Add(1))).await.expect("add 1");
+    }
+
+    // Retire the entity completely so its next call performs a cold hydration.
+    let _retired = within(entity.retire()).await.expect("retire entity");
+    read_calls.store(0, Ordering::Release);
+
+    let hydrated = within(entity.state())
+        .await
+        .expect("cold state from snapshot");
+    assert_eq!(hydrated.total, 1_000);
+    assert_eq!(hydrated.events_applied, 1_000);
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        0,
+        "cold rehydration at exact snapshot version 1,000 must replay 0 events (0 read_stream calls)"
+    );
+
+    // Append 5 tail events (1001..=1005), retire again, and prove partial replay starts at 1001!
+    for _ in 0..5 {
+        let _decision = within(entity.handle(Add(2))).await.expect("tail add");
+    }
+    let _retired = within(entity.retire()).await.expect("retire entity");
+    read_calls.store(0, Ordering::Release);
+    last_from.store(0, Ordering::Release);
+
+    let tail_hydrated = within(entity.state())
+        .await
+        .expect("snapshot + 5 tail events");
+    assert_eq!(tail_hydrated.total, 1_010);
+    assert_eq!(tail_hydrated.events_applied, 1_005);
+    assert_eq!(read_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        last_from.load(Ordering::Acquire),
+        1_001,
+        "replay must start strictly at Version(1001) after snapshot 1000"
+    );
+
+    within(app.shutdown()).await.expect("clean shutdown");
+
+    // Part B: End-to-end `.snapshot_every(100)` over native `FjallStore` across reopen!
+    let dir = tempdir().expect("tempdir");
+    {
+        let fjall = FjallStore::builder(dir.path()).open().expect("open fjall");
+        let app = within(
+            App::new()
+                .store(fjall)
+                .actor(
+                    DurableCounter
+                        .hosting()
+                        .snapshot_every(NonZeroU64::new(100).expect("100")),
+                )
+                .start(),
+        )
+        .await
+        .expect("fjall app starts");
+        let counter = app.entity::<DurableCounter, _>("fjall-counter");
+        for _ in 0..200 {
+            let _ = within(counter.handle(Add(3))).await.expect("fjall add");
+        }
+        within(app.shutdown()).await.expect("fjall app shutdown");
+    }
+    {
+        let fjall_reopened = FjallStore::builder(dir.path())
+            .open()
+            .expect("reopen fjall");
+        let app = within(
+            App::new()
+                .store(fjall_reopened)
+                .actor(
+                    DurableCounter
+                        .hosting()
+                        .snapshot_every(NonZeroU64::new(100).expect("100")),
+                )
+                .start(),
+        )
+        .await
+        .expect("reopened fjall app starts");
+        let counter = app.entity::<DurableCounter, _>("fjall-counter");
+        let state = within(counter.state())
+            .await
+            .expect("rehydrated fjall state");
+        assert_eq!(state.total, 600);
+        assert_eq!(state.events_applied, 200);
+        within(app.shutdown())
+            .await
+            .expect("reopened fjall app shutdown");
+    }
+}
+
+#[tokio::test]
+async fn b14_idle_passivate_after_evicts_dormant_entity_and_skips_active_entity() {
+    // Cap resident capacity to strictly 1 entity so resident occupancy is directly observable!
+    let single_resident = EntityCapacity::new(
+        NonZeroUsize::new(1).expect("hydrations"),
+        NonZeroUsize::new(1).expect("single resident slot"),
+    )
+    .expect("valid capacity");
+
+    let app = within(
+        App::new()
+            .store(InMemoryStore::new())
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .capacity(single_resident)
+                    .idle_passivate_after(Duration::from_millis(70)),
+            )
+            .start(),
+    )
+    .await
+    .expect("app starts");
+
+    let alice = app.entity::<DurableCounter, _>("alice");
+    let bob = app.entity::<DurableCounter, _>("bob");
+
+    // Defect inversion: keep sending commands to `alice` every 25ms across 100ms (> 70ms idle window).
+    // `alice` must NOT be passivated mid-activity, so `bob` must still see the 1-resident slot occupied!
+    let _ = within(alice.handle(Add(1))).await.expect("alice 1");
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = within(alice.handle(Add(1))).await.expect("alice active");
+    }
+    let bob_while_alice_active = within(bob.handle(Add(1))).await;
+    assert!(
+        matches!(bob_while_alice_active, Err(EntityError::Refused(_))),
+        "active traffic before timer expiry must reset idle passivation, got {bob_while_alice_active:?}"
+    );
+
+    // Now leave `alice` completely quiescent past 70ms; idle sweep passivates `alice`, freeing the slot for `bob`!
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let bob_after_idle = within(bob.handle(Add(42)))
+        .await
+        .expect("bob admits once quiescent alice passivates");
+    assert_eq!(
+        bob_after_idle,
+        Decision::Changed(CounterState {
+            total: 42,
+            events_applied: 1,
+            reminders: Vec::new(),
+        })
+    );
+
+    // H4 defect inversion: race concurrent `bob.handle(...)` calls directly across the 70ms idle
+    // passivation boundary; fenced directory passivation must never hang any caller!
+    tokio::time::sleep(Duration::from_millis(68)).await;
+    let outcomes = within(futures_util::future::join_all(
+        (0..8).map(|_| bob.handle(Add(1))),
+    ))
+    .await;
+    let committed = outcomes
+        .into_iter()
+        .filter(|res| matches!(res, Ok(Decision::Changed(_))))
+        .count() as u64;
+    let final_bob = within(bob.state()).await.expect("bob state readable");
+    assert_eq!(final_bob.total, 42 + committed);
+
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn b14_multi_resident_in_flight_slow_commit_is_not_passivated_until_quiescent() {
+    // Defect inversion (H-1): under multi-resident `EntityCapacity::standard()` (32 resident
+    // permits), 31 permits remain free while one resident blocks inside an async store commit
+    // longer than `idle_passivate_after` (60ms). Per-activation `InFlightWorkGuard` must keep
+    // the resident pinned across the slow commit (0 cold-rehydration `read_stream` calls right
+    // after commit) and evict it only once quiescent (> 60ms after commit completion).
+    let (instrumented, read_calls, _last_from) = InstrumentedStore::new();
+    let store = Store::new(instrumented);
+    let app = within(
+        App::new()
+            .store(store.clone())
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .capacity(EntityCapacity::standard())
+                    .idle_passivate_after(Duration::from_millis(60)),
+            )
+            .start(),
+    )
+    .await
+    .expect("multi-resident app starts");
+
+    let slow = app.entity::<DurableCounter, _>("slow-writer");
+    let bystander = app.entity::<DurableCounter, _>("bystander");
+    let _ = within(slow.handle(Add(1))).await.expect("hydrate slow");
+    let _ = within(bystander.handle(Add(5)))
+        .await
+        .expect("hydrate bystander while 30 permits remain free");
+    read_calls.store(0, Ordering::Release);
+
+    // Block inside `commit_guarded` for 140ms (> 2x the 60ms idle passivation window).
+    store.raw().set_commit_delay_ms(140);
+    let committed = within(slow.handle(Add(10)))
+        .await
+        .expect("slow commit succeeds");
+    store.raw().set_commit_delay_ms(0);
+    assert_eq!(
+        committed,
+        Decision::Changed(CounterState {
+            total: 11,
+            events_applied: 2,
+            reminders: Vec::new(),
+        })
+    );
+
+    // Immediate post-commit `.state()` MUST hit the still-warm resident (0 cold `read_stream` calls),
+    // proving `spawn_resident_watcher` did NOT passivate `slow` mid-commit! Also confirm quiescent
+    // `bystander` WAS passivated during the 140ms window.
+    let immediate_state = within(slow.state()).await.expect("warm slow state");
+    assert_eq!(immediate_state.total, 11);
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        0,
+        "in-flight slow commit must never be passivated mid-commit under multi-resident capacity"
+    );
+
+    let bystander_state = within(bystander.state())
+        .await
+        .expect("cold rehydrate passivated bystander");
+    assert_eq!(bystander_state.total, 5);
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        1,
+        "quiescent bystander must still passivate independently while slow-writer is in flight"
+    );
+
+    // Once `slow` is quiescent for > 60ms, it passivates too and rehydrates on next read.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_quiescent = within(slow.state())
+        .await
+        .expect("rehydrated slow after quiescence");
+    assert_eq!(after_quiescent.total, 11);
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        2,
+        "quiescent slow-writer must passivate once in-flight guard drops"
+    );
+
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+// =============================================================================
+// B8 Test: Supervised Event-Driven Outbox & Reminder Drivers + Reopen Catch-Up
+// =============================================================================
+
+#[derive(Debug, thiserror::Error)]
+#[error("test driver adapter failure")]
+struct AdapterError;
+
+#[derive(Clone)]
+struct RecordingOutboxTarget {
+    published_payloads: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+    notified: Arc<Notify>,
+}
+
+impl OutboxTransportPort for RecordingOutboxTarget {
+    type Error = AdapterError;
+
+    fn publish(
+        &self,
+        dispatch: &OutboxDispatch,
+    ) -> impl core::future::Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
+        self.published_payloads
+            .lock()
+            .push(dispatch.intent().payload().to_vec());
+        self.notified.notify_waiters();
+        core::future::ready(Ok(PublicationOutcome::Confirmed(
+            PublicationConfirmation::ExternalEffectConfirmed,
+        )))
+    }
+}
+
+#[derive(Clone)]
+struct EntityReminderTarget<Backend: PolicyInbox + 'static> {
+    entities: Arc<OnceLock<Entities<DurableCounter, Backend>>>,
+    fired_notify: Arc<Notify>,
+}
+
+impl<Backend: PolicyInbox + 'static> ReminderDeliveryPort for EntityReminderTarget<Backend> {
+    type Error = AdapterError;
+
+    async fn deliver(
+        &self,
+        dispatch: &ReminderDispatch,
+    ) -> Result<ReminderDeliveryOutcome, Self::Error> {
+        let Some(entities) = self.entities.get() else {
+            return Ok(ReminderDeliveryOutcome::Deferred);
+        };
+        let entity_id = String::from_utf8_lossy(dispatch.scope().entity_id()).into_owned();
+        let tag = String::from_utf8_lossy(dispatch.payload()).into_owned();
+        let entity = entities.get(entity_id);
+        match entity
+            .deliver_reminder(dispatch, FireReminder(tag.clone()))
+            .await
+        {
+            Ok(_) => {
+                self.fired_notify.notify_waiters();
+                Ok(ReminderDeliveryOutcome::Consumed)
+            }
+            Err(EntityError::WriterNotActive { .. }) => {
+                let epoch = entity.activate().await.map_err(|_err| AdapterError)?;
+                Ok(ReminderDeliveryOutcome::EpochFenced {
+                    observed: Some(epoch),
+                })
+            }
+            Err(EntityError::Busy) => Ok(ReminderDeliveryOutcome::Deferred),
+            Err(_) => Ok(ReminderDeliveryOutcome::Uncertain),
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after unix epoch")
+            .as_millis(),
+    )
+    .expect("fits u64")
+}
+
+#[tokio::test]
+async fn b8_event_driven_outbox_and_reminder_drivers_fire_on_wakesource_and_rehydrate_on_reopen() {
+    let dir = tempdir().expect("tempdir");
+    verify_live_wakesource_drivers(dir.path()).await;
+    verify_reopen_catchup_drivers(dir.path()).await;
+}
+
+async fn verify_live_wakesource_drivers(path: &std::path::Path) {
+    let payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let outbox_notify = Arc::new(Notify::new());
+    let reminder_notify = Arc::new(Notify::new());
+    let entities_slot = Arc::new(OnceLock::new());
+
+    let outbox_target = RecordingOutboxTarget {
+        published_payloads: Arc::clone(&payloads),
+        notified: Arc::clone(&outbox_notify),
+    };
+    let reminder_target = EntityReminderTarget::<FjallStore> {
+        entities: Arc::clone(&entities_slot),
+        fired_notify: Arc::clone(&reminder_notify),
+    };
+
+    let fjall = FjallStore::builder(path).open().expect("open fjall");
+    let app = within(
+        App::new()
+            .store(fjall)
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .with_outbox_target(outbox_target)
+                    .with_reminder_target(reminder_target),
+            )
+            .start(),
+    )
+    .await
+    .expect("app starts with drivers");
+    drop(entities_slot.set(app.entities::<DurableCounter, _>()));
+
+    let acct = app.entity::<DurableCounter, _>("acct-live");
+    let draft = OutboxDraft::new(
+        OwnedOutboxRoute::External {
+            destination: Arc::from(&b"webhook"[..]),
+            contract: ExternalEffectContract::Idempotent,
+        },
+        &b"hello-outbox"[..],
+    );
+    let outbox_wait = outbox_notify.notified();
+    let _decision = within(acct.handle_with_outbox(Add(10), &[draft]))
+        .await
+        .expect("commit with outbox");
+    within(outbox_wait).await;
+    assert_eq!(payloads.lock().as_slice(), [b"hello-outbox".to_vec()]);
+
+    let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 35);
+    let rem_draft = ReminderDraft::upsert(
+        &b"rem-1"[..],
+        ReminderSchedule::Once { due },
+        &b"live-tick"[..],
+    )
+    .expect("valid reminder draft");
+    let rem_wait = reminder_notify.notified();
+    let _rem_decision = within(acct.handle_with_reminders(Add(5), &[rem_draft]))
+        .await
+        .expect("commit with reminder");
+    within(rem_wait).await;
+
+    let state = within(acct.state()).await.expect("state after reminder");
+    assert_eq!(state.total, 15);
+    assert_eq!(state.reminders, vec!["live-tick".to_string()]);
+
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+async fn verify_reopen_catchup_drivers(path: &std::path::Path) {
+    {
+        let fjall_seed = FjallStore::builder(path).open().expect("open seed");
+        let seed_app = within(App::new().store(fjall_seed).actor(DurableCounter).start())
+            .await
+            .expect("seed app starts");
+        let acct = seed_app.entity::<DurableCounter, _>("acct-reopen");
+        let draft = OutboxDraft::new(
+            OwnedOutboxRoute::External {
+                destination: Arc::from(&b"webhook"[..]),
+                contract: ExternalEffectContract::Idempotent,
+            },
+            &b"reopen-outbox"[..],
+        );
+        let _seed_outbox = within(acct.handle_with_outbox(Add(20), &[draft]))
+            .await
+            .expect("seed outbox");
+        let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 20);
+        let rem_draft = ReminderDraft::upsert(
+            &b"rem-reopen"[..],
+            ReminderSchedule::Once { due },
+            &b"reopen-tick"[..],
+        )
+        .expect("valid reopen reminder");
+        let _seed_rem = within(acct.handle_with_reminders(Add(1), &[rem_draft]))
+            .await
+            .expect("seed reminder");
+        within(seed_app.shutdown()).await.expect("seed shutdown");
+    }
+
+    let reopen_payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let reopen_outbox_notify = Arc::new(Notify::new());
+    let reopen_rem_notify = Arc::new(Notify::new());
+    let reopen_entities_slot = Arc::new(OnceLock::new());
+
+    let fjall_reopened = FjallStore::builder(path).open().expect("reopen");
+    let outbox_wait = reopen_outbox_notify.notified();
+    let rem_wait = reopen_rem_notify.notified();
+
+    let app = within(
+        App::new()
+            .store(fjall_reopened)
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .with_outbox_target(RecordingOutboxTarget {
+                        published_payloads: Arc::clone(&reopen_payloads),
+                        notified: Arc::clone(&reopen_outbox_notify),
+                    })
+                    .with_reminder_target(EntityReminderTarget::<FjallStore> {
+                        entities: Arc::clone(&reopen_entities_slot),
+                        fired_notify: Arc::clone(&reopen_rem_notify),
+                    }),
+            )
+            .start(),
+    )
+    .await
+    .expect("reopened app starts");
+    drop(reopen_entities_slot.set(app.entities::<DurableCounter, _>()));
+
+    within(outbox_wait).await;
+    within(rem_wait).await;
+
+    assert_eq!(
+        reopen_payloads.lock().as_slice(),
+        [b"reopen-outbox".to_vec()]
+    );
+    let state = within(app.entity::<DurableCounter, _>("acct-reopen").state())
+        .await
+        .expect("reopened entity state");
+    assert_eq!(state.total, 21);
+    assert_eq!(state.reminders, vec!["reopen-tick".to_string()]);
+
+    within(app.shutdown())
+        .await
+        .expect("reopened clean shutdown");
+}

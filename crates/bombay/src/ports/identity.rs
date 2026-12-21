@@ -69,6 +69,49 @@ pub type Operation = crate::domain::auth::Operation;
 /// The native permission required by a selected operation.
 pub type OperationPermission = crate::domain::auth::OperationPermission;
 
+/// Verified caller session, optional forwarding provenance, and operation
+/// permission injected into `#[bombay::actor(remote)]` methods (`B3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallContext {
+    caller: CallerSession,
+    forwarding: Option<ForwardingProvenance>,
+    permission: OperationPermission,
+}
+
+impl CallContext {
+    /// Construct a verified call context from its authenticated parts.
+    #[must_use]
+    pub const fn new(
+        caller: CallerSession,
+        forwarding: Option<ForwardingProvenance>,
+        permission: OperationPermission,
+    ) -> Self {
+        Self {
+            caller,
+            forwarding,
+            permission,
+        }
+    }
+
+    /// Verified original caller session (never substituted with a gateway).
+    #[must_use]
+    pub const fn caller(&self) -> &CallerSession {
+        &self.caller
+    }
+
+    /// Validated forwarding provenance when this call traversed a gateway (`C -> G -> T`).
+    #[must_use]
+    pub const fn forwarding(&self) -> Option<&ForwardingProvenance> {
+        self.forwarding.as_ref()
+    }
+
+    /// Authorized operation permission of the invoked method.
+    #[must_use]
+    pub const fn permission(&self) -> OperationPermission {
+        self.permission
+    }
+}
+
 /// The receiving Identity's checks before it issues a receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IssuanceRefusal {
@@ -140,6 +183,18 @@ pub trait IdentityPort {
         &'a self,
         input: ProtectionInput<'a>,
     ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a;
+
+    /// Decide whether a verified subscriber session may subscribe to or replay `topic` (`B6`).
+    ///
+    /// # Errors
+    /// Returns [`AuthorizationDenial`] when `subscriber` is not permitted to read `topic`.
+    fn authorize_topic_subscribe(
+        &self,
+        _subscriber: &CallerSession,
+        _topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        Ok(())
+    }
 }
 
 /// The original bytes and complete purpose-typed subject a provider must protect.
@@ -429,6 +484,23 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         let guard = self.current_host(expected)?;
         authorize_delegation(expected, &guard, guard.local_delegation.as_ref())?;
         Ok(guard)
+    }
+
+    /// Check whether a verified subscriber session is permitted to subscribe to
+    /// or replay `topic` under the configured [`IdentityPort`] (`B6`).
+    ///
+    /// # Errors
+    /// Returns [`AuthorizationDenial::Forbidden`] if provider assurance drifted
+    /// or the underlying [`IdentityPort::authorize_topic_subscribe`] denies access.
+    pub fn authorize_topic_subscribe(
+        &self,
+        subscriber: &CallerSession,
+        topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        if !self.has_assurance() {
+            return Err(AuthorizationDenial::Forbidden);
+        }
+        self.provider.authorize_topic_subscribe(subscriber, topic)
     }
 
     #[cfg(feature = "conformance")]

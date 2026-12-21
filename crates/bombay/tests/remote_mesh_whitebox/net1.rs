@@ -885,7 +885,8 @@ async fn send_overlapping_replies(
     let second = overlap_q.recv_async().await.unwrap();
     let first_req = envelope::decode_request(&first.payload().unwrap().to_bytes()).unwrap();
     let second_req = envelope::decode_request(&second.payload().unwrap().to_bytes()).unwrap();
-    let (q_a, b_a, q_b, b_b) = if first_req.arguments == Value::from(vec![101_u64]) {
+    let (q_a, b_a, q_b, b_b) = if first_req.arguments.as_json() == Some(&Value::from(vec![101_u64]))
+    {
         (first, first_req.binding, second, second_req.binding)
     } else {
         (second, second_req.binding, first, first_req.binding)

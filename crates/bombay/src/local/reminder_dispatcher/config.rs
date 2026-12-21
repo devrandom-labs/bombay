@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::{JoinError, JoinHandle};
 
-use super::{HostingEpoch, OwnedReminderKey, PersistentTimestamp, ReminderRefusal};
+use crate::ports::reminder::{
+    HostingEpoch, OwnedReminderKey, PersistentTimestamp, ReminderRefusal,
+};
 
 const STANDARD_MAX_IN_FLIGHT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(15);
 const STANDARD_BATCH_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
@@ -303,7 +305,7 @@ impl<StoreError, DeliveryError> ReminderCycleReport<StoreError, DeliveryError> {
 /// Cycle-level failure preventing any batch inspection for the scope.
 #[derive(Debug, thiserror::Error)]
 pub enum ReminderDispatcherError<StoreError> {
-    /// Reading actionable reminders from [`super::ReminderPort`] failed.
+    /// Reading actionable reminders from [`crate::ports::reminder::ReminderPort`] failed.
     #[error("reminder store read failed")]
     StoreRead(#[source] StoreError),
 }

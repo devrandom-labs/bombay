@@ -128,17 +128,37 @@ git add . && git commit --quiet --message heavy-comment
 expect 0 "comment mentioning heavy harness does not trigger test-heavy-harness"
 
 branch
-lines 1505 runtime > crates/bombay/src/local/mod.rs
+lines 1005 runtime > crates/bombay/src/local/mod.rs
 git add . && git commit --quiet --message god-grow --trailer "Skills: $bombay_skill" --trailer "Reuse: bombay-engine"
-expect 1 "growing a production file past 1500 lines fails without Design" 'error\[god-file\]'
+expect 1 "growing a production file past 1000 non-test lines fails" 'error\[god-file\]'
 git commit --quiet --allow-empty --message $'god-design\n\nDesign: temporary staging before submodule split'
-expect 0 "growing a production file past 1500 lines passes with Design"
+expect 1 "Design trailer does NOT bypass god-file" 'error\[god-file\]'
 git checkout --quiet -B god-base HEAD
 compare_base=god-base
 sed -i.bak '1,10d' crates/bombay/src/local/mod.rs && rm -f crates/bombay/src/local/mod.rs.bak
 git add . && git commit --quiet --message god-shrink --trailer "Skills: $bombay_skill"
-expect 0 "shrinking an existing >1500-line production file passes without Design"
+expect 0 "shrinking an existing >1000-line production file passes"
 compare_base=main
+
+branch
+{
+  awk 'BEGIN { for (i = 1; i <= 900; i++) printf "pub fn prod_%d() {}\n", i }'
+  echo "#[cfg(test)]"
+  echo "mod tests {"
+  awk 'BEGIN { for (i = 1; i <= 300; i++) printf "    #[test] fn t_%d() {}\n", i }'
+  echo "}"
+} > crates/bombay/src/local/mod.rs
+git add . && git commit --quiet --message god-inline-tests --trailer "Skills: $bombay_skill" --trailer "Reuse: bombay-engine"
+expect 0 "inline #[cfg(test)] lines do not trigger god-file when production lines stay <= 1000"
+{
+  awk 'BEGIN { for (i = 1; i <= 1010; i++) printf "pub fn prod_%d() {}\n", i }'
+  echo "#[cfg(test)]"
+  echo "mod tests {"
+  awk 'BEGIN { for (i = 1; i <= 300; i++) printf "    #[test] fn t_%d() {}\n", i }'
+  echo "}"
+} > crates/bombay/src/local/mod.rs
+git add . && git commit --quiet --message god-inline-tests-exceed --trailer "Skills: $bombay_skill" --trailer "Reuse: bombay-engine"
+expect 1 "production lines > 1000 still trigger god-file even with inline #[cfg(test)]" 'error\[god-file\]'
 
 branch; git mv app/src/main.rs app/src/moved.rs; lines 500 doc >> notes.md
 git add . && git commit --quiet --message move
@@ -443,7 +463,7 @@ expect 1 "parentheses do not hide a closure bound" "^error\[signature-design\]: 
 cat > "$session" <<'RUST'
 fn two<F1, F2, Unused>(a: F1, b: F2)
 where F1: FnOnce() + Send, F2: FnMut(), Unused: Fn() {}
-fn nested(a: impl Fn() -> Box<dyn Fn()>, b: &dyn Fn(), c: fn() -> Box<dyn Fn()>) {}
+fn nested(a: impl Fn() -> &'static dyn Fn(), b: &dyn Fn(), c: fn() -> &'static dyn Fn()) {}
 fn repeated<Callback: Fn()>(a: Callback, b: Callback) {}
 fn marker<Callback: Fn()>(a: Callback, b: Callback, c: &std::marker::PhantomData<Callback>) {}
 fn reader<Callback: Fn()>(a: Callback, b: Callback, c: impl AsRef<Callback>) {}
@@ -658,7 +678,7 @@ cat > "$dto" <<'RUST'
 #[deny(clippy::type_complexity)]
 struct Callbacks {
     unit: (),
-    cb: Box<dyn Fn(u8, u16) -> u32>,
+    cb: &'static dyn Fn(u8, u16) -> u32,
     ptr: fn(u8, u16) -> u32,
     one: (u8,),
     grouped: (u8),
@@ -1767,5 +1787,39 @@ printf '#!/bin/sh\ncase "$*" in *"claude code"*) exit 3 ;; esac\nexec %s "$@"\n'
 chmod +x "$work/grep-bin/grep"
 PATH="$work/grep-bin:$PATH" expect 1 "an attribution check that cannot run fails the gate" \
   '^error\[claude-attribution\]: architecture/attribution.sh could not check main..HEAD (exit 3)$'
+
+# Unbypassable actor-purity & thin-ports ratchets (Replace, Don't Wrap).
+branch
+mkdir -p crates/bombay/src/ports
+cat > crates/bombay/src/local/escape.rs <<'RUST'
+use std::sync::{Arc, Mutex};
+trait EscapePort: Send + Sync {}
+pub struct Wrapper {
+    inner: Arc<dyn EscapePort>,
+    lock: Mutex<u8>,
+}
+RUST
+cat > crates/bombay/src/ports/fat_engine.rs <<'RUST'
+pub fn engine_step() -> u8 { 1 }
+RUST
+git add . && git commit --quiet --message 'Attempt actor escape and fat port' \
+  --trailer "Skills: $bombay_skill" --trailer "Reuse: bombay-engine" --trailer "Design: attempted bypass"
+expect 1 "Design trailer cannot bypass dyn-erasure, raw-lock, or ports-impl-lines ratchets" \
+  'error\[actor-purity-ratchet\]'
+
+branch
+cat > crates/bombay/src/local/clean_err.rs <<'RUST'
+pub struct CleanError {
+    source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    fn helper() { let _m = Mutex::new(1u8); }
+}
+RUST
+git add . && git commit --quiet --message 'Standard Error source and cfg(test) Mutex pass' \
+  --trailer "Skills: $bombay_skill" --trailer "Reuse: bombay-engine"
+expect 0 "Box<dyn std::error::Error> and #[cfg(test)] Mutex do not trigger actor-purity-ratchet" '' 'actor-purity-ratchet'
 
 echo "step-test: all cases pass"

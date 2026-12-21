@@ -18,10 +18,10 @@ use crate::domain::wire::query::{
 };
 use crate::ports::identity::{
     ActorHost, AdvertisedProtocol, AdvertisementRoute, AuthorityTime, AuthorizationDenial,
-    AuthorizationRefusal, DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingRefusal,
-    HostedActor, HostingGrant, IdentityAssurance, IssuerAuthority, NodeAdvertisement, NodeAid,
-    PrincipalAid, ProtectionInput, RequestBinding, RouteCacheConfig, RuntimeSessionId, TenantId,
-    VerificationFailure, VerificationInput,
+    AuthorizationRefusal, CallerSession, DeploymentId, DiscoveryEpoch, EvidenceClaims,
+    ForwardingRefusal, HostedActor, HostingGrant, IdentityAssurance, IssuerAuthority,
+    NodeAdvertisement, NodeAid, PrincipalAid, ProtectionInput, RequestBinding, RouteCacheConfig,
+    RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use crate::ports::placement::{
     ActiveGrantTable, AdvertisementGrantCheck, AuthorityClock, Holder, Ownership,
@@ -465,6 +465,14 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
 
     fn authorize_topic(&self, request: &TopicAuthorityRequest) -> Result<(), AuthorizationRefusal> {
         self.inner.authorize_topic(request)
+    }
+
+    fn authorize_topic_subscribe(
+        &self,
+        subscriber: &CallerSession,
+        topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        self.inner.authorize_topic_subscribe(subscriber, topic)
     }
 
     fn authorize_inbound_publication(
