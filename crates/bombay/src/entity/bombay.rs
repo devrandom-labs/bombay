@@ -1,7 +1,8 @@
 //! Native binding from Entity lifecycle effects to Bombay incarnations.
 
-use core::future::Future;
+use core::future::{Future, IntoFuture};
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -25,6 +26,7 @@ use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction, 
 use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs, NoParent};
 use crate::launch::{OwnedActor, SpawnError, spawn_owned_entity_with};
 use crate::local::endpoint::{ActorRef, request_actor_shutdown};
+use crate::local::ingress::ResidentActivity;
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::settlement::{ActionSettlementOf, CommitActions};
 use crate::topology::{AppSpaces, Hosts};
@@ -205,6 +207,7 @@ pub(crate) struct EntityWork {
     family: Box<dyn Fn(WorkRequest) + Send + Sync>,
     executor: Handle,
     jobs: Arc<Semaphore>,
+    activity: Option<Arc<ResidentActivity>>,
     pub(super) scans: Scans,
     pub(super) identity: Option<Arc<HostIdentity>>,
 }
@@ -243,6 +246,10 @@ impl EntityWork {
     pub(super) fn drain(&self) {
         (self.family)(WorkRequest::Drain);
     }
+
+    pub(super) fn begin_in_flight_work(&self) -> crate::local::ingress::InFlightWorkGuard {
+        ResidentActivity::begin_work(self.activity.as_ref())
+    }
 }
 
 pub(crate) struct NativeEntityLease<D>
@@ -252,6 +259,14 @@ where
     actor: NativeEntityActor<D::Behavior>,
     resident: OwnedSemaphorePermit,
     retiring: Arc<AtomicBool>,
+}
+
+struct ResidentWatch<Id> {
+    watch_id: EntityId<Id>,
+    termination: crate::observe::Observation<crate::termination::Termination<MailAddr>>,
+    retiring: Arc<AtomicBool>,
+    idle_after: Option<Duration>,
+    activity: Option<Arc<ResidentActivity>>,
 }
 
 pub(crate) struct BombayEntityRuntime<D>
@@ -352,8 +367,49 @@ where
         Hydration::acquire(&self.hydrations, &self.metrics).await
     }
 
+    fn spawn_resident_watcher(&self, watch: ResidentWatch<D::Id>) {
+        let Some(target_cell) = &self.self_exit_target else {
+            return;
+        };
+        let target_cell = Arc::clone(target_cell);
+        let termination = watch.termination.into_future();
+        self.executor.spawn(async move {
+            tokio::pin!(termination);
+            match (watch.idle_after, watch.activity) {
+                (Some(after), Some(act)) => loop {
+                    let deadline = act.deadline(after);
+                    tokio::select! {
+                        _ended = &mut termination => break,
+                        () = tokio::time::sleep_until(deadline) => {
+                            if act.has_in_flight_work() {
+                                act.touch();
+                                continue;
+                            }
+                            if tokio::time::Instant::now() >= act.deadline(after) {
+                                break;
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    let _ended = termination.await;
+                }
+            }
+            if !watch.retiring.load(Ordering::Acquire)
+                && let Some(entities) = target_cell.get().and_then(Weak::upgrade)
+            {
+                let _passivation = entities.passivate(watch.watch_id.get());
+            }
+        });
+    }
+
     #[cfg(feature = "durable")]
-    fn entity_work(&self, id: EntityId<D::Id>, activation: ActivationId) -> Option<WorkLaunch> {
+    fn entity_work(
+        &self,
+        id: EntityId<D::Id>,
+        activation: ActivationId,
+        activity: Option<Arc<ResidentActivity>>,
+    ) -> Option<WorkLaunch> {
         let family = self.family.as_ref()?.upgrade()?;
         let binding = family.bind_work(id, activation)?;
         let (cancellation, retirement) = pair();
@@ -365,6 +421,7 @@ where
                 family: binding.family,
                 executor: self.executor.clone(),
                 jobs: binding.jobs,
+                activity,
                 identity: self.identity.clone(),
                 scans: Scans {
                     permits: Arc::clone(&self.hydrations),
@@ -411,13 +468,15 @@ where
                 self.metrics.capacity_refused();
                 EntityActivationError::ResidentCapacity
             })?;
+        let idle_after = self.definition.idle_timeout();
+        let activity = idle_after.map(|_| Arc::new(ResidentActivity::new()));
         #[cfg(not(feature = "durable"))]
         let _ = activation;
         #[cfg(feature = "durable")]
         let work = match self.definition.hydration_timing(HydrationHost(())) {
             HydrationTiming::Activation => None,
             HydrationTiming::Replay => Some(
-                self.entity_work(entity_id.clone(), activation)
+                self.entity_work(entity_id.clone(), activation, activity.clone())
                     .ok_or(EntityActivationError::ActivationEnded)?,
             ),
         };
@@ -465,21 +524,15 @@ where
         actor.acknowledge_binding();
         self.metrics.activation_succeeded();
         let retiring = Arc::new(AtomicBool::new(false));
-        if let Some(target_cell) = &self.self_exit_target {
-            let target_cell = Arc::clone(target_cell);
-            let termination = actor.actor.termination_observation();
-            let retiring_flag = Arc::clone(&retiring);
-            self.executor.spawn(async move {
-                let _ended = termination.await;
-                if !retiring_flag.load(Ordering::Acquire)
-                    && let Some(entities) = target_cell.get().and_then(Weak::upgrade)
-                {
-                    let _passivation = entities.passivate(watch_id.get());
-                }
-            });
-        }
+        self.spawn_resident_watcher(ResidentWatch {
+            watch_id,
+            termination: actor.actor.termination_observation(),
+            retiring: Arc::clone(&retiring),
+            idle_after,
+            activity: activity.clone(),
+        });
         Ok(Activated {
-            endpoint: actor.actor.clone(),
+            endpoint: actor.actor.clone().with_entity_activity(activity),
             lease: NativeEntityLease {
                 actor,
                 resident,

@@ -133,15 +133,14 @@ async fn b15_one_for_one_panic_containment_and_recovery_leaves_siblings_uninterr
         5
     );
 
-    // Second crash exceeds `max_restarts: 1` within the 10s window -> X fails closed while Y & Z keep running!
+    // Second crash exceeds `max_restarts: 1` within the 10s window -> X fails closed immediately
+    // with zero sleep (`M5` post-crash retry & bounded ledger), while Y & Z keep running!
     let second_crash = within(sessions.for_key("X").crash_now()).await;
     assert!(matches!(second_crash, Err(LocalCallError::Unanswered)));
-    // Wait briefly for retirement watcher to mark X exhausted.
-    tokio::time::sleep(Duration::from_millis(25)).await;
     let after_exhausted = within(sessions.for_key("X").read()).await;
     assert!(
         matches!(after_exhausted, Err(LocalCallError::Closed)),
-        "exhausted key X must fail closed, got {after_exhausted:?}"
+        "exhausted key X must fail closed immediately without sleep, got {after_exhausted:?}"
     );
     assert_eq!(
         within(sessions.for_key("Y").read())

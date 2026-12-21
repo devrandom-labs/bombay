@@ -21,7 +21,8 @@ use super::super::ingress::Charged;
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
 use super::subscriber_ingress::{TopicIngressShared, admit_filtered_sample, ingress_state_to_end};
 use super::{
-    TopicRegistrationError, bounded_deadline, build_topic_authority_request, join_topic_entry,
+    RejectedTopicTask, TopicRegistrationError, TopicRevocationTarget, TopicTaskOwner,
+    bounded_deadline, build_topic_authority_request, join_topic_entry,
 };
 use crate::address::MailAddr;
 use crate::domain::wire::json;
@@ -259,6 +260,16 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
                 .shared
                 .latch_terminal(TopicIngressState::Revoked(refusal)));
         }
+        if self
+            .mesh
+            .identity_ref()
+            .authorize_topic_subscribe(self.mesh.caller_ref(), &self.topic)
+            .is_err()
+        {
+            return Err(self
+                .shared
+                .latch_terminal(TopicIngressState::Revoked(AuthorizationRefusal::Hosting)));
+        }
         Ok(())
     }
 
@@ -367,6 +378,13 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         let now = identity.authority_time();
         let effective_expiry = decoded.binding.expires_at.0.min(claims.expires_at.0);
         if now.0 >= effective_expiry {
+            return None;
+        }
+        if self
+            .mesh
+            .check_topic_publication_revision(&decoded.binding)
+            .is_err()
+        {
             return None;
         }
         if identity
@@ -663,10 +681,17 @@ fn evaluate_watchdog_tick<Id: MeshIdentity>(
         TopicOperation::Subscribe,
         &context.actor,
     );
-    mesh.identity_ref()
-        .authorize_topic(&request)
-        .err()
-        .map(TopicIngressState::Revoked)
+    if let Err(refusal) = mesh.identity_ref().authorize_topic(&request) {
+        return Some(TopicIngressState::Revoked(refusal));
+    }
+    if mesh
+        .identity_ref()
+        .authorize_topic_subscribe(mesh.caller_ref(), &context.topic)
+        .is_err()
+    {
+        return Some(TopicIngressState::Revoked(AuthorizationRefusal::Hosting));
+    }
+    None
 }
 
 async fn next_recheck_tick(ticker: &mut Option<tokio::time::Interval>) {
@@ -800,6 +825,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .declare_topic_subscriber(route_key, Arc::clone(&shared))
             .await?;
 
+        let auth_request = build_topic_authority_request(
+            self,
+            &request.topic,
+            contract,
+            TopicOperation::Subscribe,
+            &request.actor,
+        );
         let (stop, stopped) = oneshot::channel();
         let watchdog_context = SubscriberWatchdogContext {
             topic: request.topic.clone(),
@@ -815,21 +847,29 @@ impl<Id: MeshIdentity> Mesh<Id> {
             watchdog_context,
             stopped,
         ));
-        let registration_id = match self.register_topic_task(&request.owner_termination, stop, task)
-        {
-            Ok(id) => id,
-            Err((reason, entry)) => {
-                let _ended = shared.latch_terminal(match reason {
-                    TopicRegistrationError::MeshClosed => TopicIngressState::Closed,
-                    TopicRegistrationError::OwnerRetired => TopicIngressState::OwnerRetired,
-                });
-                drop(join_topic_entry(entry).await);
-                return Err(match reason {
-                    TopicRegistrationError::MeshClosed => TopicSubscribeError::MeshClosed,
-                    TopicRegistrationError::OwnerRetired => TopicSubscribeError::OwnerRetired,
-                });
-            }
+        let grant_issuer = identity.topic_grant_issuer(&request.topic);
+        let owner = TopicTaskOwner {
+            principal: auth_request.principal,
+            controller: request.actor.controller.clone(),
+            grant_issuer,
+            authority_revision: auth_request.authority_revision,
+            target: TopicRevocationTarget::Subscriber(Arc::clone(&shared)),
         };
+        let registration_id =
+            match self.register_topic_task(&request.owner_termination, owner, stop, task) {
+                Ok(id) => id,
+                Err(RejectedTopicTask { reason, entry }) => {
+                    let _ended = shared.latch_terminal(match reason {
+                        TopicRegistrationError::MeshClosed => TopicIngressState::Closed,
+                        TopicRegistrationError::OwnerRetired => TopicIngressState::OwnerRetired,
+                    });
+                    drop(join_topic_entry(*entry).await);
+                    return Err(match reason {
+                        TopicRegistrationError::MeshClosed => TopicSubscribeError::MeshClosed,
+                        TopicRegistrationError::OwnerRetired => TopicSubscribeError::OwnerRetired,
+                    });
+                }
+            };
         Ok(TopicSubscriber {
             mesh: Arc::clone(self),
             registration_id: Some(registration_id),
@@ -873,6 +913,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         identity
             .authorize_topic(&auth_request)
             .map_err(TopicSubscribeError::Revoked)?;
+        identity
+            .authorize_topic_subscribe(self.caller_ref(), &request.topic)
+            .map_err(|_denial| TopicSubscribeError::Revoked(AuthorizationRefusal::Hosting))?;
         Ok(route_key)
     }
 

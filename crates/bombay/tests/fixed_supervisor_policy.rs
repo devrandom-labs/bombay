@@ -908,7 +908,6 @@ async fn shutdown_during_a_backoff_drains_without_waiting_for_the_timer() {
 }
 
 #[tokio::test]
-#[ignore = "devrandom-labs/bombay-behavior#137: the proxy stops without a replacement outcome, so the drain never ends"]
 async fn shutdown_during_a_replacement_activation_drains_the_replacement() {
     let Held {
         activation,
@@ -952,7 +951,6 @@ async fn shutdown_during_a_replacement_activation_drains_the_replacement() {
 /// A drain held open by the sibling's activation outlasts the primary's backoff,
 /// so the restart timer elapses after shutdown has begun.
 #[tokio::test]
-#[ignore = "devrandom-labs/bombay-behavior#138: shutdown leaves the waiting restart timer, then rejects its delivery"]
 async fn a_restart_timer_elapsing_during_a_drain_is_not_unexpected_input() {
     const DELAY: Duration = Duration::from_millis(500);
     let Held {

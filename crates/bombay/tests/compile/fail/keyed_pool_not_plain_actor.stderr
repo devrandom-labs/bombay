@@ -6,20 +6,20 @@ error[E0277]: actor `Counter` was not registered on this `App`
    |
    = help: the trait `bombay::application::registration::SelectActor<Counter, _>` is not implemented for `(KeyedPooled<Counter, String>, ())`
    = note: register it with `App::new().actor(...)` before `start`
-help: `(R, Older)` implements trait `bombay::application::registration::SelectActor<A, Index>`
+help: `(Slot, Older)` implements trait `bombay::application::registration::SelectActor<A, Index>`
   --> src/application/registration.rs
    |
-   | / impl<R, Older> SelectActor<R::Key, Here> for (R, Older)
+   | / impl<Slot, Older> SelectActor<Slot::Key, Here> for (Slot, Older)
    | | where
-   | |     R: StartEntry<Started = Started<<R as StartEntry>::Key>>,
-   | |     R::Key: RegisteredActor,
+   | |     Slot: RegistrationSlot<Started = Started<<Slot as RegistrationSlot>::Key>>,
+   | |     Slot::Key: RegisteredActor,
    | |     Older: StartRegistrations,
-   | |______________________________^ `bombay::application::registration::SelectActor<<R as bombay::application::registration::StartEntry>::Key, Here>`
+   | |______________________________^ `bombay::application::registration::SelectActor<<Slot as bombay::application::registration::RegistrationSlot>::Key, Here>`
 ...
-   | / impl<A, Index, R, Older> SelectActor<A, Inside<Index>> for (R, Older)
+   | / impl<A, Index, Slot, Older> SelectActor<A, Inside<Index>> for (Slot, Older)
    | | where
    | |     A: RegisteredActor,
-   | |     R: StartEntry,
+   | |     Slot: RegistrationSlot,
    | |     Older: SelectActor<A, Index>,
    | |_________________________________^ `bombay::application::registration::SelectActor<A, Inside<Index>>`
    = note: required for `(KeyedPooled<Counter, String>, ())` to implement `HasActor<Counter, _>`

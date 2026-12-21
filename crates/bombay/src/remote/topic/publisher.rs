@@ -24,7 +24,8 @@ use super::admission::{
     TopicReplayedFrame, answer_topic_admission_query, topic_admission_key, topic_admission_protocol,
 };
 use super::{
-    TopicRegistrationError, bounded_deadline, build_topic_authority_request, join_topic_entry,
+    RejectedTopicTask, TopicRegistrationError, TopicRevocationTarget, TopicTaskOwner,
+    bounded_deadline, build_topic_authority_request, join_topic_entry,
 };
 use crate::address::MailAddr;
 use crate::domain::wire::json;
@@ -131,7 +132,7 @@ pub enum TopicPublishError<ProviderError: Error + 'static> {
     Uncertain(#[source] TopicPublishUncertainty),
 }
 
-struct TopicPublisherInner {
+pub(super) struct TopicPublisherInner {
     topic: TopicName,
     contract: TopicContract,
     schema_version: NonZeroU64,
@@ -145,6 +146,12 @@ struct TopicPublisherInner {
 impl TopicPublisherInner {
     fn lifecycle(&self) -> TopicPublisherLifecycle {
         *self.lifecycle_tx.borrow()
+    }
+
+    pub(super) fn revoke_stale(&self) {
+        let _latched = self.latch_lifecycle(TopicPublisherLifecycle::Revoked(
+            AuthorizationRefusal::Stale,
+        ));
     }
 
     fn latch_lifecycle(&self, reason: TopicPublisherLifecycle) -> TopicPublisherLifecycle {
@@ -553,11 +560,11 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
                 TopicPublishError::Uncertain(TopicPublishUncertainty::Transport(cause))
             })?;
         if let Some(replay_tx) = &self.replay_tx
-            && let Ok(payload_value) = serde_json::to_value(payload)
+            && let Ok(payload_json) = serde_json::to_string(payload)
         {
             let _buffered = replay_tx.try_send(TopicReplayedFrame {
                 sequence,
-                payload: payload_value,
+                payload_json: payload_json.into_boxed_str(),
             });
         }
         Ok(TopicPublishReceipt {
@@ -588,14 +595,28 @@ async fn next_publisher_recheck(ticker: &mut Option<tokio::time::Interval>) {
 struct PublisherAdmissionGate {
     retaining: Retaining,
     gate_protocol: ProtocolName,
-    replay_rx: mpsc::Receiver<TopicReplayedFrame>,
+    replay_rx: Option<mpsc::Receiver<TopicReplayedFrame>>,
     replay_capacity: usize,
     replay_buffer: VecDeque<TopicReplayedFrame>,
+}
+
+struct OpenedPublisherGate {
+    gate: Option<PublisherAdmissionGate>,
+    replay_tx: Option<mpsc::Sender<TopicReplayedFrame>>,
 }
 
 enum PublisherGateEvent {
     Replay(TopicReplayedFrame),
     Query(Charged<zenoh::query::Query>),
+}
+
+async fn recv_optional_replay(
+    rx: &mut Option<mpsc::Receiver<TopicReplayedFrame>>,
+) -> Option<TopicReplayedFrame> {
+    match rx.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => core::future::pending().await,
+    }
 }
 
 async fn next_publisher_gate_event(
@@ -605,7 +626,7 @@ async fn next_publisher_gate_event(
         return core::future::pending().await;
     };
     tokio::select! {
-        Some(frame) = active.replay_rx.recv() => Some(PublisherGateEvent::Replay(frame)),
+        Some(frame) = recv_optional_replay(&mut active.replay_rx) => Some(PublisherGateEvent::Replay(frame)),
         Some(retained) = active.retaining.queue.recv() => Some(PublisherGateEvent::Query(retained)),
         else => None,
     }
@@ -661,8 +682,10 @@ async fn handle_publisher_gate_event<Id: MeshIdentity>(
             push_replay_frame(&mut active.replay_buffer, active.replay_capacity, frame);
         }
         PublisherGateEvent::Query(retained) => {
-            while let Ok(frame) = active.replay_rx.try_recv() {
-                push_replay_frame(&mut active.replay_buffer, active.replay_capacity, frame);
+            if let Some(rx) = active.replay_rx.as_mut() {
+                while let Ok(frame) = rx.try_recv() {
+                    push_replay_frame(&mut active.replay_buffer, active.replay_capacity, frame);
+                }
             }
             if let Some(live_mesh) = mesh.upgrade() {
                 answer_topic_admission_query(
@@ -746,15 +769,12 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self,
         topic: &TopicName,
         gate: TopicSubscriberGate,
-    ) -> Result<
-        (
-            Option<PublisherAdmissionGate>,
-            Option<mpsc::Sender<TopicReplayedFrame>>,
-        ),
-        TopicPublishError<Id::Error>,
-    > {
+    ) -> Result<OpenedPublisherGate, TopicPublishError<Id::Error>> {
         let TopicSubscriberGate::Verified { replay_capacity } = gate else {
-            return Ok((None, None));
+            return Ok(OpenedPublisherGate {
+                gate: None,
+                replay_tx: None,
+            });
         };
         let identity = self.identity_ref();
         let gate_protocol =
@@ -775,17 +795,23 @@ impl<Id: MeshIdentity> Mesh<Id> {
             drop(retained.queryable.undeclare().await);
             return Err(TopicPublishError::Declaration(Box::new(cause)));
         }
-        let (tx, rx) = mpsc::channel(replay_capacity.clamp(16, 1024));
-        Ok((
-            Some(PublisherAdmissionGate {
+        let max_frames = replay_capacity.map_or(0, crate::ports::topic::TopicReplayCapacity::get);
+        let (replay_tx, replay_rx) = if max_frames > 0 {
+            let (tx, rx) = mpsc::channel(max_frames.clamp(16, 1024));
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        Ok(OpenedPublisherGate {
+            gate: Some(PublisherAdmissionGate {
                 retaining: retained,
                 gate_protocol,
-                replay_rx: rx,
-                replay_capacity,
-                replay_buffer: VecDeque::with_capacity(replay_capacity.min(256)),
+                replay_rx,
+                replay_capacity: max_frames,
+                replay_buffer: VecDeque::with_capacity(max_frames.min(256)),
             }),
-            Some(tx),
-        ))
+            replay_tx,
+        })
     }
 
     /// Open one authorized, actor-scoped [`TopicPublisher`] on this mesh.
@@ -819,7 +845,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .authorize_topic(&request)
             .map_err(TopicPublishError::Revoked)?;
 
-        let (gate, replay_tx) = self
+        let OpenedPublisherGate { gate, replay_tx } = self
             .open_publisher_admission_gate(&topic, config.subscriber_gate())
             .await?;
 
@@ -840,6 +866,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         };
 
         let (lifecycle_tx, _lifecycle_rx) = watch::channel(TopicPublisherLifecycle::Active);
+        let controller = actor.controller.clone();
         let inner = Arc::new(TopicPublisherInner {
             topic,
             contract: config.contract(),
@@ -858,10 +885,19 @@ impl<Id: MeshIdentity> Mesh<Id> {
             config.authority_recheck_interval(),
             gate,
         ));
-        let registration_id = match self.register_topic_task(&owner_termination, stop, task) {
+        let grant_issuer = self.identity_ref().topic_grant_issuer(&inner.topic);
+        let owner = TopicTaskOwner {
+            principal: request.principal,
+            controller,
+            grant_issuer,
+            authority_revision: request.authority_revision,
+            target: TopicRevocationTarget::Publisher(Arc::clone(&inner)),
+        };
+        let registration_id = match self.register_topic_task(&owner_termination, owner, stop, task)
+        {
             Ok(id) => id,
-            Err((reason, entry)) => {
-                drop(join_topic_entry(entry).await);
+            Err(RejectedTopicTask { reason, entry }) => {
+                drop(join_topic_entry(*entry).await);
                 return Err(match reason {
                     TopicRegistrationError::MeshClosed => TopicPublishError::MeshClosed,
                     TopicRegistrationError::OwnerRetired => TopicPublishError::OwnerRetired,

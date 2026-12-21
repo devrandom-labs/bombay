@@ -321,10 +321,11 @@ mod topic_subscriber_acl {
 
     use bombay::ports::identity::{AuthorizationDenial, DeploymentId, NodeAid, PrincipalAid};
     use bombay::ports::topic::{
-        TopicContract, TopicName, TopicPublisherConfig, TopicSubscriberGate,
+        TopicContract, TopicName, TopicPublisherConfig, TopicReplayCapacity, TopicSubscriberConfig,
+        TopicSubscriberGate,
     };
     use bombay::prelude::*;
-    use bombay::remote::RemoteCallError;
+    use bombay::remote::{RemoteCallError, TopicReplayCompleteness, TopicSubscribeError};
     use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
     use serde::{Deserialize, Serialize};
     use tokio::time::timeout;
@@ -351,6 +352,7 @@ mod topic_subscriber_acl {
     #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
     struct LedgerNotice {
         seq: u64,
+        blob: String,
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -375,13 +377,26 @@ mod topic_subscriber_acl {
                 deployment.clone(),
                 configuration(&tls_addr, &EndpointRole::Receiver),
                 SECRET,
-            );
+            )
+            .with_topic_authority(authority.clone());
             let sub_app = App::new()
                 .test_identity(sub_identity)
                 .actor(GateOwner)
                 .start()
                 .await
                 .expect("subscriber app starts");
+
+            // M1 defect inversion: `TopicSubscriber` open must evaluate `authorize_topic_subscribe` locally too!
+            let open_denied = sub_app
+                .topic_subscriber::<GateOwner, LedgerNotice, _>(
+                    topic.clone(),
+                    TopicSubscriberConfig::standard(),
+                )
+                .await;
+            assert!(
+                matches!(open_denied, Err(TopicSubscribeError::Revoked(_))),
+                "unauthorized local TopicSubscriber open must be refused"
+            );
 
             let pub_identity = SimulatedMeshIdentity::new(
                 publisher_aid.clone(),
@@ -402,56 +417,39 @@ mod topic_subscriber_acl {
                     topic.clone(),
                     TopicPublisherConfig::standard()
                         .with_contract(TopicContract::ReplayableHistory)
-                        .with_subscriber_gate(TopicSubscriberGate::Verified { replay_capacity: 8 }),
+                        .with_subscriber_gate(TopicSubscriberGate::verified_with_replay(
+                            TopicReplayCapacity::new(32).expect("valid capacity"),
+                        )),
                 )
                 .await
                 .expect("publisher opens with subscriber gate");
 
-            let r1 = publisher
-                .publish(&LedgerNotice { seq: 1 })
-                .await
-                .expect("publication 1 succeeds");
-            let r2 = publisher
-                .publish(&LedgerNotice { seq: 2 })
-                .await
-                .expect("publication 2 succeeds");
-            let r3 = publisher
-                .publish(&LedgerNotice { seq: 3 })
-                .await
-                .expect("publication 3 succeeds");
+            let (first_seq, expected_seqs) = seed_large_replay_batch(&publisher).await;
+            assert_unauthorized_admission_denied(&sub_app, &publisher_aid, &topic).await;
 
-            // Defect inversion: unauthorized subscriber receives signed Forbidden with zero replay leakage.
-            let denied = sub_app
-                .request_topic_subscription_admission(
-                    &publisher_aid,
-                    &topic,
-                    None,
-                    Duration::from_secs(5),
+            // Grant subscriber ACL -> subscriber open succeeds, and > 13 KiB replay buffer paginates cleanly (`M2`)!
+            authority.allow_subscriber(&topic, &PrincipalAid::from(subscriber_aid.clone()));
+            let mut live_sub = sub_app
+                .topic_subscriber::<GateOwner, LedgerNotice, _>(
+                    topic.clone(),
+                    TopicSubscriberConfig::standard(),
                 )
+                .await
+                .expect("authorized subscriber opens");
+
+            assert_paginated_replay(&sub_app, &publisher_aid, &topic, first_seq, &expected_seqs)
                 .await;
-            assert!(
-                matches!(
-                    denied,
-                    Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))
-                ),
-                "unauthorized subscriber must be denied at publisher boundary, got: {denied:?}"
-            );
 
-            // Grant subscriber ACL -> admission succeeds and replays strictly after r1.sequence.
-            authority.allow_subscriber(&topic, &PrincipalAid::from(subscriber_aid));
-            let admitted = sub_app
-                .request_topic_subscription_admission(
-                    &publisher_aid,
-                    &topic,
-                    Some(r1.sequence),
-                    Duration::from_secs(5),
-                )
-                .await
-                .expect("authorized subscriber admitted with replay");
-            assert_eq!(admitted.topic, "events/orders");
-            assert_eq!(admitted.replayed.len(), 2);
-            assert_eq!(admitted.replayed[0].sequence, r2.sequence);
-            assert_eq!(admitted.replayed[1].sequence, r3.sequence);
+            // M1 defect inversion: revoking subscriber ACL causes `recheck_authority` to latch `Revoked`.
+            authority.deny_subscriber(
+                topic.clone(),
+                PrincipalAid::from(subscriber_aid),
+                AuthorizationDenial::Forbidden,
+            );
+            assert!(
+                live_sub.recheck_authority().await.is_err(),
+                "recheck_authority must immediately detect subscriber ACL revocation"
+            );
 
             drop(publisher);
             sub_app.shutdown().await.expect("subscriber shuts down");
@@ -459,5 +457,102 @@ mod topic_subscriber_acl {
         })
         .await
         .expect("test completes within bound");
+    }
+
+    async fn assert_unauthorized_admission_denied(
+        sub_app: &RunningApp<
+            (GateOwner, ()),
+            (),
+            bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>,
+        >,
+        publisher_aid: &NodeAid,
+        topic: &TopicName,
+    ) {
+        let denied = sub_app
+            .request_topic_subscription_admission(
+                publisher_aid,
+                topic,
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+        assert!(
+            matches!(
+                denied,
+                Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))
+            ),
+            "unauthorized subscriber must be denied at publisher boundary, got: {denied:?}"
+        );
+    }
+
+    async fn seed_large_replay_batch(
+        publisher: &bombay::remote::TopicPublisher<LedgerNotice, SimulatedMeshIdentity>,
+    ) -> (u64, Vec<u64>) {
+        let r1 = publisher
+            .publish(&LedgerNotice {
+                seq: 1,
+                blob: "a".repeat(900),
+            })
+            .await
+            .expect("publication 1 succeeds");
+        let mut expected_seqs = Vec::new();
+        for seq in 2..=16 {
+            let receipt = publisher
+                .publish(&LedgerNotice {
+                    seq,
+                    blob: "x".repeat(900),
+                })
+                .await
+                .expect("publication succeeds");
+            expected_seqs.push(receipt.sequence);
+        }
+        (r1.sequence, expected_seqs)
+    }
+
+    async fn assert_paginated_replay(
+        sub_app: &RunningApp<
+            (GateOwner, ()),
+            (),
+            bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>,
+        >,
+        publisher_aid: &NodeAid,
+        topic: &TopicName,
+        after_first: u64,
+        expected_seqs: &[u64],
+    ) {
+        let mut cursor = Some(after_first);
+        let mut collected_seqs = Vec::new();
+        let mut saw_page = false;
+        loop {
+            let page = sub_app
+                .request_topic_subscription_admission(
+                    publisher_aid,
+                    topic,
+                    cursor,
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("authorized subscriber admitted with paginated replay");
+            assert_eq!(page.topic, "events/orders");
+            for frame in &page.replayed {
+                let decoded: LedgerNotice = frame.decode().expect("typed replay decode");
+                assert_eq!(decoded.blob.len(), 900);
+                collected_seqs.push(frame.sequence);
+            }
+            match page.completeness {
+                TopicReplayCompleteness::Complete => break,
+                TopicReplayCompleteness::Page {
+                    resume_after_sequence,
+                } => {
+                    saw_page = true;
+                    cursor = Some(resume_after_sequence);
+                }
+            }
+        }
+        assert!(
+            saw_page,
+            "13+ KiB replay buffer must paginate across 8 KiB wire frames"
+        );
+        assert_eq!(collected_seqs, expected_seqs);
     }
 }

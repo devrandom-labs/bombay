@@ -376,7 +376,6 @@ async fn replacing_a_ready_worker_keeps_its_proxy_and_routes_to_the_successor() 
 }
 
 #[tokio::test]
-#[ignore = "devrandom-labs/bombay-behavior#140: the predecessor's requested stop is reported as a rejected proxy outcome"]
 async fn replacing_a_ready_worker_raises_no_diagnostic() {
     let failures = ready_replacement(0).await;
     assert_eq!(failures, ActorFailureAssessment::NoFailuresFound);
@@ -751,7 +750,6 @@ async fn shutdown_while_a_start_is_held_drains_it_without_readiness() {
 }
 
 #[tokio::test]
-#[ignore = "devrandom-labs/bombay-behavior#137: the proxy stops without a replacement outcome, so the drain never ends"]
 async fn shutdown_while_a_replacement_is_held_drains_the_replacement() {
     let Held {
         activation,

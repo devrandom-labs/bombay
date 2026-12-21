@@ -141,7 +141,7 @@ pub struct ProcessSpawnSpec {
     pub pre_exec_sandbox: Option<SandboxProfile>,
 }
 
-/// Commands emitted by a pure actor into [`FramedProcessPort`](crate::FramedProcessPort) (`B7`).
+/// Commands emitted by a pure actor into `FramedProcessPort` (`B7`).
 #[derive(Clone, Debug)]
 pub enum ProcessPortCommand<Id> {
     /// Spawn a new child process group under `id` with bounded initial `stdout` read credit.

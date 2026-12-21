@@ -648,7 +648,7 @@ async fn drain_one_outbox_scope<Backend, Transport, Clock>(
     };
     let batch_limit = relay.config().batch_limit().get();
     let made_progress = report.published > 0 || report.reconciling > 0;
-    if made_progress && report.inspected >= batch_limit {
+    if report.fenced_by.flatten().is_some() || (made_progress && report.inspected >= batch_limit) {
         schedule.enqueue(scope);
     } else if report.retried > 0
         || report.awaiting > 0

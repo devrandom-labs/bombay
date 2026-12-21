@@ -4,6 +4,7 @@ use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
 use core::num::NonZeroUsize;
+use core::time::Duration;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,6 +71,12 @@ pub trait EntityDefinition: Send + Sync + 'static {
         &self,
         id: EntityId<Self::Id>,
     ) -> impl Future<Output = Result<Self::Behavior, Self::HydrationError>> + Send;
+
+    /// Optional quiescent residency TTL after which the directory fences and
+    /// passivates the resident incarnation (`B14`, `B15`).
+    fn idle_timeout(&self) -> Option<Duration> {
+        None
+    }
 
     /// Native hydration accounting for this definition.
     #[doc(hidden)]
@@ -549,7 +556,7 @@ impl<D> EntityRef<D>
 where
     D: EntityDefinition,
 {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "durable"))]
     pub(crate) const fn id(&self) -> &D::Id {
         self.id.get()
     }

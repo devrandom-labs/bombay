@@ -486,6 +486,23 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         Ok(guard)
     }
 
+    /// Check whether a verified subscriber session is permitted to subscribe to
+    /// or replay `topic` under the configured [`IdentityPort`] (`B6`).
+    ///
+    /// # Errors
+    /// Returns [`AuthorizationDenial::Forbidden`] if provider assurance drifted
+    /// or the underlying [`IdentityPort::authorize_topic_subscribe`] denies access.
+    pub fn authorize_topic_subscribe(
+        &self,
+        subscriber: &CallerSession,
+        topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        if !self.has_assurance() {
+            return Err(AuthorizationDenial::Forbidden);
+        }
+        self.provider.authorize_topic_subscribe(subscriber, topic)
+    }
+
     #[cfg(feature = "conformance")]
     pub(crate) fn authorize_denial_publication<'a>(
         &'a self,

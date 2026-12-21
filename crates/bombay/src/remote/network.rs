@@ -228,6 +228,28 @@ pub struct Network {
     pub reassembly_bytes: NonZeroUsize,
 }
 
+/// Closed topology role classification for [`NetworkLayout`] (`B13`).
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetworkLayoutKind {
+    /// Outbound-only client (`NetworkLayout::Client`).
+    Client,
+    /// Peer-to-peer mesh node (`NetworkLayout::Peer`).
+    Peer,
+    /// Embedded mTLS Zenoh router (`NetworkLayout::Router`).
+    Router,
+}
+
+impl fmt::Display for NetworkLayoutKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Client => "client",
+            Self::Peer => "peer",
+            Self::Router => "router",
+        })
+    }
+}
+
 /// The three first-class Zenoh mesh roles supported by [`Network`].
 #[derive(Debug)]
 pub enum NetworkLayout {
@@ -247,6 +269,17 @@ pub enum NetworkLayout {
         listen: ConnectionEndpoints,
         connect: Option<ConnectionEndpoints>,
     },
+}
+
+impl NetworkLayout {
+    /// Return the closed role classification of this mesh layout.
+    pub const fn kind(&self) -> NetworkLayoutKind {
+        match self {
+            Self::Client { .. } => NetworkLayoutKind::Client,
+            Self::Peer { .. } => NetworkLayoutKind::Peer,
+            Self::Router { .. } => NetworkLayoutKind::Router,
+        }
+    }
 }
 
 /// Explicit addresses and the identity used for one connection direction.
@@ -645,25 +678,80 @@ fn disable_shared_memory(shm: &mut ShmConf) -> Result<(), TransportStartupError>
     Ok(())
 }
 
+/// Validated, non-empty list of mTLS connect endpoint addresses (`B11`).
+///
+/// Guarantees at construction time that at least one endpoint is present, that
+/// every endpoint uses `tls/...` without plaintext scheme injection, and that
+/// no Zenoh metadata (`?`) or config (`#`) overrides are smuggled in.
+#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectEndpoints {
+    locators: Box<[String]>,
+}
+
+impl ConnectEndpoints {
+    /// Parse and validate a non-empty collection of `host:port` mTLS connect addresses.
+    ///
+    /// # Errors
+    /// Returns [`TransportStartupError`] if `addresses` is empty, malformed,
+    /// contains an embedded transport scheme (`/`), or smuggles `?`/`#` parameters.
+    pub fn try_new<I, S>(addresses: I) -> Result<Self, TransportStartupError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let owned: Vec<String> = addresses
+            .into_iter()
+            .map(|addr| addr.as_ref().to_owned())
+            .collect();
+        let locators = parse_tls_endpoints(&owned, "connect/endpoints")?
+            .into_iter()
+            .map(|ep| ep.to_string())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Ok(Self { locators })
+    }
+
+    pub(crate) fn into_locator_strings(self) -> Vec<String> {
+        self.locators.into_vec()
+    }
+}
+
+impl TryFrom<Vec<String>> for ConnectEndpoints {
+    type Error = TransportStartupError;
+
+    fn try_from(addresses: Vec<String>) -> Result<Self, Self::Error> {
+        Self::try_new(addresses)
+    }
+}
+
+fn parse_tls_endpoints(
+    addresses: &[String],
+    field: &'static str,
+) -> Result<Vec<EndPoint>, TransportStartupError> {
+    if addresses.is_empty() {
+        return Err(TransportStartupError::Unsupported { field });
+    }
+    addresses
+        .iter()
+        .map(|address| {
+            let endpoint = EndPoint::new("tls", address.as_str(), "", "")
+                .map_err(|cause| TransportStartupError::Address { field, cause })?;
+            if address.contains('/')
+                || endpoint.address().as_ref() != address
+                || !endpoint.metadata().is_empty()
+                || !endpoint.config().is_empty()
+            {
+                return Err(TransportStartupError::Unsupported { field });
+            }
+            Ok(endpoint)
+        })
+        .collect()
+}
+
 impl ConnectionEndpoints {
     fn endpoints(&self, field: &'static str) -> Result<Vec<EndPoint>, TransportStartupError> {
-        if self.addresses.is_empty() {
-            return Err(TransportStartupError::Unsupported { field });
-        }
-        self.addresses
-            .iter()
-            .map(|address| {
-                let endpoint = EndPoint::new("tls", address.as_str(), "", "")
-                    .map_err(|cause| TransportStartupError::Address { field, cause })?;
-                if endpoint.address().as_ref() != address
-                    || !endpoint.metadata().is_empty()
-                    || !endpoint.config().is_empty()
-                {
-                    return Err(TransportStartupError::Unsupported { field });
-                }
-                Ok(endpoint)
-            })
-            .collect()
+        parse_tls_endpoints(&self.addresses, field)
     }
 }
 

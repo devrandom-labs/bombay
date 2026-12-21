@@ -7,12 +7,14 @@ use core::fmt;
 use core::future::Future;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
+use core::mem;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use behavior::{
@@ -22,10 +24,8 @@ use behavior::{
 use behavior_actors::StopOnShutdown;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::pool::router::{
-    self, BindingCapacity, BindingExpectation, BindingReply, BindingRequestId, KeyedCommand,
-    KeyedPool,
-};
+pub use behavior_actors::pool::router::KeyRetentionPolicy;
+use behavior_actors::pool::router::{self, BindingCapacity, KeyedCommand, KeyedOutcome, KeyedPool};
 use behavior_actors::pool::{
     BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, RecoveryPolicy, SubmissionId,
 };
@@ -38,11 +38,6 @@ use super::actor::{
     ActorRef, Answer, LocalCallError, LocalClient, MessageOf, MethodCalls, ProtocolOf,
     RegisteredActor, SyncPublish, closed,
 };
-pub use super::keyed_admission::KeyRetentionPolicy;
-use super::keyed_admission::{
-    KeyReplySlot, KeyedAdmissionState, KeyedPoolOutcome, PendingAdmissions, PendingSubmissionGuard,
-    ReservedSubmission, settle_keyed_outcome, settle_unread_keyed_outcomes,
-};
 use super::pool::{PoolJob, PoolWorker, RestartPoolWorker};
 use super::registration::{
     Registration, RegistrationSlot, StartEntry, StartRegistrations, StartedRoot, StartupRefusal,
@@ -52,7 +47,7 @@ use super::root::{LaunchOn, Outermost, ShutdownLane};
 use super::supervision::Supervised;
 use super::{AppIdentity, Custody, LaunchError, RunningApp, ShutdownRequest, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::interface::{ExternalActor, ExternalTarget};
+use crate::interface::ExternalTarget;
 use crate::local::reply::Reply;
 use crate::topology::AppSpaces;
 
@@ -178,6 +173,7 @@ impl<Actor, Key> fmt::Debug for KeyedPooled<Actor, Key> {
     }
 }
 
+type KeyedPoolOutcome<Key, Call> = KeyedOutcome<Key, usize, PoolJob<Call>, ()>;
 type KeyedPoolCommand<Key, Call> = KeyedCommand<MailAddr, Key, usize, PoolJob<Call>, ()>;
 type KeyedSelector<Key> = Box<dyn Fn(&Key) -> usize + Send + Sync + 'static>;
 type KeyedPoolOf<Actor, Key> = KeyedPool<
@@ -191,6 +187,7 @@ type KeyedPoolOf<Actor, Key> = KeyedPool<
     PoolJob<<Actor as MethodCalls>::Call>,
     (),
 >;
+type PendingAdmissions<Call> = Arc<ParkingMutex<HashMap<u64, PoolJob<Call>>>>;
 
 /// Process-deterministic in-memory role selection for a bounded keyspace.
 fn select_role<Key: Hash>(key: &Key, workers: NonZeroUsize) -> usize {
@@ -208,8 +205,43 @@ pub(crate) trait KeyedSubmit<Call: Send + 'static>: Send + Sync + 'static {
         origin: MailAddr,
         call: Call,
         refusal: Reply<LocalCallError>,
-        reply_slot: Option<Arc<KeyReplySlot>>,
     ) -> Pin<Box<dyn Future<Output = Result<(), LocalCallError>> + Send + '_>>;
+}
+
+/// Removes an uncommitted submission from `pending_admission` if mailbox send
+/// fails or the future is cancelled before admission completes.
+struct PendingSubmissionGuard<Call> {
+    pending: PendingAdmissions<Call>,
+    id: Option<u64>,
+}
+
+impl<Call> PendingSubmissionGuard<Call> {
+    fn insert(pending: PendingAdmissions<Call>, id: u64, job: PoolJob<Call>) -> Self {
+        {
+            let mut table = pending.lock();
+            table.insert(id, job);
+        }
+        Self {
+            pending,
+            id: Some(id),
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl<Call> Drop for PendingSubmissionGuard<Call> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let removed = {
+                let mut table = self.pending.lock();
+                table.remove(&id)
+            };
+            drop(removed);
+        }
+    }
 }
 
 /// Where a keyed pool's client submits calls for any key of type `Key`.
@@ -217,7 +249,11 @@ pub(crate) struct KeyedPoolRoute<Key, Call> {
     pool: EstablishedRecipient<MessageProtocol<MailAddr, KeyedPoolCommand<Key, Call>>>,
     outcomes: EstablishedRecipient<MessageProtocol<MailAddr, KeyedPoolOutcome<Key, Call>>>,
     next_submission: Arc<AtomicU64>,
-    pending_admission: PendingAdmissions<Key, Call>,
+    pending_admission: PendingAdmissions<Call>,
+    #[cfg_attr(
+        not(feature = "remote"),
+        allow(dead_code, reason = "read by remote .expose_keyed() responders")
+    )]
     allocations: ApplicationAddresses,
 }
 
@@ -235,7 +271,7 @@ impl<Key, Call> Clone for KeyedPoolRoute<Key, Call> {
 
 impl<Key, Call> KeyedPoolRoute<Key, Call>
 where
-    Key: Eq + Hash + Clone + Send + Sync + 'static,
+    Key: Send + Sync + 'static,
     Call: Send + 'static,
 {
     async fn submit(
@@ -244,7 +280,6 @@ where
         key: Key,
         call: Call,
         refusal: Reply<LocalCallError>,
-        reply_slot: Option<&KeyReplySlot>,
     ) -> Result<(), LocalCallError> {
         let id = self
             .next_submission
@@ -253,30 +288,8 @@ where
             })
             .map_err(|_exhausted| LocalCallError::Closed)?;
         let job = PoolJob::new(call, refusal);
-        let ReservedSubmission { mut guard, victim } = PendingSubmissionGuard::reserve(
-            Arc::clone(&self.pending_admission),
-            id,
-            &key,
-            job.clone(),
-            reply_slot,
-        );
-        if let Some(evicted) = victim {
-            let cap = crate::MailboxCapacity::new(1)
-                .expect("minimum unbind reply mailbox capacity is positive");
-            let mut unbind_inbox = ExternalActor::<
-                MessageProtocol<MailAddr, BindingReply<MailAddr, Key, usize>>,
-            >::establish(&self.allocations, cap)
-            .map_err(LocalCallError::Allocation)?;
-            let unbind_cmd = KeyedCommand::unbind(
-                BindingRequestId::new(id),
-                evicted.key,
-                BindingExpectation::Exact(evicted.generation),
-                unbind_inbox.recipient(),
-            );
-            if self.pool.send_from(origin, unbind_cmd).await.is_ok() {
-                let _reply = unbind_inbox.receive().await;
-            }
-        }
+        let mut guard =
+            PendingSubmissionGuard::insert(Arc::clone(&self.pending_admission), id, job.clone());
         let submission =
             KeyedCommand::submit(SubmissionId::new(id), key, job, self.outcomes.clone());
         let sent = self
@@ -299,7 +312,7 @@ struct KeyedBinding<Key, Call> {
 
 impl<Key, Call> KeyedSubmit<Call> for KeyedBinding<Key, Call>
 where
-    Key: Eq + Hash + Clone + Send + Sync + 'static,
+    Key: Clone + Send + Sync + 'static,
     Call: Send + 'static,
 {
     fn submit(
@@ -307,17 +320,10 @@ where
         origin: MailAddr,
         call: Call,
         refusal: Reply<LocalCallError>,
-        reply_slot: Option<Arc<KeyReplySlot>>,
     ) -> Pin<Box<dyn Future<Output = Result<(), LocalCallError>> + Send + '_>> {
         Box::pin(async move {
             self.route
-                .submit(
-                    origin,
-                    self.key.clone(),
-                    call,
-                    refusal,
-                    reply_slot.as_deref(),
-                )
+                .submit(origin, self.key.clone(), call, refusal)
                 .await
         })
     }
@@ -326,12 +332,12 @@ where
 /// The keyed pool's one customer: settles the call each outcome names and
 /// retires tracked admissions once observed.
 pub(crate) struct KeyedPoolOutcomes<Key, Call> {
-    pending_admission: PendingAdmissions<Key, Call>,
+    pending_admission: PendingAdmissions<Call>,
     keys: PhantomData<fn(Key)>,
 }
 
 impl<Key, Call> KeyedPoolOutcomes<Key, Call> {
-    const fn new(pending_admission: PendingAdmissions<Key, Call>) -> Self {
+    const fn new(pending_admission: PendingAdmissions<Call>) -> Self {
         Self {
             pending_admission,
             keys: PhantomData,
@@ -339,9 +345,7 @@ impl<Key, Call> KeyedPoolOutcomes<Key, Call> {
     }
 }
 
-impl<Key: Eq + Hash + Clone + Send + 'static, Call: Send + 'static> BehaviorBase
-    for KeyedPoolOutcomes<Key, Call>
-{
+impl<Key: Send + 'static, Call: Send + 'static> BehaviorBase for KeyedPoolOutcomes<Key, Call> {
     type Base = Self;
 
     fn base(&self) -> &Self {
@@ -349,9 +353,7 @@ impl<Key: Eq + Hash + Clone + Send + 'static, Call: Send + 'static> BehaviorBase
     }
 }
 
-impl<Key: Eq + Hash + Clone + Send + 'static, Call: Send + 'static> Behavior
-    for KeyedPoolOutcomes<Key, Call>
-{
+impl<Key: Send + 'static, Call: Send + 'static> Behavior for KeyedPoolOutcomes<Key, Call> {
     type Protocol = MessageProtocol<MailAddr, KeyedPoolOutcome<Key, Call>>;
     type Event = User<MailAddr, KeyedPoolOutcome<Key, Call>>;
     type Sends = InterpreterRequests<Answer>;
@@ -372,14 +374,85 @@ impl<Key: Eq + Hash + Clone + Send + 'static, Call: Send + 'static> Behavior
 /// One keyed outcome whose call the interpreter settles outside the transition.
 struct KeyedSettlement<Key, Call> {
     outcome: KeyedPoolOutcome<Key, Call>,
-    pending_admission: PendingAdmissions<Key, Call>,
+    pending_admission: PendingAdmissions<Call>,
 }
 
-impl<Key: Eq + Hash + Clone + Send + 'static, Call: Send + 'static> SyncPublish
-    for KeyedSettlement<Key, Call>
-{
+impl<Key: Send + 'static, Call: Send + 'static> SyncPublish for KeyedSettlement<Key, Call> {
     fn publish(self) {
         settle_keyed_outcome(self.outcome, &self.pending_admission);
+    }
+}
+
+fn remove_pending<Call>(
+    pending_admission: &ParkingMutex<HashMap<u64, PoolJob<Call>>>,
+    id: SubmissionId,
+) {
+    let removed = {
+        let mut table = pending_admission.lock();
+        table.remove(&id.get())
+    };
+    drop(removed);
+}
+
+/// Publish the refusal or unread release one keyed outcome names, and remove
+/// admitted/rejected submissions from `pending_admission`.
+fn settle_keyed_outcome<Key: Send + 'static, Call: Send + 'static>(
+    outcome: KeyedPoolOutcome<Key, Call>,
+    pending_admission: &ParkingMutex<HashMap<u64, PoolJob<Call>>>,
+) {
+    match outcome {
+        KeyedOutcome::Accepted { submission, .. } => {
+            remove_pending(pending_admission, submission);
+        }
+        KeyedOutcome::Completed { .. } => {}
+        KeyedOutcome::Rejected {
+            submission,
+            payload,
+            reason,
+            ..
+        } => {
+            remove_pending(pending_admission, submission);
+            payload.refuse(LocalCallError::KeyedRefused(reason));
+        }
+        KeyedOutcome::ReturnedQueued {
+            payload, reason, ..
+        } => {
+            payload.refuse(LocalCallError::KeyedReturned(reason));
+        }
+        KeyedOutcome::ReturnedAssigned { payload, .. } => {
+            payload.settle_returned_assignment();
+        }
+    }
+}
+
+/// Settle every unread keyed outcome and every still-unadmitted submission
+/// once the outcomes actor retires after `KeyedPool`.
+fn settle_unread_keyed_outcomes<Key: Send + 'static, Call: Send + 'static>(
+    pending_admission: &ParkingMutex<HashMap<u64, PoolJob<Call>>>,
+    unread: &mut Vec<User<MailAddr, KeyedPoolOutcome<Key, Call>>>,
+) {
+    let mut first_panic = None;
+    for outcome in unread.drain(..) {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+            settle_keyed_outcome(outcome.message, pending_admission);
+        })) && first_panic.is_none()
+        {
+            first_panic = Some(panic);
+        }
+    }
+    let remaining = {
+        let mut table = pending_admission.lock();
+        mem::take(&mut *table)
+    };
+    for (_id, job) in remaining {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job.settle_returned_assignment()))
+            && first_panic.is_none()
+        {
+            first_panic = Some(panic);
+        }
+    }
+    if let Some(panic) = first_panic {
+        resume_unwind(panic);
     }
 }
 
@@ -518,6 +591,7 @@ where
         let Ok(bindings) = BindingCapacity::new(raw_bindings.get()) else {
             unreachable!("NonZeroUsize guarantees a positive binding capacity")
         };
+        let bindings = bindings.with_retention(retention);
         let backlog = backlog.unwrap_or_else(|| custody.host().mailbox_capacity.get());
         let recovery = match recovery {
             Some(limit) => PoolRecovery::permanent(
@@ -532,9 +606,8 @@ where
                 failure: PoolFailureReaction::RetireRole,
             },
         };
-        let pending_admission: PendingAdmissions<Key, Actor::Call> = Arc::new(ParkingMutex::new(
-            KeyedAdmissionState::new(raw_bindings, retention),
-        ));
+        let pending_admission: PendingAdmissions<Actor::Call> =
+            Arc::new(ParkingMutex::new(HashMap::new()));
         let outcomes_pending = Arc::clone(&pending_admission);
         let settle_pending = Arc::clone(&pending_admission);
         // The customer starts first so it retires strictly after the keyed pool

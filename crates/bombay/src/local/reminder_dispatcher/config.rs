@@ -305,7 +305,7 @@ impl<StoreError, DeliveryError> ReminderCycleReport<StoreError, DeliveryError> {
 /// Cycle-level failure preventing any batch inspection for the scope.
 #[derive(Debug, thiserror::Error)]
 pub enum ReminderDispatcherError<StoreError> {
-    /// Reading actionable reminders from [`super::ReminderPort`] failed.
+    /// Reading actionable reminders from [`crate::ports::reminder::ReminderPort`] failed.
     #[error("reminder store read failed")]
     StoreRead(#[source] StoreError),
 }

@@ -9,7 +9,7 @@
 
 use core::hash::Hash;
 use core::num::NonZeroU32;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -21,7 +21,7 @@ use behavior::{InjectEvent, ItemSettlement};
 use bytes::{BufMut, Bytes, BytesMut};
 use communication::ControlSender;
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite};
@@ -47,6 +47,21 @@ struct ChildControlHandle {
     credit: Arc<AtomicU32>,
     credit_notify: Arc<Notify>,
     terminate_tx: watch::Sender<Option<TerminationSignal>>,
+    finished: Arc<AtomicBool>,
+}
+
+impl ChildControlHandle {
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+}
+
+struct ChildFinishGuard(Arc<AtomicBool>);
+
+impl Drop for ChildFinishGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// Actor-local OS child process group custodian (`B7`).
@@ -124,6 +139,7 @@ where
     where
         Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,
     {
+        self.children.retain(|_, handle| !handle.is_finished());
         match command {
             ProcessPortCommand::Spawn {
                 id,
@@ -226,6 +242,7 @@ where
         let credit = Arc::new(AtomicU32::new(initial_read_credit.get()));
         let credit_notify = Arc::new(Notify::new());
         let (terminate_tx, terminate_rx) = watch::channel(None);
+        let finished = Arc::new(AtomicBool::new(false));
         let retire_rx = self.retire_tx.subscribe();
         self.children.insert(
             id.clone(),
@@ -234,10 +251,12 @@ where
                 credit: Arc::clone(&credit),
                 credit_notify: Arc::clone(&credit_notify),
                 terminate_tx,
+                finished: Arc::clone(&finished),
             },
         );
         let control = control.clone();
         tasks.spawn(async move {
+            let _finish_guard = ChildFinishGuard(finished);
             run_child_custodian::<Id, Event, Path>(ChildCustodianInputs {
                 id,
                 spec,
@@ -618,7 +637,7 @@ where
     let mut stdout = child
         .stdout
         .take()
-        .map(|reader| FramedRead::new(reader, ProcessFrameCodec::new(framing)));
+        .map(|reader| FramedRead::new(BufReader::new(reader), ProcessFrameCodec::new(framing)));
     let mut stderr = child.stderr.take();
     let mut stderr_buf = vec![0u8; STDERR_CHUNK_BYTES];
     let mut stdout_eof = stdout.is_none();
@@ -678,8 +697,19 @@ async fn apply_stdin_control(
 async fn read_credited_stdout(
     credit: &AtomicU32,
     credit_notify: &Notify,
-    stdout: &mut Option<FramedRead<ChildStdout, ProcessFrameCodec>>,
+    stdout: &mut Option<FramedRead<BufReader<ChildStdout>, ProcessFrameCodec>>,
 ) -> StdoutReadOutcome {
+    let Some(reader) = stdout.as_mut() else {
+        return StdoutReadOutcome::Eof;
+    };
+    // Detect clean pipe EOF even when `credit == 0` so an exited child reaps
+    // and delivers `Exited` immediately without requiring spare read credit (`M4`).
+    if reader.read_buffer().is_empty() {
+        match reader.get_mut().fill_buf().await {
+            Ok([]) | Err(_) => return StdoutReadOutcome::Eof,
+            Ok(_buffered) => {}
+        }
+    }
     acquire_credit(credit, credit_notify).await;
     let Some(reader) = stdout.as_mut() else {
         return StdoutReadOutcome::Eof;
@@ -698,7 +728,7 @@ fn apply_stdout_outcome<Id, Event, Path>(
     control: &ControlSender<Event>,
     outcome: StdoutReadOutcome,
     stdout_eof: &mut bool,
-    stdout: &mut Option<FramedRead<ChildStdout, ProcessFrameCodec>>,
+    stdout: &mut Option<FramedRead<BufReader<ChildStdout>, ProcessFrameCodec>>,
 ) where
     Id: Clone + Send + 'static,
     Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,

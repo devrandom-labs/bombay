@@ -19,10 +19,8 @@ use crate::http::{
     BoundLocalIpcAddr, LocalIpcEndpoint, LocalIpcServer, Router, bind_listener,
     serve_until_shutdown,
 };
-#[cfg(feature = "remote")]
-use crate::remote_adapter::{MeshIdentity, NetworkLayout};
 
-/// Why [`App::serve`], [`App::serve_local_ipc`], or [`App::serve_client_ingress`] ended with an error.
+/// Why [`App::serve`], [`App::serve_local_ipc`], or `App::serve_client_ingress` ended with an error.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
     /// The address or local IPC socket could not be bound; no actor was started.
@@ -35,8 +33,8 @@ pub enum ServeError {
     #[cfg(feature = "remote")]
     #[error("`App::serve_client_ingress` requires `NetworkLayout::Client`, observed `{observed}`")]
     RequiresClientLayout {
-        /// The mesh network layout kind configured on the identity (`"peer"` or `"router"`).
-        observed: &'static str,
+        /// The mesh network layout role configured on the identity (`Peer` or `Router`).
+        observed: crate::remote::NetworkLayoutKind,
         /// The result of shutting the application down cleanly after refusing startup.
         shutdown: Result<(), ShutdownError>,
     },
@@ -71,29 +69,32 @@ impl LocalHttp for () {}
 
 /// Compile-time proof that an [`App`]'s registration list contains zero
 /// `.expose()`d or `.expose_keyed()` remote mesh actors (`B13`).
-///
-/// Attempting to combine `.expose()` / `.expose_keyed()` with
-/// [`App::serve_client_ingress`] fails to compile:
-///
-/// ```compile_fail,E0277
-/// # #[cfg(all(feature = "axum", feature = "remote"))]
-/// # fn reject_exposed_with_client_ingress<Id: bombay::remote::MeshIdentity>(id: Id) {
-/// use bombay::prelude::*;
-///
-/// #[derive(Default)]
-/// struct ExposedRpc;
-///
-/// #[bombay::actor(remote)]
-/// impl ExposedRpc {
-///     pub fn ping(&self) -> u64 { 1 }
-/// }
-///
-/// let _fut = App::new()
-///     .identity(id)
-///     .actor(ExposedRpc.expose())
-///     .serve_client_ingress(([127, 0, 0, 1], 0).into(), |_app| bombay::http::Router::new());
-/// # }
-/// ```
+#[cfg_attr(
+    feature = "remote",
+    doc = r"
+Attempting to combine `.expose()` / `.expose_keyed()` with
+[`App::serve_client_ingress`] fails to compile:
+
+```compile_fail,E0277
+# fn reject_exposed_with_client_ingress<Id: bombay::remote::MeshIdentity>(id: Id) {
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct ExposedRpc;
+
+#[bombay::actor(remote)]
+impl ExposedRpc {
+    pub fn ping(&self) -> u64 { 1 }
+}
+
+let _fut = App::new()
+    .identity(id)
+    .actor(ExposedRpc.expose())
+    .serve_client_ingress(([127, 0, 0, 1], 0).into(), |_app| bombay::http::Router::new());
+# }
+```
+"
+)]
 #[diagnostic::on_unimplemented(
     message = "`App::serve_client_ingress` forbids `.expose()`d or `.expose_keyed()` remote actors",
     label = "this `App` exposes at least one remote mesh actor",
@@ -249,17 +250,15 @@ where
         Actors: NoExposedActors,
         Identity: Meshed,
     {
-        let listener = bind_listener(address).await.map_err(ServeError::Bind)?;
-        let app = self.start().await?;
-        let layout_kind = app.mesh_network_layout_kind();
-        if layout_kind != "client" {
-            drop(listener);
-            let shutdown = app.shutdown().await;
+        let layout_kind = self.identity.configured_layout_kind();
+        if layout_kind != crate::remote::NetworkLayoutKind::Client {
             return Err(ServeError::RequiresClientLayout {
                 observed: layout_kind,
-                shutdown,
+                shutdown: Ok(()),
             });
         }
+        let listener = bind_listener(address).await.map_err(ServeError::Bind)?;
+        let app = self.start().await?;
         let router = match catch_unwind(AssertUnwindSafe(|| router(&app))) {
             Ok(router) => router,
             Err(panic) => {
@@ -272,23 +271,6 @@ where
         match served {
             Ok(()) => Ok(shutdown?),
             Err(error) => Err(ServeError::Serve { error, shutdown }),
-        }
-    }
-}
-
-#[cfg(feature = "remote")]
-#[allow(
-    private_bounds,
-    reason = "the runtime alone inspects the running mesh's network layout"
-)]
-impl<Actors: super::registration::StartRegistrations, Store, Identity: Meshed>
-    RunningApp<Actors, Store, Identity>
-{
-    pub(super) fn mesh_network_layout_kind(&self) -> &'static str {
-        match Identity::mesh(&self.mesh).identity().network().layout {
-            NetworkLayout::Client { .. } => "client",
-            NetworkLayout::Peer { .. } => "peer",
-            NetworkLayout::Router { .. } => "router",
         }
     }
 }

@@ -2,8 +2,8 @@
   "schema": 3,
   "owner": {
     "package": "bombay-behavior-actors",
-    "version": "0.34.0",
-    "revision": "51b3042fc858685a84deda7650548526c9cb4ce6"
+    "version": "0.35.0",
+    "revision": "b224f1a0c4127ba8dbc1cbdabeaaf16b519ae254"
   },
   "engine_contract": "universal Behavior execution only",
   "inventory_contract": "The owner identifies the published Actors package selected by the workspace lockfile. Finite holding and explicit unbounded holding have distinct refusal capabilities. Event/effect families name typed contracts, not Engine policy or runtime correctness certification.",

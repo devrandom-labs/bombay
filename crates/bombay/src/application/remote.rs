@@ -32,7 +32,7 @@ use crate::ports::identity::{
 };
 use crate::remote_adapter::{
     CallOutput, DuplicateResponderPolicy, ExpectedEpoch, Exposure, FanOutCaller, FanOutReadOptions,
-    ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError, MeshIdentity,
+    ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError, MeshControl, MeshIdentity,
     MeshStartupError, MilestoneMode, OperationMutability, OperationPolicy, PlacedSessionEnd,
     ReadConsolidation, RemoteCaller, RemoteRefusal, Responder, actor_key,
 };
@@ -282,6 +282,10 @@ pub trait Meshed: AppIdentity {
     /// The configured mesh identity.
     type Id: MeshIdentity;
 
+    /// Inspect the configured mesh [`NetworkLayoutKind`](crate::remote::NetworkLayoutKind) before startup.
+    #[doc(hidden)]
+    fn configured_layout_kind(&self) -> crate::remote::NetworkLayoutKind;
+
     /// The running mesh.
     #[allow(
         private_interfaces,
@@ -292,6 +296,10 @@ pub trait Meshed: AppIdentity {
 
 impl<Id: MeshIdentity> Meshed for ConfiguredIdentity<Id> {
     type Id = Id;
+
+    fn configured_layout_kind(&self) -> crate::remote::NetworkLayoutKind {
+        self.identity.network().layout.kind()
+    }
 
     #[allow(
         private_interfaces,
@@ -882,6 +890,16 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         Identity: Meshed,
     {
         Identity::mesh(&self.mesh).runtime()
+    }
+
+    /// Obtain a cloneable runtime [`MeshControl`] handle for roaming LAN fail-back,
+    /// dynamic connect-endpoint updates, and immediate principal revocation eviction (`B11`).
+    #[must_use]
+    pub fn mesh_control(&self) -> MeshControl<<Identity as Meshed>::Id>
+    where
+        Identity: Meshed,
+    {
+        MeshControl::new(Arc::clone(Identity::mesh(&self.mesh)))
     }
 
     /// The typed reference of actor `A` exposed on the peer node `peer`.

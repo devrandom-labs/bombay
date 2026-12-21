@@ -1,6 +1,6 @@
 use crate::address::MailAddr;
 use crate::local::ingress::{
-    Admission, AdmissionClosure, EndpointMailbox, FenceFailure, LocalIngress,
+    Admission, AdmissionClosure, EndpointMailbox, FenceFailure, LocalIngress, ResidentActivity,
 };
 use crate::local::reply::{CallError, Reply, correlate};
 use crate::observe::{Observation, affine_pair};
@@ -16,7 +16,7 @@ use communication::{ControlClosed, ControlSender, MailboxRef, TrySendError, User
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 /// The exact live actor references indexed by a protocol's address.
 #[doc(hidden)]
@@ -242,6 +242,16 @@ impl<P: Protocol> ActorRef<P> {
         self.address
     }
 
+    pub(crate) fn with_entity_activity(
+        mut self,
+        resident_activity: Option<Arc<ResidentActivity>>,
+    ) -> Self {
+        if let EndpointMailbox::Entity { activity, .. } = &mut self.endpoint {
+            *activity = resident_activity;
+        }
+        self
+    }
+
     /// Admit one user message from an explicitly supplied typed origin through
     /// the behavior's complete event sum.
     ///
@@ -259,10 +269,17 @@ impl<P: Protocol> ActorRef<P> {
                 .send(User::new(from, message))
                 .await
                 .map_err(SendError::from_standard_rejection),
-            EndpointMailbox::Entity { mailbox, .. } => mailbox
-                .send(LocalIngress::Message(User::new(from, message)))
-                .await
-                .map_err(SendError::from_entity_rejection),
+            EndpointMailbox::Entity {
+                mailbox, activity, ..
+            } => {
+                if let Some(tracker) = activity {
+                    tracker.touch();
+                }
+                mailbox
+                    .send(LocalIngress::Message(User::new(from, message)))
+                    .await
+                    .map_err(SendError::from_entity_rejection)
+            }
         }
     }
 
@@ -309,20 +326,27 @@ impl<P: Protocol> ActorRef<P> {
                     TrySendError::Full(user) => TrySendError::Full(user.message),
                     TrySendError::Closed(user) => TrySendError::Closed(user.message),
                 }),
-            EndpointMailbox::Entity { mailbox, .. } => mailbox
-                .try_send(LocalIngress::Message(User::new(from, message)))
-                .map_err(|rejected| match rejected {
-                    TrySendError::Full(LocalIngress::Message(user)) => {
-                        TrySendError::Full(user.message)
-                    }
-                    TrySendError::Closed(LocalIngress::Message(user)) => {
-                        TrySendError::Closed(user.message)
-                    }
-                    TrySendError::Full(LocalIngress::Fence(_))
-                    | TrySendError::Closed(LocalIngress::Fence(_)) => {
-                        unreachable!("ordinary ActorRef delivery creates only message ingress")
-                    }
-                }),
+            EndpointMailbox::Entity {
+                mailbox, activity, ..
+            } => {
+                if let Some(tracker) = activity {
+                    tracker.touch();
+                }
+                mailbox
+                    .try_send(LocalIngress::Message(User::new(from, message)))
+                    .map_err(|rejected| match rejected {
+                        TrySendError::Full(LocalIngress::Message(user)) => {
+                            TrySendError::Full(user.message)
+                        }
+                        TrySendError::Closed(LocalIngress::Message(user)) => {
+                            TrySendError::Closed(user.message)
+                        }
+                        TrySendError::Full(LocalIngress::Fence(_))
+                        | TrySendError::Closed(LocalIngress::Fence(_)) => {
+                            unreachable!("ordinary ActorRef delivery creates only message ingress")
+                        }
+                    })
+            }
         }
     }
 
@@ -480,6 +504,7 @@ mod delivery_rejection {
             EndpointMailbox::Entity {
                 mailbox,
                 admission: Arc::downgrade(&admission),
+                activity: None,
             },
             termination,
         );

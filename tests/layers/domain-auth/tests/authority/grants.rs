@@ -484,6 +484,7 @@ fn exact_depth_requires_a_broker_while_up_to_depth_admits_a_direct_grant() {
         Err(GrantRefusal::WrongDepth)
     );
     root.depth = DelegationDepth::UpTo(TWO);
+    assert_eq!(chain.grants().len(), 1);
     assert_eq!(
         chain.authorize(
             &request,

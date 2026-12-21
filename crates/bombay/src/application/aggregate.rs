@@ -124,7 +124,7 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
     }
 
     /// Persist aggregate state snapshots every `cadence` events using the store
-    /// backend's native [`SnapshotStore`] (`B14`).
+    /// backend's native [`SnapshotStore`](mnesis_store::SnapshotStore) (`B14`).
     #[must_use]
     pub fn snapshot_every(
         self,
@@ -144,7 +144,7 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
     }
 
     /// Persist aggregate state snapshots every `cadence` events into an explicit
-    /// [`SnapshotStore<A::State, Version>`] such as `InMemorySnapshotStore` (`B14`).
+    /// [`SnapshotStore`](mnesis_store::SnapshotStore) such as `InMemorySnapshotStore` (`B14`).
     #[must_use]
     pub fn snapshot_every_with<SS>(
         self,

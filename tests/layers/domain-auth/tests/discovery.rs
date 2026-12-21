@@ -2203,3 +2203,95 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn route_cache_evict_principal_purges_matching_slot_and_lru_order() {
+    let mut cache = RouteCache::new(
+        dep("dep-main"),
+        tenant("tenant-main"),
+        RouteCacheConfig {
+            max_nodes: nzu(2),
+            ..RouteCacheConfig::standard()
+        },
+    );
+    let node_a = aid(NODE_A);
+    let node_b = aid(NODE_B);
+    let node_c = aid(NODE_C);
+    let node_d = aid(NODE_D);
+    let unknown = PrincipalAid::from(aid(NODE_E));
+
+    let adv_a = direct_adv(
+        NODE_A,
+        "rt-a",
+        DiscoveryEpoch::Volatile,
+        0,
+        ForwardingSupport::Disabled,
+        100,
+        100,
+    );
+    let adv_b = direct_adv(
+        NODE_B,
+        "rt-b",
+        DiscoveryEpoch::Volatile,
+        0,
+        ForwardingSupport::Disabled,
+        100,
+        100,
+    );
+    let adv_c = direct_adv(
+        NODE_C,
+        "rt-c",
+        DiscoveryEpoch::Volatile,
+        0,
+        ForwardingSupport::Disabled,
+        100,
+        100,
+    );
+    let adv_d = direct_adv(
+        NODE_D,
+        "rt-d",
+        DiscoveryEpoch::Volatile,
+        0,
+        ForwardingSupport::Disabled,
+        100,
+        100,
+    );
+
+    assert_eq!(
+        cache
+            .apply_advertisement(adv_a, AuthorityTime(100), time(1, 1))
+            .outcome,
+        RouteUpdateOutcome::Accepted
+    );
+    assert_eq!(
+        cache
+            .apply_advertisement(adv_b, AuthorityTime(100), time(2, 1))
+            .outcome,
+        RouteUpdateOutcome::Accepted
+    );
+    assert_eq!(cache.evict_principal(&unknown), None);
+    assert!(cache.contains_node(&node_a));
+    assert!(cache.contains_node(&node_b));
+
+    // Evict `node_b` specifically (`node_a` stays in slot + LRU front).
+    assert_eq!(
+        cache.evict_principal(&PrincipalAid::from(node_b.clone())),
+        Some(node_b.clone())
+    );
+    assert!(cache.contains_node(&node_a));
+    assert!(!cache.contains_node(&node_b));
+    assert_eq!(cache.len(), 1);
+
+    // Fill back to capacity (`{A, C}`), then insert `D` so LRU front (`node_a`, NOT dangling `node_b`) evicts!
+    let add_c = cache.apply_advertisement(adv_c, AuthorityTime(100), time(3, 1));
+    assert_eq!(add_c.outcome, RouteUpdateOutcome::Accepted);
+    assert_eq!(add_c.evicted, None);
+
+    let add_d = cache.apply_advertisement(adv_d, AuthorityTime(100), time(4, 1));
+    assert_eq!(add_d.outcome, RouteUpdateOutcome::Accepted);
+    assert_eq!(add_d.evicted, Some(node_a.clone()));
+    assert!(!cache.contains_node(&node_a));
+    assert!(cache.contains_node(&node_c));
+    assert!(cache.contains_node(&node_d));
+    assert_eq!(cache.len(), 2);
+}

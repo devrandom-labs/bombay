@@ -2,6 +2,7 @@
 
 use core::fmt::Write as _;
 use core::future::{Future, ready};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -96,6 +97,8 @@ pub struct SimulatedMeshIdentity {
     actor_hosting: BTreeMap<Box<str>, ActorHostingState>,
     responder_grants: BTreeMap<ResponderGrantKey, SimulatedResponderGrant>,
     topic_authority: Option<SimulatedTopicAuthority>,
+    grant_issuer: Option<PrincipalAid>,
+    authority_revision: Arc<AtomicU64>,
 }
 
 /// Why a simulated proof was not issued or did not verify.
@@ -150,7 +153,23 @@ impl SimulatedMeshIdentity {
             actor_hosting: BTreeMap::new(),
             responder_grants: BTreeMap::new(),
             topic_authority: None,
+            grant_issuer: None,
+            authority_revision: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Override the outbound `grant_issuer` attached to requests from this simulated node (`B11`).
+    #[must_use]
+    pub fn with_grant_issuer(mut self, grant_issuer: PrincipalAid) -> Self {
+        self.grant_issuer = Some(grant_issuer);
+        self
+    }
+
+    /// Share an [`AtomicU64`] controlling outbound request `authority_revision` (`B11`).
+    #[must_use]
+    pub fn with_authority_revision(mut self, revision: Arc<AtomicU64>) -> Self {
+        self.authority_revision = revision;
+        self
     }
 
     /// Deny every verified inbound call of `method` with an authenticated denial.
@@ -699,16 +718,16 @@ fn update_epoch(hasher: &mut Sha256, epoch: DiscoveryEpoch) {
     }
 }
 
-/// The one-link delegation from the target's controller to the caller; a
-/// node calling its own actor is delegated by a simulated root.
+/// The one-link delegation from `binding.grant_issuer` to the caller; a
+/// self-issued caller (`grant_issuer == caller.principal`) is rooted in
+/// `SIMULATED_ROOT` so `DelegationChain` stays acyclic.
 fn delegation(binding: &RequestBinding) -> Result<DelegationChain, SimulatedProofError> {
-    let controller = &binding.scope.actor.controller;
-    let issuer = if *controller == binding.caller.principal {
+    let issuer = if binding.grant_issuer == binding.caller.principal {
         SIMULATED_ROOT
             .parse::<PrincipalAid>()
             .map_err(SimulatedProofError::Root)?
     } else {
-        controller.clone()
+        binding.grant_issuer.clone()
     };
     let grant = DelegationGrant {
         id: SIMULATED_GRANT
@@ -753,6 +772,16 @@ impl MeshIdentity for SimulatedMeshIdentity {
 
     fn assurance(&self) -> IdentityAssurance {
         IdentityAssurance::SimulatedTestOnly
+    }
+
+    fn grant_issuer(&self, _target: &NodeAid) -> PrincipalAid {
+        self.grant_issuer
+            .clone()
+            .unwrap_or_else(|| self.principal())
+    }
+
+    fn authority_revision(&self, _target: &NodeAid) -> u64 {
+        self.authority_revision.load(Ordering::Acquire)
     }
 
     fn wire_limits(&self) -> MeshWireLimits {

@@ -18,7 +18,6 @@ use behavior_actors::pool::queue::{AdmissionRejection, QueuedReturnReason};
 use behavior_actors::pool::router::{KeyedAdmissionRejection, KeyedQueuedReturnReason};
 use behavior_actors::{FinalizeOnShutdown, StopOnShutdown};
 
-use super::keyed_admission::KeyReplySlot;
 use super::keyed_pool::{KeyedPooled, KeyedSubmit};
 use super::pool::{PoolRoute, Pooled};
 use super::root::RootBehavior;
@@ -344,7 +343,7 @@ where
             }
             Target::Keyed(keyed) => {
                 let (refusal, _unobserved) = correlate();
-                keyed.submit(origin, message, refusal, None).await
+                keyed.submit(origin, message, refusal).await
             }
         }
     }
@@ -384,7 +383,7 @@ where
             }
             Target::Keyed(keyed) => {
                 let (refusal, refused) = correlate();
-                keyed.submit(origin, build(reply), refusal, None).await?;
+                keyed.submit(origin, build(reply), refusal).await?;
                 await_pooled(refused, awaited, || ()).await
             }
         }
@@ -409,22 +408,7 @@ where
         Value: Send,
         Build: FnOnce(CallReply<Value>) -> MessageOf<A> + Send,
     {
-        match &self.target {
-            Target::Keyed(keyed) => {
-                let origin = self.origin()?;
-                let (reply, awaited) = correlate();
-                let (refusal, refused) = correlate();
-                let slot = KeyReplySlot::new();
-                let call_reply = CallReply::with_keyed_slot(reply, Arc::clone(&slot));
-                keyed
-                    .submit(origin, build(call_reply), refusal, Some(slot))
-                    .await?;
-                await_pooled(refused, awaited, || ()).await?
-            }
-            Target::Actor(_) | Target::Pool(_) => {
-                self.call(|reply| build(CallReply::from(reply))).await?
-            }
-        }
+        self.call(|reply| build(CallReply::from(reply))).await?
     }
 
     /// Stage non-blocking delivery of `message` into this actor's mailbox
@@ -453,7 +437,7 @@ where
                 drop(reply);
                 return;
             };
-            let mut call_reply = reply.into_call_reply();
+            let call_reply = reply.into_call_reply();
             match &client.target {
                 Target::Actor(actor) => {
                     drop(actor.send_from(origin, build(call_reply)).await);
@@ -464,13 +448,7 @@ where
                 }
                 Target::Keyed(keyed) => {
                     let (refusal, _unobserved) = correlate();
-                    let slot = KeyReplySlot::new();
-                    call_reply.attach_keyed_slot(Arc::clone(&slot));
-                    drop(
-                        keyed
-                            .submit(origin, build(call_reply), refusal, Some(slot))
-                            .await,
-                    );
+                    drop(keyed.submit(origin, build(call_reply), refusal).await);
                 }
             }
         })
@@ -593,31 +571,13 @@ pub enum LocalCallError {
 /// [`LocalCallError::Unread`]. Generated actor calls carry this token.
 pub struct CallReply<Value> {
     reply: Option<Reply<Result<Value, LocalCallError>>>,
-    keyed_slots: Vec<Arc<KeyReplySlot>>,
 }
 
 impl<Value> CallReply<Value> {
     /// Detached one-way token used by fire-and-forget [`ActorRef::cast`] sends (`B2`).
     #[must_use]
     pub const fn detached() -> Self {
-        Self {
-            reply: None,
-            keyed_slots: Vec::new(),
-        }
-    }
-
-    pub(crate) fn with_keyed_slot(
-        reply: Reply<Result<Value, LocalCallError>>,
-        slot: Arc<KeyReplySlot>,
-    ) -> Self {
-        Self {
-            reply: Some(reply),
-            keyed_slots: vec![slot],
-        }
-    }
-
-    pub(crate) fn attach_keyed_slot(&mut self, slot: Arc<KeyReplySlot>) {
-        self.keyed_slots.push(slot);
+        Self { reply: None }
     }
 }
 
@@ -754,10 +714,7 @@ impl<Value> CallReply<Value> {
 
 impl<Value> From<Reply<Result<Value, LocalCallError>>> for CallReply<Value> {
     fn from(reply: Reply<Result<Value, LocalCallError>>) -> Self {
-        Self {
-            reply: Some(reply),
-            keyed_slots: Vec::new(),
-        }
+        Self { reply: Some(reply) }
     }
 }
 
@@ -811,15 +768,9 @@ impl<Item: SyncPublish> Publish for SyncPublished<Item> {
     }
 }
 
-struct AsyncPublished<Fut> {
-    future: Pin<Box<Fut>>,
-}
-
-impl<Fut> Unpin for AsyncPublished<Fut> {}
-
-impl<Fut: Future<Output = ()> + Send> Publish for AsyncPublished<Fut> {
-    fn poll_publish(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        self.future.as_mut().poll(context)
+impl<Fut: Future<Output = ()> + Send> Publish for Fut {
+    fn poll_publish(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        self.poll(context)
     }
 }
 
@@ -860,9 +811,7 @@ impl Answer {
         Fut: Future<Output = ()> + Send + 'static,
     {
         Self {
-            staged: AnswerKind::Single(Box::pin(AsyncPublished {
-                future: Box::pin(effect),
-            })),
+            staged: AnswerKind::Single(Box::pin(effect)),
         }
     }
 

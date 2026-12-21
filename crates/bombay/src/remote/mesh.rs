@@ -11,9 +11,12 @@
 //! cannot overwrite or withdraw another node's routes, and discovery never
 //! substitutes for target admission or hosting authority.
 
+mod control;
 mod errors;
 mod identity;
 
+pub(crate) use control::check_request_authority_revision;
+pub use control::{EndpointSelectionReport, EvictionReport, MeshControl, MeshControlError};
 pub use errors::{
     MeshCloseError, MeshStartupError, RemoteCallError, RemoteRefusal, RemoteUncertainty,
 };
@@ -26,7 +29,7 @@ pub(crate) use identity::{EncodedOutput, Responder};
 use core::fmt;
 use core::num::NonZeroUsize;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
@@ -147,8 +150,8 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     discovery_update: AsyncMutex<()>,
     // Active and retiring dynamic inbound outbox exposures owned by this live mesh.
     outbox_exposures: Mutex<OutboxExposures>,
-    // Unfiltered exposed protocols and forwarding declared at startup, re-filtered on republish.
-    declared_discovery: Mutex<Option<DeclaredDiscovery>>,
+    // Unfiltered exposed protocols and forwarding declared once at startup, re-filtered on republish.
+    declared_discovery: OnceLock<DeclaredDiscovery>,
 }
 
 /// A declared route and the bounded queue of the queries it retains.
@@ -341,7 +344,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             discovery: Mutex::new(DiscoveryPublication::Unpublished),
             discovery_update: AsyncMutex::new(()),
             outbox_exposures: Mutex::new(OutboxExposures::open()),
-            declared_discovery: Mutex::new(None),
+            declared_discovery: OnceLock::new(),
             identity,
             mode,
             session,
@@ -435,7 +438,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.replay
     }
 
-    pub(super) const fn declared_discovery_ref(&self) -> &Mutex<Option<DeclaredDiscovery>> {
+    pub(super) const fn declared_discovery_ref(&self) -> &OnceLock<DeclaredDiscovery> {
         &self.declared_discovery
     }
 
@@ -641,12 +644,20 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .await?;
         let hosting_epoch = authorize_hosting(&binding, directive.expected_epoch())
             .map_err(InboundRefusal::HostingEpoch)?;
-        let fresh = self
-            .replay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .inspect(&binding.caller, binding.sequence);
+        let (fresh, revision_ok) = {
+            let replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                replay.inspect(&binding.caller, binding.sequence),
+                check_request_authority_revision(&replay, &binding, &claims),
+            )
+        };
         fresh.map_err(InboundRefusal::Replay)?;
+        if revision_ok.is_err() {
+            return Ok(Admission::Denied {
+                binding,
+                denial: AuthorizationDenial::Forbidden,
+            });
+        }
         // A denied caller claims no replay session, so no unauthorized peer
         // can exhaust the window; its replayed request is only denied again.
         if let Err(denial) = self.identity.authorize_inbound(&claims, &binding) {
@@ -657,11 +668,21 @@ impl<Id: MeshIdentity> Mesh<Id> {
         }
         // Reserving re-checks under the lock: of two identical concurrent
         // requests, exactly one is admitted.
-        let reserved = self
-            .replay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .reserve(&binding.caller, binding.sequence);
+        let reserved = {
+            let mut replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+            if check_request_authority_revision(&replay, &binding, &claims).is_err() {
+                return Ok(Admission::Denied {
+                    binding,
+                    denial: AuthorizationDenial::Forbidden,
+                });
+            }
+            let caller_revision = if binding.caller.principal == binding.grant_issuer {
+                binding.authority_revision
+            } else {
+                0
+            };
+            replay.reserve_at_revision(&binding.caller, binding.sequence, caller_revision)
+        };
         reserved.map_err(InboundRefusal::Replay)?;
         Ok(Admission::Call {
             call: InboundCall {

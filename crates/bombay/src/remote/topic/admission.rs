@@ -11,8 +11,8 @@ use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::{Arc, PoisonError};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::time::timeout_at;
 use zenoh::qos::CongestionControl;
@@ -42,8 +42,35 @@ const TOPIC_ADMISSION_PREFIX: &str = "bombay/v1";
 pub struct TopicReplayedFrame {
     /// Monotonic publication sequence number emitted by the publisher.
     pub sequence: u64,
-    /// Decoded JSON payload captured when the publisher emitted `sequence`.
-    pub payload: Value,
+    /// Serialized JSON payload captured when the publisher emitted `sequence`.
+    ///
+    /// Stored as flat pre-validated JSON text so payload nesting depth does not
+    /// compound with reply envelope framing.
+    pub payload_json: Box<str>,
+}
+
+impl TopicReplayedFrame {
+    /// Decode the replayed publication payload into its typed Rust domain value.
+    ///
+    /// # Errors
+    /// Returns [`serde_json::Error`] if `payload_json` does not match `T`.
+    pub fn decode<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        serde_json::from_str(&self.payload_json)
+    }
+}
+
+/// Whether a topic replay response returned every buffered frame after the
+/// caller's watermark or a wire-bounded page (`B6`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TopicReplayCompleteness {
+    /// Every buffered frame strictly after `after_sequence` is included in `replayed`.
+    Complete,
+    /// Additional buffered frames remain; issue another query with
+    /// `after_sequence = Some(resume_after_sequence)` to fetch the next page.
+    Page {
+        /// Highest sequence number included in `replayed` (or the skipped oversized watermark).
+        resume_after_sequence: u64,
+    },
 }
 
 /// Verified response from a publisher/router topic admission & replay query (`B6`).
@@ -53,6 +80,8 @@ pub struct TopicSubscriptionAdmission {
     pub topic: String,
     /// Buffered replay frames strictly after the requested sequence watermark.
     pub replayed: Vec<TopicReplayedFrame>,
+    /// Whether `replayed` exhausts the publisher's current buffer or requires pagination.
+    pub completeness: TopicReplayCompleteness,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,25 +161,22 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     if arguments.topic != topic.as_str() {
         return;
     }
-    let replayed: Vec<TopicReplayedFrame> = replay_buffer
+    let candidates: Vec<&TopicReplayedFrame> = replay_buffer
         .iter()
         .filter(|frame| {
             arguments
                 .after_sequence
                 .is_none_or(|after| frame.sequence > after)
         })
-        .cloned()
         .collect();
-    let reply = TopicSubscriptionAdmission {
-        topic: topic.as_str().to_owned(),
-        replayed,
-    };
-    let Ok(reply_bytes) = envelope::encode_reply(&binding, &reply) else {
+    let Some(reply_bytes) = fit_paginated_admission_reply(
+        topic.as_str(),
+        &binding,
+        &candidates,
+        limits.input_bytes.get(),
+    ) else {
         return;
     };
-    if reply_bytes.len() > limits.input_bytes.get() {
-        return;
-    }
     let Ok(sealed) = mesh.seal(reply_bytes, ProofSubject::Reply(&binding)).await else {
         return;
     };
@@ -163,6 +189,62 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
             .attachment(sealed.proof.into_vec())
             .await,
     );
+}
+
+fn fit_paginated_admission_reply(
+    topic_name: &str,
+    binding: &RequestBinding,
+    candidates: &[&TopicReplayedFrame],
+    max_reply_bytes: usize,
+) -> Option<Vec<u8>> {
+    // Greedily estimate how many candidate frames can fit within `max_reply_bytes`
+    // (reserving 768 bytes for reply envelope headers) and step down if exact
+    // serialization with JSON escaping slightly exceeds `max_reply_bytes`.
+    let payload_budget = max_reply_bytes.saturating_sub(768);
+    let mut running_bytes = 0usize;
+    let mut take_count = 0usize;
+    for frame in candidates {
+        let estimated = frame.payload_json.len().saturating_add(64);
+        if take_count > 0 && running_bytes.saturating_add(estimated) > payload_budget {
+            break;
+        }
+        running_bytes = running_bytes.saturating_add(estimated);
+        take_count += 1;
+        if running_bytes >= payload_budget {
+            break;
+        }
+    }
+
+    loop {
+        let replayed: Vec<TopicReplayedFrame> = candidates[..take_count]
+            .iter()
+            .map(|frame| (*frame).clone())
+            .collect();
+        let completeness = if take_count >= candidates.len() {
+            TopicReplayCompleteness::Complete
+        } else {
+            let resume_after_sequence = replayed
+                .last()
+                .map_or_else(|| candidates[0].sequence, |last| last.sequence);
+            TopicReplayCompleteness::Page {
+                resume_after_sequence,
+            }
+        };
+        let reply = TopicSubscriptionAdmission {
+            topic: topic_name.to_owned(),
+            replayed,
+            completeness,
+        };
+        if let Ok(encoded) = envelope::encode_reply(binding, &reply)
+            && encoded.len() <= max_reply_bytes
+        {
+            return Some(encoded);
+        }
+        if take_count == 0 {
+            return None;
+        }
+        take_count /= 2;
+    }
 }
 
 async fn send_signed_denial<Id: MeshIdentity>(

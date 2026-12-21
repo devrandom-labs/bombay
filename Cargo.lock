@@ -319,9 +319,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior"
-version = "0.34.0"
+version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "698dac07b8dd8e827316a151732bdc0c272cce6ea43bef98489f47cec3f35936"
+checksum = "2bf3f7ad167204c723f6e9ce12075ac0cd9d1591967ac11b76595746afe5c298"
 dependencies = [
  "bombay-behavior-macros",
  "thiserror",
@@ -329,9 +329,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior-actors"
-version = "0.34.0"
+version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0c5e7547fc0dbf859e26a4b5ff1e4afbcebc74bca1a77f467eaefb62a07f81e"
+checksum = "82d5e53ef942fcf0649b6f3e75bdbe530117411d2f33cd4ce027aec28b496150"
 dependencies = [
  "bombay-behavior",
  "bombay-behavior-macros",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-macros"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-rs"
-version = "0.18.2"
+version = "0.20.0"
 dependencies = [
  "axum",
  "bombay-address",
@@ -653,9 +653,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07acf8720ba3ee804972f9385202d8d52c54cc8ddaf50a9eebf666bd7b797d45"
+checksum = "08f0e4b6a4442af70bcbb84b6496725714a42a085922f666a6b9cc86c6f3ab9b"
 dependencies = [
  "ahash",
  "arc-swap",

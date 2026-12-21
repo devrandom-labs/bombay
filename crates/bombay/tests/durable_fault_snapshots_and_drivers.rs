@@ -124,6 +124,7 @@ struct InstrumentedStore {
     inner: Store<InMemoryStore>,
     read_stream_calls: Arc<AtomicUsize>,
     last_read_from: Arc<AtomicU64>,
+    commit_delay_ms: AtomicU64,
     inject_conflict_once: AtomicBool,
     fatal_fault: AtomicBool,
 }
@@ -137,12 +138,17 @@ impl InstrumentedStore {
                 inner: Store::new(InMemoryStore::new()),
                 read_stream_calls: Arc::clone(&reads),
                 last_read_from: Arc::clone(&last_from),
+                commit_delay_ms: AtomicU64::new(0),
                 inject_conflict_once: AtomicBool::new(false),
                 fatal_fault: AtomicBool::new(false),
             },
             reads,
             last_from,
         )
+    }
+
+    fn set_commit_delay_ms(&self, millis: u64) {
+        self.commit_delay_ms.store(millis, Ordering::Release);
     }
 
     fn set_mode(&self, mode: InjectedStoreMode) {
@@ -256,6 +262,10 @@ impl PolicyInbox for InstrumentedStore {
         }
         if self.fatal_fault.load(Ordering::Acquire) {
             return Err(AppendError::Store(InMemoryStoreError::GlobalSeqOverflow));
+        }
+        let delay_ms = self.commit_delay_ms.load(Ordering::Acquire);
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
         self.inner
             .raw()
@@ -535,6 +545,102 @@ async fn b14_idle_passivate_after_evicts_dormant_entity_and_skips_active_entity(
             events_applied: 1,
             reminders: Vec::new(),
         })
+    );
+
+    // H4 defect inversion: race concurrent `bob.handle(...)` calls directly across the 70ms idle
+    // passivation boundary; fenced directory passivation must never hang any caller!
+    tokio::time::sleep(Duration::from_millis(68)).await;
+    let outcomes = within(futures_util::future::join_all(
+        (0..8).map(|_| bob.handle(Add(1))),
+    ))
+    .await;
+    let committed = outcomes
+        .into_iter()
+        .filter(|res| matches!(res, Ok(Decision::Changed(_))))
+        .count() as u64;
+    let final_bob = within(bob.state()).await.expect("bob state readable");
+    assert_eq!(final_bob.total, 42 + committed);
+
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn b14_multi_resident_in_flight_slow_commit_is_not_passivated_until_quiescent() {
+    // Defect inversion (H-1): under multi-resident `EntityCapacity::standard()` (32 resident
+    // permits), 31 permits remain free while one resident blocks inside an async store commit
+    // longer than `idle_passivate_after` (60ms). Per-activation `InFlightWorkGuard` must keep
+    // the resident pinned across the slow commit (0 cold-rehydration `read_stream` calls right
+    // after commit) and evict it only once quiescent (> 60ms after commit completion).
+    let (instrumented, read_calls, _last_from) = InstrumentedStore::new();
+    let store = Store::new(instrumented);
+    let app = within(
+        App::new()
+            .store(store.clone())
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .capacity(EntityCapacity::standard())
+                    .idle_passivate_after(Duration::from_millis(60)),
+            )
+            .start(),
+    )
+    .await
+    .expect("multi-resident app starts");
+
+    let slow = app.entity::<DurableCounter, _>("slow-writer");
+    let bystander = app.entity::<DurableCounter, _>("bystander");
+    let _ = within(slow.handle(Add(1))).await.expect("hydrate slow");
+    let _ = within(bystander.handle(Add(5)))
+        .await
+        .expect("hydrate bystander while 30 permits remain free");
+    read_calls.store(0, Ordering::Release);
+
+    // Block inside `commit_guarded` for 140ms (> 2x the 60ms idle passivation window).
+    store.raw().set_commit_delay_ms(140);
+    let committed = within(slow.handle(Add(10)))
+        .await
+        .expect("slow commit succeeds");
+    store.raw().set_commit_delay_ms(0);
+    assert_eq!(
+        committed,
+        Decision::Changed(CounterState {
+            total: 11,
+            events_applied: 2,
+            reminders: Vec::new(),
+        })
+    );
+
+    // Immediate post-commit `.state()` MUST hit the still-warm resident (0 cold `read_stream` calls),
+    // proving `spawn_resident_watcher` did NOT passivate `slow` mid-commit! Also confirm quiescent
+    // `bystander` WAS passivated during the 140ms window.
+    let immediate_state = within(slow.state()).await.expect("warm slow state");
+    assert_eq!(immediate_state.total, 11);
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        0,
+        "in-flight slow commit must never be passivated mid-commit under multi-resident capacity"
+    );
+
+    let bystander_state = within(bystander.state())
+        .await
+        .expect("cold rehydrate passivated bystander");
+    assert_eq!(bystander_state.total, 5);
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        1,
+        "quiescent bystander must still passivate independently while slow-writer is in flight"
+    );
+
+    // Once `slow` is quiescent for > 60ms, it passivates too and rehydrates on next read.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_quiescent = within(slow.state())
+        .await
+        .expect("rehydrated slow after quiescence");
+    assert_eq!(after_quiescent.total, 11);
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        2,
+        "quiescent slow-writer must passivate once in-flight guard drops"
     );
 
     within(app.shutdown()).await.expect("clean shutdown");

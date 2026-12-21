@@ -1,6 +1,6 @@
-//! Thin Layer 2b contracts for credit-paced [`StreamSubscription`](crate::StreamSubscription) (`B6`).
+//! Thin Layer 2b contracts for credit-paced `StreamSubscription` (`B6`).
 //!
-//! `src/ports/stream.rs` defines only pure value types, the [`StreamSource`]
+//! `src/ports/stream.rs` defines only pure value types, the `StreamSource`
 //! trait, and typed actor commands/events (zero `tokio`, zero `zenoh`, zero
 //! `mnesis`). Credit pacing and `D-RETIRE-1` retirement cancellation live in
 //! `src/local/stream_port.rs`.
@@ -39,7 +39,7 @@ pub trait StreamSource: Send + 'static {
     fn next_step(&mut self) -> impl Future<Output = StreamStep<Self::Item, Self::Error>> + Send;
 }
 
-/// Why a [`StreamSubscription`](crate::StreamSubscription) stream ended.
+/// Why a `StreamSubscription` stream ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamEndReason {
     /// The underlying source completed cleanly.
@@ -64,7 +64,7 @@ pub enum StreamCommandRejection {
     CapacityFull,
 }
 
-/// Pure actor commands interpreted by [`StreamSubscription`](crate::StreamSubscription) (`B6`).
+/// Pure actor commands interpreted by `StreamSubscription` (`B6`).
 #[derive(Debug)]
 pub enum StreamCommand<Id, Source> {
     /// Open a new credit-paced stream under `id` with bounded initial item demand.
@@ -102,7 +102,7 @@ impl<Id: Send, Source: StreamSource> InterpreterRequest for StreamCommand<Id, So
 }
 
 /// Events injected back into an actor's `Behavior::Event` lane by
-/// [`StreamSubscription`](crate::StreamSubscription) (`B6`).
+/// `StreamSubscription` (`B6`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamEvent<Id, Item> {
     /// One item pulled under actor demand credit.

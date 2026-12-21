@@ -417,7 +417,7 @@ impl<StoreError, TransportError> OutboxCycleReport<StoreError, TransportError> {
 /// Cycle-level failure preventing any batch inspection for the origin.
 #[derive(Debug, thiserror::Error)]
 pub enum OutboxRelayError<StoreError> {
-    /// Reading actionable records or a point snapshot from [`super::OutboxPort`] failed.
+    /// Reading actionable records or a point snapshot from [`crate::ports::outbox::OutboxPort`] failed.
     #[error("outbox store read failed")]
     StoreRead(#[source] StoreError),
 }

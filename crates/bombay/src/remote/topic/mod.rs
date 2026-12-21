@@ -13,7 +13,7 @@ mod subscriber_ingress;
 
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -23,19 +23,23 @@ use super::mesh::{Mesh, MeshCloseError, MeshIdentity};
 use crate::address::MailAddr;
 use crate::domain::auth::{RequestSequence, SequenceExhausted};
 use crate::observe::Observation;
+use crate::ports::identity::PrincipalAid;
 use crate::ports::topic::{
-    ScopedActorId, TopicAuthorityRequest, TopicContract, TopicName, TopicOperation,
+    AuthorizationRefusal, ScopedActorId, TopicAuthorityRequest, TopicContract, TopicIngressState,
+    TopicName, TopicOperation,
 };
 use crate::termination::Termination;
 
-pub use admission::{TopicReplayedFrame, TopicSubscriptionAdmission};
+pub use admission::{TopicReplayCompleteness, TopicReplayedFrame, TopicSubscriptionAdmission};
 pub use effects::TopicCapabilityService;
+use publisher::TopicPublisherInner;
 pub use publisher::{TopicMatchError, TopicPublishError, TopicPublisher, TopicSubscriberMatch};
 pub(crate) use subscriber::TopicSubscriberOpenRequest;
 pub use subscriber::{
     NoCheckpoint, TopicCheckpointCommitError, TopicDelivery, TopicRecv, TopicSubscribeError,
     TopicSubscriber,
 };
+use subscriber_ingress::TopicIngressShared;
 
 /// Composite sequence key preserving strictly monotonic publication sequences
 /// per `(topic, actor)` across publisher handle close and reopen within one
@@ -46,7 +50,35 @@ pub(super) struct TopicSequenceKey {
     pub(super) actor: ScopedActorId,
 }
 
+enum TopicRevocationTarget {
+    Subscriber(Arc<TopicIngressShared>),
+    Publisher(Arc<TopicPublisherInner>),
+}
+
+impl TopicRevocationTarget {
+    fn revoke(&self) {
+        match self {
+            Self::Subscriber(shared) => {
+                let _ended =
+                    shared.latch_terminal(TopicIngressState::Revoked(AuthorizationRefusal::Stale));
+            }
+            Self::Publisher(inner) => {
+                inner.revoke_stale();
+            }
+        }
+    }
+}
+
+struct TopicTaskOwner {
+    principal: PrincipalAid,
+    controller: PrincipalAid,
+    grant_issuer: PrincipalAid,
+    authority_revision: u64,
+    target: TopicRevocationTarget,
+}
+
 pub(super) struct TopicLifecycleEntry {
+    owner: TopicTaskOwner,
     pub(super) stop: oneshot::Sender<()>,
     pub(super) task: JoinHandle<Result<(), MeshCloseError>>,
 }
@@ -75,6 +107,11 @@ impl TopicLifecycleRegistry {
 pub(super) enum TopicRegistrationError {
     MeshClosed,
     OwnerRetired,
+}
+
+pub(super) struct RejectedTopicTask {
+    pub(super) reason: TopicRegistrationError,
+    pub(super) entry: Box<TopicLifecycleEntry>,
 }
 
 impl<Id: MeshIdentity> Mesh<Id> {
@@ -112,12 +149,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
     /// Register one active topic monitor/watchdog task while atomically checking
     /// both `TopicLifecycleRegistry::Closed` and `owner_termination` (post-await
     /// open-vs-close TOCTOU fence).
-    pub(super) fn register_topic_task(
+    fn register_topic_task(
         &self,
         owner_termination: &Observation<Termination<MailAddr>>,
+        owner: TopicTaskOwner,
         stop: oneshot::Sender<()>,
         task: JoinHandle<Result<(), MeshCloseError>>,
-    ) -> Result<u64, (TopicRegistrationError, TopicLifecycleEntry)> {
+    ) -> Result<u64, RejectedTopicTask> {
         let mut registry = self
             .topics_ref()
             .lock()
@@ -128,22 +166,62 @@ impl<Id: MeshIdentity> Mesh<Id> {
             retiring,
         } = &mut *registry
         else {
-            return Err((
-                TopicRegistrationError::MeshClosed,
-                TopicLifecycleEntry { stop, task },
-            ));
+            return Err(RejectedTopicTask {
+                reason: TopicRegistrationError::MeshClosed,
+                entry: Box::new(TopicLifecycleEntry { owner, stop, task }),
+            });
         };
         reap_finished(retiring);
         if owner_termination.try_get().is_some() {
-            return Err((
-                TopicRegistrationError::OwnerRetired,
-                TopicLifecycleEntry { stop, task },
-            ));
+            return Err(RejectedTopicTask {
+                reason: TopicRegistrationError::OwnerRetired,
+                entry: Box::new(TopicLifecycleEntry { owner, stop, task }),
+            });
         }
         let id = *next_id;
         *next_id = next_id.saturating_add(1);
-        active.insert(id, TopicLifecycleEntry { stop, task });
+        active.insert(id, TopicLifecycleEntry { owner, stop, task });
         Ok(id)
+    }
+
+    /// Immediately revoke and undeclare active topic handles owned by `revoked`
+    /// whose `authority_revision < min_authority_revision` (`B11`).
+    pub(crate) fn evict_topic_tasks_for_principal(
+        &self,
+        revoked: &PrincipalAid,
+        min_authority_revision: u64,
+    ) -> usize {
+        let mut registry = self
+            .topics_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let TopicLifecycleRegistry::Open {
+            active, retiring, ..
+        } = &mut *registry
+        else {
+            return 0;
+        };
+        reap_finished(retiring);
+        let matching_ids: Vec<u64> = active
+            .iter()
+            .filter_map(|(&id, entry)| {
+                let issuer_stale = &entry.owner.grant_issuer == revoked
+                    && entry.owner.authority_revision < min_authority_revision;
+                let delegated_leaf_revoked = min_authority_revision > 0
+                    && revoked != &entry.owner.grant_issuer
+                    && (&entry.owner.principal == revoked || &entry.owner.controller == revoked);
+                (issuer_stale || delegated_leaf_revoked).then_some(id)
+            })
+            .collect();
+        let count = matching_ids.len();
+        for id in matching_ids {
+            if let Some(entry) = active.remove(&id) {
+                entry.owner.target.revoke();
+                let _already_stopped: Result<(), ()> = entry.stop.send(());
+                retiring.push(entry.task);
+            }
+        }
+        count
     }
 
     /// Remove an active topic task for explicit async `close(self)`.

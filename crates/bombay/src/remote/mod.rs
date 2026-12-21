@@ -10,7 +10,7 @@ mod exposure;
 mod forwarding;
 mod ingress;
 mod mesh;
-mod network;
+pub(crate) mod network;
 mod outbox;
 mod peer_discovery;
 mod peer_subscriptions;
@@ -25,16 +25,17 @@ pub use envelope::{EnvelopeError, request_binding};
 pub(crate) use forwarding::ForwardingMode;
 pub use forwarding::{DEFAULT_DISCOVERY_TIMEOUT, ForwardingConfig, ForwardingConfigError};
 pub use mesh::{
-    CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, HIGH_ASSURANCE_MESH_WIRE_LIMITS,
-    InboundCall, MeshCloseError, MeshIdentity, MeshStartupError, MeshWireLimits, RemoteCallError,
+    CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, EndpointSelectionReport,
+    EvictionReport, HIGH_ASSURANCE_MESH_WIRE_LIMITS, InboundCall, MeshCloseError, MeshControl,
+    MeshControlError, MeshIdentity, MeshStartupError, MeshWireLimits, RemoteCallError,
     RemoteRefusal, RemoteUncertainty,
 };
 pub(crate) use mesh::{Exposure, Mesh, Responder, actor_key};
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 pub use network::{
-    ConnectStrategy, ConnectionEndpoints, CredentialSource, LinkKeepAlive, LinkKeepAliveError,
-    Network, NetworkLayout,
+    ConnectEndpoints, ConnectStrategy, ConnectionEndpoints, CredentialSource, LinkKeepAlive,
+    LinkKeepAliveError, Network, NetworkLayout, NetworkLayoutKind,
 };
 pub use outbox::{
     InboundOutboxDelivery, OUTBOX_WIRE_SCHEMA_VERSION, OutboxDeliveryOutcome, OutboxExposure,
@@ -59,8 +60,9 @@ pub use startup::TransportStartupError;
 pub(crate) use topic::TopicSubscriberOpenRequest;
 pub use topic::{
     NoCheckpoint, TopicCapabilityService, TopicCheckpointCommitError, TopicDelivery,
-    TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicReplayedFrame,
-    TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch, TopicSubscriptionAdmission,
+    TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicReplayCompleteness,
+    TopicReplayedFrame, TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch,
+    TopicSubscriptionAdmission,
 };
 
 pub use crate::domain::wire::query::{
@@ -90,15 +92,16 @@ pub use crate::ports::identity::{
 };
 pub use crate::ports::topic::{
     InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig, MAX_TOPIC_NAME_BYTES,
-    PublishTopicEffect, PublisherKey, SubscribeTopicEffect, SubscriberOverflowNotice,
-    SubscriberOverflowPolicy, TopicAuthorityRequest, TopicCheckpoint, TopicCheckpointAdvance,
-    TopicCheckpointError, TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort,
-    TopicCheckpointRevisionState, TopicCheckpointScope, TopicConfigError, TopicContract,
-    TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation, TopicProvenanceConfig,
-    TopicProvenanceTracker, TopicPublicationBinding, TopicPublishReceipt, TopicPublishRefusal,
-    TopicPublishUncertainty, TopicPublisherConfig, TopicPublisherId, TopicSequenceProvenance,
-    TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriberGate,
-    TopicSubscriptionEnd, TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
+    MAX_TOPIC_REPLAY_CAPACITY, PublishTopicEffect, PublisherKey, SubscribeTopicEffect,
+    SubscriberOverflowNotice, SubscriberOverflowPolicy, TopicAuthorityRequest, TopicCheckpoint,
+    TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation, TopicCheckpointKey,
+    TopicCheckpointPort, TopicCheckpointRevisionState, TopicCheckpointScope, TopicConfigError,
+    TopicContract, TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation,
+    TopicProvenanceConfig, TopicProvenanceTracker, TopicPublicationBinding, TopicPublishReceipt,
+    TopicPublishRefusal, TopicPublishUncertainty, TopicPublisherConfig, TopicPublisherId,
+    TopicReplayCapacity, TopicReplayCapacityError, TopicSequenceProvenance, TopicSubscribeRefusal,
+    TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriberGate, TopicSubscriptionEnd,
+    TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
     TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, UnsubscribeTopicEffect,
 };
 

@@ -262,6 +262,65 @@ pub enum TopicConfigError {
     ZeroRecheckInterval,
 }
 
+/// Maximum bounded replay frames a publisher-boundary [`TopicSubscriberGate`] may retain (`4,096`).
+pub const MAX_TOPIC_REPLAY_CAPACITY: usize = 4_096;
+
+/// Why a requested [`TopicReplayCapacity`] was refused.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum TopicReplayCapacityError {
+    /// Zero replay capacity must be represented as `None` on [`TopicSubscriberGate::Verified`].
+    #[error("topic replay capacity must be non-zero; use None to disable replay buffering")]
+    Zero,
+    /// Requested capacity exceeds [`MAX_TOPIC_REPLAY_CAPACITY`].
+    #[error("topic replay capacity {requested} exceeds maximum {max}")]
+    ExceedsMaximum {
+        /// Requested frame count.
+        requested: usize,
+        /// Hard upper bound ([`MAX_TOPIC_REPLAY_CAPACITY`]).
+        max: usize,
+    },
+}
+
+/// Validated, bounded non-zero frame capacity (`1..=4,096`) for publisher-side topic replay (`B6`).
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct TopicReplayCapacity(NonZeroUsize);
+
+impl TopicReplayCapacity {
+    /// Standard bounded replay capacity (`256` recent publications).
+    pub const STANDARD: Self = Self(NonZeroUsize::new(256).expect("256 is non-zero"));
+
+    /// Validate a bounded non-zero replay frame count (`1..=MAX_TOPIC_REPLAY_CAPACITY`).
+    ///
+    /// # Errors
+    /// Returns [`TopicReplayCapacityError`] if `frames == 0` or `frames > MAX_TOPIC_REPLAY_CAPACITY`.
+    pub const fn new(frames: usize) -> Result<Self, TopicReplayCapacityError> {
+        let Some(non_zero) = NonZeroUsize::new(frames) else {
+            return Err(TopicReplayCapacityError::Zero);
+        };
+        if frames > MAX_TOPIC_REPLAY_CAPACITY {
+            return Err(TopicReplayCapacityError::ExceedsMaximum {
+                requested: frames,
+                max: MAX_TOPIC_REPLAY_CAPACITY,
+            });
+        }
+        Ok(Self(non_zero))
+    }
+
+    /// Validated maximum frame count (`1..=MAX_TOPIC_REPLAY_CAPACITY`).
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
+impl Default for TopicReplayCapacity {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
 /// Publisher-boundary subscriber admission & bounded replay gate policy (`B6`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub enum TopicSubscriberGate {
@@ -269,12 +328,30 @@ pub enum TopicSubscriberGate {
     #[default]
     Disabled,
     /// Expose a signed subscriber-admission & replay queryable gated by
-    /// `MeshIdentity::authorize_topic_subscribe`, retaining up to
+    /// `MeshIdentity::authorize_topic_subscribe`, optionally retaining up to
     /// `replay_capacity` recent published frames.
     Verified {
-        /// Maximum number of recent publications retained for authorized replay queries.
-        replay_capacity: usize,
+        /// Optional bounded ring buffer of recent publications for authorized replay queries.
+        replay_capacity: Option<TopicReplayCapacity>,
     },
+}
+
+impl TopicSubscriberGate {
+    /// Verified subscriber admission gate with no replay buffer.
+    #[must_use]
+    pub const fn verified_no_replay() -> Self {
+        Self::Verified {
+            replay_capacity: None,
+        }
+    }
+
+    /// Verified subscriber admission gate retaining `capacity` recent publications.
+    #[must_use]
+    pub const fn verified_with_replay(capacity: TopicReplayCapacity) -> Self {
+        Self::Verified {
+            replay_capacity: Some(capacity),
+        }
+    }
 }
 
 /// Validated configuration for opening a distributed topic publisher.

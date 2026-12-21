@@ -651,8 +651,12 @@ protection and verification, and optional `authorize_inbound`,
   address waits up to Zenoh's 10 s unicast `open_timeout`. If an established
   session later closes, Zenoh retries configured endpoints in unspecified order
   with per-endpoint backoff and does not automatically fail back to a
-  higher-priority endpoint while connected. Endpoint connection failover is
-  distinct from placement ownership failover.
+  higher-priority endpoint while connected (use
+  `app.mesh_control().reprobe_preferred_endpoints()` to fail back when a
+  preferred LAN router returns, or `update_connect_endpoints(...)` /
+  `evict_principal(...)` for dynamic endpoint updates and immediate principal
+  revocation eviction). Endpoint connection failover is distinct from placement
+  ownership failover.
 - `Network::mobile_client(connect, deployment_roots)`
   (`NetworkLayout::Client`) — outbound-only mobile / roaming client pairing
   `ConnectStrategy::PriorityFailover` with `LinkKeepAlive::cellular()` (60 s

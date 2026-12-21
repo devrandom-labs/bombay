@@ -15,7 +15,7 @@ use core::convert::Infallible;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};
 
 use bombay::durable::Entities;
 use bombay::pool::router::KeyedAdmissionRejection;
@@ -494,25 +494,15 @@ async fn b3_call_context_preserves_two_hop_forwarded_caller_and_catches_spoofed_
     gateway_app.shutdown().await.expect("gateway shuts down");
 }
 
-#[derive(Default)]
+struct TurnBarrier {
+    entered: oneshot::Sender<()>,
+    release: std_mpsc::Receiver<u64>,
+}
+
+#[derive(Clone, Default)]
 struct KeyedAccountActor {
     balances: HashMap<String, u64>,
-    held: HashMap<String, ReplyHandle<u64>>,
-}
-
-impl Clone for KeyedAccountActor {
-    fn clone(&self) -> Self {
-        Self {
-            balances: self.balances.clone(),
-            held: HashMap::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-enum SlotRelease {
-    Released,
-    Missing,
+    barrier: Arc<StdMutex<Option<TurnBarrier>>>,
 }
 
 #[bombay::actor(remote)]
@@ -523,28 +513,28 @@ impl KeyedAccountActor {
         *entry
     }
 
-    pub fn hold_slot(&mut self, #[bombay(route_key)] account: String, reply: ReplyHandle<u64>) {
-        self.held.insert(account, reply);
-    }
-
-    pub fn release_slot(
-        &mut self,
-        #[bombay(route_key)] account: String,
-        value: u64,
-    ) -> SlotRelease {
-        let key = account.into_boxed_str();
-        if let Some(reply) = self.held.remove(key.as_ref()) {
-            reply.respond(value);
-            SlotRelease::Released
+    pub fn hold_first_turn(&mut self, #[bombay(route_key)] account: String) -> u64 {
+        let barrier = self
+            .barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let entry = self.balances.entry(account).or_insert(0);
+        if let Some(barrier) = barrier {
+            let _notified = barrier.entered.send(());
+            let delta = barrier.release.recv().unwrap_or(0);
+            *entry += delta;
         } else {
-            SlotRelease::Missing
+            *entry += 1;
         }
+        *entry
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn b4_keyed_pool_idle_lru_evicts_quiescent_keys_protects_in_flight_replies_and_exposes_keyed_remote()
  {
+    let barrier = Arc::new(StdMutex::new(None));
     let (host_net, client_net) = peer_pair();
     let host_app = App::new()
         .test_identity(SimulatedMeshIdentity::new(
@@ -554,14 +544,15 @@ async fn b4_keyed_pool_idle_lru_evicts_quiescent_keys_protects_in_flight_replies
             SECRET,
         ))
         .actor(
-            KeyedAccountActor::default()
-                .keyed_workers::<String>(2)
-                .bindings(NonZeroUsize::new(4).expect("positive"))
-                .retention(KeyRetentionPolicy::EvictIdleLru {
-                    min_idle_duration: Duration::ZERO,
-                })
-                .supervise()
-                .expose_keyed(),
+            KeyedAccountActor {
+                balances: HashMap::new(),
+                barrier: Arc::clone(&barrier),
+            }
+            .keyed_workers::<String>(1)
+            .bindings(NonZeroUsize::new(4).expect("positive"))
+            .retention(KeyRetentionPolicy::EvictIdleLru)
+            .supervise()
+            .expose_keyed(),
         )
         .start()
         .await
@@ -590,67 +581,61 @@ async fn b4_keyed_pool_idle_lru_evicts_quiescent_keys_protects_in_flight_replies
         assert_eq!(bal, 1);
     }
 
-    // 2. Defect inversion: hold 4 in-flight `ReplyHandle`s on `active-0..4`.
-    //    While all 4 bindings hold live `ReplyHandle`s, a 5th distinct key MUST NOT evict them!
-    let mut waiters = Vec::new();
-    for idx in 0..4_u64 {
+    // 2. Defect inversion: hold `active-0` in the worker turn and queue `active-1..4`
+    //    behind it so all 4 binding slots have in-flight/queued work (`in_flight > 0`).
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+    *barrier
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TurnBarrier {
+        entered: entered_tx,
+        release: release_rx,
+    });
+
+    let shard0 = pool.for_key("active-0");
+    let waiter0 = tokio::spawn(async move { shard0.hold_first_turn("active-0".to_owned()).await });
+    entered_rx.await.expect("worker entered active-0 turn");
+
+    let mut queued_waiters = Vec::with_capacity(3);
+    for idx in 1..4_u64 {
         let key = format!("active-{idx}");
         let shard = pool.for_key(&key);
-        let (started_tx, started_rx) = oneshot::channel();
-        let fut = tokio::spawn(async move {
-            let _sent = started_tx.send(());
-            shard.hold_slot(key).await
-        });
-        started_rx.await.expect("spawned");
-        waiters.push(fut);
+        let (sent_tx, sent_rx) = oneshot::channel();
+        queued_waiters.push(tokio::spawn(async move {
+            let _notified = sent_tx.send(());
+            shard.credit(key, 10 + idx).await
+        }));
+        sent_rx.await.expect("spawned");
     }
-    // Give the 4 hold_slot messages a moment to enter the workers.
-    sleep(Duration::from_millis(50)).await;
+    // Allow the 3 queued submissions to enter `KeyedPool` admission before testing overflow.
+    sleep(Duration::from_millis(30)).await;
 
     let fifth = pool
         .for_key("overflow-key")
         .credit("overflow-key".to_owned(), 5)
         .await
-        .expect_err("all 4 slots hold active ReplyHandles so eviction must be refused");
+        .expect_err("all 4 slots have active or queued work so eviction must be refused");
     assert!(
         matches!(
             fifth,
             LocalCallError::KeyedRefused(KeyedAdmissionRejection::BindingCapacityExhausted)
         ),
-        "expected BindingCapacityExhausted when all 4 keys hold live ReplyHandles, got {fifth:?}"
+        "expected BindingCapacityExhausted when all 4 keys are in flight/queued, got {fifth:?}"
     );
 
-    // Release `active-0`; now 1 slot becomes quiescent and `overflow-key` succeeds!
-    assert_eq!(
-        pool.for_key("active-0")
-            .release_slot("active-0".to_owned(), 100)
-            .await
-            .expect("release active-0"),
-        SlotRelease::Released
-    );
-    let first_waiter = waiters.remove(0);
-    assert_eq!(
-        first_waiter.await.expect("join").expect("active-0 reply"),
-        100
-    );
-    sleep(Duration::from_millis(20)).await;
+    // Release `active-0`; all 4 keys drain to quiescence and `overflow-key` evicts LRU!
+    release_tx.send(100).expect("release active-0");
+    assert_eq!(waiter0.await.expect("join").expect("active-0"), 100);
+    for (idx, waiter) in (1..4_u64).zip(queued_waiters) {
+        assert_eq!(waiter.await.expect("join").expect("queued"), 10 + idx);
+    }
 
     let admitted = pool
         .for_key("overflow-key")
         .credit("overflow-key".to_owned(), 5)
         .await
-        .expect("quiescent active-0 evicted for overflow-key");
+        .expect("quiescent LRU binding evicted for overflow-key");
     assert_eq!(admitted, 5);
-
-    for (idx, waiter) in (1..4_u64).zip(waiters) {
-        let key = format!("active-{idx}");
-        let _released = pool
-            .for_key(&key)
-            .release_slot(key, 200 + idx)
-            .await
-            .expect("release");
-        assert_eq!(waiter.await.expect("join").expect("reply"), 200 + idx);
-    }
 
     let remote_accounts = client_app
         .remote::<KeyedAccountActor>(node_aid(HOST_AID))

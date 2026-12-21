@@ -14,7 +14,6 @@ mod directory;
 #[cfg(feature = "durable")]
 pub(crate) mod durable;
 mod family;
-mod idle;
 mod lifecycle;
 pub mod placement;
 mod retirement;
@@ -41,7 +40,6 @@ pub use family::{
     EntityActivationError, EntityCapacity, EntityCapacityError, EntityMetrics,
     EntityRetirementFailure,
 };
-pub(crate) use idle::OptionalReceiveTimeout;
 pub(crate) use lifecycle::SlotEffect;
 pub use lifecycle::{
     ActivationId, DispatchId, DrainFailure, DrainStage, EntitySlot, FailedDelivery, LifecycleEdge,

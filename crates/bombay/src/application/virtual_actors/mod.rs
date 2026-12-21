@@ -32,7 +32,6 @@ use tokio::task::JoinError;
 use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, MessageOf, ProtocolOf, RegisteredActor,
 };
-use super::keyed_admission::KeyReplySlot;
 use super::keyed_pool::KeyedSubmit;
 use super::registration::{
     Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal,
@@ -44,8 +43,8 @@ use super::remote::{
 use super::{App, AppIdentity, Custody, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::{
-    ActivationId, DirectoryConfig, Entities, EntityCapacity, EntityDefinition, EntityId,
-    InstalledEntityFamily, NativeEntity, OptionalReceiveTimeout, Passivation,
+    ActivationId, AdmissionFailure, DirectoryConfig, Entities, EntityCapacity, EntityDefinition,
+    EntityId, InstalledEntityFamily, NativeEntity, Passivation, Refusal,
 };
 use crate::local::reply::Reply;
 use crate::terminal::{ActorFailureAssessment, ActorRetirementReport, RetiredFamily};
@@ -181,21 +180,31 @@ impl<Actor: Default + 'static, Key> VirtualActorFactory<Actor, Key>
     }
 }
 
-/// Per-key `OneForOne` crash-window restart budget.
+/// Bounded per-key `OneForOne` crash-window restart budget (`M5`).
 struct VirtualRestartLedger<Key> {
-    crashes: Mutex<HashMap<Key, VecDeque<Instant>>>,
+    max_keys: usize,
+    crashes: Mutex<CrashLedgerState<Key>>,
+}
+
+struct CrashLedgerState<Key> {
+    entries: HashMap<Key, VecDeque<Instant>>,
+    order: VecDeque<Key>,
 }
 
 impl<Key: Clone + Eq + Hash> VirtualRestartLedger<Key> {
-    fn new() -> Self {
+    fn new(max_keys: usize) -> Self {
         Self {
-            crashes: Mutex::new(HashMap::new()),
+            max_keys: max_keys.max(64),
+            crashes: Mutex::new(CrashLedgerState {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
         }
     }
 
     fn allow_activation(&self, key: &Key, recovery: VirtualActorRecovery) -> bool {
-        let mut map = self.crashes.lock();
-        let Some(history) = map.get_mut(key) else {
+        let mut state = self.crashes.lock();
+        let Some(history) = state.entries.get_mut(key) else {
             return true;
         };
         match recovery {
@@ -214,7 +223,8 @@ impl<Key: Clone + Eq + Hash> VirtualRestartLedger<Key> {
                 }
                 let allowed = history.len() <= usize::try_from(max_restarts).unwrap_or(usize::MAX);
                 if history.is_empty() {
-                    map.remove(key);
+                    state.entries.remove(key);
+                    state.order.retain(|queued| queued != key);
                 }
                 allowed
             }
@@ -223,8 +233,33 @@ impl<Key: Clone + Eq + Hash> VirtualRestartLedger<Key> {
 
     fn record_crash(&self, key: &Key, recovery: VirtualActorRecovery) {
         let now = Instant::now();
-        let mut map = self.crashes.lock();
-        let history = map.entry(key.clone()).or_default();
+        let mut state = self.crashes.lock();
+        if !state.entries.contains_key(key) {
+            if let VirtualActorRecovery::OneForOne { window, .. } = recovery
+                && state.entries.len() >= self.max_keys
+            {
+                let CrashLedgerState { entries, order } = &mut *state;
+                entries.retain(|_, hist| {
+                    while let Some(&oldest) = hist.front() {
+                        if now.saturating_duration_since(oldest) >= window {
+                            hist.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    !hist.is_empty()
+                });
+                order.retain(|queued| entries.contains_key(queued));
+            }
+            while state.entries.len() >= self.max_keys {
+                let Some(evicted) = state.order.pop_front() else {
+                    break;
+                };
+                state.entries.remove(&evicted);
+            }
+            state.order.push_back(key.clone());
+        }
+        let history = state.entries.entry(key.clone()).or_default();
         if let VirtualActorRecovery::OneForOne { window, .. } = recovery {
             while let Some(&oldest) = history.front() {
                 if now.saturating_duration_since(oldest) >= window {
@@ -296,11 +331,10 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     type Id = Key;
-    type Behavior = StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>;
+    type Behavior = StopOnShutdown<BehaviorOf<Actor>>;
     type HydrationError = VirtualHydrationError;
 
     fn hydrate(
@@ -314,10 +348,11 @@ where
             return core::future::ready(Err(VirtualHydrationError::RestartBudgetExhausted));
         }
         let inner = self.factory.create(id.get()).into_behavior();
-        core::future::ready(Ok(StopOnShutdown::new(OptionalReceiveTimeout::new(
-            inner,
-            self.policy.idle_timeout(),
-        ))))
+        core::future::ready(Ok(StopOnShutdown::new(inner)))
+    }
+
+    fn idle_timeout(&self) -> Option<Duration> {
+        self.policy.idle_timeout()
     }
 
     fn retired(
@@ -399,8 +434,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     entities: Entities<VirtualEntityDefinition<Actor, Key>>,
     allocations: ApplicationAddresses,
@@ -412,8 +446,7 @@ where
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
     Factory: VirtualActorFactory<Actor, Key>,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     type Key = VirtualActorsKey<Actor, Key>;
     type Started = StartedVirtualActors<Actor, Key>;
@@ -433,7 +466,7 @@ where
         let definition = VirtualEntityDefinition::<Actor, Key> {
             policy: self.policy,
             factory: Box::new(self.factory),
-            ledger: VirtualRestartLedger::new(),
+            ledger: VirtualRestartLedger::new(residents.get().saturating_mul(4)),
         };
         let installed = InstalledEntityFamily::install(
             definition,
@@ -470,8 +503,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     entities: Entities<VirtualEntityDefinition<Actor, Key>>,
     allocations: ApplicationAddresses,
@@ -486,8 +518,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -506,8 +537,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -523,8 +553,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     entities: Entities<VirtualEntityDefinition<Actor, Key>>,
     key: Key,
@@ -535,23 +564,34 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     fn submit(
         &self,
         origin: MailAddr,
         call: MessageOf<Actor>,
         refusal: Reply<LocalCallError>,
-        _reply_slot: Option<Arc<KeyReplySlot>>,
     ) -> Pin<Box<dyn Future<Output = Result<(), LocalCallError>> + Send + '_>> {
         Box::pin(async move {
             let entity = self.entities.entity(self.key.clone());
-            if entity.admit_from(origin, call).await.is_ok() {
-                Ok(())
-            } else {
-                refusal.respond(LocalCallError::Closed).publish();
-                Err(LocalCallError::Closed)
+            match entity.admit_from(origin, call).await {
+                Ok(()) => Ok(()),
+                Err(AdmissionFailure::Refused {
+                    command,
+                    reason: Refusal::Unavailable,
+                }) => {
+                    let _passivate = self.entities.passivate(&self.key);
+                    if entity.admit_from(origin, command).await.is_ok() {
+                        Ok(())
+                    } else {
+                        refusal.respond(LocalCallError::Closed).publish();
+                        Err(LocalCallError::Closed)
+                    }
+                }
+                Err(_) => {
+                    refusal.respond(LocalCallError::Closed).publish();
+                    Err(LocalCallError::Closed)
+                }
             }
         })
     }
@@ -566,8 +606,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     pub(crate) fn from_started(started: &StartedVirtualActors<Actor, Key>) -> Self {
         Self {
@@ -699,8 +738,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
 }
 
@@ -713,8 +751,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
     Actors: SelectVirtualActors<Actor, Key, Index>,
 {
 }
@@ -729,8 +766,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key>;
 }
@@ -740,8 +776,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
     Slot: RegistrationSlot<
             Key = VirtualActorsKey<Actor, Key>,
             Started = StartedVirtualActors<Actor, Key>,
@@ -759,8 +794,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
     Slot: RegistrationSlot,
     Older: SelectVirtualActors<Actor, Key, Index>,
 {
@@ -782,8 +816,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         Actor: RegisteredActor,
         ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
         Key: Clone + Eq + Hash + Send + Sync + 'static,
-        StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-            VirtualEntityBehavior<ProtocolOf<Actor>>,
+        StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
         Actors: HasVirtualActors<Actor, Key, Index>,
     {
         let started = <Actors as SelectVirtualActors<Actor, Key, Index>>::started(&self.actors);
@@ -797,8 +830,7 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     fn for_key(&self, key: Key) -> ActorRef<Actor> {
         Self::for_key(self, &key)
@@ -833,8 +865,7 @@ where
     Actor: KeyedRemoteActor<RouteKey = Key>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
     VirtualActorsSpec<Actor, Key, Factory>:
         StartEntry<Key = VirtualActorsKey<Actor, Key>, Started = StartedVirtualActors<Actor, Key>>,
     Identity: Meshed,
@@ -852,8 +883,7 @@ where
     Actor: KeyedRemoteActor<RouteKey = Key>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<OptionalReceiveTimeout<BehaviorOf<Actor>>>:
-        VirtualEntityBehavior<ProtocolOf<Actor>>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
     VirtualActorsSpec<Actor, Key, Factory>:
         StartEntry<Key = VirtualActorsKey<Actor, Key>, Started = StartedVirtualActors<Actor, Key>>,
 {

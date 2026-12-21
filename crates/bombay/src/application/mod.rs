@@ -10,7 +10,6 @@ mod endpoint;
 #[cfg(feature = "axum")]
 mod http;
 mod identity;
-mod keyed_admission;
 mod keyed_pool;
 mod pool;
 mod registration;
@@ -393,25 +392,13 @@ impl Custody {
     }
 
     /// Own one internal runtime custodian retiring before aggregate families.
-    #[cfg_attr(
-        not(feature = "durable"),
-        expect(
-            dead_code,
-            reason = "used by durable idle-passivation and driver custodians"
-        )
-    )]
+    #[cfg(feature = "durable")]
     pub(crate) fn track_internal_pre_family(&mut self, actor: RunningActor) {
         self.internal_pre_family.push(actor);
     }
 
     /// Own one internal runtime custodian retiring after aggregate families.
-    #[cfg_attr(
-        not(feature = "durable"),
-        expect(
-            dead_code,
-            reason = "used by durable snapshot and fault-withdraw custodians"
-        )
-    )]
+    #[cfg(all(feature = "durable", feature = "remote"))]
     pub(crate) fn track_internal_post_family(&mut self, actor: RunningActor) {
         self.internal_post_family.push(actor);
     }

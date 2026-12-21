@@ -25,9 +25,7 @@ use crate::capabilities::ApplicationCapabilities;
 use crate::local::reply::{Reply, ReplyToCaller};
 
 use super::bombay::{HostIdentity, HydrationHost, Scans};
-use super::{
-    ActivationId, EntityDefinition, EntityId, FenceFailure, HydrationTiming, OptionalReceiveTimeout,
-};
+use super::{ActivationId, EntityDefinition, EntityId, FenceFailure, HydrationTiming};
 #[cfg(all(test, not(bombay_layer_check)))]
 use crate::ActorRetirementReport;
 
@@ -102,7 +100,7 @@ impl<Port: DurablePort> DurableEntity<Port> {
         }
     }
 
-    /// Passivate dormant incarnations natively via `ReceiveTimeout` after `idle_after` (`B14`).
+    /// Passivate dormant activations after `idle_after` (`B14`).
     #[must_use]
     pub(crate) const fn with_idle_passivate_after(mut self, idle_after: Option<Duration>) -> Self {
         self.idle_passivate_after = idle_after;
@@ -132,23 +130,23 @@ pub(crate) type DurableProtocol<Port> = MessageProtocol<MailAddr, DurableCall<Po
 
 impl<Port: DurablePort> EntityDefinition for DurableEntity<Port> {
     type Id = Port::Id;
-    type Behavior = StopOnShutdown<OptionalReceiveTimeout<DurableActor<Port>>>;
+    type Behavior = StopOnShutdown<DurableActor<Port>>;
     type HydrationError = Never;
 
     fn hydrate(
         &self,
         id: EntityId<Self::Id>,
     ) -> impl Future<Output = Result<Self::Behavior, Self::HydrationError>> + Send {
-        let idle_after = self.idle_passivate_after;
         ready(id).map(move |id| {
-            Ok(StopOnShutdown::new(OptionalReceiveTimeout::new(
-                DurableActor {
-                    session: Session::Ready(self.port.open(id)),
-                    port: Arc::clone(&self.port),
-                },
-                idle_after,
-            )))
+            Ok(StopOnShutdown::new(DurableActor {
+                session: Session::Ready(self.port.open(id)),
+                port: Arc::clone(&self.port),
+            }))
         })
+    }
+
+    fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_passivate_after
     }
 
     fn hydration_timing(&self, _host: HydrationHost) -> HydrationTiming {
@@ -178,20 +176,42 @@ pub(crate) type ReplyOf<Port> =
     Answer<<Port as DurablePort>::Request, <Port as DurablePort>::Outcome>;
 
 /// A request and its unique publication capability, carried by the native mailbox.
+///
+/// Declines the caller's reply automatically if dropped unread during forced
+/// retirement or panic so no `EntityRef` caller can ever hang indefinitely (`H4`).
 pub(crate) struct DurableCall<Port: DurablePort> {
-    request: Port::Request,
-    reply: Reply<ReplyOf<Port>>,
+    request: Option<Port::Request>,
+    reply: Option<Reply<ReplyOf<Port>>>,
 }
 
 impl<Port: DurablePort> DurableCall<Port> {
     /// Build the owned input to `EntityRef::call`.
     #[must_use]
     pub(crate) const fn new(request: Port::Request, reply: Reply<ReplyOf<Port>>) -> Self {
-        Self { request, reply }
+        Self {
+            request: Some(request),
+            reply: Some(reply),
+        }
     }
 
-    fn busy(self) -> ReplyToCaller<ReplyOf<Port>> {
-        self.reply.respond(Answer::Busy(self.request))
+    fn busy(mut self) -> ReplyToCaller<ReplyOf<Port>> {
+        let request = self.request.take().expect("DurableCall request taken once");
+        let reply = self.reply.take().expect("DurableCall reply taken once");
+        reply.respond(Answer::Busy(request))
+    }
+
+    fn take_request_and_reply(mut self) -> (Port::Request, Reply<ReplyOf<Port>>) {
+        let request = self.request.take().expect("DurableCall request taken once");
+        let reply = self.reply.take().expect("DurableCall reply taken once");
+        (request, reply)
+    }
+}
+
+impl<Port: DurablePort> Drop for DurableCall<Port> {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            reply.decline().publish();
+        }
     }
 }
 
@@ -475,6 +495,7 @@ struct Admission {
 struct DurableJob<Port: DurablePort> {
     completion: Completion<Port>,
     handoff: Handoff<Returned<Port::Session>>,
+    _in_flight: crate::local::ingress::InFlightWorkGuard,
     // Field order keeps publication and orphan disposal ahead of release,
     // including when the detached task unwinds or is itself dropped.
     _admission: Admission,
@@ -522,7 +543,7 @@ where
             } = input
                 .take()
                 .expect("reservation was made for the original effect");
-            let DurableCall { request, reply } = call;
+            let (request, reply) = call.take_request_and_reply();
             let completion = Completion::<Port> {
                 progress: Progress {
                     submission: Submission::Unsubmitted,
@@ -535,9 +556,11 @@ where
             let (claimed, claiming) = oneshot::channel();
             let (released, releasing) = oneshot::channel();
             let handoff = Arc::new(Mutex::new(None));
+            let in_flight = work.begin_in_flight_work();
             let mut job = DurableJob {
                 completion,
                 handoff: Handoff(Arc::clone(&handoff)),
+                _in_flight: in_flight,
                 _admission: Admission {
                     _permit: permit,
                     _released: released,

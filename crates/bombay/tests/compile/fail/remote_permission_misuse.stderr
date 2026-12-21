@@ -40,13 +40,13 @@ error: `#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`
 58 |     #[bombay(permission = "stop")]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
+error: `#[bombay(...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
   --> tests/compile/fail/remote_permission_misuse.rs:67:5
    |
 67 |     #[bombay(permission = "stop")]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
+error: `#[bombay(...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
   --> tests/compile/fail/remote_permission_misuse.rs:80:5
    |
 80 |     #[bombay(permission = "stop")]

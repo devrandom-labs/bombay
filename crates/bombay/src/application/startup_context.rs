@@ -44,19 +44,19 @@ use crate::durable::placement::Assignments;
 use crate::durable::{
     ConfiguredStore, Entities, EventCodec, Hosted, MnesisOutbox, MnesisReminders,
 };
-use crate::entity::OptionalReceiveTimeout;
 #[cfg(feature = "remote")]
 use crate::ports::identity::NodeAid;
 #[cfg(feature = "remote")]
 use crate::remote_adapter::{
-    Exposure, FanOutCaller, Mesh, MeshIdentity, MeshStartupError, RemoteCaller, RemoteRefusal,
+    Exposure, FanOutCaller, Mesh, MeshControl, MeshIdentity, MeshStartupError, RemoteCaller,
+    RemoteRefusal,
 };
 
 /// Compile-time verified startup wiring view passed to [`App::actor_with`] (`B1`).
 ///
 /// Exposes typed handles to every earlier registration on [`App`], the
 /// application's [`StopHandle`], and (when `.identity(...)` is configured)
-/// typed [`RemoteRef`] / [`RemoteFanOutRef`] handles to peer actors before the
+/// typed `RemoteRef` / `RemoteFanOutRef` handles to peer actors before the
 /// constructed actor runs its `D-INIT-1` initialization fold.
 ///
 /// Looking up an unregistered actor or aggregate fails to compile:
@@ -206,7 +206,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
         Actor: RegisteredActor,
         ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
         Key: Clone + Eq + Hash + Send + Sync + 'static,
-        behavior_actors::StopOnShutdown<OptionalReceiveTimeout<super::actor::BehaviorOf<Actor>>>:
+        behavior_actors::StopOnShutdown<super::actor::BehaviorOf<Actor>>:
             VirtualEntityBehavior<ProtocolOf<Actor>>,
         Actors: HasVirtualActors<Actor, Key, Index>,
     {
@@ -220,6 +220,17 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
         StopHandle {
             requested: self.custody.stop.clone(),
         }
+    }
+
+    /// Obtain a cloneable runtime [`MeshControl`] handle before actors finish
+    /// startup activation (`B11`).
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn mesh_control(&self) -> MeshControl<<Identity as Meshed>::Id>
+    where
+        Identity: Meshed,
+    {
+        MeshControl::new(Arc::clone(Identity::mesh(self.mesh)))
     }
 
     /// Obtain a typed [`RemoteRef`] to `Remote` on `peer`.

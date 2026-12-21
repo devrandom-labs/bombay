@@ -23,7 +23,6 @@ use zenoh::query::{ConsolidationMode, Query, QueryTarget};
 use super::discovery;
 use super::envelope::{self, RequestHead, SignedDiscovery, encode_gateway_discovery_bundle};
 use super::ingress::Charged;
-use super::json;
 use super::key::{self, QueryKey};
 use super::mesh::{
     DEFAULT_CALL_TIMEOUT, Exposure, InboundRefusal, Mesh, MeshIdentity, MeshStartupError,
@@ -488,7 +487,7 @@ async fn verify_and_admit_forward<Id: MeshIdentity>(
     }
     let origin_protected = payload.to_bytes().into_owned();
     let origin_proof = proof.to_bytes().into_owned();
-    json::check(&origin_protected, &origin_proof, limits).ok()?;
+    super::binary_envelope::check_wire_envelope(&origin_protected, &origin_proof, limits).ok()?;
     let RequestHead { binding, directive } =
         envelope::decode_request_head(&origin_protected).ok()?;
     if matches!(directive, QueryWireDirective::FanOutRead { .. }) {
@@ -525,6 +524,13 @@ async fn verify_and_admit_forward<Id: MeshIdentity>(
     if !matches!(&claims.proof, ProofEvidence::Request { binding: claimed, .. } if claimed == &binding)
     {
         return None;
+    }
+    {
+        let replay = mesh
+            .replay_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        super::mesh::check_request_authority_revision(&replay, &binding, &claims).ok()?;
     }
     let key = ForwardedKey {
         caller: binding.caller.clone(),

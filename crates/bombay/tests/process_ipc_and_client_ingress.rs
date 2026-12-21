@@ -271,6 +271,52 @@ async fn verify_oversize_length_prefixed_rejection(
     }))
     .await
     .expect("terminate 2");
+    let exited_2 = within(rx.recv()).await.expect("exited 2");
+    assert!(matches!(exited_2, ProcessPortEvent::Exited { id: 2, .. }));
+    verify_zero_credit_exit_and_id_reuse(local, rx).await;
+}
+
+#[cfg(unix)]
+async fn verify_zero_credit_exit_and_id_reuse(
+    local: &bombay::LocalClient<StopOnShutdown<ProcessHarnessActor>>,
+    rx: &mut mpsc::Receiver<ProcessPortEvent<u64>>,
+) {
+    let one_shot_spec = ProcessSpawnSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![OsString::from("-c"), OsString::from("printf 'done\\n'")],
+        working_dir: std::env::temp_dir(),
+        cleared_env_overrides: Vec::new(),
+        framing: FrameCodecKind::LineDelimited {
+            max_frame_bytes: NonZeroUsize::new(64).expect("64"),
+        },
+        group_termination: ProcessGroupPolicy::NewProcessGroupKillOnRetire {
+            grace_period: Duration::from_millis(50),
+        },
+        pre_exec_sandbox: None,
+    };
+    for _reuse_round in 0..2 {
+        within(local.send(PortActorCommand::Spawn {
+            id: 77,
+            spec: one_shot_spec.clone(),
+            credit: NonZeroU32::MIN,
+        }))
+        .await
+        .expect("spawn id 77");
+        let ev1 = within(rx.recv()).await.expect("spawned 77");
+        assert!(matches!(ev1, ProcessPortEvent::Spawned { id: 77, .. }));
+        let ev2 = within(rx.recv()).await.expect("stdout 77");
+        assert!(matches!(ev2, ProcessPortEvent::StdoutFrame { id: 77, .. }));
+        let ev3 = within(rx.recv())
+            .await
+            .expect("Exited must arrive even when read credit reached 0");
+        assert!(matches!(
+            ev3,
+            ProcessPortEvent::Exited {
+                id: 77,
+                status: bombay::ports::process::ProcessExitDisposition::Code(0),
+            }
+        ));
+    }
 }
 
 #[cfg(unix)]
@@ -492,6 +538,38 @@ mod ipc_and_ingress {
             !socket_path_for_test.exists(),
             "UDS socket file must be unlinked cleanly on shutdown"
         );
+
+        // M3 defect inversion: `LocalIpcServer::bind` must refuse a regular file or symlink at
+        // the UDS path without unlinking the victim file!
+        let regular_path =
+            std::env::temp_dir().join(format!("bombay-b9-regular-{}.txt", std::process::id()));
+        let symlink_path =
+            std::env::temp_dir().join(format!("bombay-b9-symlink-{}.sock", std::process::id()));
+        std::fs::write(&regular_path, b"keep-me").expect("write regular file");
+        drop(std::fs::remove_file(&symlink_path));
+        std::os::unix::fs::symlink(&regular_path, &symlink_path).expect("create symlink");
+
+        let reg_err = bombay::http::LocalIpcServer::bind(LocalIpcEndpoint::UnixDomainSocket {
+            path: regular_path.clone(),
+        })
+        .await
+        .err()
+        .expect("regular file at UDS path must be refused");
+        assert_eq!(reg_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let sym_err = bombay::http::LocalIpcServer::bind(LocalIpcEndpoint::UnixDomainSocket {
+            path: symlink_path.clone(),
+        })
+        .await
+        .err()
+        .expect("symlink at UDS path must be refused");
+        assert_eq!(sym_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&regular_path).expect("victim file untouched"),
+            b"keep-me"
+        );
+        drop(std::fs::remove_file(&symlink_path));
+        drop(std::fs::remove_file(&regular_path));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -577,7 +655,7 @@ mod ipc_and_ingress {
             .expect("clean ingress shutdown");
 
         // Defect inversion: `Network::peer` MUST be refused with `RequiresClientLayout { observed: "peer" }`!
-        assert_peer_layout_refused(dep, peer_net).await;
+        Box::pin(assert_peer_layout_refused(dep, peer_net)).await;
 
         within(upstream.shutdown())
             .await
@@ -600,7 +678,7 @@ mod ipc_and_ingress {
     }
 
     async fn assert_peer_layout_refused(dep: DeploymentId, peer_net: Network) {
-        let peer_refusal = within(
+        let peer_refusal = Box::pin(within(
             App::new()
                 .test_identity(SimulatedMeshIdentity::new(
                     node_aid("EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
@@ -609,17 +687,17 @@ mod ipc_and_ingress {
                     0x5eed,
                 ))
                 .serve_client_ingress(([127, 0, 0, 1], 0).into(), |_app| Router::new()),
-        )
+        ))
         .await;
         assert!(
             matches!(
                 peer_refusal,
                 Err(ServeError::RequiresClientLayout {
-                    observed: "peer",
+                    observed: bombay::remote::NetworkLayoutKind::Peer,
                     shutdown: Ok(())
                 })
             ),
-            "expected RequiresClientLayout(\"peer\"), got {peer_refusal:?}"
+            "expected RequiresClientLayout(Peer), got {peer_refusal:?}"
         );
     }
 }

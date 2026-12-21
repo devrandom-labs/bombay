@@ -222,6 +222,12 @@ impl DelegationChain {
         Ok(())
     }
 
+    /// Borrow the ordered, root-first verified delegation grants in this chain.
+    #[must_use]
+    pub fn grants(&self) -> &[DelegationGrant] {
+        &self.grants
+    }
+
     pub(super) fn within(&self, limits: DelegationLimits) -> bool {
         self.grants.len() <= limits.depth.get()
             && self

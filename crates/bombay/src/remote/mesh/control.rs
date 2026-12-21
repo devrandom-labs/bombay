@@ -1,0 +1,278 @@
+//! Runtime [`MeshControl`] handle for roaming LAN fail-back, validated
+//! dynamic connect-endpoint updates, and immediate principal revocation
+//! eviction (`B11`).
+
+use core::fmt;
+use core::time::Duration;
+use std::sync::{Arc, PoisonError};
+
+use zenoh::session::EndpointReprobeOutcome;
+
+use super::super::network::ConnectEndpoints;
+use super::{Mesh, MeshIdentity};
+use crate::domain::auth::{EvidenceClaims, ProofEvidence, ReplayWindow};
+use crate::ports::identity::{
+    AuthorizationRefusal, PrincipalAid, RequestBinding, TopicPublicationBinding,
+};
+
+/// Outcome of probing higher-priority connect endpoints on a live mesh session (`B11`).
+#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EndpointSelectionReport {
+    /// Session is already connected to its highest-priority configured endpoint.
+    AlreadyPreferred { endpoint: Box<str> },
+    /// Migrated the live session link to a higher-priority reachable endpoint
+    /// while preserving runtime identity and active declarations.
+    Migrated {
+        previous: Option<Box<str>>,
+        selected: Box<str>,
+    },
+    /// No higher-priority endpoint responded within the probe timeout; current
+    /// connectivity was left intact.
+    NoPreferredReachable { current: Option<Box<str>> },
+}
+
+/// Summary of cached sessions, routes, and live topic handles purged by
+/// [`MeshControl::evict_principal`] (`B11`).
+#[must_use]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EvictionReport {
+    /// Caller runtime sessions removed from this node's `ReplayWindow`.
+    pub evicted_replay_sessions: usize,
+    /// Cached discovery route slots removed from this node's `RouteCache`.
+    pub evicted_routes: usize,
+    /// Active local topic publisher/subscriber handles revoked and torn down.
+    pub evicted_topic_handles: usize,
+}
+
+/// Why a live [`MeshControl`] transport operation was refused (`B11`).
+#[derive(Debug, thiserror::Error)]
+pub enum MeshControlError {
+    /// Endpoint probe timeout must be strictly positive.
+    #[error("endpoint probe timeout must be non-zero")]
+    ZeroProbeTimeout,
+    /// Underlying transport session refused the endpoint operation (for example, closed session).
+    #[error("mesh transport session refused endpoint control operation")]
+    Transport(#[source] Box<dyn core::error::Error + Send + Sync>),
+}
+
+/// Cloneable runtime control handle for an application's live mTLS mesh (`B11`).
+///
+/// Obtained via `RunningApp::mesh_control` or `StartupContext::mesh_control`.
+pub struct MeshControl<Id: MeshIdentity> {
+    mesh: Arc<Mesh<Id>>,
+}
+
+impl<Id: MeshIdentity> Clone for MeshControl<Id> {
+    fn clone(&self) -> Self {
+        Self {
+            mesh: Arc::clone(&self.mesh),
+        }
+    }
+}
+
+impl<Id: MeshIdentity> fmt::Debug for MeshControl<Id> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MeshControl")
+            .field("node", self.mesh.identity_ref().node_aid())
+            .field("deployment", self.mesh.identity_ref().deployment())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<Id: MeshIdentity> MeshControl<Id> {
+    /// Standard probe timeout for endpoint reachability and migration (`2 s`).
+    pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    pub(crate) const fn new(mesh: Arc<Mesh<Id>>) -> Self {
+        Self { mesh }
+    }
+
+    /// Probe higher-priority configured endpoints in [`ConnectStrategy::PriorityFailover`](super::super::ConnectStrategy::PriorityFailover)
+    /// using [`Self::DEFAULT_PROBE_TIMEOUT`] and migrate cleanly if reachable.
+    ///
+    /// # Errors
+    /// Returns [`MeshControlError::Transport`] if the underlying mesh session is closed.
+    pub async fn reprobe_preferred_endpoints(
+        &self,
+    ) -> Result<EndpointSelectionReport, MeshControlError> {
+        self.reprobe_preferred_endpoints_with_timeout(Self::DEFAULT_PROBE_TIMEOUT)
+            .await
+    }
+
+    /// Probe higher-priority configured endpoints with an explicit `probe_timeout`
+    /// and migrate cleanly if reachable while preserving runtime identity and
+    /// active declarations.
+    ///
+    /// # Errors
+    /// Returns [`MeshControlError::ZeroProbeTimeout`] when `probe_timeout` is zero,
+    /// or [`MeshControlError::Transport`] if the underlying mesh session refuses the probe.
+    pub async fn reprobe_preferred_endpoints_with_timeout(
+        &self,
+        probe_timeout: Duration,
+    ) -> Result<EndpointSelectionReport, MeshControlError> {
+        if probe_timeout.is_zero() {
+            return Err(MeshControlError::ZeroProbeTimeout);
+        }
+        let outcome = self
+            .mesh
+            .session_ref()
+            .native()
+            .reprobe_preferred_endpoints(probe_timeout)
+            .await
+            .map_err(MeshControlError::Transport)?;
+        Ok(match outcome {
+            EndpointReprobeOutcome::AlreadyPreferred { endpoint } => {
+                EndpointSelectionReport::AlreadyPreferred {
+                    endpoint: strip_tls_scheme(&endpoint),
+                }
+            }
+            EndpointReprobeOutcome::Migrated { previous, selected } => {
+                EndpointSelectionReport::Migrated {
+                    previous: previous.as_deref().map(strip_tls_scheme),
+                    selected: strip_tls_scheme(&selected),
+                }
+            }
+            EndpointReprobeOutcome::NoPreferredReachable { current } => {
+                EndpointSelectionReport::NoPreferredReachable {
+                    current: current.as_deref().map(strip_tls_scheme),
+                }
+            }
+        })
+    }
+
+    /// Replace configured mTLS connect addresses at runtime with pre-validated
+    /// [`ConnectEndpoints`] using [`Self::DEFAULT_PROBE_TIMEOUT`], returning
+    /// the active connected endpoint address when connected.
+    ///
+    /// # Errors
+    /// Returns [`MeshControlError::Transport`] if the session refuses the update.
+    pub async fn update_connect_endpoints(
+        &self,
+        endpoints: ConnectEndpoints,
+    ) -> Result<Option<Box<str>>, MeshControlError> {
+        self.update_connect_endpoints_with_timeout(endpoints, Self::DEFAULT_PROBE_TIMEOUT)
+            .await
+    }
+
+    /// Replace configured mTLS connect addresses at runtime with pre-validated
+    /// [`ConnectEndpoints`] and an explicit `probe_timeout`.
+    ///
+    /// # Errors
+    /// Returns [`MeshControlError::ZeroProbeTimeout`] or [`MeshControlError::Transport`].
+    pub async fn update_connect_endpoints_with_timeout(
+        &self,
+        endpoints: ConnectEndpoints,
+        probe_timeout: Duration,
+    ) -> Result<Option<Box<str>>, MeshControlError> {
+        if probe_timeout.is_zero() {
+            return Err(MeshControlError::ZeroProbeTimeout);
+        }
+        let selected = self
+            .mesh
+            .session_ref()
+            .native()
+            .update_connect_endpoints(endpoints.into_locator_strings(), probe_timeout)
+            .await
+            .map_err(MeshControlError::Transport)?;
+        Ok(selected.as_deref().map(strip_tls_scheme))
+    }
+
+    /// Immediately purge replay-window sessions, cached discovery routes,
+    /// targeted peer discovery subscriptions, and active topic handles for
+    /// `revoked`, while recording a monotonic `min_authority_revision` floor
+    /// that blocks any inbound RPC, topic admission, or topic publication from
+    /// `revoked` carrying `authority_revision < min_authority_revision` (`B11`).
+    pub async fn evict_principal(
+        &self,
+        revoked: PrincipalAid,
+        min_authority_revision: u64,
+    ) -> EvictionReport {
+        self.mesh
+            .evict_principal(&revoked, min_authority_revision)
+            .await
+    }
+}
+
+fn strip_tls_scheme(endpoint: &str) -> Box<str> {
+    endpoint.strip_prefix("tls/").unwrap_or(endpoint).into()
+}
+
+pub(crate) fn check_request_authority_revision(
+    replay: &ReplayWindow,
+    binding: &RequestBinding,
+    claims: &EvidenceClaims,
+) -> Result<(), AuthorizationRefusal> {
+    replay.check_authority_revision(&binding.grant_issuer, binding.authority_revision)?;
+    if let ProofEvidence::Request { delegation, .. } = &claims.proof {
+        for grant in delegation.grants() {
+            replay.check_authority_revision(&grant.issuer, grant.issuer_revision)?;
+        }
+    }
+    if binding.caller.principal != binding.grant_issuer
+        && replay.is_principal_evicted(&binding.caller.principal)
+    {
+        return Err(AuthorizationRefusal::Stale);
+    }
+    if let Some(provenance) = &binding.forwarding {
+        for hop in provenance.hops() {
+            if replay.is_principal_evicted(&PrincipalAid::from(hop.gateway.clone())) {
+                return Err(AuthorizationRefusal::Stale);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl<Id: MeshIdentity> Mesh<Id> {
+    pub(crate) fn check_topic_publication_revision(
+        &self,
+        binding: &TopicPublicationBinding,
+    ) -> Result<(), AuthorizationRefusal> {
+        let replay = self
+            .replay_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        replay.check_authority_revision(&binding.grant_issuer, binding.authority_revision)?;
+        let publisher_node = PrincipalAid::from(binding.publisher.node.clone());
+        for principal in [
+            &binding.publisher.principal,
+            &publisher_node,
+            &binding.publisher.actor.controller,
+        ] {
+            if principal != &binding.grant_issuer && replay.is_principal_evicted(principal) {
+                return Err(AuthorizationRefusal::Stale);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn evict_principal(
+        &self,
+        revoked: &PrincipalAid,
+        min_authority_revision: u64,
+    ) -> EvictionReport {
+        let evicted_replay_sessions = self
+            .replay_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .evict_principal(revoked, min_authority_revision);
+        let evicted_node = self
+            .route_cache_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .evict_principal(revoked);
+        let evicted_routes = usize::from(evicted_node.is_some());
+        if let Some(node) = evicted_node {
+            self.retire_peer_subscription_if_evicted_await(&node).await;
+        }
+        let evicted_topic_handles =
+            self.evict_topic_tasks_for_principal(revoked, min_authority_revision);
+        EvictionReport {
+            evicted_replay_sessions,
+            evicted_routes,
+            evicted_topic_handles,
+        }
+    }
+}

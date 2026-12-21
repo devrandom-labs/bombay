@@ -1,6 +1,7 @@
 //! Layer 2b outbox relay runtime implementation (`ADR 0001`).
 
 mod config;
+mod decisions;
 mod relay;
 
 pub use config::{
