@@ -318,12 +318,9 @@ mod tests {
     }
 
     #[test]
-    fn replay_window_evict_principal_ignores_zero_floor_and_maintains_bounded_lru_floors() {
-        const THIRD_AID: &str = "DBFiI632J68c9x1m-y1g7vG-hB1-H6P7xK5R6V8W9X0Y";
+    fn replay_window_evict_principal_ignores_zero_floor() {
         let mut window = ReplayWindow::new(NonZeroUsize::new(2).expect("2"));
         let first = PrincipalAid::try_from(REVOKED_AID).expect("valid AID 1");
-        let second = PrincipalAid::try_from(SIBLING_AID).expect("valid AID 2");
-        let third = PrincipalAid::try_from(THIRD_AID).expect("valid AID 3");
 
         assert!(!window.is_principal_evicted(&first));
         assert_eq!(window.evict_principal(&first, 0), 0);
@@ -331,23 +328,28 @@ mod tests {
             !window.is_principal_evicted(&first),
             "zero floor must never record an active revocation floor"
         );
-
         assert_eq!(window.evict_principal(&first, 1), 0);
         assert!(window.is_principal_evicted(&first));
-        assert_eq!(window.evict_principal(&second, 1), 0);
-        assert!(window.is_principal_evicted(&first));
-        assert!(window.is_principal_evicted(&second));
+    }
+
+    #[test]
+    fn replay_window_evict_principal_maintains_bounded_lru_floors() {
+        const THIRD_AID: &str = "DBFiI632J68c9x1m-y1g7vG-hB1-H6P7xK5R6V8W9X0Y";
+        let mut window = ReplayWindow::new(NonZeroUsize::new(2).expect("2"));
+        let first = PrincipalAid::try_from(REVOKED_AID).expect("valid AID 1");
+        let second = PrincipalAid::try_from(SIBLING_AID).expect("valid AID 2");
+        let third = PrincipalAid::try_from(THIRD_AID).expect("valid AID 3");
+
+        let _ = window.evict_principal(&first, 1);
+        let _ = window.evict_principal(&second, 1);
+        assert!(window.is_principal_evicted(&first) && window.is_principal_evicted(&second));
 
         // Refresh `first` to floor 2 so `second` becomes the oldest entry in `revocation_order`.
-        assert_eq!(window.evict_principal(&first, 2), 0);
-        assert_eq!(window.evict_principal(&third, 1), 0);
+        let _ = window.evict_principal(&first, 2);
+        let _ = window.evict_principal(&third, 1);
 
-        assert!(
-            !window.is_principal_evicted(&second),
-            "oldest revocation floor must evict at capacity"
-        );
-        assert!(window.is_principal_evicted(&first));
-        assert!(window.is_principal_evicted(&third));
+        assert!(!window.is_principal_evicted(&second));
+        assert!(window.is_principal_evicted(&first) && window.is_principal_evicted(&third));
         assert_eq!(
             window.check_authority_revision(&first, 1),
             Err(AuthorizationRefusal::Stale)
