@@ -10,10 +10,12 @@ use zenoh::session::EndpointReprobeOutcome;
 
 use super::super::network::ConnectEndpoints;
 use super::{Mesh, MeshIdentity};
-use crate::domain::auth::{EvidenceClaims, ProofEvidence, ReplayWindow};
+use crate::domain::auth::{EvidenceClaims, ProofEvidence, ReplayWindow, RevocationFloors};
 use crate::ports::identity::{
-    AuthorizationRefusal, PrincipalAid, RequestBinding, TopicPublicationBinding,
+    AuthorityRevision, AuthorizationRefusal, PrincipalAid, RequestBinding, RevocationFloorState,
+    TopicPublicationBinding,
 };
+use crate::ports::topic::TopicName;
 
 /// Outcome of probing higher-priority connect endpoints on a live mesh session (`B11`).
 #[must_use]
@@ -43,6 +45,25 @@ pub struct EvictionReport {
     pub evicted_routes: usize,
     /// Active local topic publisher/subscriber handles revoked and torn down.
     pub evicted_topic_handles: usize,
+    /// Whether the node-wide revocation floors still tell principals apart.
+    pub floor_state: RevocationFloorState,
+}
+
+/// Outcome of [`MeshControl::evict_topic_subscriber`] (`B18`).
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TopicSubscriberEvictionReport {
+    /// Local subscriber handles that were revoked and whose teardown finished.
+    pub evicted_local_subscribers: usize,
+    /// How many of those handles failed to undeclare from the transport. They
+    /// deliver nothing more, but peers may still see their declaration.
+    pub failed_local_teardowns: usize,
+    /// Remote runtime sessions this node had admitted under the revoked
+    /// authority. The node remembers its most recent admissions only, so this is
+    /// a lower bound.
+    pub known_remote_sessions: usize,
+    /// Whether the per-topic revocation floors still tell subscribers apart.
+    pub floor_state: RevocationFloorState,
 }
 
 /// Why a live [`MeshControl`] transport operation was refused (`B11`).
@@ -184,13 +205,40 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     /// `revoked`, while recording a monotonic `min_authority_revision` floor
     /// that blocks any inbound RPC, topic admission, or topic publication from
     /// `revoked` carrying `authority_revision < min_authority_revision` (`B11`).
+    ///
+    /// The node keeps a bounded number of floors. See
+    /// [`RevocationFloorState::Saturated`] for what it refuses beyond that bound.
     pub async fn evict_principal(
         &self,
         revoked: PrincipalAid,
-        min_authority_revision: u64,
+        min_authority_revision: AuthorityRevision,
     ) -> EvictionReport {
         self.mesh
             .evict_principal(&revoked, min_authority_revision)
+            .await
+    }
+
+    /// Revoke `subscriber` on `topic` only (`B18`).
+    ///
+    /// Local subscriber handles that rest on this authority below
+    /// `min_authority_revision` end with `Revoked(Stale)`, and their transport
+    /// subscriptions are undeclared before this returns. From then on this node
+    /// refuses to open such a handle, and answers a peer's admission or replay
+    /// request below the floor with a signed denial. A subscriber acting under
+    /// another principal's grant carries no revision of its own, so any non-zero
+    /// floor refuses it.
+    ///
+    /// RPC, publishers and every other topic keep working. A remote subscriber
+    /// that is already connected keeps its transport subscription: this node
+    /// denies its next admission, but does not cut its live delivery.
+    pub async fn evict_topic_subscriber(
+        &self,
+        topic: TopicName,
+        subscriber: PrincipalAid,
+        min_authority_revision: AuthorityRevision,
+    ) -> TopicSubscriberEvictionReport {
+        self.mesh
+            .evict_topic_subscriber(&topic, &subscriber, min_authority_revision)
             .await
     }
 }
@@ -204,20 +252,42 @@ pub(crate) fn check_request_authority_revision(
     binding: &RequestBinding,
     claims: &EvidenceClaims,
 ) -> Result<(), AuthorizationRefusal> {
-    replay.check_authority_revision(&binding.grant_issuer, binding.authority_revision)?;
+    check_request_floors(
+        replay.revocation_floors(),
+        binding,
+        claims,
+        PrincipalAid::clone,
+    )
+}
+
+/// Check every principal that `binding` draws authority from against `floors`,
+/// where `key_of` names the floor that applies to a principal.
+pub(crate) fn check_request_floors<Key: Ord + Clone>(
+    floors: &RevocationFloors<Key>,
+    binding: &RequestBinding,
+    claims: &EvidenceClaims,
+    key_of: impl Fn(&PrincipalAid) -> Key,
+) -> Result<(), AuthorizationRefusal> {
+    floors.check(
+        &key_of(&binding.grant_issuer),
+        AuthorityRevision::new(binding.authority_revision),
+    )?;
     if let ProofEvidence::Request { delegation, .. } = &claims.proof {
         for grant in delegation.grants() {
-            replay.check_authority_revision(&grant.issuer, grant.issuer_revision)?;
+            floors.check(
+                &key_of(&grant.issuer),
+                AuthorityRevision::new(grant.issuer_revision),
+            )?;
         }
     }
     if binding.caller.principal != binding.grant_issuer
-        && replay.is_principal_evicted(&binding.caller.principal)
+        && floors.is_evicted(&key_of(&binding.caller.principal))
     {
         return Err(AuthorizationRefusal::Stale);
     }
     if let Some(provenance) = &binding.forwarding {
         for hop in provenance.hops() {
-            if replay.is_principal_evicted(&PrincipalAid::from(hop.gateway.clone())) {
+            if floors.is_evicted(&key_of(&PrincipalAid::from(hop.gateway.clone()))) {
                 return Err(AuthorizationRefusal::Stale);
             }
         }
@@ -234,7 +304,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .replay_ref()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        replay.check_authority_revision(&binding.grant_issuer, binding.authority_revision)?;
+        replay.check_authority_revision(
+            &binding.grant_issuer,
+            AuthorityRevision::new(binding.authority_revision),
+        )?;
         let publisher_node = PrincipalAid::from(binding.publisher.node.clone());
         for principal in [
             &binding.publisher.principal,
@@ -251,13 +324,16 @@ impl<Id: MeshIdentity> Mesh<Id> {
     pub(crate) async fn evict_principal(
         &self,
         revoked: &PrincipalAid,
-        min_authority_revision: u64,
+        min_authority_revision: AuthorityRevision,
     ) -> EvictionReport {
-        let evicted_replay_sessions = self
-            .replay_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .evict_principal(revoked, min_authority_revision);
+        let (evicted_replay_sessions, floor_state) = {
+            let mut replay = self
+                .replay_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let evicted = replay.evict_principal(revoked, min_authority_revision);
+            (evicted, replay.revocation_floors().state())
+        };
         let evicted_node = self
             .route_cache_ref()
             .lock()
@@ -273,6 +349,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             evicted_replay_sessions,
             evicted_routes,
             evicted_topic_handles,
+            floor_state,
         }
     }
 }

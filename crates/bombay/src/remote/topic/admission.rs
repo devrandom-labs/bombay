@@ -68,8 +68,15 @@ pub enum TopicReplayCompleteness {
     /// Additional buffered frames remain; issue another query with
     /// `after_sequence = Some(resume_after_sequence)` to fetch the next page.
     Page {
-        /// Highest sequence number included in `replayed` (or the skipped oversized watermark).
+        /// Highest sequence number included in `replayed`.
         resume_after_sequence: u64,
+    },
+    /// The next buffered frame does not fit into a reply on its own, so `replayed`
+    /// is empty and nothing was skipped. A caller that accepts losing this frame
+    /// resumes with `after_sequence = Some(sequence)`.
+    OversizedFrame {
+        /// Sequence number of the frame that cannot be replayed.
+        sequence: u64,
     },
 }
 
@@ -220,15 +227,14 @@ fn fit_paginated_admission_reply(
             .iter()
             .map(|frame| (*frame).clone())
             .collect();
-        let completeness = if take_count >= candidates.len() {
-            TopicReplayCompleteness::Complete
-        } else {
-            let resume_after_sequence = replayed
-                .last()
-                .map_or_else(|| candidates[0].sequence, |last| last.sequence);
-            TopicReplayCompleteness::Page {
-                resume_after_sequence,
-            }
+        let completeness = match (replayed.last(), candidates.get(take_count)) {
+            (_, None) => TopicReplayCompleteness::Complete,
+            (Some(last), Some(_)) => TopicReplayCompleteness::Page {
+                resume_after_sequence: last.sequence,
+            },
+            (None, Some(oversized)) => TopicReplayCompleteness::OversizedFrame {
+                sequence: oversized.sequence,
+            },
         };
         let reply = TopicSubscriptionAdmission {
             topic: topic_name.to_owned(),
@@ -500,5 +506,77 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::subscribe_binding;
+    use super::*;
+
+    const REPLY_BYTES: usize = 2_048;
+
+    fn frame(sequence: u64, payload_bytes: usize) -> TopicReplayedFrame {
+        TopicReplayedFrame {
+            sequence,
+            payload_json: format!("\"{}\"", "x".repeat(payload_bytes)).into_boxed_str(),
+        }
+    }
+
+    fn fit(frames: &[TopicReplayedFrame], max_reply_bytes: usize) -> TopicSubscriptionAdmission {
+        let binding = subscribe_binding("subscriber-rt");
+        let candidates: Vec<&TopicReplayedFrame> = frames.iter().collect();
+        let encoded =
+            fit_paginated_admission_reply("events/orders", &binding, &candidates, max_reply_bytes)
+                .expect("the reply envelope fits");
+        assert!(encoded.len() <= max_reply_bytes);
+        envelope::decode_reply(&encoded, &binding).expect("the reply decodes")
+    }
+
+    #[test]
+    fn an_oversized_next_frame_is_reported_and_never_skipped() {
+        let frames = [frame(6, 16), frame(7, REPLY_BYTES), frame(8, 16)];
+        // Frames before it are delivered first, and then the next query meets it.
+        let page = fit(&frames, REPLY_BYTES);
+        assert_eq!(page.replayed, frames[..1]);
+        assert_eq!(
+            page.completeness,
+            TopicReplayCompleteness::Page {
+                resume_after_sequence: 6
+            }
+        );
+        // The answer is the same whether or not another frame follows it.
+        for remaining in [&frames[1..], &frames[1..2]] {
+            assert_eq!(
+                fit(remaining, REPLY_BYTES),
+                TopicSubscriptionAdmission {
+                    topic: "events/orders".to_owned(),
+                    replayed: Vec::new(),
+                    completeness: TopicReplayCompleteness::OversizedFrame { sequence: 7 },
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_without_oversized_frames_stays_complete() {
+        let frames = [frame(1, 16), frame(2, 16)];
+        let complete = fit(&frames, REPLY_BYTES);
+        assert_eq!(complete.replayed, frames);
+        assert_eq!(complete.completeness, TopicReplayCompleteness::Complete);
+
+        let empty = fit(&[], REPLY_BYTES);
+        assert_eq!(empty.replayed, []);
+        assert_eq!(empty.completeness, TopicReplayCompleteness::Complete);
+    }
+
+    #[test]
+    fn no_reply_is_fabricated_when_even_the_envelope_does_not_fit() {
+        let binding = subscribe_binding("subscriber-rt");
+        let oversized = frame(7, REPLY_BYTES);
+        assert_eq!(
+            fit_paginated_admission_reply("events/orders", &binding, &[&oversized], 64),
+            None
+        );
     }
 }

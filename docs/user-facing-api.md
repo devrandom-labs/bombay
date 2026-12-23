@@ -686,6 +686,18 @@ input and proof bytes exceed `Network::max_deliverable_message_bytes()`
   `evict_principal(...)` for dynamic endpoint updates and immediate principal
   revocation eviction). Endpoint connection failover is distinct from placement
   ownership failover.
+- `app.mesh_control().evict_topic_subscriber(topic, subscriber,
+  AuthorityRevision::new(floor))` revokes one subscriber on one topic. Local
+  handles below the floor end with `Revoked(Stale)` and are undeclared before the
+  call returns. Later admission and replay requests below the floor get a signed
+  `Forbidden`. RPC, publishers and other topics keep working. A remote subscriber
+  that is already connected keeps its live delivery until it disconnects; the
+  report counts such sessions in `known_remote_sessions`.
+  `evict_principal(...)` takes the same `AuthorityRevision` and applies to the
+  whole node. A node keeps 4,096 floors for principals and 4,096 for topic
+  subscribers. Beyond that it never forgets a revocation: it reports
+  `RevocationFloorState::Saturated` and applies the highest displaced floor to
+  everyone, which can also refuse authority that was never revoked.
 - `Network::mobile_client(connect, deployment_roots)`
   (`NetworkLayout::Client`) — outbound-only mobile / roaming client pairing
   `ConnectStrategy::PriorityFailover` with `LinkKeepAlive::cellular()` (60 s

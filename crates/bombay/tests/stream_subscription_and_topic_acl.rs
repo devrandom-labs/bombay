@@ -4,6 +4,9 @@
 //!   completion, and `D-RETIRE-1` retirement cancellation).
 //! - Publisher-boundary `TopicSubscriberGate::Verified` enforcing
 //!   `MeshIdentity::authorize_topic_subscribe` before admission or replay.
+//!
+//! `B18`: `MeshControl::evict_topic_subscriber` ends one subscriber on one topic,
+//! locally and at the publisher boundary, and leaves everything else running.
 
 mod application_support;
 #[cfg(feature = "remote")]
@@ -317,17 +320,29 @@ mod durable_stream {
 
 #[cfg(feature = "remote")]
 mod topic_subscriber_acl {
+    use core::future::{Future as _, poll_fn};
+    use core::pin::pin;
+    use core::task::Poll;
     use core::time::Duration;
+    use std::sync::{Arc, Barrier};
 
-    use bombay::ports::identity::{AuthorizationDenial, DeploymentId, NodeAid, PrincipalAid};
+    use bombay::ports::identity::{
+        AuthorityRevision, AuthorizationDenial, AuthorizationRefusal, DeploymentId, NodeAid,
+        PrincipalAid, RevocationFloorState,
+    };
     use bombay::ports::topic::{
         TopicContract, TopicName, TopicPublisherConfig, TopicReplayCapacity, TopicSubscriberConfig,
-        TopicSubscriberGate,
+        TopicSubscriberGate, TopicSubscriptionEnd,
     };
     use bombay::prelude::*;
-    use bombay::remote::{RemoteCallError, TopicReplayCompleteness, TopicSubscribeError};
+    use bombay::remote::{
+        ConfiguredIdentity, Exposed, RemoteCallError, TopicPublisher, TopicRecv,
+        TopicReplayCompleteness, TopicSubscribeError, TopicSubscriber,
+        TopicSubscriberEvictionReport, TopicSubscriberMatch,
+    };
     use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
     use serde::{Deserialize, Serialize};
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
 
     use super::network_support::network::{
@@ -547,6 +562,9 @@ mod topic_subscriber_acl {
                     saw_page = true;
                     cursor = Some(resume_after_sequence);
                 }
+                TopicReplayCompleteness::OversizedFrame { sequence } => {
+                    panic!("frame {sequence} fits into one reply")
+                }
             }
         }
         assert!(
@@ -554,5 +572,391 @@ mod topic_subscriber_acl {
             "13+ KiB replay buffer must paginate across 8 KiB wire frames"
         );
         assert_eq!(collected_seqs, expected_seqs);
+    }
+
+    #[derive(Clone, Default)]
+    struct EvictionCounter {
+        count: u64,
+    }
+
+    #[bombay::actor(remote)]
+    impl EvictionCounter {
+        fn bump(&mut self) -> u64 {
+            self.count += 1;
+            self.count
+        }
+    }
+
+    type EvictionApp =
+        RunningApp<(Exposed<EvictionCounter>, ()), (), ConfiguredIdentity<SimulatedMeshIdentity>>;
+
+    async fn start_eviction_node(
+        aid: &str,
+        address: &str,
+        role: &EndpointRole,
+        authority: &SimulatedTopicAuthority,
+    ) -> EvictionApp {
+        let identity = SimulatedMeshIdentity::new(
+            aid.parse().expect("valid node AID"),
+            DeploymentId::try_from(Box::<str>::from("b18-eviction")).expect("valid deployment"),
+            configuration(address, role),
+            SECRET,
+        )
+        .with_topic_authority(authority.clone());
+        App::new()
+            .test_identity(identity)
+            .actor(EvictionCounter::default().expose())
+            .start()
+            .await
+            .expect("node starts")
+    }
+
+    fn principal(aid: &str) -> PrincipalAid {
+        PrincipalAid::from(aid.parse::<NodeAid>().expect("valid node AID"))
+    }
+
+    async fn subscribe(
+        app: &EvictionApp,
+        topic: &TopicName,
+    ) -> Result<
+        TopicSubscriber<String, SimulatedMeshIdentity>,
+        TopicSubscribeError<<SimulatedMeshIdentity as MeshIdentity>::Error>,
+    > {
+        app.topic_subscriber::<EvictionCounter, String, _>(
+            topic.clone(),
+            TopicSubscriberConfig::standard(),
+        )
+        .await
+    }
+
+    async fn open_publisher(
+        app: &EvictionApp,
+        topic: &TopicName,
+        config: TopicPublisherConfig,
+    ) -> TopicPublisher<String, SimulatedMeshIdentity> {
+        app.topic_publisher::<EvictionCounter, String, _>(topic.clone(), config)
+            .await
+            .expect("publisher opens")
+    }
+
+    async fn publish(publisher: &TopicPublisher<String, SimulatedMeshIdentity>, text: &str) {
+        let _receipt = publisher
+            .publish(&text.to_owned())
+            .await
+            .expect("publication succeeds");
+    }
+
+    /// Receive until `text` arrives, skipping the node's own looped-back publications.
+    async fn expect_delivery(
+        subscriber: &mut TopicSubscriber<String, SimulatedMeshIdentity>,
+        text: &str,
+    ) {
+        loop {
+            match subscriber.recv().await {
+                TopicRecv::Delivered(delivery) if delivery.payload() == text => return,
+                TopicRecv::Delivered(_) => {}
+                other => panic!("expected {text:?}, got {other:?}"),
+            }
+        }
+    }
+
+    async fn assert_revoked(subscriber: &mut TopicSubscriber<String, SimulatedMeshIdentity>) {
+        let ended = subscriber.recv().await;
+        assert!(
+            matches!(
+                ended,
+                TopicRecv::Ended(TopicSubscriptionEnd::Revoked(AuthorizationRefusal::Stale))
+            ),
+            "{ended:?}"
+        );
+    }
+
+    const fn evicted(local: usize, remote: usize) -> TopicSubscriberEvictionReport {
+        TopicSubscriberEvictionReport {
+            evicted_local_subscribers: local,
+            failed_local_teardowns: 0,
+            known_remote_sessions: remote,
+            floor_state: RevocationFloorState::Exact,
+        }
+    }
+
+    /// Every handle on the host rests on the peer's grant at revision 1, and the peer
+    /// also calls the host at revision 0. An eviction that ignored the topic, the
+    /// handle kind or the per-topic scope would therefore end more than one of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b18_local_topic_eviction_ends_only_the_matching_subscriber() {
+        timeout(BOUND, async {
+            let [address] = reserve_localhost_addresses::<1>();
+            let address = format!("tls/{address}");
+            let [topic_a, topic_b] =
+                ["b18/a", "b18/b"].map(|name| TopicName::try_from(name).unwrap());
+            let issuer = principal(SUBSCRIBER_AID);
+            let host_authority = SimulatedTopicAuthority::new();
+            for topic in [&topic_a, &topic_b] {
+                host_authority.set_grant_issuer(topic.clone(), issuer.clone(), 1);
+            }
+            let host = start_eviction_node(
+                PUBLISHER_AID,
+                &address,
+                &EndpointRole::Receiver,
+                &host_authority,
+            )
+            .await;
+            let peer = start_eviction_node(
+                SUBSCRIBER_AID,
+                &address,
+                &EndpointRole::Caller,
+                &SimulatedTopicAuthority::new(),
+            )
+            .await;
+
+            let mut host_a = subscribe(&host, &topic_a).await.expect("host opens a");
+            let mut host_b = subscribe(&host, &topic_b).await.expect("host opens b");
+            let mut peer_a = subscribe(&peer, &topic_a).await.expect("peer opens a");
+            let host_pub_a =
+                open_publisher(&host, &topic_a, TopicPublisherConfig::standard()).await;
+            let peer_pub_a =
+                open_publisher(&peer, &topic_a, TopicPublisherConfig::standard()).await;
+            let peer_pub_b =
+                open_publisher(&peer, &topic_b, TopicPublisherConfig::standard()).await;
+            let host_counter = peer
+                .remote::<EvictionCounter>(PUBLISHER_AID.parse().unwrap())
+                .with_timeout(Duration::from_secs(5));
+            wait_until_connected(&peer_pub_b, &mut host_b).await;
+            wait_until_connected(&peer_pub_a, &mut host_a).await;
+            wait_until_connected(&host_pub_a, &mut peer_a).await;
+            let before = host_counter.bump().await.expect("peer calls host");
+
+            let control = host.mesh_control();
+            let (report, ()) = tokio::join!(
+                control.evict_topic_subscriber(
+                    topic_a.clone(),
+                    issuer.clone(),
+                    AuthorityRevision::new(2),
+                ),
+                async {
+                    for call in 1..=8 {
+                        assert_eq!(host_counter.bump().await.unwrap(), before + call);
+                    }
+                },
+            );
+            assert_eq!(report, evicted(1, 0));
+
+            publish(&peer_pub_a, "after-eviction").await;
+            assert_revoked(&mut host_a).await;
+            assert_revoked(&mut host_a).await;
+            publish(&peer_pub_b, "b-continues").await;
+            expect_delivery(&mut host_b, "b-continues").await;
+            publish(&host_pub_a, "publisher-continues").await;
+            expect_delivery(&mut peer_a, "publisher-continues").await;
+            assert_eq!(host_counter.bump().await.unwrap(), before + 9);
+
+            // Reopening below the floor is refused, and rotated authority is accepted.
+            let refused = subscribe(&host, &topic_a).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(TopicSubscribeError::Revoked(AuthorizationRefusal::Stale))
+                ),
+                "{refused:?}"
+            );
+            host_authority.set_grant_issuer(topic_a.clone(), issuer, 2);
+            let mut rotated = subscribe(&host, &topic_a).await.expect("revision 2 opens");
+            wait_until_connected(&peer_pub_a, &mut rotated).await;
+
+            for publisher in [host_pub_a, peer_pub_a, peer_pub_b] {
+                publisher.close().await.expect("publisher closes");
+            }
+            peer.shutdown().await.expect("peer shuts down");
+            host.shutdown().await.expect("host shuts down");
+        })
+        .await
+        .expect("test completes within bound");
+    }
+
+    /// Publish until `subscriber` receives, so later publications cannot be lost to discovery.
+    async fn wait_until_connected(
+        publisher: &TopicPublisher<String, SimulatedMeshIdentity>,
+        subscriber: &mut TopicSubscriber<String, SimulatedMeshIdentity>,
+    ) {
+        let node = publisher.actor().controller.clone();
+        let probe = format!("probe-{node:?}");
+        loop {
+            publish(publisher, &probe).await;
+            if timeout(
+                Duration::from_millis(100),
+                expect_delivery(subscriber, &probe),
+            )
+            .await
+            .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// The host is a delegated leaf here: it carries no revision of its own, so any
+    /// floor ends it, however recent the issuer's revision is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn b18_eviction_returns_after_a_delegated_subscriber_is_undeclared() {
+        timeout(BOUND, async {
+            let [address] = reserve_localhost_addresses::<1>();
+            let topic = TopicName::try_from("b18/undeclared").unwrap();
+            let authority = SimulatedTopicAuthority::new();
+            authority.set_grant_issuer(topic.clone(), principal(SUBSCRIBER_AID), 9);
+            let host = start_eviction_node(
+                PUBLISHER_AID,
+                &format!("tls/{address}"),
+                &EndpointRole::Receiver,
+                &authority,
+            )
+            .await;
+            let publisher = open_publisher(&host, &topic, TopicPublisherConfig::standard()).await;
+            let mut subscriber = subscribe(&host, &topic).await.expect("subscriber opens");
+            let matched = publisher.wait_for_subscribers(Duration::ZERO).await;
+            assert_eq!(matched.unwrap(), TopicSubscriberMatch::Matched);
+
+            // The only worker thread is held, so the subscriber's teardown cannot run yet.
+            let release = Arc::new(Barrier::new(2));
+            let (occupied, worker_occupied) = oneshot::channel();
+            let held = Arc::clone(&release);
+            let worker = tokio::spawn(async move {
+                let _sent = occupied.send(());
+                held.wait();
+            });
+            worker_occupied.await.expect("the worker is occupied");
+            let control = host.mesh_control();
+            let mut eviction = pin!(control.evict_topic_subscriber(
+                topic,
+                principal(PUBLISHER_AID),
+                AuthorityRevision::new(1),
+            ));
+            let first_poll = poll_fn(|cx| Poll::Ready(eviction.as_mut().poll(cx))).await;
+            release.wait();
+            assert!(first_poll.is_pending(), "{first_poll:?}");
+            let report = eviction.await;
+            worker.await.expect("the worker is released");
+            assert_eq!(report, evicted(1, 0));
+            let matched = publisher.wait_for_subscribers(Duration::ZERO).await;
+            assert_eq!(matched.unwrap(), TopicSubscriberMatch::TimedOut);
+            assert_revoked(&mut subscriber).await;
+
+            publisher.close().await.expect("publisher closes");
+            host.shutdown().await.expect("host shuts down");
+        })
+        .await
+        .expect("test completes within bound");
+    }
+
+    /// Ask the publisher boundary for admission and assert its signed answer.
+    async fn assert_admission(
+        subscriber: &EvictionApp,
+        topic: &TopicName,
+        expected: Result<&str, AuthorizationDenial>,
+    ) {
+        let answer = subscriber
+            .request_topic_subscription_admission(
+                &PUBLISHER_AID.parse().expect("valid publisher AID"),
+                topic,
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+        match (answer, expected) {
+            (Ok(admission), Ok(replayed)) => {
+                let texts: Vec<String> = admission
+                    .replayed
+                    .iter()
+                    .map(|frame| frame.decode().expect("replayed text"))
+                    .collect();
+                assert_eq!(texts, [replayed]);
+                assert_eq!(admission.completeness, TopicReplayCompleteness::Complete);
+            }
+            (Err(RemoteCallError::Denied(denial)), Err(expected)) => assert_eq!(denial, expected),
+            (answer, expected) => panic!("expected {expected:?}, got {answer:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b18_publisher_boundary_denies_evicted_direct_and_delegated_subscribers() {
+        const DENIED: Result<&str, AuthorizationDenial> = Err(AuthorizationDenial::Forbidden);
+        const ISSUER_AID: &str = "EHJvdXRlcmEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        timeout(BOUND, async {
+            let [address] = reserve_localhost_addresses::<1>();
+            let address = format!("tls/{address}");
+            let [direct, delegated] =
+                ["b18/direct", "b18/delegated"].map(|name| TopicName::try_from(name).unwrap());
+            let caller = principal(SUBSCRIBER_AID);
+            let issuer = principal(ISSUER_AID);
+            let authority = SimulatedTopicAuthority::new();
+            authority.set_grant_issuer(direct.clone(), caller.clone(), 1);
+            authority.set_grant_issuer(delegated.clone(), issuer.clone(), 5);
+            let host = start_eviction_node(
+                PUBLISHER_AID,
+                &address,
+                &EndpointRole::Receiver,
+                &SimulatedTopicAuthority::new(),
+            )
+            .await;
+            let subscriber =
+                start_eviction_node(SUBSCRIBER_AID, &address, &EndpointRole::Caller, &authority)
+                    .await;
+            let gate = TopicPublisherConfig::standard()
+                .with_contract(TopicContract::ReplayableHistory)
+                .with_subscriber_gate(TopicSubscriberGate::verified_with_replay(
+                    TopicReplayCapacity::new(4).unwrap(),
+                ));
+            let direct_pub = open_publisher(&host, &direct, gate.clone()).await;
+            let delegated_pub = open_publisher(&host, &delegated, gate).await;
+            publish(&direct_pub, "direct").await;
+            publish(&delegated_pub, "delegated").await;
+            assert_admission(&subscriber, &direct, Ok("direct")).await;
+            assert_admission(&subscriber, &delegated, Ok("delegated")).await;
+
+            let control = host.mesh_control();
+            let evict = async |topic: &TopicName, revoked: &PrincipalAid, floor: u64| {
+                control
+                    .evict_topic_subscriber(
+                        topic.clone(),
+                        revoked.clone(),
+                        AuthorityRevision::new(floor),
+                    )
+                    .await
+            };
+
+            // Direct caller: refused below the floor, on this topic only.
+            assert_eq!(evict(&direct, &caller, 2).await, evicted(0, 1));
+            assert_admission(&subscriber, &direct, DENIED).await;
+            assert_admission(&subscriber, &delegated, Ok("delegated")).await;
+            authority.set_grant_issuer(direct.clone(), caller.clone(), 2);
+            assert_admission(&subscriber, &direct, Ok("direct")).await;
+            // Repeated and lower evictions neither end the rotated session nor lower the floor.
+            assert_eq!(evict(&direct, &caller, 2).await, evicted(0, 0));
+            assert_eq!(evict(&direct, &caller, 1).await, evicted(0, 0));
+            assert_admission(&subscriber, &direct, Ok("direct")).await;
+            authority.set_grant_issuer(direct.clone(), caller.clone(), 1);
+            assert_admission(&subscriber, &direct, DENIED).await;
+
+            // Grant issuer: its revision fences the delegated caller.
+            assert_eq!(evict(&delegated, &issuer, 6).await, evicted(0, 1));
+            assert_admission(&subscriber, &delegated, DENIED).await;
+            authority.set_grant_issuer(delegated.clone(), issuer.clone(), 6);
+            assert_admission(&subscriber, &delegated, Ok("delegated")).await;
+
+            // Delegated leaf: the issuer's revision cannot vouch for an evicted caller.
+            assert_eq!(evict(&delegated, &caller, 1).await, evicted(0, 1));
+            assert_admission(&subscriber, &delegated, DENIED).await;
+            // The same caller acting for itself does carry a revision, and 1 meets the floor.
+            authority.set_grant_issuer(delegated.clone(), caller.clone(), 1);
+            assert_admission(&subscriber, &delegated, Ok("delegated")).await;
+
+            direct_pub.close().await.expect("publisher closes");
+            delegated_pub.close().await.expect("publisher closes");
+            subscriber.shutdown().await.expect("subscriber shuts down");
+            host.shutdown().await.expect("host shuts down");
+        })
+        .await
+        .expect("test completes within bound");
     }
 }

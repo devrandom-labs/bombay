@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use bombay_domain_auth::{
-    CallerSession, PayloadMatch, PrincipalAid, ReplayRefusal, ReplayWindow, RequestSequence,
+    AuthorityRevision, AuthorizationRefusal, CallerSession, PayloadMatch, PrincipalAid,
+    ReplayRefusal, ReplayWindow, RequestSequence, RevocationFloorState, RevocationFloors,
     RuntimeSessionId, compare_protected_bytes,
 };
 use proptest::prelude::*;
@@ -34,6 +35,42 @@ fn different_bytes_with_the_same_checksum_conflict() {
 }
 
 proptest! {
+    /// However many keys are revoked, no key is accepted below its highest floor,
+    /// and until a floor is displaced no key is refused at or above it.
+    #[test]
+    fn revocation_floors_never_accept_a_revoked_revision(
+        capacity in 1..4_usize,
+        revocations in prop::collection::vec(
+            (0..8_u8, prop_oneof![0..6_u64, u64::MAX - 1..=u64::MAX]), 0..40,
+        ),
+    ) {
+        let mut floors = RevocationFloors::new(NonZeroUsize::new(capacity).unwrap());
+        let mut reference = BTreeMap::<u8, u64>::new();
+        for (key, minimum) in revocations {
+            let highest = reference.entry(key).or_default();
+            *highest = minimum.max(*highest);
+            let raised = floors.raise(key, AuthorityRevision::new(minimum));
+            // A displaced key is recorded again at the request; the overflow floor covers the rest.
+            prop_assert!(raised >= AuthorityRevision::new(minimum));
+
+            reference.retain(|_, floor| *floor > 0);
+            let state = floors.state();
+            prop_assert_eq!(state == RevocationFloorState::Exact, reference.len() <= capacity);
+            for key in 0..8_u8 {
+                let floor = reference.get(&key).copied().unwrap_or(0);
+                if let Some(below) = floor.checked_sub(1) {
+                    let refused = floors.check(&key, AuthorityRevision::new(below));
+                    prop_assert_eq!(refused, Err(AuthorizationRefusal::Stale));
+                    prop_assert!(floors.is_evicted(&key));
+                }
+                if state == RevocationFloorState::Exact {
+                    prop_assert_eq!(floors.check(&key, AuthorityRevision::new(floor)), Ok(()));
+                    prop_assert_eq!(floors.is_evicted(&key), floor > 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn equal_payloads_in_separate_buffers_match(original in prop::collection::vec(any::<u8>(), 1..256)) {
         let candidate = original.clone();
@@ -75,6 +112,17 @@ fn caller(principal: &str, runtime: &str) -> CallerSession {
             .parse::<PrincipalAid>()
             .expect("valid caller identity"),
         runtime: RuntimeSessionId::try_from(Box::from(runtime)).expect("valid caller identity"),
+    }
+}
+
+#[test]
+fn an_authority_revision_keeps_its_exact_value() {
+    for value in [0, 1, u64::MAX] {
+        let revision = AuthorityRevision::from(value);
+        assert_eq!(revision, AuthorityRevision::new(value));
+        assert_eq!(revision.get(), value);
+        assert_eq!(revision.to_string(), value.to_string());
+        assert_eq!(revision.is_zero(), value == 0);
     }
 }
 
