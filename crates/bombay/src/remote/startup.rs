@@ -22,6 +22,13 @@ pub enum TransportStartupError {
     },
     /// Capacity exceeds the native semaphore representation.
     QueryLimitExcessive,
+    /// The wire limits admit a message the network's buffers cannot carry.
+    WireLimitsExceedTransport {
+        /// Input plus proof bytes the wire limits admit.
+        limit_bytes: usize,
+        /// [`Network::max_deliverable_message_bytes`](crate::remote::Network::max_deliverable_message_bytes).
+        deliverable_bytes: usize,
+    },
     /// The native connection could not open; original inputs remain owned.
     Open { cause: Box<dyn Error + Send + Sync> },
     /// No entered Tokio host is available.
@@ -48,6 +55,13 @@ impl fmt::Display for TransportStartupError {
             Self::QueryLimitExcessive => {
                 formatter.write_str("retained query capacity exceeds the native supported maximum")
             }
+            Self::WireLimitsExceedTransport {
+                limit_bytes,
+                deliverable_bytes,
+            } => write!(
+                formatter,
+                "the wire limits admit {limit_bytes} bytes but the network delivers at most {deliverable_bytes}"
+            ),
             Self::Open { .. } => formatter.write_str("native mesh transport startup failed"),
             Self::Host { cause } => write!(
                 formatter,
@@ -79,6 +93,7 @@ impl Error for TransportStartupError {
             Self::Unsupported { .. }
             | Self::CredentialPath { .. }
             | Self::QueryLimitExcessive
+            | Self::WireLimitsExceedTransport { .. }
             | Self::HostFlavor { .. } => None,
         }
     }

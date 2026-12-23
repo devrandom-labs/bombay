@@ -652,6 +652,11 @@ the node AID, deployment, tenant, `Network`, assurance, wire limits
 (`DEFAULT_MESH_WIRE_LIMITS` allows a 16 KiB proof), request/reply proof
 protection and verification, and optional `authorize_inbound`,
 `authorize_forwarding`, `grant_issuer` and `authority_revision` hooks.
+Wire limits and `Network` buffers go together: startup refuses limits whose
+input and proof bytes exceed `Network::max_deliverable_message_bytes()`
+(`TransportStartupError::WireLimitsExceedTransport`). Pair
+`MeshWireLimits::high_assurance()` with
+`Network::with_wire_profile(WireProfile::HighAssurance)`.
 `Network` exposes all three first-class Zenoh mesh roles (`NetworkLayout`):
 
 - `Network::client(connect, deployment_roots)` (`NetworkLayout::Client`) —

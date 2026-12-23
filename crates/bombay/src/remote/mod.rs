@@ -35,7 +35,7 @@ pub(crate) use mesh::{Exposure, Mesh, Responder, actor_key};
 pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 pub use network::{
     ConnectEndpoints, ConnectStrategy, ConnectionEndpoints, CredentialSource, LinkKeepAlive,
-    LinkKeepAliveError, Network, NetworkLayout, NetworkLayoutKind,
+    LinkKeepAliveError, Network, NetworkLayout, NetworkLayoutKind, WireProfile,
 };
 pub use outbox::{
     InboundOutboxDelivery, OUTBOX_WIRE_SCHEMA_VERSION, OutboxDeliveryOutcome, OutboxExposure,

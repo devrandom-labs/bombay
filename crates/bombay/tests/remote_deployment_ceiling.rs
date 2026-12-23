@@ -58,8 +58,6 @@ const CALLER_C: &str = "DGNhbGxlci1jAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CALLER_D: &str = "DGNhbGxlci1kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECRET: u64 = 0x5eed;
 
-/// Mirrors `crates/bombay/src/remote/network.rs::DATA_BATCHES`.
-const DATA_BATCHES: usize = 5;
 /// Mirrors `crates/bombay/src/remote/mesh.rs::IN_FLIGHT`.
 const HOST_ROUTE_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(64).expect("positive route limit");
 const BOUND: NonZeroUsize = NonZeroUsize::new(2).expect("positive test bound");
@@ -633,6 +631,8 @@ fn network_buffer_bytes(
         batch_bytes,
         receive_buffer_bytes,
         reassembly_bytes,
+        tx_data_batches,
+        wait_before_drop: _,
     } = network;
     let active_links = max_sessions.get().min(max_tls_connections.get());
     let pending_links = match omit {
@@ -651,7 +651,7 @@ fn network_buffer_bytes(
     let reassembly = checked_mul(total_links, reassembly_per_link)?;
     let batch_per_link = match omit {
         Some(ByteContributor::BatchBytes) => 0,
-        _ => checked_mul(DATA_BATCHES, usize::from(batch_bytes.get()))?,
+        _ => checked_mul(tx_data_batches.get(), usize::from(batch_bytes.get()))?,
     };
     let tx_batches = checked_mul(total_links, batch_per_link)?;
     let retained_queries = match (role, omit) {
@@ -846,6 +846,8 @@ fn clone_network(source: &Network, layout: NetworkLayout) -> Network {
         batch_bytes: source.batch_bytes,
         receive_buffer_bytes: source.receive_buffer_bytes,
         reassembly_bytes: source.reassembly_bytes,
+        tx_data_batches: source.tx_data_batches,
+        wait_before_drop: source.wait_before_drop,
     }
 }
 

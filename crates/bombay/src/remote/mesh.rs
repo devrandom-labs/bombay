@@ -50,7 +50,7 @@ use super::placement::{DeclaredDiscovery, PlacedSessionEnd};
 use super::query_execution::RemoteCaller;
 use super::query_execution::WrongHostRechecks;
 use super::topic::{TopicLifecycleRegistry, TopicSequenceKey};
-use super::{TransportSession, json};
+use super::{TransportSession, TransportStartupError, json};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
 use crate::domain::wire::query::{
     OperationMutability, OwnershipEpoch, QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
@@ -304,6 +304,20 @@ impl<Id: MeshIdentity> Mesh<Id> {
         check_assurance(mode, assurance).map_err(MeshStartupError::Identity)?;
         let _validated_node_key =
             node_key(identity.deployment(), identity.node_aid()).map_err(MeshStartupError::Key)?;
+        let limits = identity.wire_limits();
+        let limit_bytes = limits
+            .input_bytes
+            .get()
+            .saturating_add(limits.proof_bytes.get());
+        let deliverable_bytes = identity.network().max_deliverable_message_bytes();
+        if limit_bytes > deliverable_bytes {
+            return Err(MeshStartupError::Transport(
+                TransportStartupError::WireLimitsExceedTransport {
+                    limit_bytes,
+                    deliverable_bytes,
+                },
+            ));
+        }
         let session = TransportSession::open(identity.network())
             .await
             .map_err(MeshStartupError::Transport)?;
@@ -332,7 +346,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 runtime: runtime.clone(),
             },
             controller: PrincipalAid::from(identity.node_aid().clone()),
-            limits: identity.wire_limits(),
+            limits,
             outbound_queries,
             started_at: Instant::now(),
             route_cache: Mutex::new(route_cache),

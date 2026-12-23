@@ -3,7 +3,7 @@
 use super::super::startup::TransportStartupError;
 use super::{
     ConnectStrategy, ConnectionEndpoints, CredentialSource, LinkKeepAlive, LinkKeepAliveError,
-    Network, NetworkLayout,
+    Network, NetworkLayout, WireProfile,
 };
 use serde_json::{Value, json};
 use std::error::Error;
@@ -57,6 +57,8 @@ fn peer() -> Network {
         batch_bytes: NonZeroU16::MAX,
         receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
         reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
+        tx_data_batches: NonZeroUsize::new(3).unwrap(),
+        wait_before_drop: Duration::from_micros(1_500),
     }
 }
 
@@ -816,7 +818,7 @@ fn query_publication_sets_data_batch_capacity_in_every_layout() {
         let network = Network { layout, ..peer() };
         let config = network.to_configuration().unwrap();
         let size = config.transport().link().tx().queue().size();
-        assert_eq!(*size.data(), 5);
+        assert_eq!(*size.data(), 3);
         assert_eq!(
             [
                 *size.control(),
@@ -833,7 +835,7 @@ fn query_publication_sets_data_batch_capacity_in_every_layout() {
 }
 
 #[test]
-fn query_publication_disables_drop_queue_refill_wait_in_every_layout() {
+fn query_publication_bounds_drop_queue_refill_wait_in_microseconds_in_every_layout() {
     for layout in query_layouts() {
         let network = Network { layout, ..peer() };
         let config = network.to_configuration().unwrap();
@@ -845,7 +847,7 @@ fn query_publication_disables_drop_queue_refill_wait_in_every_layout() {
             .congestion_control()
             .drop()
             .wait_before_drop();
-        assert_eq!(*wait, 0);
+        assert_eq!(*wait, 1_500);
     }
 }
 
@@ -1091,6 +1093,115 @@ fn assert_bounded_defaults(network: &Network) {
         ),
         (64, 16, 16, 16, 8_192, 1 << 20, 1 << 16)
     );
+    assert_eq!(network.tx_data_batches.get(), 8);
+    assert_eq!(network.wait_before_drop, Duration::from_millis(25));
+}
+
+#[test]
+fn wire_profiles_couple_every_buffer_and_restore_each_other() {
+    assert_eq!(WireProfile::default(), WireProfile::Standard);
+    let high = peer().with_wire_profile(WireProfile::HighAssurance);
+    assert_eq!(
+        (
+            high.batch_bytes.get(),
+            high.tx_data_batches.get(),
+            high.reassembly_bytes.get(),
+            high.receive_buffer_bytes.get(),
+            high.wait_before_drop,
+        ),
+        (65_535, 16, 1 << 20, 2 << 20, Duration::from_millis(25))
+    );
+    let config = high.to_configuration().unwrap();
+    let queue = config.transport().link().tx().queue();
+    assert_eq!(*queue.size().data(), 16);
+    assert_eq!(
+        *queue.congestion_control().drop().wait_before_drop(),
+        25_000
+    );
+
+    let standard = high.with_wire_profile(WireProfile::Standard);
+    assert_eq!(
+        (
+            standard.batch_bytes.get(),
+            standard.tx_data_batches.get(),
+            standard.reassembly_bytes.get(),
+            standard.receive_buffer_bytes.get(),
+            standard.wait_before_drop,
+        ),
+        (8_192, 8, 1 << 16, 1 << 20, Duration::from_millis(25))
+    );
+}
+
+#[test]
+fn deliverable_bytes_reserve_two_batches_and_stay_within_reassembly() {
+    let sized = |batches: usize, reassembly: usize| {
+        Network {
+            batch_bytes: NonZeroU16::new(8_192).unwrap(),
+            tx_data_batches: NonZeroUsize::new(batches).unwrap(),
+            reassembly_bytes: NonZeroUsize::new(reassembly).unwrap(),
+            ..peer()
+        }
+        .max_deliverable_message_bytes()
+    };
+    assert_eq!(sized(1, 1 << 16), 0);
+    assert_eq!(sized(2, 1 << 16), 0);
+    assert_eq!(sized(3, 1 << 16), 8_192);
+    assert_eq!(sized(10, 1 << 16), 1 << 16);
+    assert_eq!(sized(11, 1 << 16), 1 << 16);
+    assert_eq!(sized(usize::MAX, usize::MAX), usize::MAX);
+
+    let standard = peer().with_wire_profile(WireProfile::Standard);
+    assert_eq!(standard.max_deliverable_message_bytes(), 49_152);
+    let high = peer().with_wire_profile(WireProfile::HighAssurance);
+    assert_eq!(high.max_deliverable_message_bytes(), 917_490);
+}
+
+#[test]
+fn outbound_queue_settings_refuse_values_the_sdk_would_not_check() {
+    let batches = |count: usize| Network {
+        tx_data_batches: NonZeroUsize::new(count).unwrap(),
+        ..peer()
+    };
+    for accepted in [1, 16] {
+        let config = batches(accepted).to_configuration().unwrap();
+        assert_eq!(
+            *config.transport().link().tx().queue().size().data(),
+            accepted
+        );
+    }
+    for refused in [17, usize::MAX] {
+        assert!(matches!(
+            batches(refused).to_configuration(),
+            Err(TransportStartupError::Unsupported {
+                field: "transport/link/tx/queue/size/data"
+            })
+        ));
+    }
+
+    let waiting = |wait_before_drop: Duration| {
+        Network {
+            wait_before_drop,
+            ..peer()
+        }
+        .to_configuration()
+    };
+    let longest = Duration::from_micros(i64::MAX.unsigned_abs());
+    for (accepted, micros) in [(Duration::ZERO, 0), (longest, i64::MAX)] {
+        let config = waiting(accepted).unwrap();
+        let queue = config.transport().link().tx().queue();
+        assert_eq!(
+            *queue.congestion_control().drop().wait_before_drop(),
+            micros
+        );
+    }
+    for refused in [longest + Duration::from_micros(1), Duration::MAX] {
+        assert!(matches!(
+            waiting(refused),
+            Err(TransportStartupError::Unsupported {
+                field: "transport/link/tx/queue/congestion_control/drop/wait_before_drop"
+            })
+        ));
+    }
 }
 
 #[test]

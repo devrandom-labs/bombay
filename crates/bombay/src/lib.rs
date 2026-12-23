@@ -143,7 +143,7 @@ pub mod remote {
         TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
         TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, TransportStartupError,
         UnreleasedClaim, UnsubscribeTopicEffect, VerifiedReplyFrame, WireEncoding,
-        WireExpectedEpoch, WireQueryDirective, WireResponderGrant, WithdrawalUpdate,
+        WireExpectedEpoch, WireProfile, WireQueryDirective, WireResponderGrant, WithdrawalUpdate,
         ZenohOutboxError, ZenohOutboxTransport, decode_query_directive, decode_reply_frame,
         decode_responder_grant, discovery, encode_query_directive, encode_responder_grant, json,
         key, outbox_key, outbox_protocol_name, query, request_binding, topic_wire,

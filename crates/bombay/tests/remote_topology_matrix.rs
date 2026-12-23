@@ -711,33 +711,33 @@ async fn verify_role_self_call(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_zenoh_role_supports_authenticated_self_calls() {
     timeout(BOUND, async {
-        verify_role_self_call(
+        Box::pin(verify_role_self_call(
             TopologyPattern::PeerAsymmetric,
             NodeRole::Peer,
             PEER_A,
             PEER_B,
-        )
+        ))
         .await;
-        verify_role_self_call(
+        Box::pin(verify_role_self_call(
             TopologyPattern::PeerAsymmetric,
             NodeRole::Peer,
             PEER_B,
             PEER_A,
-        )
+        ))
         .await;
-        verify_role_self_call(
+        Box::pin(verify_role_self_call(
             TopologyPattern::ClientAndRouter,
             NodeRole::Router,
             ROUTER_A,
             CLIENT_A,
-        )
+        ))
         .await;
-        verify_role_self_call(
+        Box::pin(verify_role_self_call(
             TopologyPattern::ClientAndRouter,
             NodeRole::Client,
             CLIENT_A,
             ROUTER_A,
-        )
+        ))
         .await;
     })
     .await

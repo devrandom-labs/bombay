@@ -10,19 +10,24 @@ use std::time::Duration;
 use zenoh_config::qos::{CongestionControlConf, QosOverwriteMessage, QosOverwrites};
 use zenoh_config::{
     Config, EndPoint, EndPoints, InterceptorFlow, LinkTxConf, ModeDependentValue,
-    QosOverwriteItemConf, SecretValue, ShmConf, TLSConf, WhatAmI,
+    QosOverwriteItemConf, QueueSizeConf, SecretValue, ShmConf, TLSConf, WhatAmI,
 };
 use zenoh_protocol::core::{Locators, LocatorsStrategy};
 
 const MIN_BATCH_BYTES: u16 = 4_096;
-// Allow three reply fragments and their final marker behind a batch held by the writer.
-const DATA_BATCHES: usize = 5;
 const MAX_CREDENTIAL_FILE_BYTES: NonZeroU32 = NonZeroU32::new(65_536).unwrap();
 const DEFAULT_RETAINED_QUERIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 const DEFAULT_LINKS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const DEFAULT_BATCH_BYTES: NonZeroU16 = NonZeroU16::new(8_192).unwrap();
 const DEFAULT_RECEIVE_BUFFER_BYTES: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
 const DEFAULT_REASSEMBLY_BYTES: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
+const DEFAULT_TX_DATA_BATCHES: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+const DEFAULT_WAIT_BEFORE_DROP: Duration = Duration::from_millis(25);
+const HIGH_ASSURANCE_RECEIVE_BUFFER_BYTES: NonZeroU32 = NonZeroU32::new(2 << 20).unwrap();
+const HIGH_ASSURANCE_REASSEMBLY_BYTES: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
+const HIGH_ASSURANCE_TX_DATA_BATCHES: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+// One batch held by the link writer and one for the query's final marker.
+const RESERVED_TX_BATCHES: usize = 2;
 const MIN_LINK_LEASE_MILLIS: u64 = 1_000;
 const MAX_LINK_LEASE_MILLIS: u64 = 600_000;
 const MIN_KEEP_ALIVES_PER_LEASE: u16 = 2;
@@ -203,6 +208,18 @@ impl Default for LinkKeepAlive {
     }
 }
 
+/// Coupled link buffer sizes for one class of wire limits ([`Network::with_wire_profile`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WireProfile {
+    /// 8 KiB batches, 8 queued data batches, 64 KiB reassembly and a 1 MiB receive buffer,
+    /// for [`DEFAULT_MESH_WIRE_LIMITS`](crate::remote::DEFAULT_MESH_WIRE_LIMITS).
+    #[default]
+    Standard,
+    /// 64 KiB - 1 batches, 16 queued data batches, 1 MiB reassembly and a 2 MiB receive
+    /// buffer, for [`MeshWireLimits::high_assurance`](crate::remote::MeshWireLimits::high_assurance).
+    HighAssurance,
+}
+
 /// Explicit addresses, identities and native capacity for one Application.
 #[derive(Debug)]
 pub struct Network {
@@ -226,6 +243,13 @@ pub struct Network {
     pub receive_buffer_bytes: NonZeroU32,
     /// Maximum logical fragment bytes per receive reassembly buffer.
     pub reassembly_bytes: NonZeroUsize,
+    /// Outbound data batches one link can queue, each up to [`Self::batch_bytes`].
+    /// Startup refuses more than 16, the SDK's maximum.
+    pub tx_data_batches: NonZeroUsize,
+    /// How long a droppable message waits for a free outbound batch, in whole microseconds.
+    /// The SDK adds at most 50 ms across the later fragments of one message. The sending
+    /// thread blocks for this wait; zero drops at once, even between two fragments.
+    pub wait_before_drop: Duration,
 }
 
 /// Closed topology role classification for [`NetworkLayout`] (`B13`).
@@ -370,7 +394,7 @@ impl Network {
 
     /// `layout` with [`LinkKeepAlive::standard()`] and bounded native capacity: 64
     /// retained queries, 16 sessions, pending links and TLS connections, an 8 KiB
-    /// batch offer, a 1 MiB receive buffer and 64 KiB reassembly. Every field stays public.
+    /// batch offer and the other buffers of [`WireProfile::Standard`]. Every field stays public.
     #[must_use]
     pub const fn with_defaults(layout: NetworkLayout, deployment_roots: CredentialSource) -> Self {
         Self::with_link_keep_alive(layout, deployment_roots, LinkKeepAlive::standard())
@@ -392,22 +416,53 @@ impl Network {
             batch_bytes: DEFAULT_BATCH_BYTES,
             receive_buffer_bytes: DEFAULT_RECEIVE_BUFFER_BYTES,
             reassembly_bytes: DEFAULT_REASSEMBLY_BYTES,
+            tx_data_batches: DEFAULT_TX_DATA_BATCHES,
+            wait_before_drop: DEFAULT_WAIT_BEFORE_DROP,
         }
     }
 }
 
 impl Network {
-    /// Size link batching (`64 KiB - 1`), fragment reassembly (`1 MiB`), and
-    /// unicast receive buffer (`2 MiB`) for [`MeshWireLimits::high_assurance`](crate::remote::MeshWireLimits::high_assurance)
-    /// binary payloads and post-quantum multisig proofs (`B12`).
+    /// Size batching, the outbound queue, reassembly and the receive buffer together for
+    /// `profile`, with a 25 ms [`Self::wait_before_drop`] (`B12`).
     #[must_use]
-    pub const fn with_high_assurance_buffers(mut self) -> Self {
-        self.batch_bytes = NonZeroU16::MAX;
-        self.reassembly_bytes =
-            const { NonZeroUsize::new(1 << 20).expect("1 MiB reassembly is positive") };
-        self.receive_buffer_bytes =
-            const { NonZeroU32::new(2 << 20).expect("2 MiB receive buffer is positive") };
+    pub const fn with_wire_profile(mut self, profile: WireProfile) -> Self {
+        match profile {
+            WireProfile::Standard => {
+                self.batch_bytes = DEFAULT_BATCH_BYTES;
+                self.tx_data_batches = DEFAULT_TX_DATA_BATCHES;
+                self.reassembly_bytes = DEFAULT_REASSEMBLY_BYTES;
+                self.receive_buffer_bytes = DEFAULT_RECEIVE_BUFFER_BYTES;
+            }
+            WireProfile::HighAssurance => {
+                self.batch_bytes = NonZeroU16::MAX;
+                self.tx_data_batches = HIGH_ASSURANCE_TX_DATA_BATCHES;
+                self.reassembly_bytes = HIGH_ASSURANCE_REASSEMBLY_BYTES;
+                self.receive_buffer_bytes = HIGH_ASSURANCE_RECEIVE_BUFFER_BYTES;
+            }
+        }
+        self.wait_before_drop = DEFAULT_WAIT_BEFORE_DROP;
         self
+    }
+
+    /// Bytes of one message these buffers carry without waiting for the link to drain:
+    /// the queued batches less one held by the writer and one for the query's final marker,
+    /// capped by [`Self::reassembly_bytes`]. Route keys and framing also use these bytes.
+    ///
+    /// Startup refuses wire limits whose input and proof bytes together exceed this.
+    #[must_use]
+    pub const fn max_deliverable_message_bytes(&self) -> usize {
+        let queued = self
+            .tx_data_batches
+            .get()
+            .saturating_sub(RESERVED_TX_BATCHES)
+            .saturating_mul(self.batch_bytes.get() as usize);
+        let reassembled = self.reassembly_bytes.get();
+        if queued < reassembled {
+            queued
+        } else {
+            reassembled
+        }
     }
 
     #[expect(
@@ -447,6 +502,18 @@ impl Network {
                 field: "transport/unicast/accept_pending",
             });
         }
+        // The SDK's own `data` setter accepts any count and the link would panic on it.
+        if self.tx_data_batches.get() > QueueSizeConf::MAX {
+            return Err(TransportStartupError::Unsupported {
+                field: "transport/link/tx/queue/size/data",
+            });
+        }
+        // The SDK reads this setting as microseconds, and a negative one as unbounded.
+        let Ok(wait_before_drop_micros) = i64::try_from(self.wait_before_drop.as_micros()) else {
+            return Err(TransportStartupError::Unsupported {
+                field: "transport/link/tx/queue/congestion_control/drop/wait_before_drop",
+            });
+        };
         // Zenoh's setters return rejected setting values. Report the field
         // here so diagnostics never include credential contents.
         let mut config = Config::default();
@@ -486,7 +553,7 @@ impl Network {
             .tx
             .queue
             .size
-            .set_data(DATA_BATCHES)
+            .set_data(self.tx_data_batches.get())
             .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/tx/queue/size/data",
             })?;
@@ -504,7 +571,6 @@ impl Network {
             .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/rx/max_message_size",
             })?;
-        // This removes native refill waiting, not SDK locks or serialization.
         config
             .transport
             .link
@@ -512,7 +578,7 @@ impl Network {
             .queue
             .congestion_control
             .drop
-            .set_wait_before_drop(0)
+            .set_wait_before_drop(wait_before_drop_micros)
             .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/tx/queue/congestion_control/drop/wait_before_drop",
             })?;
