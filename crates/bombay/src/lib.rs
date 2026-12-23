@@ -90,6 +90,10 @@ pub mod remote {
         ExposedVirtualActors, KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor,
         RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
     };
+    pub use crate::ports::identity::{
+        DelegationChain, DelegationDepth, DelegationGrant, DelegationLimits, DelegationRoot,
+        GrantAuthority, GrantId, GrantParent, GrantRefusal,
+    };
     pub use crate::remote_adapter::{
         AcceptedMilestone, AcceptedReplyFrame, AdvertisedProtocol, AdvertisementEndpoint,
         AdvertisementError, AdvertisementLimits, AdvertisementRoute, AdvertisementVersion,

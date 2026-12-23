@@ -314,6 +314,8 @@ name = "bombay-axum"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "libc",
+ "thiserror",
  "tokio",
 ]
 
@@ -901,9 +903,9 @@ dependencies = [
 
 [[package]]
 name = "cesr-rs"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe23b17a9ec71fac4308376fb579f9eebb632111b71c3710f2c106a97dee3237"
+checksum = "6018de1a568134f7aa2c829add63b0c814a837ec9bc8fdcd16d671f9737f061f"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -2198,9 +2200,9 @@ dependencies = [
 
 [[package]]
 name = "keri-events"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67282be57e8e33f8d8424159ab031d5e2964556af1c1e287ce67ac822d6e6929"
+checksum = "036b7f34b25f59bcfa3ba99177cb9323318f87ba24d60932d586beac607941df"
 dependencies = [
  "cesr-rs",
  "thiserror",

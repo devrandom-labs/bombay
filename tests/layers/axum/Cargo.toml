@@ -15,4 +15,8 @@ path = "../../../crates/bombay/src/http/mod.rs"
 
 [dependencies]
 axum = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

@@ -2,7 +2,9 @@
 
 use core::future::Future;
 use core::marker::PhantomData;
+use core::num::NonZeroUsize;
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -11,6 +13,12 @@ use actor_runtime::behavior::{
     Actions, BehaviorActed, CreateChild, CreationSequence, Creations, EstablishedDelivery,
     EstablishedRecipient, Never, NoBirths, NoSends, Step, Stopped, User, delegate_transition,
     initialize,
+};
+use actor_runtime::ports::identity::{
+    ActorHost, ActorName, AuthorityTime, CallerSession, DelegationChain, DelegationDepth,
+    DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, GrantAuthority, GrantParent,
+    GrantRefusal, IssuerAuthority, Operation, OperationName, OperationPermission, ProtocolName,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
 };
 use actor_runtime::prelude::{Protocol, StopOnShutdown};
 use actor_runtime::{
@@ -334,4 +342,102 @@ async fn renamed_method_actor_answers_through_its_generated_client() {
     within(app.shutdown())
         .await
         .expect("the renamed application retires clean");
+}
+
+#[test]
+fn downstream_crate_calls_delegation_chain_authorize_with_exported_grant_authority() {
+    let caller = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse()
+        .expect("valid caller AID");
+    let controller = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse()
+        .expect("valid controller AID");
+    let host = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse()
+        .expect("valid host AID");
+    let grant_id = "EHJvb3QtZ3JhbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse()
+        .expect("valid grant ID");
+    let deployment = DeploymentId::try_from(Box::from("test-deployment")).expect("deployment");
+    let scope = RequestScope {
+        tenant: TenantId::try_from(Box::from("test-tenant")).expect("tenant"),
+        actor: ScopedActorId {
+            controller,
+            name: ActorName::try_from(Box::from("counter")).expect("actor"),
+        },
+        protocol: ProtocolName::try_from(Box::from("counter-v1")).expect("protocol"),
+        operation: Operation {
+            name: OperationName::try_from(Box::from("read")).expect("operation"),
+            permission: OperationPermission::Send,
+        },
+    };
+    let request = RequestBinding {
+        caller: CallerSession {
+            principal: caller,
+            runtime: RuntimeSessionId::try_from(Box::from("caller-rt")).expect("runtime"),
+        },
+        deployment: deployment.clone(),
+        scope: scope.clone(),
+        target: ActorHost {
+            node: host,
+            runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("host runtime"),
+            generation: 1,
+        },
+        sequence: 1,
+        grant_issuer: scope.actor.controller.clone(),
+        authority_revision: 1,
+        forwarding: None,
+    };
+    let grant = DelegationGrant {
+        id: grant_id,
+        deployment: deployment.clone(),
+        parent: GrantParent::Root,
+        issuer: request.grant_issuer.clone(),
+        subject: request.caller.principal.clone(),
+        issuer_revision: 1,
+        expires_at: AuthorityTime(100),
+        scopes: BTreeSet::from([scope.clone()]),
+    };
+    let chain = DelegationChain::new(
+        vec![grant],
+        DelegationLimits {
+            depth: NonZeroUsize::MIN,
+            scopes_per_grant: NonZeroUsize::MIN,
+        },
+    )
+    .expect("valid single-link delegation");
+    let root = DelegationRoot {
+        deployment,
+        issuer: request.grant_issuer.clone(),
+        expires_at: AuthorityTime(100),
+        depth: DelegationDepth::UpTo(NonZeroUsize::MIN),
+        scopes: BTreeSet::from([scope]),
+    };
+    let issuers = BTreeMap::from([(
+        request.grant_issuer.clone(),
+        IssuerAuthority::Active { revision: 1 },
+    )]);
+
+    assert_eq!(
+        chain.authorize(
+            &request,
+            GrantAuthority {
+                root: &root,
+                issuers: &issuers,
+                now: AuthorityTime(50),
+            },
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        chain.authorize(
+            &request,
+            GrantAuthority {
+                root: &root,
+                issuers: &issuers,
+                now: AuthorityTime(100),
+            },
+        ),
+        Err(GrantRefusal::Expired)
+    );
 }

@@ -2,6 +2,7 @@ pub(crate) mod active_grant;
 pub(crate) mod endpoint;
 pub(crate) mod environment;
 pub(crate) mod execution;
+pub(crate) mod identity;
 pub(crate) mod ingress;
 pub(crate) mod mailbox;
 pub(crate) mod observation;

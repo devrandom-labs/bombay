@@ -55,11 +55,12 @@ use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, Sequence
 use crate::domain::wire::query::{
     OperationMutability, OwnershipEpoch, QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
 };
+use crate::local::identity::check_assurance;
 use crate::ports::identity::{
     AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode, EvidenceClaims,
     ForwardingRefusal, IdentityAssurance, NodeAid, OperationPermission, PrincipalAid,
     ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding, RouteCache,
-    RuntimeSessionId, VerificationContext, VerificationFailure, VerificationInput, check_assurance,
+    RuntimeSessionId, VerificationContext, VerificationFailure, VerificationInput,
 };
 
 const KEY_PREFIX: &str = "bombay/v1";
