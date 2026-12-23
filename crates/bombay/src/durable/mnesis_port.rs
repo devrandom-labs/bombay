@@ -904,6 +904,10 @@ where
                 self.escalate_fatal_fault();
             }
             let version = answer.receipt.version;
+            progress.settle(Resolution::Committed {
+                answer,
+                receipt_check,
+            });
             match cache {
                 Ok(cache) => {
                     writer.floor = version;
@@ -921,10 +925,6 @@ where
                 }
                 Err(_) => writer.cache = Cache::Reload,
             }
-            progress.settle(Resolution::Committed {
-                answer,
-                receipt_check,
-            });
             return Run::Settled;
         }
         let discarded = prepared.discard();
