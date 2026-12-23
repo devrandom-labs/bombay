@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{Notify, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::{Barrier, Notify, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use super::super::discovery;
@@ -41,17 +41,18 @@ use super::{
     json, node_key,
 };
 use crate::application::{App, DispatchError, RemoteActor};
-use crate::domain::auth::ReplayRefusal;
+use crate::domain::auth::{ReplayRefusal, ReplayWindow};
 use crate::domain::wire::query::OperationMutability;
 use crate::ports::identity::{
     ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits,
-    AdvertisementRouteInput, AdvertisementVersion, AuthorityTime, AuthorizationDenial,
-    CallerSession, CompatibilityRequirement, DeploymentId, DeploymentMode, DiscoveryEpoch,
-    EvidenceClaims, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, IdentityAssurance,
-    NodeAdvertisement, NodeAdvertisementInput, NodeAid, OperationPermission, PrincipalAid,
-    ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding, RouteResolution,
-    RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
+    AdvertisementRouteInput, AdvertisementVersion, AuthorityRevision, AuthorityTime,
+    AuthorizationDenial, CallerSession, CompatibilityRequirement, DeploymentId, DeploymentMode,
+    DiscoveryEpoch, EvidenceClaims, ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
+    IdentityAssurance, NodeAdvertisement, NodeAdvertisementInput, NodeAid, OperationPermission,
+    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    RouteResolution, RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
+use crate::ports::topic::TopicName;
 use crate::remote::{DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, Network, request_binding};
 use crate::remote_adapter::envelope::{self, EnvelopeError, ForwardedProofs};
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
@@ -721,6 +722,92 @@ async fn denied_callers_claim_no_replay_session_and_a_full_window_refuses_new_se
         ),
         "{refused:?}"
     );
+    meshes.close().await;
+}
+
+/// The racers pass every check together, but only one can reserve the only replay slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_admitted_subscription_is_counted_as_a_remote_session() {
+    const ROUNDS: usize = 200;
+    const RACERS: usize = 4;
+
+    let meshes = Meshes::open(|identity| identity).await;
+    for round in 0..ROUNDS {
+        *meshes.host.replay.lock().unwrap() = ReplayWindow::new(NonZeroUsize::MIN);
+        let topic = TopicName::try_from(format!("events/{round}").as_str()).unwrap();
+        let start = Arc::new(Barrier::new(RACERS));
+        let mut racers = JoinSet::new();
+        for racer in 0..RACERS {
+            let mut binding = meshes.binding(NODE, "subscribe");
+            binding.caller.runtime = runtime(&format!("racer-{racer}"));
+            let request = meshes.sealed(&binding).await;
+            let (host, topic, start) =
+                (Arc::clone(&meshes.host), topic.clone(), Arc::clone(&start));
+            racers.spawn(async move {
+                start.wait().await;
+                host.admit_topic_subscription(
+                    &request.protected,
+                    &request.proof,
+                    &protocol(),
+                    &topic,
+                )
+                .await
+            });
+        }
+        let outcomes = racers.join_all().await;
+        let admitted = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Ok(Admission::Call { .. })))
+            .count();
+        let refused = outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    Err(InboundRefusal::Replay(ReplayRefusal::SessionCapacity))
+                )
+            })
+            .count();
+        assert_eq!([admitted, refused], [1, RACERS - 1], "{outcomes:?}");
+        let report = meshes
+            .host
+            .evict_topic_subscriber(
+                &topic,
+                &meshes.caller.identity.principal(),
+                AuthorityRevision::new(1),
+            )
+            .await;
+        assert_eq!(report.known_remote_sessions, 1, "round {round}");
+    }
+    meshes.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_evicted_during_its_admission_is_not_remembered() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let topic = TopicName::try_from("events/orders").unwrap();
+    let binding = meshes.binding(NODE, "subscribe");
+    let request = meshes.sealed(&binding).await;
+    let claims = meshes
+        .host
+        .verify_inbound_proofs(&binding, &request.protected, &request.proof)
+        .await
+        .unwrap();
+    let evict = async || {
+        meshes
+            .host
+            .evict_topic_subscriber(&topic, &binding.caller.principal, AuthorityRevision::new(1))
+            .await
+    };
+
+    assert_eq!(evict().await.known_remote_sessions, 0);
+    assert_eq!(
+        meshes
+            .host
+            .remember_remote_topic_subscriber(&topic, &claims),
+        Err(AuthorizationDenial::Forbidden)
+    );
+    assert_eq!(evict().await.known_remote_sessions, 0);
     meshes.close().await;
 }
 

@@ -23,7 +23,7 @@ default = []
 conformance = []
 durable = ["dep:mnesis", "dep:mnesis-store", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "bombay-durable-drivers/durable"]
 remote = ["bytes/serde", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser"]
-axum = ["dep:axum", "tokio/net"]
+axum = ["dep:axum", "dep:http-body", "tokio/net"]
 
 [dependencies]
 behavior = { workspace = true }
@@ -44,6 +44,7 @@ futures-util = { workspace = true }
 timers = { workspace = true }
 triomphe = { workspace = true }
 axum = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
 mnesis = { workspace = true, optional = true, features = ["derive"] }
 mnesis-store = { workspace = true, optional = true, features = ["json", "subscription"] }
 sha2 = { workspace = true, optional = true }
@@ -58,6 +59,7 @@ zenoh_protocol = { workspace = true, optional = true }
 [dev-dependencies]
 behavior-macros = { workspace = true }
 http-body-util = "0.1.5"
+hyper = "1.11.1"
 tower = { version = "0.5.3", features = ["util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

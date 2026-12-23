@@ -314,6 +314,7 @@ name = "bombay-axum"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "http-body",
  "libc",
  "thiserror",
  "tokio",
@@ -568,7 +569,9 @@ dependencies = [
  "dhat",
  "futures-util",
  "getrandom 0.4.3",
+ "http-body",
  "http-body-util",
+ "hyper",
  "json-event-parser",
  "keri-events",
  "libc",

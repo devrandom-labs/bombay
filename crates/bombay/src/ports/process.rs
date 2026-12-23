@@ -312,6 +312,9 @@ pub enum ProcessPortCommand<Id> {
         id: Id,
     },
     /// Terminate the child's entire OS process group (`-pgid`).
+    ///
+    /// Its `stdin` accepts nothing more, and its `id` stays taken until
+    /// [`ProcessPortEvent::Exited`].
     Terminate {
         /// Target child identifier.
         id: Id,
@@ -353,7 +356,8 @@ pub enum ProcessPortEvent<Id> {
     },
     /// Child process exited and has been reaped (`waitpid`), and its group was killed.
     ///
-    /// Output the group wrote arrives first, as read credit allows. A descendant
+    /// Output the group wrote arrives first: complete frames as read credit allows,
+    /// then an unfinished last line, which costs no credit. A descendant
     /// that left the group and still holds the pipes silently does not delay this.
     Exited {
         /// Logical child identifier.
@@ -373,7 +377,7 @@ pub enum ProcessPortEvent<Id> {
 /// Rejection when a [`ProcessPortCommand`] cannot be admitted by `FramedProcessPort`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessCommandRejection {
-    /// A child with this `Id` is already active in this port.
+    /// A child with this `Id` is running or terminating in this port.
     DuplicateId,
     /// No active child exists under this `Id`.
     UnknownId,

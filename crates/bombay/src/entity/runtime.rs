@@ -10,7 +10,7 @@ use loom::sync::Arc as DirectoryArc;
 use std::sync::Arc as DirectoryArc;
 #[cfg(feature = "durable")]
 use std::sync::Weak;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(feature = "durable")]
 use tokio::sync::Semaphore;
 
@@ -413,44 +413,53 @@ where
         entity_id: EntityId<Id>,
         command: Command,
     ) -> Result<DispatchWait<Id, Command, Port>, AdmissionFailure<Command>> {
-        let (observation, activation_id, dispatch_id) = {
-            let admission = self
-                .inner
-                .admission
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match *admission {
-                EntityAdmission::Open => {}
-                EntityAdmission::Closed => {
-                    return Err(AdmissionFailure::Refused {
-                        command,
-                        reason: Refusal::Shutdown,
-                    });
-                }
+        let admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.dispatch_under(&admission, origin, entity_id, command)
+    }
+
+    /// Dispatch while the caller holds the family's admission lock. Every
+    /// activation starts under it, so a slot the caller just found settled still is.
+    fn dispatch_under(
+        &self,
+        admission: &MutexGuard<'_, EntityAdmission>,
+        origin: Port::Origin,
+        entity_id: EntityId<Id>,
+        command: Command,
+    ) -> Result<DispatchWait<Id, Command, Port>, AdmissionFailure<Command>> {
+        match **admission {
+            EntityAdmission::Open => {}
+            EntityAdmission::Closed => {
+                return Err(AdmissionFailure::Refused {
+                    command,
+                    reason: Refusal::Shutdown,
+                });
             }
-            let (publisher, observation) = affine_pair();
-            let pending = PendingCommand {
-                origin,
-                command,
-                publisher,
-            };
-            let dispatched = self
-                .inner
-                .directory
-                .dispatch(entity_id.clone(), pending)
-                .map_err(|error| match error {
-                    DirectoryError::ActivationIdsExhausted(pending) => {
-                        AdmissionFailure::ActivationIdsExhausted(pending.command)
-                    }
-                    DirectoryError::DispatchIdsExhausted(pending) => {
-                        AdmissionFailure::DispatchIdsExhausted(pending.command)
-                    }
-                })?;
-            let dispatch_id = dispatched.dispatch_id;
-            let activation_id = dispatched.decision.activation_id;
-            self.inner.interpret(dispatched.decision);
-            (observation, activation_id, dispatch_id)
+        }
+        let (publisher, observation) = affine_pair();
+        let pending = PendingCommand {
+            origin,
+            command,
+            publisher,
         };
+        let dispatched = self
+            .inner
+            .directory
+            .dispatch(entity_id.clone(), pending)
+            .map_err(|error| match error {
+                DirectoryError::ActivationIdsExhausted(pending) => {
+                    AdmissionFailure::ActivationIdsExhausted(pending.command)
+                }
+                DirectoryError::DispatchIdsExhausted(pending) => {
+                    AdmissionFailure::DispatchIdsExhausted(pending.command)
+                }
+            })?;
+        let dispatch_id = dispatched.dispatch_id;
+        let activation_id = dispatched.decision.activation_id;
+        self.inner.interpret(dispatched.decision);
         Ok(DispatchWait {
             observation,
             entity_id,

@@ -52,6 +52,12 @@ proptest! {
             let raised = floors.raise(key, AuthorityRevision::new(minimum));
             // A displaced key is recorded again at the request; the overflow floor covers the rest.
             prop_assert!(raised >= AuthorityRevision::new(minimum));
+            // The returned floor is exactly the one that every later check applies.
+            prop_assert_eq!(floors.check(&key, raised), Ok(()));
+            if let Some(below) = raised.get().checked_sub(1) {
+                let refused = floors.check(&key, AuthorityRevision::new(below));
+                prop_assert_eq!(refused, Err(AuthorizationRefusal::Stale));
+            }
 
             reference.retain(|_, floor| *floor > 0);
             let state = floors.state();

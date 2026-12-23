@@ -7,10 +7,12 @@
 use core::time::Duration;
 use std::io;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
+#[cfg(unix)]
+use std::thread::yield_now;
 
 #[cfg(unix)]
 use core::{future::pending, mem::MaybeUninit};
@@ -29,6 +31,10 @@ use crate::ports::process::{ProcessExitDisposition, ProcessSpawnSpec, Terminatio
 /// Forks tried while other threads keep reopening a target descriptor number.
 #[cfg(unix)]
 const SPAWN_ATTEMPTS: usize = 16;
+/// Searches for free target numbers before another fork. One search takes only what is
+/// free at that instant and costs microseconds, where a fork costs milliseconds.
+#[cfg(unix)]
+const HOLD_PASSES_PER_RETRY: usize = 128;
 
 /// A running child with the parent ends of its framed pipes.
 pub(super) struct SpawnedProcess {
@@ -46,7 +52,15 @@ impl SpawnedProcess {
         let mut held_targets = Vec::new();
         for _ in 1..SPAWN_ATTEMPTS {
             match Self::attempt(spec, &mut held_targets) {
-                Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {}
+                Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+                    for _ in 0..HOLD_PASSES_PER_RETRY {
+                        hold_free_targets(
+                            spec.inherited_descriptors.as_slice(),
+                            &mut held_targets,
+                        )?;
+                        yield_now();
+                    }
+                }
                 outcome => return outcome,
             }
         }
@@ -126,12 +140,9 @@ impl ProcessGroupLeader {
     /// Wait until the leader exits, without reaping it. Cancel safe.
     #[cfg(unix)]
     pub(super) async fn exited(&mut self) {
-        loop {
+        while !self.is_waitable() {
             if self.child_signals.recv().await.is_none() {
                 pending::<()>().await;
-            }
-            if self.is_waitable() {
-                return;
             }
         }
     }
@@ -146,18 +157,25 @@ impl ProcessGroupLeader {
         let Some(pid) = self.child.id() else {
             return true;
         };
-        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: `info` is writable, and all-zero bytes are a valid `siginfo_t`.
-        // `waitid` leaves `si_pid` zero while the child runs.
-        unsafe {
-            let result = libc::waitid(
-                libc::P_PID,
-                pid,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            );
-            // An error means someone else already reaped the child.
-            result == -1 || info.assume_init().si_pid() != 0
+        loop {
+            let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+            // SAFETY: `info` is writable.
+            let outcome = check(unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            });
+            match outcome {
+                // SAFETY: all-zero bytes are a valid `siginfo_t`. `waitid` leaves
+                // `si_pid` zero while the child runs.
+                Ok(_success) => return unsafe { info.assume_init().si_pid() } != 0,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                // Someone else already reaped the child.
+                Err(error) => return error.raw_os_error() == Some(libc::ECHILD),
+            }
         }
     }
 
@@ -285,8 +303,8 @@ fn finish_notify_setup() {
 
 /// Which file a descriptor number refers to.
 #[cfg(unix)]
-#[derive(Eq, PartialEq)]
-struct OpenFileIdentity {
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct OpenFileIdentity {
     device: libc::dev_t,
     inode: libc::ino_t,
     mode: libc::mode_t,
@@ -295,7 +313,7 @@ struct OpenFileIdentity {
 #[cfg(unix)]
 impl OpenFileIdentity {
     /// Async-signal-safe. `None` when the number is closed.
-    fn of(descriptor: RawFd) -> Option<Self> {
+    pub(super) fn of(descriptor: RawFd) -> Option<Self> {
         let mut status = MaybeUninit::<libc::stat>::zeroed();
         // SAFETY: `status` is writable, and all-zero bytes are a valid `stat`.
         let status = unsafe {
@@ -312,12 +330,54 @@ impl OpenFileIdentity {
     }
 }
 
+/// The file at a target number just before the fork.
+///
+/// A pipe's inode number is a hash of its kernel address on macOS, and the next
+/// pipe can get the address of a closed one (XNU `bsd/kern/sys_pipe.c`,
+/// `pipe_stat`). The duplicate keeps the pipe open, so the exec error pipe never
+/// has the same identity. Only pipes are held: closing a duplicate of a regular
+/// file would drop the host's POSIX record locks on it.
+#[cfg(unix)]
+pub(super) struct TargetOccupant {
+    pub(super) identity: OpenFileIdentity,
+    _held_pipe: Option<OwnedFd>,
+}
+
+#[cfg(unix)]
+impl TargetOccupant {
+    /// `None` when the number is closed. The duplicate gets a number from
+    /// `first_untargeted`, so it takes no other target.
+    pub(super) fn hold(target: RawFd, first_untargeted: RawFd) -> io::Result<Option<Self>> {
+        let Some(identity) = OpenFileIdentity::of(target) else {
+            return Ok(None);
+        };
+        if identity.mode & libc::S_IFMT != libc::S_IFIFO {
+            return Ok(Some(Self {
+                identity,
+                _held_pipe: None,
+            }));
+        }
+        // SAFETY: `fcntl` accepts any descriptor number.
+        match check(unsafe { libc::fcntl(target, libc::F_DUPFD_CLOEXEC, first_untargeted) }) {
+            Ok(duplicate) => {
+                // SAFETY: `fcntl` just opened `duplicate`, so nothing else owns it.
+                let held = unsafe { OwnedFd::from_raw_fd(duplicate) };
+                Ok(OpenFileIdentity::of(held.as_raw_fd()).map(|identity| Self {
+                    identity,
+                    _held_pipe: Some(held),
+                }))
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 #[cfg(unix)]
 struct DescriptorRelocation {
     source: RawFd,
     target: RawFd,
-    /// What held the target number just before the fork.
-    occupant: Option<OpenFileIdentity>,
+    occupant: Option<TargetOccupant>,
 }
 
 /// Everything the forked child needs, computed before the fork.
@@ -336,22 +396,20 @@ struct ForkedChildIsolation {
 #[cfg(unix)]
 impl ForkedChildIsolation {
     fn prepare(spec: &ProcessSpawnSpec) -> io::Result<Self> {
-        let relocations = spec
-            .inherited_descriptors
-            .as_slice()
+        let descriptors = spec.inherited_descriptors.as_slice();
+        // Targets are contiguous from 3.
+        let first_scrubbed = RawFd::try_from(descriptors.len())
+            .ok()
+            .and_then(|count| count.checked_add(3))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let relocations = descriptors
             .iter()
-            .map(DescriptorRelocation::try_from)
+            .map(|descriptor| DescriptorRelocation::prepare(descriptor, first_scrubbed))
             .collect::<io::Result<Vec<_>>>()?;
-        let last_kept = relocations
-            .iter()
-            .map(|relocation| relocation.target)
-            .fold(libc::STDERR_FILENO, RawFd::max);
         Ok(Self {
             session: spec.group_termination,
             relocations,
-            first_scrubbed: last_kept
-                .checked_add(1)
-                .ok_or(io::ErrorKind::InvalidInput)?,
+            first_scrubbed,
             #[cfg(target_os = "linux")]
             parent_death: spec.parent_death,
             // SAFETY: `getpid` has no preconditions.
@@ -382,8 +440,9 @@ impl ForkedChildIsolation {
     /// reopened since [`Self::prepare`]: it could be the pipe that reports this error.
     fn relocate_inherited(&mut self) -> io::Result<()> {
         for relocation in &self.relocations {
-            let occupant = OpenFileIdentity::of(relocation.target);
-            if occupant.is_some() && occupant != relocation.occupant {
+            let current = OpenFileIdentity::of(relocation.target);
+            let expected = relocation.occupant.as_ref().map(|held| &held.identity);
+            if current.is_some() && current.as_ref() != expected {
                 return Err(io::Error::from_raw_os_error(libc::EBUSY));
             }
         }
@@ -413,16 +472,14 @@ impl ForkedChildIsolation {
 }
 
 #[cfg(unix)]
-impl TryFrom<&InheritedDescriptor> for DescriptorRelocation {
-    type Error = io::Error;
-
-    fn try_from(descriptor: &InheritedDescriptor) -> io::Result<Self> {
+impl DescriptorRelocation {
+    fn prepare(descriptor: &InheritedDescriptor, first_untargeted: RawFd) -> io::Result<Self> {
         let target = RawFd::try_from(descriptor.child_target_fd())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Ok(Self {
             source: descriptor.parent_fd().as_raw_fd(),
             target,
-            occupant: OpenFileIdentity::of(target),
+            occupant: TargetOccupant::hold(target, first_untargeted)?,
         })
     }
 }
@@ -452,7 +509,15 @@ fn duplicate_onto(relocation: &DescriptorRelocation) -> io::Result<()> {
 fn die_with_host(host_pid: libc::pid_t) -> io::Result<()> {
     // SAFETY: these calls take no pointers; `_exit` runs no host destructors.
     unsafe {
-        check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))?;
+        // `prctl` is variadic and reads every argument as `unsigned long`.
+        let unused: libc::c_ulong = 0;
+        check(libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            unused,
+            unused,
+            unused,
+        ))?;
         // A host that died before `prctl` sends no signal.
         if libc::getppid() != host_pid {
             libc::_exit(126);
@@ -487,15 +552,16 @@ pub(super) fn scrub_listed_descriptors_from(first: RawFd) -> io::Result<()> {
     // `struct linux_dirent64`: `d_reclen` at 16..18, `d_type` at 18, then `d_name`.
     const NAME_OFFSET: usize = 19;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    // SAFETY: the path is a NUL-terminated literal.
-    let directory = check(unsafe { libc::open(c"/proc/self/fd".as_ptr(), flags) })?;
+    // SAFETY: the path is a NUL-terminated literal, and the new descriptor gets one owner.
+    let directory =
+        unsafe { OwnedFd::from_raw_fd(check(libc::open(c"/proc/self/fd".as_ptr(), flags))?) };
     let mut buffer = [0_u8; 4_096];
     loop {
         // SAFETY: the kernel writes at most `buffer.len()` bytes into `buffer`.
         let filled = unsafe {
             libc::syscall(
                 libc::SYS_getdents64,
-                directory,
+                directory.as_raw_fd(),
                 buffer.as_mut_ptr(),
                 buffer.len(),
             )

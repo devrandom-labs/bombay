@@ -42,6 +42,24 @@ where
 {
 }
 
+impl<Identity, Command, Port> DispatchWait<Identity, Command, Port>
+where
+    Identity: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Port: LocalEntityRuntime<Identity, Command>,
+{
+    /// Leave the command with the directory unless it was refused at once.
+    fn detach(mut self) -> Result<(), AdmissionFailure<Command>> {
+        let settled = Pin::new(&mut self).poll(&mut Context::from_waker(Waker::noop()));
+        // Dropping an armed wait would cancel the waiter it admitted, and lock admission.
+        self.activation_id = None;
+        match settled {
+            Poll::Ready(outcome) => outcome,
+            Poll::Pending => Ok(()),
+        }
+    }
+}
+
 impl<Identity, Command, Port> Future for DispatchWait<Identity, Command, Port>
 where
     Identity: Clone + Eq + Hash + Send + Sync + 'static,
@@ -126,8 +144,8 @@ where
         }
         let reason = match self.inner.directory.settlement(&entity_id) {
             SlotSettlement::Settled => {
-                drop(admission);
-                return self.dispatch_detached(origin, entity_id, command);
+                let wait = self.dispatch_under(&admission, origin, entity_id, command)?;
+                return wait.detach();
             }
             SlotSettlement::Fence(endpoint) => {
                 return endpoint
@@ -147,24 +165,6 @@ where
             SlotSettlement::Retirement(_) => Refusal::Draining,
         };
         Err(AdmissionFailure::Refused { command, reason })
-    }
-
-    /// Dispatch `command` and leave it with the directory unless it was
-    /// refused at once.
-    fn dispatch_detached(
-        &self,
-        origin: MailAddr,
-        entity_id: EntityId<Id>,
-        command: Command,
-    ) -> Result<(), AdmissionFailure<Command>> {
-        let mut wait = self.dispatch(origin, entity_id, command)?;
-        let settled = Pin::new(&mut wait).poll(&mut Context::from_waker(Waker::noop()));
-        // Dropping an armed wait would cancel the waiter this offer admitted.
-        wait.activation_id = None;
-        match settled {
-            Poll::Ready(outcome) => outcome,
-            Poll::Pending => Ok(()),
-        }
     }
 }
 

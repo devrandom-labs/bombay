@@ -22,7 +22,9 @@ const DEFAULT_BATCH_BYTES: NonZeroU16 = NonZeroU16::new(8_192).unwrap();
 const DEFAULT_RECEIVE_BUFFER_BYTES: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
 const DEFAULT_REASSEMBLY_BYTES: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
 const DEFAULT_TX_DATA_BATCHES: NonZeroUsize = NonZeroUsize::new(8).unwrap();
-const DEFAULT_WAIT_BEFORE_DROP: Duration = Duration::from_millis(25);
+// Five times Zenoh's default, for bursts of fragments, but short enough that a stalled
+// peer cannot hold a worker for long.
+const DEFAULT_WAIT_BEFORE_DROP: Duration = Duration::from_millis(5);
 const HIGH_ASSURANCE_RECEIVE_BUFFER_BYTES: NonZeroU32 = NonZeroU32::new(2 << 20).unwrap();
 const HIGH_ASSURANCE_REASSEMBLY_BYTES: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
 const HIGH_ASSURANCE_TX_DATA_BATCHES: NonZeroUsize = NonZeroUsize::new(16).unwrap();
@@ -248,7 +250,8 @@ pub struct Network {
     pub tx_data_batches: NonZeroUsize,
     /// How long a droppable message waits for a free outbound batch, in whole microseconds.
     /// The SDK adds at most 50 ms across the later fragments of one message. The sending
-    /// thread blocks for this wait; zero drops at once, even between two fragments.
+    /// thread blocks for this wait; zero drops at once, even between two fragments. A
+    /// queue that is already congested drops later droppable messages without waiting.
     pub wait_before_drop: Duration,
 }
 
@@ -424,7 +427,7 @@ impl Network {
 
 impl Network {
     /// Size batching, the outbound queue, reassembly and the receive buffer together for
-    /// `profile`, with a 25 ms [`Self::wait_before_drop`] (`B12`).
+    /// `profile`, with a 5 ms [`Self::wait_before_drop`] (`B12`).
     #[must_use]
     pub const fn with_wire_profile(mut self, profile: WireProfile) -> Self {
         match profile {

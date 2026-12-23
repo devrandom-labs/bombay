@@ -694,10 +694,14 @@ input and proof bytes exceed `Network::max_deliverable_message_bytes()`
   that is already connected keeps its live delivery until it disconnects; the
   report counts such sessions in `known_remote_sessions`.
   `evict_principal(...)` takes the same `AuthorityRevision` and applies to the
-  whole node. A node keeps 4,096 floors for principals and 4,096 for topic
-  subscribers. Beyond that it never forgets a revocation: it reports
-  `RevocationFloorState::Saturated` and applies the highest displaced floor to
-  everyone, which can also refuse authority that was never revoked.
+  whole node. A node keeps 4,096 floors for principals and 1,024 subscriber floors
+  for each topic, so revocations on one topic never affect another. Topics beyond
+  the first 256 revoked on share one more set of 1,024. A full set never forgets a
+  revocation: it reports `RevocationFloorState::Saturated` and applies its highest
+  displaced floor to everyone it covers, which can also refuse authority that was
+  never revoked. Watch for it with `replay_floor_state()` and
+  `topic_subscriber_floor_state(&topic)`. Floors live in memory and start empty
+  after a restart, so your identity provider must refuse revoked authority itself.
 - `Network::mobile_client(connect, deployment_roots)`
   (`NetworkLayout::Client`) — outbound-only mobile / roaming client pairing
   `ConnectStrategy::PriorityFailover` with `LinkKeepAlive::cellular()` (60 s

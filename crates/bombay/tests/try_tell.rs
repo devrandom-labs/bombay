@@ -1,16 +1,19 @@
 //! Non-waiting mailbox attempts: `ActorRef::try_tell`, `LocalClient::try_send`
 //! and `EndpointRef::try_send` return a refused message instead of waiting.
 //!
-//! Every test runs on one thread and fills a mailbox without awaiting, so no
-//! actor can drain it between two attempts.
+//! Every test runs its actors on one thread and does not await between two attempts,
+//! so no actor can drain a mailbox or finish activating in between.
 
 mod application_support;
 
 use core::ptr;
+use std::sync::Barrier;
+use std::thread;
 
 use application_support::{retired_clean, within};
 use bombay::prelude::*;
 use bombay::{MailboxCapacity, Pooled};
+use tokio::runtime::Handle;
 
 /// The mailbox slots `MailboxCapacity::new(1)` provides: the runtime minimum.
 const SLOTS: usize = 2;
@@ -269,6 +272,66 @@ async fn a_virtual_actor_keeps_its_activating_message_and_never_lets_a_later_one
 
     let _report = retired_clean(app).await;
     assert_closed(&inbox);
+}
+
+/// The actor thread is blocked during each race, so no activation can finish: the one
+/// attempt that starts it is admitted, and every other must be refused at once instead of
+/// queueing behind it.
+#[tokio::test(flavor = "current_thread")]
+async fn racing_attempts_on_a_dormant_key_admit_only_the_one_that_activates_it() {
+    const ROUNDS: usize = 500;
+    const RACERS: usize = 4;
+
+    let app = within(
+        App::new()
+            .virtual_actors::<Inbox, String>(VirtualActorPolicy::standard())
+            .start(),
+    )
+    .await
+    .expect("the application starts");
+    let family: VirtualActors<Inbox, String> = app.virtual_actors();
+    let runtime = Handle::current();
+    for round in 0..ROUNDS {
+        let key = format!("key {round}");
+        let inbox = family.for_key(&key);
+        let start = Barrier::new(RACERS);
+        let outcomes: Vec<Result<(), LocalTrySendError<()>>> = thread::scope(|scope| {
+            let racers: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let _runtime = runtime.enter();
+                        start.wait();
+                        ActorRef::try_tell(&inbox).record("raced".to_owned())
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .map(|racer| racer.join().expect("an attempt never panics"))
+                .collect()
+        });
+        let admitted = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        let refused = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Err(LocalTrySendError::Full(()))))
+            .count();
+        assert_eq!(
+            [admitted, refused],
+            [1, RACERS - 1],
+            "round {round}: {outcomes:?}"
+        );
+        assert_eq!(
+            within(inbox.entries()).await.expect("the key activated"),
+            ["raced"]
+        );
+        // Capacity is bounded, so each key retires before the next round.
+        assert!(
+            family
+                .passivate(&format!("key {round}"))
+                .expect("the family is running")
+        );
+    }
+    let _report = retired_clean(app).await;
 }
 
 /// Attempts its own key from inside a turn, which production code must never

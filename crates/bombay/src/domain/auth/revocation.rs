@@ -79,13 +79,14 @@ impl<Key: Ord + Clone> RevocationFloors<Key> {
         }
     }
 
-    /// Raise the floor of `key` to at least `minimum` and return the floor now
-    /// recorded for it. A floor never falls, and a zero floor is not recorded.
+    /// Raise the floor of `key` to at least `minimum` and return the floor that
+    /// [`Self::check`] now applies to it, which includes the shared overflow
+    /// floor. A floor never falls, and a zero floor is not recorded.
     pub fn raise(&mut self, key: Key, minimum: AuthorityRevision) -> AuthorityRevision {
         let recorded = self.entries.get(&key).copied().unwrap_or_default();
         let floor = recorded.max(minimum);
         if floor.is_zero() {
-            return floor;
+            return self.overflow_floor;
         }
         if !recorded.is_zero() {
             self.order.retain(|queued| queued != &key);
@@ -97,7 +98,7 @@ impl<Key: Ord + Clone> RevocationFloors<Key> {
         }
         self.order.push_back(key.clone());
         self.entries.insert(key, floor);
-        floor
+        floor.max(self.overflow_floor)
     }
 
     /// Check a role that carries its own `revision`.

@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use super::mesh::{Mesh, MeshCloseError, MeshIdentity};
 use crate::address::MailAddr;
-use crate::domain::auth::{RequestSequence, RevocationFloors, SequenceExhausted};
+use crate::domain::auth::{RequestSequence, SequenceExhausted};
 use crate::observe::Observation;
 use crate::ports::topic::{
     AuthorizationRefusal, ScopedActorId, TopicAuthorityRequest, TopicContract, TopicIngressState,
@@ -32,9 +32,7 @@ use crate::termination::Termination;
 
 pub use admission::{TopicReplayCompleteness, TopicReplayedFrame, TopicSubscriptionAdmission};
 pub use effects::TopicCapabilityService;
-use eviction::{
-    RemoteTopicSubscribers, TOPIC_SUBSCRIBER_FLOORS, TopicSubscriberKey, check_local_subscriber,
-};
+use eviction::{RemoteTopicSubscribers, TopicSubscriberFloors};
 use publisher::TopicPublisherInner;
 pub use publisher::{TopicMatchError, TopicPublishError, TopicPublisher, TopicSubscriberMatch};
 pub(crate) use subscriber::TopicSubscriberOpenRequest;
@@ -91,7 +89,7 @@ pub(crate) enum TopicLifecycleRegistry {
         next_id: u64,
         active: BTreeMap<u64, TopicLifecycleEntry>,
         retiring: Vec<JoinHandle<Result<(), MeshCloseError>>>,
-        subscriber_floors: RevocationFloors<TopicSubscriberKey>,
+        subscriber_floors: TopicSubscriberFloors,
         remote_subscribers: RemoteTopicSubscribers,
     },
     Closed,
@@ -103,7 +101,7 @@ impl TopicLifecycleRegistry {
             next_id: 1,
             active: BTreeMap::new(),
             retiring: Vec::new(),
-            subscriber_floors: RevocationFloors::new(TOPIC_SUBSCRIBER_FLOORS),
+            subscriber_floors: TopicSubscriberFloors::new(),
             remote_subscribers: RemoteTopicSubscribers::default(),
         }
     }
@@ -187,7 +185,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             });
         }
         if matches!(owner.target, TopicRevocationTarget::Subscriber(_))
-            && let Err(reason) = check_local_subscriber(subscriber_floors, &owner.authority)
+            && let Err(reason) = subscriber_floors.check_local(&owner.authority)
         {
             return Err(RejectedTopicTask {
                 reason,

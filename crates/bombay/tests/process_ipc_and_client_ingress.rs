@@ -976,17 +976,24 @@ fn b16_killed_host_takes_its_child_with_it() {
 
 #[cfg(all(feature = "axum", feature = "remote"))]
 mod ipc_and_ingress {
+    use core::convert::Infallible;
+    use core::future::poll_fn;
     use core::num::NonZeroUsize;
+    use core::pin::Pin;
     use core::time::Duration;
     use std::net::SocketAddr;
     #[cfg(unix)]
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     #[cfg(unix)]
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use bombay::http::axum::body::Body;
+    use bombay::http::extract::Request;
+    use bombay::http::types::StatusCode;
+    use bombay::http::types::header::{CONNECTION, UPGRADE};
     use bombay::http::{
         BoundLocalIpcAddr, LocalIpcEndpoint, LocalIpcServer, LoopbackIpcPolicy, Router, routing,
     };
@@ -998,12 +1005,14 @@ mod ipc_and_ingress {
     use bombay::remote::{DeploymentId, Network, NodeAid};
     use bombay::testing::SimulatedMeshIdentity;
     use bombay::{NoExposedActors, ServeError};
+    use futures_util::stream;
+    use hyper::rt::{Read, ReadBuf};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
     #[cfg(unix)]
     use tokio::net::UnixStream;
-    use tokio::sync::oneshot;
-    use tokio::time::{Instant, sleep};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::{Instant, sleep, timeout};
 
     use crate::application_support::within;
     use crate::network_support::certificates::{Holder, deployment_roots, endpoints};
@@ -1359,6 +1368,57 @@ mod ipc_and_ingress {
         assert!(!path.exists(), "the server unlinks its own socket");
     }
 
+    /// A live server whose slots and backlog are full refuses connections, exactly as an
+    /// abandoned socket does, so only its lock on the directory tells the two apart.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn b17_a_saturated_live_socket_is_never_replaced() {
+        let directory = PrivateDirectory::create("b17-busy");
+        let path = directory.path.join("s");
+        let mut endpoint = directory.endpoint("s");
+        endpoint.policy.max_concurrent_connections = NonZeroUsize::MIN;
+        let serving =
+            IpcServing::start(LocalIpcEndpoint::UnixDomainSocket(endpoint), ping_router()).await;
+        let socket = std::fs::metadata(&path).expect("socket metadata").ino();
+        let mut waiting = vec![half_open(&path).await];
+        // Linux keeps a client waiting once the backlog is full; macOS refuses it.
+        while waiting.len() < 4_096 {
+            match timeout(DEADLINE, UnixStream::connect(&path)).await {
+                Ok(Ok(stream)) => waiting.push(stream),
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+
+        for name in ["s", "another"] {
+            let refused = bind_error(directory.endpoint(name)).await;
+            assert!(
+                matches!(refused, LocalIpcBindError::Occupied),
+                "{name} must be refused while a server runs, got {refused:?}"
+            );
+        }
+        let found = std::fs::metadata(&path).expect("the live socket is still there");
+        assert_eq!(found.ino(), socket, "the live socket was not replaced");
+        drop(waiting);
+        let recovered = within(async {
+            loop {
+                match UnixStream::connect(&path).await {
+                    Ok(stream) => break stream,
+                    Err(_) => sleep(DEADLINE / 20).await,
+                }
+            }
+        })
+        .await;
+        assert_pong(&ping(recovered).await);
+        serving.stop().await;
+
+        // The lock ends with the server.
+        let successor = within(LocalIpcServer::bind(LocalIpcEndpoint::UnixDomainSocket(
+            directory.endpoint("another"),
+        )))
+        .await;
+        assert!(successor.is_ok(), "the directory is free again");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn b17_cleanup_spares_whatever_took_the_socket_name() {
@@ -1483,6 +1543,139 @@ mod ipc_and_ingress {
         assert!(!path.exists(), "the socket is unlinked on shutdown");
     }
 
+    /// Serve `router` on loopback under [`DEADLINE`].
+    async fn serve_loopback(router: Router, connections: NonZeroUsize) -> IpcServing {
+        IpcServing::start(
+            LocalIpcEndpoint::LoopbackV4Only {
+                port: 0,
+                policy: LoopbackIpcPolicy {
+                    max_concurrent_connections: connections,
+                    first_frame_deadline: DEADLINE,
+                },
+            },
+            router,
+        )
+        .await
+    }
+
+    async fn connect_loopback(serving: &IpcServing) -> TcpStream {
+        let BoundLocalIpcAddr::LoopbackV4(addr) = &serving.addr else {
+            panic!("loopback endpoint, got {:?}", serving.addr);
+        };
+        within(TcpStream::connect(addr))
+            .await
+            .expect("connect to loopback")
+    }
+
+    #[tokio::test]
+    async fn b17_an_idle_keep_alive_connection_frees_its_slot() {
+        let serving = serve_loopback(ping_router(), NonZeroUsize::MIN).await;
+        let mut idle = connect_loopback(&serving).await;
+        let mut pong = [0; 512];
+        // The connection may be used again before the deadline, which then starts over.
+        for _ in 0..3 {
+            within(idle.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n"))
+                .await
+                .expect("write a keep-alive request");
+            let read = within(idle.read(&mut pong)).await.expect("read the answer");
+            assert!(pong[..read].ends_with(b"pong"), "{:?}", &pong[..read]);
+            sleep(DEADLINE / 2).await;
+        }
+        let answered = Instant::now();
+        assert_pong(&ping(connect_loopback(&serving).await).await);
+        assert!(
+            answered.elapsed() >= DEADLINE / 4,
+            "the only slot was free after {:?}",
+            answered.elapsed()
+        );
+        assert_eq!(answer_of(idle).await, "", "the idle connection is closed");
+        serving.stop().await;
+    }
+
+    /// Hyper reads from the socket while it answers, so the deadline must not run out on a
+    /// connection whose handler or response body is still busy.
+    #[tokio::test]
+    async fn b17_a_busy_connection_outlives_the_deadline() {
+        let (reports, mut reported) = mpsc::channel(1);
+        let router = ping_router()
+            .route(
+                "/slow",
+                routing::get(async || {
+                    sleep(DEADLINE * 2).await;
+                    "pong"
+                }),
+            )
+            .route(
+                "/stream",
+                routing::get(async || {
+                    let events = stream::unfold(0_u8, |sent| async move {
+                        if sent == 2 {
+                            return None;
+                        }
+                        sleep(DEADLINE * 2 * u32::from(sent)).await;
+                        Some((Ok::<_, Infallible>(format!("event {sent};")), sent + 1))
+                    });
+                    Body::from_stream(events)
+                }),
+            )
+            .route(
+                "/upgrade",
+                routing::get(async move |mut request: Request| {
+                    let upgrading = hyper::upgrade::on(&mut request);
+                    drop(tokio::spawn(async move {
+                        let mut upgraded = upgrading.await.expect("the connection upgrades");
+                        let mut received = [0; 4];
+                        let mut unread = ReadBuf::new(&mut received);
+                        let read =
+                            poll_fn(|cx| Pin::new(&mut upgraded).poll_read(cx, unread.unfilled()))
+                                .await
+                                .map(|()| unread.filled().to_vec());
+                        let _reported = reports.send(read).await;
+                    }));
+                    (
+                        StatusCode::SWITCHING_PROTOCOLS,
+                        [(UPGRADE, "test"), (CONNECTION, "upgrade")],
+                    )
+                }),
+            );
+        let serving = serve_loopback(router, NonZeroUsize::MIN).await;
+
+        // The slow request arrives in full before the first answer is written.
+        let mut pipelined = connect_loopback(&serving).await;
+        within(pipelined.write_all(
+            b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\nGET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        ))
+        .await
+        .expect("write two requests");
+        let answers = answer_of(pipelined).await;
+        assert_eq!(answers.matches("pong").count(), 2, "{answers:?}");
+
+        let mut streamed = connect_loopback(&serving).await;
+        within(streamed.write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+            .await
+            .expect("request the stream");
+        let answer = answer_of(streamed).await;
+        assert!(
+            answer.contains("event 0;") && answer.contains("event 1;"),
+            "{answer:?}"
+        );
+
+        let mut upgraded = connect_loopback(&serving).await;
+        within(upgraded.write_all(
+            b"GET /upgrade HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n",
+        ))
+        .await
+        .expect("request the upgrade");
+        sleep(DEADLINE * 2).await;
+        within(upgraded.write_all(b"late"))
+            .await
+            .expect("write after the upgrade");
+        let read = within(reported.recv()).await.expect("the handler reports");
+        assert_eq!(read.expect("the upgraded connection stays open"), b"late");
+        drop(upgraded);
+        serving.stop().await;
+    }
+
     #[tokio::test]
     async fn b17_only_a_complete_request_head_ends_the_deadline() {
         let router = ping_router().route(
@@ -1492,26 +1685,9 @@ mod ipc_and_ingress {
                 "pong"
             }),
         );
-        let serving = IpcServing::start(
-            LocalIpcEndpoint::LoopbackV4Only {
-                port: 0,
-                policy: LoopbackIpcPolicy {
-                    max_concurrent_connections: NonZeroUsize::new(usize::MAX)
-                        .expect("the maximum is not zero"),
-                    first_frame_deadline: DEADLINE,
-                },
-            },
-            router,
-        )
-        .await;
-        let BoundLocalIpcAddr::LoopbackV4(addr) = serving.addr.clone() else {
-            panic!("loopback endpoint, got {:?}", serving.addr);
-        };
-        let open = || async {
-            within(TcpStream::connect(addr))
-                .await
-                .expect("connect to loopback")
-        };
+        let unlimited = NonZeroUsize::new(usize::MAX).expect("the maximum is not zero");
+        let serving = serve_loopback(router, unlimited).await;
+        let open = || connect_loopback(&serving);
 
         // A head split inside its final blank line ends the deadline, so a response
         // may take longer than it.

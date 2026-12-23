@@ -4,30 +4,33 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
 use behavior::{EventLayer, Here, ItemSettlement, Never};
-use communication::{Config, channel};
+use bytes::Bytes;
+use communication::{Config, Consumer, ControlSender, channel};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::{sleep, timeout};
 
 use super::FramedProcessPort;
-use super::spawn::SpawnedProcess;
 #[cfg(target_os = "linux")]
 use super::spawn::scrub_listed_descriptors_from;
+use super::spawn::{OpenFileIdentity, SpawnedProcess, TargetOccupant};
 use crate::local::execution::ActivationTasks;
 use crate::local::mailbox::MailboxCapacity;
 use crate::ports::process::{
     FrameCodecKind, InheritedDescriptor, InheritedDescriptors, ParentDeathSignal,
-    ProcessCommandRejection, ProcessIsolationSession, ProcessPortCommand, ProcessPortEvent,
-    ProcessSpawnSpec,
+    ProcessCommandRejection, ProcessExitDisposition, ProcessIsolationSession, ProcessPortCommand,
+    ProcessPortEvent, ProcessSpawnSpec, TerminationSignal,
 };
 
 type PortEvent = EventLayer<ProcessPortEvent<u64>, Never>;
@@ -86,6 +89,189 @@ async fn parent_death_signal_is_admitted_only_where_the_kernel_enforces_it() {
     }
 }
 
+/// One port with the control lane and tasks its actor would own.
+struct PortUnderTest {
+    port: FramedProcessPort<u64>,
+    tasks: ActivationTasks<PortEvent>,
+    control: ControlSender<PortEvent>,
+    events: Consumer<PortEvent, ()>,
+}
+
+impl PortUnderTest {
+    fn new() -> Self {
+        let (control, _users, events) = channel(Config::new(1));
+        Self {
+            port: FramedProcessPort::new(),
+            tasks: ActivationTasks::new(),
+            control,
+            events,
+        }
+    }
+
+    fn command(
+        &mut self,
+        command: ProcessPortCommand<u64>,
+    ) -> ItemSettlement<ProcessPortCommand<u64>, (), ProcessCommandRejection, Never> {
+        self.port.interpret_command::<PortEvent, Here>(
+            command,
+            &self.control,
+            &mut self.tasks,
+            MailboxCapacity::new(8).expect("capacity"),
+        )
+    }
+
+    fn spawn(
+        &mut self,
+        spec: &ProcessSpawnSpec,
+    ) -> ItemSettlement<ProcessPortCommand<u64>, (), ProcessCommandRejection, Never> {
+        self.command(ProcessPortCommand::Spawn {
+            id: 7,
+            spec: spec.clone(),
+            initial_read_credit: NonZeroU32::MIN,
+        })
+    }
+
+    async fn next_event(&mut self) -> ProcessPortEvent<u64> {
+        let received = timeout(Duration::from_secs(5), self.events.recv_control()).await;
+        let Some(EventLayer::Owned(event)) = received.expect("an event in time") else {
+            panic!("expected a port event");
+        };
+        event
+    }
+}
+
+fn frame(text: &'static str) -> ProcessPortEvent<u64> {
+    ProcessPortEvent::StdoutFrame {
+        id: 7,
+        bytes: Bytes::from_static(text.as_bytes()),
+    }
+}
+
+const CLEAN_EXIT: ProcessPortEvent<u64> = ProcessPortEvent::Exited {
+    id: 7,
+    status: ProcessExitDisposition::Code(0),
+};
+
+#[tokio::test]
+async fn a_terminating_child_keeps_its_id_until_it_exits() {
+    let mut port = PortUnderTest::new();
+    let mut spec = shell(
+        "trap '' TERM; echo r; while :; do /bin/sleep 0.01; done",
+        ParentDeathSignal::Detached,
+    );
+    spec.group_termination = ProcessIsolationSession::NewSessionKillOnRetire {
+        grace_period: Duration::from_millis(400),
+    };
+    assert!(matches!(port.spawn(&spec), ItemSettlement::Accepted(())));
+    assert!(matches!(
+        port.next_event().await,
+        ProcessPortEvent::Spawned { id: 7, .. }
+    ));
+    assert_eq!(port.next_event().await, frame("r"));
+
+    let terminating = port.command(ProcessPortCommand::Terminate {
+        id: 7,
+        signal: TerminationSignal::Graceful,
+    });
+    assert!(matches!(terminating, ItemSettlement::Accepted(())));
+    let written = port.command(ProcessPortCommand::WriteFrame {
+        id: 7,
+        bytes: Bytes::from_static(b"late"),
+    });
+    assert!(matches!(
+        written,
+        ItemSettlement::Rejected {
+            reason: ProcessCommandRejection::StdinUnavailable,
+            ..
+        }
+    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            port.spawn(&spec),
+            ItemSettlement::Rejected {
+                reason: ProcessCommandRejection::DuplicateId,
+                ..
+            }
+        ));
+        // Well inside the grace period, with the child still ignoring SIGTERM.
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        port.next_event().await,
+        ProcessPortEvent::Exited {
+            id: 7,
+            status: ProcessExitDisposition::Signal(libc::SIGKILL),
+        }
+    );
+    assert!(matches!(port.spawn(&spec), ItemSettlement::Accepted(())));
+}
+
+/// The child's last bytes can never become a complete frame, so no credit is due for them.
+#[tokio::test]
+async fn an_exit_is_reported_without_credit_for_an_unfinished_frame() {
+    let mut port = PortUnderTest::new();
+    let mut spec = shell(r"printf 'one\ntail'", ParentDeathSignal::Detached);
+    spec.framing = FrameCodecKind::LineDelimited {
+        max_frame_bytes: NonZeroUsize::new(16).expect("16"),
+    };
+    assert!(matches!(port.spawn(&spec), ItemSettlement::Accepted(())));
+    let _spawned = port.next_event().await;
+    for expected in [frame("one"), frame("tail"), CLEAN_EXIT] {
+        assert_eq!(port.next_event().await, expected);
+    }
+
+    spec.args[1] = OsString::from(r"printf '\000\000\000\003one\000\000\000\004ta'");
+    spec.framing = FrameCodecKind::LengthPrefixed {
+        max_frame_bytes: NonZeroUsize::new(16).expect("16"),
+    };
+    assert!(matches!(port.spawn(&spec), ItemSettlement::Accepted(())));
+    let _spawned = port.next_event().await;
+    for expected in [frame("one"), CLEAN_EXIT] {
+        assert_eq!(port.next_event().await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_dead_childs_complete_frames_still_wait_for_credit() {
+    let mut port = PortUnderTest::new();
+    let mut spec = shell(r"printf 'one\ntwo\nthree\n'", ParentDeathSignal::Detached);
+    spec.framing = FrameCodecKind::LineDelimited {
+        max_frame_bytes: NonZeroUsize::new(16).expect("16"),
+    };
+    assert!(matches!(port.spawn(&spec), ItemSettlement::Accepted(())));
+    let _spawned = port.next_event().await;
+    assert_eq!(port.next_event().await, frame("one"));
+    for expected in [frame("two"), frame("three")] {
+        // Longer than the silence after which a dead child's output counts as complete.
+        let unpaid = timeout(Duration::from_millis(400), port.events.recv_control()).await;
+        assert!(unpaid.is_err(), "nothing arrives without credit");
+        let granted = port.command(ProcessPortCommand::GrantReadCredit {
+            id: 7,
+            frames: NonZeroU32::MIN,
+        });
+        assert!(matches!(granted, ItemSettlement::Accepted(())));
+        assert_eq!(port.next_event().await, expected);
+    }
+    assert_eq!(port.next_event().await, CLEAN_EXIT);
+}
+
+/// Its only signal may be consumed before the wait starts.
+#[tokio::test]
+async fn an_exit_whose_signal_was_already_consumed_is_still_seen() {
+    let spec = shell(":", ParentDeathSignal::Detached);
+    let mut leader = SpawnedProcess::spawn(&spec).expect("spawn shell").leader;
+    for _ in 0..2 {
+        timeout(Duration::from_secs(5), leader.exited())
+            .await
+            .expect("the exit stays visible until the leader is reaped");
+    }
+    assert_eq!(
+        leader.kill_group_and_reap().await,
+        ProcessExitDisposition::Code(0)
+    );
+}
+
 #[tokio::test]
 async fn dropping_an_unretired_leader_kills_its_grandchild() {
     let spec = shell(
@@ -130,15 +316,17 @@ async fn missing_program_is_reported_while_other_threads_churn_low_descriptors()
         ..shell("", ParentDeathSignal::Detached)
     };
     let stop = AtomicBool::new(false);
+    let churn = |reopen: fn()| {
+        while !stop.load(Ordering::Acquire) {
+            reopen();
+        }
+    };
 
     let outcomes: Vec<_> = thread::scope(|scope| {
         for _ in 0..2 {
-            scope.spawn(|| {
-                while !stop.load(Ordering::Acquire) {
-                    drop([(); 8].map(|()| File::open("/dev/null")));
-                }
-            });
+            scope.spawn(|| churn(|| drop([(); 8].map(|()| File::open("/dev/null")))));
         }
+        scope.spawn(|| churn(|| drop([(); 4].map(|()| io::pipe()))));
         let outcomes = (0..200)
             .map(|_| SpawnedProcess::spawn(&spec).err().map(|error| error.kind()))
             .collect();
@@ -147,6 +335,32 @@ async fn missing_program_is_reported_while_other_threads_churn_low_descriptors()
     });
 
     assert_eq!(outcomes, vec![Some(io::ErrorKind::NotFound); 200]);
+}
+
+/// XNU numbers a pipe by its address, and a new pipe can take over a closed one's.
+#[test]
+fn a_pipe_at_a_target_is_never_mistaken_for_a_later_one() {
+    for _ in 0..64 {
+        let (target, writer) = io::pipe().expect("pipe");
+        let occupant = TargetOccupant::hold(target.as_raw_fd(), 3)
+            .expect("hold the pipe")
+            .expect("the target is open");
+        assert_eq!(
+            OpenFileIdentity::of(target.as_raw_fd()).as_ref(),
+            Some(&occupant.identity)
+        );
+        drop((target, writer));
+
+        let later: Vec<_> = (0..32).map(|_| io::pipe().expect("pipe")).collect();
+        for (reader, writer) in &later {
+            for number in [reader.as_raw_fd(), writer.as_raw_fd()] {
+                assert_ne!(
+                    OpenFileIdentity::of(number).as_ref(),
+                    Some(&occupant.identity)
+                );
+            }
+        }
+    }
 }
 
 /// Kernels without `close_range(CLOSE_RANGE_CLOEXEC)` take this path in the forked child.
@@ -167,6 +381,12 @@ fn descriptor_listing_marks_every_open_descriptor_close_on_exec() {
     let first = inheritable[1].as_raw_fd();
 
     scrub_listed_descriptors_from(first).expect("scrub");
+    let open_listings = fs::read_dir("/proc/self/fd")
+        .expect("list descriptors")
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| target.starts_with("/proc") && target.ends_with("fd"))
+        .count();
+    assert_eq!(open_listings, 1, "only this listing itself is open");
 
     assert_eq!(
         flags(&inheritable[0]),

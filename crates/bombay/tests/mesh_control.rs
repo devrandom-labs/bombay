@@ -540,9 +540,16 @@ async fn b11_evict_principal_fences_delegated_leaf_replay_sessions_and_grant_iss
         assert_delegated_topic_evictions(
             &leaf_app,
             &leaf_topic_auth,
+            topic.clone(),
+            issuer_principal.clone(),
+            leaf_principal,
+        )
+        .await;
+        assert_a_lower_eviction_applies_the_recorded_floor(
+            &leaf_app,
+            &leaf_topic_auth,
             topic,
             issuer_principal,
-            leaf_principal,
         )
         .await;
 
@@ -602,4 +609,31 @@ async fn assert_delegated_topic_evictions(
 
     delegated_pub_v5.close().await.expect("close v5");
     delegated_pub_v7.close().await.expect("close v7");
+}
+
+async fn assert_a_lower_eviction_applies_the_recorded_floor(
+    leaf_app: &RouterApp,
+    leaf_topic_auth: &SimulatedTopicAuthority,
+    topic: TopicName,
+    issuer_principal: PrincipalAid,
+) {
+    // The recorded floor of 6 outlives a later, lower eviction, which must therefore still
+    // end a handle that rests on revision 5.
+    leaf_topic_auth.set_grant_issuer(topic.clone(), issuer_principal.clone(), 5);
+    let delegated_pub_stale = leaf_app
+        .topic_publisher::<RouterCounter, String, _>(topic, TopicPublisherConfig::standard())
+        .await
+        .expect("opens another rev-5 delegated publisher");
+    let out_of_order_evict = leaf_app
+        .mesh_control()
+        .evict_principal(issuer_principal, AuthorityRevision::new(2))
+        .await;
+    assert_eq!(out_of_order_evict.evicted_topic_handles, 1);
+    assert!(matches!(
+        delegated_pub_stale
+            .publish(&"fenced-by-recorded-floor".to_owned())
+            .await,
+        Err(TopicPublishError::Revoked(AuthorizationRefusal::Stale))
+    ));
+    delegated_pub_stale.close().await.expect("close stale");
 }

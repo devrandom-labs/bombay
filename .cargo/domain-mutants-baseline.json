@@ -1,7 +1,7 @@
 {
   "equivalent_mutants": [
-    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:196:28: replace | with ^ in SequenceWindow::after",
-    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:210:29: replace | with ^ in SequenceWindow::after"
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:209:28: replace | with ^ in SequenceWindow::after",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:223:29: replace | with ^ in SequenceWindow::after"
   ],
   "floors": {
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/cache.rs::VerificationCache::lookup": 8,
@@ -90,7 +90,7 @@
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/mod.rs::compare_protected_bytes": 1,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::after": 2,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::check_authority_revision": 1,
-    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::evict_principal": 5,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::evict_principal": 3,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::inspect": 1,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::is_principal_evicted": 2,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::reserve": 1,

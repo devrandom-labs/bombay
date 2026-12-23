@@ -10,7 +10,9 @@ use zenoh::session::EndpointReprobeOutcome;
 
 use super::super::network::ConnectEndpoints;
 use super::{Mesh, MeshIdentity};
-use crate::domain::auth::{EvidenceClaims, ProofEvidence, ReplayWindow, RevocationFloors};
+use crate::domain::auth::{
+    EvidenceClaims, PrincipalEviction, ProofEvidence, ReplayWindow, RevocationFloors,
+};
 use crate::ports::identity::{
     AuthorityRevision, AuthorizationRefusal, PrincipalAid, RequestBinding, RevocationFloorState,
     TopicPublicationBinding,
@@ -62,7 +64,7 @@ pub struct TopicSubscriberEvictionReport {
     /// authority. The node remembers its most recent admissions only, so this is
     /// a lower bound.
     pub known_remote_sessions: usize,
-    /// Whether the per-topic revocation floors still tell subscribers apart.
+    /// Whether the floors that apply to this topic still tell its subscribers apart.
     pub floor_state: RevocationFloorState,
 }
 
@@ -207,7 +209,12 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     /// `revoked` carrying `authority_revision < min_authority_revision` (`B11`).
     ///
     /// The node keeps a bounded number of floors. See
-    /// [`RevocationFloorState::Saturated`] for what it refuses beyond that bound.
+    /// [`RevocationFloorState::Saturated`] for what it refuses beyond that bound, and
+    /// [`Self::replay_floor_state`] to watch for it.
+    ///
+    /// Floors live in memory and start empty when the node restarts. Your identity
+    /// provider must therefore refuse revoked authority on its own; an eviction only
+    /// makes a running node refuse it at once.
     pub async fn evict_principal(
         &self,
         revoked: PrincipalAid,
@@ -231,6 +238,14 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     /// RPC, publishers and every other topic keep working. A remote subscriber
     /// that is already connected keeps its transport subscription: this node
     /// denies its next admission, but does not cut its live delivery.
+    ///
+    /// Each topic keeps its own bounded floors, so revocations on one topic never make
+    /// another refuse anyone. Only topics beyond the first 256 revoked on share floors
+    /// with each other. [`Self::topic_subscriber_floor_state`] reports saturation.
+    ///
+    /// Floors live in memory and start empty when the node restarts. Your identity
+    /// provider must therefore refuse revoked authority on its own; an eviction only
+    /// makes a running node refuse it at once.
     pub async fn evict_topic_subscriber(
         &self,
         topic: TopicName,
@@ -240,6 +255,21 @@ impl<Id: MeshIdentity> MeshControl<Id> {
         self.mesh
             .evict_topic_subscriber(&topic, &subscriber, min_authority_revision)
             .await
+    }
+
+    /// Whether the node-wide floors of [`Self::evict_principal`] still tell principals
+    /// apart (`B11`). Only a restart leaves [`RevocationFloorState::Saturated`], and it
+    /// also forgets every floor.
+    pub fn replay_floor_state(&self) -> RevocationFloorState {
+        self.mesh.replay_floor_state()
+    }
+
+    /// Whether the floors of [`Self::evict_topic_subscriber`] that apply to `topic` still
+    /// tell its subscribers apart (`B18`). Only a restart leaves
+    /// [`RevocationFloorState::Saturated`], and it also forgets every floor. A closed node
+    /// keeps no topic floors and reports [`RevocationFloorState::Exact`].
+    pub fn topic_subscriber_floor_state(&self, topic: &TopicName) -> RevocationFloorState {
+        self.mesh.topic_subscriber_floor_state(topic)
     }
 }
 
@@ -326,14 +356,14 @@ impl<Id: MeshIdentity> Mesh<Id> {
         revoked: &PrincipalAid,
         min_authority_revision: AuthorityRevision,
     ) -> EvictionReport {
-        let (evicted_replay_sessions, floor_state) = {
-            let mut replay = self
-                .replay_ref()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let evicted = replay.evict_principal(revoked, min_authority_revision);
-            (evicted, replay.revocation_floors().state())
-        };
+        let PrincipalEviction {
+            evicted_sessions,
+            effective_floor,
+        } = self
+            .replay_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .evict_principal(revoked, min_authority_revision);
         let evicted_node = self
             .route_cache_ref()
             .lock()
@@ -343,13 +373,21 @@ impl<Id: MeshIdentity> Mesh<Id> {
         if let Some(node) = evicted_node {
             self.retire_peer_subscription_if_evicted_await(&node).await;
         }
-        let evicted_topic_handles =
-            self.evict_topic_tasks_for_principal(revoked, min_authority_revision);
+        // An earlier or displaced floor can be higher than this call's.
+        let evicted_topic_handles = self.evict_topic_tasks_for_principal(revoked, effective_floor);
         EvictionReport {
-            evicted_replay_sessions,
+            evicted_replay_sessions: evicted_sessions,
             evicted_routes,
             evicted_topic_handles,
-            floor_state,
+            floor_state: self.replay_floor_state(),
         }
+    }
+
+    pub(crate) fn replay_floor_state(&self) -> RevocationFloorState {
+        self.replay_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .revocation_floors()
+            .state()
     }
 }

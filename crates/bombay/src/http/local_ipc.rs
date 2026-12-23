@@ -19,19 +19,26 @@ use core::time::Duration;
 #[cfg(unix)]
 use std::ffi::{CString, OsString};
 #[cfg(unix)]
-use std::fs::{Metadata, OpenOptions, symlink_metadata};
+use std::fs::{File, Metadata, OpenOptions, TryLockError, symlink_metadata};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use axum::Router;
-use axum::serve::Listener;
+use axum::body::{Body, Bytes};
+use axum::extract::Request;
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{Next, from_fn};
+use axum::response::Response;
+use axum::serve::{IncomingStream, Listener};
+use http_body::{Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -81,14 +88,16 @@ pub struct LocalIpcPolicy {
     pub peer_policy: PeerCredentialPolicy,
     /// Connections served at once. Further clients wait in the kernel's backlog.
     pub max_concurrent_connections: NonZeroUsize,
-    /// How long an accepted connection may take to deliver its first complete
-    /// request head. Later requests on the same connection have no deadline.
+    /// How long a connection may take to deliver a complete request head, counted from
+    /// its acceptance and again from the last response byte written to it. An idle
+    /// keep-alive connection is closed after this time. A request being handled, a
+    /// response body still being produced and an upgraded connection have no deadline.
     pub first_frame_deadline: Duration,
 }
 
 #[cfg(unix)]
 impl LocalIpcPolicy {
-    /// The server's own user, 64 connections, and 5 seconds for the first request head.
+    /// The server's own user, 64 connections, and 5 seconds for each request head.
     #[must_use]
     pub fn standard() -> Self {
         Self {
@@ -113,13 +122,15 @@ impl Default for LocalIpcPolicy {
 pub struct LoopbackIpcPolicy {
     /// Connections served at once. Further clients wait in the kernel's backlog.
     pub max_concurrent_connections: NonZeroUsize,
-    /// How long an accepted connection may take to deliver its first complete
-    /// request head. Later requests on the same connection have no deadline.
+    /// How long a connection may take to deliver a complete request head, counted from
+    /// its acceptance and again from the last response byte written to it. An idle
+    /// keep-alive connection is closed after this time. A request being handled, a
+    /// response body still being produced and an upgraded connection have no deadline.
     pub first_frame_deadline: Duration,
 }
 
 impl LoopbackIpcPolicy {
-    /// 64 connections, and 5 seconds for the first request head.
+    /// 64 connections, and 5 seconds for each request head.
     #[must_use]
     pub const fn standard() -> Self {
         Self {
@@ -136,11 +147,18 @@ impl Default for LoopbackIpcPolicy {
 }
 
 /// An owner-only (`0600`) Unix Domain Socket inside a private directory.
+///
+/// Each `parent_dir` hosts at most one [`LocalIpcServer`] at a time: the server holds
+/// an exclusive advisory lock on the directory, so whatever socket it finds there under
+/// its name belongs to nobody alive. Do not put another program's socket under that name.
+///
+/// The directories above `parent_dir` should not be writable by untrusted users, who
+/// could otherwise swap it for another one while the socket is being bound.
 #[cfg(unix)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnixSocketEndpoint {
     /// Existing directory owned by the server's effective user with no group or
-    /// other permissions (`0700`). A symlink is refused.
+    /// other permissions (`0700`), used by no other running server. A symlink is refused.
     pub parent_dir: PathBuf,
     /// Single path component naming the socket in `parent_dir`.
     pub socket_filename: OsString,
@@ -198,7 +216,8 @@ pub enum LocalIpcBindError {
     /// The filename is empty, `.`, `..`, or contains `/` or NUL.
     #[error("the socket filename must be a single path component")]
     InvalidSocketFilename,
-    /// The path holds something other than an abandoned socket. It was left untouched.
+    /// Another server holds the parent directory, or the path holds something other than
+    /// a socket. Both were left untouched.
     #[error("the socket path is already in use")]
     Occupied,
     /// The operating system refused an operation.
@@ -237,7 +256,7 @@ const fn is_socket(status: &libc::stat) -> bool {
 
 /// Open `parent_dir` itself, never a symlink's target, and prove it is private.
 #[cfg(unix)]
-fn open_private_directory(parent_dir: &Path) -> Result<OwnedFd, LocalIpcBindError> {
+fn open_private_directory(parent_dir: &Path) -> Result<File, LocalIpcBindError> {
     let insecure = |found: &Metadata| LocalIpcBindError::InsecureParentDirectory {
         observed_mode: found.mode(),
         observed_uid: found.uid(),
@@ -260,13 +279,13 @@ fn open_private_directory(parent_dir: &Path) -> Result<OwnedFd, LocalIpcBindErro
     if found.mode() & 0o077 != 0 || found.uid() != effective_uid() {
         return Err(insecure(&found));
     }
-    Ok(directory.into())
+    Ok(directory)
 }
 
 /// One name inside an opened directory, unaffected by renames of the path to it.
 #[cfg(unix)]
 struct SocketEntry {
-    directory: OwnedFd,
+    directory: File,
     filename: CString,
 }
 
@@ -301,7 +320,8 @@ impl SocketEntry {
     }
 }
 
-/// Unlinks the bound socket on drop, unless another file has taken its name.
+/// Unlinks the bound socket on drop, unless another file has taken its name. Closing
+/// `entry` afterwards releases the directory's lock.
 #[cfg(unix)]
 struct SocketCleanupGuard {
     entry: SocketEntry,
@@ -333,7 +353,7 @@ impl Drop for SocketCleanupGuard {
     }
 }
 
-/// How much of the blank line that ends the first request head has arrived.
+/// How much of the blank line that ends the awaited request head has arrived.
 ///
 /// Line ends follow Hyper's parser: a bare `\n` counts, and blank lines before the
 /// request line are skipped, so they must not disarm the deadline.
@@ -358,9 +378,83 @@ impl RequestHeadProgress {
     }
 }
 
-struct AwaitedRequestHead {
-    progress: RequestHeadProgress,
-    deadline: Pin<Box<Sleep>>,
+/// What the router still does with one connection, which its bytes cannot show: a silent
+/// connection may be idle, or waiting for a slow handler or the next streamed event.
+///
+/// The connection owns it, and every open exchange borrows it.
+#[derive(Default)]
+struct RouterUse {
+    upgraded: OnceLock<UpgradedConnection>,
+}
+
+/// The connection no longer carries plain HTTP requests, so it owes no request head.
+struct UpgradedConnection;
+
+/// How [`track_exchange`] finds the [`RouterUse`] of the connection it serves.
+#[derive(Clone)]
+struct ExchangeTracker(Weak<RouterUse>);
+
+#[cfg(unix)]
+impl Connected<IncomingStream<'_, GuardedUnixListener>> for ExchangeTracker {
+    fn connect_info(stream: IncomingStream<'_, GuardedUnixListener>) -> Self {
+        Self(Arc::downgrade(&stream.io().router_use))
+    }
+}
+
+impl Connected<IncomingStream<'_, GuardedLoopbackListener>> for ExchangeTracker {
+    fn connect_info(stream: IncomingStream<'_, GuardedLoopbackListener>) -> Self {
+        Self(Arc::downgrade(&stream.io().router_use))
+    }
+}
+
+/// Mark the connection as in use until the whole response body has been produced.
+async fn track_exchange(
+    ConnectInfo(tracker): ConnectInfo<ExchangeTracker>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(exchange) = tracker.0.upgrade() else {
+        return next.run(request).await;
+    };
+    let tunnels = request.method() == Method::CONNECT;
+    let response = next.run(request).await;
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS
+        || (tunnels && response.status().is_success())
+    {
+        let _upgraded = exchange.upgraded.get_or_init(|| UpgradedConnection);
+    }
+    response.map(|body| {
+        Body::new(TrackedBody {
+            body,
+            _exchange: exchange,
+        })
+    })
+}
+
+/// A response body that keeps its exchange open until Hyper has taken all of it.
+struct TrackedBody {
+    body: Body,
+    _exchange: Arc<RouterUse>,
+}
+
+impl http_body::Body for TrackedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// An admitted connection that holds its slot until it closes.
@@ -369,8 +463,42 @@ struct AwaitedRequestHead {
 /// attaches with `SCM_RIGHTS`.
 struct GuardedIpcStream<Stream> {
     stream: Stream,
-    awaited_head: Option<AwaitedRequestHead>,
+    /// `None` between a complete request head and the first byte of its response.
+    awaited_head: Option<RequestHeadProgress>,
+    deadline: Pin<Box<Sleep>>,
+    first_frame_deadline: Duration,
+    router_use: Arc<RouterUse>,
     _slot: OwnedSemaphorePermit,
+}
+
+impl<Stream> GuardedIpcStream<Stream> {
+    /// Whether the awaited head is overdue. While the router still uses the connection
+    /// it owes none, so the deadline starts over.
+    fn is_overdue(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.deadline.as_mut().poll(cx).is_pending() {
+            return false;
+        }
+        let in_use =
+            Arc::strong_count(&self.router_use) > 1 || self.router_use.upgraded.get().is_some();
+        if in_use {
+            self.restart_deadline(cx);
+        }
+        !in_use
+    }
+
+    fn restart_deadline(&mut self, cx: &mut Context<'_>) {
+        self.deadline.set(sleep(self.first_frame_deadline));
+        // Hyper may not read again before the client acts, so the timer registers here.
+        let _registered = self.deadline.as_mut().poll(cx);
+    }
+
+    /// Await the next request head once any part of a response has been written.
+    fn after_write(&mut self, written: &Poll<io::Result<usize>>, cx: &mut Context<'_>) {
+        if matches!(written, Poll::Ready(Ok(1..))) {
+            self.awaited_head = Some(RequestHeadProgress::BeforeRequestLine);
+            self.restart_deadline(cx);
+        }
+    }
 }
 
 impl<Stream: AsyncRead + Unpin> AsyncRead for GuardedIpcStream<Stream> {
@@ -382,20 +510,15 @@ impl<Stream: AsyncRead + Unpin> AsyncRead for GuardedIpcStream<Stream> {
         let this = self.get_mut();
         let filled_before = buf.filled().len();
         let read = Pin::new(&mut this.stream).poll_read(cx, buf);
-        let Some(awaited) = &mut this.awaited_head else {
+        let Some(progress) = this.awaited_head else {
             return read;
         };
-        match awaited.progress.advance(&buf.filled()[filled_before..]) {
-            None => this.awaited_head = None,
-            Some(progress) => {
-                awaited.progress = progress;
-                // Checked after every read, so a client sending one byte at a time
-                // cannot extend its deadline.
-                if awaited.deadline.as_mut().poll(cx).is_ready() {
-                    buf.set_filled(filled_before);
-                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-                }
-            }
+        this.awaited_head = progress.advance(&buf.filled()[filled_before..]);
+        // Checked after every read, so a client sending one byte at a time cannot
+        // extend its deadline.
+        if this.awaited_head.is_some() && this.is_overdue(cx) {
+            buf.set_filled(filled_before);
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
         read
     }
@@ -407,7 +530,10 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for GuardedIpcStream<Stream> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.stream).poll_write(cx, buf);
+        this.after_write(&written, cx);
+        written
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -423,7 +549,10 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for GuardedIpcStream<Stream> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.after_write(&written, cx);
+        written
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -431,7 +560,7 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for GuardedIpcStream<Stream> {
     }
 }
 
-/// Connection slots and the first-request deadline of one listener.
+/// Connection slots and the request-head deadline of one listener.
 struct ConnectionAdmission {
     slots: Arc<Semaphore>,
     first_frame_deadline: Duration,
@@ -461,10 +590,10 @@ impl ConnectionAdmission {
     ) -> GuardedIpcStream<Stream> {
         GuardedIpcStream {
             stream,
-            awaited_head: Some(AwaitedRequestHead {
-                progress: RequestHeadProgress::BeforeRequestLine,
-                deadline: Box::pin(sleep(self.first_frame_deadline)),
-            }),
+            awaited_head: Some(RequestHeadProgress::BeforeRequestLine),
+            deadline: Box::pin(sleep(self.first_frame_deadline)),
+            first_frame_deadline: self.first_frame_deadline,
+            router_use: Arc::default(),
             _slot: slot,
         }
     }
@@ -482,13 +611,19 @@ struct GuardedUnixListener {
 
 #[cfg(unix)]
 impl GuardedUnixListener {
-    async fn bind(
+    fn bind(
         path: &Path,
         entry: SocketEntry,
         policy: LocalIpcPolicy,
     ) -> Result<Self, LocalIpcBindError> {
+        match entry.directory.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(LocalIpcBindError::Occupied),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
         match entry.status() {
-            Ok(found) if is_socket(&found) && is_abandoned(path).await => entry.unlink()?,
+            // Every server holds the lock, so this socket's server is gone.
+            Ok(found) if is_socket(&found) => entry.unlink()?,
             Ok(_) => return Err(LocalIpcBindError::Occupied),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -507,14 +642,6 @@ impl GuardedUnixListener {
             ),
         })
     }
-}
-
-/// Whether no process listens on the socket at `path` any more.
-#[cfg(unix)]
-async fn is_abandoned(path: &Path) -> bool {
-    UnixStream::connect(path)
-        .await
-        .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
 }
 
 #[cfg(unix)]
@@ -572,7 +699,7 @@ pub struct LocalIpcServer {
 impl LocalIpcServer {
     /// Bind a strictly local IPC endpoint (`0600` UDS or `127.0.0.1` loopback).
     ///
-    /// A socket left behind by a process that no longer listens is replaced.
+    /// A socket left behind by a server that no longer runs is replaced.
     ///
     /// # Errors
     /// Returns [`LocalIpcBindError`] if the endpoint is invalid, its directory is not
@@ -580,7 +707,7 @@ impl LocalIpcServer {
     pub async fn bind(endpoint: LocalIpcEndpoint) -> Result<Self, LocalIpcBindError> {
         match endpoint {
             #[cfg(unix)]
-            LocalIpcEndpoint::UnixDomainSocket(endpoint) => Self::bind_unix(endpoint).await,
+            LocalIpcEndpoint::UnixDomainSocket(endpoint) => Self::bind_unix(endpoint),
             LocalIpcEndpoint::LoopbackV4Only { port, policy } => {
                 let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
                 let listener = TcpListener::bind(bind_addr).await?;
@@ -601,7 +728,7 @@ impl LocalIpcServer {
     }
 
     #[cfg(unix)]
-    async fn bind_unix(endpoint: UnixSocketEndpoint) -> Result<Self, LocalIpcBindError> {
+    fn bind_unix(endpoint: UnixSocketEndpoint) -> Result<Self, LocalIpcBindError> {
         let name = endpoint.socket_filename.as_encoded_bytes();
         if matches!(name, b"" | b"." | b"..") || name.contains(&b'/') {
             return Err(LocalIpcBindError::InvalidSocketFilename);
@@ -621,7 +748,7 @@ impl LocalIpcServer {
             directory: open_private_directory(&parent_dir)?,
             filename,
         };
-        let listener = GuardedUnixListener::bind(&path, entry, endpoint.policy).await?;
+        let listener = GuardedUnixListener::bind(&path, entry, endpoint.policy)?;
         Ok(Self {
             listener: BoundListener::Unix(listener),
             addr: BoundLocalIpcAddr::UnixDomainSocket(path),
@@ -647,15 +774,18 @@ impl LocalIpcServer {
     where
         Shutdown: Future<Output = ()> + Send + 'static,
     {
+        let service = router
+            .layer(from_fn(track_exchange))
+            .into_make_service_with_connect_info::<ExchangeTracker>();
         match self.listener {
             #[cfg(unix)]
             BoundListener::Unix(listener) => {
-                axum::serve(listener, router)
+                axum::serve(listener, service)
                     .with_graceful_shutdown(shutdown)
                     .await
             }
             BoundListener::Loopback(listener) => {
-                axum::serve(listener, router)
+                axum::serve(listener, service)
                     .with_graceful_shutdown(shutdown)
                     .await
             }

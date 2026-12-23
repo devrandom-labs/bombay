@@ -878,6 +878,88 @@ mod topic_subscriber_acl {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b18_churn_on_one_topic_never_refuses_a_subscriber_of_another() {
+        const DENIED: Result<&str, AuthorizationDenial> = Err(AuthorizationDenial::Forbidden);
+        const FLOORS_PER_TOPIC: usize = 1_024;
+        const TOPICS_WITH_OWN_FLOORS: usize = 256;
+
+        timeout(BOUND, async {
+            let [address] = reserve_localhost_addresses::<1>();
+            let address = format!("tls/{address}");
+            let [busy, quiet] =
+                ["b18/busy", "b18/quiet"].map(|name| TopicName::try_from(name).unwrap());
+            let caller = principal(SUBSCRIBER_AID);
+            let authority = SimulatedTopicAuthority::new();
+            for topic in [&busy, &quiet] {
+                authority.set_grant_issuer(topic.clone(), caller.clone(), 1);
+            }
+            let host = start_eviction_node(
+                PUBLISHER_AID,
+                &address,
+                &EndpointRole::Receiver,
+                &SimulatedTopicAuthority::new(),
+            )
+            .await;
+            let subscriber =
+                start_eviction_node(SUBSCRIBER_AID, &address, &EndpointRole::Caller, &authority)
+                    .await;
+            let gate = TopicPublisherConfig::standard()
+                .with_contract(TopicContract::ReplayableHistory)
+                .with_subscriber_gate(TopicSubscriberGate::verified_with_replay(
+                    TopicReplayCapacity::new(4).unwrap(),
+                ));
+            let busy_pub = open_publisher(&host, &busy, gate.clone()).await;
+            let quiet_pub = open_publisher(&host, &quiet, gate).await;
+            publish(&busy_pub, "busy").await;
+            publish(&quiet_pub, "quiet").await;
+            assert_admission(&subscriber, &busy, Ok("busy")).await;
+
+            let control = host.mesh_control();
+            let floor = AuthorityRevision::new(2);
+            let evict = async |topic: &TopicName, revoked: PrincipalAid| {
+                control
+                    .evict_topic_subscriber(topic.clone(), revoked, floor)
+                    .await
+            };
+            for index in 0..=FLOORS_PER_TOPIC {
+                assert_eq!(
+                    control.topic_subscriber_floor_state(&busy),
+                    RevocationFloorState::Exact
+                );
+                let _report = evict(&busy, principal(&format!("DA{index:A>42}"))).await;
+            }
+            assert_eq!(
+                control.topic_subscriber_floor_state(&busy),
+                RevocationFloorState::Saturated {
+                    overflow_floor: floor
+                }
+            );
+            assert_admission(&subscriber, &busy, DENIED).await;
+            assert_eq!(
+                control.topic_subscriber_floor_state(&quiet),
+                RevocationFloorState::Exact
+            );
+            assert_eq!(control.replay_floor_state(), RevocationFloorState::Exact);
+            assert_admission(&subscriber, &quiet, Ok("quiet")).await;
+
+            // Once every own set of floors is taken, `quiet` still gets a shared one.
+            for index in 1..TOPICS_WITH_OWN_FLOORS {
+                let other = TopicName::try_from(format!("b18/other/{index}").as_str()).unwrap();
+                let _report = evict(&other, principal(PUBLISHER_AID)).await;
+            }
+            assert_eq!(evict(&quiet, caller).await, evicted(0, 1));
+            assert_admission(&subscriber, &quiet, DENIED).await;
+
+            busy_pub.close().await.expect("publisher closes");
+            quiet_pub.close().await.expect("publisher closes");
+            subscriber.shutdown().await.expect("subscriber shuts down");
+            host.shutdown().await.expect("host shuts down");
+        })
+        .await
+        .expect("test completes within bound");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b18_publisher_boundary_denies_evicted_direct_and_delegated_subscribers() {
         const DENIED: Result<&str, AuthorizationDenial> = Err(AuthorizationDenial::Forbidden);
         const ISSUER_AID: &str = "EHJvdXRlcmEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";

@@ -1094,7 +1094,7 @@ fn assert_bounded_defaults(network: &Network) {
         (64, 16, 16, 16, 8_192, 1 << 20, 1 << 16)
     );
     assert_eq!(network.tx_data_batches.get(), 8);
-    assert_eq!(network.wait_before_drop, Duration::from_millis(25));
+    assert_eq!(network.wait_before_drop, Duration::from_millis(5));
 }
 
 #[test]
@@ -1109,15 +1109,12 @@ fn wire_profiles_couple_every_buffer_and_restore_each_other() {
             high.receive_buffer_bytes.get(),
             high.wait_before_drop,
         ),
-        (65_535, 16, 1 << 20, 2 << 20, Duration::from_millis(25))
+        (65_535, 16, 1 << 20, 2 << 20, Duration::from_millis(5))
     );
     let config = high.to_configuration().unwrap();
     let queue = config.transport().link().tx().queue();
     assert_eq!(*queue.size().data(), 16);
-    assert_eq!(
-        *queue.congestion_control().drop().wait_before_drop(),
-        25_000
-    );
+    assert_eq!(*queue.congestion_control().drop().wait_before_drop(), 5_000);
 
     let standard = high.with_wire_profile(WireProfile::Standard);
     assert_eq!(
@@ -1128,7 +1125,7 @@ fn wire_profiles_couple_every_buffer_and_restore_each_other() {
             standard.receive_buffer_bytes.get(),
             standard.wait_before_drop,
         ),
-        (8_192, 8, 1 << 16, 1 << 20, Duration::from_millis(25))
+        (8_192, 8, 1 << 16, 1 << 20, Duration::from_millis(5))
     );
 }
 

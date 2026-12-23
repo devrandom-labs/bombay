@@ -15,6 +15,7 @@ path = "../../../crates/bombay/src/http/mod.rs"
 
 [dependencies]
 axum = { workspace = true }
+http-body = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 

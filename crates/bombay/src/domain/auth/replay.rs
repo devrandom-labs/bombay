@@ -37,6 +37,16 @@ impl RequestSequence {
     }
 }
 
+/// What one [`ReplayWindow::evict_principal`] call left behind.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrincipalEviction {
+    /// Caller sessions purged because they never reached the effective floor.
+    pub evicted_sessions: usize,
+    /// The lowest revision still accepted, which can exceed the requested one.
+    pub effective_floor: AuthorityRevision,
+}
+
 /// Bounded replay state and principal revocation floor for one deployment and
 /// receiving runtime.
 pub struct ReplayWindow {
@@ -76,15 +86,18 @@ impl ReplayWindow {
         &mut self,
         revoked: &PrincipalAid,
         min_authority_revision: AuthorityRevision,
-    ) -> usize {
-        let floor = self
+    ) -> PrincipalEviction {
+        let effective_floor = self
             .revocation_floors
             .raise(revoked.clone(), min_authority_revision);
         let before = self.sessions.len();
         self.sessions.retain(|session, window| {
-            &session.principal != revoked || window.max_seen_revision >= floor
+            &session.principal != revoked || window.max_seen_revision >= effective_floor
         });
-        before.saturating_sub(self.sessions.len())
+        PrincipalEviction {
+            evicted_sessions: before.saturating_sub(self.sessions.len()),
+            effective_floor,
+        }
     }
 
     /// Borrow the principal floors that outlive the purged sessions.
@@ -227,12 +240,21 @@ mod tests {
 
     use super::super::{RevocationFloorState, RevocationFloors, RuntimeSessionId};
     use super::{
-        AuthorityRevision, AuthorizationRefusal, CallerSession, PrincipalAid, ReplayWindow,
-        RequestSequence, SequenceExhausted,
+        AuthorityRevision, AuthorizationRefusal, CallerSession, PrincipalAid, PrincipalEviction,
+        ReplayWindow, RequestSequence, SequenceExhausted,
     };
 
     const REVOKED_AID: &str = "DKxy2sgzfplyr-tgwIxS19f2OchFHtLwPWD3v4oYimBx";
     const SIBLING_AID: &str = "DFs8BBx86uytIM0D2BhsE5rrqVIT8ef8m2pNceHo4XH2";
+    const THIRD_AID: &str = "DBFiI632J68c9x1m-y1g7vG-hB1-H6P7xK5R6V8W9X0Y";
+    const UNREVOKED_AID: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    const fn eviction(evicted_sessions: usize, effective_floor: u64) -> PrincipalEviction {
+        PrincipalEviction {
+            evicted_sessions,
+            effective_floor: AuthorityRevision::new(effective_floor),
+        }
+    }
 
     #[test]
     fn request_sequence_reserves_max_without_wrapping() {
@@ -267,7 +289,7 @@ mod tests {
         window.reserve(&sibling_session, 1).expect("admitted");
 
         let evicted = window.evict_principal(&revoked, AuthorityRevision::new(5));
-        assert_eq!(evicted, 2);
+        assert_eq!(evicted, eviction(2, 5));
         assert_eq!(
             window.check_authority_revision(&revoked, AuthorityRevision::new(4)),
             Err(AuthorizationRefusal::Stale)
@@ -284,7 +306,7 @@ mod tests {
         // Monotonic floor: attempting to lower from 5 to 3 keeps 5.
         assert_eq!(
             window.evict_principal(&revoked, AuthorityRevision::new(3)),
-            0
+            eviction(0, 5)
         );
         assert_eq!(
             window.check_authority_revision(&revoked, AuthorityRevision::new(4)),
@@ -298,11 +320,11 @@ mod tests {
             .expect("post-rotation sequence admitted");
         assert_eq!(
             window.evict_principal(&revoked, AuthorityRevision::new(5)),
-            0
+            eviction(0, 5)
         );
         assert_eq!(
             window.evict_principal(&revoked, AuthorityRevision::new(2)),
-            0
+            eviction(0, 5)
         );
         assert_eq!(
             window.reserve_at_revision(&session_a, 7, AuthorityRevision::new(5)),
@@ -317,19 +339,23 @@ mod tests {
         let first = PrincipalAid::try_from(REVOKED_AID).expect("valid AID 1");
 
         assert!(!window.is_principal_evicted(&first));
-        assert_eq!(window.evict_principal(&first, AuthorityRevision::new(0)), 0);
+        assert_eq!(
+            window.evict_principal(&first, AuthorityRevision::new(0)),
+            eviction(0, 0)
+        );
         assert!(
             !window.is_principal_evicted(&first),
             "zero floor must never record an active revocation floor"
         );
-        assert_eq!(window.evict_principal(&first, AuthorityRevision::new(1)), 0);
+        assert_eq!(
+            window.evict_principal(&first, AuthorityRevision::new(1)),
+            eviction(0, 1)
+        );
         assert!(window.is_principal_evicted(&first));
     }
 
     #[test]
     fn replay_window_evict_principal_maintains_bounded_lru_floors() {
-        const THIRD_AID: &str = "DBFiI632J68c9x1m-y1g7vG-hB1-H6P7xK5R6V8W9X0Y";
-        const UNREVOKED_AID: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let rev = AuthorityRevision::new;
         let mut window = ReplayWindow::new(NonZeroUsize::new(2).expect("2"));
         let first = PrincipalAid::try_from(REVOKED_AID).expect("valid AID 1");
@@ -337,8 +363,8 @@ mod tests {
         let third = PrincipalAid::try_from(THIRD_AID).expect("valid AID 3");
         let unrevoked = PrincipalAid::try_from(UNREVOKED_AID).expect("valid AID 4");
 
-        let _ = window.evict_principal(&first, rev(1));
-        let _ = window.evict_principal(&second, rev(3));
+        let _recorded = window.evict_principal(&first, rev(1));
+        let _recorded = window.evict_principal(&second, rev(3));
         for (principal, evicted) in [(&first, true), (&second, true), (&unrevoked, false)] {
             assert_eq!(window.is_principal_evicted(principal), evicted);
         }
@@ -348,8 +374,8 @@ mod tests {
         );
 
         // Refresh `first` to floor 5 so `second` holds the oldest floor, then displace it.
-        let _ = window.evict_principal(&first, rev(5));
-        let _ = window.evict_principal(&third, rev(1));
+        let _recorded = window.evict_principal(&first, rev(5));
+        let _recorded = window.evict_principal(&third, rev(1));
         assert_eq!(
             window.revocation_floors().state(),
             RevocationFloorState::Saturated {
@@ -369,6 +395,44 @@ mod tests {
             assert_eq!(
                 window.check_authority_revision(principal, rev(floor)),
                 Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn an_eviction_below_the_overflow_floor_purges_up_to_that_floor() {
+        let rev = AuthorityRevision::new;
+        let principal = |aid: &str| PrincipalAid::try_from(aid).expect("valid AID");
+        let revoked = principal(REVOKED_AID);
+        let session = |runtime: &str| CallerSession {
+            principal: revoked.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from(runtime)).expect("runtime"),
+        };
+        for requested in [0, 1] {
+            let mut window = ReplayWindow::new(NonZeroUsize::new(2).expect("2"));
+            for (runtime, revision) in [("rt-below", 6), ("rt-at", 7)] {
+                window
+                    .reserve_at_revision(&session(runtime), 0, rev(revision))
+                    .expect("admitted");
+            }
+            for (other, floor) in [(SIBLING_AID, 7), (THIRD_AID, 1), (UNREVOKED_AID, 1)] {
+                let _recorded = window.evict_principal(&principal(other), rev(floor));
+            }
+            assert_eq!(
+                window.revocation_floors().state(),
+                RevocationFloorState::Saturated {
+                    overflow_floor: rev(7)
+                }
+            );
+
+            // The session at the floor survives; the one below it could never be used again.
+            assert_eq!(
+                window.evict_principal(&revoked, rev(requested)),
+                eviction(1, 7)
+            );
+            assert_eq!(
+                window.reserve_at_revision(&session("rt-at"), 0, rev(7)),
+                Err(super::ReplayRefusal::Replayed)
             );
         }
     }

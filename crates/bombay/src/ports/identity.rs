@@ -45,6 +45,8 @@ pub use crate::domain::auth::{
     VerificationEpoch, VerificationFailure, VerificationInput, VerificationKey, VerifiedEvidence,
     WithdrawalOutcome, WithdrawalUpdate, check_compatibility, check_gateway_compatibility,
 };
+// The layer crates and the conformance suite name this path, so it stays here even
+// though the trait lives in `local`.
 pub use crate::local::identity::Identity;
 use std::collections::BTreeMap;
 use std::error::Error;

@@ -202,12 +202,14 @@ where
                 ItemSettlement::Accepted(())
             }
             ProcessPortCommand::Terminate { id, signal } => {
-                let Some(child) = self.children.remove(&id) else {
+                let Some(child) = self.children.get_mut(&id) else {
                     return ItemSettlement::Rejected {
                         item: ProcessPortCommand::Terminate { id, signal },
                         reason: ProcessCommandRejection::UnknownId,
                     };
                 };
+                // The entry stays until the child is reaped, so its ID names one child.
+                child.stdin_tx = None;
                 child.terminate_tx.send_replace(Some(signal));
                 ItemSettlement::Accepted(())
             }
@@ -293,6 +295,16 @@ enum StdoutReadOutcome {
     Frame(Bytes),
     TooLarge(usize),
     Eof,
+}
+
+impl From<Result<Option<Bytes>, FrameDecodeError>> for StdoutReadOutcome {
+    fn from(decoded: Result<Option<Bytes>, FrameDecodeError>) -> Self {
+        match decoded {
+            Ok(Some(bytes)) => Self::Frame(bytes),
+            Err(FrameDecodeError::TooLarge(observed_len)) => Self::TooLarge(observed_len),
+            Err(FrameDecodeError::Io) | Ok(None) => Self::Eof,
+        }
+    }
 }
 
 async fn wait_retire(retire_rx: &mut watch::Receiver<bool>) {
@@ -390,7 +402,8 @@ where
     let mut stdout = stdout.map(|reader| FramedRead::new(BufReader::new(reader), codec));
     let mut stderr_buf = vec![0u8; STDERR_CHUNK_BYTES];
     let mut exited = None;
-    let mut silence = Duration::MAX;
+    // Set once the leader is dead.
+    let mut silence = None;
 
     let status = loop {
         if let Some(status) = exited
@@ -411,14 +424,14 @@ where
             () = leader.exited(), if exited.is_none() => {
                 drop(stdin.take());
                 exited = Some(leader.kill_group_and_reap().await);
-                silence = EXITED_OUTPUT_SILENCE;
+                silence = Some(EXITED_OUTPUT_SILENCE);
             }
             progress = pump_stdin(&mut stdin_rx, &mut stdin), if stdin.is_some() => {
                 if progress.is_break() {
                     drop(stdin.take());
                 }
             }
-            outcome = read_credited_stdout(&credit, &mut stdout, silence), if stdout.is_some() => {
+            outcome = read_stdout(&credit, &mut stdout, silence), if stdout.is_some() => {
                 apply_stdout_outcome(&id, &control, outcome, &mut stdout);
             }
             read_res = read_stderr_chunk(&mut stderr, &mut stderr_buf, silence), if stderr.is_some() => {
@@ -458,43 +471,78 @@ async fn pump_stdin(
     }
 }
 
-/// Read one frame under one credit, giving up after `silence` without pipe progress.
-///
-/// Cancel safe: the credit is spent only with a decoded frame.
-async fn read_credited_stdout(
+/// Read the next frame, under the rules for a running or for a dead child.
+async fn read_stdout(
     credit: &Semaphore,
     stdout: &mut Option<FramedStdout>,
-    silence: Duration,
+    silence: Option<Duration>,
 ) -> StdoutReadOutcome {
-    let Some(reader) = stdout.as_mut() else {
-        return StdoutReadOutcome::Eof;
-    };
+    match (stdout, silence) {
+        (None, _) => StdoutReadOutcome::Eof,
+        (Some(reader), None) => read_credited_stdout(credit, reader).await,
+        (Some(reader), Some(silence)) => read_remaining_stdout(credit, reader, silence).await,
+    }
+}
+
+/// Read one frame of a running child under one credit.
+///
+/// Cancel safe: the credit is spent only with a decoded frame.
+async fn read_credited_stdout(credit: &Semaphore, reader: &mut FramedStdout) -> StdoutReadOutcome {
     // Detect clean pipe EOF even when `credit == 0` so an exited child
     // delivers `Exited` immediately without requiring spare read credit (`M4`).
     if reader.read_buffer().is_empty() {
-        match timeout(silence, reader.get_mut().fill_buf()).await {
-            Ok(Ok([]) | Err(_)) | Err(_) => return StdoutReadOutcome::Eof,
-            Ok(Ok(_buffered)) => {}
+        match reader.get_mut().fill_buf().await {
+            Ok([]) | Err(_) => return StdoutReadOutcome::Eof,
+            Ok(_buffered) => {}
         }
     }
     let Ok(permit) = credit.acquire().await else {
         return StdoutReadOutcome::Eof;
     };
-    let frame = if let Ok(frame) = timeout(silence, reader.next()).await {
-        frame
-    } else {
-        let mut tail = reader.read_buffer_mut().split();
-        reader.decoder_mut().decode_eof(&mut tail).transpose()
-    };
-    match frame {
-        Some(Ok(bytes)) => {
+    let outcome = StdoutReadOutcome::from(reader.next().await.transpose());
+    if matches!(outcome, StdoutReadOutcome::Frame(_)) {
+        permit.forget();
+    }
+    outcome
+}
+
+/// Read one frame that a dead child left behind, giving up after `silence`
+/// without pipe progress.
+///
+/// A complete frame still waits for a credit. The unfinished rest does not: the
+/// child can no longer complete it, so waiting would only hold back `Exited`.
+///
+/// Cancel safe: a decoded frame leaves the buffer only with its credit.
+async fn read_remaining_stdout(
+    credit: &Semaphore,
+    reader: &mut FramedStdout,
+    silence: Duration,
+) -> StdoutReadOutcome {
+    loop {
+        let mut codec = *reader.decoder();
+        let mut rest = reader.read_buffer().clone();
+        let decoded = codec.decode(&mut rest);
+        if matches!(decoded, Ok(Some(_))) {
+            let Ok(permit) = credit.acquire().await else {
+                return StdoutReadOutcome::Eof;
+            };
             permit.forget();
-            StdoutReadOutcome::Frame(bytes)
         }
-        Some(Err(FrameDecodeError::TooLarge(observed_len))) => {
-            StdoutReadOutcome::TooLarge(observed_len)
+        *reader.decoder_mut() = codec;
+        *reader.read_buffer_mut() = rest;
+        if !matches!(decoded, Ok(None)) {
+            return decoded.into();
         }
-        Some(Err(FrameDecodeError::Io)) | None => StdoutReadOutcome::Eof,
+        let chunk = match timeout(silence, reader.get_mut().fill_buf()).await {
+            Ok(Ok(chunk)) => Bytes::copy_from_slice(chunk),
+            Ok(Err(_)) | Err(_) => Bytes::new(),
+        };
+        if chunk.is_empty() {
+            let mut tail = reader.read_buffer_mut().split();
+            return reader.decoder_mut().decode_eof(&mut tail).into();
+        }
+        reader.get_mut().consume(chunk.len());
+        reader.read_buffer_mut().extend_from_slice(&chunk);
     }
 }
 
@@ -528,11 +576,12 @@ fn apply_stdout_outcome<Id, Event, Path>(
 async fn read_stderr_chunk(
     stderr: &mut Option<ChildStderr>,
     buf: &mut [u8],
-    silence: Duration,
+    silence: Option<Duration>,
 ) -> io::Result<usize> {
-    match stderr.as_mut() {
-        Some(reader) => timeout(silence, reader.read(buf)).await?,
-        None => Ok(0),
+    match (stderr, silence) {
+        (None, _) => Ok(0),
+        (Some(reader), None) => reader.read(buf).await,
+        (Some(reader), Some(silence)) => timeout(silence, reader.read(buf)).await?,
     }
 }
 

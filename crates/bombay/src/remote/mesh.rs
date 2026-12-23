@@ -596,7 +596,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
         gate_protocol: &ProtocolName,
         topic: &crate::ports::topic::TopicName,
     ) -> Result<Admission, InboundRefusal<Id::Error>> {
-        let admission = self
+        let mut verified = None;
+        let mut admission = self
             .verify_and_admit_request(
                 protected,
                 proof,
@@ -610,11 +611,27 @@ impl<Id: MeshIdentity> Mesh<Id> {
                     authorize_domain: |binding: &RequestBinding, claims: &Arc<EvidenceClaims>| {
                         self.identity
                             .authorize_topic_subscribe(&binding.caller, topic)?;
-                        self.admit_remote_topic_subscriber(topic, claims)
+                        self.check_remote_topic_subscriber(topic, claims)?;
+                        verified = Some(Arc::clone(claims));
+                        Ok(())
                     },
                 },
             )
             .await?;
+        // Only now has the request reserved its sequence, so a replay adds no session.
+        let refused = match (&admission, &verified) {
+            (Admission::Call { binding, .. }, Some(claims)) => self
+                .remember_remote_topic_subscriber(topic, claims)
+                .err()
+                .map(|denial| Admission::Denied {
+                    binding: binding.clone(),
+                    denial,
+                }),
+            _ => None,
+        };
+        if let Some(denied) = refused {
+            admission = denied;
+        }
         // Closing discards the floors, so nothing can be admitted, but a peer whose
         // authority still holds must see uncertainty and not a signed denial.
         if matches!(admission, Admission::Denied { .. }) && self.is_topics_closed() {
