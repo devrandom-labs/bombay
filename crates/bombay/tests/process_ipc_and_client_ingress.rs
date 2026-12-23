@@ -5,6 +5,8 @@
 //!   signal) and exit custody that no pipe holder or full `stdin` queue can stall.
 //! - `B9`: `LocalIpcServer` / `App::serve_local_ipc` (`0600` Unix Domain Socket + unlink on
 //!   shutdown, compatible with `App::identity(..)`).
+//! - `B17`: hardened local IPC (private parent directory, path bounds, inode-matched cleanup,
+//!   peer credentials, connection cap, and first-request deadline).
 //! - `B13`: `App::serve_client_ingress` (outbound-only `NetworkLayout::Client` HTTP ingress
 //!   draining before mesh/actor shutdown + runtime layout refusal on `Peer`).
 
@@ -974,18 +976,34 @@ fn b16_killed_host_takes_its_child_with_it() {
 
 #[cfg(all(feature = "axum", feature = "remote"))]
 mod ipc_and_ingress {
+    use core::num::NonZeroUsize;
+    use core::time::Duration;
     use std::net::SocketAddr;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    #[cfg(unix)]
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use bombay::http::{BoundLocalIpcAddr, LocalIpcEndpoint, Router, routing};
+    use bombay::http::{
+        BoundLocalIpcAddr, LocalIpcEndpoint, LocalIpcServer, LoopbackIpcPolicy, Router, routing,
+    };
+    #[cfg(unix)]
+    use bombay::http::{
+        LocalIpcBindError, LocalIpcPolicy, PeerCredentialPolicy, UnixSocketEndpoint,
+    };
     use bombay::prelude::*;
     use bombay::remote::{DeploymentId, Network, NodeAid};
     use bombay::testing::SimulatedMeshIdentity;
     use bombay::{NoExposedActors, ServeError};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    #[cfg(unix)]
+    use tokio::net::UnixStream;
     use tokio::sync::oneshot;
+    use tokio::time::{Instant, sleep};
 
     use crate::application_support::within;
     use crate::network_support::certificates::{Holder, deployment_roots, endpoints};
@@ -1027,9 +1045,9 @@ mod ipc_and_ingress {
         );
         let server_aid = node_aid("EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
 
-        let socket_path =
-            std::env::temp_dir().join(format!("bombay-b9-ipc-{}.sock", std::process::id()));
-        let socket_path_for_test = socket_path.clone();
+        let directory = PrivateDirectory::create("b9");
+        let endpoint = directory.endpoint("ipc.sock");
+        let socket_path_for_test = directory.path.join("ipc.sock");
         let (ready_tx, ready_rx) = oneshot::channel::<StopHandle>();
 
         let server_task = tokio::spawn(async move {
@@ -1042,7 +1060,7 @@ mod ipc_and_ingress {
                 ))
                 .actor(EchoActor::default().expose())
                 .serve_local_ipc(
-                    LocalIpcEndpoint::UnixDomainSocket { path: socket_path },
+                    LocalIpcEndpoint::UnixDomainSocket(endpoint),
                     move |app, bound| {
                         assert!(matches!(bound, BoundLocalIpcAddr::UnixDomainSocket(_)));
                         let echo = app.actor::<EchoActor, _>();
@@ -1100,35 +1118,438 @@ mod ipc_and_ingress {
 
         // M3 defect inversion: `LocalIpcServer::bind` must refuse a regular file or symlink at
         // the UDS path without unlinking the victim file!
-        let regular_path =
-            std::env::temp_dir().join(format!("bombay-b9-regular-{}.txt", std::process::id()));
-        let symlink_path =
-            std::env::temp_dir().join(format!("bombay-b9-symlink-{}.sock", std::process::id()));
+        let regular_path = directory.path.join("regular.txt");
         std::fs::write(&regular_path, b"keep-me").expect("write regular file");
-        drop(std::fs::remove_file(&symlink_path));
-        std::os::unix::fs::symlink(&regular_path, &symlink_path).expect("create symlink");
-
-        let reg_err = bombay::http::LocalIpcServer::bind(LocalIpcEndpoint::UnixDomainSocket {
-            path: regular_path.clone(),
-        })
-        .await
-        .err()
-        .expect("regular file at UDS path must be refused");
-        assert_eq!(reg_err.kind(), std::io::ErrorKind::AlreadyExists);
-
-        let sym_err = bombay::http::LocalIpcServer::bind(LocalIpcEndpoint::UnixDomainSocket {
-            path: symlink_path.clone(),
-        })
-        .await
-        .err()
-        .expect("symlink at UDS path must be refused");
-        assert_eq!(sym_err.kind(), std::io::ErrorKind::AlreadyExists);
+        symlink(&regular_path, directory.path.join("symlink.sock")).expect("create symlink");
+        for occupied in ["regular.txt", "symlink.sock"] {
+            let refused = bind_error(directory.endpoint(occupied)).await;
+            assert!(
+                matches!(refused, LocalIpcBindError::Occupied),
+                "{occupied} must be refused, got {refused:?}"
+            );
+        }
         assert_eq!(
-            std::fs::read(&regular_path).expect("victim file untouched"),
+            std::fs::read(directory.path.join("symlink.sock")).expect("victim file untouched"),
             b"keep-me"
         );
-        drop(std::fs::remove_file(&symlink_path));
-        drop(std::fs::remove_file(&regular_path));
+    }
+
+    /// A `0700` directory removed with its contents on drop.
+    #[cfg(unix)]
+    struct PrivateDirectory {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PrivateDirectory {
+        fn create(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir(&path).expect("create test directory");
+            let directory = Self { path };
+            directory.set_mode(0o700);
+            directory
+        }
+
+        fn set_mode(&self, mode: u32) {
+            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(mode))
+                .expect("set directory mode");
+        }
+
+        fn endpoint(&self, filename: &str) -> UnixSocketEndpoint {
+            UnixSocketEndpoint::new(&self.path, filename)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PrivateDirectory {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.path));
+        }
+    }
+
+    #[cfg(unix)]
+    async fn bind_error(endpoint: UnixSocketEndpoint) -> LocalIpcBindError {
+        within(LocalIpcServer::bind(LocalIpcEndpoint::UnixDomainSocket(
+            endpoint,
+        )))
+        .await
+        .err()
+        .expect("the endpoint is refused")
+    }
+
+    const DEADLINE: Duration = Duration::from_millis(300);
+    const PING: &[u8] = b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    const PONG_STATUS: &str = "HTTP/1.1 200 OK";
+
+    /// A server without an application, stopped and joined by [`IpcServing::stop`].
+    struct IpcServing {
+        stop: oneshot::Sender<()>,
+        running: tokio::task::JoinHandle<std::io::Result<()>>,
+        addr: BoundLocalIpcAddr,
+    }
+
+    impl IpcServing {
+        async fn start(endpoint: LocalIpcEndpoint, router: Router) -> Self {
+            let server = within(LocalIpcServer::bind(endpoint))
+                .await
+                .expect("bind local IPC");
+            let addr = server.local_addr();
+            let (stop, stopped) = oneshot::channel();
+            let running = tokio::spawn(server.serve_until_shutdown(router, async move {
+                drop(stopped.await);
+            }));
+            Self {
+                stop,
+                running,
+                addr,
+            }
+        }
+
+        async fn stop(self) {
+            self.stop.send(()).expect("the server is still running");
+            within(self.running)
+                .await
+                .expect("join local IPC server")
+                .expect("clean local IPC shutdown");
+        }
+    }
+
+    fn ping_router() -> Router {
+        Router::new().route("/ping", routing::get(async || "pong"))
+    }
+
+    /// Everything the server sends before it closes or resets the connection.
+    async fn answer_of(mut stream: impl AsyncRead + Unpin) -> String {
+        let mut answer = Vec::new();
+        drop(within(stream.read_to_end(&mut answer)).await);
+        String::from_utf8(answer).expect("UTF-8 response")
+    }
+
+    async fn ping(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> String {
+        // A refused connection may already be closed; its empty answer is the evidence.
+        drop(within(stream.write_all(PING)).await);
+        answer_of(stream).await
+    }
+
+    fn assert_pong(answer: &str) {
+        assert!(
+            answer.starts_with(PONG_STATUS) && answer.ends_with("pong"),
+            "expected a served ping, got: {answer:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn connect(path: &Path) -> UnixStream {
+        within(UnixStream::connect(path))
+            .await
+            .expect("connect to the socket")
+    }
+
+    #[cfg(unix)]
+    async fn half_open(path: &Path) -> UnixStream {
+        let mut stream = connect(path).await;
+        within(stream.write_all(b"GET / "))
+            .await
+            .expect("write half a request line");
+        stream
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn b17_parent_directory_must_be_private_and_not_a_symlink() {
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let own_uid = unsafe { libc::geteuid() };
+        let directory = PrivateDirectory::create("b17-dir");
+        for mode in [0o755, 0o710, 0o701] {
+            directory.set_mode(mode);
+            let refused = bind_error(directory.endpoint("s")).await;
+            let LocalIpcBindError::InsecureParentDirectory {
+                observed_mode,
+                observed_uid,
+            } = refused
+            else {
+                panic!("mode {mode:o} must be refused as insecure, got {refused:?}");
+            };
+            assert_eq!(observed_mode, 0o040_000 | mode);
+            assert_eq!(observed_uid, own_uid);
+        }
+        directory.set_mode(0o700);
+
+        // The target is private, so only the symlink itself can be the reason. A trailing
+        // slash makes the kernel follow it despite `O_NOFOLLOW`.
+        let links = PrivateDirectory::create("b17-links");
+        symlink(&directory.path, links.path.join("link")).expect("create symlink");
+        for link in ["link", "link/", "link/."] {
+            let refused = bind_error(UnixSocketEndpoint::new(links.path.join(link), "s")).await;
+            let LocalIpcBindError::InsecureParentDirectory { observed_mode, .. } = refused else {
+                panic!("{link} must be refused as insecure, got {refused:?}");
+            };
+            assert_eq!(observed_mode & 0o170_000, 0o120_000, "{link} is a symlink");
+        }
+        let entries = std::fs::read_dir(&directory.path).expect("list directory");
+        assert_eq!(entries.count(), 0, "nothing may be created before refusal");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn b17_name_and_path_length_are_checked_before_the_filesystem() {
+        let absent = Path::new("/bombay-b17-absent");
+        let of_length = |bytes: usize| {
+            let filename = "s".repeat(bytes - absent.as_os_str().len() - 1);
+            UnixSocketEndpoint::new(absent, filename)
+        };
+        for length in [100, 104] {
+            let refused = bind_error(of_length(length)).await;
+            assert!(
+                matches!(refused, LocalIpcBindError::SocketPathTooLong { observed_bytes } if observed_bytes == length),
+                "{length} bytes must be refused, got {refused:?}"
+            );
+        }
+        let refused = bind_error(of_length(99)).await;
+        assert!(
+            matches!(&refused, LocalIpcBindError::Io(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "99 bytes must reach the absent directory, got {refused:?}"
+        );
+        for filename in ["", ".", "..", "a/b", "/", "nul\0"] {
+            let refused = bind_error(UnixSocketEndpoint::new(absent, filename)).await;
+            assert!(
+                matches!(refused, LocalIpcBindError::InvalidSocketFilename),
+                "{filename:?} must be refused, got {refused:?}"
+            );
+        }
+
+        let refused = within(App::new().serve_local_ipc(
+            LocalIpcEndpoint::UnixDomainSocket(of_length(104)),
+            |_, _| panic!("the router is built only after a successful bind"),
+        ))
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ServeError::LocalIpcBind(
+                    LocalIpcBindError::SocketPathTooLong {
+                        observed_bytes: 104
+                    }
+                ))
+            ),
+            "the application must report the bind refusal, got {refused:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn b17_only_an_abandoned_socket_is_replaced() {
+        let directory = PrivateDirectory::create("b17-stale");
+        let path = directory.path.join("s");
+        drop(std::os::unix::net::UnixListener::bind(&path).expect("leave a socket behind"));
+        assert!(path.exists(), "the standard library does not unlink");
+
+        let serving = IpcServing::start(
+            LocalIpcEndpoint::UnixDomainSocket(directory.endpoint("s")),
+            ping_router(),
+        )
+        .await;
+        let refused = bind_error(directory.endpoint("s")).await;
+        assert!(
+            matches!(refused, LocalIpcBindError::Occupied),
+            "a socket in use must be refused, got {refused:?}"
+        );
+        assert_pong(&ping(connect(&path).await).await);
+        serving.stop().await;
+        assert!(!path.exists(), "the server unlinks its own socket");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn b17_cleanup_spares_whatever_took_the_socket_name() {
+        let directory = PrivateDirectory::create("b17-inode");
+        let path = directory.path.join("s");
+        let bind = || async {
+            within(LocalIpcServer::bind(LocalIpcEndpoint::UnixDomainSocket(
+                directory.endpoint("s"),
+            )))
+            .await
+            .expect("bind local IPC")
+        };
+
+        let server = bind().await;
+        std::fs::remove_file(&path).expect("remove the bound name");
+        std::fs::write(&path, b"keep-me").expect("write a file under that name");
+        drop(server);
+        assert_eq!(std::fs::read(&path).expect("file is spared"), b"keep-me");
+        std::fs::remove_file(&path).expect("remove the file");
+
+        let server = bind().await;
+        std::fs::remove_file(&path).expect("remove the bound name");
+        let successor = std::os::unix::net::UnixListener::bind(&path).expect("bind a successor");
+        drop(server);
+        assert!(path.exists(), "a successor's socket is spared");
+        drop(successor);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn b17_unlisted_peers_are_disconnected_before_the_router_runs() {
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let own_uid = unsafe { libc::geteuid() };
+        let directory = PrivateDirectory::create("b17-peer");
+        let path = directory.path.join("s");
+        for (peer_policy, expected_calls) in [
+            (
+                PeerCredentialPolicy::AllowExplicitUids(Arc::from([u32::MAX - 1])),
+                0,
+            ),
+            (
+                PeerCredentialPolicy::AllowExplicitUids(Arc::from([u32::MAX - 1, own_uid])),
+                1,
+            ),
+            (PeerCredentialPolicy::SameEffectiveUid, 1),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&calls);
+            let router = ping_router().layer(bombay::http::axum::middleware::from_fn(
+                move |request, next: bombay::http::axum::middleware::Next| {
+                    counted.fetch_add(1, Ordering::Release);
+                    next.run(request)
+                },
+            ));
+            let mut endpoint = directory.endpoint("s");
+            endpoint.policy.peer_policy = peer_policy.clone();
+            let serving =
+                IpcServing::start(LocalIpcEndpoint::UnixDomainSocket(endpoint), router).await;
+            let answer = ping(connect(&path).await).await;
+            if expected_calls == 0 {
+                assert_eq!(answer, "", "{peer_policy:?} must not answer");
+            } else {
+                assert_pong(&answer);
+            }
+            serving.stop().await;
+            assert_eq!(
+                calls.load(Ordering::Acquire),
+                expected_calls,
+                "{peer_policy:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b17_half_open_connections_release_their_slots_and_cannot_stall_shutdown() {
+        let directory = PrivateDirectory::create("b17-slow");
+        let path = directory.path.join("s");
+        let mut endpoint = directory.endpoint("s");
+        endpoint.policy = LocalIpcPolicy {
+            max_concurrent_connections: NonZeroUsize::new(2).expect("two is not zero"),
+            first_frame_deadline: DEADLINE,
+            ..LocalIpcPolicy::standard()
+        };
+        let (ready, started) = oneshot::channel::<StopHandle>();
+        let served = tokio::spawn(async move {
+            App::new()
+                .actor(EchoActor::default())
+                .serve_local_ipc(
+                    LocalIpcEndpoint::UnixDomainSocket(endpoint),
+                    move |app, _| {
+                        drop(ready.send(app.stop_handle()));
+                        ping_router()
+                    },
+                )
+                .await
+        });
+        let stop = within(started).await.expect("local IPC server is ready");
+
+        let opened = Instant::now();
+        let slow = [half_open(&path).await, half_open(&path).await];
+        assert_pong(&ping(connect(&path).await).await);
+        assert!(
+            opened.elapsed() >= DEADLINE,
+            "a third connection must wait for a slot, answered after {:?}",
+            opened.elapsed()
+        );
+        for stream in slow {
+            assert_eq!(answer_of(stream).await, "");
+        }
+
+        // Connections are accepted in order, so the answered ping proves that the
+        // half-open connection before it holds a slot when shutdown starts.
+        let slow = half_open(&path).await;
+        assert_pong(&ping(connect(&path).await).await);
+        stop.stop();
+        within(served)
+            .await
+            .expect("join local IPC server")
+            .expect("clean shutdown despite a half-open connection");
+        assert_eq!(answer_of(slow).await, "");
+        assert!(!path.exists(), "the socket is unlinked on shutdown");
+    }
+
+    #[tokio::test]
+    async fn b17_only_a_complete_request_head_ends_the_deadline() {
+        let router = ping_router().route(
+            "/slow",
+            routing::get(async || {
+                sleep(DEADLINE * 2).await;
+                "pong"
+            }),
+        );
+        let serving = IpcServing::start(
+            LocalIpcEndpoint::LoopbackV4Only {
+                port: 0,
+                policy: LoopbackIpcPolicy {
+                    max_concurrent_connections: NonZeroUsize::new(usize::MAX)
+                        .expect("the maximum is not zero"),
+                    first_frame_deadline: DEADLINE,
+                },
+            },
+            router,
+        )
+        .await;
+        let BoundLocalIpcAddr::LoopbackV4(addr) = serving.addr.clone() else {
+            panic!("loopback endpoint, got {:?}", serving.addr);
+        };
+        let open = || async {
+            within(TcpStream::connect(addr))
+                .await
+                .expect("connect to loopback")
+        };
+
+        // A head split inside its final blank line ends the deadline, so a response
+        // may take longer than it.
+        for [first, second] in [
+            [
+                "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r",
+                "\n",
+            ],
+            ["GET /slow HTTP/1.1\nHost: x\nConnection: close\n", "\n"],
+        ] {
+            let mut stream = open().await;
+            stream.set_nodelay(true).expect("disable Nagle");
+            within(stream.write_all(first.as_bytes()))
+                .await
+                .expect("write most of the head");
+            sleep(DEADLINE / 6).await;
+            within(stream.write_all(second.as_bytes()))
+                .await
+                .expect("write the rest of the head");
+            assert_pong(&answer_of(stream).await);
+        }
+
+        // Blank lines before the request line are not a head.
+        let mut blank = open().await;
+        within(blank.write_all(b"\r\n\r\n"))
+            .await
+            .expect("write blank lines");
+        assert_eq!(answer_of(blank).await, "");
+
+        // Steady progress does not extend the deadline.
+        let mut trickle = open().await;
+        within(async {
+            while trickle.write_all(b"G").await.is_ok() {
+                sleep(DEADLINE / 20).await;
+            }
+        })
+        .await;
+        serving.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

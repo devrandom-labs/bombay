@@ -16,16 +16,19 @@ use super::startup_context::DeferredRegistration;
 use super::virtual_actors::VirtualActorsSpec;
 use super::{App, AppIdentity, Registrations, RunningApp, ShutdownError, StartupError};
 use crate::http::{
-    BoundLocalIpcAddr, LocalIpcEndpoint, LocalIpcServer, Router, bind_listener,
+    BoundLocalIpcAddr, LocalIpcBindError, LocalIpcEndpoint, LocalIpcServer, Router, bind_listener,
     serve_until_shutdown,
 };
 
 /// Why [`App::serve`], [`App::serve_local_ipc`], or `App::serve_client_ingress` ended with an error.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
-    /// The address or local IPC socket could not be bound; no actor was started.
+    /// The TCP address could not be bound; no actor was started.
     #[error("the HTTP listener could not be bound")]
     Bind(#[source] io::Error),
+    /// [`App::serve_local_ipc`]'s endpoint could not be bound; no actor was started.
+    #[error("the local IPC endpoint could not be bound")]
+    LocalIpcBind(#[source] LocalIpcBindError),
     /// The application did not start; the bound listener was closed.
     #[error("the application did not start")]
     Startup(#[from] StartupError),
@@ -190,7 +193,7 @@ where
     /// (including `.identity(..)` when configured), and serve the Axum router until
     /// [`RunningApp::stopped`] resolves (`B9`).
     ///
-    /// Drains in-flight local IPC requests and unlinks any Unix Domain Socket file
+    /// Unlinks any Unix Domain Socket file and drains in-flight local IPC requests
     /// before retiring mesh routes and actors.
     ///
     /// # Errors
@@ -205,7 +208,7 @@ where
     ) -> Result<(), ServeError> {
         let ipc_server = LocalIpcServer::bind(endpoint)
             .await
-            .map_err(ServeError::Bind)?;
+            .map_err(ServeError::LocalIpcBind)?;
         let bound_addr = ipc_server.local_addr();
         let app = self.start().await?;
         let router = match catch_unwind(AssertUnwindSafe(|| router(&app, &bound_addr))) {
