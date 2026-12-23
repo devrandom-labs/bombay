@@ -35,9 +35,10 @@ use behavior_actors::worker::{
 use parking_lot::Mutex as ParkingMutex;
 
 use super::actor::{
-    ActorRef, Answer, LocalCallError, LocalClient, MessageOf, MethodCalls, ProtocolOf,
-    RegisteredActor, SyncPublish, closed,
+    ActorRef, LocalCallError, LocalClient, LocalTrySendError, MessageOf, MethodCalls, ProtocolOf,
+    RegisteredActor, closed,
 };
+use super::answer::{Answer, SyncPublish};
 use super::pool::{PoolJob, PoolWorker, RestartPoolWorker};
 use super::registration::{
     Registration, RegistrationSlot, StartEntry, StartRegistrations, StartedRoot, StartupRefusal,
@@ -47,7 +48,7 @@ use super::root::{LaunchOn, Outermost, ShutdownLane};
 use super::supervision::Supervised;
 use super::{AppIdentity, Custody, LaunchError, RunningApp, ShutdownRequest, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::interface::ExternalTarget;
+use crate::interface::{ExternalTarget, try_send_from};
 use crate::local::reply::Reply;
 use crate::topology::AppSpaces;
 
@@ -206,6 +207,14 @@ pub(crate) trait KeyedSubmit<Call: Send + 'static>: Send + Sync + 'static {
         call: Call,
         refusal: Reply<LocalCallError>,
     ) -> Pin<Box<dyn Future<Output = Result<(), LocalCallError>> + Send + '_>>;
+
+    /// Admit `call` only if its target has room now, or return it.
+    fn try_submit(
+        &self,
+        origin: MailAddr,
+        call: Call,
+        refusal: Reply<LocalCallError>,
+    ) -> Result<(), LocalTrySendError<Call>>;
 }
 
 /// Removes an uncommitted submission from `pending_admission` if mailbox send
@@ -274,6 +283,15 @@ where
     Key: Send + Sync + 'static,
     Call: Send + 'static,
 {
+    /// The next submission identity, or `None` once the namespace is exhausted.
+    fn allocate_submission(&self) -> Option<u64> {
+        self.next_submission
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .ok()
+    }
+
     async fn submit(
         &self,
         origin: MailAddr,
@@ -281,12 +299,7 @@ where
         call: Call,
         refusal: Reply<LocalCallError>,
     ) -> Result<(), LocalCallError> {
-        let id = self
-            .next_submission
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_exhausted| LocalCallError::Closed)?;
+        let id = self.allocate_submission().ok_or(LocalCallError::Closed)?;
         let job = PoolJob::new(call, refusal);
         let mut guard =
             PendingSubmissionGuard::insert(Arc::clone(&self.pending_admission), id, job.clone());
@@ -301,6 +314,37 @@ where
             guard.disarm();
         }
         sent
+    }
+
+    fn try_submit(
+        &self,
+        origin: MailAddr,
+        key: Key,
+        call: Call,
+        refusal: Reply<LocalCallError>,
+    ) -> Result<(), LocalTrySendError<Call>> {
+        let Some(id) = self.allocate_submission() else {
+            return Err(LocalTrySendError::Closed(call));
+        };
+        let job = PoolJob::new(call, refusal);
+        let submission = KeyedCommand::submit(
+            SubmissionId::new(id),
+            key,
+            job.clone(),
+            self.outcomes.clone(),
+        );
+        // One critical section spans the attempt, so a retiring outcomes actor
+        // never settles a tracked job whose call this attempt still returns.
+        let admission = {
+            let mut table = self.pending_admission.lock();
+            table.insert(id, job.clone());
+            let admission = try_send_from(&self.pool, origin, submission);
+            if admission.is_err() {
+                table.remove(&id);
+            }
+            admission
+        };
+        admission.map_err(|refused| job.recover(&refused))
     }
 }
 
@@ -326,6 +370,16 @@ where
                 .submit(origin, self.key.clone(), call, refusal)
                 .await
         })
+    }
+
+    fn try_submit(
+        &self,
+        origin: MailAddr,
+        call: Call,
+        refusal: Reply<LocalCallError>,
+    ) -> Result<(), LocalTrySendError<Call>> {
+        self.route
+            .try_submit(origin, self.key.clone(), call, refusal)
     }
 }
 
@@ -803,5 +857,61 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
             started.route.clone(),
             self.custody.host().allocations.clone(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeyedPoolRef, MethodCalls};
+    use crate::application::actor::{ActorRef, LocalTrySendError};
+    use crate::application::{App, MailboxCapacity};
+
+    #[derive(Clone)]
+    struct Sink;
+
+    #[bombay::actor]
+    impl Sink {
+        fn accept(&mut self) {}
+
+        const fn settled(&self) -> bool {
+            true
+        }
+    }
+
+    fn tracked(pool: &KeyedPoolRef<Sink, u8>) -> usize {
+        pool.route.pending_admission.lock().len()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_attempt_leaves_no_tracked_submission() {
+        let app = App::new()
+            .mailbox_capacity(MailboxCapacity::new(1).expect("one slot is a valid capacity"))
+            .actor(Sink.keyed_workers::<u8>(1))
+            .start()
+            .await
+            .expect("the application starts");
+        let pool: KeyedPoolRef<Sink, u8> = app.keyed_pool();
+        let sink = pool.for_key(7);
+        // One requested slot rounds up to the runtime minimum of two.
+        for admitted in 1..=2 {
+            assert!(ActorRef::try_tell(&sink).accept().is_ok());
+            assert_eq!(tracked(&pool), admitted);
+        }
+        assert!(matches!(
+            ActorRef::try_tell(&sink).accept(),
+            Err(LocalTrySendError::Full(()))
+        ));
+        assert_eq!(tracked(&pool), 2, "a full mailbox tracks nothing new");
+
+        assert!(sink.settled().await.expect("the pool drains"));
+        assert_eq!(tracked(&pool), 0, "every admitted submission settled");
+        app.shutdown()
+            .await
+            .expect("the application retires cleanly");
+        assert!(matches!(
+            ActorRef::try_tell(&sink).accept(),
+            Err(LocalTrySendError::Closed(()))
+        ));
+        assert_eq!(tracked(&pool), 0, "a closed mailbox tracks nothing");
     }
 }

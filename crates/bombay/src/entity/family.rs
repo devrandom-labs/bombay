@@ -571,6 +571,16 @@ where
             .admit(origin, self.id.clone(), command)
             .await
     }
+
+    pub(crate) fn try_admit_from(
+        &self,
+        origin: MailAddr,
+        command: BehaviorMessage<D::Behavior>,
+    ) -> Result<(), AdmissionFailure<BehaviorMessage<D::Behavior>>> {
+        self.entities
+            .receptionist
+            .offer(origin, self.id.clone(), command)
+    }
 }
 
 /// One installed native family: its runtime, receptionist and metrics.

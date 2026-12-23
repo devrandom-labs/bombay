@@ -177,6 +177,23 @@ A call has no deadline of its own. Wrap it in `tokio::time::timeout` when one
 is needed; expiry proves nothing about whether the method ran. Dropping a call
 future after delivery gives up only the answer; the actor keeps running.
 
+### Attempts that never wait
+
+A call waits for mailbox capacity. At an external boundary that must shed load
+instead (a `Service`, an Axum route, an orchestrator), attempt the mailbox:
+
+| Attempt | Takes | On refusal returns |
+| --- | --- | --- |
+| `ActorRef::try_tell(&actor).method(..)` | a `-> ()` method's arguments | `LocalTrySendError<()>` |
+| `ActorRef::local(&actor).try_send(message)` | the actor's message | `LocalTrySendError<Message>` |
+| `EndpointRef::try_send(message)` | the protocol's message | `LocalTrySendError<Message>` |
+
+`Ok(())` proves mailbox admission only: a pool can still refuse the call later,
+and a dormant virtual actor's activation can still fail, both unreported.
+`Full`, `Closed` and `Allocation` each prove the actor did not receive the
+message, and `into_message()` returns it. Never attempt a mailbox inside an
+actor method or a `Behavior` transition; emit `ActorRef::cast(&actor)` there.
+
 ## Pools
 
 `actor.workers(n)` registers `n` copies of a `Clone` method actor behind one

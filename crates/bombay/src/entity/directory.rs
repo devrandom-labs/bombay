@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::observe::{Observation, Publisher, pair};
 
-use super::lifecycle::{ClosedSlot, PendingSlotRetirement};
+use super::lifecycle::{ClosedSlot, PendingSlotRetirement, ReservationCount};
 use super::{
     ActivationId, DispatchId, DrainFailure, EntityId, EntityRetirementError,
     EntityShutdownDisposition, EntitySlot, FailedDelivery, LifecyclePhase, Refusal, RetirementMode,
@@ -212,8 +212,8 @@ struct InstalledSlotEvidence {
     activation_id: Option<ActivationId>,
 }
 
-/// What an ordered processing barrier must still wait for on one slot (`FAIL-07`).
-#[cfg(feature = "durable")]
+/// What an ordered processing barrier must still wait for on one slot (`FAIL-07`),
+/// and where a command that cannot wait may go.
 pub(super) enum SlotSettlement<Endpoint> {
     /// No incarnation can run a turn.
     Settled,
@@ -221,9 +221,17 @@ pub(super) enum SlotSettlement<Endpoint> {
     Activating,
     /// An active incarnation: its fence acknowledgement settles every admitted turn.
     Fence(Endpoint),
+    /// An active incarnation whose earlier dispatched deliveries still wait for its mailbox.
+    Delivering(Endpoint),
     /// Admission is closed and retirement is in progress. A forced retirement may leave a
     /// detached durable job, whose write the lower-bound rule covers (Decision 3).
-    Retirement(Observation<RetirementMode>),
+    Retirement(
+        #[cfg_attr(
+            not(any(feature = "durable", test)),
+            expect(dead_code, reason = "only the durable barrier awaits a retirement")
+        )]
+        Observation<RetirementMode>,
+    ),
 }
 
 pub(super) struct RetirementStart<Id, Command, HydrationErr, Joined> {
@@ -232,13 +240,6 @@ pub(super) struct RetirementStart<Id, Command, HydrationErr, Joined> {
 }
 
 impl<C, E: Clone, L> SlotExecution<C, E, L> {
-    #[cfg_attr(
-        not(any(feature = "durable", test)),
-        expect(
-            dead_code,
-            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-        )
-    )]
     fn retirement_observation(&mut self) -> Observation<RetirementMode> {
         if let Some(notice) = &self.retirement {
             return notice.observation.clone();
@@ -327,7 +328,6 @@ impl<C, E: Clone, L> Slot<C, E, L> {
     ///
     /// A retirement observer registered here is published by the same
     /// [`Self::complete_retirement`] that follows `Terminated` under this lock.
-    #[cfg(feature = "durable")]
     fn settlement(&self) -> SlotSettlement<E> {
         let mut execution = self
             .execution
@@ -339,7 +339,12 @@ impl<C, E: Clone, L> Slot<C, E, L> {
         match state {
             EntitySlot::Inactive => SlotSettlement::Settled,
             EntitySlot::Activating(_) => SlotSettlement::Activating,
-            EntitySlot::Active(active) => SlotSettlement::Fence(active.endpoint().clone()),
+            EntitySlot::Active(active) => match active.reservations() {
+                ReservationCount::Drained => SlotSettlement::Fence(active.endpoint().clone()),
+                ReservationCount::Pending(_) => {
+                    SlotSettlement::Delivering(active.endpoint().clone())
+                }
+            },
             EntitySlot::Draining(_) | EntitySlot::Retiring { .. } => {
                 SlotSettlement::Retirement(execution.retirement_observation())
             }
@@ -793,7 +798,6 @@ where
     }
 
     /// Classify the slot of `entity_id` for an ordered barrier; an absent slot is settled.
-    #[cfg(feature = "durable")]
     pub(super) fn settlement(&self, entity_id: &EntityId<I>) -> SlotSettlement<E> {
         let slot = self.shards[self.shard_index(entity_id)]
             .lock()
@@ -995,11 +999,9 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
 
-    #[cfg(feature = "durable")]
-    use super::SlotSettlement;
     use super::{
         ActivationId, DispatchId, DrainFailure, RetirementMode, Slot, SlotDispatch, SlotEffect,
-        SlotEvent,
+        SlotEvent, SlotSettlement,
     };
     use crate::entity::DrainStage;
 
@@ -1113,7 +1115,6 @@ mod tests {
 
     /// The barrier reads each lifecycle phase without changing it; a draining or retiring slot
     /// settles at the retirement completion that follows `Terminated` (`FAIL-07`).
-    #[cfg(feature = "durable")]
     #[test]
     fn barrier_settlement_follows_the_slot_without_changing_it() {
         let activation_id = ActivationId::new(NonZeroU64::MIN);
@@ -1135,6 +1136,10 @@ mod tests {
             lease: 13,
         });
         slot.dispatch_pending(&drop_effect);
+        assert!(
+            matches!(slot.settlement(), SlotSettlement::Delivering(7)),
+            "the waiter's delivery has not reached the mailbox"
+        );
         slot.submit_owned(SlotEvent::DeliveryResolved {
             activation_id,
             failure: None,

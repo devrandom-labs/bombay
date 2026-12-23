@@ -8,11 +8,14 @@ use core::fmt;
 
 use behavior::{EstablishedRecipient, Never, Protocol};
 
-use super::actor::{ActorRef, CallReply, LocalCallError, ProtocolOf, RegisteredActor, closed};
+use super::actor::{
+    ActorRef, LocalCallError, LocalTrySendError, ProtocolOf, RegisteredActor, closed,
+};
+use super::answer::CallReply;
 use super::registration::{HasActor, StartRegistrations};
 use super::{AppIdentity, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::interface::{ExternalActorError, ExternalTarget};
+use crate::interface::{ExternalActorError, ExternalTarget, try_send_from};
 use crate::local::reply::{CallError, Reply, correlate};
 
 /// Cloneable, zero-`dyn` message endpoint parameterized strictly by [`Protocol`].
@@ -72,6 +75,24 @@ where
             .send_from(origin, message)
             .await
             .map_err(closed)
+    }
+
+    /// Attempt delivery from a fresh local caller identity without waiting for
+    /// mailbox capacity.
+    ///
+    /// Success proves mailbox admission, not processing. For external
+    /// boundaries only (a `Service`, an Axum route, an orchestrator), never
+    /// inside a `Behavior` transition.
+    ///
+    /// # Errors
+    /// Returns [`LocalTrySendError`] with the original message. Every variant
+    /// proves the target actor did not receive it.
+    pub fn try_send(&self, message: Proto::Msg) -> Result<(), LocalTrySendError<Proto::Msg>> {
+        let origin = match self.allocations.allocate() {
+            Ok(origin) => origin,
+            Err(rejection) => return Err(LocalTrySendError::unallocated(message, rejection)),
+        };
+        Ok(try_send_from(&self.recipient, origin, message)?)
     }
 
     /// Deliver the message `build` constructs around a [`Reply`] and await its

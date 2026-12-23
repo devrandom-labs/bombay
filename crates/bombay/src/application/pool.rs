@@ -25,17 +25,19 @@ use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSource,
     WorkerSubmission,
 };
+use communication::TrySendError;
 
 use super::actor::{
-    Answer, LocalCallError, LocalClient, MethodCalls, ProtocolOf, RegisteredActor, SyncPublish,
+    LocalCallError, LocalClient, LocalTrySendError, MethodCalls, ProtocolOf, RegisteredActor,
     closed,
 };
+use super::answer::{Answer, SyncPublish};
 use super::registration::{StartRegistration, Started, StartupRefusal, start_root};
 use super::root::{LaunchOn, Outermost, ShutdownLane};
 use super::supervision::Supervised;
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
-use crate::interface::ExternalTarget;
+use crate::interface::{ExternalTarget, try_send_from};
 use crate::local::reply::Reply;
 use crate::topology::AppSpaces;
 use crate::worker_preparation::{WorkerPreparationSource, WorkerPreparationStart};
@@ -152,6 +154,23 @@ impl<Call> PoolJob<Call> {
 
     fn take_call(&self) -> Option<Call> {
         self.slot().call.take()
+    }
+
+    /// Recover the call of a submission the pool's mailbox refused.
+    ///
+    /// The refused command never left the caller, so no worker or outcome
+    /// can have taken its call.
+    pub(crate) fn recover<Command>(
+        &self,
+        refused: &TrySendError<Command>,
+    ) -> LocalTrySendError<Call> {
+        let Some(call) = self.take_call() else {
+            unreachable!("a refused submission still holds its call")
+        };
+        match refused {
+            TrySendError::Full(_) => LocalTrySendError::Full(call),
+            TrySendError::Closed(_) => LocalTrySendError::Closed(call),
+        }
     }
 
     /// Publish the pool's refusal, then release the call it never ran.
@@ -459,6 +478,19 @@ impl<Call: Send + 'static> PoolRoute<Call> {
                 .await
                 .map_err(closed)
         }
+    }
+
+    /// Admit `call` into the pool's mailbox only if it has room now.
+    pub(crate) fn try_submit(
+        &self,
+        origin: MailAddr,
+        call: Call,
+        refusal: Reply<LocalCallError>,
+    ) -> Result<(), LocalTrySendError<Call>> {
+        let job = PoolJob::new(call, refusal);
+        let submission =
+            FifoCommand::submit(SubmissionId::new(0), job.clone(), self.outcomes.clone());
+        try_send_from(&self.pool, origin, submission).map_err(|refused| job.recover(&refused))
     }
 }
 

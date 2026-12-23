@@ -88,4 +88,5 @@ fn actor_facade_compile_contract() {
     cases.compile_fail("tests/compile/fail/actor_method_unsafe.rs");
     cases.compile_fail("tests/compile/fail/actor_method_opaque_output.rs");
     cases.compile_fail("tests/compile/fail/actor_without_methods.rs");
+    cases.compile_fail("tests/compile/fail/try_tell_excludes_answering_methods.rs");
 }

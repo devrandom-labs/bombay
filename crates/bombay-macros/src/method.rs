@@ -804,8 +804,37 @@ fn cast_method_tokens(call: &CallMethod<'_>, bombay: &TokenStream2) -> TokenStre
     }
 }
 
+fn try_tell_method_tokens(call: &CallMethod<'_>, bombay: &TokenStream2) -> TokenStream2 {
+    let name = &call.method.sig.ident;
+    let visibility = &call.method.vis;
+    let conditions = &call.conditions;
+    let docs = documentation(&call.method.attrs);
+    let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
+    let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
+    quote! {
+        #(#conditions)*
+        #(#docs)*
+        ///
+        /// Attempts the mailbox at once, without waiting for capacity. For
+        /// external boundaries only, never inside a pure actor transition.
+        ///
+        /// # Errors
+        /// Returns the `LocalTrySendError` when the call was not delivered.
+        #[allow(dead_code, reason = "the try-tell client mirrors every unit-returning actor method")]
+        #visibility fn #name(
+            &self
+            #(, #arguments: #argument_types)*
+        ) -> ::core::result::Result<(), #bombay::LocalTrySendError<()>> {
+            self.local
+                .try_send(Call::#name(#(#arguments,)* #bombay::CallReply::detached()))
+                .map_err(|refused| refused.map_message(|_| ()))
+        }
+    }
+}
+
 /// The local async client (`Client`), non-blocking reply-delegation client (`ForwardClient`),
-/// and fire-and-forget unit-method client (`CastClient`).
+/// fire-and-forget unit-method client (`CastClient`), and synchronous unit-method attempt
+/// client (`TryTellClient`).
 pub(crate) fn client(
     calls: &[CallMethod<'_>],
     actor: &Type,
@@ -823,6 +852,10 @@ pub(crate) fn client(
         .iter()
         .filter(|call| call.is_unit_output())
         .map(|call| cast_method_tokens(call, bombay));
+    let try_tell_methods = calls
+        .iter()
+        .filter(|call| call.is_unit_output() && !call.deferred_reply)
+        .map(|call| try_tell_method_tokens(call, bombay));
     quote! {
         #[doc(hidden)]
         #[allow(missing_docs, reason = "generated client reached through `ActorRef`")]
@@ -896,6 +929,30 @@ pub(crate) fn client(
 
         impl #bombay::CastCalls for #actor {
             type CastClient = CastClient;
+        }
+
+        #[doc(hidden)]
+        #[allow(missing_docs, reason = "generated try-tell client reached through `ActorRef::try_tell`")]
+        pub struct TryTellClient {
+            #[allow(
+                dead_code,
+                reason = "value-returning actors project a zero-method try-tell client"
+            )]
+            local: #bombay::LocalClient<#actor>,
+        }
+
+        impl ::core::convert::From<#bombay::LocalClient<#actor>> for TryTellClient {
+            fn from(local: #bombay::LocalClient<#actor>) -> Self {
+                Self { local }
+            }
+        }
+
+        impl TryTellClient {
+            #(#try_tell_methods)*
+        }
+
+        impl #bombay::TryTellCalls for #actor {
+            type TryTellClient = TryTellClient;
         }
     }
 }

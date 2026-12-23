@@ -2,8 +2,8 @@
 
 use core::cmp::Ordering;
 use core::num::{NonZeroU64, NonZeroUsize};
-use core::ops::Add;
 
+mod effects;
 mod inactive;
 mod retiring;
 #[cfg(test)]
@@ -14,6 +14,7 @@ use super::EntityShutdownDisposition;
 use inactive::decide_inactive;
 use retiring::decide_retiring;
 
+pub use effects::SlotEffectBatch;
 pub use transition::{LifecycleEdge, LifecyclePhase, TransitionEvidence};
 
 /// Globally unique identity of one activation attempt and incarnation.
@@ -140,9 +141,13 @@ pub struct ActiveSlot<E, L> {
 
 impl<E, L> ActiveSlot<E, L> {
     /// The delivery endpoint of this incarnation, which still admits dispatch.
-    #[cfg(feature = "durable")]
     pub(crate) const fn endpoint(&self) -> &E {
         &self.endpoint
+    }
+
+    /// Dispatched deliveries that have not reached the mailbox yet.
+    pub(crate) const fn reservations(&self) -> ReservationCount {
+        self.reservations
     }
 }
 
@@ -371,92 +376,6 @@ pub enum SlotEffect<C, E, L> {
         /// Identity of the incarnation whose lifecycle produced this removal.
         activation_id: ActivationId,
     },
-}
-
-/// Ordered monoidal collection of slot effects.
-#[derive(Debug)]
-pub struct SlotEffectBatch<C, E, L>(EffectStorage<C, E, L>);
-
-#[derive(Debug)]
-enum EffectStorage<C, E, L> {
-    Empty,
-    One(SlotEffect<C, E, L>),
-    Many(Vec<SlotEffect<C, E, L>>),
-}
-
-impl<C, E, L> SlotEffectBatch<C, E, L> {
-    fn one(effect: SlotEffect<C, E, L>) -> Self {
-        Self(EffectStorage::One(effect))
-    }
-
-    /// Borrow the ordered effects.
-    #[must_use]
-    pub fn as_slice(&self) -> &[SlotEffect<C, E, L>] {
-        match &self.0 {
-            EffectStorage::Empty => &[],
-            EffectStorage::One(effect) => core::slice::from_ref(effect),
-            EffectStorage::Many(effects) => effects,
-        }
-    }
-
-    /// Consume the batch and return its ordered effects.
-    #[must_use]
-    pub fn into_vec(self) -> Vec<SlotEffect<C, E, L>> {
-        match self.0 {
-            EffectStorage::Empty => Vec::new(),
-            EffectStorage::One(effect) => vec![effect],
-            EffectStorage::Many(effects) => effects,
-        }
-    }
-
-    /// Consume effects in declaration order without allocating for zero or one effect.
-    pub fn for_each(self, mut interpret: impl FnMut(SlotEffect<C, E, L>)) {
-        match self.0 {
-            EffectStorage::Empty => {}
-            EffectStorage::One(effect) => interpret(effect),
-            EffectStorage::Many(effects) => effects.into_iter().for_each(interpret),
-        }
-    }
-
-    fn push(&mut self, effect: SlotEffect<C, E, L>) {
-        match core::mem::replace(&mut self.0, EffectStorage::Empty) {
-            EffectStorage::Empty => self.0 = EffectStorage::One(effect),
-            EffectStorage::One(first) => self.0 = EffectStorage::Many(vec![first, effect]),
-            EffectStorage::Many(mut effects) => {
-                effects.push(effect);
-                self.0 = EffectStorage::Many(effects);
-            }
-        }
-    }
-}
-
-impl<C, E, L> Extend<SlotEffect<C, E, L>> for SlotEffectBatch<C, E, L> {
-    fn extend<T: IntoIterator<Item = SlotEffect<C, E, L>>>(&mut self, effects: T) {
-        effects.into_iter().for_each(|effect| self.push(effect));
-    }
-}
-
-impl<C, E, L> FromIterator<SlotEffect<C, E, L>> for SlotEffectBatch<C, E, L> {
-    fn from_iter<T: IntoIterator<Item = SlotEffect<C, E, L>>>(effects: T) -> Self {
-        let mut batch = Self::default();
-        batch.extend(effects);
-        batch
-    }
-}
-
-impl<C, E, L> Default for SlotEffectBatch<C, E, L> {
-    fn default() -> Self {
-        Self(EffectStorage::Empty)
-    }
-}
-
-impl<C, E, L> Add for SlotEffectBatch<C, E, L> {
-    type Output = Self;
-
-    fn add(mut self, rhs: Self) -> Self::Output {
-        rhs.for_each(|effect| self.push(effect));
-        self
-    }
 }
 
 /// Complete result of one deterministic entity-slot transition.
