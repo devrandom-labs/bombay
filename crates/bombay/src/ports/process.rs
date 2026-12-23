@@ -2,12 +2,16 @@
 //!
 //! `src/ports/process.rs` defines only pure value objects, commands, and events;
 //! OS spawning, credit-paced framing, and `-pgid` `D-RETIRE-1` reaping live in
-//! `src/local/process_port.rs`.
+//! `src/local/process_port/`.
 
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
 use std::ffi::OsString;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
 
 use behavior::{Here, InterpreterRequest, Never, NoBirthProtocols, OwnedItem, ReturnsToEmitter};
 use bytes::Bytes;
@@ -56,31 +60,161 @@ pub enum FrameCodecKind {
     },
 }
 
-/// OS process-group lifecycle and retirement policy (`B7`).
+/// OS session isolation and retirement policy of one child process group (`B16`).
+///
+/// Both policies retire with `SIGTERM` -> `grace_period` -> `SIGKILL` to the
+/// whole process group (`-pgid`) plus `waitpid` before `D-RETIRE-1` completes.
+/// A descendant that starts its own session leaves the group and its custody.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProcessGroupPolicy {
-    /// Spawn the child in its own OS process group (`setpgid(0, 0)`) and send
-    /// `SIGTERM` -> `grace_period` -> `SIGKILL` to the entire process group
-    /// (`-pgid`) plus `waitpid` before `D-RETIRE-1` retirement completes.
+pub enum ProcessIsolationSession {
+    /// Start the child in a new session (`setsid()`), so `SID == PGID == PID`
+    /// and it has no controlling terminal: opening `/dev/tty` fails with `ENXIO`.
+    NewSessionKillOnRetire {
+        /// Maximum wait after `SIGTERM` before escalating to `SIGKILL` on `-pgid`.
+        grace_period: Duration,
+    },
+    /// Start the child in a new process group (`setpgid(0, 0)`) of the host's
+    /// session; it keeps the host's controlling terminal.
     NewProcessGroupKillOnRetire {
         /// Maximum wait after `SIGTERM` before escalating to `SIGKILL` on `-pgid`.
         grace_period: Duration,
     },
 }
 
-impl ProcessGroupPolicy {
-    /// Standard group policy: `SIGTERM`, wait up to `250ms`, then `SIGKILL` on `-pgid`.
+impl ProcessIsolationSession {
+    /// Standard policy: a new session, `SIGTERM`, up to `250ms`, then `SIGKILL` on `-pgid`.
     #[must_use]
     pub const fn standard() -> Self {
-        Self::NewProcessGroupKillOnRetire {
+        Self::NewSessionKillOnRetire {
             grace_period: Duration::from_millis(250),
+        }
+    }
+
+    /// Maximum wait between `SIGTERM` and `SIGKILL`.
+    #[must_use]
+    pub const fn grace_period(self) -> Duration {
+        match self {
+            Self::NewSessionKillOnRetire { grace_period }
+            | Self::NewProcessGroupKillOnRetire { grace_period } => grace_period,
         }
     }
 }
 
-impl Default for ProcessGroupPolicy {
+impl Default for ProcessIsolationSession {
     fn default() -> Self {
         Self::standard()
+    }
+}
+
+/// What the kernel does to the child leader when the host dies without retiring it (`B16`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ParentDeathSignal {
+    /// Linux only: `prctl(PR_SET_PDEATHSIG, SIGKILL)`. Other platforms refuse the
+    /// spawn with [`ProcessCommandRejection::IsolationUnsupported`].
+    ///
+    /// The kernel sends the signal when the *thread* that forked the child ends,
+    /// and only to the leader. Bombay forks on a Tokio worker thread, so avoid
+    /// `tokio::task::block_in_place` in that runtime: it can retire the worker's
+    /// thread early.
+    SigKillOnHostExit,
+    /// The child outlives a host that dies without running its retirement.
+    #[default]
+    Detached,
+}
+
+/// Refusal of an inherited descriptor or descriptor set (`B16`).
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum InvalidDescriptorError {
+    /// Child descriptors `0..=2` carry the port's own framed pipes.
+    #[error("child descriptor {0} is reserved for standard I/O")]
+    ReservedTarget(u32),
+    /// The child replaces descriptors `0..=2` before it can inherit them.
+    #[error("parent descriptor {0} is a standard stream; duplicate it first")]
+    StandardStreamSource(RawFd),
+    /// Child descriptors must be exactly `3, 4, ..` without a repeat or a gap.
+    #[error("child descriptors must be unique and contiguous from 3")]
+    NonContiguousTargets,
+}
+
+/// One parent descriptor passed to the child at a fixed number (`B16`).
+///
+/// Shared ownership keeps the parent descriptor open until the child is forked.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub struct InheritedDescriptor {
+    parent_fd: Arc<OwnedFd>,
+    child_target_fd: u32,
+}
+
+#[cfg(unix)]
+impl InheritedDescriptor {
+    /// Pass `parent_fd` to the child as descriptor `child_target_fd`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a target below 3 and a parent descriptor numbered below 3.
+    pub fn new(
+        parent_fd: Arc<OwnedFd>,
+        child_target_fd: u32,
+    ) -> Result<Self, InvalidDescriptorError> {
+        if child_target_fd < 3 {
+            return Err(InvalidDescriptorError::ReservedTarget(child_target_fd));
+        }
+        if parent_fd.as_raw_fd() < 3 {
+            return Err(InvalidDescriptorError::StandardStreamSource(
+                parent_fd.as_raw_fd(),
+            ));
+        }
+        Ok(Self {
+            parent_fd,
+            child_target_fd,
+        })
+    }
+
+    pub(crate) fn parent_fd(&self) -> &OwnedFd {
+        &self.parent_fd
+    }
+
+    pub(crate) const fn child_target_fd(&self) -> u32 {
+        self.child_target_fd
+    }
+}
+
+#[cfg(unix)]
+impl PartialEq for InheritedDescriptor {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.parent_fd, &other.parent_fd)
+            && self.child_target_fd == other.child_target_fd
+    }
+}
+
+#[cfg(unix)]
+impl Eq for InheritedDescriptor {}
+
+/// Descriptors a child inherits beyond its framed pipes; all others are closed (`B16`).
+#[cfg(unix)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InheritedDescriptors(Vec<InheritedDescriptor>);
+
+#[cfg(unix)]
+impl InheritedDescriptors {
+    /// Validate that the targets are exactly `3, 4, ..`, in any order.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a repeated target and a gap.
+    pub fn new(descriptors: Vec<InheritedDescriptor>) -> Result<Self, InvalidDescriptorError> {
+        let mut targets: Vec<u32> = descriptors.iter().map(|d| d.child_target_fd).collect();
+        targets.sort_unstable();
+        if !targets.into_iter().eq((3..).take(descriptors.len())) {
+            return Err(InvalidDescriptorError::NonContiguousTargets);
+        }
+        Ok(Self(descriptors))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[InheritedDescriptor] {
+        &self.0
     }
 }
 
@@ -135,10 +269,15 @@ pub struct ProcessSpawnSpec {
     pub cleared_env_overrides: Vec<EnvOverride>,
     /// Framing codec for `stdin` writes and `stdout` reads.
     pub framing: FrameCodecKind,
-    /// Process-group retirement policy (`setpgid(0, 0)` + `-pgid` kill).
-    pub group_termination: ProcessGroupPolicy,
+    /// Session isolation and `-pgid` retirement policy.
+    pub group_termination: ProcessIsolationSession,
+    /// Kernel action on the child when the host dies.
+    pub parent_death: ParentDeathSignal,
     /// Optional OS sandbox wrapper composition.
-    pub pre_exec_sandbox: Option<SandboxProfile>,
+    pub sandbox_wrapper: Option<SandboxProfile>,
+    /// Descriptors the child inherits beyond `stdin`, `stdout` and `stderr`.
+    #[cfg(unix)]
+    pub inherited_descriptors: InheritedDescriptors,
 }
 
 /// Commands emitted by a pure actor into `FramedProcessPort` (`B7`).
@@ -148,7 +287,7 @@ pub enum ProcessPortCommand<Id> {
     Spawn {
         /// Actor-chosen logical child identifier.
         id: Id,
-        /// Spawn configuration (`env_clear()` default + `setpgid(0, 0)`).
+        /// Spawn configuration (`env_clear()` default + process-group isolation).
         spec: ProcessSpawnSpec,
         /// Initial number of `stdout` frames the custodian may read and inject.
         initial_read_credit: NonZeroU32,
@@ -167,7 +306,7 @@ pub enum ProcessPortCommand<Id> {
         /// Additional frames permitted to be read and injected.
         frames: NonZeroU32,
     },
-    /// Close the child's `stdin` pipe (sending EOF).
+    /// Close the child's `stdin` pipe (sending EOF) after every accepted `WriteFrame`.
     CloseStdin {
         /// Target child identifier.
         id: Id,
@@ -212,7 +351,10 @@ pub enum ProcessPortEvent<Id> {
         /// Observed frame byte length.
         observed_len: usize,
     },
-    /// Child process exited and has been reaped (`waitpid`).
+    /// Child process exited and has been reaped (`waitpid`), and its group was killed.
+    ///
+    /// Output the group wrote arrives first, as read credit allows. A descendant
+    /// that left the group and still holds the pipes silently does not delay this.
     Exited {
         /// Logical child identifier.
         id: Id,
@@ -235,10 +377,12 @@ pub enum ProcessCommandRejection {
     DuplicateId,
     /// No active child exists under this `Id`.
     UnknownId,
-    /// The child's bounded `stdin` queue is full or closed.
+    /// The child's bounded `stdin` queue is full, or `CloseStdin` closed it.
     StdinUnavailable,
     /// The actor's active child task capacity is full.
     CapacityFull,
+    /// This platform cannot enforce the requested isolation.
+    IsolationUnsupported,
 }
 
 impl<Id: Send + 'static> OwnedItem for ProcessPortCommand<Id> {

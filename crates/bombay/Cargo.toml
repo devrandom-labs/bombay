@@ -38,7 +38,7 @@ communication = { workspace = true }
 keri-events = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "signal", "io-util"] }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
 timers = { workspace = true }

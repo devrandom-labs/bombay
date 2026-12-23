@@ -1,6 +1,8 @@
 //! Integration and defect-inversion tests for Wave 2A:
 //! - `B7`: `FramedProcessPort` (credit-paced framing, `env_clear()`, length-prefixed overflow
 //!   protection, and OS `-pgid` grandchild kill-on-panic `D-RETIRE-1` custody).
+//! - `B16`: child isolation (own session, descriptor inheritance and scrubbing, parent-death
+//!   signal) and exit custody that no pipe holder or full `stdin` queue can stall.
 //! - `B9`: `LocalIpcServer` / `App::serve_local_ipc` (`0600` Unix Domain Socket + unlink on
 //!   shutdown, compatible with `App::identity(..)`).
 //! - `B13`: `App::serve_client_ingress` (outbound-only `NetworkLayout::Client` HTTP ingress
@@ -13,7 +15,15 @@ mod network_support;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
 use std::ffi::OsString;
+#[cfg(unix)]
+use std::io::{BufRead, Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
 
 use application_support::within;
 use behavior::{
@@ -21,8 +31,9 @@ use behavior::{
     MessageProtocol, Never, NoBirths, User,
 };
 use bombay::ports::process::{
-    EnvOverride, FrameCodecKind, ProcessGroupPolicy, ProcessPortCommand, ProcessPortEvent,
-    ProcessSpawnSpec, TerminationSignal,
+    EnvOverride, FrameCodecKind, InheritedDescriptor, InheritedDescriptors, InvalidDescriptorError,
+    ParentDeathSignal, ProcessExitDisposition, ProcessIsolationSession, ProcessPortCommand,
+    ProcessPortEvent, ProcessSpawnSpec, TerminationSignal,
 };
 use bombay::prelude::*;
 use tokio::sync::mpsc;
@@ -138,8 +149,10 @@ async fn b7_framed_process_port_credit_pacing_env_clear_and_oversize_rejection()
         framing: FrameCodecKind::LineDelimited {
             max_frame_bytes: NonZeroUsize::new(128).expect("max"),
         },
-        group_termination: ProcessGroupPolicy::standard(),
-        pre_exec_sandbox: None,
+        group_termination: ProcessIsolationSession::standard(),
+        parent_death: ParentDeathSignal::Detached,
+        sandbox_wrapper: None,
+        inherited_descriptors: InheritedDescriptors::default(),
     };
 
     within(local.send(PortActorCommand::Spawn {
@@ -246,8 +259,10 @@ async fn verify_oversize_length_prefixed_rejection(
         framing: FrameCodecKind::LengthPrefixed {
             max_frame_bytes: NonZeroUsize::new(8).expect("8"),
         },
-        group_termination: ProcessGroupPolicy::standard(),
-        pre_exec_sandbox: None,
+        group_termination: ProcessIsolationSession::standard(),
+        parent_death: ParentDeathSignal::Detached,
+        sandbox_wrapper: None,
+        inherited_descriptors: InheritedDescriptors::default(),
     };
     within(local.send(PortActorCommand::Spawn {
         id: 2,
@@ -289,10 +304,12 @@ async fn verify_zero_credit_exit_and_id_reuse(
         framing: FrameCodecKind::LineDelimited {
             max_frame_bytes: NonZeroUsize::new(64).expect("64"),
         },
-        group_termination: ProcessGroupPolicy::NewProcessGroupKillOnRetire {
+        group_termination: ProcessIsolationSession::NewProcessGroupKillOnRetire {
             grace_period: Duration::from_millis(50),
         },
-        pre_exec_sandbox: None,
+        parent_death: ParentDeathSignal::Detached,
+        sandbox_wrapper: None,
+        inherited_descriptors: InheritedDescriptors::default(),
     };
     for _reuse_round in 0..2 {
         within(local.send(PortActorCommand::Spawn {
@@ -322,6 +339,56 @@ async fn verify_zero_credit_exit_and_id_reuse(
 #[cfg(unix)]
 #[tokio::test]
 async fn b7_actor_fold_panic_kills_and_reaps_entire_process_group_including_grandchild() {
+    let child = fold_panic_reaps_the_group(ProcessIsolationSession::NewProcessGroupKillOnRetire {
+        grace_period: Duration::from_millis(50),
+    })
+    .await;
+    assert_eq!(
+        child.session,
+        session_of(0),
+        "the child stays in the host's session"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_new_session_child_leads_its_own_session_and_dies_with_the_panicked_actor() {
+    let child = fold_panic_reaps_the_group(ProcessIsolationSession::NewSessionKillOnRetire {
+        grace_period: Duration::from_millis(50),
+    })
+    .await;
+    assert_eq!(child.session, child.pid);
+    assert_ne!(child.session, session_of(0));
+}
+
+#[cfg(unix)]
+struct ObservedChild {
+    pid: i32,
+    session: i32,
+}
+
+#[cfg(unix)]
+fn session_of(pid: i32) -> i32 {
+    // SAFETY: `getsid` has no preconditions.
+    unsafe { libc::getsid(pid) }
+}
+
+/// Wait until no process is left in the group led by `leader`.
+#[cfg(unix)]
+async fn group_is_gone(leader: i32) {
+    within(async {
+        // SAFETY: signal 0 only checks whether the group exists.
+        while unsafe { libc::kill(-leader, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[cfg(unix)]
+async fn fold_panic_reaps_the_group(isolation: ProcessIsolationSession) -> ObservedChild {
     let (tx, mut rx) = mpsc::channel(16);
     let actor = ProcessHarnessActor { observed: tx }
         .stop_on_shutdown()
@@ -345,10 +412,10 @@ async fn b7_actor_fold_panic_kills_and_reaps_entire_process_group_including_gran
         framing: FrameCodecKind::LineDelimited {
             max_frame_bytes: NonZeroUsize::new(64).expect("64"),
         },
-        group_termination: ProcessGroupPolicy::NewProcessGroupKillOnRetire {
-            grace_period: Duration::from_millis(50),
-        },
-        pre_exec_sandbox: None,
+        group_termination: isolation,
+        parent_death: ParentDeathSignal::Detached,
+        sandbox_wrapper: None,
+        inherited_descriptors: InheritedDescriptors::default(),
     };
 
     within(local.send(PortActorCommand::Spawn {
@@ -378,6 +445,14 @@ async fn b7_actor_fold_panic_kills_and_reaps_entire_process_group_including_gran
         .expect("numeric grandchild pid");
     assert!(grandchild_pid > 0 && grandchild_pid != child_pid.cast_signed());
 
+    let child = ObservedChild {
+        pid: child_pid.cast_signed(),
+        session: session_of(child_pid.cast_signed()),
+    };
+    assert_eq!(session_of(grandchild_pid), child.session);
+    // SAFETY: `getpgid` has no preconditions.
+    assert_eq!(unsafe { libc::getpgid(grandchild_pid) }, child.pid);
+
     // Trigger an intentional panic inside the actor's pure transition!
     within(local.send(PortActorCommand::PanicNow))
         .await
@@ -390,23 +465,507 @@ async fn b7_actor_fold_panic_kills_and_reaps_entire_process_group_including_gran
         .expect("retirement report");
 
     // Defect inversion proof: BOTH the child AND its grandchild `sleep 60` must be dead!
-    // Give the kernel a brief tick to finalize process table cleanup on SIGKILL.
-    let mut alive = true;
-    for _ in 0..20 {
-        let rc = std::process::Command::new("/bin/kill")
-            .args(["-0", &grandchild_pid.to_string()])
-            .status()
-            .expect("invoke /bin/kill -0");
-        if !rc.success() {
-            alive = false;
-            break;
+    group_is_gone(child.pid).await;
+    child
+}
+
+// =============================================================================
+// B16 child isolation and exit custody
+// =============================================================================
+
+/// Child side of the B16 tests: the test binary runs itself with one test selected.
+#[cfg(unix)]
+#[test]
+fn b16_child_probe() {
+    match std::env::var("B16_PROBE").as_deref() {
+        Ok("terminal") => {
+            let opened = std::fs::File::open("/dev/tty");
+            let refusal = opened.err().and_then(|error| error.raw_os_error());
+            println!("\nprobe:{refusal:?}");
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok("descriptors") => {
+            for number in std::env::var("B16_READ").expect("numbers").split(',') {
+                let number = number.parse().expect("descriptor number");
+                println!("\nprobe:{number}:{}", read_inherited(number));
+            }
+            if std::env::var_os("B16_REPLY").is_some() {
+                // SAFETY: the parent passed descriptor 5 for this process to own.
+                let mut reply = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(5) });
+                reply.write_all(b"reply").expect("write reply");
+                drop(reply);
+                println!("\nprobe:replied");
+                std::io::stdin()
+                    .read_to_end(&mut Vec::new())
+                    .expect("stdin EOF");
+            }
+        }
+        Ok("escape") => {
+            let mut escapee = std::process::Command::new("/bin/sleep");
+            escapee.arg("60");
+            // SAFETY: `setsid` is async-signal-safe.
+            unsafe {
+                escapee.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            #[expect(
+                clippy::zombie_processes,
+                reason = "the escapee must outlive this process"
+            )]
+            let escapee = escapee.spawn().expect("spawn escapee");
+            println!("\nprobe:{}", escapee.id());
+        }
+        Ok("stdin") => {
+            let mut stdin = std::io::stdin().lock();
+            let mut first = String::new();
+            stdin.read_line(&mut first).expect("first line");
+            println!("\nprobe:{}", first.trim_end());
+            assert_eq!(read_inherited(3), "go");
+            println!("\nprobe:eof after {} lines", stdin.lines().count());
+        }
+        #[cfg(target_os = "linux")]
+        Ok("park") => loop {
+            std::thread::park();
+        },
+        _ => {}
     }
-    assert!(
-        !alive,
-        "grandchild PID {grandchild_pid} leaked after actor fold panic!"
+}
+
+/// Everything readable on `number`, or the errno that `fcntl` gives for it.
+#[cfg(unix)]
+fn read_inherited(number: i32) -> String {
+    // SAFETY: `fcntl` accepts any descriptor number.
+    if unsafe { libc::fcntl(number, libc::F_GETFD) } == -1 {
+        return format!("{:?}", std::io::Error::last_os_error().raw_os_error());
+    }
+    // SAFETY: the descriptor is open and the probe owns what it inherited.
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(number) });
+    let mut content = String::new();
+    file.read_to_string(&mut content).expect("read inherited");
+    content
+}
+
+#[cfg(unix)]
+fn b16_spec(program: PathBuf, args: &[&str]) -> ProcessSpawnSpec {
+    ProcessSpawnSpec {
+        program,
+        args: args.iter().map(OsString::from).collect(),
+        working_dir: std::env::temp_dir(),
+        cleared_env_overrides: Vec::new(),
+        framing: FrameCodecKind::LineDelimited {
+            max_frame_bytes: NonZeroUsize::new(512).expect("512"),
+        },
+        group_termination: ProcessIsolationSession::standard(),
+        parent_death: ParentDeathSignal::Detached,
+        sandbox_wrapper: None,
+        inherited_descriptors: InheritedDescriptors::default(),
+    }
+}
+
+#[cfg(unix)]
+fn shell_spec(script: &str) -> ProcessSpawnSpec {
+    b16_spec(PathBuf::from("/bin/sh"), &["-c", script])
+}
+
+#[cfg(unix)]
+fn probe_spec(mode: &str) -> ProcessSpawnSpec {
+    ProcessSpawnSpec {
+        cleared_env_overrides: vec![EnvOverride::new("B16_PROBE", mode)],
+        ..b16_spec(
+            std::env::current_exe().expect("test binary"),
+            &[
+                "b16_child_probe",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ],
+        )
+    }
+}
+
+/// One started port actor with child 1 running under `spec`.
+#[cfg(unix)]
+async fn with_child(
+    spec: ProcessSpawnSpec,
+    credit: u32,
+    scenario: impl AsyncFnOnce(
+        &bombay::LocalClient<StopOnShutdown<ProcessHarnessActor>>,
+        &mut mpsc::Receiver<ProcessPortEvent<u64>>,
+    ),
+) {
+    let (tx, mut rx) = mpsc::channel(64);
+    let actor = ProcessHarnessActor { observed: tx }
+        .stop_on_shutdown()
+        .with_interpreter(FramedProcessPort::<u64>::factory());
+    let app = within(App::new().actor(actor).start())
+        .await
+        .expect("app starts");
+    let port_actor = app.actor::<StopOnShutdown<ProcessHarnessActor>, _>();
+    let local = ActorRef::local(&port_actor);
+    within(local.send(PortActorCommand::Spawn {
+        id: 1,
+        spec,
+        credit: NonZeroU32::new(credit).expect("credit"),
+    }))
+    .await
+    .expect("spawn command");
+    scenario(local, &mut rx).await;
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+#[cfg(unix)]
+async fn next_event(rx: &mut mpsc::Receiver<ProcessPortEvent<u64>>) -> ProcessPortEvent<u64> {
+    within(rx.recv()).await.expect("port event")
+}
+
+#[cfg(unix)]
+async fn spawned_pid(rx: &mut mpsc::Receiver<ProcessPortEvent<u64>>) -> i32 {
+    match next_event(rx).await {
+        ProcessPortEvent::Spawned { id: 1, os_pid } => os_pid.cast_signed(),
+        other => panic!("expected Spawned, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+fn line(text: &str) -> ProcessPortEvent<u64> {
+    ProcessPortEvent::StdoutFrame {
+        id: 1,
+        bytes: Bytes::copy_from_slice(text.as_bytes()),
+    }
+}
+
+#[cfg(unix)]
+const CLEAN_EXIT: ProcessPortEvent<u64> = ProcessPortEvent::Exited {
+    id: 1,
+    status: ProcessExitDisposition::Code(0),
+};
+
+/// The next line a probe printed itself, skipping the test runner's own output.
+#[cfg(unix)]
+async fn probe_line(rx: &mut mpsc::Receiver<ProcessPortEvent<u64>>) -> String {
+    loop {
+        match next_event(rx).await {
+            ProcessPortEvent::StdoutFrame { bytes, .. } => {
+                let text = String::from_utf8(bytes.to_vec()).expect("utf8 frame");
+                if let Some(probe) = text.strip_prefix("probe:") {
+                    return probe.to_owned();
+                }
+            }
+            ProcessPortEvent::Spawned { .. } => {}
+            other => panic!("expected a probe line, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn exit_of(rx: &mut mpsc::Receiver<ProcessPortEvent<u64>>) -> ProcessExitDisposition {
+    loop {
+        if let ProcessPortEvent::Exited { status, .. } = next_event(rx).await {
+            return status;
+        }
+    }
+}
+
+/// The read end of a pipe that holds `content` and then EOF.
+#[cfg(unix)]
+fn pipe_holding(content: &str) -> Arc<OwnedFd> {
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    writer.write_all(content.as_bytes()).expect("fill pipe");
+    Arc::new(OwnedFd::from(reader))
+}
+
+#[cfg(unix)]
+fn inherit<const COUNT: usize>(pairs: [(&Arc<OwnedFd>, u32); COUNT]) -> InheritedDescriptors {
+    let descriptors = pairs.map(|(parent_fd, target)| {
+        InheritedDescriptor::new(Arc::clone(parent_fd), target).expect("valid descriptor")
+    });
+    InheritedDescriptors::new(descriptors.into()).expect("contiguous targets")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_new_session_child_has_no_controlling_terminal() {
+    with_child(probe_spec("terminal"), 64, async |_local, rx| {
+        assert_eq!(probe_line(rx).await, format!("{:?}", Some(libc::ENXIO)));
+        assert_eq!(exit_of(rx).await, ProcessExitDisposition::Code(0));
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_child_inherits_only_listed_descriptors_and_the_port_keeps_no_copy() {
+    let alpha = pipe_holding("alpha");
+    let beta = pipe_holding("beta");
+    let (mut reply, reply_writer) = std::io::pipe().expect("reply pipe");
+    // SAFETY: both calls name descriptors this test owns; 64 stays clear of the targets.
+    let leaked = unsafe {
+        libc::fcntl(reply.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        OwnedFd::from_raw_fd(libc::fcntl(alpha.as_raw_fd(), libc::F_DUPFD, 64))
+    };
+    // SAFETY: `leaked` is open.
+    let leaked_flags = unsafe { libc::fcntl(leaked.as_raw_fd(), libc::F_GETFD) };
+    assert_eq!(leaked_flags, 0, "exec would keep the unlisted descriptor");
+
+    let mut spec = probe_spec("descriptors");
+    spec.cleared_env_overrides.extend([
+        EnvOverride::new("B16_READ", format!("3,4,{}", leaked.as_raw_fd())),
+        EnvOverride::new("B16_REPLY", "5"),
+    ]);
+    spec.inherited_descriptors = inherit([
+        (&alpha, 3),
+        (&beta, 4),
+        (&Arc::new(OwnedFd::from(reply_writer)), 5),
+    ]);
+    with_child(spec, 64, async |local, rx| {
+        assert_eq!(probe_line(rx).await, "3:alpha");
+        assert_eq!(probe_line(rx).await, "4:beta");
+        assert_eq!(
+            probe_line(rx).await,
+            format!("{}:{:?}", leaked.as_raw_fd(), Some(libc::EBADF))
+        );
+        assert_eq!(probe_line(rx).await, "replied");
+
+        // The live child closed its end, so EOF proves that no parent copy is left.
+        let mut received = Vec::new();
+        within(async {
+            while reply.read_to_end(&mut received).is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(received, b"reply");
+
+        within(local.send(PortActorCommand::CloseStdin { id: 1 }))
+            .await
+            .expect("close stdin");
+        assert_eq!(exit_of(rx).await, ProcessExitDisposition::Code(0));
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_descriptors_may_swap_numbers_or_keep_their_own() {
+    let [alpha, beta, kept] = ["alpha", "beta", "kept"].map(pipe_holding);
+    let filler = Arc::new(OwnedFd::from(
+        std::fs::File::open("/dev/null").expect("/dev/null"),
+    ));
+    let [alpha_fd, beta_fd, kept_fd] = [&alpha, &beta, &kept].map(AsRawFd::as_raw_fd);
+    let highest = alpha_fd.max(beta_fd).max(kept_fd);
+    let descriptors = (3..=highest)
+        .map(|target| {
+            let source = match target {
+                _ if target == alpha_fd => &beta,
+                _ if target == beta_fd => &alpha,
+                _ if target == kept_fd => &kept,
+                _ => &filler,
+            };
+            InheritedDescriptor::new(Arc::clone(source), target.cast_unsigned())
+                .expect("valid descriptor")
+        })
+        .collect();
+
+    let mut spec = probe_spec("descriptors");
+    spec.cleared_env_overrides.push(EnvOverride::new(
+        "B16_READ",
+        format!("{alpha_fd},{beta_fd},{kept_fd}"),
+    ));
+    spec.inherited_descriptors = InheritedDescriptors::new(descriptors).expect("contiguous");
+    with_child(spec, 64, async |_local, rx| {
+        assert_eq!(probe_line(rx).await, format!("{alpha_fd}:beta"));
+        assert_eq!(probe_line(rx).await, format!("{beta_fd}:alpha"));
+        assert_eq!(probe_line(rx).await, format!("{kept_fd}:kept"));
+        assert_eq!(exit_of(rx).await, ProcessExitDisposition::Code(0));
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[test]
+fn b16_descriptor_targets_must_be_unique_and_contiguous_above_standard_io() {
+    let source = pipe_holding("");
+    let targets = |numbers: &[u32]| {
+        let descriptors = numbers
+            .iter()
+            .map(|target| InheritedDescriptor::new(Arc::clone(&source), *target))
+            .collect::<Result<Vec<_>, _>>()?;
+        InheritedDescriptors::new(descriptors).map(drop)
+    };
+    assert_eq!(targets(&[]), Ok(()));
+    assert_eq!(targets(&[4, 3]), Ok(()));
+    assert_eq!(
+        targets(&[2]),
+        Err(InvalidDescriptorError::ReservedTarget(2))
     );
+    for refused in [&[4][..], &[3, 3], &[3, 5], &[3, u32::MAX]] {
+        assert_eq!(
+            targets(refused),
+            Err(InvalidDescriptorError::NonContiguousTargets)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_leader_exit_kills_a_grandchild_that_holds_its_pipes() {
+    let spec = shell_spec("/bin/sleep 60 & echo started");
+    with_child(spec, 4, async |_local, rx| {
+        let leader = spawned_pid(rx).await;
+        assert_eq!(next_event(rx).await, line("started"));
+        assert_eq!(next_event(rx).await, CLEAN_EXIT);
+        group_is_gone(leader).await;
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_leader_exit_is_reported_while_an_escaped_descendant_holds_its_pipes() {
+    with_child(probe_spec("escape"), 64, async |_local, rx| {
+        let escapee: i32 = probe_line(rx).await.parse().expect("escapee pid");
+        assert_eq!(exit_of(rx).await, ProcessExitDisposition::Code(0));
+        // SAFETY: the escapee sleeps for a minute, so its ID is still its own.
+        assert_eq!(unsafe { libc::kill(escapee, libc::SIGKILL) }, 0);
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_close_stdin_behind_a_full_queue_delivers_every_frame_then_eof() {
+    let (go, mut go_writer) = std::io::pipe().expect("pipe");
+    let mut spec = probe_spec("stdin");
+    spec.inherited_descriptors = inherit([(&Arc::new(OwnedFd::from(go)), 3)]);
+    with_child(spec, 64, async |local, rx| {
+        // The rest of this frame exceeds the pipe, so it stays with the custodian
+        // and the 64 frames after it fill the queue exactly.
+        let mut oversized = b"first\n".to_vec();
+        oversized.resize(200_000, b'y');
+        let write = async |bytes| {
+            within(local.send(PortActorCommand::Write { id: 1, bytes }))
+                .await
+                .expect("write");
+        };
+        write(Bytes::from(oversized)).await;
+        assert_eq!(probe_line(rx).await, "first");
+        for _ in 0..64 {
+            write(Bytes::from_static(b"queued")).await;
+        }
+        within(local.send(PortActorCommand::CloseStdin { id: 1 }))
+            .await
+            .expect("close stdin");
+        go_writer.write_all(b"go").expect("release the child");
+        drop(go_writer);
+
+        assert_eq!(probe_line(rx).await, "eof after 65 lines");
+        assert_eq!(exit_of(rx).await, ProcessExitDisposition::Code(0));
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_a_child_that_never_reads_stdin_can_still_be_terminated() {
+    with_child(shell_spec("exec /bin/sleep 60"), 1, async |local, rx| {
+        let _pid = spawned_pid(rx).await;
+        within(local.send(PortActorCommand::Write {
+            id: 1,
+            bytes: Bytes::from(vec![b'y'; 1_000_000]),
+        }))
+        .await
+        .expect("write");
+        // Let the custodian reach the full pipe before it is asked to stop.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        within(local.send(PortActorCommand::Terminate {
+            id: 1,
+            signal: TerminationSignal::ForceKill,
+        }))
+        .await
+        .expect("terminate");
+        assert_eq!(
+            exit_of(rx).await,
+            ProcessExitDisposition::Signal(libc::SIGKILL)
+        );
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b16_stderr_between_two_halves_of_a_frame_costs_no_read_credit() {
+    let script = r"printf par; /bin/sleep 0.1; printf err >&2; /bin/sleep 0.1; printf 'tial\n'";
+    with_child(shell_spec(script), 1, async |_local, rx| {
+        let _pid = spawned_pid(rx).await;
+        assert_eq!(
+            next_event(rx).await,
+            ProcessPortEvent::StderrChunk {
+                id: 1,
+                bytes: Bytes::from_static(b"err"),
+            }
+        );
+        assert_eq!(next_event(rx).await, line("partial"));
+        assert_eq!(next_event(rx).await, CLEAN_EXIT);
+    })
+    .await;
+}
+
+/// Host side of the parent-death test: it keeps one parked child until it is killed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn b16_host_probe() {
+    if std::env::var("B16_PROBE").as_deref() != Ok("host") {
+        return;
+    }
+    let spec = ProcessSpawnSpec {
+        parent_death: ParentDeathSignal::SigKillOnHostExit,
+        ..probe_spec("park")
+    };
+    with_child(spec, 1, async |_local, rx| {
+        println!("\nprobe:{}", spawned_pid(rx).await);
+        core::future::pending::<()>().await;
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn b16_killed_host_takes_its_child_with_it() {
+    let mut host = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "b16_host_probe",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("B16_PROBE", "host")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn host");
+    let child = std::io::BufReader::new(host.stdout.take().expect("stdout"))
+        .lines()
+        .map(|line| line.expect("host output"))
+        .find_map(|line| line.strip_prefix("probe:").map(str::to_owned))
+        .expect("child pid");
+    // An unreaped orphan stays listed as a zombie.
+    let is_running = || {
+        std::fs::read_to_string(format!("/proc/{child}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    assert!(is_running(), "the parked child runs while its host lives");
+
+    host.kill().expect("kill host");
+    host.wait().expect("reap host");
+
+    let deadline = std::time::Instant::now() + application_support::STEP_LIMIT;
+    while is_running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child outlived its host"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 // =============================================================================
