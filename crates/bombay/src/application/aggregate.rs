@@ -31,7 +31,7 @@ use crate::durable::replay::SnapshotPolicy;
 pub use crate::durable::replay::{BackendSnapshots, CustomSnapshots, NoSnapshots};
 use crate::durable::{
     ConfiguredStore, Entities as HostedEntities, EntityRef, EventCodec, Hosted, MnesisOutbox,
-    MnesisReminders, Namespace, StoreFaultEscalation,
+    MnesisReminders, Namespace, ReadOnlyEntities, ReadOnlyEntityRef, StoreFaultEscalation,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, Entities, EntityCapacity, InstalledEntityFamily};
@@ -504,6 +504,26 @@ pub type RegisteredEntityRef<Actors, A, Backend, Codec, Authority, Index> = Enti
     <Actors as HasAggregate<A, Backend, Codec, Authority, Index>>::Snapshot,
 >;
 
+/// Typed [`ReadOnlyEntities`] handle projected for a registered aggregate.
+pub type RegisteredReadOnlyEntities<Actors, Aggregate, Backend, Codec, Authority, Index> =
+    ReadOnlyEntities<
+        Aggregate,
+        Backend,
+        Codec,
+        Authority,
+        <Actors as HasAggregate<Aggregate, Backend, Codec, Authority, Index>>::Snapshot,
+    >;
+
+/// Typed [`ReadOnlyEntityRef`] handle projected for one ID of a registered aggregate.
+pub type RegisteredReadOnlyEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index> =
+    ReadOnlyEntityRef<
+        Aggregate,
+        Backend,
+        Codec,
+        Authority,
+        <Actors as HasAggregate<Aggregate, Backend, Codec, Authority, Index>>::Snapshot,
+    >;
+
 #[diagnostic::on_unimplemented(
     message = "aggregate `{A}` was not registered on this `App`",
     label = "`{A}` is not among these registrations",
@@ -613,6 +633,38 @@ where
         Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
     {
         self.entities::<A, Index>().get(id)
+    }
+
+    /// Obtain the [`ReadOnlyEntities`] family handle for registered aggregate
+    /// `Aggregate`: it reads state and versions, and cannot run commands.
+    #[must_use]
+    pub fn entities_read_only<Aggregate, Index>(
+        &self,
+    ) -> RegisteredReadOnlyEntities<Actors, Aggregate, Backend, Codec, Authority, Index>
+    where
+        Aggregate: Hosted,
+        Backend: PolicyInbox + 'static,
+        Codec: EventCodec<Aggregate>,
+        Authority: Assignments<IdOf<Aggregate>>,
+        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+    {
+        self.entities::<Aggregate, Index>().read_only()
+    }
+
+    /// Shorthand for `self.entities_read_only::<Aggregate, _>().get(id)`.
+    #[must_use]
+    pub fn entity_read_only<Aggregate, Index>(
+        &self,
+        id: impl Into<Aggregate::Id>,
+    ) -> RegisteredReadOnlyEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index>
+    where
+        Aggregate: Hosted,
+        Backend: PolicyInbox + 'static,
+        Codec: EventCodec<Aggregate>,
+        Authority: Assignments<IdOf<Aggregate>>,
+        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+    {
+        self.entity::<Aggregate, Index>(id).read_only()
     }
 
     /// Obtain a [`MnesisOutbox`] bound to aggregate `A`'s exact store and stream addressing.

@@ -9,7 +9,7 @@ use core::borrow::Borrow;
 use core::convert::Infallible;
 use std::sync::Arc;
 
-use mnesis::{Aggregate, AggregateState, EventOf};
+use mnesis::{Aggregate, AggregateState, EventOf, Version};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::{Decode, Encode};
 
@@ -28,10 +28,13 @@ pub use crate::ports::identity::ProtocolName;
 use crate::ports::outbox::{OutboxDraft, OwnedDeliveryToken};
 pub use crate::ports::reminder::ReminderRefusal;
 use crate::ports::reminder::{OwnedReminderToken, ReminderDispatch, ReminderDraft};
-pub use aggregate::{EntityError, EntityRef, Handled, OutboxDelivery, Recorded, Uncertainty};
+pub use aggregate::{
+    EntityError, EntityRef, Handled, OutboxDelivery, ReadOnly, ReadOnlyEntityRef, ReadWrite,
+    Recorded, Uncertainty,
+};
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{PrepareError, ReceiptMismatch};
-pub use entities::Entities;
+pub use entities::{Entities, ReadOnlyEntities};
 pub use event_store::{
     ConfiguredStore, FromBackend, FromConfig, FromStore, IntoEventStore, StoreConfig, StoreOf,
 };
@@ -84,6 +87,15 @@ pub enum Decision<State, Rejection> {
     NoOp(State),
     /// The aggregate refused the command; nothing was written.
     Rejected(Rejection),
+}
+
+/// An aggregate state and the stream version it was read at, both from one turn.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionedState<State> {
+    /// The state folded from every event through `version`.
+    pub state: State,
+    /// The last event folded into `state`, or `None` for a pristine stream.
+    pub version: Option<Version>,
 }
 
 /// A command the store accepted, with or without events.
@@ -409,8 +421,10 @@ pub(crate) enum DurableRequest<A: Aggregate> {
     Recover(CommandOffer),
     /// Ensure this activation holds an active writer claim and hydrated root (`REM-03`, `REM-06`).
     Activate,
-    /// Read the current state without writing.
+    /// Read the current state and its version without writing.
     Read,
+    /// Read the current stream version without writing, and without replay when cold.
+    Version,
     /// Read the currently held writer `HostingEpoch`, if active, without writing or acquiring one.
     HostingEpoch,
 }

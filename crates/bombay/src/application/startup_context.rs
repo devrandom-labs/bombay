@@ -16,7 +16,10 @@ use mnesis_store::inbox::PolicyInbox;
 
 use super::actor::{ActorRef, MethodCalls, ProtocolOf, RegisteredActor};
 #[cfg(feature = "durable")]
-use super::aggregate::{HasAggregate, RegisteredEntities, RegisteredEntityRef, SelectAggregate};
+use super::aggregate::{
+    HasAggregate, RegisteredEntities, RegisteredEntityRef, RegisteredReadOnlyEntities,
+    RegisteredReadOnlyEntityRef, SelectAggregate,
+};
 use super::dynamic_supervisor::{
     DynamicSupervisorRef, HasDynamicSupervisor, SelectDynamicSupervisor,
 };
@@ -326,6 +329,38 @@ where
         Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
     {
         self.entities::<Aggregate, Index>().get(id)
+    }
+
+    /// Obtain the [`ReadOnlyEntities`](crate::durable::ReadOnlyEntities) family handle for an earlier registered aggregate
+    /// `Aggregate`: it reads state and versions, and cannot run commands.
+    #[must_use]
+    pub fn entities_read_only<Aggregate, Index>(
+        &self,
+    ) -> RegisteredReadOnlyEntities<Actors, Aggregate, Backend, Codec, Authority, Index>
+    where
+        Aggregate: Hosted,
+        Backend: PolicyInbox + 'static,
+        Codec: EventCodec<Aggregate>,
+        Authority: Assignments<IdOf<Aggregate>>,
+        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+    {
+        self.entities::<Aggregate, Index>().read_only()
+    }
+
+    /// Shorthand for `self.entities_read_only::<Aggregate, _>().get(id)`.
+    #[must_use]
+    pub fn entity_read_only<Aggregate, Index>(
+        &self,
+        id: impl Into<Aggregate::Id>,
+    ) -> RegisteredReadOnlyEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index>
+    where
+        Aggregate: Hosted,
+        Backend: PolicyInbox + 'static,
+        Codec: EventCodec<Aggregate>,
+        Authority: Assignments<IdOf<Aggregate>>,
+        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+    {
+        self.entity::<Aggregate, Index>(id).read_only()
     }
 
     /// Obtain a [`MnesisOutbox`] bound to aggregate `Aggregate`'s store and

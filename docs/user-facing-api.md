@@ -117,6 +117,7 @@ evidence in its `started` field.
 | --- | --- |
 | `actor::<A, _>()` | `ActorRef<A>`; looking up an unregistered `A` does not compile |
 | `entity::<A, _>(id)` | With `durable`: `EntityRef` of aggregate `A`; looking up an unregistered `A` does not compile |
+| `entities_read_only::<A, _>()`, `entity_read_only::<A, _>(id)` | With `durable`: the same handles without commands or lifecycle control |
 | `remote::<A>(peer_aid)` | With `remote`: `RemoteRef<A, Id>` for actor `A` on peer `peer_aid`; requires `.identity(...)` |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
@@ -527,7 +528,13 @@ concurrently. `EntityRef` (in the prelude):
   unknown; it is never reported as a failure. `recover(command, &[])` reads
   back the recorded answer of a `handle` call, or `None` when no record was
   seen.
-- `state()` reads the current state without writing.
+- `state()` reads the current state without writing. `version()` reads the
+  current stream version, without replaying events when the entity is cold, and
+  `read()` returns both from one turn as `VersionedState { state, version }`.
+- `read_only()` returns a `ReadOnlyEntityRef` (`Entities::read_only` a
+  `ReadOnlyEntities`) that keeps only these reads and `hosting_epoch()`. Any
+  command or lifecycle call on it does not compile. `StartupContext` and
+  `RunningApp` both offer `entities_read_only` and `entity_read_only`.
 - `issue_command_id`, `handle_with_id`, `recover` and `advance_window` expose
   command identities: a retry with the same identity and bytes returns the
   recorded answer instead of running again.

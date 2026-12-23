@@ -190,8 +190,8 @@ pub mod prelude {
     };
     #[cfg(feature = "durable")]
     pub use crate::durable::{
-        Decision, Entities, EntityRef, Hosted, MnesisStreamSource, StoreConfig,
-        StoreFaultEscalation,
+        Decision, Entities, EntityRef, Hosted, MnesisStreamSource, ReadOnly, ReadOnlyEntities,
+        ReadOnlyEntityRef, ReadWrite, StoreConfig, StoreFaultEscalation, VersionedState,
     };
     #[cfg(feature = "remote")]
     pub use crate::remote::{

@@ -562,6 +562,7 @@ where
             Self::Committed { .. } => "Resolution::Committed",
             Self::Rejected(_) => "Resolution::Rejected",
             Self::Current(_) => "Resolution::Current",
+            Self::Version(_) => "Resolution::Version",
             Self::HostingEpoch(_) => "Resolution::HostingEpoch",
             Self::Activated(_) => "Resolution::Activated",
             Self::WriterNotActive { .. } => "Resolution::WriterNotActive",

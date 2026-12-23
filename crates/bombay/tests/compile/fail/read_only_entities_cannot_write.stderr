@@ -1,0 +1,150 @@
+error[E0599]: no method named `passivate` found for reference `&Entities<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:44:14
+   |
+44 |     counters.passivate(&"one".to_owned());
+   |              ^^^^^^^^^ method not found in `&Entities<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `retire` found for reference `&Entities<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:45:14
+   |
+45 |     counters.retire(&"one".to_owned());
+   |              ^^^^^^ method not found in `&Entities<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `handle` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:59:13
+   |
+59 |     counter.handle(Bump);
+   |             ^^^^^^ this is an associated function, not a method
+   |
+   = note: found the following associated functions; to be used as methods, functions must have a `self` parameter
+note: the candidate is defined in the trait `Handle`
+  --> $CARGO/mnesis-$VERSION/src/aggregate.rs
+   |
+   | /     fn handle(state: &Self::State, cmd: C)
+   | |     -> Result<Option<Events<EventOf<Self>, N>>, Self::Error>;
+   | |_____________________________________________________________^
+help: use associated function syntax instead
+   |
+59 -     counter.handle(Bump);
+59 +     EntityRef::<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>::handle(Bump);
+   |
+
+error[E0599]: no method named `handle_with_id` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:60:13
+   |
+60 |     counter.handle_with_id((), &[], Bump);
+   |             ^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `handle_with_outbox` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:61:13
+   |
+61 |     counter.handle_with_outbox(Bump, &[]);
+   |             ^^^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `handle_with_id_and_outbox` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:62:13
+   |
+62 |     counter.handle_with_id_and_outbox((), &[], Bump, &[]);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `handle_with_reminders` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:63:13
+   |
+63 |     counter.handle_with_reminders(Bump, &[]);
+   |             ^^^^^^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `handle_with_id_and_reminders` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:64:13
+   |
+64 |     counter.handle_with_id_and_reminders((), &[], Bump, &[]);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `recover` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:65:13
+   |
+65 |     counter.recover((), &[]);
+   |             ^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `recover_with_outbox` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:66:13
+   |
+66 |     counter.recover_with_outbox((), &[], &[]);
+   |             ^^^^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `recover_with_reminders` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:67:13
+   |
+67 |     counter.recover_with_reminders((), &[], &[]);
+   |             ^^^^^^^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `recover_outbox_delivery` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:68:13
+   |
+68 |     counter.recover_outbox_delivery(());
+   |             ^^^^^^^^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `recover_reminder_delivery` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:69:13
+   |
+69 |     counter.recover_reminder_delivery((), &[]);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `deliver_outbox` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:70:13
+   |
+70 |     counter.deliver_outbox((), Bump);
+   |             ^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `deliver_reminder` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:71:13
+   |
+71 |     counter.deliver_reminder((), Bump);
+   |             ^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `activate` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:72:13
+   |
+72 |     counter.activate();
+   |             ^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `issue_command_id` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:73:13
+   |
+73 |     counter.issue_command_id();
+   |             ^^^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `advance_window` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:74:13
+   |
+74 |     counter.advance_window((), None);
+   |             ^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `passivate` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:75:13
+   |
+75 |     counter.passivate();
+   |             ^^^^^^^^^
+   |
+help: there is a method `state` with a similar name
+   |
+75 -     counter.passivate();
+75 +     counter.state();
+   |
+
+error[E0599]: no method named `retire` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:76:13
+   |
+76 |     counter.retire();
+   |             ^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `outbox_scope` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:77:13
+   |
+77 |     counter.outbox_scope();
+   |             ^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
+
+error[E0599]: no method named `reminder_scope` found for reference `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>` in the current scope
+  --> tests/compile/fail/read_only_entities_cannot_write.rs:78:13
+   |
+78 |     counter.reminder_scope();
+   |             ^^^^^^^^^^^^^^ method not found in `&EntityRef<Counter, Backend, SerdeCodec<mnesis_store::Json>, Infallible, NoSnapshots, bombay::durable::ReadOnly>`
