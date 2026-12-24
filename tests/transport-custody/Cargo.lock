@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-macros"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-rs"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "bombay-address",
  "bombay-behavior",
