@@ -227,7 +227,7 @@ pub(super) enum SlotSettlement<Endpoint> {
     /// detached durable job, whose write the lower-bound rule covers (Decision 3).
     Retirement(
         #[cfg_attr(
-            not(any(feature = "durable", test)),
+            not(any(feature = "durable", test, bombay_layer_check)),
             expect(dead_code, reason = "only the durable barrier awaits a retirement")
         )]
         Observation<RetirementMode>,
