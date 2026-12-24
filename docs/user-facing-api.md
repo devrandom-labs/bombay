@@ -697,6 +697,14 @@ input and proof bytes exceed `Network::max_deliverable_message_bytes()`
   on that topic again at the floor or above, so the topic needs a publisher with a
   verified `TopicSubscriberGate`. A subscriber behind a router must be evicted on
   that router, and one that reconnects with a new session must be evicted again.
+  The cut enforces revocation against honest and stale peers, not against one that
+  lies about its runtime: `CallerSession.runtime` is declared by the caller and not
+  bound to the transport link. A runtime that a second principal has also called as
+  or advertised is therefore never cut, so a revoked caller cannot cut another peer.
+  This also spares a revoked session whose runtime another principal names, or whose
+  principal differs from the AID of the discovered node it runs on. An admitted
+  principal that names a cut runtime resumes its delivery. In-band recovery requires
+  `TopicSubscriberGate::Verified`.
   `evict_principal(...)` takes the same `AuthorityRevision` and applies to the
   whole node; it cuts live delivery only for sessions the node had admitted on a
   topic, and forgets the others, so call `evict_topic_subscriber` first for those.

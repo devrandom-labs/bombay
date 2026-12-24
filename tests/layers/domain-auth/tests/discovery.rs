@@ -1762,7 +1762,14 @@ fn route_cache_advertised_runtime_outlives_invalidation_but_not_withdrawal() {
             .advertised_runtime(&PrincipalAid::from(aid(node)))
             .cloned()
     };
+    let by_other = |cache: &RouteCache, runtime: &str, node: &str| {
+        cache.is_runtime_advertised_by_other(&rt(runtime), &PrincipalAid::from(aid(node)))
+    };
+    assert!(by_other(&cache, "rt-b1", NODE_A));
+    assert!(!by_other(&cache, "rt-b1", NODE_B));
+    assert!(!by_other(&cache, "rt-unknown", NODE_A));
     cache.invalidate(&aid(NODE_A), &rt("rt-a1"));
+    assert!(by_other(&cache, "rt-a1", NODE_B));
     assert_eq!(advertised(&cache, NODE_A), Some(rt("rt-a1")));
     assert_eq!(advertised(&cache, NODE_B), Some(rt("rt-b1")));
     assert_eq!(advertised(&cache, NODE_C), None);
@@ -1781,6 +1788,7 @@ fn route_cache_advertised_runtime_outlives_invalidation_but_not_withdrawal() {
     let withdrawn = cache.apply_withdrawal(withdrawal, AuthorityTime(500), time(2, 3));
     assert_eq!(withdrawn.outcome, WithdrawalOutcome::Withdrawn);
     assert_eq!(advertised(&cache, NODE_B), None);
+    assert!(!by_other(&cache, "rt-b1", NODE_A));
 }
 
 #[test]

@@ -860,6 +860,157 @@ async fn an_admission_overtaken_by_an_eviction_is_refused_and_cut() {
     meshes.close().await;
 }
 
+/// Whether the host withholds `topic` from the peer connected as `runtime`. Asking also
+/// ends the cut.
+fn was_cut(host: &Node, runtime: &RuntimeSessionId, topic: &TopicName) -> bool {
+    let identity = host.identity_ref();
+    let key = topic_key(identity.deployment(), identity.tenant(), topic).unwrap();
+    host.session_ref()
+        .native()
+        .clear_peer_key_expr_revocation(runtime.as_str().parse().unwrap(), key.as_str())
+        .unwrap()
+}
+
+/// A caller declares its own runtime, so a principal could name another peer's and then
+/// get that peer cut through its own revocation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evicting_a_caller_never_cuts_the_peer_whose_runtime_it_claims() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let revoked = meshes.caller.identity.principal();
+    let [discovered, calling] = [runtime("abc1"), runtime("abc2")];
+    seed_direct_route(
+        &meshes.host,
+        &OTHER.parse().unwrap(),
+        &discovered,
+        ForwardingSupport::Disabled,
+        AdvertisementVersion {
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 0,
+        },
+    );
+    let victim = CallerSession {
+        principal: OTHER.parse().unwrap(),
+        runtime: calling.clone(),
+    };
+    meshes
+        .host
+        .replay
+        .lock()
+        .unwrap()
+        .reserve(&victim, 0)
+        .unwrap();
+    let own = meshes.caller.runtime.clone();
+    for claimed in [&discovered, &calling, &own] {
+        let mut binding = meshes.binding(NODE, "value");
+        binding.caller.runtime = claimed.clone();
+        let admitted = meshes.admitted(&meshes.sealed(&binding).await).await;
+        assert!(
+            matches!(admitted, Ok(Admission::Call { .. })),
+            "{admitted:?}"
+        );
+    }
+
+    let topic = TopicName::try_from("events/orders").unwrap();
+    let report = meshes
+        .host
+        .evict_topic_subscriber(&topic, &revoked, AuthorityRevision::new(1))
+        .await;
+    assert_eq!(report.known_remote_sessions, 1);
+    assert_eq!(
+        [&discovered, &calling, &own].map(|claimed| was_cut(&meshes.host, claimed, &topic)),
+        [false, false, true]
+    );
+
+    // Nor does a refused admission that names the peer's runtime.
+    let mut forged = meshes.binding(NODE, "subscribe");
+    forged.caller.runtime = discovered.clone();
+    let request = meshes.sealed(&forged).await;
+    let claims = meshes
+        .host
+        .verify_inbound_proofs(&forged, &request.protected, &request.proof)
+        .await
+        .unwrap();
+    assert_eq!(
+        meshes
+            .host
+            .remember_remote_topic_subscriber(&topic, &claims),
+        Err(AuthorizationDenial::Forbidden)
+    );
+    assert!(!was_cut(&meshes.host, &discovered, &topic));
+    meshes.close().await;
+}
+
+/// The host both discovered this caller's node and served its calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_eviction_spares_a_session_that_already_called_at_its_floor() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let own = meshes.caller.runtime.clone();
+    seed_direct_route(
+        &meshes.host,
+        &CALLER.parse().unwrap(),
+        &own,
+        ForwardingSupport::Disabled,
+        AdvertisementVersion {
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 0,
+        },
+    );
+    let mut rotated = meshes.binding(NODE, "value");
+    rotated.authority_revision = 5;
+    let admitted = meshes.admitted(&meshes.sealed(&rotated).await).await;
+    assert!(
+        matches!(admitted, Ok(Admission::Call { .. })),
+        "{admitted:?}"
+    );
+
+    let topic = TopicName::try_from("events/orders").unwrap();
+    // The last request is lower than the floor that stays in force.
+    for (requested, cut) in [(3, false), (5, false), (6, true), (2, true)] {
+        let report = meshes
+            .host
+            .evict_topic_subscriber(
+                &topic,
+                &rotated.caller.principal,
+                AuthorityRevision::new(requested),
+            )
+            .await;
+        assert_eq!(
+            report.known_remote_sessions,
+            usize::from(cut),
+            "{requested}"
+        );
+        assert_eq!(was_cut(&meshes.host, &own, &topic), cut, "{requested}");
+    }
+    meshes.close().await;
+}
+
+/// A delegated subscriber's session belongs to the subscriber, not to the revoked issuer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evicting_a_grant_issuer_cuts_the_subscriber_it_delegated_to() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let issuer: PrincipalAid = ROOT_ISSUER.parse().unwrap();
+    let mut binding = meshes.binding(NODE, "subscribe");
+    binding.grant_issuer = issuer.clone();
+    let request = meshes.sealed(&binding).await;
+    let topic = TopicName::try_from("events/orders").unwrap();
+    let admitted = meshes
+        .host
+        .admit_topic_subscription(&request.protected, &request.proof, &protocol(), &topic)
+        .await;
+    assert!(
+        matches!(admitted, Ok(Admission::Call { .. })),
+        "{admitted:?}"
+    );
+
+    let report = meshes
+        .host
+        .evict_topic_subscriber(&topic, &issuer, AuthorityRevision::new(1))
+        .await;
+    assert_eq!(report.known_remote_sessions, 1);
+    assert!(was_cut(&meshes.host, &binding.caller.runtime, &topic));
+    meshes.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_beyond_the_identity_s_wire_limits_are_refused_on_both_sides() {
     let meshes = Meshes::open(|identity| identity).await;

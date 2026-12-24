@@ -251,7 +251,22 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     /// Two kinds of session are not cut: one that reaches this node through a router,
     /// which only an eviction on that router can cut, and one that this node does not know
     /// yet, such as a new session after the subscriber restarted. Evict again once it is
-    /// known.
+    /// known. A session that has already called this node at the floor or above, on its
+    /// own authority, needs no cut and keeps receiving unless its admission on `topic` is
+    /// older than the floor.
+    ///
+    /// A cut enforces the revocation against honest and stale peers, not against one that
+    /// lies about its runtime. [`CallerSession::runtime`] is what the caller declares, and
+    /// nothing binds it to the transport link the request came over. So that a revoked
+    /// caller cannot get another peer cut, this node never cuts a runtime that a second
+    /// principal has also called as or advertised. That spares a revoked session too when
+    /// another principal names its runtime, or when its own principal differs from the
+    /// AID of the discovered node it runs on. An admitted principal that names a cut
+    /// runtime also resumes its delivery. Recovery through this node needs
+    /// [`TopicSubscriberGate::Verified`].
+    ///
+    /// [`CallerSession::runtime`]: crate::ports::identity::CallerSession::runtime
+    /// [`TopicSubscriberGate::Verified`]: crate::ports::topic::TopicSubscriberGate::Verified
     ///
     /// Each topic keeps its own bounded floors, so revocations on one topic never make
     /// another refuse anyone. Only topics beyond the first 256 revoked on share floors

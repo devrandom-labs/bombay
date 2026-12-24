@@ -18,7 +18,7 @@ use crate::domain::auth::{EvidenceClaims, RevocationFloors};
 use crate::domain::wire::topic as wire_topic;
 use crate::ports::identity::{
     AuthorityRevision, AuthorizationDenial, AuthorizationRefusal, CallerSession, PrincipalAid,
-    ProofEvidence, RevocationFloorState, RuntimeSessionId,
+    ProofEvidence, RevocationFloorState,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName};
 
@@ -120,17 +120,11 @@ impl TopicSubscriberFloors {
     }
 }
 
+/// One remote session on one topic.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct RemoteSubscriberKey {
     topic: TopicName,
     session: CallerSession,
-}
-
-/// One remote runtime session on one topic, whichever principal it acts for.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct RemoteTopicSession {
-    topic: TopicName,
-    runtime: RuntimeSessionId,
 }
 
 struct RemoteSubscriberAdmission {
@@ -185,17 +179,14 @@ impl RemoteTopicSubscribers {
         &mut self,
         revoked: &RevocationFloors<PrincipalAid>,
         covers: impl Fn(&TopicName) -> bool,
-    ) -> BTreeSet<RemoteTopicSession> {
+    ) -> BTreeSet<RemoteSubscriberKey> {
         self.admitted
             .extract_if(.., |key, admission| {
                 covers(&key.topic)
                     && check_admission_floors(&admission.claims, revoked, PrincipalAid::clone)
                         .is_err()
             })
-            .map(|(key, _)| RemoteTopicSession {
-                topic: key.topic,
-                runtime: key.session.runtime,
-            })
+            .map(|(key, _)| key)
             .collect()
     }
 }
@@ -336,7 +327,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
             known_remote_sessions: 0,
             floor_state: RevocationFloorState::Exact,
         };
-        let known = self.known_sessions_of(topic, subscriber);
         let stopped = {
             let mut registry = self
                 .topics_ref()
@@ -361,6 +351,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             report.known_remote_sessions = ended.len();
             // A zero floor revokes nothing, so it must not cut anyone either.
             if !floor.is_zero() {
+                let known = self.known_sessions_of(topic, subscriber, floor);
                 let unadmitted = known.difference(&ended);
                 let cut = self.cut_live_delivery(remote_subscribers, unadmitted);
                 report.known_remote_sessions = ended.len().saturating_add(cut);
@@ -392,43 +383,67 @@ impl<Id: MeshIdentity> Mesh<Id> {
     }
 
     /// Sessions of `subscriber` that may receive `topic` without ever having asked this
-    /// node for admission: its callers and its discovered node.
+    /// node for admission: its callers and its discovered node. A session that has
+    /// called at `floor` or above is not one of them.
     fn known_sessions_of(
         &self,
         topic: &TopicName,
         subscriber: &PrincipalAid,
-    ) -> BTreeSet<RemoteTopicSession> {
-        let session = |runtime: &RuntimeSessionId| RemoteTopicSession {
-            topic: topic.clone(),
-            runtime: runtime.clone(),
+        floor: AuthorityRevision,
+    ) -> BTreeSet<RemoteSubscriberKey> {
+        let session_of = |runtime| CallerSession {
+            principal: subscriber.clone(),
+            runtime,
         };
-        let mut known: BTreeSet<RemoteTopicSession> = self
+        let discovered = self
+            .route_cache_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .advertised_runtime(subscriber)
+            .cloned()
+            .map(session_of);
+        let replay = self
+            .replay_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        replay
+            .runtimes_of(subscriber, floor)
+            .cloned()
+            .map(session_of)
+            .chain(discovered.filter(|session| !replay.has_reached(session, floor)))
+            .map(|session| RemoteSubscriberKey {
+                topic: topic.clone(),
+                session,
+            })
+            .collect()
+    }
+
+    /// Whether another principal also uses the runtime that `session` claims. A caller
+    /// chooses that claim, so it alone must not cut someone else's delivery.
+    fn is_runtime_disputed(&self, session: &CallerSession) -> bool {
+        let claimed = self
             .replay_ref()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .runtimes_of(subscriber)
-            .map(session)
-            .collect();
-        known.extend(
-            self.route_cache_ref()
+            .is_runtime_claimed_by_other(&session.runtime, &session.principal);
+        claimed
+            || self
+                .route_cache_ref()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .advertised_runtime(subscriber)
-                .map(session),
-        );
-        known
+                .is_runtime_advertised_by_other(&session.runtime, &session.principal)
     }
 
     /// Withhold each session's topic from the peer connected as that session, and count
     /// the sessions that still received it. A session that `admitted` still holds on
-    /// that topic keeps it.
+    /// that topic keeps it, and so does one whose runtime another principal also uses.
     ///
     /// Callers hold the registry lock that `admitted` comes from. Cuts and readmissions
     /// therefore reach the transport in the order in which the registry decided them.
     fn cut_live_delivery<'a>(
         &self,
         admitted: &RemoteTopicSubscribers,
-        sessions: impl IntoIterator<Item = &'a RemoteTopicSession>,
+        sessions: impl IntoIterator<Item = &'a RemoteSubscriberKey>,
     ) -> usize {
         let admitted: BTreeSet<_> = admitted
             .admitted
@@ -436,11 +451,12 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .map(|key| (&key.topic, &key.session.runtime))
             .collect();
         let mut cut: usize = 0;
-        for session in sessions {
-            if admitted.contains(&(&session.topic, &session.runtime)) {
+        for subscription in sessions {
+            let RemoteSubscriberKey { topic, session } = subscription;
+            if admitted.contains(&(topic, &session.runtime)) || self.is_runtime_disputed(session) {
                 continue;
             }
-            let Some(PeerTopicRoute { peer, key }) = self.peer_topic_route(session) else {
+            let Some(PeerTopicRoute { peer, key }) = self.peer_topic_route(subscription) else {
                 continue;
             };
             // Only a malformed key or a session without a native runtime is refused, and
@@ -456,10 +472,11 @@ impl<Id: MeshIdentity> Mesh<Id> {
         cut
     }
 
-    /// Where the transport delivers `session`'s topic, or `None` when no peer can be
+    /// Where the transport delivers `subscription`, or `None` when no peer can be
     /// receiving it: for this node's own session, for a claimed runtime that is not a
     /// transport id, and for a topic without a route key, which nobody can publish on.
-    fn peer_topic_route(&self, session: &RemoteTopicSession) -> Option<PeerTopicRoute> {
+    fn peer_topic_route(&self, subscription: &RemoteSubscriberKey) -> Option<PeerTopicRoute> {
+        let RemoteSubscriberKey { topic, session } = subscription;
         let claimed = session.runtime.as_str();
         let peer: ZenohId = claimed.parse().ok()?;
         // The parser also accepts other spellings of an id, which would name this node or
@@ -470,8 +487,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             return None;
         }
         let identity = self.identity_ref();
-        let key =
-            wire_topic::topic_key(identity.deployment(), identity.tenant(), &session.topic).ok()?;
+        let key = wire_topic::topic_key(identity.deployment(), identity.tenant(), topic).ok()?;
         Some(PeerTopicRoute { peer, key })
     }
 
@@ -548,9 +564,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         else {
             return Err(AuthorizationDenial::Forbidden);
         };
-        let session = RemoteTopicSession {
+        let subscription = RemoteSubscriberKey {
             topic: topic.clone(),
-            runtime: binding.caller.runtime.clone(),
+            session: binding.caller.clone(),
         };
         let node_wide = {
             let replay = self
@@ -560,11 +576,11 @@ impl<Id: MeshIdentity> Mesh<Id> {
             check_request_authority_revision(&replay, binding, claims)
         };
         if node_wide.is_err() || subscriber_floors.check_remote(topic, claims).is_err() {
-            self.cut_live_delivery(remote_subscribers, [&session]);
+            self.cut_live_delivery(remote_subscribers, [&subscription]);
             return Err(AuthorizationDenial::Forbidden);
         }
         remote_subscribers.remember(topic, &binding.caller, claims);
-        if let Some(PeerTopicRoute { peer, key }) = self.peer_topic_route(&session) {
+        if let Some(PeerTopicRoute { peer, key }) = self.peer_topic_route(&subscription) {
             // Refused only in the cases that `cut_live_delivery` rules out.
             let _was_cut = self
                 .session_ref()

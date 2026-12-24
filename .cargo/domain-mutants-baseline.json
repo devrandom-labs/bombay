@@ -1,7 +1,7 @@
 {
   "equivalent_mutants": [
-    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:218:28: replace | with ^ in SequenceWindow::after",
-    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:232:29: replace | with ^ in SequenceWindow::after"
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:245:28: replace | with ^ in SequenceWindow::after",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:259:29: replace | with ^ in SequenceWindow::after"
   ],
   "floors": {
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/cache.rs::VerificationCache::lookup": 8,
@@ -33,6 +33,7 @@
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery/route_cache.rs::RouteCache::evict_principal": 3,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery/route_cache.rs::RouteCache::invalidate": 2,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery/route_cache.rs::RouteCache::is_empty": 2,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery/route_cache.rs::RouteCache::is_runtime_advertised_by_other": 5,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery/route_cache.rs::RouteCache::len": 2,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery/route_cache.rs::RouteCache::resolve": 4,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/discovery/route_cache.rs::RouteCache::resolve_active_slot": 4,
@@ -92,11 +93,13 @@
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::after": 2,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::check_authority_revision": 1,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::evict_principal": 3,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::has_reached": 3,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::inspect": 1,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::is_principal_evicted": 2,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::is_runtime_claimed_by_other": 5,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::reserve": 1,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::reserve_at_revision": 1,
-    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::runtimes_of": 2,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::runtimes_of": 6,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::RequestSequence::issue": 2,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::SequenceWindow::after": 20,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/revocation.rs::<impl From<u64> for AuthorityRevision>::from": 1,

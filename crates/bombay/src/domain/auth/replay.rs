@@ -101,12 +101,39 @@ impl ReplayWindow {
         }
     }
 
-    /// Runtime sessions this receiver has admitted requests from under `principal`.
-    pub fn runtimes_of(&self, principal: &PrincipalAid) -> impl Iterator<Item = &RuntimeSessionId> {
+    /// Runtime sessions this receiver has admitted requests from under `principal`, but
+    /// never at `floor` or above.
+    pub fn runtimes_of(
+        &self,
+        principal: &PrincipalAid,
+        floor: AuthorityRevision,
+    ) -> impl Iterator<Item = &RuntimeSessionId> {
+        self.sessions
+            .iter()
+            .filter(move |(session, window)| {
+                &session.principal == principal && window.max_seen_revision < floor
+            })
+            .map(|(session, _)| &session.runtime)
+    }
+
+    /// Whether this receiver has admitted a request of `session` at `floor` or above.
+    #[must_use]
+    pub fn has_reached(&self, session: &CallerSession, floor: AuthorityRevision) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|window| window.max_seen_revision >= floor)
+    }
+
+    /// Whether a principal other than `principal` has also called as `runtime`.
+    #[must_use]
+    pub fn is_runtime_claimed_by_other(
+        &self,
+        runtime: &RuntimeSessionId,
+        principal: &PrincipalAid,
+    ) -> bool {
         self.sessions
             .keys()
-            .filter(move |session| &session.principal == principal)
-            .map(|session| &session.runtime)
+            .any(|session| &session.runtime == runtime && &session.principal != principal)
     }
 
     /// Borrow the principal floors that outlive the purged sessions.
@@ -297,7 +324,9 @@ mod tests {
         window.reserve(&session_b, 4).expect("admitted");
         window.reserve(&sibling_session, 1).expect("admitted");
         assert_eq!(
-            window.runtimes_of(&revoked).collect::<Vec<_>>(),
+            window
+                .runtimes_of(&revoked, AuthorityRevision::new(1))
+                .collect::<Vec<_>>(),
             [&session_a.runtime, &session_b.runtime]
         );
 
@@ -344,6 +373,77 @@ mod tests {
             Err(super::ReplayRefusal::Replayed),
             "idempotent or out-of-order eviction must never wipe post-rotation replay masks"
         );
+    }
+
+    #[test]
+    fn replay_window_sessions_count_as_stale_only_below_the_floor() {
+        let rev = AuthorityRevision::new;
+        let session = |aid: &str, runtime: &str| CallerSession {
+            principal: PrincipalAid::try_from(aid).expect("valid AID"),
+            runtime: RuntimeSessionId::try_from(Box::from(runtime)).expect("runtime"),
+        };
+        let stale = session(REVOKED_AID, "rt-stale");
+        let rotated = session(REVOKED_AID, "rt-rotated");
+        let unknown = session(REVOKED_AID, "rt-unknown");
+        let mut window = ReplayWindow::new(NonZeroUsize::new(8).expect("positive"));
+        for (caller, sequence, revision) in [
+            (&stale, 0, 1),
+            (&rotated, 0, 1),
+            (&rotated, 1, 5),
+            (&session(SIBLING_AID, "rt-sibling"), 0, 0),
+        ] {
+            window
+                .reserve_at_revision(caller, sequence, rev(revision))
+                .expect("admitted");
+        }
+        // A late eviction below the rotated revision, and one at exactly that revision.
+        for floor in [2, 5] {
+            assert_eq!(
+                window
+                    .runtimes_of(&stale.principal, rev(floor))
+                    .collect::<Vec<_>>(),
+                [&stale.runtime],
+                "floor {floor}"
+            );
+        }
+        assert_eq!(window.runtimes_of(&stale.principal, rev(6)).count(), 2);
+        assert_eq!(window.runtimes_of(&stale.principal, rev(1)).count(), 0);
+        assert_eq!(
+            [&stale, &rotated, &unknown].map(|caller| window.has_reached(caller, rev(5))),
+            [false, true, false]
+        );
+        assert!(!window.has_reached(&rotated, rev(6)));
+    }
+
+    #[test]
+    fn replay_window_reports_a_runtime_that_another_principal_claims() {
+        let principal = |aid: &str| PrincipalAid::try_from(aid).expect("valid AID");
+        let runtime =
+            |name: &str| RuntimeSessionId::try_from(Box::<str>::from(name)).expect("runtime");
+        let mut window = ReplayWindow::new(NonZeroUsize::new(8).expect("positive"));
+        for (aid, name) in [
+            (REVOKED_AID, "rt-shared"),
+            (SIBLING_AID, "rt-shared"),
+            (REVOKED_AID, "rt-own"),
+        ] {
+            let session = CallerSession {
+                principal: principal(aid),
+                runtime: runtime(name),
+            };
+            window.reserve(&session, 0).expect("admitted");
+        }
+        for (name, aid, claimed) in [
+            ("rt-shared", REVOKED_AID, true),
+            ("rt-own", REVOKED_AID, false),
+            ("rt-own", SIBLING_AID, true),
+            ("rt-unknown", REVOKED_AID, false),
+        ] {
+            assert_eq!(
+                window.is_runtime_claimed_by_other(&runtime(name), &principal(aid)),
+                claimed,
+                "{name} {aid}"
+            );
+        }
     }
 
     #[test]

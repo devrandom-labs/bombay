@@ -21,7 +21,7 @@ use super::super::{
     build_topic_authority_request,
 };
 use super::tests::admission;
-use super::{Mesh, RemoteTopicSession, RemoteTopicSubscribers};
+use super::{Mesh, RemoteSubscriberKey, RemoteTopicSubscribers};
 use crate::observe::pair;
 use crate::ports::identity::{
     ActorName, AuthorityRevision, DeploymentId, DeploymentMode, ScopedActorId,
@@ -62,9 +62,9 @@ async fn a_cut_reaches_only_canonical_foreign_sessions_without_an_admission() {
     let mesh = open_mesh().await;
     let [topic, other] =
         ["events/orders", "events/other"].map(|name| TopicName::try_from(name).expect("valid"));
-    let session = |topic: &TopicName, runtime: &str| RemoteTopicSession {
+    let session = |topic: &TopicName, runtime: &str| RemoteSubscriberKey {
         topic: topic.clone(),
-        runtime: admission(runtime).0.runtime,
+        session: admission(runtime).0,
     };
     let own = mesh.runtime_ref().as_str().to_owned();
     let mut admitted = RemoteTopicSubscribers::default();

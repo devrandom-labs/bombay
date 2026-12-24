@@ -463,7 +463,8 @@ impl http_body::Body for TrackedBody {
 /// attaches with `SCM_RIGHTS`.
 struct GuardedIpcStream<Stream> {
     stream: Stream,
-    /// `None` between a complete request head and the first byte of its response.
+    /// `None` between a complete request head and the first byte of its response, and
+    /// once the connection is upgraded.
     awaited_head: Option<RequestHeadProgress>,
     deadline: Pin<Box<Sleep>>,
     first_frame_deadline: Duration,
@@ -472,14 +473,18 @@ struct GuardedIpcStream<Stream> {
 }
 
 impl<Stream> GuardedIpcStream<Stream> {
-    /// Whether the awaited head is overdue. While the router still uses the connection
-    /// it owes none, so the deadline starts over.
+    /// Whether the client let the deadline pass. While the router still uses the
+    /// connection the client owes nothing, so the deadline starts over. An upgraded
+    /// connection has none.
     fn is_overdue(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.router_use.upgraded.get().is_some() {
+            self.awaited_head = None;
+            return false;
+        }
         if self.deadline.as_mut().poll(cx).is_pending() {
             return false;
         }
-        let in_use =
-            Arc::strong_count(&self.router_use) > 1 || self.router_use.upgraded.get().is_some();
+        let in_use = Arc::strong_count(&self.router_use) > 1;
         if in_use {
             self.restart_deadline(cx);
         }
@@ -494,6 +499,9 @@ impl<Stream> GuardedIpcStream<Stream> {
 
     /// Await the next request head once any part of a response has been written.
     fn after_write(&mut self, written: &Poll<io::Result<usize>>, cx: &mut Context<'_>) {
+        if self.router_use.upgraded.get().is_some() {
+            return;
+        }
         if matches!(written, Poll::Ready(Ok(1..))) {
             self.awaited_head = Some(RequestHeadProgress::BeforeRequestLine);
             self.restart_deadline(cx);
@@ -510,13 +518,17 @@ impl<Stream: AsyncRead + Unpin> AsyncRead for GuardedIpcStream<Stream> {
         let this = self.get_mut();
         let filled_before = buf.filled().len();
         let read = Pin::new(&mut this.stream).poll_read(cx, buf);
-        let Some(progress) = this.awaited_head else {
-            return read;
-        };
-        this.awaited_head = progress.advance(&buf.filled()[filled_before..]);
+        if let Some(progress) = this.awaited_head {
+            this.awaited_head = progress.advance(&buf.filled()[filled_before..]);
+            // The router now has one deadline to take the request. Unread body bytes can
+            // look like a head that it never sees, so they must not end the deadline.
+            if this.awaited_head.is_none() {
+                this.restart_deadline(cx);
+            }
+        }
         // Checked after every read, so a client sending one byte at a time cannot
         // extend its deadline.
-        if this.awaited_head.is_some() && this.is_overdue(cx) {
+        if this.is_overdue(cx) {
             buf.set_filled(filled_before);
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }

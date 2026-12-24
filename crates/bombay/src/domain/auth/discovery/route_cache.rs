@@ -414,6 +414,22 @@ impl RouteCache {
             .map(NodeAdvertisement::runtime)
     }
 
+    /// Whether a node other than `principal` last advertised `runtime` and has not
+    /// withdrawn it.
+    #[must_use]
+    pub fn is_runtime_advertised_by_other(
+        &self,
+        runtime: &RuntimeSessionId,
+        principal: &PrincipalAid,
+    ) -> bool {
+        self.slots.iter().any(|(node, slot)| {
+            node.as_ref() != principal.as_ref()
+                && slot
+                    .active_or_invalidated_advertisement()
+                    .is_some_and(|advertisement| advertisement.runtime() == runtime)
+        })
+    }
+
     /// Whether `node` currently holds any slot (active, invalidated, or withdrawn).
     #[must_use]
     pub fn contains_node(&self, node: &NodeAid) -> bool {

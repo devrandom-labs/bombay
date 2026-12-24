@@ -217,7 +217,7 @@ pub enum WireProfile {
     /// for [`DEFAULT_MESH_WIRE_LIMITS`](crate::remote::DEFAULT_MESH_WIRE_LIMITS).
     #[default]
     Standard,
-    /// 64 KiB - 1 batches, 16 queued data batches, 1 MiB reassembly and a 2 MiB receive
+    /// 64 KiB - 1 batches, 32 queued data batches, 1 MiB reassembly and a 2 MiB receive
     /// buffer, for [`MeshWireLimits::high_assurance`](crate::remote::MeshWireLimits::high_assurance).
     HighAssurance,
 }

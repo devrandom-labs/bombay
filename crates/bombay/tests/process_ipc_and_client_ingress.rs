@@ -1011,7 +1011,7 @@ mod ipc_and_ingress {
     use tokio::net::TcpStream;
     #[cfg(unix)]
     use tokio::net::UnixStream;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{Notify, mpsc, oneshot};
     use tokio::time::{Instant, sleep, timeout};
 
     use crate::application_support::within;
@@ -1592,6 +1592,55 @@ mod ipc_and_ingress {
         serving.stop().await;
     }
 
+    /// A background task drops the request body after the answer. Hyper then drains it, and
+    /// its bytes look like a complete request head. They must not hold the only slot forever.
+    #[tokio::test]
+    async fn b17_unread_body_bytes_cannot_hold_a_slot() {
+        let sent = Arc::new(Notify::new());
+        let body_sent = Arc::clone(&sent);
+        let router = ping_router().route(
+            "/ignore",
+            routing::post(async move |unread: Request| {
+                drop(tokio::spawn(async move {
+                    body_sent.notified().await;
+                    drop(unread);
+                }));
+                "pong"
+            }),
+        );
+        let serving = serve_loopback(router, NonZeroUsize::MIN).await;
+        let mut unread = connect_loopback(&serving).await;
+        within(unread.write_all(b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\n"))
+            .await
+            .expect("write the head");
+        let mut pong = [0; 512];
+        let read = within(unread.read(&mut pong))
+            .await
+            .expect("read the answer");
+        assert!(pong[..read].ends_with(b"pong"), "{:?}", &pong[..read]);
+        within(unread.write_all(b"x\n\n"))
+            .await
+            .expect("write the body");
+        // Hyper keeps the connection only if the body is ready when it is dropped.
+        sleep(DEADLINE / 6).await;
+        sent.notify_one();
+
+        let answered = Instant::now();
+        let served = timeout(DEADLINE * 4, async {
+            ping(connect_loopback(&serving).await).await
+        })
+        .await
+        .expect("the deadline frees the only slot");
+        assert_pong(&served);
+        assert!(
+            answered.elapsed() >= DEADLINE / 4,
+            "the only slot was free after {:?}",
+            answered.elapsed()
+        );
+        assert_eq!(answer_of(unread).await, "", "the connection is closed");
+        serving.stop().await;
+    }
+
     /// Hyper reads from the socket while it answers, so the deadline must not run out on a
     /// connection whose handler or response body is still busy.
     #[tokio::test]
@@ -1600,7 +1649,7 @@ mod ipc_and_ingress {
         let router = ping_router()
             .route(
                 "/slow",
-                routing::get(async || {
+                routing::get(async |_unread: Request| {
                     sleep(DEADLINE * 2).await;
                     "pong"
                 }),
@@ -1649,6 +1698,16 @@ mod ipc_and_ingress {
         .expect("write two requests");
         let answers = answer_of(pipelined).await;
         assert_eq!(answers.matches("pong").count(), 2, "{answers:?}");
+
+        // Hyper reads nothing while a handler leaves an expected body alone, so the deadline
+        // passes unnoticed and must not cost the answer.
+        let mut unread = connect_loopback(&serving).await;
+        within(unread.write_all(
+            b"GET /slow HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
+        ))
+        .await
+        .expect("write the head");
+        assert_pong(&answer_of(unread).await);
 
         let mut streamed = connect_loopback(&serving).await;
         within(streamed.write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
