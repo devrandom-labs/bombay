@@ -690,11 +690,17 @@ input and proof bytes exceed `Network::max_deliverable_message_bytes()`
   AuthorityRevision::new(floor))` revokes one subscriber on one topic. Local
   handles below the floor end with `Revoked(Stale)` and are undeclared before the
   call returns. Later admission and replay requests below the floor get a signed
-  `Forbidden`. RPC, publishers and other topics keep working. A remote subscriber
-  that is already connected keeps its live delivery until it disconnects; the
-  report counts such sessions in `known_remote_sessions`.
+  `Forbidden`. RPC, publishers and other topics keep working. The node also stops
+  sending that topic to every directly connected session it knows for the
+  subscriber, even if the subscriber never closes its handle; the report counts
+  them in `known_remote_sessions`. Delivery resumes once the node admits the session
+  on that topic again at the floor or above, so the topic needs a publisher with a
+  verified `TopicSubscriberGate`. A subscriber behind a router must be evicted on
+  that router, and one that reconnects with a new session must be evicted again.
   `evict_principal(...)` takes the same `AuthorityRevision` and applies to the
-  whole node. A node keeps 4,096 floors for principals and 1,024 subscriber floors
+  whole node; it cuts live delivery only for sessions the node had admitted on a
+  topic, and forgets the others, so call `evict_topic_subscriber` first for those.
+  A node keeps 4,096 floors for principals and 1,024 subscriber floors
   for each topic, so revocations on one topic never affect another. Topics beyond
   the first 256 revoked on share one more set of 1,024. A full set never forgets a
   revocation: it reports `RevocationFloorState::Saturated` and applies its highest

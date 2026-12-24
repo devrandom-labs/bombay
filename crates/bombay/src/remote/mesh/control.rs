@@ -60,9 +60,10 @@ pub struct TopicSubscriberEvictionReport {
     /// How many of those handles failed to undeclare from the transport. They
     /// deliver nothing more, but peers may still see their declaration.
     pub failed_local_teardowns: usize,
-    /// Remote runtime sessions this node had admitted under the revoked
-    /// authority. The node remembers its most recent admissions only, so this is
-    /// a lower bound.
+    /// Remote runtime sessions whose admission this eviction ended or whose live
+    /// delivery it cut. Sessions that an earlier eviction cut are not counted again.
+    /// The node knows only the sessions that asked it for admission, called it or were
+    /// discovered by it, so this is a lower bound.
     pub known_remote_sessions: usize,
     /// Whether the floors that apply to this topic still tell its subscribers apart.
     pub floor_state: RevocationFloorState,
@@ -208,6 +209,11 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     /// that blocks any inbound RPC, topic admission, or topic publication from
     /// `revoked` carrying `authority_revision < min_authority_revision` (`B11`).
     ///
+    /// Remote sessions that a topic admission below the floor let in stop receiving that
+    /// topic at once, as for [`Self::evict_topic_subscriber`]. A session that subscribed
+    /// without asking this node for admission keeps receiving. End it with that method
+    /// first, because this one also forgets the sessions that it would look up.
+    ///
     /// The node keeps a bounded number of floors. See
     /// [`RevocationFloorState::Saturated`] for what it refuses beyond that bound, and
     /// [`Self::replay_floor_state`] to watch for it.
@@ -235,9 +241,17 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     /// another principal's grant carries no revision of its own, so any non-zero
     /// floor refuses it.
     ///
-    /// RPC, publishers and every other topic keep working. A remote subscriber
-    /// that is already connected keeps its transport subscription: this node
-    /// denies its next admission, but does not cut its live delivery.
+    /// RPC, publishers and every other topic keep working. This node also stops sending
+    /// `topic` to every remote session it knows for `subscriber`, whether or not that
+    /// session closes its own subscription. Publications already being sent can still
+    /// arrive. Delivery resumes when this node admits the session on `topic` again at the
+    /// floor or above, which needs an open publisher with a verified
+    /// [`TopicSubscriberGate`](crate::ports::topic::TopicSubscriberGate).
+    ///
+    /// Two kinds of session are not cut: one that reaches this node through a router,
+    /// which only an eviction on that router can cut, and one that this node does not know
+    /// yet, such as a new session after the subscriber restarted. Evict again once it is
+    /// known.
     ///
     /// Each topic keeps its own bounded floors, so revocations on one topic never make
     /// another refuse anyone. Only topics beyond the first 256 revoked on share floors

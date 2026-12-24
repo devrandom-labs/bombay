@@ -27,7 +27,7 @@ const DEFAULT_TX_DATA_BATCHES: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 const DEFAULT_WAIT_BEFORE_DROP: Duration = Duration::from_millis(5);
 const HIGH_ASSURANCE_RECEIVE_BUFFER_BYTES: NonZeroU32 = NonZeroU32::new(2 << 20).unwrap();
 const HIGH_ASSURANCE_REASSEMBLY_BYTES: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
-const HIGH_ASSURANCE_TX_DATA_BATCHES: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+const HIGH_ASSURANCE_TX_DATA_BATCHES: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 // One batch held by the link writer and one for the query's final marker.
 const RESERVED_TX_BATCHES: usize = 2;
 const MIN_LINK_LEASE_MILLIS: u64 = 1_000;
@@ -246,7 +246,7 @@ pub struct Network {
     /// Maximum logical fragment bytes per receive reassembly buffer.
     pub reassembly_bytes: NonZeroUsize,
     /// Outbound data batches one link can queue, each up to [`Self::batch_bytes`].
-    /// Startup refuses more than 16, the SDK's maximum.
+    /// Startup refuses more than 64, the SDK's maximum.
     pub tx_data_batches: NonZeroUsize,
     /// How long a droppable message waits for a free outbound batch, in whole microseconds.
     /// The SDK adds at most 50 ms across the later fragments of one message. The sending

@@ -740,7 +740,8 @@ mod topic_subscriber_acl {
                     }
                 },
             );
-            assert_eq!(report, evicted(1, 0));
+            // The peer calls the host as this principal, so its live delivery is cut too.
+            assert_eq!(report, evicted(1, 1));
 
             publish(&peer_pub_a, "after-eviction").await;
             assert_revoked(&mut host_a).await;
@@ -748,8 +749,8 @@ mod topic_subscriber_acl {
             publish(&peer_pub_b, "b-continues").await;
             expect_delivery(&mut host_b, "b-continues").await;
             publish(&host_pub_a, "publisher-continues").await;
-            expect_delivery(&mut peer_a, "publisher-continues").await;
             assert_eq!(host_counter.bump().await.unwrap(), before + 9);
+            expect_no_delivery(&mut peer_a, "publisher-continues").await;
 
             // Reopening below the floor is refused, and rotated authority is accepted.
             let refused = subscribe(&host, &topic_a).await;
@@ -767,6 +768,205 @@ mod topic_subscriber_acl {
             for publisher in [host_pub_a, peer_pub_a, peer_pub_b] {
                 publisher.close().await.expect("publisher closes");
             }
+            peer.shutdown().await.expect("peer shuts down");
+            host.shutdown().await.expect("host shuts down");
+        })
+        .await
+        .expect("test completes within bound");
+    }
+
+    /// Assert that `text` does not arrive within a bounded wait.
+    async fn expect_no_delivery(
+        subscriber: &mut TopicSubscriber<String, SimulatedMeshIdentity>,
+        text: &str,
+    ) {
+        let arrived = timeout(
+            Duration::from_millis(500),
+            expect_delivery(subscriber, text),
+        )
+        .await;
+        assert!(arrived.is_err(), "{text:?} reached a cut subscriber");
+    }
+
+    /// The next text to arrive, so that an unexpected earlier one cannot be skipped.
+    async fn next_text(subscriber: &mut TopicSubscriber<String, SimulatedMeshIdentity>) -> String {
+        match subscriber.recv().await {
+            TopicRecv::Delivered(delivery) => delivery.payload().clone(),
+            other => panic!("expected a delivery, got {other:?}"),
+        }
+    }
+
+    /// One topic from its publisher on the host to its subscriber on the peer.
+    struct LiveTopic {
+        name: TopicName,
+        publisher: TopicPublisher<String, SimulatedMeshIdentity>,
+        subscriber: TopicSubscriber<String, SimulatedMeshIdentity>,
+    }
+
+    impl LiveTopic {
+        /// Open both ends and wait until the peer has received everything sent so far.
+        async fn open(host: &EvictionApp, peer: &EvictionApp, name: &str) -> Self {
+            let name = TopicName::try_from(name).expect("valid topic");
+            let gate = TopicPublisherConfig::standard()
+                .with_subscriber_gate(TopicSubscriberGate::verified_no_replay());
+            let publisher = open_publisher(host, &name, gate).await;
+            let mut subscriber = subscribe(peer, &name).await.expect("subscriber opens");
+            wait_until_connected(&publisher, &mut subscriber).await;
+            publish(&publisher, "granted").await;
+            expect_delivery(&mut subscriber, "granted").await;
+            Self {
+                name,
+                publisher,
+                subscriber,
+            }
+        }
+
+        async fn assert_delivers(&mut self, text: &str) {
+            publish(&self.publisher, text).await;
+            assert_eq!(next_text(&mut self.subscriber).await, text);
+        }
+
+        /// Publish here and then on `live`. Both cross one link in order, so once the
+        /// later text has arrived, this one was withheld and is not merely late.
+        async fn assert_withheld(&mut self, live: &mut Self) {
+            publish(&self.publisher, "withheld").await;
+            live.assert_delivers("still live").await;
+            let next = timeout(Duration::from_millis(500), self.subscriber.recv()).await;
+            assert!(next.is_err(), "{next:?}");
+        }
+
+        async fn admission(&self, peer: &EvictionApp) -> Result<(), AuthorizationDenial> {
+            let answer = peer
+                .request_topic_subscription_admission(
+                    &PUBLISHER_AID.parse().expect("valid publisher AID"),
+                    &self.name,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await;
+            match answer {
+                Ok(_admission) => Ok(()),
+                Err(RemoteCallError::Denied(denial)) => Err(denial),
+                Err(unsettled) => panic!("expected a settled admission, got {unsettled:?}"),
+            }
+        }
+    }
+
+    /// The peer never closes or rechecks a handle here: only the host acts on the eviction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b18_eviction_cuts_live_remote_delivery_of_one_topic_until_readmission() {
+        timeout(BOUND, async {
+            let [address] = reserve_localhost_addresses::<1>();
+            let address = format!("tls/{address}");
+            let peer_principal = principal(SUBSCRIBER_AID);
+            let peer_authority = SimulatedTopicAuthority::new();
+            let host = start_eviction_node(
+                PUBLISHER_AID,
+                &address,
+                &EndpointRole::Receiver,
+                &SimulatedTopicAuthority::new(),
+            )
+            .await;
+            let peer = start_eviction_node(
+                SUBSCRIBER_AID,
+                &address,
+                &EndpointRole::Caller,
+                &peer_authority,
+            )
+            .await;
+            let mut topic_a = LiveTopic::open(&host, &peer, "b18/live/a").await;
+            let mut topic_b = LiveTopic::open(&host, &peer, "b18/live/b").await;
+            let revoked = topic_a.name.clone();
+            let host_counter = peer
+                .remote::<EvictionCounter>(PUBLISHER_AID.parse().unwrap())
+                .with_timeout(Duration::from_secs(5));
+            let before = host_counter.bump().await.expect("peer calls host");
+
+            let control = host.mesh_control();
+            let evict = async |floor: u64| {
+                control
+                    .evict_topic_subscriber(
+                        revoked.clone(),
+                        peer_principal.clone(),
+                        AuthorityRevision::new(floor),
+                    )
+                    .await
+            };
+            // A zero floor revokes nothing, even for a caller that holds no admission.
+            assert_eq!(evict(0).await, evicted(0, 0));
+            topic_a.assert_delivers("not revoked").await;
+
+            peer_authority.set_grant_issuer(revoked.clone(), peer_principal.clone(), 1);
+            assert_eq!(topic_a.admission(&peer).await, Ok(()));
+            assert_eq!(evict(2).await, evicted(0, 1));
+            topic_a.assert_withheld(&mut topic_b).await;
+            assert_eq!(host_counter.bump().await.unwrap(), before + 1);
+
+            // A refused admission leaves the cut in place.
+            assert_eq!(
+                topic_a.admission(&peer).await,
+                Err(AuthorizationDenial::Forbidden)
+            );
+            topic_a.assert_withheld(&mut topic_b).await;
+
+            // The same handle resumes, and nothing withheld arrives late.
+            peer_authority.set_grant_issuer(revoked.clone(), peer_principal.clone(), 2);
+            assert_eq!(topic_a.admission(&peer).await, Ok(()));
+            topic_a.assert_delivers("restored").await;
+            // Repeating the eviction does not end the readmitted session.
+            assert_eq!(evict(2).await, evicted(0, 0));
+            topic_a.assert_delivers("still admitted").await;
+
+            peer.shutdown().await.expect("peer shuts down");
+            host.shutdown().await.expect("host shuts down");
+        })
+        .await
+        .expect("test completes within bound");
+    }
+
+    /// The node-wide eviction cuts the topic it had admitted the peer on, and only that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b11_principal_eviction_cuts_live_remote_delivery_of_admitted_topics() {
+        timeout(BOUND, async {
+            let [address] = reserve_localhost_addresses::<1>();
+            let address = format!("tls/{address}");
+            let peer_principal = principal(SUBSCRIBER_AID);
+            let peer_authority = SimulatedTopicAuthority::new();
+            let host = start_eviction_node(
+                PUBLISHER_AID,
+                &address,
+                &EndpointRole::Receiver,
+                &SimulatedTopicAuthority::new(),
+            )
+            .await;
+            let peer = start_eviction_node(
+                SUBSCRIBER_AID,
+                &address,
+                &EndpointRole::Caller,
+                &peer_authority,
+            )
+            .await;
+            let mut admitted = LiveTopic::open(&host, &peer, "b11/admitted").await;
+            let mut unadmitted = LiveTopic::open(&host, &peer, "b11/unadmitted").await;
+            peer_authority.set_grant_issuer(admitted.name.clone(), peer_principal.clone(), 1);
+            assert_eq!(admitted.admission(&peer).await, Ok(()));
+
+            let report = host
+                .mesh_control()
+                .evict_principal(peer_principal.clone(), AuthorityRevision::new(2))
+                .await;
+            assert_eq!(report.evicted_replay_sessions, 1);
+            admitted.assert_withheld(&mut unadmitted).await;
+            assert_eq!(
+                admitted.admission(&peer).await,
+                Err(AuthorizationDenial::Forbidden)
+            );
+            admitted.assert_withheld(&mut unadmitted).await;
+
+            peer_authority.set_grant_issuer(admitted.name.clone(), peer_principal, 2);
+            assert_eq!(admitted.admission(&peer).await, Ok(()));
+            admitted.assert_delivers("restored").await;
+
             peer.shutdown().await.expect("peer shuts down");
             host.shutdown().await.expect("host shuts down");
         })

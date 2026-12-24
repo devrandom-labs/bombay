@@ -43,6 +43,7 @@ use super::{
 use crate::application::{App, DispatchError, RemoteActor};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow};
 use crate::domain::wire::query::OperationMutability;
+use crate::domain::wire::topic::topic_key;
 use crate::ports::identity::{
     ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits,
     AdvertisementRouteInput, AdvertisementVersion, AuthorityRevision, AuthorityTime,
@@ -808,6 +809,54 @@ async fn a_subscription_evicted_during_its_admission_is_not_remembered() {
         Err(AuthorizationDenial::Forbidden)
     );
     assert_eq!(evict().await.known_remote_sessions, 0);
+    meshes.close().await;
+}
+
+/// The claims passed every check before the eviction, which knew no session to cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admission_overtaken_by_an_eviction_is_refused_and_cut() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let binding = meshes.binding(NODE, "subscribe");
+    let request = meshes.sealed(&binding).await;
+    let claims = meshes
+        .host
+        .verify_inbound_proofs(&binding, &request.protected, &request.proof)
+        .await
+        .unwrap();
+    let peer = binding.caller.runtime.as_str().parse().unwrap();
+    let refused_and_cut = |topic: &TopicName| {
+        let identity = meshes.host.identity_ref();
+        let key = topic_key(identity.deployment(), identity.tenant(), topic).unwrap();
+        let native = meshes.host.session_ref().native();
+        assert!(
+            !native
+                .clear_peer_key_expr_revocation(peer, key.as_str())
+                .unwrap()
+        );
+        assert_eq!(
+            meshes.host.remember_remote_topic_subscriber(topic, &claims),
+            Err(AuthorizationDenial::Forbidden)
+        );
+        assert!(
+            native
+                .clear_peer_key_expr_revocation(peer, key.as_str())
+                .unwrap()
+        );
+    };
+    let [one_topic, every_topic] =
+        ["events/one", "events/every"].map(|name| TopicName::try_from(name).unwrap());
+    let floor = AuthorityRevision::new(1);
+
+    let _report = meshes
+        .host
+        .evict_topic_subscriber(&one_topic, &binding.caller.principal, floor)
+        .await;
+    refused_and_cut(&one_topic);
+    let _report = meshes
+        .host
+        .evict_principal(&binding.caller.principal, floor)
+        .await;
+    refused_and_cut(&every_topic);
     meshes.close().await;
 }
 

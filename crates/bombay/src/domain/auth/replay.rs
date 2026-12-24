@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 
 use super::{
     AuthorityRevision, AuthorizationRefusal, CallerSession, PrincipalAid, RevocationFloors,
+    RuntimeSessionId,
 };
 
 /// Why a sequence cannot claim a fresh admission.
@@ -98,6 +99,14 @@ impl ReplayWindow {
             evicted_sessions: before.saturating_sub(self.sessions.len()),
             effective_floor,
         }
+    }
+
+    /// Runtime sessions this receiver has admitted requests from under `principal`.
+    pub fn runtimes_of(&self, principal: &PrincipalAid) -> impl Iterator<Item = &RuntimeSessionId> {
+        self.sessions
+            .keys()
+            .filter(move |session| &session.principal == principal)
+            .map(|session| &session.runtime)
     }
 
     /// Borrow the principal floors that outlive the purged sessions.
@@ -287,6 +296,10 @@ mod tests {
         window.reserve(&session_a, 0).expect("admitted");
         window.reserve(&session_b, 4).expect("admitted");
         window.reserve(&sibling_session, 1).expect("admitted");
+        assert_eq!(
+            window.runtimes_of(&revoked).collect::<Vec<_>>(),
+            [&session_a.runtime, &session_b.runtime]
+        );
 
         let evicted = window.evict_principal(&revoked, AuthorityRevision::new(5));
         assert_eq!(evicted, eviction(2, 5));

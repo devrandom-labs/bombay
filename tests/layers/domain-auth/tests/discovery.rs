@@ -1743,6 +1743,46 @@ fn route_cache_active_runtime_returns_some_only_for_active_slots() {
     assert_eq!(cache.active_runtime(&node_c), None);
 }
 
+/// An invalidated route's node can still be connected; a withdrawn one has said it left.
+#[test]
+fn route_cache_advertised_runtime_outlives_invalidation_but_not_withdrawal() {
+    let mut cache = RouteCache::new(
+        dep("dep-main"),
+        tenant("tenant-main"),
+        RouteCacheConfig::standard(),
+    );
+    for (node, runtime) in [(NODE_A, "rt-a1"), (NODE_B, "rt-b1")] {
+        assert_eq!(
+            apply_adv(&mut cache, v_adv(node, runtime, 0), 500, time(0, 1)),
+            RouteUpdateOutcome::Accepted
+        );
+    }
+    let advertised = |cache: &RouteCache, node: &str| {
+        cache
+            .advertised_runtime(&PrincipalAid::from(aid(node)))
+            .cloned()
+    };
+    cache.invalidate(&aid(NODE_A), &rt("rt-a1"));
+    assert_eq!(advertised(&cache, NODE_A), Some(rt("rt-a1")));
+    assert_eq!(advertised(&cache, NODE_B), Some(rt("rt-b1")));
+    assert_eq!(advertised(&cache, NODE_C), None);
+
+    let withdrawal = AdvertisementWithdrawal {
+        deployment: dep("dep-main"),
+        tenant: tenant("tenant-main"),
+        node: aid(NODE_B),
+        runtime: rt("rt-b1"),
+        version: AdvertisementVersion {
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 1,
+        },
+        expires_at: AuthorityTime(500),
+    };
+    let withdrawn = cache.apply_withdrawal(withdrawal, AuthorityTime(500), time(2, 3));
+    assert_eq!(withdrawn.outcome, WithdrawalOutcome::Withdrawn);
+    assert_eq!(advertised(&cache, NODE_B), None);
+}
+
 #[test]
 fn route_cache_resolve_detects_redirect_hop_limit_and_cycles() {
     let d_main = dep("dep-main");

@@ -1,19 +1,24 @@
 //! Revocation of topic authority: node-wide (`B11`) and per topic (`B18`).
 
 use core::num::NonZeroUsize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError};
 
 use tokio::task::JoinHandle;
+use zenoh::config::ZenohId;
 
+use super::super::key::QueryKey;
 use super::super::mesh::{
-    Mesh, MeshCloseError, MeshIdentity, TopicSubscriberEvictionReport, check_request_floors,
+    Mesh, MeshCloseError, MeshIdentity, TopicSubscriberEvictionReport,
+    check_request_authority_revision, check_request_floors,
 };
+use super::super::session::RemoteRuntimeId;
 use super::{TopicLifecycleRegistry, TopicRegistrationError, TopicRevocationTarget, reap_finished};
 use crate::domain::auth::{EvidenceClaims, RevocationFloors};
+use crate::domain::wire::topic as wire_topic;
 use crate::ports::identity::{
     AuthorityRevision, AuthorizationDenial, AuthorizationRefusal, CallerSession, PrincipalAid,
-    ProofEvidence, RevocationFloorState,
+    ProofEvidence, RevocationFloorState, RuntimeSessionId,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName};
 
@@ -121,6 +126,13 @@ struct RemoteSubscriberKey {
     session: CallerSession,
 }
 
+/// One remote runtime session on one topic, whichever principal it acts for.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct RemoteTopicSession {
+    topic: TopicName,
+    runtime: RuntimeSessionId,
+}
+
 struct RemoteSubscriberAdmission {
     claims: Arc<EvidenceClaims>,
     order: u64,
@@ -167,15 +179,31 @@ impl RemoteTopicSubscribers {
         );
     }
 
-    /// Forget the admissions on `topic` that `revoked` ends, and count them.
-    fn forget(&mut self, topic: &TopicName, revoked: &RevocationFloors<PrincipalAid>) -> usize {
-        let before = self.admitted.len();
-        self.admitted.retain(|key, admission| {
-            &key.topic != topic
-                || check_admission_floors(&admission.claims, revoked, PrincipalAid::clone).is_ok()
-        });
-        before.saturating_sub(self.admitted.len())
+    /// Forget the admissions that `revoked` ends on every topic that `covers` selects,
+    /// and return their sessions.
+    fn forget(
+        &mut self,
+        revoked: &RevocationFloors<PrincipalAid>,
+        covers: impl Fn(&TopicName) -> bool,
+    ) -> BTreeSet<RemoteTopicSession> {
+        self.admitted
+            .extract_if(.., |key, admission| {
+                covers(&key.topic)
+                    && check_admission_floors(&admission.claims, revoked, PrincipalAid::clone)
+                        .is_err()
+            })
+            .map(|(key, _)| RemoteTopicSession {
+                topic: key.topic,
+                runtime: key.session.runtime,
+            })
+            .collect()
     }
+}
+
+/// The transport peer and route key that one remote session receives a topic on.
+struct PeerTopicRoute {
+    peer: ZenohId,
+    key: QueryKey,
 }
 
 fn check_admission_floors<Key: Ord + Clone>(
@@ -256,7 +284,10 @@ impl<Id: MeshIdentity> Drop for RetireOnDrop<'_, Id> {
 
 impl<Id: MeshIdentity> Mesh<Id> {
     /// Immediately revoke and undeclare active topic handles owned by `revoked`
-    /// whose `authority_revision < min_authority_revision` (`B11`).
+    /// whose `authority_revision < min_authority_revision`, and cut the live delivery of
+    /// every remote session whose topic admission that floor ends (`B11`).
+    ///
+    /// Returns how many local handles were revoked.
     pub(crate) fn evict_topic_tasks_for_principal(
         &self,
         revoked: &PrincipalAid,
@@ -268,11 +299,16 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let TopicLifecycleRegistry::Open {
-            active, retiring, ..
+            active,
+            retiring,
+            remote_subscribers,
+            ..
         } = &mut *registry
         else {
             return 0;
         };
+        let ended = remote_subscribers.forget(&eviction, |_every_topic| true);
+        self.cut_live_delivery(remote_subscribers, &ended);
         reap_finished(retiring);
         let before = active.len();
         for (_, entry) in active.extract_if(.., |_, entry| {
@@ -285,8 +321,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         before.saturating_sub(active.len())
     }
 
-    /// Raise the floor of `subscriber` on `topic`, then revoke the local
-    /// subscribers it ends and wait until they are undeclared (`B18`).
+    /// Raise the floor of `subscriber` on `topic`, cut the live delivery of its remote
+    /// sessions, then revoke the local subscribers it ends and wait until they are
+    /// undeclared (`B18`).
     pub(crate) async fn evict_topic_subscriber(
         &self,
         topic: &TopicName,
@@ -299,6 +336,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             known_remote_sessions: 0,
             floor_state: RevocationFloorState::Exact,
         };
+        let known = self.known_sessions_of(topic, subscriber);
         let stopped = {
             let mut registry = self
                 .topics_ref()
@@ -318,7 +356,15 @@ impl<Id: MeshIdentity> Mesh<Id> {
             let floor = subscriber_floors.raise(topic, subscriber, min_authority_revision);
             report.floor_state = subscriber_floors.state(topic);
             let eviction = only_floor(subscriber, floor);
-            report.known_remote_sessions = remote_subscribers.forget(topic, &eviction);
+            let ended = remote_subscribers.forget(&eviction, |admitted| admitted == topic);
+            self.cut_live_delivery(remote_subscribers, &ended);
+            report.known_remote_sessions = ended.len();
+            // A zero floor revokes nothing, so it must not cut anyone either.
+            if !floor.is_zero() {
+                let unadmitted = known.difference(&ended);
+                let cut = self.cut_live_delivery(remote_subscribers, unadmitted);
+                report.known_remote_sessions = ended.len().saturating_add(cut);
+            }
             let tasks = active
                 .extract_if(.., |_, entry| {
                     matches!(entry.owner.target, TopicRevocationTarget::Subscriber(_))
@@ -343,6 +389,90 @@ impl<Id: MeshIdentity> Mesh<Id> {
         report.evicted_local_subscribers = stopped.tasks.len();
         report.failed_local_teardowns = stopped.join_all().await;
         report
+    }
+
+    /// Sessions of `subscriber` that may receive `topic` without ever having asked this
+    /// node for admission: its callers and its discovered node.
+    fn known_sessions_of(
+        &self,
+        topic: &TopicName,
+        subscriber: &PrincipalAid,
+    ) -> BTreeSet<RemoteTopicSession> {
+        let session = |runtime: &RuntimeSessionId| RemoteTopicSession {
+            topic: topic.clone(),
+            runtime: runtime.clone(),
+        };
+        let mut known: BTreeSet<RemoteTopicSession> = self
+            .replay_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .runtimes_of(subscriber)
+            .map(session)
+            .collect();
+        known.extend(
+            self.route_cache_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .advertised_runtime(subscriber)
+                .map(session),
+        );
+        known
+    }
+
+    /// Withhold each session's topic from the peer connected as that session, and count
+    /// the sessions that still received it. A session that `admitted` still holds on
+    /// that topic keeps it.
+    ///
+    /// Callers hold the registry lock that `admitted` comes from. Cuts and readmissions
+    /// therefore reach the transport in the order in which the registry decided them.
+    fn cut_live_delivery<'a>(
+        &self,
+        admitted: &RemoteTopicSubscribers,
+        sessions: impl IntoIterator<Item = &'a RemoteTopicSession>,
+    ) -> usize {
+        let admitted: BTreeSet<_> = admitted
+            .admitted
+            .keys()
+            .map(|key| (&key.topic, &key.session.runtime))
+            .collect();
+        let mut cut: usize = 0;
+        for session in sessions {
+            if admitted.contains(&(&session.topic, &session.runtime)) {
+                continue;
+            }
+            let Some(PeerTopicRoute { peer, key }) = self.peer_topic_route(session) else {
+                continue;
+            };
+            // Only a malformed key or a session without a native runtime is refused, and
+            // `QueryKey` and `TransportSession::open` rule both out.
+            if let Ok(true) = self
+                .session_ref()
+                .native()
+                .revoke_peer_key_expr(peer, key.as_str())
+            {
+                cut = cut.saturating_add(1);
+            }
+        }
+        cut
+    }
+
+    /// Where the transport delivers `session`'s topic, or `None` when no peer can be
+    /// receiving it: for this node's own session, for a claimed runtime that is not a
+    /// transport id, and for a topic without a route key, which nobody can publish on.
+    fn peer_topic_route(&self, session: &RemoteTopicSession) -> Option<PeerTopicRoute> {
+        let claimed = session.runtime.as_str();
+        let peer: ZenohId = claimed.parse().ok()?;
+        // The parser also accepts other spellings of an id, which would name this node or
+        // an admitted session without being recognised as either.
+        if RemoteRuntimeId::from_zid(peer).as_str() != claimed
+            || &session.runtime == self.runtime_ref()
+        {
+            return None;
+        }
+        let identity = self.identity_ref();
+        let key =
+            wire_topic::topic_key(identity.deployment(), identity.tenant(), &session.topic).ok()?;
+        Some(PeerTopicRoute { peer, key })
     }
 
     /// Whether the subscriber floors that apply to `topic` still tell subscribers apart.
@@ -394,9 +524,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
         }
     }
 
-    /// Remember the session of a request that passed every admission step. Its floors
-    /// are checked again under the same lock, so an eviction that ran in between
-    /// either refuses the session here or counts it.
+    /// Remember the session of a request that passed every admission step, and resume its
+    /// live delivery if an earlier eviction cut it. The topic and node-wide floors are
+    /// checked again under the same lock, so an eviction that ran in between either
+    /// refuses and cuts the session here, or finds and cuts it itself.
     pub(crate) fn remember_remote_topic_subscriber(
         &self,
         topic: &TopicName,
@@ -417,8 +548,30 @@ impl<Id: MeshIdentity> Mesh<Id> {
         else {
             return Err(AuthorizationDenial::Forbidden);
         };
-        subscriber_floors.check_remote(topic, claims)?;
+        let session = RemoteTopicSession {
+            topic: topic.clone(),
+            runtime: binding.caller.runtime.clone(),
+        };
+        let node_wide = {
+            let replay = self
+                .replay_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            check_request_authority_revision(&replay, binding, claims)
+        };
+        if node_wide.is_err() || subscriber_floors.check_remote(topic, claims).is_err() {
+            self.cut_live_delivery(remote_subscribers, [&session]);
+            return Err(AuthorizationDenial::Forbidden);
+        }
         remote_subscribers.remember(topic, &binding.caller, claims);
+        if let Some(PeerTopicRoute { peer, key }) = self.peer_topic_route(&session) {
+            // Refused only in the cases that `cut_live_delivery` rules out.
+            let _was_cut = self
+                .session_ref()
+                .native()
+                .clear_peer_key_expr_revocation(peer, key.as_str())
+                .is_ok_and(|was_cut| was_cut);
+        }
         Ok(())
     }
 }
@@ -434,7 +587,7 @@ mod tests {
     use crate::ports::identity::{AuthorityTime, ScopedActorId, VerificationEpoch};
     use crate::ports::topic::{TopicContract, TopicOperation};
 
-    fn admission(runtime: &str) -> (CallerSession, Arc<EvidenceClaims>) {
+    pub(super) fn admission(runtime: &str) -> (CallerSession, Arc<EvidenceClaims>) {
         let binding = subscribe_binding(runtime);
         let session = binding.caller.clone();
         let claims = EvidenceClaims {

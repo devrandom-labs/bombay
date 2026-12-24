@@ -823,7 +823,6 @@ async fn b12_binary_replies_up_to_the_input_limit_arrive_for_reads_and_commands(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "bombay-zenoh-link-tls 1.11.0 never flushes a TLS write, so a reply's tail can wait for the next keep-alive"]
 async fn b12_large_binary_replies_arrive_promptly() {
     let pair = HighAssurancePair::start().await;
     // The largest reply goes first: earlier transfers grow the socket buffers and hide the stall.

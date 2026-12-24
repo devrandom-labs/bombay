@@ -1109,11 +1109,11 @@ fn wire_profiles_couple_every_buffer_and_restore_each_other() {
             high.receive_buffer_bytes.get(),
             high.wait_before_drop,
         ),
-        (65_535, 16, 1 << 20, 2 << 20, Duration::from_millis(5))
+        (65_535, 32, 1 << 20, 2 << 20, Duration::from_millis(5))
     );
     let config = high.to_configuration().unwrap();
     let queue = config.transport().link().tx().queue();
-    assert_eq!(*queue.size().data(), 16);
+    assert_eq!(*queue.size().data(), 32);
     assert_eq!(*queue.congestion_control().drop().wait_before_drop(), 5_000);
 
     let standard = high.with_wire_profile(WireProfile::Standard);
@@ -1150,7 +1150,7 @@ fn deliverable_bytes_reserve_two_batches_and_stay_within_reassembly() {
     let standard = peer().with_wire_profile(WireProfile::Standard);
     assert_eq!(standard.max_deliverable_message_bytes(), 49_152);
     let high = peer().with_wire_profile(WireProfile::HighAssurance);
-    assert_eq!(high.max_deliverable_message_bytes(), 917_490);
+    assert_eq!(high.max_deliverable_message_bytes(), 1 << 20);
 }
 
 #[test]
@@ -1159,14 +1159,14 @@ fn outbound_queue_settings_refuse_values_the_sdk_would_not_check() {
         tx_data_batches: NonZeroUsize::new(count).unwrap(),
         ..peer()
     };
-    for accepted in [1, 16] {
+    for accepted in [1, 16, 17, 64] {
         let config = batches(accepted).to_configuration().unwrap();
         assert_eq!(
             *config.transport().link().tx().queue().size().data(),
             accepted
         );
     }
-    for refused in [17, usize::MAX] {
+    for refused in [65, usize::MAX] {
         assert!(matches!(
             batches(refused).to_configuration(),
             Err(TransportStartupError::Unsupported {

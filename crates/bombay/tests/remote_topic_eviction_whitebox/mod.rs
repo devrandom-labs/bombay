@@ -1,4 +1,5 @@
-//! Custody of subscriber teardowns while an eviction waits for them (`B18`).
+//! Custody of subscriber teardowns while an eviction waits for them, and which sessions
+//! a cut may reach (`B18`).
 
 #[path = "../network_support/mod.rs"]
 #[allow(
@@ -19,7 +20,8 @@ use super::super::{
     TopicIngressShared, TopicLifecycleRegistry, TopicRevocationTarget, TopicTaskOwner,
     build_topic_authority_request,
 };
-use super::Mesh;
+use super::tests::admission;
+use super::{Mesh, RemoteTopicSession, RemoteTopicSubscribers};
 use crate::observe::pair;
 use crate::ports::identity::{
     ActorName, AuthorityRevision, DeploymentId, DeploymentMode, ScopedActorId,
@@ -51,6 +53,40 @@ async fn open_mesh() -> Mesh<SimulatedMeshIdentity> {
     Mesh::open(identity, DeploymentMode::ExplicitTest)
         .await
         .expect("the mesh opens")
+}
+
+/// A caller chooses the runtime it claims, so no claim may cut this node's own delivery or
+/// that of a session that is still admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_reaches_only_canonical_foreign_sessions_without_an_admission() {
+    let mesh = open_mesh().await;
+    let [topic, other] =
+        ["events/orders", "events/other"].map(|name| TopicName::try_from(name).expect("valid"));
+    let session = |topic: &TopicName, runtime: &str| RemoteTopicSession {
+        topic: topic.clone(),
+        runtime: admission(runtime).0.runtime,
+    };
+    let own = mesh.runtime_ref().as_str().to_owned();
+    let mut admitted = RemoteTopicSubscribers::default();
+    let (caller, claims) = admission("abc1");
+    admitted.remember(&topic, &caller, &claims);
+
+    for spared in [own.as_str(), "abc1", "+abc1", "ABC2", "not-a-transport-id"] {
+        assert_eq!(
+            mesh.cut_live_delivery(&admitted, [&session(&topic, spared)]),
+            0,
+            "{spared}"
+        );
+    }
+    assert_eq!(
+        mesh.cut_live_delivery(&admitted, [&session(&topic, &format!("+{own}"))]),
+        0
+    );
+    // The admission covers its own topic only, and a session is counted once per topic.
+    let foreign = [session(&other, "abc1"), session(&topic, "abc2")];
+    assert_eq!(mesh.cut_live_delivery(&admitted, &foreign), 2);
+    assert_eq!(mesh.cut_live_delivery(&admitted, &foreign), 0);
+    mesh.close().await.expect("the mesh closes");
 }
 
 /// Neither teardown can finish before the eviction is dropped, so every report of a stop
