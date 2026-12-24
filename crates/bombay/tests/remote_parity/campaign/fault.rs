@@ -290,6 +290,24 @@ impl Fault {
         }
     }
 
+    /// Whether this fault kills the host process.
+    #[must_use]
+    pub(super) const fn crashes_host(self) -> bool {
+        match self {
+            Self::Restart(peer) => matches!(peer, Peer::Host),
+            Self::SimultaneousRestart(pair) => {
+                matches!(pair.left(), Peer::Host) || matches!(pair.right(), Peer::Host)
+            }
+            Self::Partition(_)
+            | Self::Cut(_)
+            | Self::Heal(_)
+            | Self::HealAll
+            | Self::DelayNext { .. }
+            | Self::DuplicateNext
+            | Self::LoseNextReceipt(_) => false,
+        }
+    }
+
     #[must_use]
     pub(super) const fn is_sim_only(self) -> bool {
         matches!(
@@ -710,6 +728,17 @@ impl LinkStateModel {
     }
 }
 
+/// Whether `faults` kill the host at least once while both `Caller <-> Host` links are open.
+fn crashes_connected_host(case: CampaignCase, faults: &[PlacedFault]) -> bool {
+    let mut model = LinkStateModel::connected(active_peers(case));
+    faults.iter().any(|placed| {
+        let connected = model.is_connected(Peer::Caller, Peer::Host)
+            && model.is_connected(Peer::Host, Peer::Caller);
+        model.apply(placed.fault);
+        connected && placed.fault.crashes_host()
+    })
+}
+
 struct PlanBuilder {
     case: CampaignCase,
     rng: TestRng,
@@ -802,6 +831,13 @@ impl PlanBuilder {
                 self.push_fault(at, Fault::Restart(peer));
             }
             FaultKind::SimultaneousRestart => {
+                // Every C-04 plan crashes the host once while the caller can still reach it, so
+                // every seed can shut it down with remote calls pending.
+                if self.case == CampaignCase::ShutdownDuringPendingRemoteAndDurable
+                    && !crashes_connected_host(self.case, &self.staged)
+                {
+                    self.ensure_connected_pair(caller_host, at);
+                }
                 self.push_fault(at, Fault::SimultaneousRestart(caller_host));
             }
             FaultKind::Delay => {
@@ -1144,6 +1180,21 @@ mod tests {
             }
         }
         serialized
+    }
+
+    #[test]
+    fn every_c04_plan_crashes_a_reachable_host() {
+        for offset in 0_u64..1_024 {
+            let seed = CampaignSeed {
+                value: 0x0486_ca11_5eed_0001_u64.wrapping_add(offset),
+                case: CampaignCase::ShutdownDuringPendingRemoteAndDurable,
+            };
+            let plan = plan_for(seed);
+            assert!(
+                crashes_connected_host(seed.case, plan.faults()),
+                "no graceful shutdown can run with calls pending for {seed:?}: {plan:?}"
+            );
+        }
     }
 
     #[test]

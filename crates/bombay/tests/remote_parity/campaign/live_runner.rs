@@ -5,6 +5,7 @@
 //! TCP link drop and reconnect), restarts SIGKILL and respawn the peer and re-render the
 //! router ACL for its fresh `ZenohId`, and no command is released before `RouterReady`.
 
+use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::network_support::certificates::directory as certs_directory;
@@ -14,26 +15,40 @@ use super::fault::{
     PlacedFault, RestrictedAcl, RouterPolicy, SkeletonStep, for_live,
 };
 use super::law::{
-    AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CampaignMethod, CampaignTranscript,
-    ExercisedFault, ExpectedEpochSpec, FaultEvidence, Refusal, TimelineEvent, TimelineEventKind,
+    AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CallerOutcome, CampaignMethod,
+    CampaignTranscript, ExercisedFault, ExpectedEpochSpec, FaultEvidence, PreSendRefusal, Refusal,
+    RouterRerender, TimelineEvent, TimelineEventKind,
 };
 use super::live_peer::{
     CallBudget, CampaignLine, CampaignPeerReady, CampaignRole, ENV_ADDR, ENV_CERTS, ENV_ROLE,
-    LINE_PREFIX, LiveCall, LiveCallerCommand, LiveHostCommand, LiveRouterCommand, RouterAwait,
-    host_routes,
+    HostLaunch, LINE_PREFIX, LiveCall, LiveCallerCommand, LiveHostCommand, LiveRouterCommand,
+    RouterAwait, SaturateMode, host_routes,
 };
 use super::sim_runner::step_delta;
 use super::{
     CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, LiveIdentity, LiveStep,
-    OsIsolation, PeerGeneration, RouteWarmth, Substrate,
+    OsIsolation, PeerGeneration, RouteWarmth, SchemaProbe, Substrate,
 };
 
 const CHILD_TEST_NAME: &str = "remote_adapter::parity::campaign::campaign_live_peer";
+const SCHEMA_V1: NonZeroU64 = NonZeroU64::MIN;
+/// Bounded repeats of one schema advertisement; see `PUSH_CONVERGENCE_BOUND` in `live_peer.rs`.
+const SCHEMA_PUSH_LIMIT: u8 = 3;
+const SCHEMA_V2: NonZeroU64 = match NonZeroU64::new(2) {
+    Some(version) => version,
+    None => panic!("schema version 2 is nonzero"),
+};
 
-/// Live cases this runner drives; the rest land with Steps 2b-5.
+/// Live cases this runner drives; the rest land with Steps 3-5.
 #[must_use]
 pub(super) const fn supports_case(case: CampaignCase) -> bool {
-    matches!(case, CampaignCase::InvalidIdentityAndAbsentActorFlood)
+    matches!(
+        case,
+        CampaignCase::RevocationDuringSaturatedWait
+            | CampaignCase::ShutdownDuringPendingRemoteAndDurable
+            | CampaignCase::RollingVersionSkew
+            | CampaignCase::InvalidIdentityAndAbsentActorFlood
+    )
 }
 
 /// Separate-OS-binary mTLS Zenoh implementation of [`CampaignRunner`].
@@ -48,7 +63,14 @@ impl CampaignLiveRunner {
             "live campaign runner does not drive {:?} yet",
             seed.case
         );
-        LiveCluster::boot(seed).run_c10(plan)
+        let cluster = LiveCluster::boot(seed);
+        match seed.case {
+            CampaignCase::RevocationDuringSaturatedWait => cluster.run_c03(plan),
+            CampaignCase::ShutdownDuringPendingRemoteAndDurable => cluster.run_c04(plan),
+            CampaignCase::RollingVersionSkew => cluster.run_c08(plan),
+            CampaignCase::InvalidIdentityAndAbsentActorFlood => cluster.run_c10(plan),
+            other => panic!("live campaign runner does not drive {other:?} yet"),
+        }
     }
 }
 
@@ -67,11 +89,12 @@ enum CutChange {
     HealAll,
 }
 
-/// Live C-10 mechanism of one planned fault.
+/// Live mechanism of one planned fault.
 #[derive(Clone, Copy, Debug)]
 enum LiveMechanism {
     RespawnRouter(CutChange),
     RestartPeer(Peer),
+    RestartPair(DistinctPair),
 }
 
 fn live_mechanism(fault: Fault) -> LiveMechanism {
@@ -81,11 +104,9 @@ fn live_mechanism(fault: Fault) -> LiveMechanism {
         Fault::Heal(pair) => LiveMechanism::RespawnRouter(CutChange::Heal(pair)),
         Fault::HealAll => LiveMechanism::RespawnRouter(CutChange::HealAll),
         Fault::Restart(peer) => LiveMechanism::RestartPeer(peer),
-        Fault::SimultaneousRestart(_)
-        | Fault::DelayNext { .. }
-        | Fault::DuplicateNext
-        | Fault::LoseNextReceipt(_) => {
-            panic!("{fault:?} has no live C-10 mechanism in Step 2a")
+        Fault::SimultaneousRestart(pair) => LiveMechanism::RestartPair(pair),
+        Fault::DelayNext { .. } | Fault::DuplicateNext | Fault::LoseNextReceipt(_) => {
+            panic!("{fault:?} has no live mechanism")
         }
     }
 }
@@ -125,12 +146,20 @@ struct LivePeer {
     ready: CampaignPeerReady,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostLifecycle {
+    Running,
+    ShutDown,
+}
+
 struct LiveCluster {
     seed: CampaignSeed,
     addr: String,
     router: LiveRouter,
     peers: BTreeMap<Peer, LivePeer>,
     cuts: BTreeSet<DirectedLink>,
+    host_lifecycle: HostLifecycle,
+    host_schema_version: NonZeroU64,
     generations: Vec<PeerGeneration>,
     identities: Vec<LiveIdentity>,
     schedule: Vec<LiveStep>,
@@ -152,6 +181,8 @@ impl LiveCluster {
             router,
             peers: BTreeMap::new(),
             cuts: BTreeSet::new(),
+            host_lifecycle: HostLifecycle::Running,
+            host_schema_version: SCHEMA_V1,
             generations: Vec::new(),
             identities: Vec::new(),
             schedule: Vec::new(),
@@ -168,7 +199,7 @@ impl LiveCluster {
             cluster.peers.insert(peer, started);
         }
         cluster.await_router_ready();
-        if let RouteWarmth::Cold(outcome) = cluster.warm_caller_route() {
+        if let RouteWarmth::Cold(outcome) = cluster.warm_caller_route(SCHEMA_V1) {
             let diagnostics = cluster
                 .peer_mut(Peer::Caller)
                 .child
@@ -198,7 +229,10 @@ impl LiveCluster {
     fn spawn_peer(&self, peer: Peer, generation: u8) -> LivePeer {
         let role = match peer {
             Peer::Caller => CampaignRole::Caller,
-            Peer::Host => CampaignRole::Host,
+            Peer::Host => CampaignRole::Host(HostLaunch {
+                generation,
+                initial_schema_version: self.host_schema_version,
+            }),
             Peer::Standby | Peer::Authority => {
                 panic!("{peer:?} lands with the placement campaign steps")
             }
@@ -273,10 +307,10 @@ impl LiveCluster {
         );
     }
 
-    /// Read the host's counter until the route answers or the caller's bound runs out.
-    fn warm_caller_route(&mut self) -> RouteWarmth {
+    /// Read the host's counter at `schema_version` until the route answers or the caller's bound runs out.
+    fn warm_caller_route(&mut self, schema_version: NonZeroU64) -> RouteWarmth {
         let caller = &mut self.peer_mut(Peer::Caller).child;
-        caller.send_command(&LiveCallerCommand::WarmRoute);
+        caller.send_command(&LiveCallerCommand::WarmRoute { schema_version });
         match next_line(caller) {
             CampaignLine::RouteWarm => RouteWarmth::Warm,
             CampaignLine::RouteCold(outcome) => RouteWarmth::Cold(outcome),
@@ -290,7 +324,8 @@ impl LiveCluster {
     }
 
     fn record_warm_route(&mut self) {
-        let warmth = self.warm_caller_route();
+        let schema_version = self.host_schema_version;
+        let warmth = self.warm_caller_route(schema_version);
         self.schedule.push(LiveStep::WarmRoute(warmth));
     }
 
@@ -318,7 +353,7 @@ impl LiveCluster {
     }
 
     /// SIGKILL the router and respawn it with the policy rendered from the current cut set.
-    fn respawn_router(&mut self) -> FaultEvidence {
+    fn respawn_router_rerender(&mut self) -> RouterRerender {
         let policy = self.current_policy();
         let spawned = self
             .router
@@ -328,9 +363,17 @@ impl LiveCluster {
         let _killed = self.router.child.kill_and_collect_diagnostics();
         self.router = Self::spawn_router(&self.addr, &policy, spawned);
         self.await_router_ready();
-        FaultEvidence::RouterRespawned {
+        RouterRerender {
             router_pid: self.router.pid,
             policy,
+        }
+    }
+
+    fn respawn_router(&mut self) -> FaultEvidence {
+        let rerender = self.respawn_router_rerender();
+        FaultEvidence::RouterRespawned {
+            router_pid: rerender.router_pid,
+            policy: rerender.policy,
         }
     }
 
@@ -344,25 +387,13 @@ impl LiveCluster {
         CallId(self.next_call)
     }
 
-    /// Drain every host apply and refusal written before the host answers `Report`.
-    fn sync_host(&mut self) {
-        let barrier = Barrier(self.barrier);
-        let host = self.peer_mut(Peer::Host);
-        let session = u64::from(host.generation);
-        host.child.send_command(&LiveHostCommand::Report);
-        let mut applied = Vec::new();
-        let mut refused = Vec::new();
-        loop {
-            match next_line(&mut host.child) {
-                CampaignLine::Applied(apply) => applied.push(apply),
-                CampaignLine::Refused(refusal) => refused.push(refusal),
-                CampaignLine::Synced => break,
-                other => {
-                    let diagnostics = host.child.kill_and_collect_diagnostics();
-                    panic!("unexpected host line while syncing: {other:?}\n{diagnostics}");
-                }
-            }
-        }
+    fn record_host_lines(
+        &mut self,
+        barrier: Barrier,
+        session: u64,
+        applied: Vec<super::live_peer::HostApply>,
+        refused: Vec<super::live_peer::HostObservedRefusal>,
+    ) {
         self.timeline
             .extend(applied.into_iter().map(|apply| TimelineEvent {
                 barrier,
@@ -382,7 +413,88 @@ impl LiveCluster {
             }));
     }
 
-    fn call(&mut self, origin: AttemptOrigin, delta: u64, budget: CallBudget) -> Attempt {
+    /// Send a host command that answers `CampaignLine::Synced`.
+    fn send_host_synced(&mut self, command: LiveHostCommand) {
+        let host = &mut self.peer_mut(Peer::Host).child;
+        host.send_command(&command);
+        let line = next_line(host);
+        assert_eq!(
+            line,
+            CampaignLine::Synced,
+            "host must answer {command:?} with Synced, got {line:?}"
+        );
+    }
+
+    /// Open the saturated host counter and record how many held calls applied only then.
+    fn release_host_gate(&mut self) {
+        let host = &mut self.peer_mut(Peer::Host).child;
+        host.send_command(&LiveHostCommand::ReleaseGate);
+        let CampaignLine::GateReleased { held_applies } = next_line(host) else {
+            let diagnostics = host.kill_and_collect_diagnostics();
+            panic!("host must answer ReleaseGate with GateReleased\n{diagnostics}");
+        };
+        self.schedule.push(LiveStep::GateReleased { held_applies });
+    }
+
+    /// Drain every host apply and refusal written before the host answers `Report`.
+    fn sync_host(&mut self) {
+        if self.host_lifecycle == HostLifecycle::ShutDown {
+            return;
+        }
+        let barrier = Barrier(self.barrier);
+        let host = self.peer_mut(Peer::Host);
+        let session = u64::from(host.generation);
+        host.child.send_command(&LiveHostCommand::Report);
+        let mut applied = Vec::new();
+        let mut refused = Vec::new();
+        loop {
+            match next_line(&mut host.child) {
+                CampaignLine::Applied(apply) => applied.push(apply),
+                CampaignLine::Refused(refusal) => refused.push(refusal),
+                CampaignLine::Synced => break,
+                other => {
+                    let diagnostics = host.child.kill_and_collect_diagnostics();
+                    panic!("unexpected host line while syncing: {other:?}\n{diagnostics}");
+                }
+            }
+        }
+        self.record_host_lines(barrier, session, applied, refused);
+    }
+
+    /// Saturate the reachable host with calls it can never read, then stop it gracefully and
+    /// record its final applies, refusals and [`LiveStep::HostShutdown`].
+    fn shut_down_saturated_host(&mut self, base_step: u8) {
+        self.record_warm_route();
+        self.saturate_burst(SaturateMode::StopAfterFirst, base_step);
+        let barrier = Barrier(self.barrier);
+        let host = self.peer_mut(Peer::Host);
+        let session = u64::from(host.generation);
+        host.child.send_command(&LiveHostCommand::Shutdown);
+        let mut applied = Vec::new();
+        let mut refused = Vec::new();
+        let shutdown = loop {
+            match next_line(&mut host.child) {
+                CampaignLine::Applied(apply) => applied.push(apply),
+                CampaignLine::Refused(refusal) => refused.push(refusal),
+                CampaignLine::ShutdownComplete(shutdown) => break shutdown,
+                other => {
+                    let diagnostics = host.child.kill_and_collect_diagnostics();
+                    panic!("unexpected host line during shutdown: {other:?}\n{diagnostics}");
+                }
+            }
+        };
+        self.record_host_lines(barrier, session, applied, refused);
+        self.schedule.push(LiveStep::HostShutdown(shutdown));
+        self.host_lifecycle = HostLifecycle::ShutDown;
+    }
+
+    fn call_with_schema(
+        &mut self,
+        origin: AttemptOrigin,
+        delta: u64,
+        schema_version: NonZeroU64,
+        budget: CallBudget,
+    ) -> Attempt {
         let call = self.alloc_call();
         let method = CampaignMethod::Increment(delta);
         let live = LiveCall {
@@ -390,6 +502,7 @@ impl LiveCluster {
             method,
             origin,
             budget,
+            schema_version,
         };
         self.schedule.push(LiveStep::Call(call));
         let caller = &mut self.peer_mut(Peer::Caller).child;
@@ -410,9 +523,69 @@ impl LiveCluster {
         }
     }
 
+    fn call(&mut self, origin: AttemptOrigin, delta: u64, budget: CallBudget) -> Attempt {
+        let schema_version = self.host_schema_version;
+        self.call_with_schema(origin, delta, schema_version, budget)
+    }
+
     fn record_call(&mut self, origin: AttemptOrigin, delta: u64) {
         let attempt = self.call(origin, delta, CallBudget::Campaign);
         self.attempts.push(attempt);
+    }
+
+    fn record_call_with_schema(
+        &mut self,
+        origin: AttemptOrigin,
+        delta: u64,
+        schema_version: NonZeroU64,
+    ) -> Attempt {
+        let attempt = self.call_with_schema(origin, delta, schema_version, CallBudget::Campaign);
+        self.attempts.push(attempt);
+        attempt
+    }
+
+    /// Prefill the host gate and send 4 concurrent increments to saturate the 2-slot mailbox
+    /// (1 active + 2 queued + 1 `HostRefusal::Saturated` overflow).
+    fn saturate_burst(&mut self, mode: SaturateMode, base_step: u8) {
+        self.next_barrier();
+        self.send_host_synced(LiveHostCommand::SaturateMailbox(mode));
+        let schema_version = self.host_schema_version;
+        let mut calls = Vec::with_capacity(4);
+        for offset in 0_u8..4 {
+            let call = self.alloc_call();
+            let delta = step_delta(self.seed, base_step.wrapping_add(offset));
+            self.schedule.push(LiveStep::Call(call));
+            calls.push(LiveCall {
+                call,
+                method: CampaignMethod::Increment(delta),
+                origin: AttemptOrigin::Authorized,
+                budget: CallBudget::Campaign,
+                schema_version,
+            });
+        }
+        let caller = &mut self.peer_mut(Peer::Caller).child;
+        caller.send_command(&LiveCallerCommand::CallBatch(calls.clone()));
+        let CampaignLine::BatchSettled(settlements) = next_line(caller) else {
+            let diagnostics = caller.kill_and_collect_diagnostics();
+            panic!("caller must answer CallBatch with BatchSettled\n{diagnostics}");
+        };
+        assert_eq!(
+            settlements.len(),
+            calls.len(),
+            "batch settled wrong number of calls"
+        );
+        self.sync_host();
+        for (live, settled) in calls.into_iter().zip(settlements) {
+            assert_eq!(settled.call, live.call, "batch settled a different call");
+            self.attempts.push(Attempt {
+                call: live.call,
+                target: Peer::Host,
+                expected_epoch: ExpectedEpochSpec::Any,
+                method: live.method,
+                origin: live.origin,
+                outcome: settled.outcome,
+            });
+        }
     }
 
     /// An absent protocol is refused pre-send only from a cached host advertisement. Every
@@ -467,12 +640,65 @@ impl LiveCluster {
         let started = self.spawn_peer(peer, next_generation);
         let generation = self.record_generation(peer, &started);
         self.peers.insert(peer, started);
-        if self.cuts.is_empty() {
-            self.await_router_ready();
-        } else {
-            let _rerendered = self.respawn_router();
+        if peer == Peer::Host {
+            self.host_lifecycle = HostLifecycle::Running;
         }
-        FaultEvidence::PeerRestarted(generation)
+        let router_rerender = if self.cuts.is_empty() {
+            self.await_router_ready();
+            None
+        } else {
+            Some(self.respawn_router_rerender())
+        };
+        FaultEvidence::PeerRestarted {
+            generation,
+            router_rerender,
+        }
+    }
+
+    fn restart_pair(&mut self, pair: DistinctPair) -> FaultEvidence {
+        self.sync_host();
+        let first_peer = pair.left();
+        let second_peer = pair.right();
+        let first_next = self
+            .peer(first_peer)
+            .generation
+            .checked_add(1)
+            .expect("peer generations stay below u8::MAX");
+        let second_next = self
+            .peer(second_peer)
+            .generation
+            .checked_add(1)
+            .expect("peer generations stay below u8::MAX");
+        // Drop both old processes before spawning either replacement so the outage overlaps.
+        let first_old = self
+            .peers
+            .remove(&first_peer)
+            .unwrap_or_else(|| panic!("live peer {first_peer:?} is running"));
+        let second_old = self
+            .peers
+            .remove(&second_peer)
+            .unwrap_or_else(|| panic!("live peer {second_peer:?} is running"));
+        drop(first_old);
+        drop(second_old);
+        let first_started = self.spawn_peer(first_peer, first_next);
+        let second_started = self.spawn_peer(second_peer, second_next);
+        let first_gen = self.record_generation(first_peer, &first_started);
+        let second_gen = self.record_generation(second_peer, &second_started);
+        self.peers.insert(first_peer, first_started);
+        self.peers.insert(second_peer, second_started);
+        if first_peer == Peer::Host || second_peer == Peer::Host {
+            self.host_lifecycle = HostLifecycle::Running;
+        }
+        let router_rerender = if self.cuts.is_empty() {
+            self.await_router_ready();
+            None
+        } else {
+            Some(self.respawn_router_rerender())
+        };
+        FaultEvidence::PairRestarted {
+            generations: [first_gen, second_gen],
+            router_rerender,
+        }
     }
 
     fn execute_fault(&mut self, placed: PlacedFault) {
@@ -483,12 +709,220 @@ impl LiveCluster {
                 self.respawn_router()
             }
             LiveMechanism::RestartPeer(peer) => self.restart_peer(peer),
+            LiveMechanism::RestartPair(pair) => self.restart_pair(pair),
         };
         self.schedule.push(LiveStep::Fault(placed));
         self.exercised_plan.push(ExercisedFault {
             planned: placed,
             evidence,
         });
+    }
+
+    fn finish_transcript(
+        self,
+        sim_only_skipped: Vec<PlacedFault>,
+        recovery_probe: Attempt,
+    ) -> CampaignRunOutcome {
+        CampaignRunOutcome {
+            transcript: CampaignTranscript {
+                seed: self.seed,
+                substrate: Substrate::SeparateOsBinaries(OsIsolation {
+                    orchestrator_pid: std::process::id(),
+                    generations: self.generations,
+                    identities: self.identities,
+                    schedule: self.schedule,
+                }),
+                attempts: self.attempts,
+                timeline: self.timeline,
+                refusals: self.refusals,
+                durable_after_recovery: Vec::new(),
+                wakes: Vec::new(),
+                exercised_plan: self.exercised_plan,
+                sim_only_skipped,
+                recovery_probe,
+            },
+            scenario_check: Ok(()),
+        }
+    }
+
+    fn record_schema_probe(&mut self, delta: u64, requested: NonZeroU64, advertised: NonZeroU64) {
+        let attempt = self.record_call_with_schema(AttemptOrigin::Authorized, delta, requested);
+        self.schedule.push(LiveStep::SchemaProbe(SchemaProbe {
+            call: attempt.call,
+            requested,
+            advertised,
+        }));
+    }
+
+    /// Advertise [`SCHEMA_V2`] over open links until the caller's route answers at it.
+    ///
+    /// A discovery push is `CongestionControl::Drop` and can outrun the caller's subscription on
+    /// a respawned router, so it is repeated a bounded number of times. A route that still
+    /// refuses is recorded cold.
+    fn converge_on_schema_v2(&mut self) {
+        self.host_schema_version = SCHEMA_V2;
+        let mut pushes = 0_u8;
+        let warmth = loop {
+            self.send_host_synced(LiveHostCommand::SetSchemaVersion(SCHEMA_V2));
+            pushes = pushes.checked_add(1).expect("push count fits in u8");
+            let warmth = self.warm_caller_route(SCHEMA_V2);
+            let stale =
+                RouteWarmth::Cold(CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible));
+            if warmth != stale || pushes == SCHEMA_PUSH_LIMIT {
+                break warmth;
+            }
+        };
+        if pushes > 1 {
+            eprintln!(
+                "campaign live c08 seed {:#x} needed {pushes} discovery pushes: {warmth:?}",
+                self.seed.value
+            );
+        }
+        self.schedule.push(LiveStep::WarmRoute(warmth));
+    }
+
+    fn run_c03(mut self, plan: &FaultPlan) -> CampaignRunOutcome {
+        let live = for_live(plan);
+        let mut pending = live.faults.iter().copied().peekable();
+
+        self.saturate_burst(SaturateMode::StayRunning, 1);
+        self.send_host_synced(LiveHostCommand::Revoke);
+        self.next_barrier();
+        let revoked = self.call(
+            AttemptOrigin::Authorized,
+            step_delta(self.seed, 5),
+            CallBudget::Campaign,
+        );
+        self.schedule
+            .push(LiveStep::RevokedUnderSaturation(revoked.call));
+        self.attempts.push(revoked);
+
+        if let Some(placed) = pending.next_if(|placed| {
+            placed.at == SkeletonStep(0)
+                && matches!(placed.fault, Fault::Partition(_) | Fault::Cut(_))
+        }) {
+            self.execute_fault(placed);
+        }
+
+        self.release_host_gate();
+        self.send_host_synced(LiveHostCommand::RestoreGrant);
+        self.sync_host();
+
+        let mid_revoke_step = u8::try_from(1 + (self.seed.value % 5)).expect("1..=5 fits in u8");
+        for step in 0..HEAL_ALL_STEP.0 {
+            while let Some(placed) = pending.next_if(|placed| placed.at == SkeletonStep(step)) {
+                self.execute_fault(placed);
+            }
+            self.record_call(
+                AttemptOrigin::Authorized,
+                step_delta(self.seed, step.wrapping_add(3)),
+            );
+            if step == mid_revoke_step && self.host_rediscoverable() {
+                self.send_host_synced(LiveHostCommand::Revoke);
+                self.record_call(AttemptOrigin::Authorized, 1);
+                self.send_host_synced(LiveHostCommand::RestoreGrant);
+            }
+        }
+        for placed in pending {
+            self.execute_fault(placed);
+        }
+
+        self.record_warm_route();
+        self.next_barrier();
+        let probe_delta = 1 + (self.seed.value % 7);
+        let recovery_probe =
+            self.call(AttemptOrigin::Authorized, probe_delta, CallBudget::Recovery);
+
+        self.finish_transcript(live.sim_only, recovery_probe)
+    }
+
+    fn run_c04(mut self, plan: &FaultPlan) -> CampaignRunOutcome {
+        let live = for_live(plan);
+        let mut pending = live.faults.iter().copied().peekable();
+        let mut shutdown = SaturatedShutdown::Pending;
+
+        self.saturate_burst(SaturateMode::StayRunning, 1);
+        self.release_host_gate();
+        self.sync_host();
+
+        for step in 0..HEAL_ALL_STEP.0 {
+            while let Some(placed) = pending.next_if(|placed| placed.at == SkeletonStep(step)) {
+                if shutdown == SaturatedShutdown::Pending
+                    && placed.fault.crashes_host()
+                    && self.host_rediscoverable()
+                {
+                    self.shut_down_saturated_host(step.wrapping_add(5));
+                    shutdown = SaturatedShutdown::Done;
+                }
+                self.execute_fault(placed);
+            }
+            self.record_call(
+                AttemptOrigin::Authorized,
+                step_delta(self.seed, step.wrapping_add(2)),
+            );
+        }
+        for placed in pending {
+            self.execute_fault(placed);
+        }
+
+        self.record_warm_route();
+        self.next_barrier();
+        let probe_delta = 1 + (self.seed.value % 7);
+        let recovery_probe =
+            self.call(AttemptOrigin::Authorized, probe_delta, CallBudget::Recovery);
+
+        self.finish_transcript(live.sim_only, recovery_probe)
+    }
+
+    fn run_c08(mut self, plan: &FaultPlan) -> CampaignRunOutcome {
+        let live = for_live(plan);
+        let mut pending = live.faults.iter().copied().peekable();
+        let roll_schema_step = u8::try_from(1 + (self.seed.value % 4)).expect("1..=4 fits in u8");
+
+        // Pre-roll probes execute while connected after boot so every seed verifies
+        // requested > advertised (v2 against v1) before any step-0 cut.
+        self.next_barrier();
+        self.record_schema_probe(1, SCHEMA_V2, SCHEMA_V1);
+        self.record_schema_probe(1, SCHEMA_V1, SCHEMA_V1);
+
+        for step in 0..HEAL_ALL_STEP.0 {
+            if step == roll_schema_step {
+                self.host_schema_version = SCHEMA_V2;
+                self.send_host_synced(LiveHostCommand::SetSchemaVersion(SCHEMA_V2));
+            }
+            while let Some(placed) = pending.next_if(|placed| placed.at == SkeletonStep(step)) {
+                self.execute_fault(placed);
+            }
+            let delta = step_delta(self.seed, step.wrapping_add(2));
+            let rediscoverable = self.host_rediscoverable();
+            if step == roll_schema_step && rediscoverable {
+                self.converge_on_schema_v2();
+                self.record_schema_probe(delta, SCHEMA_V1, SCHEMA_V2);
+                self.record_schema_probe(delta, SCHEMA_V2, SCHEMA_V2);
+            } else {
+                let current = self.host_schema_version;
+                let _probe =
+                    self.record_call_with_schema(AttemptOrigin::Authorized, delta, current);
+            }
+        }
+        for placed in pending {
+            self.execute_fault(placed);
+        }
+
+        self.converge_on_schema_v2();
+        self.next_barrier();
+        self.record_schema_probe(1, SCHEMA_V1, SCHEMA_V2);
+        self.record_schema_probe(1, SCHEMA_V2, SCHEMA_V2);
+        self.next_barrier();
+        let probe_delta = 1 + (self.seed.value % 7);
+        let recovery_probe = self.call_with_schema(
+            AttemptOrigin::Authorized,
+            probe_delta,
+            SCHEMA_V2,
+            CallBudget::Recovery,
+        );
+
+        self.finish_transcript(live.sim_only, recovery_probe)
     }
 
     fn run_c10(mut self, plan: &FaultPlan) -> CampaignRunOutcome {
@@ -514,28 +948,15 @@ impl LiveCluster {
         let recovery_probe =
             self.call(AttemptOrigin::Authorized, probe_delta, CallBudget::Recovery);
 
-        let transcript = CampaignTranscript {
-            seed: self.seed,
-            substrate: Substrate::SeparateOsBinaries(OsIsolation {
-                orchestrator_pid: std::process::id(),
-                generations: self.generations,
-                identities: self.identities,
-                schedule: self.schedule,
-            }),
-            attempts: self.attempts,
-            timeline: self.timeline,
-            refusals: self.refusals,
-            durable_after_recovery: Vec::new(),
-            wakes: Vec::new(),
-            exercised_plan: self.exercised_plan,
-            sim_only_skipped: live.sim_only,
-            recovery_probe,
-        };
-        CampaignRunOutcome {
-            transcript,
-            scenario_check: Ok(()),
-        }
+        self.finish_transcript(live.sim_only, recovery_probe)
     }
+}
+
+/// Whether C-04 has stopped its saturated host yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaturatedShutdown {
+    Pending,
+    Done,
 }
 
 fn directed_links(pair: DistinctPair) -> [DirectedLink; 2] {

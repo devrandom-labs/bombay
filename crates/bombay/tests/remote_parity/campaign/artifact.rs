@@ -12,7 +12,7 @@ use super::fault::FaultPlan;
 use super::law::{CampaignTranscript, ExpectedSubstrate, LawViolation};
 use super::{CampaignSeed, LiveSeeds};
 
-pub(super) const REPLAY_VERSION: u16 = 1;
+pub(super) const REPLAY_VERSION: u16 = 2;
 pub(super) const DEFAULT_CAMPAIGN_SEED: u64 = 0x0486_ca11_5eed_0001;
 pub(super) const SIM_SEEDS_PER_CASE: u32 = 128;
 pub(super) const LIVE_SEEDS_PR: u32 = 1;
@@ -154,16 +154,22 @@ pub(super) fn encode_replay(replay: &CampaignReplay) -> Result<Vec<u8>, Artifact
     Ok(serde_json::to_vec_pretty(replay)?)
 }
 
-/// Decode and version-check a [`CampaignReplay`] from JSON bytes.
+/// The only field every replay version shares.
+#[derive(Deserialize)]
+struct ReplayHeader {
+    version: u16,
+}
+
+/// Version-check, then decode a [`CampaignReplay`] from JSON bytes.
 pub(super) fn decode_replay(bytes: &[u8]) -> Result<CampaignReplay, ArtifactError> {
-    let replay: CampaignReplay = serde_json::from_slice(bytes)?;
-    if replay.version != REPLAY_VERSION {
+    let ReplayHeader { version } = serde_json::from_slice(bytes)?;
+    if version != REPLAY_VERSION {
         return Err(ArtifactError::Version {
-            found: replay.version,
+            found: version,
             expected: REPLAY_VERSION,
         });
     }
-    Ok(replay)
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 /// Persist `replay` under `dir` as `<case-slug>-<seed-hex>.json`.
@@ -268,6 +274,17 @@ mod tests {
     }
 
     #[test]
+    fn decode_replay_names_the_version_of_an_older_shape() {
+        assert!(matches!(
+            decode_replay(br#"{"version":1,"seed":"an older shape"}"#),
+            Err(ArtifactError::Version {
+                found: 1,
+                expected: REPLAY_VERSION
+            })
+        ));
+    }
+
+    #[test]
     fn read_replay_rejects_unsupported_artifact_version() {
         let seed = CampaignSeed {
             value: 7,
@@ -313,8 +330,8 @@ mod tests {
         assert!(matches!(
             err,
             ArtifactError::Version {
-                found: 2,
-                expected: 1
+                found: 3,
+                expected: 2
             }
         ));
     }
