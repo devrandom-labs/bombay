@@ -4,14 +4,16 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::ffi::OsString;
-#[cfg(target_os = "linux")]
-use std::fs;
 use std::fs::File;
 use std::io;
 #[cfg(target_os = "linux")]
-use std::os::fd::FromRawFd;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 
@@ -364,38 +366,61 @@ fn a_pipe_at_a_target_is_never_mistaken_for_a_later_one() {
 }
 
 /// Kernels without `close_range(CLOSE_RANGE_CLOEXEC)` take this path in the forked child.
+///
+/// The scrub runs in a forked child here too: in this process, another test's thread
+/// could close a listed descriptor before the scrub marks it.
 #[cfg(target_os = "linux")]
 #[test]
 fn descriptor_listing_marks_every_open_descriptor_close_on_exec() {
-    let source = File::open("/proc/self/stat").expect("open");
     // More entries than one 4096-byte listing buffer holds.
-    let inheritable: Vec<OwnedFd> = (0..300)
-        .map(|_| {
-            // SAFETY: `source` is open and each duplicate gets one owner.
-            unsafe { OwnedFd::from_raw_fd(libc::fcntl(source.as_raw_fd(), libc::F_DUPFD, 64)) }
-        })
-        .collect();
-    // SAFETY: `fcntl` accepts any descriptor number.
-    let flags = |fd: &OwnedFd| unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-    assert!(inheritable.iter().all(|fd| flags(fd) == 0));
-    let first = inheritable[1].as_raw_fd();
+    const INHERITABLE: usize = 300;
 
-    scrub_listed_descriptors_from(first).expect("scrub");
-    let open_listings = fs::read_dir("/proc/self/fd")
-        .expect("list descriptors")
-        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-        .filter(|target| target.starts_with("/proc") && target.ends_with("fd"))
-        .count();
-    assert_eq!(open_listings, 1, "only this listing itself is open");
+    let source = File::open("/dev/null").expect("open");
+    let (mut report, reporter) = io::pipe().expect("pipe");
+    let scrub_and_report = move || {
+        let duplicate = |lowest: libc::c_int| {
+            // SAFETY: `fcntl` accepts any descriptor number, and `F_DUPFD` reads one `int`.
+            match unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD, lowest) } {
+                -1 => Err(io::Error::last_os_error()),
+                number => Ok(number),
+            }
+        };
+        let flags = |number| {
+            // SAFETY: `fcntl` accepts any descriptor number, and `F_GETFD` reads no argument.
+            u8::try_from(unsafe { libc::fcntl(number, libc::F_GETFD) }).unwrap_or(u8::MAX)
+        };
+        let mut inheritable = [0; INHERITABLE];
+        for number in &mut inheritable {
+            *number = duplicate(64)?;
+        }
+        let lowest_free = duplicate(0)?;
+        // SAFETY: nothing owns this duplicate.
+        unsafe { libc::close(lowest_free) };
 
-    assert_eq!(
-        flags(&inheritable[0]),
-        0,
-        "a descriptor below the range stays"
-    );
+        scrub_listed_descriptors_from(inheritable[1])?;
+
+        let scrubbed = inheritable.map(flags);
+        // A listing descriptor left open would occupy the lowest free number.
+        let listing_left_open = duplicate(0)? != lowest_free;
+        (&reporter).write_all(&[u8::from(listing_left_open)])?;
+        (&reporter).write_all(&scrubbed)
+    };
+    let mut child = Command::new("/bin/sh");
+    child.args(["-c", ":"]);
+    // SAFETY: the closure neither allocates, locks nor panics.
+    unsafe { child.pre_exec(scrub_and_report) };
+    // A child killed before `exec` reports no spawn error and may leave the pipe empty.
+    let status = child.status().expect("scrub in the forked child");
+    assert!(status.success(), "the forked child failed: {status}");
+
+    let mut received = [0; INHERITABLE + 1];
+    report.read_exact(&mut received).expect("report");
+    let [listing_left_open, below, from_first @ ..] = received;
+    assert_eq!(listing_left_open, 0, "the listing descriptor is closed");
+    assert_eq!(below, 0, "a descriptor below the range stays");
     assert!(
-        inheritable[1..]
+        from_first
             .iter()
-            .all(|fd| flags(fd) == libc::FD_CLOEXEC)
+            .all(|flags| libc::c_int::from(*flags) == libc::FD_CLOEXEC)
     );
 }
