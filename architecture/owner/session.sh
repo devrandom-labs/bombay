@@ -275,11 +275,16 @@ take_session() {
   done
 }
 
+known_runner() {
+  case "$owner_cli" in bash|on-change|auto|agy|claude) return 0 ;; *) return 1 ;; esac
+}
+
 valid_runner() {
-  case "$owner_cli" in
-    bash|on-change|auto|agy|claude) return 0 ;;
-    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude' ;;
-  esac
+  known_runner || fail_start 2 'owner: HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude'
+}
+
+valid_limits() { # check minutes, log limit
+  [[ $1 =~ ^[0-9]+([.][0-9]+)?$ && $1 =~ [1-9] && $2 =~ ^[1-9][0-9]*$ ]]
 }
 
 agy_files_available() {
@@ -485,6 +490,21 @@ within_window() { # seconds
   env LC_ALL=C awk -v seconds="$1" -v left="$left" 'BEGIN { print (left < seconds + 0 ? left : seconds) }'
 }
 
+# Ends a window that is over, for a check by a person that will start. It runs
+# before the owner lock: no watchdog bounds the wait for a kernel lock, and a
+# session that waits there would keep every other one out. The lock of the loop,
+# taken in the order of loop_start, keeps a new loop from starting in between.
+# The session itself reports a window or a setting that it cannot use.
+clear_window() {
+  known_runner && valid_limits "${OWNER_CHECK_MINUTES:-60}" "${OWNER_CHECK_LOG_LIMIT:-50}" &&
+    controls_read 2>/dev/null && controls_expired 0 || return 0
+  (
+    control_lock 8 || exit 1
+    if loop_pid >/dev/null || owner_holder; then exit 0; fi
+    controls_clear_expired 0
+  ) 8>> "$harness_state/owner-loop.control"
+}
+
 window_closes() {
   ! controls_read || controls_expired 59
 }
@@ -515,19 +535,15 @@ check() {
   # budget in its check process as well as in newly started harnesses.
   if [ "$owner_cli" = agy ] && [ "$PPID" = "$(loop_pid)" ]; then owner_cli=auto; fi
   mode=$owner_cli
-  if ! [[ $minutes =~ ^[0-9]+([.][0-9]+)?$ && $minutes =~ [1-9] &&
-          $limit =~ ^[1-9][0-9]*$ ]]; then
+  if ! valid_limits "$minutes" "$limit"; then
     fail_start 2 'owner: the check minutes and log limit must be positive'
     return
   fi
   check_started=$(date +%s) || { fail_start 1 'owner: cannot read the clock'; return; }
   controls_read || { fail_start 2 'owner: cannot read the time window'; return; }
-  if loop=$(loop_pid); then
-    if [ "$PPID" = "$loop" ] && controls_expired 59; then
-      skip_check 'owner: the time window ends; no check starts'
-      return 0
-    fi
-  else controls_clear_expired 0 || { fail_start 2 'owner: cannot clear the time window'; return; }
+  if loop=$(loop_pid) && [ "$PPID" = "$loop" ] && controls_expired 59; then
+    skip_check 'owner: the time window ends; no check starts'
+    return 0
   fi
   if [ "$mode" = auto ]; then automatic_check; fi
   if [ "$mode" = on-change ]; then
@@ -701,7 +717,8 @@ end_loop() {
 }
 
 loop_run() {
-  local due now delay pid='' attempt
+  local due now delay pid='' attempt state_arg
+  state_arg=$(harness_path_hash "$harness_state") || return
   trap end_loop EXIT
   # Start publishes the PID before the loop writes its next deadline.
   for ((attempt = 0; attempt < 100; attempt++)); do
@@ -722,7 +739,9 @@ loop_run() {
       # Keep the original cadence and do at most one check after a clock jump.
       due=$((due + ((now - due) / period + 1) * period))
       printf '%s\n' "$due" > "$next_file"
-      "$BASH" "$script" check & child=$!
+      # The session itself: clear_window is for a person's check, and it would
+      # wait for the lock that loop_stop holds while it ends this loop.
+      "$BASH" "$script" run check "$state_arg" & child=$!
       wait "$child" || true
       child=
     else
@@ -830,6 +849,9 @@ case "${1:-}" in
     kind=$1
     state_arg=$(harness_path_hash "$harness_state") ||
       { fail_start 1 'owner: cannot identify the state folder'; exit $?; }
+    if [ "$1" = check ]; then
+      clear_window || { fail_start 2 'owner: cannot clear the time window'; exit $?; }
+    fi
     exec "$BASH" "$script" run "$1" "$state_arg" "${@:2}"
     ;;
   run)
