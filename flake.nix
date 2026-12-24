@@ -162,11 +162,12 @@
           '';
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-        remoteTests = pkgs.writeShellScript "remote-tests" ''
+        # Runs a libtest command and rejects one that selects no test.
+        nonemptyTests = pkgs.writeShellScript "nonempty-tests" ''
           set -euo pipefail
           log="$(mktemp)"
           trap 'rm -f -- "$log"' EXIT
-          cargo test "$@" | tee "$log"
+          "$@" | tee "$log"
           status=0
           grep -aFxq 'running 0 tests' "$log" || status=$?
           if [ "$status" -eq 0 ]; then
@@ -176,11 +177,14 @@
             exit "$status"
           fi
         '';
+        remoteTests = "${nonemptyTests} cargo test";
         # #486 live campaign legs spawn peer processes; only the dedicated
         # campaign check and the scheduled campaign run them.
         campaignLiveFilter = "remote_adapter::parity::campaign::live_";
         campaignFeatureArgs = "--features remote,durable,conformance";
         # Offline Crane-cached bombay-rs --lib test binary for scheduled campaigns.
+        # Compiled from the store path of its source: tests resolve fixtures from
+        # CARGO_MANIFEST_DIR, and the build folder is gone when the binary runs.
         libTestBinary =
           { name, cargoFeatureArgs }:
           craneLib.mkCargoDerivation (
@@ -190,7 +194,8 @@
               pnameSuffix = "-${name}";
               nativeBuildInputs = [ pkgs.jq ];
               buildPhaseCargoCommand = ''
-                cargoWithProfile test --locked --no-run -p bombay-rs ${cargoFeatureArgs} --lib --message-format=json-render-diagnostics \
+                cargoWithProfile test --locked --no-run --manifest-path ${cargoSrc}/Cargo.toml --target-dir "''${CARGO_TARGET_DIR:-target}" \
+                  -p bombay-rs ${cargoFeatureArgs} --lib --message-format=json-render-diagnostics \
                   > "$TMPDIR/${name}-artifacts.json"
                 bin="$(jq -ers '
                   [
@@ -467,16 +472,13 @@
             }
           );
           # #486 DIST1 combined-failure campaign, without the trace RUST_LOG of remote-debug.
-          bombay-remote-campaign = craneLib.mkCargoDerivation (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              pnameSuffix = "-remote-campaign";
-              buildPhaseCargoCommand = ''
-                ${remoteTests} --locked --release -p bombay-rs ${campaignFeatureArgs} --lib remote_adapter::parity::campaign::
-              '';
-            }
-          );
+          # Runs the installed binary of the scheduled campaign, whose build folder is gone (#1014).
+          bombay-remote-campaign = pkgs.runCommand "bombay-remote-campaign" { } ''
+            ${nonemptyTests} ${
+              self.packages.${system}.remote-campaign
+            }/bin/bombay-remote-campaign remote_adapter::parity::campaign::
+            touch "$out"
+          '';
           bombay-fmt = craneLib.cargoFmt commonArgs;
           bombay-clippy = craneLib.cargoClippy (
             commonArgs
