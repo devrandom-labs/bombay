@@ -22,7 +22,7 @@ use super::reminder::MnesisRemindersError;
 use super::replay::{EventError, Quarantine};
 use super::{
     AdvanceError, ConfirmedAnswer, DeduplicationStop, EventCodec, Hosted, HostingEpoch,
-    InboxViolation, PolicyError, RecordedEvidence, TransferError,
+    InboxViolation, PolicyError, RecordedEvidence, TransferError, VersionedState,
 };
 
 type PositionOf<Backend> = <Backend as RawEventStore>::AllPosition;
@@ -59,8 +59,10 @@ pub enum Resolution<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, Aut
     },
     /// The aggregate refused the command; nothing was written.
     Rejected(A::Error),
-    /// The current state, read under the writer's fence without writing.
-    Current(A::State),
+    /// The current state and the version it was read at, in one turn without writing.
+    Current(VersionedState<A::State>),
+    /// The current stream version, or `None` for a pristine stream, read without writing.
+    Version(Option<Version>),
     /// The `HostingEpoch` currently held by this activation's active writer, or `None` if cold.
     HostingEpoch(Option<HostingEpoch>),
     /// This activation acquired or verified its active writer claim at this `HostingEpoch`.
@@ -152,6 +154,7 @@ impl<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, AuthorityCause>
             }
             | Self::Rejected(_)
             | Self::Current(_)
+            | Self::Version(_)
             | Self::HostingEpoch(_)
             | Self::Activated(_)
             | Self::WriterNotActive { .. }

@@ -37,7 +37,7 @@ serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 timers = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "signal", "io-util"] }
 tokio-util = { workspace = true }
 triomphe = { workspace = true }
 zenoh = { workspace = true, optional = true }

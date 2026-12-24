@@ -117,6 +117,7 @@ evidence in its `started` field.
 | --- | --- |
 | `actor::<A, _>()` | `ActorRef<A>`; looking up an unregistered `A` does not compile |
 | `entity::<A, _>(id)` | With `durable`: `EntityRef` of aggregate `A`; looking up an unregistered `A` does not compile |
+| `entities_read_only::<A, _>()`, `entity_read_only::<A, _>(id)` | With `durable`: the same handles without commands or lifecycle control |
 | `remote::<A>(peer_aid)` | With `remote`: `RemoteRef<A, Id>` for actor `A` on peer `peer_aid`; requires `.identity(...)` |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
@@ -176,6 +177,23 @@ pool returns its queued calls as `KeyedReturned(PoolShutdown)`.
 A call has no deadline of its own. Wrap it in `tokio::time::timeout` when one
 is needed; expiry proves nothing about whether the method ran. Dropping a call
 future after delivery gives up only the answer; the actor keeps running.
+
+### Attempts that never wait
+
+A call waits for mailbox capacity. At an external boundary that must shed load
+instead (a `Service`, an Axum route, an orchestrator), attempt the mailbox:
+
+| Attempt | Takes | On refusal returns |
+| --- | --- | --- |
+| `ActorRef::try_tell(&actor).method(..)` | a `-> ()` method's arguments | `LocalTrySendError<()>` |
+| `ActorRef::local(&actor).try_send(message)` | the actor's message | `LocalTrySendError<Message>` |
+| `EndpointRef::try_send(message)` | the protocol's message | `LocalTrySendError<Message>` |
+
+`Ok(())` proves mailbox admission only: a pool can still refuse the call later,
+and a dormant virtual actor's activation can still fail, both unreported.
+`Full`, `Closed` and `Allocation` each prove the actor did not receive the
+message, and `into_message()` returns it. Never attempt a mailbox inside an
+actor method or a `Behavior` transition; emit `ActorRef::cast(&actor)` there.
 
 ## Pools
 
@@ -510,7 +528,13 @@ concurrently. `EntityRef` (in the prelude):
   unknown; it is never reported as a failure. `recover(command, &[])` reads
   back the recorded answer of a `handle` call, or `None` when no record was
   seen.
-- `state()` reads the current state without writing.
+- `state()` reads the current state without writing. `version()` reads the
+  current stream version, without replaying events when the entity is cold, and
+  `read()` returns both from one turn as `VersionedState { state, version }`.
+- `read_only()` returns a `ReadOnlyEntityRef` (`Entities::read_only` a
+  `ReadOnlyEntities`) that keeps only these reads and `hosting_epoch()`. Any
+  command or lifecycle call on it does not compile. `StartupContext` and
+  `RunningApp` both offer `entities_read_only` and `entity_read_only`.
 - `issue_command_id`, `handle_with_id`, `recover` and `advance_window` expose
   command identities: a retry with the same identity and bytes returns the
   recorded answer instead of running again.
@@ -635,6 +659,11 @@ the node AID, deployment, tenant, `Network`, assurance, wire limits
 (`DEFAULT_MESH_WIRE_LIMITS` allows a 16 KiB proof), request/reply proof
 protection and verification, and optional `authorize_inbound`,
 `authorize_forwarding`, `grant_issuer` and `authority_revision` hooks.
+Wire limits and `Network` buffers go together: startup refuses limits whose
+input and proof bytes exceed `Network::max_deliverable_message_bytes()`
+(`TransportStartupError::WireLimitsExceedTransport`). Pair
+`MeshWireLimits::high_assurance()` with
+`Network::with_wire_profile(WireProfile::HighAssurance)`.
 `Network` exposes all three first-class Zenoh mesh roles (`NetworkLayout`):
 
 - `Network::client(connect, deployment_roots)` (`NetworkLayout::Client`) —
@@ -657,6 +686,36 @@ protection and verification, and optional `authorize_inbound`,
   `evict_principal(...)` for dynamic endpoint updates and immediate principal
   revocation eviction). Endpoint connection failover is distinct from placement
   ownership failover.
+- `app.mesh_control().evict_topic_subscriber(topic, subscriber,
+  AuthorityRevision::new(floor))` revokes one subscriber on one topic. Local
+  handles below the floor end with `Revoked(Stale)` and are undeclared before the
+  call returns. Later admission and replay requests below the floor get a signed
+  `Forbidden`. RPC, publishers and other topics keep working. The node also stops
+  sending that topic to every directly connected session it knows for the
+  subscriber, even if the subscriber never closes its handle; the report counts
+  them in `known_remote_sessions`. Delivery resumes once the node admits the session
+  on that topic again at the floor or above, so the topic needs a publisher with a
+  verified `TopicSubscriberGate`. A subscriber behind a router must be evicted on
+  that router, and one that reconnects with a new session must be evicted again.
+  The cut enforces revocation against honest and stale peers, not against one that
+  lies about its runtime: `CallerSession.runtime` is declared by the caller and not
+  bound to the transport link. A runtime that a second principal has also called as
+  or advertised is therefore never cut, so a revoked caller cannot cut another peer.
+  This also spares a revoked session whose runtime another principal names, or whose
+  principal differs from the AID of the discovered node it runs on. An admitted
+  principal that names a cut runtime resumes its delivery. In-band recovery requires
+  `TopicSubscriberGate::Verified`.
+  `evict_principal(...)` takes the same `AuthorityRevision` and applies to the
+  whole node; it cuts live delivery only for sessions the node had admitted on a
+  topic, and forgets the others, so call `evict_topic_subscriber` first for those.
+  A node keeps 4,096 floors for principals and 1,024 subscriber floors
+  for each topic, so revocations on one topic never affect another. Topics beyond
+  the first 256 revoked on share one more set of 1,024. A full set never forgets a
+  revocation: it reports `RevocationFloorState::Saturated` and applies its highest
+  displaced floor to everyone it covers, which can also refuse authority that was
+  never revoked. Watch for it with `replay_floor_state()` and
+  `topic_subscriber_floor_state(&topic)`. Floors live in memory and start empty
+  after a restart, so your identity provider must refuse revoked authority itself.
 - `Network::mobile_client(connect, deployment_roots)`
   (`NetworkLayout::Client`) — outbound-only mobile / roaming client pairing
   `ConnectStrategy::PriorityFailover` with `LinkKeepAlive::cellular()` (60 s

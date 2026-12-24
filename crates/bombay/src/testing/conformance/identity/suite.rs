@@ -3,13 +3,13 @@ use super::{
     IdentityConformanceFailure as Failure, IdentityFixture, IdentityRole, IdentityTranscript,
     VerificationChange, storage,
 };
-use crate::domain::auth::GrantAuthority;
 use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, DeploymentId, DeploymentMode,
-    EvidenceOriginError, GrantRefusal, IdentifierError, Identity, IdentityAssurance,
-    IdentityNameError, IdentityPort, IdentityStartupError, NodeAid, PrincipalAid, ProofEvidence,
-    ProofSubject, ProtectionInput, RequestBinding, TopicName, VerificationContext,
-    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
+    EvidenceOriginError, GrantAuthority, GrantRefusal, IdentifierError, Identity,
+    IdentityAssurance, IdentityNameError, IdentityPort, IdentityStartupError, NodeAid,
+    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, RequestBinding, TopicName,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    VerifiedEvidence,
 };
 
 type Endpoint<Fixture> =

@@ -7,6 +7,7 @@
 
 mod admission;
 mod effects;
+mod eviction;
 mod publisher;
 mod subscriber;
 mod subscriber_ingress;
@@ -23,7 +24,6 @@ use super::mesh::{Mesh, MeshCloseError, MeshIdentity};
 use crate::address::MailAddr;
 use crate::domain::auth::{RequestSequence, SequenceExhausted};
 use crate::observe::Observation;
-use crate::ports::identity::PrincipalAid;
 use crate::ports::topic::{
     AuthorizationRefusal, ScopedActorId, TopicAuthorityRequest, TopicContract, TopicIngressState,
     TopicName, TopicOperation,
@@ -32,6 +32,7 @@ use crate::termination::Termination;
 
 pub use admission::{TopicReplayCompleteness, TopicReplayedFrame, TopicSubscriptionAdmission};
 pub use effects::TopicCapabilityService;
+use eviction::{RemoteTopicSubscribers, TopicSubscriberFloors};
 use publisher::TopicPublisherInner;
 pub use publisher::{TopicMatchError, TopicPublishError, TopicPublisher, TopicSubscriberMatch};
 pub(crate) use subscriber::TopicSubscriberOpenRequest;
@@ -70,10 +71,8 @@ impl TopicRevocationTarget {
 }
 
 struct TopicTaskOwner {
-    principal: PrincipalAid,
-    controller: PrincipalAid,
-    grant_issuer: PrincipalAid,
-    authority_revision: u64,
+    // The request this handle was opened with: its topic and whose authority it uses.
+    authority: TopicAuthorityRequest,
     target: TopicRevocationTarget,
 }
 
@@ -84,22 +83,26 @@ pub(super) struct TopicLifecycleEntry {
 }
 
 /// Lifecycle registry tracking every active and retiring topic monitor/watchdog
-/// task owned by one [`Mesh`].
+/// task owned by one [`Mesh`], with the per-topic subscriber floors (`B18`).
 pub(crate) enum TopicLifecycleRegistry {
     Open {
         next_id: u64,
         active: BTreeMap<u64, TopicLifecycleEntry>,
         retiring: Vec<JoinHandle<Result<(), MeshCloseError>>>,
+        subscriber_floors: TopicSubscriberFloors,
+        remote_subscribers: RemoteTopicSubscribers,
     },
     Closed,
 }
 
 impl TopicLifecycleRegistry {
-    pub(crate) const fn open() -> Self {
+    pub(crate) fn open() -> Self {
         Self::Open {
             next_id: 1,
             active: BTreeMap::new(),
             retiring: Vec::new(),
+            subscriber_floors: TopicSubscriberFloors::new(),
+            remote_subscribers: RemoteTopicSubscribers::default(),
         }
     }
 }
@@ -107,6 +110,7 @@ impl TopicLifecycleRegistry {
 pub(super) enum TopicRegistrationError {
     MeshClosed,
     OwnerRetired,
+    Revoked(AuthorizationRefusal),
 }
 
 pub(super) struct RejectedTopicTask {
@@ -147,8 +151,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
     }
 
     /// Register one active topic monitor/watchdog task while atomically checking
-    /// both `TopicLifecycleRegistry::Closed` and `owner_termination` (post-await
-    /// open-vs-close TOCTOU fence).
+    /// `TopicLifecycleRegistry::Closed`, `owner_termination` and, for a subscriber,
+    /// its topic floors (post-await open-vs-close and open-vs-evict TOCTOU fence).
     fn register_topic_task(
         &self,
         owner_termination: &Observation<Termination<MailAddr>>,
@@ -164,6 +168,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
             next_id,
             active,
             retiring,
+            subscriber_floors,
+            ..
         } = &mut *registry
         else {
             return Err(RejectedTopicTask {
@@ -178,50 +184,18 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 entry: Box::new(TopicLifecycleEntry { owner, stop, task }),
             });
         }
+        if matches!(owner.target, TopicRevocationTarget::Subscriber(_))
+            && let Err(reason) = subscriber_floors.check_local(&owner.authority)
+        {
+            return Err(RejectedTopicTask {
+                reason,
+                entry: Box::new(TopicLifecycleEntry { owner, stop, task }),
+            });
+        }
         let id = *next_id;
         *next_id = next_id.saturating_add(1);
         active.insert(id, TopicLifecycleEntry { owner, stop, task });
         Ok(id)
-    }
-
-    /// Immediately revoke and undeclare active topic handles owned by `revoked`
-    /// whose `authority_revision < min_authority_revision` (`B11`).
-    pub(crate) fn evict_topic_tasks_for_principal(
-        &self,
-        revoked: &PrincipalAid,
-        min_authority_revision: u64,
-    ) -> usize {
-        let mut registry = self
-            .topics_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let TopicLifecycleRegistry::Open {
-            active, retiring, ..
-        } = &mut *registry
-        else {
-            return 0;
-        };
-        reap_finished(retiring);
-        let matching_ids: Vec<u64> = active
-            .iter()
-            .filter_map(|(&id, entry)| {
-                let issuer_stale = &entry.owner.grant_issuer == revoked
-                    && entry.owner.authority_revision < min_authority_revision;
-                let delegated_leaf_revoked = min_authority_revision > 0
-                    && revoked != &entry.owner.grant_issuer
-                    && (&entry.owner.principal == revoked || &entry.owner.controller == revoked);
-                (issuer_stale || delegated_leaf_revoked).then_some(id)
-            })
-            .collect();
-        let count = matching_ids.len();
-        for id in matching_ids {
-            if let Some(entry) = active.remove(&id) {
-                entry.owner.target.revoke();
-                let _already_stopped: Result<(), ()> = entry.stop.send(());
-                retiring.push(entry.task);
-            }
-        }
-        count
     }
 
     /// Remove an active topic task for explicit async `close(self)`.
@@ -346,7 +320,51 @@ mod tests {
     use behavior::MessageProtocol;
 
     use super::*;
+    use crate::ports::identity::{
+        ActorHost, ActorName, CallerSession, DeploymentId, NodeAid, Operation, OperationName,
+        OperationPermission, PrincipalAid, ProtocolName, RequestBinding, RequestScope,
+        RuntimeSessionId, TenantId,
+    };
     use crate::ports::topic::{InMemoryTopicCheckpoints, TopicEffectEvent};
+
+    /// One remote subscriber's admission request, sent from `runtime`.
+    pub(super) fn subscribe_binding(runtime: &str) -> RequestBinding {
+        let subscriber: PrincipalAid = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .expect("valid subscriber AID");
+        let publisher: NodeAid = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .expect("valid publisher AID");
+        RequestBinding {
+            caller: CallerSession {
+                principal: subscriber.clone(),
+                runtime: RuntimeSessionId::try_from(Box::from(runtime)).expect("valid runtime"),
+            },
+            deployment: DeploymentId::try_from(Box::from("prod")).expect("valid deployment"),
+            scope: RequestScope {
+                tenant: TenantId::default(),
+                actor: ScopedActorId {
+                    controller: PrincipalAid::from(publisher.clone()),
+                    name: ActorName::try_from(Box::from("topic-sub")).expect("valid actor"),
+                },
+                protocol: ProtocolName::try_from(Box::from("topic-sub")).expect("valid protocol"),
+                operation: Operation {
+                    name: OperationName::try_from(Box::from("subscribe")).expect("valid operation"),
+                    permission: OperationPermission::Send,
+                },
+            },
+            target: ActorHost {
+                node: publisher,
+                runtime: RuntimeSessionId::try_from(Box::from("publisher-rt"))
+                    .expect("valid runtime"),
+                generation: 0,
+            },
+            sequence: 0,
+            grant_issuer: subscriber,
+            authority_revision: 0,
+            forwarding: None,
+        }
+    }
 
     fn assert_boundary_traits<T: Send + Sync + Unpin + 'static>() {}
 

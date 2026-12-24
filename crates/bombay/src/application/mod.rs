@@ -3,6 +3,7 @@
 mod actor;
 #[cfg(feature = "durable")]
 mod aggregate;
+mod answer;
 #[cfg(feature = "durable")]
 mod durable_drivers;
 mod dynamic_supervisor;
@@ -30,12 +31,12 @@ pub use crate::interface::{
 };
 pub use crate::local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use actor::{
-    ActorRef, Answer, BehaviorOf, CallReply, CastCalls, ForwardCalls, IntoMethodAnswer,
-    LocalCallError, LocalClient, MessageOf, MethodActor, MethodCalls, ProtocolOf, RegisteredActor,
-    ReplyHandle,
+    ActorRef, BehaviorOf, CastCalls, ForwardCalls, LocalCallError, LocalClient, LocalTrySendError,
+    MessageOf, MethodActor, MethodCalls, ProtocolOf, RegisteredActor, TryTellCalls,
 };
 #[cfg(feature = "durable")]
 pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
+pub use answer::{Answer, CallReply, IntoMethodAnswer, ReplyHandle};
 #[cfg(feature = "durable")]
 pub use durable_drivers::{
     ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,

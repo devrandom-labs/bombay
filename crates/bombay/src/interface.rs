@@ -343,7 +343,6 @@ where
     }
 }
 
-#[cfg(feature = "remote")]
 impl<Target, Replies> ApplicationClient<EstablishedRecipient<Target>, Replies>
 where
     Target: Protocol<Addr = MailAddr>,
@@ -422,9 +421,7 @@ where
     /// Returns Full or Closed with the complete original command, preserving
     /// the admission contract of [`ExternalActor::try_send`].
     pub fn try_send(&self, command: P::Msg) -> Result<(), TrySendError<P::Msg>> {
-        let mut interpreter = ExtractLocalEndpoint;
-        let endpoint = self.target.clone().interpret(&mut interpreter);
-        endpoint.try_send_from(self.address, command)
+        try_send_from(&self.target, self.address, command)
     }
 }
 
@@ -511,6 +508,21 @@ pub trait ExternalTarget: target_sealed::Sealed {
         origin: MailAddr,
         message: Self::Message,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// Attempt one exact recipient's mailbox without waiting for capacity.
+pub(crate) fn try_send_from<Target>(
+    recipient: &EstablishedRecipient<Target>,
+    origin: MailAddr,
+    message: Target::Msg,
+) -> Result<(), TrySendError<Target::Msg>>
+where
+    Target: Protocol<Addr = MailAddr>,
+{
+    recipient
+        .clone()
+        .interpret(&mut ExtractLocalEndpoint)
+        .try_send_from(origin, message)
 }
 
 impl<Target> target_sealed::Sealed for EstablishedRecipient<Target> where
@@ -745,9 +757,7 @@ where
     where
         Target: Protocol<Addr = MailAddr>,
     {
-        let mut interpreter = ExtractLocalEndpoint;
-        let endpoint = target.clone().interpret(&mut interpreter);
-        endpoint.try_send_from(self.address, message)
+        try_send_from(target, self.address, message)
     }
 
     /// Receive the next message and its truthful actor origin.

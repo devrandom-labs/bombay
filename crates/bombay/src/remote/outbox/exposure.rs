@@ -27,8 +27,8 @@ use super::wire::{
 use super::{OUTBOX_WIRE_SCHEMA_VERSION, OutboxRouteError, outbox_key, outbox_protocol_name};
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementError, AdvertisementRoute, AdvertisementVersion,
-    AuthorizationDenial, CallerSession, ForwardingSupport, OperationPermission, ProofSubject,
-    ProtocolName, RequestBinding, RequestScope,
+    AuthorityRevision, AuthorizationDenial, CallerSession, ForwardingSupport, OperationPermission,
+    ProofSubject, ProtocolName, RequestBinding, RequestScope,
 };
 use crate::ports::outbox::{
     OwnedDeliveryToken, OwnedOutboxStamp, OwnedStreamScope, PublicationAck,
@@ -805,9 +805,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 });
             }
             let caller_revision = if binding.caller.principal == binding.grant_issuer {
-                binding.authority_revision
+                AuthorityRevision::new(binding.authority_revision)
             } else {
-                0
+                AuthorityRevision::ZERO
             };
             replay.reserve_at_revision(&binding.caller, binding.sequence, caller_revision)
         };

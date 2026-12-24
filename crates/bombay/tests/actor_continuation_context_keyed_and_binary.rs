@@ -21,8 +21,9 @@ use bombay::durable::Entities;
 use bombay::pool::router::KeyedAdmissionRejection;
 use bombay::prelude::*;
 use bombay::remote::{
-    DeploymentId, MeshWireLimits, Network, NodeAid, RemoteCallError, RemoteRefusal,
-    RemoteUncertainty, json,
+    ConfiguredIdentity, DEFAULT_MESH_WIRE_LIMITS, DeploymentId, Exposed, MeshStartupError,
+    MeshWireLimits, Network, NodeAid, RemoteCallError, RemoteRefusal, RemoteUncertainty,
+    TransportStartupError, WireProfile, json,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay_durable_drivers::memory::InMemoryStore;
@@ -682,45 +683,79 @@ impl BinaryEnvelopeRpc {
     pub const fn last_size(&self) -> usize {
         self.last_len
     }
+
+    pub fn read_frame(&self, len: usize) -> Bytes {
+        patterned(len)
+    }
+
+    pub fn produce_frame(&mut self, len: usize) -> Bytes {
+        self.last_len = len;
+        patterned(len)
+    }
+}
+
+fn patterned(len: usize) -> Bytes {
+    (0_u8..251).cycle().take(len).collect()
+}
+
+struct HighAssurancePair {
+    host:
+        RunningApp<(Exposed<BinaryEnvelopeRpc>, ()), (), ConfiguredIdentity<SimulatedMeshIdentity>>,
+    client: RunningApp<(), (), ConfiguredIdentity<SimulatedMeshIdentity>>,
+}
+
+impl HighAssurancePair {
+    async fn start() -> Self {
+        let (host_net, client_net) = peer_pair();
+        let identity = |aid: &str, network: Network| {
+            SimulatedMeshIdentity::new(
+                node_aid(aid),
+                deployment(),
+                network.with_wire_profile(WireProfile::HighAssurance),
+                SECRET,
+            )
+            .with_wire_limits(MeshWireLimits::high_assurance())
+        };
+        let host = App::new()
+            .test_identity(identity(HOST_AID, host_net))
+            .actor(BinaryEnvelopeRpc::default().expose())
+            .start()
+            .await
+            .expect("host starts");
+        let client = App::new()
+            .test_identity(identity(CLIENT_AID, client_net))
+            .start()
+            .await
+            .expect("client starts");
+        let pair = Self { host, client };
+        let rpc = pair.rpc(CALL_TIMEOUT);
+        for _ in 0..50 {
+            if rpc.last_size().await.is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        pair
+    }
+
+    fn rpc(&self, limit: Duration) -> RemoteRef<BinaryEnvelopeRpc, SimulatedMeshIdentity> {
+        self.client
+            .remote::<BinaryEnvelopeRpc>(node_aid(HOST_AID))
+            .with_timeout(limit)
+    }
+
+    async fn shutdown(self) {
+        self.client.shutdown().await.expect("client shuts down");
+        self.host.shutdown().await.expect("host shuts down");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b12_binary_wire_transfers_100_kib_without_json_bloat_and_enforces_high_assurance_limits() {
-    let (host_net, client_net) = peer_pair();
-    let host_net = host_net.with_high_assurance_buffers();
-    let client_net = client_net.with_high_assurance_buffers();
     let limits = MeshWireLimits::high_assurance();
     assert_eq!(limits.proof_bytes.get(), 131_072);
-
-    let host_app = App::new()
-        .test_identity(
-            SimulatedMeshIdentity::new(node_aid(HOST_AID), deployment(), host_net, SECRET)
-                .with_wire_limits(limits),
-        )
-        .actor(BinaryEnvelopeRpc::default().expose())
-        .start()
-        .await
-        .expect("host starts");
-
-    let client_app = App::new()
-        .test_identity(
-            SimulatedMeshIdentity::new(node_aid(CLIENT_AID), deployment(), client_net, SECRET)
-                .with_wire_limits(limits),
-        )
-        .start()
-        .await
-        .expect("client starts");
-
-    let binary_rpc = client_app
-        .remote::<BinaryEnvelopeRpc>(node_aid(HOST_AID))
-        .with_timeout(CALL_TIMEOUT);
-
-    for _ in 0..50 {
-        if binary_rpc.last_size().await.is_ok() {
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
+    let pair = HighAssurancePair::start().await;
+    let binary_rpc = pair.rpc(CALL_TIMEOUT);
 
     // 100 KiB raw binary frame (`102,400` bytes). In JSON `[u8]`, 102,400 bytes expands to
     // ~380–410 KiB; with `wire = "binary"`, CBOR byte-string framing adds < 350 bytes total!
@@ -735,7 +770,8 @@ async fn b12_binary_wire_transfers_100_kib_without_json_bloat_and_enforces_high_
     assert_eq!(echoed, payload);
 
     // Fan-out read over `wire = "binary"` also works seamlessly!
-    let fan_out = client_app
+    let fan_out = pair
+        .client
         .remote_fan_out::<BinaryEnvelopeRpc>(vec![node_aid(HOST_AID)])
         .expect("valid fan-out");
     let fan_out_res = fan_out.last_size().await.expect("binary fan-out succeeds");
@@ -760,6 +796,88 @@ async fn b12_binary_wire_transfers_100_kib_without_json_bloat_and_enforces_high_
         "expected WireLimits(InputBytes), got {refused:?}"
     );
 
-    client_app.shutdown().await.expect("client shuts down");
-    host_app.shutdown().await.expect("host shuts down");
+    pair.shutdown().await;
+}
+
+/// Five 64 KiB - 1 batches: the reply and the query's final marker need six.
+const FIVE_BATCH_FRAME: usize = 265 * 1_024;
+/// Eight batches, leaving room for the envelope below the 512 KiB input limit.
+const NEAR_LIMIT_FRAME: usize = 500 * 1_024;
+
+/// A five-batch queue loses the near-limit reply for good, whatever the call's timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b12_binary_replies_up_to_the_input_limit_arrive_for_reads_and_commands() {
+    let pair = HighAssurancePair::start().await;
+    let rpc = pair.rpc(CALL_TIMEOUT);
+    for len in [FIVE_BATCH_FRAME, NEAR_LIMIT_FRAME] {
+        let read = rpc.read_frame(len).await.expect("the read reply arrives");
+        assert_eq!(read, patterned(len));
+        let produced = rpc
+            .produce_frame(len)
+            .await
+            .expect("the command reply arrives");
+        assert_eq!(produced, patterned(len));
+        assert_eq!(rpc.last_size().await.expect("size read"), len);
+    }
+    pair.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b12_large_binary_replies_arrive_promptly() {
+    let pair = HighAssurancePair::start().await;
+    // The largest reply goes first: earlier transfers grow the socket buffers and hide the stall.
+    let rpc = pair.rpc(Duration::from_secs(1));
+    let read = rpc
+        .read_frame(NEAR_LIMIT_FRAME)
+        .await
+        .expect("a near-limit read settles within 1 s");
+    assert_eq!(read, patterned(NEAR_LIMIT_FRAME));
+    let produced = rpc
+        .produce_frame(NEAR_LIMIT_FRAME)
+        .await
+        .expect("a near-limit command reply arrives within 1 s");
+    assert_eq!(produced, patterned(NEAR_LIMIT_FRAME));
+
+    let five_batches = pair
+        .rpc(Duration::from_millis(500))
+        .read_frame(FIVE_BATCH_FRAME)
+        .await
+        .expect("a five-batch read settles within 500 ms");
+    assert_eq!(five_batches, patterned(FIVE_BATCH_FRAME));
+    pair.shutdown().await;
+}
+
+/// The current-thread runtime proves the order: opening a session here reports `HostFlavor`.
+#[tokio::test]
+async fn b12_wire_limits_beyond_the_network_buffers_refuse_startup_before_opening() {
+    let one_over = MeshWireLimits {
+        input_bytes: NonZeroUsize::new(32_769).expect("positive"),
+        ..DEFAULT_MESH_WIRE_LIMITS
+    };
+    for (limits, expected_limit) in [
+        (MeshWireLimits::high_assurance(), 655_360),
+        (one_over, 49_153),
+    ] {
+        let (network, _) = peer_pair();
+        let refused = App::new()
+            .test_identity(
+                SimulatedMeshIdentity::new(node_aid(HOST_AID), deployment(), network, SECRET)
+                    .with_wire_limits(limits),
+            )
+            .start()
+            .await
+            .expect_err("standard buffers cannot carry these wire limits");
+        let StartupError::Mesh {
+            error:
+                MeshStartupError::Transport(TransportStartupError::WireLimitsExceedTransport {
+                    limit_bytes,
+                    deliverable_bytes,
+                }),
+            ..
+        } = refused
+        else {
+            panic!("expected WireLimitsExceedTransport, got {refused:?}");
+        };
+        assert_eq!((limit_bytes, deliverable_bytes), (expected_limit, 49_152));
+    }
 }

@@ -3,10 +3,12 @@
 //! - `B8`: Supervised event-driven `MnesisOutbox` and `MnesisReminders` drivers (`WakeSource` + `TimerQueue`)
 //! - `B14`: Declarative `.snapshot_every(NonZeroU64)` (0-event cold rehydration after 1,000 events)
 //!   and `.idle_passivate_after(Duration)` (with active-traffic defect inversion).
+//! - `B19`: `ReadOnlyEntities`, cold `version()` without replay and atomic `read()`.
 #![cfg(feature = "durable")]
 
 mod application_support;
 
+use core::convert::Infallible;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -14,7 +16,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use application_support::within;
-use bombay::durable::{Decision, Entities, EntityError, Hosted, StoreConfig, StoreFaultEscalation};
+use bombay::durable::{
+    AuthorityError, BackendSnapshots, Decision, Entities, EntityError, Hosted, Resolution,
+    StoreConfig, StoreFaultEscalation,
+};
 use bombay::entity::EntityCapacity;
 use bombay::ports::outbox::{
     ExternalEffectContract, OutboxDispatch, OutboxDraft, OutboxTransportPort, OwnedOutboxRoute,
@@ -36,9 +41,9 @@ use mnesis_store::inbox::{
     GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
-use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
+use mnesis_store::{AppendError, JsonCodec, PendingBatch, RawEventStore, Store, StreamKey};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Barrier, Notify, RwLock};
 
 // =============================================================================
 // Shared Test Aggregate
@@ -124,6 +129,8 @@ struct InstrumentedStore {
     inner: Store<InMemoryStore>,
     read_stream_calls: Arc<AtomicUsize>,
     last_read_from: Arc<AtomicU64>,
+    /// `read_stream` waits for a shared permit, so an exclusive guard holds replays.
+    replay_gate: RwLock<()>,
     commit_delay_ms: AtomicU64,
     inject_conflict_once: AtomicBool,
     fatal_fault: AtomicBool,
@@ -138,6 +145,7 @@ impl InstrumentedStore {
                 inner: Store::new(InMemoryStore::new()),
                 read_stream_calls: Arc::clone(&reads),
                 last_read_from: Arc::clone(&last_from),
+                replay_gate: RwLock::new(()),
                 commit_delay_ms: AtomicU64::new(0),
                 inject_conflict_once: AtomicBool::new(false),
                 fatal_fault: AtomicBool::new(false),
@@ -185,6 +193,7 @@ impl RawEventStore for InstrumentedStore {
     ) -> Result<Self::Stream, InMemoryStoreError> {
         self.read_stream_calls.fetch_add(1, Ordering::AcqRel);
         self.last_read_from.store(from.as_u64(), Ordering::Release);
+        let _permit = self.replay_gate.read().await;
         self.inner.read_stream(id, from).await
     }
 
@@ -875,4 +884,367 @@ async fn verify_reopen_catchup_drivers(path: &std::path::Path) {
     within(app.shutdown())
         .await
         .expect("reopened clean shutdown");
+}
+
+// =============================================================================
+// B19 Test: read-only access, cold version reads and atomic versioned state
+// =============================================================================
+
+type CounterSnapshot = VersionedState<CounterState>;
+
+fn after_adds(count: u64) -> CounterSnapshot {
+    VersionedState {
+        state: CounterState {
+            total: count,
+            events_applied: count,
+            reminders: Vec::new(),
+        },
+        version: Version::new(count),
+    }
+}
+
+#[tokio::test]
+async fn b19_reading_a_pristine_entity_answers_no_version_and_writes_nothing() {
+    let (instrumented, replays, _last_from) = InstrumentedStore::new();
+    let store = Store::new(instrumented);
+    let app = within(
+        App::new()
+            .store(store.clone())
+            .actor(DurableCounter)
+            .start(),
+    )
+    .await
+    .expect("app starts");
+    let pristine = app.entity_read_only::<DurableCounter, _>("pristine");
+
+    assert_eq!(within(pristine.version()).await.expect("version"), None);
+    assert_eq!(
+        replays.load(Ordering::Acquire),
+        0,
+        "no replay for a version"
+    );
+    assert_eq!(within(pristine.read()).await.expect("read"), after_adds(0));
+    assert_eq!(
+        within(pristine.state()).await.expect("state"),
+        CounterState::default()
+    );
+    assert_eq!(within(pristine.hosting_epoch()).await.expect("epoch"), None);
+
+    let stored = store
+        .raw()
+        .read_policy(&StreamKey::from_slice(b"pristine"), None)
+        .await
+        .expect("the in-memory policy reads");
+    assert_eq!(stored.epoch, None, "a read takes no writer epoch");
+    assert_eq!(stored.head, None, "a read appends nothing");
+    assert!(stored.policy.is_none(), "a read opens no command window");
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn b19_a_cold_version_reads_the_stream_head_without_replaying() {
+    let (instrumented, replays, _last_from) = InstrumentedStore::new();
+    let app = within(
+        App::new()
+            .store(Store::new(instrumented))
+            .actor(DurableCounter)
+            .start(),
+    )
+    .await
+    .expect("app starts");
+    let writer = app.entity::<DurableCounter, _>("cold");
+    let reader = writer.read_only();
+    for _ in 0..3 {
+        let _decision = within(writer.handle(Add(1))).await.expect("add");
+    }
+    replays.store(0, Ordering::Release);
+    assert_eq!(
+        within(reader.version()).await.expect("warm version"),
+        Version::new(3)
+    );
+    assert_eq!(
+        within(reader.read()).await.expect("warm read"),
+        after_adds(3)
+    );
+    assert_eq!(replays.load(Ordering::Acquire), 0, "the warm root answers");
+
+    let _retired = within(writer.retire()).await.expect("retire");
+    assert_eq!(
+        within(reader.version()).await.expect("cold version"),
+        Version::new(3)
+    );
+    assert_eq!(
+        replays.load(Ordering::Acquire),
+        0,
+        "a cold version must not call read_stream"
+    );
+    assert_eq!(
+        within(reader.hosting_epoch()).await.expect("epoch"),
+        None,
+        "a cold version claims no writer"
+    );
+    assert_eq!(
+        within(reader.read()).await.expect("cold read"),
+        after_adds(3)
+    );
+    assert_eq!(replays.load(Ordering::Acquire), 1);
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn b19_a_cold_read_pairs_its_state_with_the_version_it_replayed() {
+    let (instrumented, replays, _last_from) = InstrumentedStore::new();
+    let shared = instrumented.inner.clone();
+    let store = Store::new(instrumented);
+    let writing = within(App::new().store(shared).actor(DurableCounter).start())
+        .await
+        .expect("writing app starts");
+    let reading = within(
+        App::new()
+            .store(store.clone())
+            .actor(DurableCounter)
+            .start(),
+    )
+    .await
+    .expect("reading app starts");
+    let writer = writing.entity::<DurableCounter, _>("shared");
+    let _first = within(writer.handle(Add(1))).await.expect("first add");
+
+    // The cold read observes head 1, then waits in `read_stream` while the other app commits 2.
+    let held = store.raw().replay_gate.write().await;
+    let read = tokio::spawn({
+        let reader = reading.entity_read_only::<DurableCounter, _>("shared");
+        async move { reader.read().await }
+    });
+    within(async {
+        while replays.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let _second = within(writer.handle(Add(1))).await.expect("second add");
+    drop(held);
+
+    let read = within(read).await.expect("the read joins").expect("read");
+    assert_eq!(read, after_adds(2));
+    within(reading.shutdown()).await.expect("clean shutdown");
+    within(writing.shutdown()).await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn b19_a_superseded_writer_refuses_to_answer_a_version() {
+    let store = Store::new(InMemoryStore::new());
+    let first = within(
+        App::new()
+            .store(store.clone())
+            .actor(DurableCounter)
+            .start(),
+    )
+    .await
+    .expect("first app starts");
+    let second = within(App::new().store(store).actor(DurableCounter).start())
+        .await
+        .expect("second app starts");
+    let superseded = first.entity::<DurableCounter, _>("fenced");
+    let successor = second.entity::<DurableCounter, _>("fenced");
+    let _one = within(superseded.handle(Add(1))).await.expect("first add");
+    let _two = within(successor.handle(Add(1))).await.expect("second add");
+
+    let refused = within(superseded.read_only().version())
+        .await
+        .expect_err("the stale writer is fenced");
+    let EntityError::Store(evidence) = refused else {
+        panic!("expected store evidence, got {refused:?}");
+    };
+    assert!(matches!(
+        *evidence,
+        Resolution::Authority(AuthorityError::Stale { .. })
+    ));
+    assert_eq!(
+        within(superseded.read_only().version())
+            .await
+            .expect("the drained entity is cold"),
+        Version::new(2)
+    );
+    within(first.shutdown()).await.expect("clean shutdown");
+    within(second.shutdown()).await.expect("clean shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b19_concurrent_reads_never_tear_state_from_version() {
+    const TURNS: u64 = 100;
+    let app = within(
+        App::new()
+            .store(InMemoryStore::new())
+            .actor(DurableCounter)
+            .start(),
+    )
+    .await
+    .expect("app starts");
+    let entity = app.entity::<DurableCounter, _>("contended");
+    let reader = entity.read_only();
+    let start = Arc::new(Barrier::new(2));
+    let writes = tokio::spawn({
+        let start = Arc::clone(&start);
+        async move {
+            start.wait().await;
+            for _ in 0..TURNS {
+                let _decision = entity.handle(Add(1)).await.expect("add");
+            }
+        }
+    });
+    let reads = tokio::spawn({
+        let reader = reader.clone();
+        async move {
+            start.wait().await;
+            let mut floor = 0;
+            for _ in 0..TURNS {
+                let read = reader.read().await.expect("read");
+                let version = read.version.map_or(0, Version::as_u64);
+                assert_eq!(read, after_adds(version));
+                assert!(version >= floor, "versions never go back");
+                floor = version;
+            }
+        }
+    });
+    within(writes).await.expect("the writer joins");
+    within(reads).await.expect("the reader joins");
+    assert_eq!(
+        within(reader.read()).await.expect("final read"),
+        after_adds(TURNS)
+    );
+    drop(reader);
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn b19_a_snapshot_answers_a_cold_read_with_its_exact_version() {
+    let (instrumented, replays, last_from) = InstrumentedStore::new();
+    let app = within(
+        App::new()
+            .store(Store::new(instrumented))
+            .actor(DurableCounter.hosting().snapshot_every_with(
+                NonZeroU64::new(2).expect("cadence"),
+                InMemorySnapshotStore::<CounterState, Version>::new(),
+            ))
+            .start(),
+    )
+    .await
+    .expect("app starts");
+    let entities = app.entities::<DurableCounter, _>();
+    let reader = entities.read_only().get("snapshotted");
+    let id = "snapshotted".to_owned();
+    for _ in 0..4 {
+        let _decision = within(entities.get("snapshotted").handle(Add(1)))
+            .await
+            .expect("add");
+    }
+    let _retired = within(entities.retire(&id)).await.expect("retire");
+    replays.store(0, Ordering::Release);
+    assert_eq!(
+        within(reader.version()).await.expect("version"),
+        Version::new(4)
+    );
+    assert_eq!(within(reader.read()).await.expect("read"), after_adds(4));
+    assert_eq!(
+        replays.load(Ordering::Acquire),
+        0,
+        "the snapshot at the head replays nothing"
+    );
+
+    let _tail = within(entities.get("snapshotted").handle(Add(1)))
+        .await
+        .expect("tail add");
+    let _retired = within(entities.retire(&id)).await.expect("retire");
+    replays.store(0, Ordering::Release);
+    assert_eq!(
+        within(reader.version())
+            .await
+            .expect("version past snapshot"),
+        Version::new(5)
+    );
+    assert_eq!(replays.load(Ordering::Acquire), 0);
+    assert_eq!(within(reader.read()).await.expect("read"), after_adds(5));
+    assert_eq!(replays.load(Ordering::Acquire), 1);
+    assert_eq!(
+        last_from.load(Ordering::Acquire),
+        5,
+        "only the tail replays"
+    );
+    within(app.shutdown()).await.expect("clean shutdown");
+}
+
+type SnapshottedCounters =
+    ReadOnlyEntities<DurableCounter, FjallStore, JsonCodec, Infallible, BackendSnapshots>;
+type SnapshottedCounter =
+    ReadOnlyEntityRef<DurableCounter, FjallStore, JsonCodec, Infallible, BackendSnapshots>;
+
+struct Observer {
+    counters: SnapshottedCounters,
+    counter: SnapshottedCounter,
+}
+
+#[bombay::actor]
+impl Observer {
+    fn counters(&self) -> SnapshottedCounters {
+        self.counters.clone()
+    }
+
+    fn counter(&self) -> SnapshottedCounter {
+        self.counter.clone()
+    }
+}
+
+#[tokio::test]
+async fn b19_startup_and_running_handles_read_snapshotted_entities_alike() {
+    let dir = tempdir().expect("tempdir");
+    let fjall = FjallStore::builder(dir.path()).open().expect("open fjall");
+    let app = within(
+        App::new()
+            .store(fjall)
+            .actor(
+                DurableCounter
+                    .hosting()
+                    .snapshot_every(NonZeroU64::new(2).expect("cadence")),
+            )
+            .actor_with(|ctx| Observer {
+                counters: ctx.entities_read_only::<DurableCounter, _>(),
+                counter: ctx.entity_read_only::<DurableCounter, _>("wired"),
+            })
+            .start(),
+    )
+    .await
+    .expect("app starts");
+    let observer: ActorRef<Observer> = app.actor();
+    let writable = app.entities::<DurableCounter, _>();
+    let wired = within(observer.counters()).await.expect("wired family");
+    let readers = [
+        within(observer.counter()).await.expect("wired entity"),
+        wired.get("wired"),
+        app.entities_read_only::<DurableCounter, _>().get("wired"),
+        app.entity_read_only::<DurableCounter, _>("wired"),
+        writable.read_only().get("wired"),
+        writable.get("wired").read_only(),
+    ];
+
+    for reader in &readers {
+        assert_eq!(within(reader.version()).await.expect("pristine"), None);
+        assert_eq!(within(reader.read()).await.expect("read"), after_adds(0));
+    }
+    for _ in 0..3 {
+        let _decision = within(writable.get("wired").handle(Add(1)))
+            .await
+            .expect("add");
+    }
+    let _retired = within(writable.retire(&"wired".to_owned()))
+        .await
+        .expect("retire");
+    for reader in &readers {
+        assert_eq!(
+            within(reader.version()).await.expect("cold version"),
+            Version::new(3)
+        );
+        assert_eq!(within(reader.read()).await.expect("read"), after_adds(3));
+    }
+    within(app.shutdown()).await.expect("clean shutdown");
 }

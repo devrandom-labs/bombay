@@ -30,15 +30,12 @@ use parking_lot::Mutex;
 use tokio::task::JoinError;
 
 use super::actor::{
-    ActorRef, BehaviorOf, LocalCallError, LocalClient, MessageOf, ProtocolOf, RegisteredActor,
+    ActorRef, BehaviorOf, LocalCallError, LocalClient, LocalTrySendError, MessageOf, ProtocolOf,
+    RegisteredActor,
 };
 use super::keyed_pool::KeyedSubmit;
 use super::registration::{
     Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal,
-};
-#[cfg(feature = "remote")]
-use super::remote::{
-    ExposedRegistration, KeyedActorTarget, KeyedDispatcher, KeyedRemoteActor, Meshed, RemoteActor,
 };
 use super::{App, AppIdentity, Custody, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -48,6 +45,11 @@ use crate::entity::{
 };
 use crate::local::reply::Reply;
 use crate::terminal::{ActorFailureAssessment, ActorRetirementReport, RetiredFamily};
+
+#[cfg(feature = "remote")]
+mod exposure;
+#[cfg(feature = "remote")]
+pub use exposure::ExposedVirtualActors;
 
 /// Per-key fault-recovery policy for [`VirtualActors`] (`B15`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -595,6 +597,34 @@ where
             }
         })
     }
+
+    fn try_submit(
+        &self,
+        origin: MailAddr,
+        call: MessageOf<Actor>,
+        _refusal: Reply<LocalCallError>,
+    ) -> Result<(), LocalTrySendError<MessageOf<Actor>>> {
+        let entity = self.entities.entity(self.key.clone());
+        entity
+            .try_admit_from(origin, call)
+            .map_err(|refused| match refused {
+                AdmissionFailure::Refused {
+                    command,
+                    reason: Refusal::Shutdown,
+                }
+                | AdmissionFailure::ActivationIdsExhausted(command)
+                | AdmissionFailure::DispatchIdsExhausted(command) => {
+                    LocalTrySendError::Closed(command)
+                }
+                // The key itself stays open: its next activation admits again.
+                AdmissionFailure::Refused { command, reason } => {
+                    if reason == Refusal::Unavailable {
+                        let _passivate = self.entities.passivate(&self.key);
+                    }
+                    LocalTrySendError::Full(command)
+                }
+            })
+    }
 }
 
 #[allow(
@@ -821,106 +851,5 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     {
         let started = <Actors as SelectVirtualActors<Actor, Key, Index>>::started(&self.actors);
         VirtualActors::from_started(started)
-    }
-}
-
-#[cfg(feature = "remote")]
-impl<Actor, Key> KeyedActorTarget<Actor, Key> for VirtualActors<Actor, Key>
-where
-    Actor: RegisteredActor,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-    Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
-{
-    fn for_key(&self, key: Key) -> ActorRef<Actor> {
-        Self::for_key(self, &key)
-    }
-}
-
-/// Key-routed remote exposure for a [`VirtualActorsSpec`] virtual actor family (`B4`, `B15`).
-#[cfg(feature = "remote")]
-#[derive(Debug)]
-pub struct ExposedVirtualActors<Actor, Key, Factory = DefaultVirtualFactory<Actor>> {
-    registration: VirtualActorsSpec<Actor, Key, Factory>,
-}
-
-#[cfg(feature = "remote")]
-impl<Actor, Key, Factory> VirtualActorsSpec<Actor, Key, Factory> {
-    /// Expose this virtual keyed actor family on the mesh, routing each verified
-    /// remote call by its `#[bombay(route_key)]` parameter to an isolated per-key
-    /// actor activation (`B4`, `B15`).
-    pub fn expose_keyed(self) -> ExposedVirtualActors<Actor, Key, Factory>
-    where
-        Actor: KeyedRemoteActor<RouteKey = Key>,
-        Key: Ord + Hash + Clone + Send + Sync + 'static,
-    {
-        ExposedVirtualActors { registration: self }
-    }
-}
-
-#[cfg(feature = "remote")]
-impl<Actor, Key, Factory, Store, Identity> Registration<Store, Identity, ExposedRegistration>
-    for ExposedVirtualActors<Actor, Key, Factory>
-where
-    Actor: KeyedRemoteActor<RouteKey = Key>,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
-    VirtualActorsSpec<Actor, Key, Factory>:
-        StartEntry<Key = VirtualActorsKey<Actor, Key>, Started = StartedVirtualActors<Actor, Key>>,
-    Identity: Meshed,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self {
-        self
-    }
-}
-
-#[cfg(feature = "remote")]
-impl<Actor, Key, Factory> StartEntry for ExposedVirtualActors<Actor, Key, Factory>
-where
-    Actor: KeyedRemoteActor<RouteKey = Key>,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
-    VirtualActorsSpec<Actor, Key, Factory>:
-        StartEntry<Key = VirtualActorsKey<Actor, Key>, Started = StartedVirtualActors<Actor, Key>>,
-{
-    type Key = VirtualActorsKey<Actor, Key>;
-    type Started = StartedVirtualActors<Actor, Key>;
-
-    fn check(&self) -> Result<(), StartupRefusal> {
-        StartEntry::check(&self.registration)
-    }
-
-    fn exposed_protocol() -> Option<&'static str> {
-        Some(<Actor as RemoteActor>::PROTOCOL)
-    }
-
-    fn exposed_schema_version() -> core::num::NonZeroU64 {
-        <Actor as RemoteActor>::SCHEMA_VERSION
-    }
-
-    fn start(
-        self,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<StartedVirtualActors<Actor, Key>, StartupRefusal>> + Send + '_
-    {
-        StartEntry::start(self.registration, custody)
-    }
-
-    async fn expose<Id: crate::remote_adapter::MeshIdentity>(
-        started: &StartedVirtualActors<Actor, Key>,
-        mesh: &Arc<crate::remote_adapter::Mesh<Id>>,
-    ) -> Result<Option<crate::remote_adapter::Exposure>, crate::remote_adapter::MeshStartupError>
-    {
-        let responder = KeyedDispatcher::<Actor, _> {
-            target: VirtualActors::from_started(started),
-            actor: PhantomData,
-        };
-        mesh.expose(<Actor as RemoteActor>::PROTOCOL, responder)
-            .await
-            .map(Some)
     }
 }

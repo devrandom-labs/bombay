@@ -15,8 +15,11 @@ mod control;
 mod errors;
 mod identity;
 
-pub(crate) use control::check_request_authority_revision;
-pub use control::{EndpointSelectionReport, EvictionReport, MeshControl, MeshControlError};
+pub use control::{
+    EndpointSelectionReport, EvictionReport, MeshControl, MeshControlError,
+    TopicSubscriberEvictionReport,
+};
+pub(crate) use control::{check_request_authority_revision, check_request_floors};
 pub use errors::{
     MeshCloseError, MeshStartupError, RemoteCallError, RemoteRefusal, RemoteUncertainty,
 };
@@ -50,16 +53,17 @@ use super::placement::{DeclaredDiscovery, PlacedSessionEnd};
 use super::query_execution::RemoteCaller;
 use super::query_execution::WrongHostRechecks;
 use super::topic::{TopicLifecycleRegistry, TopicSequenceKey};
-use super::{TransportSession, json};
+use super::{TransportSession, TransportStartupError, json};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
 use crate::domain::wire::query::{
     OperationMutability, OwnershipEpoch, QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
 };
+use crate::local::identity::check_assurance;
 use crate::ports::identity::{
-    AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode, EvidenceClaims,
-    ForwardingRefusal, IdentityAssurance, NodeAid, OperationPermission, PrincipalAid,
-    ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding, RouteCache,
-    RuntimeSessionId, VerificationContext, VerificationFailure, VerificationInput, check_assurance,
+    AuthorityRevision, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode,
+    EvidenceClaims, ForwardingRefusal, IdentityAssurance, NodeAid, OperationPermission,
+    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    RouteCache, RuntimeSessionId, VerificationContext, VerificationFailure, VerificationInput,
 };
 
 const KEY_PREFIX: &str = "bombay/v1";
@@ -90,6 +94,7 @@ pub(crate) enum InboundRefusal<ProviderError> {
     Unverified(VerificationFailure<ProviderError>),
     Claims,
     Replay(ReplayRefusal),
+    TopicsClosed,
 }
 
 /// What an admitted request may do.
@@ -303,6 +308,20 @@ impl<Id: MeshIdentity> Mesh<Id> {
         check_assurance(mode, assurance).map_err(MeshStartupError::Identity)?;
         let _validated_node_key =
             node_key(identity.deployment(), identity.node_aid()).map_err(MeshStartupError::Key)?;
+        let limits = identity.wire_limits();
+        let limit_bytes = limits
+            .input_bytes
+            .get()
+            .saturating_add(limits.proof_bytes.get());
+        let deliverable_bytes = identity.network().max_deliverable_message_bytes();
+        if limit_bytes > deliverable_bytes {
+            return Err(MeshStartupError::Transport(
+                TransportStartupError::WireLimitsExceedTransport {
+                    limit_bytes,
+                    deliverable_bytes,
+                },
+            ));
+        }
         let session = TransportSession::open(identity.network())
             .await
             .map_err(MeshStartupError::Transport)?;
@@ -331,7 +350,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 runtime: runtime.clone(),
             },
             controller: PrincipalAid::from(identity.node_aid().clone()),
-            limits: identity.wire_limits(),
+            limits,
             outbound_queries,
             started_at: Instant::now(),
             route_cache: Mutex::new(route_cache),
@@ -561,14 +580,15 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 authorize_hosting: |binding: &RequestBinding, expected_epoch| {
                     self.identity.authorize_hosting(binding, expected_epoch)
                 },
-                authorize_domain: |_binding: &RequestBinding| Ok(()),
+                authorize_domain: |_binding: &RequestBinding, _claims: &Arc<EvidenceClaims>| Ok(()),
             },
         )
         .await
     }
 
     /// Check one publisher-boundary signed topic subscription / replay request (`B6`)
-    /// through the canonical inbound proof, replay, and ACL pipeline.
+    /// through the canonical inbound proof, replay, and ACL pipeline, then against
+    /// the per-topic subscriber floors (`B18`).
     pub(crate) async fn admit_topic_subscription(
         &self,
         protected: &[u8],
@@ -576,23 +596,48 @@ impl<Id: MeshIdentity> Mesh<Id> {
         gate_protocol: &ProtocolName,
         topic: &crate::ports::topic::TopicName,
     ) -> Result<Admission, InboundRefusal<Id::Error>> {
-        self.verify_and_admit_request(
-            protected,
-            proof,
-            gate_protocol,
-            InboundAdmissionPolicy {
-                required_permission: |method: &str| {
-                    (method == "subscribe").then_some(OperationPermission::Send)
+        let mut verified = None;
+        let mut admission = self
+            .verify_and_admit_request(
+                protected,
+                proof,
+                gate_protocol,
+                InboundAdmissionPolicy {
+                    required_permission: |method: &str| {
+                        (method == "subscribe").then_some(OperationPermission::Send)
+                    },
+                    required_mutability: |_method: &str| Some(OperationMutability::Mutating),
+                    authorize_hosting: |_binding: &RequestBinding, _expected_epoch| Ok(None),
+                    authorize_domain: |binding: &RequestBinding, claims: &Arc<EvidenceClaims>| {
+                        self.identity
+                            .authorize_topic_subscribe(&binding.caller, topic)?;
+                        self.check_remote_topic_subscriber(topic, claims)?;
+                        verified = Some(Arc::clone(claims));
+                        Ok(())
+                    },
                 },
-                required_mutability: |_method: &str| Some(OperationMutability::Mutating),
-                authorize_hosting: |_binding: &RequestBinding, _expected_epoch| Ok(None),
-                authorize_domain: |binding: &RequestBinding| {
-                    self.identity
-                        .authorize_topic_subscribe(&binding.caller, topic)
-                },
-            },
-        )
-        .await
+            )
+            .await?;
+        // Only now has the request reserved its sequence, so a replay adds no session.
+        let refused = match (&admission, &verified) {
+            (Admission::Call { binding, .. }, Some(claims)) => self
+                .remember_remote_topic_subscriber(topic, claims)
+                .err()
+                .map(|denial| Admission::Denied {
+                    binding: binding.clone(),
+                    denial,
+                }),
+            _ => None,
+        };
+        if let Some(denied) = refused {
+            admission = denied;
+        }
+        // Closing discards the floors, so nothing can be admitted, but a peer whose
+        // authority still holds must see uncertainty and not a signed denial.
+        if matches!(admission, Admission::Denied { .. }) && self.is_topics_closed() {
+            return Err(InboundRefusal::TopicsClosed);
+        }
+        Ok(admission)
     }
 
     async fn verify_and_admit_request<Perm, Mutab, HostAuth, DomainAuth>(
@@ -612,7 +657,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
             Option<crate::domain::wire::query::OwnershipEpoch>,
             crate::domain::wire::query::ResponderGrantRefusal,
         >,
-        DomainAuth: FnOnce(&RequestBinding) -> Result<(), AuthorizationDenial>,
+        DomainAuth:
+            FnOnce(&RequestBinding, &Arc<EvidenceClaims>) -> Result<(), AuthorizationDenial>,
     {
         let InboundAdmissionPolicy {
             required_permission,
@@ -663,7 +709,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         if let Err(denial) = self.identity.authorize_inbound(&claims, &binding) {
             return Ok(Admission::Denied { binding, denial });
         }
-        if let Err(denial) = authorize_domain(&binding) {
+        if let Err(denial) = authorize_domain(&binding, &claims) {
             return Ok(Admission::Denied { binding, denial });
         }
         // Reserving re-checks under the lock: of two identical concurrent
@@ -677,9 +723,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 });
             }
             let caller_revision = if binding.caller.principal == binding.grant_issuer {
-                binding.authority_revision
+                AuthorityRevision::new(binding.authority_revision)
             } else {
-                0
+                AuthorityRevision::ZERO
             };
             replay.reserve_at_revision(&binding.caller, binding.sequence, caller_revision)
         };

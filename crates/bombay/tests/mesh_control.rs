@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
-use bombay::ports::identity::PrincipalAid;
+use bombay::ports::identity::{PrincipalAid, RevocationFloorState};
 use bombay::prelude::*;
 use bombay::remote::{
     AuthorizationDenial, AuthorizationRefusal, ConfiguredIdentity, ConnectEndpoints, DeploymentId,
@@ -356,11 +356,12 @@ async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_han
         let revoked_principal = PrincipalAid::from(node_aid(PEER_PUB_AID));
         let report = host_app
             .mesh_control()
-            .evict_principal(revoked_principal.clone(), 2)
+            .evict_principal(revoked_principal.clone(), AuthorityRevision::new(2))
             .await;
         assert_eq!(report.evicted_replay_sessions, 1);
         assert_eq!(report.evicted_routes, 1);
         assert_eq!(report.evicted_topic_handles, 0);
+        assert_eq!(report.floor_state, RevocationFloorState::Exact);
 
         assert_stale_revisions_denied(&peer_to_host, &caller_rev).await;
         assert_rotated_topic_publication(
@@ -425,13 +426,19 @@ async fn verify_post_rotation_and_local_eviction(
     );
     let dup_report = host_app
         .mesh_control()
-        .evict_principal(PrincipalAid::from(node_aid(PEER_PUB_AID)), 2)
+        .evict_principal(
+            PrincipalAid::from(node_aid(PEER_PUB_AID)),
+            AuthorityRevision::new(2),
+        )
         .await;
     assert_eq!(dup_report.evicted_replay_sessions, 0);
 
     let local_evict = host_app
         .mesh_control()
-        .evict_principal(PrincipalAid::from(node_aid(LAN_ROUTER_AID)), 1)
+        .evict_principal(
+            PrincipalAid::from(node_aid(LAN_ROUTER_AID)),
+            AuthorityRevision::new(1),
+        )
         .await;
     assert_eq!(local_evict.evicted_topic_handles, 1);
     assert!(matches!(
@@ -515,7 +522,7 @@ async fn b11_evict_principal_fences_delegated_leaf_replay_sessions_and_grant_iss
         // M-1B: evict the leaf principal at floor 1 even though its request carried issuer rev 5!
         let leaf_rpc_evict = host_app
             .mesh_control()
-            .evict_principal(leaf_principal.clone(), 1)
+            .evict_principal(leaf_principal.clone(), AuthorityRevision::new(1))
             .await;
         assert_eq!(
             leaf_rpc_evict.evicted_replay_sessions, 1,
@@ -533,9 +540,16 @@ async fn b11_evict_principal_fences_delegated_leaf_replay_sessions_and_grant_iss
         assert_delegated_topic_evictions(
             &leaf_app,
             &leaf_topic_auth,
+            topic.clone(),
+            issuer_principal.clone(),
+            leaf_principal,
+        )
+        .await;
+        assert_a_lower_eviction_applies_the_recorded_floor(
+            &leaf_app,
+            &leaf_topic_auth,
             topic,
             issuer_principal,
-            leaf_principal,
         )
         .await;
 
@@ -562,7 +576,7 @@ async fn assert_delegated_topic_evictions(
         .expect("opens rev-5 delegated publisher");
     let issuer_topic_evict = leaf_app
         .mesh_control()
-        .evict_principal(issuer_principal.clone(), 6)
+        .evict_principal(issuer_principal.clone(), AuthorityRevision::new(6))
         .await;
     assert_eq!(
         issuer_topic_evict.evicted_topic_handles, 1,
@@ -582,7 +596,7 @@ async fn assert_delegated_topic_evictions(
         .expect("opens rev-7 delegated publisher");
     let leaf_topic_evict = leaf_app
         .mesh_control()
-        .evict_principal(leaf_principal, 1)
+        .evict_principal(leaf_principal, AuthorityRevision::new(1))
         .await;
     assert_eq!(
         leaf_topic_evict.evicted_topic_handles, 1,
@@ -595,4 +609,31 @@ async fn assert_delegated_topic_evictions(
 
     delegated_pub_v5.close().await.expect("close v5");
     delegated_pub_v7.close().await.expect("close v7");
+}
+
+async fn assert_a_lower_eviction_applies_the_recorded_floor(
+    leaf_app: &RouterApp,
+    leaf_topic_auth: &SimulatedTopicAuthority,
+    topic: TopicName,
+    issuer_principal: PrincipalAid,
+) {
+    // The recorded floor of 6 outlives a later, lower eviction, which must therefore still
+    // end a handle that rests on revision 5.
+    leaf_topic_auth.set_grant_issuer(topic.clone(), issuer_principal.clone(), 5);
+    let delegated_pub_stale = leaf_app
+        .topic_publisher::<RouterCounter, String, _>(topic, TopicPublisherConfig::standard())
+        .await
+        .expect("opens another rev-5 delegated publisher");
+    let out_of_order_evict = leaf_app
+        .mesh_control()
+        .evict_principal(issuer_principal, AuthorityRevision::new(2))
+        .await;
+    assert_eq!(out_of_order_evict.evicted_topic_handles, 1);
+    assert!(matches!(
+        delegated_pub_stale
+            .publish(&"fenced-by-recorded-floor".to_owned())
+            .await,
+        Err(TopicPublishError::Revoked(AuthorizationRefusal::Stale))
+    ));
+    delegated_pub_stale.close().await.expect("close stale");
 }

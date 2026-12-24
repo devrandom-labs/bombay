@@ -652,3 +652,13 @@ fn aggregates_need_a_store_and_a_registration() {
     cases.compile_fail("tests/compile/fail/aggregate_requires_store.rs");
     cases.compile_fail("tests/compile/fail/aggregate_lookup_requires_registration.rs");
 }
+
+#[test]
+#[cfg_attr(
+    not(feature = "axum"),
+    ignore = "these snapshots are recorded with axum enabled (--all-features); without axum rustc prints Json instead of mnesis_store::Json (#779)"
+)]
+fn read_only_entities_have_no_write_or_lifecycle_methods() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/compile/fail/read_only_entities_cannot_write.rs");
+}

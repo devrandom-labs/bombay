@@ -28,14 +28,14 @@ pub use mesh::{
     CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, EndpointSelectionReport,
     EvictionReport, HIGH_ASSURANCE_MESH_WIRE_LIMITS, InboundCall, MeshCloseError, MeshControl,
     MeshControlError, MeshIdentity, MeshStartupError, MeshWireLimits, RemoteCallError,
-    RemoteRefusal, RemoteUncertainty,
+    RemoteRefusal, RemoteUncertainty, TopicSubscriberEvictionReport,
 };
 pub(crate) use mesh::{Exposure, Mesh, Responder, actor_key};
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 pub use network::{
     ConnectEndpoints, ConnectStrategy, ConnectionEndpoints, CredentialSource, LinkKeepAlive,
-    LinkKeepAliveError, Network, NetworkLayout, NetworkLayoutKind,
+    LinkKeepAliveError, Network, NetworkLayout, NetworkLayoutKind, WireProfile,
 };
 pub use outbox::{
     InboundOutboxDelivery, OUTBOX_WIRE_SCHEMA_VERSION, OutboxDeliveryOutcome, OutboxExposure,
@@ -83,12 +83,13 @@ pub use crate::domain::wire::query::{
 pub use crate::domain::wire::{discovery, json, key, query, topic as topic_wire};
 pub use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
-    AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
-    AuthorizationRefusal, CallContext, CompatibilityRefusal, CompatibilityRequirement,
-    DeploymentId, DirectRoute, DiscoveryEpoch, ForwardingHop, ForwardingLimits,
-    ForwardingProvenance, ForwardingRefusal, ForwardingSupport, HostingGrant, IdentityStartupError,
-    IssuerAuthority, NodeAdvertisement, NodeAid, OperationPermission, RouteCache, RouteCacheConfig,
-    RouteResolution, RouteTime, RouteUpdate, WithdrawalUpdate,
+    AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorityRevision,
+    AuthorizationDenial, AuthorizationRefusal, CallContext, CompatibilityRefusal,
+    CompatibilityRequirement, DeploymentId, DirectRoute, DiscoveryEpoch, ForwardingHop,
+    ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, HostingGrant,
+    IdentityStartupError, IssuerAuthority, NodeAdvertisement, NodeAid, OperationPermission,
+    RevocationFloorState, RouteCache, RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate,
+    WithdrawalUpdate,
 };
 pub use crate::ports::topic::{
     InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig, MAX_TOPIC_NAME_BYTES,

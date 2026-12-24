@@ -12,6 +12,7 @@ mod forwarding;
 mod grant;
 mod identity;
 mod replay;
+mod revocation;
 mod topic;
 
 pub use cache::{
@@ -45,7 +46,10 @@ pub use identity::{
     RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
     VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
-pub use replay::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
+pub use replay::{
+    PrincipalEviction, ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted,
+};
+pub use revocation::{AuthorityRevision, RevocationFloorState, RevocationFloors};
 pub use topic::{
     BoundedTopicIngress, MAX_TOPIC_NAME_BYTES, PublisherKey, RecycledIngressItem,
     SubscriberOverflowNotice, SubscriberOverflowPolicy, TopicAuthorityRequest,

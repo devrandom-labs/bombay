@@ -4,21 +4,21 @@ use core::future::Future;
 use core::hash::Hash;
 #[cfg(feature = "durable")]
 use core::num::NonZeroUsize;
-use core::pin::Pin;
-use core::task::{Context, Poll};
 #[cfg(bombay_entity_loom)]
 use loom::sync::Arc as DirectoryArc;
 #[cfg(not(bombay_entity_loom))]
 use std::sync::Arc as DirectoryArc;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+#[cfg(feature = "durable")]
+use std::sync::Weak;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(feature = "durable")]
 use tokio::sync::Semaphore;
 
-use crate::observe::{AffineObservation, Publisher, affine_pair};
+use crate::observe::{Publisher, affine_pair};
 
-#[cfg(feature = "durable")]
-use super::directory::SlotSettlement;
-use super::directory::{InstalledEffectSource, InstalledSlotDecision, Slot, SlotRow};
+use super::directory::{
+    InstalledEffectSource, InstalledSlotDecision, Slot, SlotRow, SlotSettlement,
+};
 #[cfg(feature = "durable")]
 use super::durable::BarrierPending;
 use super::lifecycle::{PendingSlotRetirement, SlotDrainDisposition};
@@ -29,6 +29,9 @@ use super::{
     LifecyclePhase, LocalDirectory, Refusal, RetirementMode, SlotEffect, SlotEvent,
     TransitionEvidence, UnsettledEntity,
 };
+
+mod dispatch;
+use dispatch::DispatchWait;
 
 /// Exact-incarnation capabilities returned by transactional activation.
 pub struct Activated<E, L> {
@@ -410,44 +413,53 @@ where
         entity_id: EntityId<Id>,
         command: Command,
     ) -> Result<DispatchWait<Id, Command, Port>, AdmissionFailure<Command>> {
-        let (observation, activation_id, dispatch_id) = {
-            let admission = self
-                .inner
-                .admission
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match *admission {
-                EntityAdmission::Open => {}
-                EntityAdmission::Closed => {
-                    return Err(AdmissionFailure::Refused {
-                        command,
-                        reason: Refusal::Shutdown,
-                    });
-                }
+        let admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.dispatch_under(&admission, origin, entity_id, command)
+    }
+
+    /// Dispatch while the caller holds the family's admission lock. Every
+    /// activation starts under it, so a slot the caller just found settled still is.
+    fn dispatch_under(
+        &self,
+        admission: &MutexGuard<'_, EntityAdmission>,
+        origin: Port::Origin,
+        entity_id: EntityId<Id>,
+        command: Command,
+    ) -> Result<DispatchWait<Id, Command, Port>, AdmissionFailure<Command>> {
+        match **admission {
+            EntityAdmission::Open => {}
+            EntityAdmission::Closed => {
+                return Err(AdmissionFailure::Refused {
+                    command,
+                    reason: Refusal::Shutdown,
+                });
             }
-            let (publisher, observation) = affine_pair();
-            let pending = PendingCommand {
-                origin,
-                command,
-                publisher,
-            };
-            let dispatched = self
-                .inner
-                .directory
-                .dispatch(entity_id.clone(), pending)
-                .map_err(|error| match error {
-                    DirectoryError::ActivationIdsExhausted(pending) => {
-                        AdmissionFailure::ActivationIdsExhausted(pending.command)
-                    }
-                    DirectoryError::DispatchIdsExhausted(pending) => {
-                        AdmissionFailure::DispatchIdsExhausted(pending.command)
-                    }
-                })?;
-            let dispatch_id = dispatched.dispatch_id;
-            let activation_id = dispatched.decision.activation_id;
-            self.inner.interpret(dispatched.decision);
-            (observation, activation_id, dispatch_id)
+        }
+        let (publisher, observation) = affine_pair();
+        let pending = PendingCommand {
+            origin,
+            command,
+            publisher,
         };
+        let dispatched = self
+            .inner
+            .directory
+            .dispatch(entity_id.clone(), pending)
+            .map_err(|error| match error {
+                DirectoryError::ActivationIdsExhausted(pending) => {
+                    AdmissionFailure::ActivationIdsExhausted(pending.command)
+                }
+                DirectoryError::DispatchIdsExhausted(pending) => {
+                    AdmissionFailure::DispatchIdsExhausted(pending.command)
+                }
+            })?;
+        let dispatch_id = dispatched.dispatch_id;
+        let activation_id = dispatched.decision.activation_id;
+        self.inner.interpret(dispatched.decision);
         Ok(DispatchWait {
             observation,
             entity_id,
@@ -703,7 +715,7 @@ where
         match settlement {
             SlotSettlement::Settled => Ok(()),
             SlotSettlement::Activating => Err(BarrierPending::Activating),
-            SlotSettlement::Fence(endpoint) => self
+            SlotSettlement::Fence(endpoint) | SlotSettlement::Delivering(endpoint) => self
                 .inner
                 .port
                 .fence(endpoint)
@@ -815,76 +827,6 @@ where
 
     pub(crate) fn port(&self) -> &Port {
         &self.inner.port
-    }
-}
-
-pub(crate) struct DispatchWait<Identity, Command, Port>
-where
-    Identity: Clone + Eq + Hash + Send + Sync + 'static,
-    Command: Send + 'static,
-    Port: LocalEntityRuntime<Identity, Command>,
-{
-    observation: AffineObservation<Result<(), AdmissionFailure<Command>>>,
-    entity_id: EntityId<Identity>,
-    activation_id: Option<ActivationId>,
-    dispatch_id: DispatchId,
-    runtime: Weak<Runtime<Identity, Command, Port>>,
-}
-
-// The observation owns its pinned state in a heap-stable slot and is Unpin.
-// No other field is projected as pinned or refers into this future.
-impl<Identity, Command, Port> Unpin for DispatchWait<Identity, Command, Port>
-where
-    Identity: Clone + Eq + Hash + Send + Sync + 'static,
-    Command: Send + 'static,
-    Port: LocalEntityRuntime<Identity, Command>,
-{
-}
-
-impl<Identity, Command, Port> Future for DispatchWait<Identity, Command, Port>
-where
-    Identity: Clone + Eq + Hash + Send + Sync + 'static,
-    Command: Send + 'static,
-    Port: LocalEntityRuntime<Identity, Command>,
-{
-    type Output = Result<(), AdmissionFailure<Command>>;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let observation = Pin::new(&mut this.observation);
-        match observation.poll(context) {
-            Poll::Ready(result) => {
-                this.activation_id.take();
-                Poll::Ready(result)
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl<Identity, Command, Port> Drop for DispatchWait<Identity, Command, Port>
-where
-    Identity: Clone + Eq + Hash + Send + Sync + 'static,
-    Command: Send + 'static,
-    Port: LocalEntityRuntime<Identity, Command>,
-{
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.upgrade()
-            && let Some(activation_id) = self.activation_id.take()
-        {
-            let admission = runtime
-                .admission
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if matches!(*admission, EntityAdmission::Closed) {
-                return;
-            }
-            let decision =
-                runtime
-                    .directory
-                    .cancel_waiter(&self.entity_id, activation_id, self.dispatch_id);
-            runtime.interpret(decision);
-        }
     }
 }
 

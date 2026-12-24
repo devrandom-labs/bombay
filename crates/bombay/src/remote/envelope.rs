@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::de::{DeserializeOwned, IgnoredAny};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::binary_envelope::{
@@ -24,10 +24,10 @@ use crate::domain::wire::query::{
     decode_reply_frame as decode_domain_reply_frame,
 };
 use crate::ports::identity::{
-    ActorHost, ActorName, CallerSession, DeploymentId, DiscoveryEpoch, ForwardingHop,
-    ForwardingLimits, ForwardingProvenance, ForwardingRefusal, IdentifierError, IdentityNameError,
-    NodeAid, Operation, OperationName, OperationPermission, PrincipalAid, ProtocolName,
-    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
+    ActorHost, ActorName, AuthorityRevision, CallerSession, DeploymentId, DiscoveryEpoch,
+    ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal, IdentifierError,
+    IdentityNameError, NodeAid, Operation, OperationName, OperationPermission, PrincipalAid,
+    ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
 };
 
 /// The only envelope version this build encodes and accepts.
@@ -103,6 +103,20 @@ struct WireForwardingHop {
     runtime: Box<str>,
 }
 
+// Transparent: a revision is a bare integer on the wire. The impls live here and
+// not on the type because the sans-IO auth domain compiles without Serde.
+impl Serialize for AuthorityRevision {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.get().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AuthorityRevision {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        u64::deserialize(deserializer).map(Self::new)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WireBinding {
@@ -121,7 +135,7 @@ pub(crate) struct WireBinding {
     actor_generation: u64,
     sequence: u64,
     grant_issuer: Box<str>,
-    authority_revision: u64,
+    authority_revision: AuthorityRevision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     forwarding: Option<Vec<WireForwardingHop>>,
 }
@@ -240,7 +254,7 @@ impl TryFrom<&RequestBinding> for WireBinding {
             actor_generation: binding.target.generation,
             sequence: binding.sequence,
             grant_issuer: binding.grant_issuer.to_qb64().into(),
-            authority_revision: binding.authority_revision,
+            authority_revision: AuthorityRevision::new(binding.authority_revision),
             forwarding: binding.forwarding.as_ref().map(|provenance| {
                 provenance
                     .hops()
@@ -328,7 +342,7 @@ impl TryFrom<WireBinding> for RequestBinding {
             },
             sequence: wire.sequence,
             grant_issuer: identifier::<PrincipalAid>("grant_issuer", &wire.grant_issuer)?,
-            authority_revision: wire.authority_revision,
+            authority_revision: wire.authority_revision.get(),
             forwarding,
         })
     }
@@ -790,6 +804,15 @@ mod tests {
             authority_revision: 1,
             forwarding: None,
         }
+    }
+
+    #[test]
+    fn an_authority_revision_is_a_bare_integer_on_the_wire() {
+        let revision = AuthorityRevision::new(u64::MAX);
+        let encoded = serde_json::to_string(&revision).expect("encodes");
+        assert_eq!(encoded, "18446744073709551615");
+        let decoded: AuthorityRevision = serde_json::from_str(&encoded).expect("decodes");
+        assert_eq!(decoded, revision);
     }
 
     #[test]

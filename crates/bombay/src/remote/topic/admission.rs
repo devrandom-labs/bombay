@@ -68,8 +68,15 @@ pub enum TopicReplayCompleteness {
     /// Additional buffered frames remain; issue another query with
     /// `after_sequence = Some(resume_after_sequence)` to fetch the next page.
     Page {
-        /// Highest sequence number included in `replayed` (or the skipped oversized watermark).
+        /// Highest sequence number included in `replayed`.
         resume_after_sequence: u64,
+    },
+    /// The next buffered frame breaks a wire limit even in a reply of its own, so `replayed`
+    /// is empty and nothing was skipped. A caller that accepts losing this frame
+    /// resumes with `after_sequence = Some(sequence)`.
+    OversizedFrame {
+        /// Sequence number of the frame that cannot be replayed.
+        sequence: u64,
     },
 }
 
@@ -169,12 +176,9 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
                 .is_none_or(|after| frame.sequence > after)
         })
         .collect();
-    let Some(reply_bytes) = fit_paginated_admission_reply(
-        topic.as_str(),
-        &binding,
-        &candidates,
-        limits.input_bytes.get(),
-    ) else {
+    let Some(reply_bytes) =
+        fit_paginated_admission_reply(topic.as_str(), &binding, &candidates, limits)
+    else {
         return;
     };
     let Ok(sealed) = mesh.seal(reply_bytes, ProofSubject::Reply(&binding)).await else {
@@ -195,12 +199,13 @@ fn fit_paginated_admission_reply(
     topic_name: &str,
     binding: &RequestBinding,
     candidates: &[&TopicReplayedFrame],
-    max_reply_bytes: usize,
+    limits: &json::Limits,
 ) -> Option<Vec<u8>> {
-    // Greedily estimate how many candidate frames can fit within `max_reply_bytes`
-    // (reserving 768 bytes for reply envelope headers) and step down if exact
-    // serialization with JSON escaping slightly exceeds `max_reply_bytes`.
-    let payload_budget = max_reply_bytes.saturating_sub(768);
+    // Greedily estimate how many candidate frames can fit within `input_bytes`
+    // (reserving 768 bytes for reply envelope headers) and step down if the exact
+    // encoding breaks any limit the receiver checks. A payload travels as one string,
+    // so it can break `token_bytes` in a reply that is small enough.
+    let payload_budget = limits.input_bytes.get().saturating_sub(768);
     let mut running_bytes = 0usize;
     let mut take_count = 0usize;
     for frame in candidates {
@@ -220,15 +225,14 @@ fn fit_paginated_admission_reply(
             .iter()
             .map(|frame| (*frame).clone())
             .collect();
-        let completeness = if take_count >= candidates.len() {
-            TopicReplayCompleteness::Complete
-        } else {
-            let resume_after_sequence = replayed
-                .last()
-                .map_or_else(|| candidates[0].sequence, |last| last.sequence);
-            TopicReplayCompleteness::Page {
-                resume_after_sequence,
-            }
+        let completeness = match (replayed.last(), candidates.get(take_count)) {
+            (_, None) => TopicReplayCompleteness::Complete,
+            (Some(last), Some(_)) => TopicReplayCompleteness::Page {
+                resume_after_sequence: last.sequence,
+            },
+            (None, Some(oversized)) => TopicReplayCompleteness::OversizedFrame {
+                sequence: oversized.sequence,
+            },
         };
         let reply = TopicSubscriptionAdmission {
             topic: topic_name.to_owned(),
@@ -236,7 +240,7 @@ fn fit_paginated_admission_reply(
             completeness,
         };
         if let Ok(encoded) = envelope::encode_reply(binding, &reply)
-            && encoded.len() <= max_reply_bytes
+            && json::check(&encoded, &[], limits).is_ok()
         {
             return Some(encoded);
         }
@@ -500,5 +504,123 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroUsize;
+
+    use super::super::tests::subscribe_binding;
+    use super::*;
+
+    const REPLY_BYTES: usize = 2_048;
+
+    fn limited(input_bytes: usize, token_bytes: usize) -> json::Limits {
+        json::Limits {
+            input_bytes: NonZeroUsize::new(input_bytes).expect("positive input bytes"),
+            token_bytes: NonZeroUsize::new(token_bytes).expect("positive token bytes"),
+            ..json::Limits::standard()
+        }
+    }
+
+    fn frame(sequence: u64, payload_bytes: usize) -> TopicReplayedFrame {
+        TopicReplayedFrame {
+            sequence,
+            payload_json: format!("\"{}\"", "x".repeat(payload_bytes)).into_boxed_str(),
+        }
+    }
+
+    fn fit(frames: &[TopicReplayedFrame], limits: &json::Limits) -> TopicSubscriptionAdmission {
+        let binding = subscribe_binding("subscriber-rt");
+        let candidates: Vec<&TopicReplayedFrame> = frames.iter().collect();
+        let encoded = fit_paginated_admission_reply("events/orders", &binding, &candidates, limits)
+            .expect("the reply envelope fits");
+        json::check(&encoded, &[], limits).expect("the receiver accepts the reply");
+        envelope::decode_reply(&encoded, &binding).expect("the reply decodes")
+    }
+
+    #[test]
+    fn an_oversized_next_frame_is_reported_and_never_skipped() {
+        let limits = limited(REPLY_BYTES, REPLY_BYTES);
+        let frames = [frame(6, 16), frame(7, REPLY_BYTES), frame(8, 16)];
+        // Frames before it are delivered first, and then the next query meets it.
+        let page = fit(&frames, &limits);
+        assert_eq!(page.replayed, frames[..1]);
+        assert_eq!(
+            page.completeness,
+            TopicReplayCompleteness::Page {
+                resume_after_sequence: 6
+            }
+        );
+        // The answer is the same whether or not another frame follows it.
+        for remaining in [&frames[1..], &frames[1..2]] {
+            assert_eq!(
+                fit(remaining, &limits),
+                TopicSubscriptionAdmission {
+                    topic: "events/orders".to_owned(),
+                    replayed: Vec::new(),
+                    completeness: TopicReplayCompleteness::OversizedFrame { sequence: 7 },
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_beyond_the_token_limit_is_reported_and_never_dropped() {
+        const TOKEN_BYTES: usize = 128;
+        let limits = limited(REPLY_BYTES, TOKEN_BYTES);
+        // The quotes around the text are part of the token.
+        let frames = [
+            frame(1, TOKEN_BYTES - 2),
+            frame(2, TOKEN_BYTES - 1),
+            frame(3, 16),
+        ];
+        let complete = fit(&frames[..1], &limits);
+        assert_eq!(complete.replayed, frames[..1]);
+        assert_eq!(complete.completeness, TopicReplayCompleteness::Complete);
+
+        let page = fit(&frames, &limits);
+        assert_eq!(page.replayed, frames[..1]);
+        assert_eq!(
+            page.completeness,
+            TopicReplayCompleteness::Page {
+                resume_after_sequence: 1
+            }
+        );
+        let refused = fit(&frames[1..], &limits);
+        assert_eq!(refused.replayed, []);
+        assert_eq!(
+            refused.completeness,
+            TopicReplayCompleteness::OversizedFrame { sequence: 2 }
+        );
+    }
+
+    #[test]
+    fn a_reply_without_oversized_frames_stays_complete() {
+        let limits = limited(REPLY_BYTES, REPLY_BYTES);
+        let frames = [frame(1, 16), frame(2, 16)];
+        let complete = fit(&frames, &limits);
+        assert_eq!(complete.replayed, frames);
+        assert_eq!(complete.completeness, TopicReplayCompleteness::Complete);
+
+        let empty = fit(&[], &limits);
+        assert_eq!(empty.replayed, []);
+        assert_eq!(empty.completeness, TopicReplayCompleteness::Complete);
+    }
+
+    #[test]
+    fn no_reply_is_fabricated_when_even_the_envelope_does_not_fit() {
+        let binding = subscribe_binding("subscriber-rt");
+        let oversized = frame(7, REPLY_BYTES);
+        assert_eq!(
+            fit_paginated_admission_reply(
+                "events/orders",
+                &binding,
+                &[&oversized],
+                &limited(64, REPLY_BYTES)
+            ),
+            None
+        );
     }
 }

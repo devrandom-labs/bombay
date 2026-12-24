@@ -4,27 +4,26 @@ use core::fmt;
 use core::future::{Future, poll_fn};
 use core::hash::Hash;
 use core::ops::Deref;
-use core::pin::{Pin, pin};
-use core::task::{Context, Poll};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::pin::pin;
+use core::task::Poll;
 use std::sync::Arc;
 
 use behavior::{
-    ActionItem, Actions, Behavior, BehaviorActed, EstablishedRecipient, InterpretItem,
-    InterpreterRequest, InterpreterRequests, ItemSettlement, Never, NoBirthProtocols,
-    NoReturnToEmitter, OwnedItem, Protocol, User,
+    Actions, AllocationRejection, Behavior, BehaviorActed, EstablishedRecipient,
+    InterpreterRequests, Never, Protocol, User,
 };
 use behavior_actors::pool::queue::{AdmissionRejection, QueuedReturnReason};
 use behavior_actors::pool::router::{KeyedAdmissionRejection, KeyedQueuedReturnReason};
 use behavior_actors::{FinalizeOnShutdown, StopOnShutdown};
+use communication::TrySendError;
 
+use super::answer::{Answer, CallReply, ReplyHandle};
 use super::keyed_pool::{KeyedPooled, KeyedSubmit};
 use super::pool::{PoolRoute, Pooled};
 use super::root::RootBehavior;
 use super::supervision::Supervised;
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::capabilities::ApplicationCapabilities;
-use crate::interface::{ExternalActorError, ExternalTarget};
+use crate::interface::{ExternalActorError, ExternalTarget, try_send_from};
 use crate::local::endpoint::SendError;
 use crate::local::reply::{AwaitedReply, CallError, Reply, correlate};
 
@@ -91,6 +90,14 @@ pub trait CastCalls: RegisteredActor {
     type CastClient: From<LocalClient<Self>>;
 }
 
+/// Synchronous mailbox attempts projected by `#[bombay::actor]` for `-> ()` methods.
+///
+/// See [`ActorRef::try_tell`] for where these attempts belong.
+pub trait TryTellCalls: RegisteredActor {
+    /// Typed non-waiting client reached via [`ActorRef::try_tell`].
+    type TryTellClient: From<LocalClient<Self>>;
+}
+
 impl<A: RegisteredActor> ActorRef<A> {
     pub(crate) const fn new(client: A::Client) -> Self {
         Self { client }
@@ -124,6 +131,46 @@ impl<A: RegisteredActor> ActorRef<A> {
         A: CastCalls,
     {
         A::CastClient::from(Self::local(actor).clone())
+    }
+
+    /// Client whose `-> ()` methods attempt the mailbox at once and return
+    /// `Result<(), LocalTrySendError<()>>` without waiting for capacity.
+    ///
+    /// Methods returning a value or taking a [`ReplyHandle`] are absent: an
+    /// attempt observes admission only, never an answer.
+    ///
+    /// For external boundaries only: a `Service`, an Axum route, an
+    /// orchestrator. Never call it inside a `Behavior` transition or an actor
+    /// method, which must stay a pure fold; emit [`Self::cast`] there.
+    ///
+    /// ```
+    /// use bombay::prelude::*;
+    ///
+    /// struct Journal;
+    /// #[bombay::actor]
+    /// impl Journal {
+    ///     fn record(&mut self, _entry: String) {}
+    /// }
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let app = App::new().actor(Journal).start().await?;
+    /// let journal: ActorRef<Journal> = app.actor();
+    /// match ActorRef::try_tell(&journal).record("opened".to_owned()) {
+    ///     Ok(()) => {}
+    ///     Err(LocalTrySendError::Full(())) => println!("shed the entry"),
+    ///     Err(refused) => return Err(refused.into()),
+    /// }
+    /// app.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn try_tell(actor: &Self) -> A::TryTellClient
+    where
+        A: TryTellCalls,
+    {
+        A::TryTellClient::from(Self::local(actor).clone())
     }
 }
 
@@ -348,6 +395,40 @@ where
         }
     }
 
+    /// Attempt delivery from a fresh caller identity without waiting for
+    /// mailbox capacity.
+    ///
+    /// Success proves mailbox admission, not processing. A pooled actor's
+    /// attempt is admitted by its queue's mailbox; a later refusal by the pool
+    /// is not reported. A dormant virtual actor admits the message that
+    /// activates it and stays [`LocalTrySendError::Full`] until that message
+    /// reached its mailbox; a later activation failure is not reported.
+    ///
+    /// For external boundaries only (a `Service`, an Axum route, an
+    /// orchestrator), never inside a `Behavior` transition: emit
+    /// [`Self::deliver`] there.
+    ///
+    /// # Errors
+    /// Returns [`LocalTrySendError`] with the original message. Every variant
+    /// proves the actor did not receive it.
+    pub fn try_send(&self, message: MessageOf<A>) -> Result<(), LocalTrySendError<MessageOf<A>>> {
+        let origin = match self.allocations.allocate() {
+            Ok(origin) => origin,
+            Err(rejection) => return Err(LocalTrySendError::unallocated(message, rejection)),
+        };
+        match &self.target {
+            Target::Actor(actor) => Ok(try_send_from(actor, origin, message)?),
+            Target::Pool(pool) => {
+                let (refusal, _unobserved) = correlate();
+                pool.try_submit(origin, message, refusal)
+            }
+            Target::Keyed(keyed) => {
+                let (refusal, _unobserved) = correlate();
+                keyed.try_submit(origin, message, refusal)
+            }
+        }
+    }
+
     /// Deliver the message `build` forms and wait for its correlated answer.
     ///
     /// The wait ends only with an answer. A token the actor drops or retains
@@ -563,351 +644,123 @@ pub enum LocalCallError {
     Unread,
 }
 
-/// A correlated-call token that never leaves its caller waiting.
+/// Why a non-waiting local attempt delivered nothing.
 ///
-/// Dropping the token unanswered answers the call as
-/// [`LocalCallError::Unanswered`], so a caller observes an actor that failed
-/// while holding it. A call the actor retired without reading answers
-/// [`LocalCallError::Unread`]. Generated actor calls carry this token.
-pub struct CallReply<Value> {
-    reply: Option<Reply<Result<Value, LocalCallError>>>,
+/// Every variant returns the original message and proves the actor did not
+/// receive it. `Debug` omits the message, so the message needs no `Debug` bound.
+#[derive(thiserror::Error)]
+pub enum LocalTrySendError<Message> {
+    /// No caller identity could be allocated.
+    #[error("the application could not allocate a caller identity")]
+    Allocation {
+        /// The undelivered message.
+        message: Message,
+        /// The exact allocation refusal.
+        #[source]
+        cause: ExternalActorError,
+    },
+    /// The mailbox cannot take the message now; a later attempt can succeed.
+    ///
+    /// A virtual actor also reports this while it activates or passivates.
+    #[error("the actor's mailbox is full")]
+    Full(Message),
+    /// The actor no longer admits messages.
+    #[error("the actor no longer admits messages")]
+    Closed(Message),
 }
 
-impl<Value> CallReply<Value> {
-    /// Detached one-way token used by fire-and-forget [`ActorRef::cast`] sends (`B2`).
+impl<Message> LocalTrySendError<Message> {
+    pub(crate) const fn unallocated(message: Message, rejection: AllocationRejection) -> Self {
+        Self::Allocation {
+            message,
+            cause: ExternalActorError::Allocation(rejection),
+        }
+    }
+
+    /// Recover the undelivered message.
     #[must_use]
-    pub const fn detached() -> Self {
-        Self { reply: None }
-    }
-}
-
-impl<Value: Send + 'static> CallReply<Value> {
-    /// Stage `value` as this call's answer.
-    ///
-    /// The answer is published when the runtime interprets the returned
-    /// action; dropping it unpublished answers the call as unanswered.
-    pub fn respond(self, value: Value) -> Answer {
-        Answer::publishing(Responded { reply: self, value })
-    }
-
-    pub(crate) fn publish_now(&mut self, value: Value) {
-        if let Some(reply) = self.reply.take() {
-            let publication = catch_unwind(AssertUnwindSafe(|| {
-                reply.respond(Ok(value)).publish();
-            }));
-            drop(publication);
-        }
-    }
-}
-
-/// Affine one-shot reply custody for deferred local and remote method calls (`!Clone`, `B2`).
-///
-/// Declare a trailing `reply: ReplyHandle<T>` parameter on a `#[bombay::actor]`
-/// or `#[bombay::actor(remote)]` method to delegate or defer answering across
-/// multi-hop actor, pool, entity, or service turns while keeping client method
-/// signatures (`async fn(...) -> Result<T, ...>`) identical.
-///
-/// Dropping `ReplyHandle<Value>` without calling [`Self::stage`] or
-/// [`Self::respond`] automatically settles local callers as
-/// [`LocalCallError::Unanswered`] (and remote callers according to wire outcome
-/// conservation), never leaving callers hung.
-#[must_use = "a ReplyHandle must be answered with .stage(value) / .respond(value) or stored for a later turn; dropping it leaves the caller unanswered"]
-pub struct ReplyHandle<Value> {
-    inner: CallReply<Value>,
-}
-
-impl<Value: Send + 'static> ReplyHandle<Value> {
-    /// Stage `value` as an [`Answer`] action published outside a pure actor turn.
-    pub fn stage(self, value: Value) -> Answer {
-        self.inner.respond(value)
-    }
-
-    /// Publish `value` immediately from outside a pure actor fold (for example,
-    /// inside an async `Service`, entity pipeline, or worker completion).
-    pub fn respond(mut self, value: Value) {
-        self.inner.publish_now(value);
-    }
-
-    /// Run `compute` outside the pure actor fold under Driver capability custody
-    /// and publish its resulting value to the caller (`B2`).
-    pub fn respond_async<Fut>(self, compute: Fut) -> Answer
-    where
-        Fut: Future<Output = Value> + Send + 'static,
-    {
-        Answer::effect(async move {
-            let value = compute.await;
-            self.respond(value);
-        })
-    }
-
-    pub(crate) fn into_call_reply(self) -> CallReply<Value> {
-        self.inner
-    }
-}
-
-impl<Value> From<CallReply<Value>> for ReplyHandle<Value> {
-    fn from(inner: CallReply<Value>) -> Self {
-        Self { inner }
-    }
-}
-
-impl<Value> fmt::Debug for ReplyHandle<Value> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ReplyHandle")
-            .finish_non_exhaustive()
-    }
-}
-
-/// Return contract accepted by `#[bombay::actor]` methods declaring a trailing
-/// [`ReplyHandle`] parameter (`B2`).
-pub trait IntoMethodAnswer {
-    /// Convert a deferred method turn's return value into a staged [`Answer`].
-    fn into_method_answer(self) -> Answer;
-}
-
-impl IntoMethodAnswer for () {
-    fn into_method_answer(self) -> Answer {
-        Answer::deferred()
-    }
-}
-
-impl IntoMethodAnswer for Answer {
-    fn into_method_answer(self) -> Answer {
-        self
-    }
-}
-
-impl IntoMethodAnswer for Option<Answer> {
-    fn into_method_answer(self) -> Answer {
-        self.unwrap_or_else(Answer::deferred)
-    }
-}
-
-impl IntoMethodAnswer for Vec<Answer> {
-    fn into_method_answer(self) -> Answer {
-        Answer::batch(self)
-    }
-}
-
-impl IntoMethodAnswer for InterpreterRequests<Answer> {
-    fn into_method_answer(self) -> Answer {
-        Answer::batch(self.into_iter().collect())
-    }
-}
-
-impl<Value> CallReply<Value> {
-    /// Answer this call as [`LocalCallError::Unread`]: the actor retired
-    /// before reading it.
-    ///
-    /// The runtime calls this once the actor stopped, outside every
-    /// transition. A caller's panicking waker does not unwind it.
-    pub fn settle_unread(&mut self) {
-        if let Some(reply) = self.reply.take() {
-            let publication = catch_unwind(AssertUnwindSafe(|| {
-                reply.respond(Err(LocalCallError::Unread)).publish();
-            }));
-            drop(publication);
-        }
-    }
-}
-
-impl<Value> From<Reply<Result<Value, LocalCallError>>> for CallReply<Value> {
-    fn from(reply: Reply<Result<Value, LocalCallError>>) -> Self {
-        Self { reply: Some(reply) }
-    }
-}
-
-impl<Value> Drop for CallReply<Value> {
-    fn drop(&mut self) {
-        if let Some(reply) = self.reply.take() {
-            // This drop can run while a failed method unwinds; a caller's
-            // panicking waker must not turn that into a double panic.
-            let publication = catch_unwind(AssertUnwindSafe(|| reply.decline().publish()));
-            drop(publication);
-        }
-    }
-}
-
-impl<Value> fmt::Debug for CallReply<Value> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("CallReply").finish_non_exhaustive()
-    }
-}
-
-/// One method's value staged for its caller.
-///
-/// Dropped unpublished, its [`CallReply`] answers the call as unanswered.
-struct Responded<Value> {
-    reply: CallReply<Value>,
-    value: Value,
-}
-
-/// A synchronous publication the capability interpreter runs outside the transition.
-pub(crate) trait SyncPublish: Send {
-    fn publish(self);
-}
-
-/// An asynchronous or synchronous publication interpreted outside the transition.
-pub(crate) trait Publish: Send {
-    fn poll_publish(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()>;
-}
-
-struct SyncPublished<Item> {
-    item: Option<Item>,
-}
-
-impl<Item> Unpin for SyncPublished<Item> {}
-
-impl<Item: SyncPublish> Publish for SyncPublished<Item> {
-    fn poll_publish(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<()> {
-        if let Some(item) = self.item.take() {
-            item.publish();
-        }
-        Poll::Ready(())
-    }
-}
-
-impl<Fut: Future<Output = ()> + Send> Publish for Fut {
-    fn poll_publish(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        self.poll(context)
-    }
-}
-
-impl<Value: Send> SyncPublish for Responded<Value> {
-    fn publish(self) {
-        let Self { mut reply, value } = self;
-        if let Some(reply) = reply.reply.take() {
-            reply.respond(Ok(value)).publish();
-        }
-    }
-}
-
-enum AnswerKind {
-    Deferred,
-    Single(Pin<Box<dyn Publish>>),
-    Batch(Vec<Answer>),
-}
-
-/// One method call's staged answer, published outside the transition.
-#[must_use = "emit this answer in the actor's actions to complete the call"]
-pub struct Answer {
-    staged: AnswerKind,
-}
-
-impl Answer {
-    /// Zero-allocation deferred turn marker when a [`ReplyHandle`] is retained
-    /// for a subsequent turn or downstream actor.
-    pub const fn deferred() -> Self {
-        Self {
-            staged: AnswerKind::Deferred,
+    pub fn into_message(self) -> Message {
+        match self {
+            Self::Allocation { message, .. } | Self::Full(message) | Self::Closed(message) => {
+                message
+            }
         }
     }
 
-    /// Stage an asynchronous capability effect interpreted outside the pure
-    /// transition under Driver custody (`B2`).
-    pub fn effect<Fut>(effect: Fut) -> Self
-    where
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        Self {
-            staged: AnswerKind::Single(Box::pin(effect)),
-        }
-    }
-
-    /// Combine multiple staged [`Answer`]s into one turn emission.
-    pub fn batch(mut answers: Vec<Self>) -> Self {
-        match answers.len() {
-            0 => Self::deferred(),
-            1 => answers.pop().unwrap_or_else(Self::deferred),
-            _ => Self {
-                staged: AnswerKind::Batch(answers),
+    /// Project the undelivered message, keeping why it was refused.
+    #[must_use]
+    pub fn map_message<Projected>(
+        self,
+        project: impl FnOnce(Message) -> Projected,
+    ) -> LocalTrySendError<Projected> {
+        match self {
+            Self::Allocation { message, cause } => LocalTrySendError::Allocation {
+                message: project(message),
+                cause,
             },
-        }
-    }
-
-    // One allocation erases the staged type so a single lane carries every
-    // method's answer.
-    pub(crate) fn publishing(staged: impl SyncPublish + 'static) -> Self {
-        Self {
-            staged: AnswerKind::Single(Box::pin(SyncPublished { item: Some(staged) })),
-        }
-    }
-
-    /// Publish now; only outside every transition.
-    async fn publish(self) {
-        let mut stack = vec![self];
-        while let Some(next) = stack.pop() {
-            match next.staged {
-                AnswerKind::Deferred => {}
-                AnswerKind::Single(mut staged) => {
-                    poll_fn(|context| staged.as_mut().poll_publish(context)).await;
-                }
-                AnswerKind::Batch(mut answers) => {
-                    while let Some(answer) = answers.pop() {
-                        stack.push(answer);
-                    }
-                }
-            }
+            Self::Full(message) => LocalTrySendError::Full(project(message)),
+            Self::Closed(message) => LocalTrySendError::Closed(project(message)),
         }
     }
 }
 
-impl fmt::Debug for Answer {
+impl<Message> From<TrySendError<Message>> for LocalTrySendError<Message> {
+    fn from(refused: TrySendError<Message>) -> Self {
+        match refused {
+            TrySendError::Full(message) => Self::Full(message),
+            TrySendError::Closed(message) => Self::Closed(message),
+        }
+    }
+}
+
+impl<Message> fmt::Debug for LocalTrySendError<Message> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Answer").finish_non_exhaustive()
-    }
-}
-
-impl OwnedItem for Answer {
-    type Accepted = ();
-    type Rejection = Never;
-    type Prerequisite = Never;
-}
-
-impl InterpreterRequest for Answer {
-    type ReturnToEmitter = NoReturnToEmitter;
-    type LogicalProtocols = NoBirthProtocols;
-}
-
-impl<Responder, Spaces, Parent, Bindings, Path, Services>
-    InterpretItem<Answer, Responder::Event, Path>
-    for ApplicationCapabilities<Responder, Spaces, Parent, Bindings, Services>
-where
-    Responder: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Self: Send,
-{
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "retain the original receiving-loan opaque future; an async function captures unused route tags and would require new lifetime bounds"
-    )]
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: <Answer as ActionItem>::Input<'a>,
-        received: &'a mut Option<<Answer as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        Answer: 'a,
-    {
-        async move {
-            if received.is_some() {
-                return;
-            }
-            let Some(answer) = input.take() else {
-                return;
-            };
-            answer.publish().await;
-            *received = Some(ItemSettlement::Accepted(()));
+        match self {
+            Self::Allocation { cause, .. } => formatter
+                .debug_struct("Allocation")
+                .field("cause", cause)
+                .finish_non_exhaustive(),
+            Self::Full(_) => formatter.debug_struct("Full").finish_non_exhaustive(),
+            Self::Closed(_) => formatter.debug_struct("Closed").finish_non_exhaustive(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use behavior::{AllocationRejection, MessageProtocol};
     use behavior_actors::pool::queue::QueuedReturnReason;
 
-    use super::{LocalCallError, await_pooled};
+    use super::{LocalCallError, LocalTrySendError, await_pooled};
+    use crate::address::{ApplicationAddresses, MailAddr};
+    use crate::application::endpoint::EndpointRef;
+    use crate::interface::{ExternalActor, ExternalActorError};
+    use crate::local::mailbox::MailboxCapacity;
     use crate::local::reply::correlate;
+
+    #[tokio::test]
+    async fn an_exhausted_allocator_returns_the_message_and_its_cause() {
+        let mut target = ExternalActor::<MessageProtocol<MailAddr, Vec<u64>>>::establish(
+            &ApplicationAddresses::new(),
+            MailboxCapacity::default(),
+        )
+        .expect("the target is established");
+        let endpoint = EndpointRef::new(
+            target.recipient(),
+            ApplicationAddresses::from_next(u64::MAX),
+        );
+        let refused = endpoint.try_send(vec![43, 47]);
+        let Err(LocalTrySendError::Allocation { message, cause }) = refused else {
+            panic!("expected the allocation refusal, got {refused:?}");
+        };
+        assert_eq!(message, [43, 47]);
+        assert!(matches!(
+            cause,
+            ExternalActorError::Allocation(AllocationRejection::Exhausted)
+        ));
+        target.close_admission();
+        assert!(target.receive().await.is_none(), "nothing was delivered");
+    }
 
     #[tokio::test]
     async fn refusal_published_between_refused_and_awaited_polls_wins_over_decline() {

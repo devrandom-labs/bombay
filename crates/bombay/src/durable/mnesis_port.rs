@@ -6,20 +6,18 @@ use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
-use mnesis::{Aggregate, AggregateRoot, Version};
-use mnesis_store::inbox::{CommandKey, CommandLookup, PolicyInbox, PolicyRevision};
+use mnesis::{Aggregate, Version};
+use mnesis_store::inbox::{CommandKey, PolicyInbox, PolicyRevision};
 use mnesis_store::{RawEventStore, StreamKey};
 use parking_lot::Mutex;
 
 use crate::domain::durable::Horizon;
+use crate::entity::EntityId;
 use crate::entity::durable::{DurablePort, Progress, SessionUpdate, sealed};
-use crate::entity::{EntityId, Scans};
 use crate::ports::identity::ProtocolName;
 use crate::ports::outbox::OwnedStreamScope;
 
-use super::command::record::{self, RecordedLookup};
-use super::command::{self, OutboxPrepareContext, PrepareInput};
-use super::ledger::{self, Fence, Point, Submission, Window};
+use super::ledger::{self, Point, Window};
 pub use super::mnesis_types::{AuthorityError, Evidence, RecordError, Resolution};
 pub(super) use super::mnesis_types::{Cache, Claim, Writer};
 pub(crate) use super::namespace::{Assigned, FamilyPort, StreamScope, Streams};
@@ -27,15 +25,16 @@ pub use super::namespace::{AssignedKeys, Namespace, ScopeError};
 use super::outbox::{MnesisOutbox, OutboxStreamAddressing};
 use super::placement::{Assignments, Holder, PlacementScope};
 use super::reminder::{self, MnesisReminders, ScopeCacheState};
-use super::replay::{self, NoSnapshots, ReplayError, SnapshotPolicy};
+use super::replay::{NoSnapshots, SnapshotPolicy};
 use super::{
-    AdvanceError, CommandGeneration, CommandOffer, Decide, DeduplicationStop, DurabilityMode,
-    DurableRequest, EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError,
-    OrdinaryCommandId, Receipts,
+    AdvanceError, CommandGeneration, CommandOffer, Decide, DurabilityMode, DurableRequest,
+    EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError, OrdinaryCommandId, Receipts,
 };
 
+mod attempt;
+mod read;
+
 pub(super) const FIRST_GENERATION: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
-const MAX_STALE_POLICY_RETRIES: usize = 4;
 
 pub(crate) type IdOf<A> = <A as Aggregate>::Id;
 type PositionOf<Backend> = <Backend as RawEventStore>::AllPosition;
@@ -410,6 +409,7 @@ where
         }
         let run = match request {
             DurableRequest::Read => self.current(&mut session, progress).await,
+            DurableRequest::Version => self.version(&mut session, progress).await,
             DurableRequest::HostingEpoch => Run::Done(Resolution::HostingEpoch(
                 session.writer.as_ref().map(|writer| writer.claim.epoch()),
             )),
@@ -465,12 +465,6 @@ pub(super) struct Execution<'command, 'session> {
     pub(super) revision: PolicyRevision,
 }
 
-struct SubmitFence<'a> {
-    claim: &'a mut Claim,
-    floor: &'a mut Option<Version>,
-    writer_revision: &'a mut PolicyRevision,
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum RunPointMode {
     ExecuteUnloaded,
@@ -486,39 +480,6 @@ where
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
 {
-    pub(super) async fn read_run_point(
-        &self,
-        stream: &StreamKey,
-        offer: &Offer<'_>,
-        mode: RunPointMode,
-    ) -> Result<Point<Backend::AllPosition>, ResolutionOf<Backend, A, Codec, Authority>> {
-        let point = self.point(stream, offer.key).await?;
-        let is_pristine = !matches!(mode, RunPointMode::Loaded)
-            && point.policy.is_none()
-            && point.epoch.is_none()
-            && point.head.is_none()
-            && matches!(point.lookup, CommandLookup::Missing);
-        if !is_pristine {
-            return Ok(point);
-        }
-        if offer.command.is_outbox_delivery() {
-            return match mode {
-                RunPointMode::InspectUnloaded => Err(Resolution::Missing),
-                RunPointMode::ExecuteUnloaded => {
-                    ledger::open_initial(self.family.store.raw(), stream, FIRST_GENERATION)
-                        .await
-                        .map_err(Resolution::Advance)?;
-                    self.point(stream, offer.key).await
-                }
-                RunPointMode::Loaded => Ok(point),
-            };
-        }
-        if offer.command.is_reminder_delivery() && matches!(mode, RunPointMode::InspectUnloaded) {
-            return Err(Resolution::Missing);
-        }
-        Ok(point)
-    }
-
     async fn run(
         &self,
         session: &mut Session<A, Codec>,
@@ -582,64 +543,6 @@ where
             revision: fresh.revision,
         };
         self.attempt(id, writer, execution, command, progress).await
-    }
-
-    /// Read the current state under the loaded writer's fence, or replay a
-    /// private root when this activation has not written yet. Never writes.
-    async fn current(
-        &self,
-        session: &mut Session<A, Codec>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
-        let Session { id, stream, writer } = session;
-        if let Err(cause) = self.check_scope(id, progress.host()) {
-            return Run::Done(Resolution::Authority(cause));
-        }
-        let read = match ledger::read_policy(self.family.store.raw(), stream, None).await {
-            Ok(read) => read,
-            Err(cause) => return Run::Done(Resolution::Read(cause)),
-        };
-        let Some(writer) = writer else {
-            return match replay::replay_with_snapshot(
-                &self.family.store,
-                &self.family.codec,
-                id.get().clone(),
-                stream,
-                read.head,
-                &self.snapshots,
-                &progress.scans,
-            )
-            .await
-            {
-                Ok(root) => Self::state_of(&root),
-                Err(ReplayError::Read { stream, cause }) => {
-                    Run::Done(Resolution::ReplayRead { stream, cause })
-                }
-                Err(ReplayError::Quarantined(record)) => {
-                    Run::Done(Resolution::Quarantined(Arc::new(record)))
-                }
-            };
-        };
-        let fresh = Fresh {
-            epoch: read.epoch.map(HostingEpoch::new),
-            head: read.head,
-            revision: writer.revision,
-            horizon: None,
-        };
-        if let Err(run) = self.load(writer, id, stream, &fresh, &progress.scans).await {
-            return run;
-        }
-        let Cache::Ready(root) = &writer.cache else {
-            unreachable!("a loaded writer holds the verified root");
-        };
-        Self::state_of(root)
-    }
-
-    fn state_of(root: &AggregateRoot<A>) -> RunOf<Backend, A, Codec, Authority> {
-        Run::Done(match root.state() {
-            Ok(state) => Resolution::Current(state.clone()),
-            Err(cause) => Resolution::Prepare(command::PrepareError::Kernel(cause)),
-        })
     }
 
     fn check_writer_parts(
@@ -741,325 +644,5 @@ where
         Self::check_writer(writer, point.epoch, point.head)?;
         Self::check_revision(writer, &point).map_err(Run::Done)?;
         Self::classify(stream, offer, point, progress).map_err(Run::Done)
-    }
-
-    pub(super) async fn load(
-        &self,
-        writer: &mut Writer<A, Codec>,
-        id: &EntityId<IdOf<A>>,
-        stream: &StreamKey,
-        fresh: &Fresh,
-        scans: &Scans,
-    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
-        Self::check_writer(writer, fresh.epoch, fresh.head)?;
-        self.admit(&mut writer.claim).await?;
-        writer.discard_behind_floor();
-        match &writer.cache {
-            Cache::Ready(_) => return Ok(()),
-            Cache::Quarantined(record) => {
-                return Err(Run::Done(Resolution::Quarantined(Arc::clone(record))));
-            }
-            Cache::Reload => {}
-        }
-        let root = match replay::replay_with_snapshot(
-            &self.family.store,
-            &self.family.codec,
-            id.get().clone(),
-            stream,
-            fresh.head,
-            &self.snapshots,
-            scans,
-        )
-        .await
-        {
-            Ok(root) => root,
-            Err(ReplayError::Read { stream, cause }) => {
-                return Err(Run::Done(Resolution::ReplayRead { stream, cause }));
-            }
-            Err(ReplayError::Quarantined(record)) => {
-                let record = Arc::new(record);
-                writer.cache = Cache::Quarantined(Arc::clone(&record));
-                return Err(Run::Done(Resolution::Quarantined(record)));
-            }
-        };
-        let actual = root.version();
-        // Keep the freshly replayed state in the session until its result is published.
-        writer.cache = Cache::Ready(root);
-        if actual < writer.floor {
-            return Err(Run::Done(Resolution::Regressed {
-                floor: writer.floor,
-                actual,
-            }));
-        }
-        writer.floor = actual;
-        Ok(())
-    }
-
-    async fn submit_prepared(
-        &self,
-        fence_state: &mut SubmitFence<'_>,
-        prepared: &command::Prepared<'_, A>,
-        execution: &mut Execution<'_, '_>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> Result<Submission<Backend::AllPosition, Backend::Error>, RunOf<Backend, A, Codec, Authority>>
-    {
-        let epoch = fence_state.claim.epoch();
-        let expected = prepared.write().expected;
-        let mut stale_policy_retries = 0usize;
-        loop {
-            let write = prepared.write();
-            let fence = Fence {
-                key: execution.offer.key,
-                revision: execution.revision,
-                epoch,
-            };
-            progress.submitted();
-            let submission =
-                ledger::submit(self.family.store.raw(), execution.stream, fence, write).await;
-            let Submission::StalePolicy(point) = submission else {
-                return Ok(submission);
-            };
-            if !execution.offer.command.is_outbox_delivery()
-                || stale_policy_retries >= MAX_STALE_POLICY_RETRIES
-            {
-                return Ok(Submission::StalePolicy(point));
-            }
-            Self::check_writer_parts(epoch, fence_state.floor, point.epoch, point.head)?;
-            Self::check_revision_parts(fence_state.writer_revision, &point).map_err(Run::Done)?;
-            let fresh = Self::classify(execution.stream, execution.offer, point, progress)
-                .map_err(Run::Done)?;
-            if fresh.head != expected {
-                return Ok(Submission::Conflict { actual: fresh.head });
-            }
-            execution.revision = fresh.revision;
-            stale_policy_retries += 1;
-            self.admit(fence_state.claim).await?;
-        }
-    }
-
-    pub(super) async fn attempt(
-        &self,
-        id: &EntityId<IdOf<A>>,
-        writer: &mut Writer<A, Codec>,
-        mut execution: Execution<'_, '_>,
-        command: Box<dyn Decide<A>>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
-        let epoch = writer.claim.epoch();
-        let origin_scope = execution
-            .offer
-            .command
-            .has_event_metadata()
-            .then(|| self.outbox_scope(id));
-        let Writer {
-            claim,
-            floor,
-            revision: writer_revision,
-            cache,
-        } = writer;
-        let Cache::Ready(root) = cache else {
-            unreachable!("attempt requires the verified root");
-        };
-        let prepared = match command::prepare(PrepareInput {
-            root,
-            codec: self.family.codec.as_ref(),
-            offer: execution.offer.command,
-            command,
-            receipts: self.receipts,
-            outbox: origin_scope.as_ref().map(|scope| OutboxPrepareContext {
-                origin_scope: scope,
-                epoch,
-            }),
-        }) {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(cause)) => return Run::Done(Resolution::Rejected(cause)),
-            Err(cause) => return Run::Done(Resolution::Prepare(cause)),
-        };
-        if let Err(run) = self.admit(claim).await {
-            return run;
-        }
-        let expected = prepared.write().expected;
-        let mut fence_state = SubmitFence {
-            claim,
-            floor,
-            writer_revision,
-        };
-        let result = match self
-            .submit_prepared(&mut fence_state, &prepared, &mut execution, progress)
-            .await
-        {
-            Ok(submission) => submission,
-            Err(run) => {
-                let discarded = prepared.discard();
-                let settled = self.settle_refusal(run, progress);
-                writer.discard_behind_floor();
-                drop(discarded);
-                return settled;
-            }
-        };
-        if let Submission::Committed(receipt) = result {
-            let command::Confirmed { answer, cache } = prepared.confirm(receipt);
-            let receipt_check = cache.as_ref().map(drop).map_err(|cause| *cause);
-            if receipt_check.is_err() {
-                self.escalate_fatal_fault();
-            }
-            let version = answer.receipt.version;
-            match cache {
-                Ok(cache) => {
-                    writer.floor = version;
-                    if cache.apply().is_err() {
-                        writer.cache = Cache::Reload;
-                    } else {
-                        self.maybe_commit_snapshot(
-                            execution.stream,
-                            expected,
-                            version,
-                            &writer.cache,
-                        )
-                        .await;
-                    }
-                }
-                Err(_) => writer.cache = Cache::Reload,
-            }
-            progress.settle(Resolution::Committed {
-                answer,
-                receipt_check,
-            });
-            return Run::Settled;
-        }
-        let discarded = prepared.discard();
-        let replacement = match &result {
-            Submission::StaleAuthority { .. } | Submission::StalePolicy(_) => None,
-            _ => Some(Cache::Reload),
-        };
-        let run = Self::refused(writer, execution, expected, result, progress);
-        let settled = self.settle_refusal(run, progress);
-        if let Some(replacement) = replacement {
-            writer.cache = replacement;
-        } else {
-            writer.discard_behind_floor();
-        }
-        drop(discarded);
-        settled
-    }
-
-    async fn maybe_commit_snapshot(
-        &self,
-        stream: &StreamKey,
-        expected: Option<Version>,
-        version: Option<Version>,
-        cache: &Cache<A, Codec>,
-    ) {
-        if let (Some(new_version), Cache::Ready(root)) = (version, cache)
-            && self.snapshots.should_persist(expected, new_version)
-            && let Ok(state) = root.state()
-        {
-            self.snapshots
-                .commit(
-                    &self.family.store,
-                    &self.family.codec,
-                    stream,
-                    new_version,
-                    state,
-                )
-                .await;
-        }
-    }
-
-    fn settle_refusal(
-        &self,
-        run: RunOf<Backend, A, Codec, Authority>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
-        match run {
-            Run::Done(result) => {
-                if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
-                }
-                progress.settle(result);
-                Run::Settled
-            }
-            Run::Drain(result) => {
-                if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
-                }
-                progress.settle(result);
-                Run::SettledDrain
-            }
-            settled @ (Run::Settled | Run::SettledDrain) => settled,
-        }
-    }
-
-    fn refused(
-        writer: &mut Writer<A, Codec>,
-        execution: Execution<'_, '_>,
-        expected: Option<Version>,
-        submission: Submission<Backend::AllPosition, Backend::Error>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
-        let Execution {
-            offer,
-            stream,
-            revision,
-        } = execution;
-        let result = match submission {
-            Submission::Conflict { actual } => {
-                writer.floor = writer.floor.max(actual);
-                Resolution::Conflict { expected, actual }
-            }
-            Submission::StaleAuthority { current } => {
-                let offered = writer.claim.epoch();
-                let run = Self::check_epoch(offered, current).expect_err("native epoch differs");
-                return run;
-            }
-            Submission::Regressed { actual } => Resolution::Regressed {
-                floor: expected,
-                actual,
-            },
-            Submission::Invalid(cause) => {
-                return Run::Drain(Resolution::Inbox(cause));
-            }
-            Submission::Uncertain(cause) => Resolution::Uncertain(cause),
-            Submission::StalePolicy(point) => {
-                if let Err(run) = Self::check_writer(writer, point.epoch, point.head) {
-                    return run;
-                }
-                if let Err(result) = Self::check_revision(writer, &point) {
-                    return Run::Done(result);
-                }
-                match Self::classify(stream, offer, point, progress) {
-                    Err(result) => result,
-                    Ok(fresh) => Resolution::PolicyChanged {
-                        expected: revision,
-                        current: fresh.revision,
-                    },
-                }
-            }
-            Submission::Replayed(record) => {
-                Self::replayed(offer.command, CommandLookup::Recorded(record), progress)
-            }
-            Submission::ConflictingPayload => {
-                Resolution::Retention(DeduplicationStop::ConflictingPayload)
-            }
-            Submission::Committed(_) => unreachable!("confirmation consumes the prepared command"),
-        };
-        Run::Done(result)
-    }
-
-    fn replayed(
-        command: &CommandOffer,
-        lookup: CommandLookup<Backend::AllPosition>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> ResolutionOf<Backend, A, Codec, Authority> {
-        match record::classify(command, lookup) {
-            RecordedLookup::Matching(record) => Self::decode_record(record, progress),
-            RecordedLookup::Unreadable(record) => {
-                Resolution::Unreadable(RecordError::Format(record))
-            }
-            RecordedLookup::ConflictingPayload => {
-                Resolution::Retention(DeduplicationStop::ConflictingPayload)
-            }
-            RecordedLookup::Missing => unreachable!("replay returns an original record"),
-        }
     }
 }

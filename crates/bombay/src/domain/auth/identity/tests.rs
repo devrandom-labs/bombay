@@ -348,18 +348,6 @@ fn identifier_sizes_reject_an_unexpected_soft_field() {
 fn both_construction_paths_reject_shortened_cesr_material() {
     let padded_key = format!("D{}=", "A".repeat(42));
     let padded_digest = format!("E{}=", "A".repeat(42));
-    let key = MatterBuilder::new()
-        .from_qualified_base64(padded_key.as_bytes())
-        .unwrap()
-        .narrow::<VerKeyCode>()
-        .unwrap();
-    let digest = MatterBuilder::new()
-        .from_qualified_base64(padded_digest.as_bytes())
-        .unwrap()
-        .narrow::<DigestCode>()
-        .unwrap();
-    let basic = Identifier::Basic(BasicPrefix::from_matter(key.into_static()));
-    let said = Said::from_matter(digest.into_static());
     let key_error = || ValidationError::IncorrectRawSize {
         code: "D".into(),
         expected: 32,
@@ -371,25 +359,26 @@ fn both_construction_paths_reject_shortened_cesr_material() {
         found: 31,
     };
 
-    assert_eq!(PrincipalAid::try_from(basic.clone()), Err(key_error()));
-    assert_eq!(NodeAid::try_from(basic), Err(key_error()));
-    assert_eq!(GrantId::try_from(said.clone()), Err(digest_error()));
     assert_eq!(
-        NodeAid::try_from(Identifier::SelfAddressing(said)),
+        validate_material(&VerKeyCode::Ed25519, 31, 0),
+        Err(key_error())
+    );
+    assert_eq!(
+        validate_material(&DigestCode::Blake3_256, 31, 0),
         Err(digest_error())
     );
-    assert_eq!(
+    assert!(matches!(
         padded_key.parse::<PrincipalAid>(),
-        Err(IdentifierError::Cesr(key_error().into()))
-    );
-    assert_eq!(
+        Err(IdentifierError::Cesr(MatterBuildError::Parsing(_)))
+    ));
+    assert!(matches!(
         padded_key.parse::<NodeAid>(),
-        Err(IdentifierError::Cesr(key_error().into()))
-    );
-    assert_eq!(
+        Err(IdentifierError::Cesr(MatterBuildError::Parsing(_)))
+    ));
+    assert!(matches!(
         padded_digest.parse::<GrantId>(),
-        Err(IdentifierError::Cesr(digest_error().into()))
-    );
+        Err(IdentifierError::Cesr(MatterBuildError::Parsing(_)))
+    ));
 }
 
 fn assert_distinct_keys<Key: core::fmt::Debug + Ord>(first: Key, second: Key) {

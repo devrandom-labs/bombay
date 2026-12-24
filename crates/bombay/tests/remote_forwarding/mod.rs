@@ -824,30 +824,30 @@ async fn two_hop_gateway_routes_same_sequence_to_distinct_targets_and_recovers_a
         let grants = default_grants();
         let [t1_addr, t2_addr, gw_addr] = reserve_localhost_addresses::<3>();
 
-        let target_one = start_target(
+        let target_one = Box::pin(start_target(
             TARGET_AID,
             t1_addr.clone(),
             grants.clone(),
             Arc::new(Mutex::new(Vec::new())),
-        )
+        ))
         .await;
-        let target_two = start_target(
+        let target_two = Box::pin(start_target(
             TARGET_TWO_AID,
             t2_addr.clone(),
             grants.clone(),
             Arc::new(Mutex::new(Vec::new())),
-        )
+        ))
         .await;
-        let gateway = start_gateway(
+        let gateway = Box::pin(start_gateway(
             gw_addr.clone(),
             vec![t1_addr.clone(), t2_addr],
             grants.clone(),
             Some(ForwardingConfig::standard()),
             GatewayPolicy::AllowAll,
             Arc::new(AtomicUsize::new(0)),
-        )
+        ))
         .await;
-        let caller = start_caller(CALLER_AID, gw_addr, grants.clone()).await;
+        let caller = Box::pin(start_caller(CALLER_AID, gw_addr, grants.clone())).await;
 
         // C -> G -> T1 (seq=0) and C -> G -> T2 (seq=0) both succeed without GatewayReplayGuard collision.
         let ref_one = caller
@@ -876,12 +876,12 @@ async fn two_hop_gateway_routes_same_sequence_to_distinct_targets_and_recovers_a
         );
 
         // Restart target_one on the same address with a fresh runtime -> ref_one rediscovers and succeeds.
-        let target_one_restarted = start_target(
+        let target_one_restarted = Box::pin(start_target(
             TARGET_AID,
             t1_addr,
             grants,
             Arc::new(Mutex::new(Vec::new())),
-        )
+        ))
         .await;
 
         await_vault_ready(&ref_one).await;
