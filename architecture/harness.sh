@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Usage: harness.sh up|status|doctor|--where
+# Usage: harness.sh up [--for <duration> | --until <HH:MM>]|status|doctor|--where
 # Check the machine, then start the lanes, both recorders and the owner loop.
-# Up makes the missing lane worktrees and starts their supervisors.
+# Up makes the missing lane worktrees and starts their supervisors. With --for or
+# --until every lane and the owner loop end at that one deadline (controls.sh);
+# --for 0 and --until - clear it. Without them, up clears a deadline that is over.
 # Use the Nix shell for the recorders' tools.
 # The individual commands own the logs and PID files. Use their stop commands
 # to end an individual run. Status also reports who holds the owner lock.
@@ -173,7 +175,7 @@ up_part() {
     case "${output%%$'\n'*}" in
       "$name already runs."|'host-series already runs'|'gate-times is running'|'owner loop already runs')
         printf '%s: already runs\n' "$name" ;;
-      "$name: stopped by a person on "*) printf '%s\n' "$output" ;;
+      "$name: stopped by a person on "*|"$name: the time window ended at "*) printf '%s\n' "$output" ;;
       *) printf '%s: started\n' "$name" ;;
     esac
   else
@@ -182,13 +184,35 @@ up_part() {
   fi
 }
 
-result=0
+usage() {
+  echo 'usage: harness.sh up [--for <duration> | --until <HH:MM>]|status|doctor|--where' >&2
+  exit 2
+}
+
+result=0 window_flag='' window_value='' deadline=''
+if [ "${1:-}" = up ] && [ "$#" -gt 1 ]; then
+  case "$#:$2" in 3:--for|3:--until) ;; *) usage ;; esac
+  [ -n "$3" ] || usage
+  window_flag=$2 window_value=$3
+  set -- up
+fi
 case "${1:-}:$#" in
   --where:1) show_paths ;;
   doctor:1) doctor ;;
   up:1)
+    if [ -n "$window_flag" ] && [ "$harness_role" = owner ]; then
+      deadline=$(controls_resolve "$window_flag" "$window_value") || exit
+    fi
     doctor || exit 1
     [ "$harness_role" = owner ] || exit 0
+    if [ -n "$window_flag" ]; then
+      require_controls harness || exit
+      controls_save "$deadline" || exit
+      controls_report "$deadline" || exit
+    else
+      least=$(controls_min_seconds) || exit
+      controls_clear_expired "$least" || exit
+    fi
     mkdir -p -- "$harness_worktrees"
     IFS=' ' read -r -a lanes <<< "$HARNESS_LANES"
     for lane in "${lanes[@]}"; do
@@ -196,7 +220,7 @@ case "${1:-}:$#" in
     done
     up_part host-series host-series.sh start "$harness_state" "$harness_worktrees"
     up_part gate-times gate-times.sh start "$harness_state" "$harness_worktrees"
-    up_part owner-loop owner/session.sh loop start
+    up_part owner-loop owner/session.sh loop start --keep-window
     ;;
   status:1)
     "$BASH" "$architecture/lane.sh" status || result=1
@@ -209,6 +233,6 @@ case "${1:-}:$#" in
       echo 'owner: no lock holder'
     fi
     ;;
-  *) echo 'usage: harness.sh up|status|doctor|--where' >&2; exit 2 ;;
+  *) usage ;;
 esac
 exit "$result"

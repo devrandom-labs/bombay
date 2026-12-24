@@ -26,6 +26,7 @@ suites=(
   land
   owner-tools
   owner-guard
+  controls
   lane
   owner-check
   owner-session

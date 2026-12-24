@@ -35,6 +35,7 @@ fixture_init() {
   printf '.cache/\n' > "$checkout/.gitignore"
   printf 'fixture\n' > "$checkout/tracked"
   fixture_copy architecture/start-common.sh
+  fixture_copy architecture/controls.sh
   fixture_copy architecture/owner/where.sh
   fixture_copy architecture/project.env
   export HARNESS_MAIN=trunk HARNESS_ASSIGNEE=fixture HARNESS_REPO=example/harness
@@ -88,6 +89,7 @@ case "$*" in
         fi
         echo 'Fri Nov 20 10:00:00 2026'
         ;;
+      ppid=) cat "$FIXTURE/parents/$2" ;;
       *) exit 2 ;;
     esac
     ;;

@@ -48,6 +48,10 @@ case "${0##*/}:$*" in
     printf 'studio already runs.\nserver: RUNNING\n' ;;
   'lane.sh:start server'*) exec "$BASH" "${0%/*}/lane-real.sh" "$@" ;;
   'lane.sh:start idle --unless-stopped')
+    if [ "${WINDOW_ENDED:-0}" = 1 ]; then
+      echo 'idle: the time window ended at 1970-01-12 15:46'
+      exit
+    fi
     echo 'lane: 1 leftover Nix build folders; run in a terminal: bash lane.sh sweep'
     echo 'idle: started in the background.' ;;
   'host-series.sh:start '*)
@@ -58,7 +62,7 @@ case "${0##*/}:$*" in
     echo 'host-series started as process 13'
     ;;
   'gate-times.sh:start '*) echo 'gate-times is running' ;;
-  'session.sh:loop start') echo 'owner loop started (process 14)' ;;
+  'session.sh:loop start --keep-window') echo 'owner loop started (process 14)' ;;
   *) printf '%s says %s\n' "${0##*/}" "$1" ;;
 esac
 STUB
@@ -362,7 +366,7 @@ done
 
 expect_up() {
   expect "$(printf 'lane.sh\tstart\t%s\t--unless-stopped\n' studio server idle missing)
-$(printf 'host-series.sh\tstart\t%s\t%s\ngate-times.sh\tstart\t%s\t%s\nsession.sh\tloop\tstart' \
+$(printf 'host-series.sh\tstart\t%s\t%s\ngate-times.sh\tstart\t%s\t%s\nsession.sh\tloop\tstart\t--keep-window' \
     "$HARNESS_STATE" "$HARNESS_WORKTREES" "$HARNESS_STATE" "$HARNESS_WORKTREES")" "$(cat "$fixture/calls")"
 }
 
@@ -375,6 +379,37 @@ expect_up
 FAILED_PART=host invoke 1 env PATH="$fixture/probe:$PATH" "$BASH" "$harness" up
 expect "$ready"$'\n'"${started/host-series: started/host-series: FAILED: host requires macOS}" "$actual"
 expect_up
+
+# Up writes the time window once, before the parts start; they take no flag.
+export RUN_NOW='echo 1000000'
+controls_file=$HARNESS_STATE/run.controls
+up() { env PATH="$fixture/probe:$PATH" "$BASH" "$harness" up "$@"; }
+: > "$fixture/calls"
+invoke 2 up --for 15m
+expect 'controls: the window is already over: --for 15m leaves no time for a session' "$actual"
+# studio runs, and nothing shows that its process reads the controls.
+invoke 1 up --for 2h
+expect 'harness: studio runs a supervisor without controls; stop it first' "${actual##*$'\n'}"
+[ ! -e "$controls_file" ]
+[ ! -s "$fixture/calls" ]
+printf '%s\nFri Nov 20 10:00:00 2026\n' "$$" > "$HARNESS_WORKTREES/studio/.cache/run.controls-pid"
+invoke 0 up --for 2h
+expect "$ready"$'\ncontrols: deadline=1970-01-12 15:46; running lanes and the owner loop take it at their next pass\n'"$started" "$actual"
+expect_up
+expect 'deadline=1007200' "$(cat "$controls_file")"
+# A plain up keeps a window that goes on and clears one that is over.
+for case in '1006299 1007200' '1006300 '; do
+  : > "$fixture/calls"
+  RUN_NOW="echo ${case% *}" invoke 0 up
+  expect "$ready"$'\n'"$started" "$actual"
+  expect_up
+  expect "deadline=${case#* }" "$(cat "$controls_file")"
+done
+idle_started=$'lane: 1 leftover Nix build folders; run in a terminal: bash lane.sh sweep\nidle: started'
+WINDOW_ENDED=1 invoke 0 up
+expect "$ready"$'\n'"${started/"$idle_started"/idle: the time window ended at 1970-01-12 15:46}" "$actual"
+rm "$controls_file"
+unset RUN_NOW
 
 # Use the real lane launcher in a clone with no lane worktrees. The supervisor
 # stub reports it has no ready cards and exits on its own after the assertions.
@@ -434,5 +469,11 @@ printf 'close\n' > "$fixture/hold"
 wait "$holder"
 rm "$fixture/holder.parent"
 invoke 2 "$BASH" "$harness" stop
-expect 'usage: harness.sh up|status|doctor|--where' "$actual"
+usage='usage: harness.sh up [--for <duration> | --until <HH:MM>]|status|doctor|--where'
+expect "$usage" "$actual"
+for flags in 'up --for' 'up --later 2h' 'up --for 1h --until 10:00' 'status --for 1h'; do
+  # shellcheck disable=SC2086 # Each word is one argument.
+  invoke 2 "$BASH" "$harness" $flags
+  expect "$usage" "$actual"
+done
 echo 'harness-test: checkout paths, preflight, start order and status pass'

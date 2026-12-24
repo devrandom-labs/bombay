@@ -130,7 +130,7 @@ expect 'lane: unknown lane extra (choose from server studio nix)' "$actual"
 
 bad_start() {
   invoke 2 "$BASH" "$lane_script" start "$@"
-  expect 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>], lane.sh stop <lane>, lane.sh status|sweep|--where' "$actual"
+  expect 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>], lane.sh stop <lane>, lane.sh status|sweep|--where' "$actual"
 }
 bad_start
 bad_start server --unknown
@@ -141,6 +141,12 @@ bad_start server --require-ancestor --unless-stopped
 for invalid in '' HEAD 012345 abcdefg "${base}a"; do
   bad_start server --require-ancestor "$invalid"
 done
+bad_start server --for
+bad_start server --for ''
+bad_start server --for 1h --for 2h
+bad_start server --for 1h --until 10:00
+invoke 2 "$BASH" "$lane_script" start server --for 0m
+expect 'controls: 0m is not a duration from 1m to 999h, such as 90m or 1h30m' "$actual"
 [ ! -e "$state" ]
 
 reject_worktree() {
@@ -596,4 +602,166 @@ expect $'server already runs.\n'"$(launch_lane status)" "$actual"
 expect 'server: stopped' "$(launch_lane stop server)"
 assert_stopped "$pid"
 git -C "$checkout" tag -d origin/trunk >/dev/null
-echo 'lane-test: start, stop, worktrees, process identity, sweep and status pass'
+
+# The time window. The supervisor of this commit records that it reads the
+# controls; it can hold that record back, or run below a caffeinate that stays.
+rm "$worktrees/server/.cache/run.stopped"
+controls_file=$state/run.controls
+printf 'cat "%s"\n' "$fixture/now" > "$fixture/clock"
+echo 1000000 > "$fixture/now"
+export RUN_NOW="$BASH $fixture/clock" GH_TOKEN=fixture-token FIXTURE_DATE
+FIXTURE_DATE=$(PATH=${PATH#"$fixture/bin:"} command -v date)
+fixture_stub date <<'STUB'
+if [ "$1" = '+%Y-%m-%d %H:%M' ]; then echo '2026-11-20 10:00'; else exec "$FIXTURE_DATE" "$@"; fi
+STUB
+mkdir "$fixture/parents"
+{
+  sed -n '1,/^name=/p' "$fixture/upstream/architecture/run.sh"
+  cat <<'STUB'
+# Reads controls.sh.
+printf '%s\n' "${HARNESS_FROM_LANE-unset}" > "$FIXTURE/$name.from-lane"
+[ ! -e .cache/run.controls-pid ] || echo leftover > "$FIXTURE/$name.leftover"
+[ -e "$FIXTURE/no-record" ] || printf '%s\nFri Nov 20 10:00:00 2026\n' "$$" > .cache/run.controls-pid
+STUB
+  sed '1,/^name=/d' "$fixture/upstream/architecture/run.sh"
+} > "$fixture/controls-run.sh"
+cp "$fixture/controls-run.sh" "$fixture/upstream/architecture/run.sh"
+git -C "$fixture/upstream" add architecture/run.sh
+fixture_advance controls >/dev/null
+start_window() {
+  launches=$(awk 'END {print NR}' "$fixture/launches")
+  BASH_ENV="$fixture/no-launchers" invoke 0 launch_lane start "$@" </dev/null
+}
+launched() { expect "$((launches + $1))" "$(awk 'END {print NR}' "$fixture/launches")"; }
+window_line() { printf 'controls: deadline=%s; running lanes and the owner loop take it at their next pass' "$1"; }
+stop_server() {
+  pid=$(cat "$worktrees/server/.cache/run.pid")
+  await ready_to_stop "$pid"
+  expect 'server: stopped' "$(launch_lane stop server)"
+  assert_stopped "$pid"
+  rm "$worktrees/server/.cache/run.stopped"
+}
+
+# A flag sets the deadline once. The run learns that lane.sh started it, and no
+# record of an earlier run can pass for its own.
+printf '%s\nFri Nov 20 10:00:00 2026\n' "$$" > "$worktrees/server/.cache/run.controls-pid"
+start_window server --for 2h
+expect "$(window_line '1970-01-12 15:46')" "$(grep '^controls:' <<< "$actual")"
+expect 'deadline=1007200' "$(cat "$controls_file")"
+launched 1
+expect 1 "$(cat "$fixture/server.from-lane")"
+[ ! -e "$fixture/server.leftover" ]
+[[ $actual != *'not yet confirmed'* ]]
+server_pid=$(cat "$worktrees/server/.cache/run.pid")
+
+# A running lane takes a new flag without a restart.
+start_window server --until 23:00
+expect "$(window_line '1970-01-12 23:00')" "${actual%%$'\n'*}"
+expect 'server already runs.' "$(sed -n 2p <<< "$actual")"
+expect 'deadline=1033200' "$(cat "$controls_file")"
+launched 0
+
+# Its file holds the controls now, but a process without the record of its own
+# PID and start time parsed an older one. The flag is refused and not written.
+mv "$worktrees/server/.cache/run.controls-pid" "$fixture/record"
+for record in none "$$" "$server_pid"; do
+  if [ "$record" != none ]; then printf '%s\nan earlier start\n' "$record" > "$worktrees/server/.cache/run.controls-pid"; fi
+  for lane in server studio; do
+    BASH_ENV="$fixture/no-launchers" invoke 1 launch_lane start "$lane" --for 4h </dev/null
+    expect 'lane: server runs a supervisor without controls; stop it first' "$actual"
+  done
+  expect 'deadline=1033200' "$(cat "$controls_file")"
+done
+mv "$fixture/record" "$worktrees/server/.cache/run.controls-pid"
+stop_server
+
+# The routine restart starts nothing after the deadline; a person's start does.
+echo 1032300 > "$fixture/now"
+start_window server --unless-stopped
+expect 'server: the time window ended at 1970-01-12 23:00' "$actual"
+launched 0
+expect 'deadline=1033200' "$(cat "$controls_file")"
+[ ! -e "$worktrees/server/.cache/run.stopped" ]
+echo 1032299 > "$fixture/now"
+start_window server --unless-stopped
+launched 1
+stop_server
+echo 1040000 > "$fixture/now"
+start_window server
+launched 1
+expect 'deadline=' "$(cat "$controls_file")"
+stop_server
+
+# A supervisor that never writes its record is reported and keeps running.
+touch "$fixture/no-record"
+start_window server --for 2h
+expect 'server: started; controls not yet confirmed' "${actual##*$'\n'}"
+fixture_alive "$(cat "$worktrees/server/.cache/run.pid")"
+stop_server
+
+# direnv can still build its shell when the start returns. The start waits for
+# nothing, and a flag then goes by the file that will run.
+fixture_stub direnv <<'STUB'
+FIXTURE=${HOME%/home}
+[ "$1 $2" = 'exec .' ] || exit 0
+printf 'direnv %s\n' "$*" > "$FIXTURE/commands/$$"
+exec 4<> "$FIXTURE/hold"
+trap 'exit 143' TERM
+while ! read -r -t 1 unused <&4; do :; done
+STUB
+start_window_cold() {
+  launches=$(awk 'END {print NR}' "$fixture/launches")
+  invoke 0 launch_lane start "$@" </dev/null
+}
+start_window_cold server --for 2h
+[[ $actual != *'not yet confirmed'* ]]
+fixture_alive "$(cat "$worktrees/server/.cache/run.pid")"
+start_window_cold server --for 3h
+expect 'deadline=1050800' "$(cat "$controls_file")"
+launched 0
+expect 'server: stopped' "$(launch_lane stop server)"
+rm "$worktrees/server/.cache/run.stopped" "$fixture/no-record"
+
+# On macOS caffeinate stays as the parent of the supervisor.
+rm "$fixture/bin/direnv"
+fixture_stub direnv <<'STUB'
+[ "$1 $2" = 'exec .' ] || exit 0
+shift 2
+exec "$@"
+STUB
+fixture_stub caffeinate <<'STUB'
+FIXTURE=${HOME%/home}
+printf 'caffeinate %s\n' "$*" > "$FIXTURE/commands/$$"
+shift
+trap 'wait "$child"; echo stopped > "$FIXTURE/caffeinate-ended"; exit' TERM
+"$@" &
+child=$!
+echo "$child" > "$FIXTURE/children/$$"
+echo "$$" > "$FIXTURE/parents/$child"
+wait "$child"
+STUB
+start_window_cold server --for 2h
+[[ $actual != *'not yet confirmed'* ]]
+[ "$(sed -n 1p "$worktrees/server/.cache/run.controls-pid")" != "$(cat "$worktrees/server/.cache/run.pid")" ]
+start_window_cold server --for 3h
+expect 'server already runs.' "$(sed -n 2p <<< "$actual")"
+run_child=$(cat "$fixture/server.pid")
+await ready_to_stop "$run_child"
+expect 'server: stopped' "$(launch_lane stop server)"
+assert_stopped "$run_child"
+await test -e "$fixture/caffeinate-ended"
+rm "$worktrees/server/.cache/run.stopped"
+
+# A window needs a supervisor that reads it, from the lane or the main checkout.
+printf '# started again with the supervisor of main\nexit 88\n' > "$worktrees/server/architecture/run.sh"
+launches=$(awk 'END {print NR}' "$fixture/launches")
+git -C "$checkout" switch -q --detach "$fifth"
+BASH_ENV="$fixture/no-launchers" invoke 2 launch_lane start server </dev/null
+expect 'lane: no supervisor here reads the time window; update the main checkout' "${actual##*$'\n'}"
+launched 0
+git -C "$checkout" switch -q --detach origin/trunk
+start_window server
+launched 1
+expect "$checkout/architecture/run.sh" "$(tail -n 1 "$fixture/launches" | cut -f 1)"
+stop_server
+echo 'lane-test: start, stop, worktrees, process identity, sweep, status and the time window pass'

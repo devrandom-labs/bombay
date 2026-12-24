@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>],
+# Usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>],
 #        lane.sh stop <lane>, lane.sh status|sweep|--where
 # Start or stop a lane's background supervisor. Start can fetch main, fast-forward
 # clean checkouts and create a missing worktree. Writes .cache/run.{pid,log} in
 # the lane. Stop ends the run, removes its PID and marks it stopped. A manual
 # start clears the mark after the supervisor starts. Sweep deletes ended Nix builds
 # only with a terminal on stdin. Worktrees and run logs stay available after stop.
+# --for and --until set one deadline for every lane and the owner loop, at which
+# they end (controls.sh); --for 0 and --until - clear it. A start without them
+# clears a deadline that is over, except with --unless-stopped: that starts nothing.
 set -euo pipefail
 unset CDPATH
 architecture=$(cd -- "$(dirname -- "$0")" && pwd -P)
@@ -79,7 +82,7 @@ status() {
 }
 
 start() {
-  local pid branch runner attempt stopped name resolved_ancestor remote_tip running=0
+  local pid branch runner attempt stopped name resolved_ancestor remote_tip least running=0
   local -a launcher
   local -a environment=(
     PATH HOME USER LOGNAME SHELL TMPDIR LANG LC_ALL LC_CTYPE TZ
@@ -92,7 +95,7 @@ start() {
     CARGO_BUILD_JOBS RUST_TEST_THREADS CARGO_PROFILE_DEV_DEBUG CARGO_INCREMENTAL
     HARNESS_CLAUDE_DAILY_LIMIT HARNESS_AGY_DAILY_LIMIT HARNESS_FABLE_DAILY_LIMIT HARNESS_FABLE_COOLDOWN_SECONDS
     HARNESS_QUOTA_COOLDOWN_SECONDS HARNESS_AUTH_COOLDOWN_SECONDS
-    STEP_LEAD STEP_LIMIT STEP_FREE RUN_MAX_STEPS
+    STEP_LEAD STEP_LIMIT STEP_FREE RUN_MAX_STEPS RUN_MIN_SESSION HARNESS_FROM_LANE
     RUN_GATE_LIMIT RUN_LAND_LIMIT RUN_LAND_KILL RUN_TURN RUN_TURN_POLL
     RUN_TURN_TELL RUN_TURN_FETCH RUN_FULL RUN_RETRY_WAIT RUN_RETRIES RUN_REVIEW RUN_NOTIFY
     GATE_KEEP GATE_PASSED GATE_FREE GATE_AGAIN
@@ -116,13 +119,25 @@ start() {
       "$lane" "$stopped" "$lane" "${required_ancestor:+ --require-ancestor $required_ancestor}"
     return 0
   fi
+  least=$(controls_min_seconds) || return
+  if [ -n "$window_flag" ]; then
+    require_controls lane || return
+    controls_save "$deadline" || return
+    controls_report "$deadline" || return
+  elif [ "$unless_stopped" = 0 ]; then controls_clear_expired "$least" || return
+  fi
+  controls_read || return
   if [ "$running" = 1 ]; then
     rm -f -- "$dir/.cache/run.stopped"
     echo "$lane already runs."
     status
     return 0
   fi
-  export STEP_LEAD=${STEP_LEAD-$HARNESS_LEAD}
+  if controls_expired "$least"; then
+    printf '%s: the time window ended at %s\n' "$lane" "$(format_epoch "$controls_deadline" '+%Y-%m-%d %H:%M')"
+    return 0
+  fi
+  export STEP_LEAD=${STEP_LEAD-$HARNESS_LEAD} HARNESS_FROM_LANE=1
   export HARNESS_STATE=$harness_state HARNESS_WORKTREES=$harness_worktrees
   if pid=$(agent_in_checkout "$dir" '^([^[:space:]]*/)?(codex|claude|agy|antigravity)([[:space:]]|$)'); then
     echo "$lane: process $pid already works in $dir:"
@@ -185,6 +200,13 @@ start() {
   # A dirty or diverged worktree can still predate the self-updating supervisor.
   grep -q 'started again with the supervisor of main' "$runner" 2>/dev/null ||
     runner=$harness_main/architecture/run.sh
+  if [ -n "$controls_deadline" ] && ! has_controls "$runner"; then
+    runner=$harness_main/architecture/run.sh
+    if ! has_controls "$runner"; then
+      echo 'lane: no supervisor here reads the time window; update the main checkout' >&2
+      return 2
+    fi
+  fi
   launcher=("$BASH" "$runner" "$lane")
   if command -v caffeinate >/dev/null; then launcher=(caffeinate -i "${launcher[@]}"); fi
   if [ -f .envrc ] && command -v direnv >/dev/null; then
@@ -193,6 +215,7 @@ start() {
   fi
   # Open the PID file first so a failed write cannot leave an untracked run.
   exec 3> .cache/run.pid
+  rm -f -- .cache/run.controls-pid
   printf '%s\n' "--- started $(date '+%Y-%m-%d %H:%M') ---" >> .cache/run.log
   # Pass values on a pipe to keep the token off the command line.
   # shellcheck disable=SC2016 # The clean shell reads and expands these values.
@@ -220,6 +243,7 @@ start() {
       printf '  status:  bash %q status\n' "$architecture/lane.sh"
       printf '  follow:  tail -f %q\n' "$dir/.cache/run.log"
       printf '  stop:    bash %q stop %s\n' "$architecture/lane.sh" "$lane"
+      if has_controls "$runner"; then confirm_controls "$pid"; fi
       return 0
     fi
     process_alive "$pid" || break
@@ -229,6 +253,19 @@ start() {
   rm -f .cache/run.pid
   printf '%s: supervisor did not start; see %s\n' "$lane" "$dir/.cache/run.log" >&2
   return 1
+}
+
+# A flag of the next command needs the record of this supervisor. The wait never
+# ends the run: a cold direnv shell or a slow host only delays the record.
+confirm_controls() { # pid
+  local attempt
+  if supervisor_waits_for_shell "$1"; then return 0; fi
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    if supervisor_reads_controls "$lane"; then return 0; fi
+    process_alive "$1" || return 0
+    sleep 0.05
+  done
+  printf '%s: started; controls not yet confirmed\n' "$lane"
 }
 
 stop() {
@@ -247,7 +284,7 @@ stop() {
 }
 
 usage() {
-  echo 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>], lane.sh stop <lane>, lane.sh status|sweep|--where' >&2
+  echo 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>], lane.sh stop <lane>, lane.sh status|sweep|--where' >&2
   exit 2
 }
 
@@ -255,6 +292,7 @@ action=${1:-}
 lane=${2:-}
 unless_stopped=0
 required_ancestor=''
+window_flag='' window_value='' deadline=''
 case "$action" in
   --where) [ "$#" -eq 1 ] || usage; show_paths; exit ;;
   sweep) [ "$#" -eq 1 ] || usage; sweep; exit ;;
@@ -274,6 +312,11 @@ case "$action" in
           required_ancestor=$2
           shift
           ;;
+        --for|--until)
+          [ -z "$window_flag" ] && [ -n "${2:-}" ] || usage
+          window_flag=$1 window_value=$2
+          shift
+          ;;
         *) usage ;;
       esac
       shift
@@ -291,6 +334,7 @@ case " ${lanes[*]} " in
   *) echo "lane: unknown lane $lane (choose from $HARNESS_LANES)" >&2; exit 2 ;;
 esac
 dir=$harness_worktrees/$lane
+if [ -n "$window_flag" ]; then deadline=$(controls_resolve "$window_flag" "$window_value") || exit; fi
 create_state
 exec 8>> "$harness_state/lane-$lane.control"
 control_lock 8

@@ -41,6 +41,8 @@ export PATH="$work/bin:$PATH"
 export XDG_CACHE_HOME="$work/cache" RUN_TURN="$work/turn.lock" GATE_LOCK="$work/gate.lock"
 # Without both the supervisor asks git for the host state, which is not the fixture's.
 export HARNESS_STATE="$work/state" HARNESS_GLOBAL_STATE="$work/state"
+# The cases count waits, so one wait is one sleep. The window cases take the default.
+export RUN_WINDOW_POLL=999999
 mkdir -p "$XDG_CACHE_HOME"
 # Any missed landing seam fails by case name; never reach the installed clients.
 RUN_TEST_GIT=$(command -v git)
@@ -799,6 +801,221 @@ else
   echo "run-test: unavailable: $name: timeout is not on PATH"
 fi
 
+# The time window (#968): the next case gets its own state folder with a deadline.
+window() { # deadline
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+  printf 'deadline=%s\n' "$1" > "$dir/state/run.controls"
+}
+window_case() { # name, wanted exit, script, settings; the run is one that lane.sh started
+  run_case "$1" "$2" "$3" HARNESS_STATE="$dir/state" HARNESS_GLOBAL_STATE="$dir/state" HARNESS_FROM_LANE=1 TZ=UTC RUN_WINDOW_POLL= \
+    RUN_NOW="bash $work/now.sh" PATH="$work/timeout:$PATH" "${@:4}"
+}
+window_kept() { [ "$(cat "$dir/state/run.controls")" = "deadline=$1" ] || fail "$name: the run changed the deadline: $(cat "$dir/state/run.controls")"; }
+window_ended() { expect "$name" '^run: ended: time window reached at '; }
+session_caps() { sed -n 's/^--signal=TERM \([0-9]*\) .*/\1/p' "$dir/timeout.calls"; }
+note_30=' This session has 30 minutes; stop at a clean point.'
+
+if command -v timeout > /dev/null; then
+  name="a session gets the time left in the window, and the lead is told"
+  window 1800
+  window_case "$name" 1 'blocked a|blocked b' RUN_CLOCK=60
+  sessions "$name" 2
+  [ "$(session_caps)" = $'1800\n1800' ] || fail "$name: wrong limits: $(session_caps)"
+  [ "$(grep -cF "$note_30" "$dir/prompts")" -eq 2 ] || fail "$name: the lead was not told"
+  window_kept 1800
+
+  name="a window longer than the session limit changes no session"
+  window 7201
+  window_case "$name" 1 'blocked a|blocked b' RUN_CLOCK=60
+  [ "$(session_caps)" = $'7200\n7200' ] || fail "$name: wrong limits: $(session_caps)"
+  ! grep -q 'This session has' "$dir/prompts" || fail "$name: the lead was told of a limit"
+
+  name="sessions that the window cuts count as cuts alone, and the sixth parks the card"
+  window 2
+  window_case "$name" 1 'sleep 9|sleep 9|sleep 9|sleep 9|sleep 9|sleep 9|blocked b' RUN_MIN_SESSION=1
+  sessions "$name" 7; order 1 1 1 1 1 1 2
+  [ "$(grep -c '#1 STEP cut by the time window$' "$dir/.cache/run.history")" -eq 6 ] || fail "$name: not six cuts"
+  expect "$name" '^run: parked #1: the time window cut six sessions$'
+  ! grep -qE 'STEP failed|STEP later|set aside|waiting [0-9]' "$dir/out" || fail "$name: a cut was taken for a wait or a failure"
+
+  name="a cut is no failure of its card, which can still fail twice"
+  window 2
+  window_case "$name" 1 'failed x|sleep 9|failed y|blocked b' RUN_MIN_SESSION=1
+  sessions "$name" 4; order 1 1 1 2
+  expect "$name" '^run: parked #1: failed y$'
+
+  name="with --once a session that the window cuts ends the run with 0"
+  window 2
+  ONCE=--once window_case "$name" 0 'sleep 9|blocked b' RUN_MIN_SESSION=1
+  sessions "$name" 1
+
+  name="a design review that the window cuts is no try of the week"
+  window "$(($(date +%s) + 3))"
+  window_case "$name" 0 'sleep 9|sleep 9|sleep 9' RUN_MIN_SESSION=1 RUN_NOW= RUN_REVIEW=1 RUN_WEEK=2026-46
+  sessions "$name" 1
+  [ ! -e "$dir/.cache/design-review" ] || fail "$name: a try was recorded: $(cat "$dir/.cache/design-review")"
+  window_ended
+
+  # The first launch takes 1000 of 2800 seconds before it reports the Fable limit.
+  mkdir "$work/slow-fable"
+  printf '#!%s\ncase " $* " in *" --model fable "*) echo "${FABLE_TAKES}" > "$STUB_DIR/clock" ;; esac\nexec "%s" "$@"\n' \
+    "$BASH" "$work/claude-bin/claude" > "$work/slow-fable/claude"
+  chmod +x "$work/slow-fable/claude"
+  name="the launch after a Fable limit gets the time left then"
+  window 2800
+  window_case "$name" 1 'blocked a|blocked b' RUN_CLOCK=60 STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" \
+    FABLE_TAKES=1000 PATH="$work/slow-fable:$work/timeout:$PATH"
+  [ "$(session_caps)" = $'2800\n1800\n1800' ] || fail "$name: wrong limits: $(session_caps)"
+  sed -n 1p "$dir/prompts" | grep -Fq "$note_30" || fail "$name: the second launch was not told"
+
+  name="no lead is launched again after a Fable limit when the window leaves no time"
+  window 2800
+  window_case "$name" 0 'blocked a|blocked b' RUN_CLOCK=60 STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" \
+    FABLE_TAKES=2000 PATH="$work/slow-fable:$work/timeout:$PATH"
+  sessions "$name" 0
+  [ "$(session_caps)" = 2800 ] || fail "$name: wrong limits: $(session_caps)"
+  expect "$name" '^run: STEP cut by the time window$'
+  window_ended
+
+  name="without a window the launch after a Fable limit keeps the whole session limit"
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+  window_case "$name" 1 'blocked a|blocked b' RUN_CLOCK=60 STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" \
+    FABLE_TAKES=2000 PATH="$work/slow-fable:$work/timeout:$PATH"
+  [ "$(session_caps)" = $'7200\n7200\n7200' ] || fail "$name: wrong limits: $(session_caps)"
+fi
+
+for left in 900 600 0 -50; do
+  name="a run of a lane with $left seconds left starts no session and keeps the deadline"
+  window 5000; echo "$((5000 - left))" > "$dir/clock"
+  window_case "$name" 0 'blocked a' RUN_CLOCK=60 PATH="$work/sleep:$PATH"
+  sessions "$name" 0
+  window_ended
+  window_kept 5000
+  [ ! -e "$dir/sleeps" ] || fail "$name: the run slept: $(cat "$dir/sleeps")"
+  [ "$(cat "$dir/.cache/run.status")" = 'ended: time window reached at 1970-01-01 01:23' ] || fail "$name: wrong status: $(cat "$dir/.cache/run.status")"
+done
+
+name="a session limit below the least session still starts sessions"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+window_case "$name" 1 'blocked a|blocked b' STEP_LIMIT=1
+sessions "$name" 2
+
+name="a run that a person starts clears a window that is over"
+window 600
+window_case "$name" 1 'blocked a|blocked b' RUN_CLOCK=60 HARNESS_FROM_LANE=
+sessions "$name" 2
+window_kept ''
+
+name="--for sets the window of the run"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"; echo 1000 > "$dir/clock"
+ONCE='--for 2h' window_case "$name" 1 'blocked a|blocked b' RUN_CLOCK=60 HARNESS_FROM_LANE=
+sessions "$name" 2
+window_kept 8200
+expect "$name" '^controls: deadline='
+
+for flags in '--for 0m' '--for 15m' '--until 24:00'; do
+  name="run.sh refuses $flags and writes nothing"
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+  ONCE=$flags window_case "$name" 2 'blocked a' RUN_CLOCK=60
+  sessions "$name" 0
+  [ ! -e "$dir/state/run.controls" ] || fail "$name: the controls file was written"
+done
+for flags in --for '--for 1h --until 10:00' '--for 1h --for 2h'; do
+  name="run.sh prints its usage for $flags"
+  ONCE=$flags run_case "$name" 2 'blocked a'
+  expect "$name" '^usage: run.sh <lane> '
+done
+
+name="a window that cannot be read stops the run"
+window soon
+window_case "$name" 2 'blocked a'
+sessions "$name" 0
+expect "$name" 'holds an invalid deadline: soon$'
+
+# Every idle wait ends at the deadline: 15 seconds, the least session, before it.
+window_ends_wait() { # deadline, script, settings
+  local deadline=$1
+  [ -e "$dir/state/run.controls" ] || window "$deadline"
+  window_case "$name" 0 "$2" PATH="$work/sleep:$PATH" "${@:3}"
+  window_ended
+  [ "$(cat "$dir/clock")" -eq "$((deadline - 15))" ] ||
+    fail "$name: the run ended at second $(cat "$dir/clock"): $(tr '\n' ' ' < "$dir/sleeps")"
+  window_kept "$deadline"
+}
+name="the wait for cards that are set aside ends at the deadline"
+window 1000
+window_ends_wait 1000 'later 720 a|later 720 b|later 720 a|later 720 b' RUN_OPEN=false RUN_RETRY_WAIT=7200
+sessions "$name" 4
+
+name="the wait of a card with an open change ends at the deadline"
+window 100
+window_ends_wait 100 'waiting 120 x' RUN_OPEN=true
+sessions "$name" 1
+
+name="the wait for GitHub ends at the deadline"
+window 1000
+window_ends_wait 1000 'blocked a' RUN_ITEMS=/nonexistent/items.json RUN_RETRY_WAIT=600
+
+name="the wait after a lead that could not start ends at the deadline"
+window 1000
+window_ends_wait 1000 '-|-|-' RUN_QUICK=999 RUN_RETRY_WAIT=600
+sessions "$name" 2
+
+name="the wait for disk space ends at the deadline"
+window 1000
+FREE=1 window_ends_wait 1000 'blocked a' STEP_FREE=15 RUN_RETRY_WAIT=600
+sessions "$name" 0
+
+name="the wait for Joel ends at the deadline"
+window 1000
+jq '.items[].labels=["needs-joel"]' "$work/items.json" > "$dir/joel.json"
+ITEMS="$dir/joel.json" window_ends_wait 1000 'blocked a' RUN_ITEMS=items.json RUN_RETRY_WAIT=600
+sessions "$name" 0
+
+for slots in 1 2; do
+  name="the wait for one of $slots active-lane slots ends at the deadline"
+  window 1000
+  holders=()
+  for ((slot = 1; slot <= slots; slot++)); do
+    ( . "${supervisor%/run.sh}/controls.sh"; control_lock 7; : > "$dir/locked.$slot"; exec sleep 100 ) 7>> "$dir/state/active-lane.$slot.control" &
+    holders+=("$!"); own_record "$!" > /dev/null
+  done
+  for ((slot = 1; slot <= slots; slot++)); do until [ -e "$dir/locked.$slot" ]; do sleep 0.01; done; done
+  window_ends_wait 1000 'blocked a' HARNESS_MAX_ACTIVE_LANES="$slots" RUN_SLOT_POLL=400
+  sessions "$name" 0
+  kill "${holders[@]}"; wait "${holders[@]}" 2> /dev/null || true
+done
+
+name="the wait for the merge turn ends at the deadline and leaves the queue"
+window 1000
+mkdir "$dir/turn.lock"; echo "$$" > "$dir/turn.lock/pid"
+echo 'echo bash architecture/run.sh other' > "$dir/holder-ps"
+window_ends_wait 1000 'gate' RUN_TURN="$dir/turn.lock" RUN_TURN_POLL=400 RUN_TURN_PS="bash $dir/holder-ps"
+sessions "$name" 1
+[ "$(cat "$dir/turn.lock/pid")" = "$$" ] || fail "$name: the turn of another process was released"
+[ -z "$(find "$dir/turn.lock.wait" -mindepth 1 -type d)" ] || fail "$name: a ticket stayed in the queue"
+
+name="a long wait takes a nearer deadline that a flag sets within ten minutes"
+window 9000
+echo 'echo deadline=1500 > state/run.controls' > "$dir/poll.1"
+window_case "$name" 0 'waiting 120 x' RUN_CLOCK=60 RUN_MIN_SESSION=1 RUN_OPEN=true PATH="$work/sleep:$PATH"
+window_ended
+[ "$(cat "$dir/sleeps")" = $'600\n600\n240' ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
+
+name="run.sh turn waits for its command and not for the window"
+window 1
+cd "$dir"
+mkdir turn.lock; echo "$$" > turn.lock/pid
+echo 'echo bash architecture/run.sh other' > holder-ps
+echo 'rm -r turn.lock' > poll.1
+env HARNESS_STATE="$dir/state" RUN_NOW="bash $work/now.sh" RUN_TURN="$dir/turn.lock" STUB_DIR="$dir" \
+  RUN_TURN_POLL=400 RUN_TURN_PS="bash $dir/holder-ps" PATH="$work/sleep:$PATH" \
+  bash "$supervisor" turn touch turn-ran < /dev/null > out 2>&1 || fail "$name: exit $?: $(cat out)"
+[ -e turn-ran ] || fail "$name: the command did not run"
+[ "$(cat sleeps)" = 400 ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < sleeps)"
+window_kept 1
+case_number=$((case_number + 1))
+
 name="a failure that the lead states is not taken for a lead that cannot start"
 run_case "$name" 1 'failed real|failed real|blocked b' RUN_QUICK=999
 sessions "$name" 3
@@ -1397,10 +1614,10 @@ if command -v git > /dev/null; then
     echo base > step
     cp "$supervisor" architecture/run.sh
     cp "$backlog" architecture/backlog.jq
-    cp "${supervisor%/run.sh}/attribution.sh" architecture/attribution.sh
+    cp "${supervisor%/run.sh}/attribution.sh" "${supervisor%/run.sh}/controls.sh" architecture/
     # Cases edit these copies even when the source is a read-only Nix store path.
     chmod u+w architecture/run.sh architecture/backlog.jq
-    git add -f architecture/run.sh architecture/backlog.jq architecture/attribution.sh step
+    git add -f architecture/run.sh architecture/backlog.jq architecture/attribution.sh architecture/controls.sh step
     git -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -qm base
     git clone -q . origin
     # Cloning does not copy the local identity; never guess it from the host.
@@ -1527,6 +1744,7 @@ CASES
     mkdir -p "$(dirname "$outside")"
     cp architecture/run.sh "$outside"
     cp "$backlog" "$(dirname "$outside")/backlog.jq"
+    cp architecture/controls.sh "$(dirname "$outside")/controls.sh"
     chmod u+w "$outside" "$(dirname "$outside")/backlog.jq"
   }
   invalid_once() {
@@ -3320,6 +3538,34 @@ STUB
   sessions "$name" 2
   no_restart
   no_supervisor_line
+
+  name="a run that restarted with main does not clear a window that is over"
+  window 1000; echo 1000 > "$dir/clock"
+  mkdir "$dir/.cache"; echo 'done_steps=1' > "$dir/.cache/pending"
+  window_case "$name" 0 'blocked a' HARNESS_FROM_LANE= RUN_STATE=.cache/pending PATH="$work/sleep:$PATH"
+  sessions "$name" 0
+  window_ended
+  window_kept 1000
+  [ ! -e "$dir/.cache/pending" ] || fail "$name: the saved state was not read"
+
+  name="a restart in the middle of a window goes on with it"
+  supervisor_repo
+  mkdir -p state; echo deadline=7000 > state/run.controls
+  SUPERVISOR=architecture/run.sh run_case "$name" 1 'main:merged pr 1|blocked a|blocked b' HARNESS_STATE="$dir/state" \
+    HARNESS_GLOBAL_STATE="$dir/state" RUN_CLOCK=60 RUN_SYNC=1 RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
+  sessions "$name" 3
+  restarted_once
+  window_kept 7000
+  sed -n 2p "$dir/prompts" | grep -q 'This session has 116 minutes' || fail "$name: the window was lost: $(sed -n 2p "$dir/prompts")"
+  [ "$(sed -n 1p "$dir/.cache/run.controls-pid")" = "$(sort -u "$dir/pids")" ] || fail "$name: the record names another process"
+
+  name="a supervisor of main without the window does not take over"
+  supervisor_repo
+  sed '/controls\.sh/d' next.sh > plain.sh; mv plain.sh next.sh
+  SUPERVISOR=architecture/run.sh run_case "$name" 1 'main:merged pr 1|blocked a|blocked b' RUN_SYNC=1 \
+    RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
+  sessions "$name" 3
+  no_restart
 
   name="a main update restarts before a due weekly design review"
   supervisor_repo

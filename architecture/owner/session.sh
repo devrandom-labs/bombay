@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Usage: session.sh talk [runner arguments ...], session.sh check,
-#        session.sh loop start|status|stop, session.sh --where
+#        session.sh loop start [--keep-window]|status|stop, session.sh --where
 # Run one harness owner at a time. Writes owner.lock, owner.history,
 # owner-checks/*.{log,report,starts}, and the loop's PID, next check time and log in the state
 # folder. Stop the loop and end any talk before removing the saved records.
+# The loop ends at the deadline of the time window (controls.sh), and no check
+# runs past it. A start of the loop or a check by a person clears one that is over.
 set -euo pipefail
 unset CDPATH
 architecture=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -376,10 +378,6 @@ talk() {
   return "$code"
 }
 
-format_epoch() {
-  date -d "@$1" "$2" 2>/dev/null || date -r "$1" "$2"
-}
-
 automatic_check() {
   local last
   owner_cli=claude
@@ -477,9 +475,40 @@ prepare_agy_permission() {
   fi
 }
 
+# Prints <seconds>, or the time left in the window when that is shorter. A check
+# by a person with less than a minute left still measures, which costs no session.
+within_window() { # seconds
+  local left
+  if [ -z "$controls_deadline" ]; then printf '%s\n' "$1"; return; fi
+  left=$((controls_deadline - $(date +%s)))
+  if [ "$left" -lt 60 ]; then left=60; fi
+  env LC_ALL=C awk -v seconds="$1" -v left="$left" 'BEGIN { print (left < seconds + 0 ? left : seconds) }'
+}
+
+window_closes() {
+  ! controls_read || controls_expired 59
+}
+
+# Gives the provider its own watchdog: when it has a limit of its own, or when a
+# flag set or shortened the window while the measurement ran.
+watch_provider() { # own limit in seconds or empty, epoch end of the present watchdog, stderr file
+  local left=$1
+  if [ -z "$left" ]; then
+    [ -n "$controls_deadline" ] && [ "$controls_deadline" -lt "$2" ] || return 0
+    left=$(($2 - $(date +%s)))
+  fi
+  left=$(within_window "$left") || return
+  end_watch
+  set -m
+  hold_signals
+  { start_watch "$left"; } 2>> "$3"
+  release_signals
+  set +m
+}
+
 check() {
   local stamp log limit=${OWNER_CHECK_LOG_LIMIT:-50} permission=()
-  local minutes=${OWNER_CHECK_MINUTES:-60} seconds code=0 result mode fp prev_fp=''
+  local minutes=${OWNER_CHECK_MINUTES:-60} seconds code=0 result mode loop fp prev_fp=''
   local prompt='Run one harness check and stop.'
   valid_runner || return
   # A loop started on an older revision can still export agy. Apply the
@@ -492,6 +521,14 @@ check() {
     return
   fi
   check_started=$(date +%s) || { fail_start 1 'owner: cannot read the clock'; return; }
+  controls_read || { fail_start 2 'owner: cannot read the time window'; return; }
+  if loop=$(loop_pid); then
+    if [ "$PPID" = "$loop" ] && controls_expired 59; then
+      skip_check 'owner: the time window ends; no check starts'
+      return 0
+    fi
+  else controls_clear_expired 0 || { fail_start 2 'owner: cannot clear the time window'; return; }
+  fi
   if [ "$mode" = auto ]; then automatic_check; fi
   if [ "$mode" = on-change ]; then
     owner_cli=claude
@@ -528,12 +565,13 @@ check() {
       check_runner || return
     fi
   fi
+  seconds=$(within_window "$seconds") || { fail_start 1 'owner: cannot calculate the check deadline'; return; }
   active_log=$log
   timeout_note=$log.timeout
   if [ "$mode" = auto ]; then printf 'owner: runner %s\n' "$owner_cli" >> "$log"; fi
   # One watchdog covers measurement and the provider. Each stage owns a
   # process group. check.sh handles TERM by reaping its registered tools.
-  local measured=0 summary
+  local measured=0 summary own_limit='' watch_end=$((check_started + ${seconds%.*}))
   export HARNESS_OWNER_REPORT=${log%.log}.report
   # Under job control the shell and its new job both set the job's process
   # group. On macOS one of the two calls can be refused while the other holds,
@@ -568,6 +606,8 @@ check() {
       printf 'owner: runner bash\nowner check (0-token bash, disk below floor): %s\n' "$summary" >> "$log"
     elif [ "$mode" = on-change ] && [ -n "$fp" ] && [ "$fp" = "$prev_fp" ]; then
       printf 'owner: runner bash\nowner check (0-token bash, unchanged): %s\n' "$summary" >> "$log"
+    elif window_closes; then
+      printf 'owner: runner bash\nowner check (0-token bash, time window ends): %s\n' "$summary" >> "$log"
     else
       if [ "$mode" = on-change ]; then
         automatic_check
@@ -576,16 +616,7 @@ check() {
                HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" reserve agy owner-check "$owner_model" 2>> "$log"; } &&
              reserve_gemini && prepare_agy_permission; then
             prompt='Run one harness check and stop within 15 minutes. Record any long repair, full gate, or merge on its card for a separate session.'
-            if env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { exit !(minutes >= 15) }'; then
-              end_watch
-              set -m
-              hold_signals
-              {
-                start_watch 900
-              } 2>> "$starts"
-              release_signals
-              set +m
-            fi
+            if env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { exit !(minutes >= 15) }'; then own_limit=900; fi
           else
             owner_cli=claude
           fi
@@ -599,6 +630,7 @@ check() {
       if [ "$owner_cli" = bash ]; then
         printf 'owner check (0-token bash, budget cap): %s\n' "$summary" >> "$log"
       else
+        watch_provider "$own_limit" "$watch_end" "$starts" || return
         set -m
         hold_signals
         child_signal=KILL
@@ -680,6 +712,12 @@ loop_run() {
   due=$(date +%s)
   while :; do
     now=$(date +%s)
+    controls_read || return
+    if [ -n "$controls_deadline" ] && [ "$now" -ge "$controls_deadline" ]; then
+      echo 'owner loop ended: time window reached'
+      printf '%s\tloop\tended\t0\ttime window reached\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$history"
+      return 0
+    fi
     if [ "$now" -ge "$due" ]; then
       # Keep the original cadence and do at most one check after a clock jump.
       due=$((due + ((now - due) / period + 1) * period))
@@ -694,6 +732,9 @@ loop_run() {
       fi
       delay=$((due - now))
       if [ "$delay" -gt "$poll" ]; then delay=$poll; fi
+      if [ -n "$controls_deadline" ] && [ "$delay" -gt "$((controls_deadline - now))" ]; then
+        delay=$((controls_deadline - now))
+      fi
       sleep "$delay" & child=$!
       wait "$child"
       child=
@@ -701,10 +742,21 @@ loop_run() {
   done
 }
 
+# With --keep-window a deadline that is over stays, and no loop starts. harness.sh
+# up uses it, because it has set or cleared the window itself: a slow start must
+# not turn the deadline of its flag into no deadline.
 loop_start() {
   local pid attempt
   control_lock 8
   if loop_pid >/dev/null; then echo 'owner loop already runs'; return 0; fi
+  if [ "$keep_window" = 1 ]; then
+    controls_read || return
+    if controls_expired 0; then
+      printf 'owner-loop: the time window ended at %s\n' "$(format_epoch "$controls_deadline" '+%Y-%m-%d %H:%M')"
+      return 0
+    fi
+  else controls_clear_expired 0 || return
+  fi
   rm -f -- "$next_file"
   exec 3> "$loop_file"
   nohup "$BASH" "$script" loop run "$harness_state" </dev/null >> "$harness_state/owner-loop.log" 2>&1 3>&- 8>&- &
@@ -763,7 +815,7 @@ loop_status() {
 }
 
 usage() {
-  echo 'usage: session.sh talk [arguments ...], check, loop start|status|stop, or --where' >&2
+  echo 'usage: session.sh talk [arguments ...], check, loop start [--keep-window]|status|stop, or --where' >&2
   exit 2
 }
 
@@ -798,8 +850,10 @@ case "${1:-}" in
     fi
     ;;
   loop)
+    keep_window=0
     if [ "${2:-}" = run ]; then
       [ "$#" = 3 ] && [ "$3" = "$harness_state" ] || usage
+    elif [ "$#:${2:-}:${3:-}" = 3:start:--keep-window ]; then keep_window=1
     else
       [ "$#" = 2 ] || usage
     fi

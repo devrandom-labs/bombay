@@ -19,6 +19,8 @@ fixture_copy architecture/owner/session.sh
 fixture_copy architecture/budget.sh
 cat > "$checkout/architecture/owner/check.sh" <<'MEASURE'
 printf 'tool: doctor\n'
+# A person sets the window while the measurement runs.
+if [ -n "${FIXTURE_NEW_DEADLINE:-}" ]; then echo "deadline=$FIXTURE_NEW_DEADLINE" > "$FIXTURE_CONTROLS"; fi
 if [ "${FIXTURE_HOLD_MEASURE:-0}" = deaf ]; then
   trap '' TERM
   echo "$$" > "$FIXTURE/deaf-measure"
@@ -127,7 +129,8 @@ ends() { # case name, pid
 }
 
 mkfifo "$fixture/hold"
-export FIXTURE_NOHUP FIXTURE_DATE FIXTURE_SLEEP
+export FIXTURE_NOHUP FIXTURE_DATE FIXTURE_SLEEP FIXTURE_MV
+FIXTURE_MV=$(command -v mv)
 FIXTURE_NOHUP=$(command -v nohup)
 FIXTURE_DATE=$(command -v date)
 FIXTURE_SLEEP=$(command -v sleep)
@@ -1102,6 +1105,107 @@ expect 'check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (
 expect "$(claude_check_args auto)" "$(cat "$fixture/claude-cli-args")"
 expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
 await fixture_dead "$loop"
+
+# The time window. A person's check clears a window that is over, but not one
+# that goes on, and never while a loop lives that still has to end by it.
+controls_file=$state/run.controls
+window_now=$((cutover + 200000))
+printf '%s\n' "$window_now" > "$fixture/clock"
+runs() { awk 'END { print NR }' "$fixture/claude-lock-kinds"; }
+# Holds the provider until the watchdog of <seconds> sleeps.
+watched_check() { # seconds
+  rm -f "$fixture/claude-ready"
+  sleep_mark=$(awk 'END { print NR }' "$fixture/sleeps")
+  HARNESS_OWNER_CLI=claude CLAUDE_TEST_MODE=hold "$BASH" "$session" check > "$fixture/check.out" 2>&1 &
+  checking=$!
+  echo "$checking" > "$fixture/check.parent"
+  await test -s "$fixture/claude-ready"
+  await saw_sleep "$1"
+  printf 'close\n' > "$fixture/hold"
+  ends "the check with $1 seconds" "$checking"
+  wait "$checking"
+  rm "$fixture/check.parent" "$fixture/claude-ready"
+}
+window_runs=$(runs)
+echo "deadline=$((window_now + 300))" > "$controls_file"
+watched_check 300
+expect "deadline=$((window_now + 300))" "$(cat "$controls_file")"
+expect "$((window_runs + 1))" "$(runs)"
+
+# With less than a minute left the check measures and starts no session.
+echo "deadline=$((window_now + 59))" > "$controls_file"
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" check
+expect_history ok 'owner check (0-token bash, time window ends): check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 =='
+expect "$((window_runs + 1))" "$(runs)"
+
+echo "deadline=$window_now" > "$controls_file"
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" check
+expect_history ok 'Claude check output'
+expect 'deadline=' "$(cat "$controls_file")"
+expect "$((window_runs + 2))" "$(runs)"
+
+# A window that is set or shortened during the measurement bounds the provider.
+for before in '' "$((window_now + 7000))"; do
+  echo "deadline=$before" > "$controls_file"
+  FIXTURE_CONTROLS=$controls_file FIXTURE_NEW_DEADLINE=$((window_now + 1200)) watched_check 1200
+done
+window_runs=$((window_runs + 2))
+
+echo deadline=soon > "$controls_file"
+HARNESS_OWNER_CLI=claude invoke 2 "$BASH" "$session" check
+expect "controls: $controls_file holds an invalid deadline: soon"$'\nowner: cannot read the time window' "$actual"
+expect "$((window_runs + 2))" "$(runs)"
+
+# The loop sleeps no longer than its window and ends with it. The second check
+# falls in the last minute, so it starts nothing. The clock stands still while
+# the loop sleeps, so the loop polls on until the test moves it.
+start_count=$(awk 'END { print NR }' "$state/owner.history")
+echo "deadline=$((window_now + 62))" > "$controls_file"
+HARNESS_OWNER_CLI=claude OWNER_POLL_SECONDS=1 OWNER_CHECK_SECONDS=5 invoke 0 "$BASH" "$session" loop start
+loop=$(cat "$state/owner-loop.pid")
+await history_count "$((start_count + 1))"
+await test ! -e "$state/owner.lock"
+expect "$((window_runs + 3))" "$(runs)"
+echo "$((window_now + 5))" > "$fixture/clock"
+await history_count "$((start_count + 2))"
+await test ! -e "$state/owner.lock"
+expect_history skipped 'owner: the time window ends; no check starts'
+expect "$((window_runs + 3))" "$(runs)"
+# This check is no child of the loop. The deadline is over for it, and it stays.
+echo "deadline=$((window_now + 4))" > "$fixture/over"
+fixture_stub mv <<'STUB'
+case "$*" in *run.controls*) echo "$*" >> "$FIXTURE/controls-writes" ;; esac
+exec "$FIXTURE_MV" "$@"
+STUB
+kill -STOP "$loop"
+cp "$fixture/over" "$controls_file"
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" check
+expect "deadline=$((window_now + 4))" "$(cat "$controls_file")"
+[ ! -e "$fixture/controls-writes" ]
+kill -CONT "$loop"
+await fixture_dead "$loop"
+expect 'owner loop ended: time window reached' "$(tail -n 1 "$state/owner-loop.log")"
+expect $'loop\tended\t0\ttime window reached' "$(tail -n 1 "$state/owner.history" | cut -f 2-)"
+[ ! -e "$state/owner-loop.pid" ]
+[ ! -e "$state/owner-loop.next" ]
+expect "deadline=$((window_now + 4))" "$(cat "$controls_file")"
+
+# harness.sh up keeps a deadline that its slow start has passed.
+invoke 0 "$BASH" "$session" loop start --keep-window
+expect "owner-loop: the time window ended at $(date -d "@$((window_now + 4))" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$((window_now + 4))" '+%Y-%m-%d %H:%M')" "$actual"
+expect "deadline=$((window_now + 4))" "$(cat "$controls_file")"
+[ ! -e "$state/owner-loop.pid" ]
+
+# A start by a person clears it, and the loop runs on.
+start_count=$(awk 'END { print NR }' "$state/owner.history")
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" loop start
+loop=$(cat "$state/owner-loop.pid")
+expect 'deadline=' "$(cat "$controls_file")"
+await history_count "$((start_count + 1))"
+await test ! -e "$state/owner.lock"
+expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
+await fixture_dead "$loop"
+rm "$controls_file" "$fixture/clock" "$fixture/bin/mv"
 
 # 0-token bash and on-change modes avoid LLM calls when unchanged or disk-stalled.
 runs_before=$(awk 'END { print NR }' "$fixture/claude-lock-kinds")
