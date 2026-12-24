@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.20.0...bombay-rs-v0.21.0) - 2026-12-24
+
+### Added
+
+- [**breaking**] Bombay 0.21.0 Wave 3 runtime hardening (B16–B19), try_tell/try_send, WireProfile ([#1009](https://github.com/devrandom-labs/bombay/pull/1009)), GrantAuthority ([#1008](https://github.com/devrandom-labs/bombay/pull/1008)), and bombay-zenoh 1.13.0 ([#1010](https://github.com/devrandom-labs/bombay/pull/1010))
+
 ## [0.20.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.18.2...bombay-rs-v0.20.0) - 2026-12-21
 
 ### Added
