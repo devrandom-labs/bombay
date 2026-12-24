@@ -21,7 +21,7 @@ behavior = { workspace = true }
 behavior-actors = { workspace = true }
 bombay-address = { workspace = true }
 bombay-engine = { workspace = true }
-bombay-macros = { version = "0.7.0", path = "../../../crates/bombay-macros" }
+bombay-macros = { version = "0.8.0", path = "../../../crates/bombay-macros" }
 bytes = { workspace = true }
 cesr = { workspace = true }
 communication = { workspace = true }
