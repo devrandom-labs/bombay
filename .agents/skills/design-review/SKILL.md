@@ -85,14 +85,20 @@ Apply every lens. For a lens with no finding, write "none" and what you read.
    standard-library or crate documentation) and what the known solution changes
    here.
 6. **Reuse.** Does the standard library, the accepted stack or a maintained
-   crate do this work? Follow the reuse rules of
-   [Bombay code rules](../rust-best-practices/references/bombay.md#reuse-and-dependencies).
-   Name the crate, the documentation of the locked version, the lines that it
-   deletes, and the behavior that stays or is lost.
+   crate do this work — or does this scope wrap an upstream first-party crate
+   (`bombay-*`, `mnesis*`, `cesr-*`, `keri-*`) instead of replacing in place
+   or updating the upstream crate directly? Follow the reuse and anti-wrapper
+   rules of [Bombay code rules](../rust-best-practices/references/bombay.md#reuse-and-dependencies).
+   Name the crate, the documentation of the locked version (or the upstream
+   crate change needed), the lines that it deletes, and the behavior that
+   stays or is lost.
 7. **Pattern fit.** Does an idiom or pattern of
    [Rust Design Patterns](https://rust-unofficial.github.io/patterns/) solve a
    problem that this code shows? Is a pattern present that solves no problem
-   here? Check the module, signature and error rules of
+   here — including pass-through wrappers, adapter shims, or compatibility
+   layers that do not add behavior policy or enforce genuine domain isolation /
+   [ADR 0001](../../../docs/adr/0001-layer-bombay-crates.md) segregation of
+   responsibilities? Check the module, signature and error rules of
    [Bombay code rules](../rust-best-practices/references/bombay.md#signature--module-integrity).
    Name the pattern and the problem.
 8. **Protocol and wire.** Look for a hand-made message format, framing,

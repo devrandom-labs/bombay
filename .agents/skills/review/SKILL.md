@@ -31,7 +31,7 @@ Read the whole diff against the request. Check the targeted result and, for UI, 
 2. Brief it with the task, relevant context, exact head/diff and evidence access. Do not include the author's persuasive summary or any prior score.
 3. It returns two distinct verdicts plus findings:
    - **Acceptance:** does the requested behavior work, including counterexamples?
-   - **Code:** is this implementation correct, maintainable and safe in this system?
+   - **Code:** is this implementation correct, maintainable and safe in this system? Reject as a **High** blocker any pass-through wrapper, adapter shim, or compatibility layer created instead of replacing in place or updating the upstream crate (`AGENTS.md`, Replace, Don't Wrap & Thin-Ports Law), except on the extremely rare occasion where genuine domain isolation or segregation of responsibilities requires it.
    - Each finding: claim, severity, evidence or reproduction, suggested fix.
 4. Blocking findings go to [implement's repair](../implement/SKILL.md#repair). A fresh non-author assessment covers the incremental diff; the author cannot carry an earlier independent approval forward.
 
