@@ -707,4 +707,14 @@ mod tests {
         );
         assert_eq!(floors.check(&"honest", rev(4)), Ok(()));
     }
+
+    #[test]
+    fn authority_floor_from_revision_preserves_minimum() {
+        let floor = AuthorityFloor::from(AuthorityRevision::new(7));
+        assert_eq!(floor, AuthorityFloor::AtLeast(AuthorityRevision::new(7)));
+        assert!(!floor.is_open());
+        assert!(!floor.admits(AuthorityRevision::new(6)));
+        assert!(floor.admits(AuthorityRevision::new(7)));
+        assert!(AuthorityFloor::from(AuthorityRevision::ZERO).is_open());
+    }
 }
