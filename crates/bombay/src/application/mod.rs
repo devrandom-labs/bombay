@@ -12,6 +12,7 @@ mod endpoint;
 mod http;
 mod identity;
 mod keyed_pool;
+mod lifecycle;
 mod pool;
 mod registration;
 #[cfg(feature = "remote")]
@@ -51,6 +52,7 @@ pub use http::{LocalHttp, NoExposedActors, ServeError};
 pub use keyed_pool::{
     HasKeyedPool, KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
 };
+pub use lifecycle::{AppLifecycle, PreparedApp};
 pub use pool::Pooled;
 pub use registration::{
     ActorRegistration, HasActor, LaunchError, Registration, Registrations, StartupError,
@@ -60,6 +62,10 @@ pub use remote::{
     ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
     KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef,
     RemoteRef,
+};
+#[cfg(feature = "remote")]
+pub use remote_topic::{
+    HasTopicPublisher, TopicPublisherApp, TopicPublisherKey, TopicPublisherRegistration,
 };
 pub use startup_context::{DeferredRegistration, StartupContext};
 pub use supervision::Supervised;
@@ -73,12 +79,11 @@ pub use virtual_actors::{
 
 use core::any::type_name;
 use core::fmt;
-use core::future::{Future, IntoFuture, poll_fn};
+use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
 #[cfg(feature = "durable")]
-use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use core::task::Poll;
+use core::sync::atomic::AtomicBool;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -228,36 +233,34 @@ where
     Actors: Registrations<Identity>,
     Identity: AppIdentity,
 {
-    /// Start every registration in order on the current Tokio runtime.
-    ///
-    /// With an [`identity`](Self::identity), the mesh session opens first and
-    /// every exposed actor's route is declared once all actors started.
-    ///
-    /// # Errors
-    /// Returns [`StartupError::NoRuntime`] outside a Tokio runtime, or the
-    /// first registration that did not start. A repeated actor or aggregate
-    /// type, or a pool of zero workers, is refused before anything starts.
-    /// Otherwise everything that had already started is shut down and joined
-    /// before this returns; its evidence travels in the error.
-    pub async fn start(self) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
+    async fn start_with_exposure(
+        actors: Actors,
+        identity: Identity,
+        allocations: ApplicationAddresses,
+        mailbox_capacity: MailboxCapacity,
+        exposure: StartupExposure,
+    ) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
         let executor = Handle::try_current().map_err(StartupError::NoRuntime)?;
-        if let Err(refusal) = self.actors.check_entries() {
+        if let Err(refusal) = actors.check_entries() {
             return Err(refusal.after_retiring(Retired::empty()));
         }
-        let mut mesh = self.identity.open().await?;
+        let mut mesh = identity.open().await?;
+        if matches!(exposure, StartupExposure::Defer) {
+            Identity::set_exposure_deferred(&mesh, true);
+        }
         let (stop, _unobserved) = watch::channel(false);
         let mut custody = Custody {
             entities: EntityHost {
-                allocations: self.allocations.clone(),
+                allocations: allocations.clone(),
                 executor,
-                mailbox_capacity: self.mailbox_capacity,
+                mailbox_capacity,
                 #[cfg(feature = "durable")]
                 identity: Identity::host_identity(&mesh),
             },
             host: RootHost {
                 spaces: Arc::new(AppSpaces::default()),
-                allocations: self.allocations,
-                mailbox_capacity: self.mailbox_capacity,
+                allocations,
+                mailbox_capacity,
             },
             actors: Vec::new(),
             internal_pre_family: Vec::new(),
@@ -272,7 +275,7 @@ where
             stop,
         };
         #[cfg(feature = "durable")]
-        if self.actors.needs_fault_withdrawal() {
+        if actors.needs_fault_withdrawal() {
             match Identity::fault_withdraw_hook(&mesh, &mut custody).await {
                 Ok(tx) => custody.mesh_withdraw_tx = tx,
                 Err(refusal) => {
@@ -281,7 +284,7 @@ where
                 }
             }
         }
-        let actors = match self.actors.start_with_identity(&mut custody, &mesh).await {
+        let actors = match actors.start_with_identity(&mut custody, &mesh).await {
             Ok(actors) => actors,
             Err(refusal) => {
                 // Close the opened mesh before any started actor retires. The
@@ -291,7 +294,9 @@ where
                 return Err(refusal.after_retiring(custody.retire().await));
             }
         };
-        if let Err(refusal) = Identity::expose::<Actors>(&mut mesh, &actors).await {
+        if matches!(exposure, StartupExposure::Immediate)
+            && let Err(refusal) = Identity::expose::<Actors>(&mut mesh, &actors).await
+        {
             // Every route declared so far is withdrawn and its accepted calls
             // answered before any actor retires. The startup error reports
             // the refusal; a close failure after it changes nothing the
@@ -306,6 +311,80 @@ where
             store: PhantomData,
         })
     }
+
+    /// Start every registration in order on the current Tokio runtime without
+    /// declaring or advertising `.expose()` / `.expose_keyed()` remote mesh
+    /// routes yet.
+    ///
+    /// Call [`PreparedApp::expose_mesh`] once local startup work (such as
+    /// durable reconciliation or cache warming) succeeds, or
+    /// [`PreparedApp::shutdown`] to retire cleanly without ever accepting
+    /// inbound mesh RPCs.
+    ///
+    /// # Errors
+    /// Returns [`StartupError::NoRuntime`] outside a Tokio runtime, or the
+    /// first registration that did not start. Otherwise everything that had
+    /// already started is shut down and joined before this returns.
+    pub fn start_unexposed(
+        self,
+    ) -> impl Future<Output = Result<PreparedApp<Actors, Store, Identity>, StartupError>> + Send
+    {
+        let Self {
+            actors,
+            store: _,
+            identity,
+            allocations,
+            mailbox_capacity,
+        } = self;
+        async move {
+            let inner = Self::start_with_exposure(
+                actors,
+                identity,
+                allocations,
+                mailbox_capacity,
+                StartupExposure::Defer,
+            )
+            .await?;
+            Ok(PreparedApp { inner })
+        }
+    }
+
+    /// Start every registration in order on the current Tokio runtime.
+    ///
+    /// With an [`identity`](Self::identity), the mesh session opens first and
+    /// every exposed actor's route is declared once all actors started.
+    ///
+    /// # Errors
+    /// Returns [`StartupError::NoRuntime`] outside a Tokio runtime, or the
+    /// first registration that did not start. A repeated actor or aggregate
+    /// type, or a pool of zero workers, is refused before anything starts.
+    /// Otherwise everything that had already started is shut down and joined
+    /// before this returns; its evidence travels in the error.
+    pub fn start(
+        self,
+    ) -> impl Future<Output = Result<RunningApp<Actors, Store, Identity>, StartupError>> + Send
+    {
+        let Self {
+            actors,
+            store: _,
+            identity,
+            allocations,
+            mailbox_capacity,
+        } = self;
+        Self::start_with_exposure(
+            actors,
+            identity,
+            allocations,
+            mailbox_capacity,
+            StartupExposure::Immediate,
+        )
+    }
+}
+
+/// Whether [`App::start_with_exposure`] declares remote mesh routes immediately.
+enum StartupExposure {
+    Defer,
+    Immediate,
 }
 
 impl Default for App {
@@ -653,37 +732,28 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         }
     }
 
+    /// Erase the registration list type and return a nameable [`AppLifecycle`]
+    /// handle owning this application's shutdown custody and mesh session.
+    ///
+    /// Extract any needed actor, entity, or declarative topic publisher handles
+    /// before calling this method; any declarative [`TopicPublisher`](crate::remote::TopicPublisher)
+    /// stays active while at least one `Arc` clone is retained (for example by a
+    /// running actor or caller) and retires cleanly on [`AppLifecycle::shutdown`].
+    /// Zero dynamic dispatch or allocation is introduced.
+    pub fn into_lifecycle(self) -> AppLifecycle<Identity> {
+        AppLifecycle {
+            custody: self.custody,
+            mesh: self.mesh,
+        }
+    }
+
     /// Wait until a [`StopHandle`] requests a stop or any registered actor
     /// terminates.
     ///
     /// The owner of this application then calls [`shutdown`](Self::shutdown).
     /// Any number of waiters, before or after the stop request, all resolve.
     pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Actors, Store, Identity> {
-        let mut requested = self.custody.stop.subscribe();
-        let mut terminations: Vec<_> = self
-            .custody
-            .actors
-            .iter()
-            .map(|running| running.termination.clone().into_future())
-            .collect();
-        async move {
-            let terminated = poll_fn(move |context| {
-                if terminations
-                    .iter_mut()
-                    .any(|termination| Pin::new(termination).poll(context).is_ready())
-                {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            });
-            tokio::select! {
-                // Dropping the application closes the channel, which also
-                // ends the wait.
-                _requested = requested.wait_for(|stopped| *stopped) => {}
-                () = terminated => {}
-            }
-        }
+        lifecycle::stopped_future(&self.custody)
     }
 
     /// Establish one external mailbox that receives protocol `P`.
@@ -715,37 +785,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// [`ShutdownError::Unclean`] when any actor retired with failures or
     /// without established retirement. Both carry the complete report.
     pub async fn shutdown(self) -> Result<(), ShutdownError> {
-        #[cfg(feature = "durable")]
-        let store_faulted = self.custody.store_faulted.load(AtomicOrdering::Acquire);
-        #[cfg(not(feature = "durable"))]
-        let store_faulted = false;
-        let Self { custody, mesh, .. } = self;
-        let closed = Identity::close(mesh).await;
-        let Retired {
-            report,
-            unjoined,
-            internal_failures,
-        } = custody.retire().await;
-        if let Some(Unjoined { actor, error, .. }) = unjoined {
-            return Err(ShutdownError::Unjoined {
-                actor,
-                error,
-                report,
-            });
-        }
-        if let Err(error) = closed {
-            return Err(ShutdownError::mesh(error, report));
-        }
-        let assessment = report.assessment();
-        if !store_faulted
-            && internal_failures == ActorFailureAssessment::NoFailuresFound
-            && assessment.retirement() == RetirementAssessment::Established
-            && assessment.failures() == ActorFailureAssessment::NoFailuresFound
-        {
-            Ok(())
-        } else {
-            Err(ShutdownError::Unclean { report })
-        }
+        lifecycle::shutdown_parts::<Identity>(self.custody, self.mesh).await
     }
 
     /// Shut down like [`shutdown`](Self::shutdown) and return every actor's
@@ -755,22 +795,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// Returns [`ShutdownError::Unjoined`] when the runtime lost an actor's
     /// join before any retirement evidence existed.
     pub async fn shutdown_with_report(self) -> Result<ShutdownReport, ShutdownError> {
-        let Self { custody, mesh, .. } = self;
-        let closed = Identity::close(mesh).await;
-        let Retired {
-            report,
-            unjoined,
-            internal_failures: _,
-        } = custody.retire().await;
-        match (unjoined, closed) {
-            (Some(Unjoined { actor, error, .. }), _) => Err(ShutdownError::Unjoined {
-                actor,
-                error,
-                report,
-            }),
-            (None, Err(error)) => Err(ShutdownError::mesh(error, report)),
-            (None, Ok(())) => Ok(report),
-        }
+        lifecycle::shutdown_parts_with_report::<Identity>(self.custody, self.mesh).await
     }
 
     #[cfg(all(test, feature = "durable"))]

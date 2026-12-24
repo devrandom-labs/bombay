@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use bombay_domain_auth::{
-    AuthorityRevision, AuthorizationRefusal, CallerSession, PayloadMatch, PrincipalAid,
-    ReplayRefusal, ReplayWindow, RequestSequence, RevocationFloorState, RevocationFloors,
-    RuntimeSessionId, compare_protected_bytes,
+    AuthorityFloor, AuthorityRevision, AuthorizationRefusal, CallerSession, PayloadMatch,
+    PrincipalAid, ReplayRefusal, ReplayWindow, RequestSequence, RevocationFloorState,
+    RevocationFloors, RuntimeSessionId, compare_protected_bytes,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -36,42 +36,72 @@ fn different_bytes_with_the_same_checksum_conflict() {
 
 proptest! {
     /// However many keys are revoked, no key is accepted below its highest floor,
-    /// and until a floor is displaced no key is refused at or above it.
+    /// permanent revocation refuses even `u64::MAX`, and until a floor is displaced
+    /// no key is refused at or above its finite floor.
     #[test]
     fn revocation_floors_never_accept_a_revoked_revision(
         capacity in 1..4_usize,
         revocations in prop::collection::vec(
-            (0..8_u8, prop_oneof![0..6_u64, u64::MAX - 1..=u64::MAX]), 0..40,
+            (
+                0..8_u8,
+                prop_oneof![
+                    (0..6_u64).prop_map(|v| AuthorityFloor::AtLeast(AuthorityRevision::new(v))),
+                    (u64::MAX - 1..=u64::MAX).prop_map(|v| AuthorityFloor::AtLeast(AuthorityRevision::new(v))),
+                    Just(AuthorityFloor::Revoked),
+                ],
+            ),
+            0..40,
         ),
     ) {
         let mut floors = RevocationFloors::new(NonZeroUsize::new(capacity).unwrap());
-        let mut reference = BTreeMap::<u8, u64>::new();
+        let mut reference = BTreeMap::<u8, AuthorityFloor>::new();
         for (key, minimum) in revocations {
-            let highest = reference.entry(key).or_default();
+            let highest = reference.entry(key).or_insert(AuthorityFloor::OPEN);
             *highest = minimum.max(*highest);
-            let raised = floors.raise(key, AuthorityRevision::new(minimum));
+            let raised = floors.raise(key, minimum);
             // A displaced key is recorded again at the request; the overflow floor covers the rest.
-            prop_assert!(raised >= AuthorityRevision::new(minimum));
+            prop_assert!(raised >= minimum);
             // The returned floor is exactly the one that every later check applies.
-            prop_assert_eq!(floors.check(&key, raised), Ok(()));
-            if let Some(below) = raised.get().checked_sub(1) {
-                let refused = floors.check(&key, AuthorityRevision::new(below));
-                prop_assert_eq!(refused, Err(AuthorizationRefusal::Stale));
+            match raised {
+                AuthorityFloor::AtLeast(rev) => {
+                    prop_assert_eq!(floors.check(&key, rev), Ok(()));
+                    if let Some(below) = rev.get().checked_sub(1) {
+                        let refused = floors.check(&key, AuthorityRevision::new(below));
+                        prop_assert_eq!(refused, Err(AuthorizationRefusal::Stale));
+                    }
+                }
+                AuthorityFloor::Revoked => {
+                    prop_assert_eq!(
+                        floors.check(&key, AuthorityRevision::new(u64::MAX)),
+                        Err(AuthorizationRefusal::Stale)
+                    );
+                }
             }
 
-            reference.retain(|_, floor| *floor > 0);
+            reference.retain(|_, floor| !floor.is_open());
             let state = floors.state();
             prop_assert_eq!(state == RevocationFloorState::Exact, reference.len() <= capacity);
             for key in 0..8_u8 {
-                let floor = reference.get(&key).copied().unwrap_or(0);
-                if let Some(below) = floor.checked_sub(1) {
-                    let refused = floors.check(&key, AuthorityRevision::new(below));
-                    prop_assert_eq!(refused, Err(AuthorizationRefusal::Stale));
-                    prop_assert!(floors.is_evicted(&key));
-                }
-                if state == RevocationFloorState::Exact {
-                    prop_assert_eq!(floors.check(&key, AuthorityRevision::new(floor)), Ok(()));
-                    prop_assert_eq!(floors.is_evicted(&key), floor > 0);
+                let floor = reference.get(&key).copied().unwrap_or(AuthorityFloor::OPEN);
+                match floor {
+                    AuthorityFloor::AtLeast(rev) => {
+                        if let Some(below) = rev.get().checked_sub(1) {
+                            let refused = floors.check(&key, AuthorityRevision::new(below));
+                            prop_assert_eq!(refused, Err(AuthorizationRefusal::Stale));
+                            prop_assert!(floors.is_evicted(&key));
+                        }
+                        if state == RevocationFloorState::Exact {
+                            prop_assert_eq!(floors.check(&key, rev), Ok(()));
+                            prop_assert_eq!(floors.is_evicted(&key), !rev.is_zero());
+                        }
+                    }
+                    AuthorityFloor::Revoked => {
+                        prop_assert_eq!(
+                            floors.check(&key, AuthorityRevision::new(u64::MAX)),
+                            Err(AuthorizationRefusal::Stale)
+                        );
+                        prop_assert!(floors.is_evicted(&key));
+                    }
                 }
             }
         }

@@ -134,7 +134,21 @@ impl<Id: MeshIdentity> MeshNode<Id> {
         advertised_protocols: Vec<AdvertisedProtocol>,
         forwarding_support: ForwardingSupport,
     ) -> Result<(), ExposeFailure> {
-        if advertised_protocols.is_empty() && matches!(self.forwarding, ForwardingMode::Disabled) {
+        let has_deferred_gate = Actors::has_deferred_topic_gate(actors);
+        if has_deferred_gate
+            && self.mesh.identity().network().layout.kind()
+                == crate::remote::NetworkLayoutKind::Client
+        {
+            return Err(MeshStartupError::Declaration(Box::new(
+                std::io::Error::other(
+                    "verified topic admission gate requires Peer or Router mesh layout",
+                ),
+            )));
+        }
+        if advertised_protocols.is_empty()
+            && matches!(self.forwarding, ForwardingMode::Disabled)
+            && !has_deferred_gate
+        {
             return Ok(());
         }
         let advertised_protocols = self
@@ -143,16 +157,18 @@ impl<Id: MeshIdentity> MeshNode<Id> {
         // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
         let prepared = self
             .mesh
-            .prepare_advertisement(advertised_protocols, forwarding_support)
+            .prepare_advertisement(advertised_protocols.clone(), forwarding_support)
             .await?;
-        // Phase B: declare all actor routes and any configured gateway routes.
+        // Phase B: declare all actor routes, deferred topic admission gates, and gateway routes.
         Actors::expose(actors, &self.mesh, &mut self.exposures).await?;
         if let ForwardingMode::Enabled(config) = self.forwarding {
             let gateway_exposures = self.mesh.expose_gateway(config).await?;
             self.exposures.extend(gateway_exposures);
         }
-        // Phase C: publish pull + push discovery only after every route is ready.
-        self.mesh.publish_discovery(prepared).await
+        // Phase C: publish pull + push discovery monotonically under the update lock.
+        self.mesh
+            .publish_initial_discovery(advertised_protocols, forwarding_support, prepared)
+            .await
     }
 
     /// Withdraw discovery, then every declared route newest first, each draining its
@@ -212,10 +228,15 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
         super::remote_fault::start_fault_withdrawal(Arc::clone(&running.mesh), custody)
     }
 
+    fn set_exposure_deferred(running: &MeshNode<Id>, deferred: bool) {
+        running.mesh.set_exposure_deferred(deferred);
+    }
+
     async fn expose<'a, Actors: StartRegistrations>(
         running: &'a mut MeshNode<Id>,
         actors: &'a Actors::Running,
     ) -> Result<(), ExposeFailure> {
+        running.mesh.set_exposure_deferred(false);
         let mut advertised_protocols = Vec::new();
         Actors::advertised_protocols(&mut advertised_protocols)?;
         let forwarding_support = match running.forwarding {
@@ -244,10 +265,15 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             // Fence new acquisitions before the unbounded route drain below; installed grants
             // stay live while routes drain under them.
             running.mesh.end_placed_session(PlacedSessionEnd::Abandoned);
-            // Every route stops serving and drains before the grants are released, so no
-            // call admitted under them runs once a peer can acquire the scope; withdrawing
-            // waits on each serving task even when undeclaring fails.
-            running.withdraw_failure = running.withdraw().await.err();
+            // Every route and any activated deferred topic admission gate stops serving and
+            // drains before the grants are released, so no call admitted under them runs once
+            // a peer can acquire the scope; withdrawing waits on each serving task even when
+            // undeclaring fails.
+            let mut failure = running.withdraw().await.err();
+            if let Err(error) = running.mesh.close_topics().await {
+                MeshCloseError::combine(&mut failure, error);
+            }
+            running.withdraw_failure = failure;
             running.mesh.abandon_placed_session().await;
         }
         published

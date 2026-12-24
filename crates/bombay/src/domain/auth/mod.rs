@@ -49,7 +49,7 @@ pub use identity::{
 pub use replay::{
     PrincipalEviction, ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted,
 };
-pub use revocation::{AuthorityRevision, RevocationFloorState, RevocationFloors};
+pub use revocation::{AuthorityFloor, AuthorityRevision, RevocationFloorState, RevocationFloors};
 pub use topic::{
     BoundedTopicIngress, MAX_TOPIC_NAME_BYTES, PublisherKey, RecycledIngressItem,
     SubscriberOverflowNotice, SubscriberOverflowPolicy, TopicAuthorityRequest,

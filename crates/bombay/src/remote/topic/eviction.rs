@@ -17,8 +17,8 @@ use super::{TopicLifecycleRegistry, TopicRegistrationError, TopicRevocationTarge
 use crate::domain::auth::{EvidenceClaims, RevocationFloors};
 use crate::domain::wire::topic as wire_topic;
 use crate::ports::identity::{
-    AuthorityRevision, AuthorizationDenial, AuthorizationRefusal, CallerSession, PrincipalAid,
-    ProofEvidence, RevocationFloorState,
+    AuthorityFloor, AuthorityRevision, AuthorizationDenial, AuthorizationRefusal, CallerSession,
+    PrincipalAid, ProofEvidence, RevocationFloorState,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName};
 
@@ -68,11 +68,11 @@ impl TopicSubscriberFloors {
         &mut self,
         topic: &TopicName,
         subscriber: &PrincipalAid,
-        minimum: AuthorityRevision,
-    ) -> AuthorityRevision {
-        // A zero floor revokes nothing, so it must not use up a topic's place.
+        minimum: AuthorityFloor,
+    ) -> AuthorityFloor {
+        // An open floor revokes nothing, so it must not use up a topic's place.
         if self.own.len() < TOPICS_WITH_OWN_FLOORS
-            && !minimum.is_zero()
+            && !minimum.is_open()
             && !self.own.contains_key(topic)
         {
             self.own
@@ -227,7 +227,7 @@ fn check_handle_floors<Key: Ord + Clone>(
 }
 
 /// The floors of one eviction alone, which decide what that eviction ends.
-fn only_floor(revoked: &PrincipalAid, floor: AuthorityRevision) -> RevocationFloors<PrincipalAid> {
+fn only_floor(revoked: &PrincipalAid, floor: AuthorityFloor) -> RevocationFloors<PrincipalAid> {
     let mut floors = RevocationFloors::new(NonZeroUsize::MIN);
     let _recorded = floors.raise(revoked.clone(), floor);
     floors
@@ -282,9 +282,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
     pub(crate) fn evict_topic_tasks_for_principal(
         &self,
         revoked: &PrincipalAid,
-        min_authority_revision: AuthorityRevision,
+        floor: AuthorityFloor,
     ) -> usize {
-        let eviction = only_floor(revoked, min_authority_revision);
+        let eviction = only_floor(revoked, floor);
         let mut registry = self
             .topics_ref()
             .lock()
@@ -319,8 +319,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self,
         topic: &TopicName,
         subscriber: &PrincipalAid,
-        min_authority_revision: AuthorityRevision,
+        minimum: impl Into<AuthorityFloor>,
     ) -> TopicSubscriberEvictionReport {
+        let minimum = minimum.into();
         let mut report = TopicSubscriberEvictionReport {
             evicted_local_subscribers: 0,
             failed_local_teardowns: 0,
@@ -343,14 +344,14 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 return report;
             };
             reap_finished(retiring);
-            let floor = subscriber_floors.raise(topic, subscriber, min_authority_revision);
+            let floor = subscriber_floors.raise(topic, subscriber, minimum);
             report.floor_state = subscriber_floors.state(topic);
             let eviction = only_floor(subscriber, floor);
             let ended = remote_subscribers.forget(&eviction, |admitted| admitted == topic);
             self.cut_live_delivery(remote_subscribers, &ended);
             report.known_remote_sessions = ended.len();
-            // A zero floor revokes nothing, so it must not cut anyone either.
-            if !floor.is_zero() {
+            // An open floor revokes nothing, so it must not cut anyone either.
+            if !floor.is_open() {
                 let known = self.known_sessions_of(topic, subscriber, floor);
                 let unadmitted = known.difference(&ended);
                 let cut = self.cut_live_delivery(remote_subscribers, unadmitted);
@@ -389,7 +390,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self,
         topic: &TopicName,
         subscriber: &PrincipalAid,
-        floor: AuthorityRevision,
+        floor: AuthorityFloor,
     ) -> BTreeSet<RemoteSubscriberKey> {
         let session_of = |runtime| CallerSession {
             principal: subscriber.clone(),
@@ -651,7 +652,7 @@ mod tests {
 
     #[test]
     fn churn_on_one_topic_never_refuses_a_subscriber_of_another() {
-        let floor = AuthorityRevision::new(1);
+        let floor = AuthorityFloor::AtLeast(AuthorityRevision::new(1));
         let [busy, quiet, untouched] = ["busy", "quiet", "untouched"].map(topic);
         let mut floors = TopicSubscriberFloors::new();
         assert_eq!(floors.raise(&quiet, &subscriber(0), floor), floor);
@@ -682,12 +683,12 @@ mod tests {
 
     #[test]
     fn topics_beyond_the_cap_share_floors_without_touching_the_others() {
-        let floor = AuthorityRevision::new(1);
+        let floor = AuthorityFloor::AtLeast(AuthorityRevision::new(1));
         let mut floors = TopicSubscriberFloors::new();
         // A zero floor revokes nothing, so it takes no topic's place.
         assert_eq!(
-            floors.raise(&topic("zero"), &subscriber(0), AuthorityRevision::ZERO),
-            AuthorityRevision::ZERO
+            floors.raise(&topic("zero"), &subscriber(0), AuthorityFloor::OPEN),
+            AuthorityFloor::OPEN
         );
         for index in 0..TOPICS_WITH_OWN_FLOORS {
             let _recorded = floors.raise(&topic(&format!("own/{index}")), &subscriber(0), floor);

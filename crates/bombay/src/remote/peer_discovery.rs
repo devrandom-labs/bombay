@@ -31,11 +31,11 @@ use crate::domain::auth::ConcreteSegmentError;
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRoute,
     AdvertisementRouteInput, AdvertisementVersion, AdvertisementWithdrawal, AuthorityTime,
-    CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DiscoveryEpoch,
-    ForwardingSupport, IdentityStartupError, NodeAdvertisement, NodeAdvertisementInput, NodeAid,
-    ProofEvidence, ProofSubject, ProtectionInput, RouteCache, RouteResolution, RouteTime,
-    RouteUpdateOutcome, RuntimeSessionId, VerificationContext, VerificationInput,
-    check_compatibility, check_gateway_compatibility,
+    AuthorizationRefusal, CompatibilityRefusal, CompatibilityRequirement, DeploymentId,
+    DiscoveryEpoch, ForwardingSupport, IdentityStartupError, NodeAdvertisement,
+    NodeAdvertisementInput, NodeAid, ProofEvidence, ProofSubject, ProtectionInput, RouteCache,
+    RouteResolution, RouteTime, RouteUpdateOutcome, RuntimeSessionId, VerificationContext,
+    VerificationInput, check_compatibility, check_gateway_compatibility,
 };
 
 /// Default discovery advertisement hint TTL (30 seconds).
@@ -257,24 +257,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
         }
     }
 
-    /// Authorize, encode, and sign this node's [`NodeAdvertisement`] at sequence `0` before any
-    /// actor, gateway, or discovery Zenoh route is declared (`DISC-02`).
-    pub(crate) async fn prepare_advertisement(
-        &self,
-        protocols: Vec<AdvertisedProtocol>,
-        forwarding: ForwardingSupport,
-    ) -> Result<PreparedDiscovery, MeshStartupError> {
-        self.prepare_advertisement_with_version(
-            protocols,
-            forwarding,
-            AdvertisementVersion {
-                epoch: self.identity_ref().discovery_epoch(),
-                sequence: 0,
-            },
-        )
-        .await
-    }
-
     /// Authorize, encode, and sign this node's [`NodeAdvertisement`] at an explicit
     /// [`AdvertisementVersion`] (`DISC-02`, dynamic outbox exposure/withdrawal).
     pub(super) async fn prepare_advertisement_with_version(
@@ -341,6 +323,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
     /// Declare this node's discovery pull queryable (or atomically update it in place) and
     /// publish its signed advertisement on the targeted push channel (`DISC-02`, `DISC-07`).
+    #[cfg(test)]
     pub(crate) async fn publish_discovery(
         &self,
         prepared: PreparedDiscovery,
@@ -400,7 +383,14 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 .unwrap_or_else(PoisonError::into_inner);
             match &*slot {
                 DiscoveryPublication::Unpublished => false,
-                DiscoveryPublication::Published { .. } => true,
+                DiscoveryPublication::Published { advertisement, .. } => {
+                    if prepared.advertisement.version() <= advertisement.version() {
+                        return Err(MeshStartupError::AdvertisementDenied(
+                            AuthorizationRefusal::Stale,
+                        ));
+                    }
+                    true
+                }
                 DiscoveryPublication::Withdrawn => {
                     return Err(MeshStartupError::Declaration(Box::new(
                         DiscoveryWithdrawnError,

@@ -26,7 +26,7 @@
 pub use crate::domain::auth::{
     ActorHost, ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError,
     AdvertisementLimits, AdvertisementRoute, AdvertisementRouteInput, AdvertisementVersion,
-    AdvertisementWithdrawal, AuthorityRevision, AuthorityTime, AuthorizationDenial,
+    AdvertisementWithdrawal, AuthorityFloor, AuthorityRevision, AuthorityTime, AuthorizationDenial,
     AuthorizationRefusal, CacheContext, CacheLimits, CacheRecord, CachedVerification,
     CallerSession, CompatibilityRefusal, CompatibilityRequirement, ConcreteSegmentError,
     DelegationChain, DelegationDepth, DelegationGrant, DelegationLimits, DelegationRoot,

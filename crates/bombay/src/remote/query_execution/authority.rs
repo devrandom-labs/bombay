@@ -219,8 +219,8 @@ pub(super) fn build_preliminary_binding<Id: MeshIdentity>(
     let protocol = ProtocolName::try_from(Box::from(protocol_str))
         .map_err(|cause| named("protocol", cause))?;
     let identity = mesh.identity_ref();
-    let grant_issuer = identity.grant_issuer(&resolved.target_node);
-    let authority_revision = identity.authority_revision(&resolved.target_node);
+    let grant_issuer = identity.grant_issuer(&resolved.target_node, &protocol);
+    let authority_revision = identity.authority_revision(&resolved.target_node, &protocol);
     let binding = RequestBinding {
         caller: mesh.caller_ref().clone(),
         deployment: identity.deployment().clone(),

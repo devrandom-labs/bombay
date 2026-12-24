@@ -123,13 +123,13 @@ impl MeshIdentity for Double {
             .unwrap_or_else(|| self.inner.principal())
     }
 
-    fn grant_issuer(&self, target: &NodeAid) -> PrincipalAid {
+    fn grant_issuer(&self, target: &NodeAid, protocol: &ProtocolName) -> PrincipalAid {
         self.grant_issuer_override
             .clone()
-            .unwrap_or_else(|| self.inner.grant_issuer(target))
+            .unwrap_or_else(|| self.inner.grant_issuer(target, protocol))
     }
 
-    fn authority_revision(&self, _target: &NodeAid) -> u64 {
+    fn authority_revision(&self, _target: &NodeAid, _protocol: &ProtocolName) -> u64 {
         self.authority_revision_override
     }
 

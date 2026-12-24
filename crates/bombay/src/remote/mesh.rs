@@ -31,6 +31,7 @@ pub(crate) use identity::{EncodedOutput, Responder};
 
 use core::fmt;
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
@@ -157,6 +158,9 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     outbox_exposures: Mutex<OutboxExposures>,
     // Unfiltered exposed protocols and forwarding declared once at startup, re-filtered on republish.
     declared_discovery: OnceLock<DeclaredDiscovery>,
+    // True while `PreparedApp` is running before `expose_mesh()`, preventing dynamic
+    // verified topic publishers from publishing discovery prematurely.
+    exposure_deferred: AtomicBool,
 }
 
 /// A declared route and the bounded queue of the queries it retains.
@@ -364,6 +368,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             discovery_update: AsyncMutex::new(()),
             outbox_exposures: Mutex::new(OutboxExposures::open()),
             declared_discovery: OnceLock::new(),
+            exposure_deferred: AtomicBool::new(false),
             identity,
             mode,
             session,
@@ -376,6 +381,21 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
     pub(crate) const fn identity(&self) -> &Id {
         &self.identity
+    }
+
+    pub(crate) fn set_exposure_deferred(&self, deferred: bool) {
+        self.exposure_deferred.store(deferred, Ordering::Release);
+    }
+
+    pub(crate) fn is_exposure_deferred(&self) -> bool {
+        self.exposure_deferred.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_principal_evicted(&self, principal: &PrincipalAid) -> bool {
+        self.replay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_principal_evicted(principal)
     }
 
     #[cfg(any(test, feature = "durable"))]

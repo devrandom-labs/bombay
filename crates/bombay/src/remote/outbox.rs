@@ -190,6 +190,8 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
         let actor_name = ActorName::try_from(Box::<str>::from(protocol.as_str())).ok()?;
         let operation_name = OperationName::try_from(Box::from(OUTBOX_DELIVER_OPERATION)).ok()?;
         let identity = self.mesh.identity_ref();
+        let grant_issuer = identity.grant_issuer(target_node, &protocol);
+        let authority_revision = identity.authority_revision(target_node, &protocol);
         Some(RequestBinding {
             caller: self.mesh.caller_ref().clone(),
             deployment: identity.deployment().clone(),
@@ -211,8 +213,8 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
                 generation: 0,
             },
             sequence,
-            grant_issuer: identity.grant_issuer(target_node),
-            authority_revision: identity.authority_revision(target_node),
+            grant_issuer,
+            authority_revision,
             forwarding: None,
         })
     }

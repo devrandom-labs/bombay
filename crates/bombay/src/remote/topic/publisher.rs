@@ -2,6 +2,8 @@
 
 mod open;
 
+pub(crate) use open::DeferredTopicGate;
+
 use core::error::Error;
 use core::fmt;
 use core::future::IntoFuture as _;

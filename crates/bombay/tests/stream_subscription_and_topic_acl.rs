@@ -1131,7 +1131,7 @@ mod topic_subscriber_acl {
             assert_eq!(
                 control.topic_subscriber_floor_state(&busy),
                 RevocationFloorState::Saturated {
-                    overflow_floor: floor
+                    overflow_floor: bombay::remote::AuthorityFloor::AtLeast(floor)
                 }
             );
             assert_admission(&subscriber, &busy, DENIED).await;

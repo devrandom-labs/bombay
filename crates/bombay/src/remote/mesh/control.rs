@@ -9,13 +9,15 @@ use std::sync::{Arc, PoisonError};
 use zenoh::session::EndpointReprobeOutcome;
 
 use super::super::network::ConnectEndpoints;
+use super::super::topic::TopicSubscriptionAdmission;
+use super::errors::RemoteCallError;
 use super::{Mesh, MeshIdentity};
 use crate::domain::auth::{
     EvidenceClaims, PrincipalEviction, ProofEvidence, ReplayWindow, RevocationFloors,
 };
 use crate::ports::identity::{
-    AuthorityRevision, AuthorizationRefusal, PrincipalAid, RequestBinding, RevocationFloorState,
-    TopicPublicationBinding,
+    AuthorityFloor, AuthorityRevision, AuthorizationRefusal, NodeAid, PrincipalAid, RequestBinding,
+    RevocationFloorState, TopicPublicationBinding,
 };
 use crate::ports::topic::TopicName;
 
@@ -227,7 +229,21 @@ impl<Id: MeshIdentity> MeshControl<Id> {
         min_authority_revision: AuthorityRevision,
     ) -> EvictionReport {
         self.mesh
-            .evict_principal(&revoked, min_authority_revision)
+            .evict_principal(&revoked, AuthorityFloor::AtLeast(min_authority_revision))
+            .await
+    }
+
+    /// Permanently evict `revoked` on this running node, refusing every authority
+    /// revision including `AuthorityRevision::new(u64::MAX)` (`AuthorityFloor::Revoked`).
+    ///
+    /// Floors are bounded to 4,096 distinct principals per node; finite floors are
+    /// displaced before permanent ones, and if every slot holds a permanent revocation
+    /// an additional displacement saturates `overflow_floor` to [`AuthorityFloor::Revoked`]
+    /// (failing closed until node restart). Check [`EvictionReport::floor_state`] and
+    /// ensure your identity provider enforces durable revocation across restarts.
+    pub async fn evict_principal_permanently(&self, revoked: PrincipalAid) -> EvictionReport {
+        self.mesh
+            .evict_principal(&revoked, AuthorityFloor::Revoked)
             .await
     }
 
@@ -282,7 +298,47 @@ impl<Id: MeshIdentity> MeshControl<Id> {
         min_authority_revision: AuthorityRevision,
     ) -> TopicSubscriberEvictionReport {
         self.mesh
-            .evict_topic_subscriber(&topic, &subscriber, min_authority_revision)
+            .evict_topic_subscriber(
+                &topic,
+                &subscriber,
+                AuthorityFloor::AtLeast(min_authority_revision),
+            )
+            .await
+    }
+
+    /// Permanently revoke `subscriber` on `topic`, refusing every authority revision
+    /// including `u64::MAX` and cutting live delivery (`AuthorityFloor::Revoked`).
+    ///
+    /// Per-topic subscriber floors are bounded to 1,024 entries (with topics beyond the
+    /// first 256 sharing one bounded table). Finite floors are displaced before permanent
+    /// ones; if every slot holds a permanent revocation, saturation fails closed to
+    /// [`AuthorityFloor::Revoked`] until node restart. Check
+    /// [`TopicSubscriberEvictionReport::floor_state`] and enforce durable revocation in
+    /// your identity provider.
+    pub async fn evict_topic_subscriber_permanently(
+        &self,
+        topic: TopicName,
+        subscriber: PrincipalAid,
+    ) -> TopicSubscriberEvictionReport {
+        self.mesh
+            .evict_topic_subscriber(&topic, &subscriber, AuthorityFloor::Revoked)
+            .await
+    }
+
+    /// Query a publisher node's signed topic subscriber admission & replay gate (`B6`),
+    /// without needing a reference to `RunningApp`.
+    ///
+    /// # Errors
+    /// Returns [`RemoteCallError`] if the peer is unreachable, denies admission, or times out.
+    pub async fn request_topic_subscription_admission(
+        &self,
+        publisher: &NodeAid,
+        topic: &TopicName,
+        after_sequence: Option<u64>,
+        timeout: Duration,
+    ) -> Result<TopicSubscriptionAdmission, RemoteCallError<Id::Error>> {
+        Arc::clone(&self.mesh)
+            .request_topic_subscription_admission(publisher, topic, after_sequence, timeout)
             .await
     }
 
@@ -383,8 +439,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
     pub(crate) async fn evict_principal(
         &self,
         revoked: &PrincipalAid,
-        min_authority_revision: AuthorityRevision,
+        floor: impl Into<AuthorityFloor>,
     ) -> EvictionReport {
+        let floor = floor.into();
         let PrincipalEviction {
             evicted_sessions,
             effective_floor,
@@ -392,7 +449,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .replay_ref()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .evict_principal(revoked, min_authority_revision);
+            .evict_principal_floor(revoked, floor);
         let evicted_node = self
             .route_cache_ref()
             .lock()

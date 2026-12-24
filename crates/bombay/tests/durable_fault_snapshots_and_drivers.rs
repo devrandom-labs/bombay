@@ -7,6 +7,8 @@
 #![cfg(feature = "durable")]
 
 mod application_support;
+#[cfg(feature = "remote")]
+mod network_support;
 
 use core::convert::Infallible;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -1247,4 +1249,226 @@ async fn b19_startup_and_running_handles_read_snapshotted_entities_alike() {
         assert_eq!(within(reader.read()).await.expect("read"), after_adds(3));
     }
     within(app.shutdown()).await.expect("clean shutdown");
+}
+
+#[cfg(feature = "remote")]
+mod h1_fail_closed_withdrawal {
+    use core::time::Duration;
+
+    use bombay::prelude::*;
+    use bombay::remote::{
+        DeploymentId, Network, NodeAid, RemoteRefusal, TopicName, TopicPublisherConfig,
+    };
+    use bombay::testing::SimulatedMeshIdentity;
+    use mnesis_store::Store;
+
+    use super::application_support::within;
+    use super::network_support::certificates::{Holder, deployment_roots, endpoints};
+    use super::network_support::network::reserve_localhost_addresses;
+    use super::{Add, DurableCounter, InjectedStoreMode, InstrumentedStore};
+
+    #[derive(Default)]
+    struct PingActor;
+
+    #[bombay::actor(remote)]
+    impl PingActor {
+        fn ping(&self) -> u64 {
+            1
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fail_closed_fault_withdraws_discovery_even_after_topic_publisher_and_actor_with() {
+        let [host_addr, peer_addr] = reserve_localhost_addresses::<2>();
+        let host_aid: NodeAid = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .expect("valid host aid");
+        let peer_aid: NodeAid = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .expect("valid peer aid");
+        let dep = DeploymentId::try_from(Box::<str>::from("h1-fault-withdrawal")).expect("dep");
+
+        let (instrumented, _, _) = InstrumentedStore::new();
+        let store = Store::new(instrumented);
+        let store_cfg = StoreConfig::new(store.clone())
+            .fault_escalation(StoreFaultEscalation::FailClosedShutdown);
+
+        let host = within(
+            App::new()
+                .store(store_cfg)
+                .test_identity(SimulatedMeshIdentity::new(
+                    host_aid.clone(),
+                    dep.clone(),
+                    Network::peer(
+                        Some(endpoints(&Holder::Recipient, vec![host_addr.clone()])),
+                        Some(endpoints(&Holder::Caller, vec![peer_addr.clone()])),
+                        deployment_roots(),
+                    ),
+                    0x5eed,
+                ))
+                .actor(DurableCounter)
+                .topic_publisher::<u64>(
+                    TopicName::try_from("events/h1").expect("valid topic"),
+                    TopicPublisherConfig::standard(),
+                )
+                .actor_with(|_ctx| PingActor.expose())
+                .start(),
+        )
+        .await
+        .expect("host starts");
+
+        let peer = within(
+            App::new()
+                .test_identity(SimulatedMeshIdentity::new(
+                    peer_aid,
+                    dep,
+                    Network::peer(
+                        Some(endpoints(&Holder::Recipient, vec![peer_addr])),
+                        Some(endpoints(&Holder::Caller, vec![host_addr])),
+                        deployment_roots(),
+                    ),
+                    0x5eed,
+                ))
+                .start(),
+        )
+        .await
+        .expect("peer starts");
+
+        let remote = peer
+            .remote::<PingActor>(host_aid)
+            .with_timeout(Duration::from_secs(2));
+        let mut reachable = false;
+        for _ in 0..60 {
+            if remote.ping().await.is_ok() {
+                reachable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(reachable, "host must be reachable before store fault");
+
+        // Trigger a fatal store fault on the aggregate registered BEFORE `.topic_publisher`
+        // and `.actor_with`: fail-closed escalation MUST withdraw mesh discovery BEFORE
+        // `host.shutdown()` is ever called!
+        store.raw().set_mode(InjectedStoreMode::FatalStorageFault);
+        let _fault = within(host.entity::<DurableCounter, _>("x").handle(Add(1))).await;
+        within(host.stopped()).await;
+
+        let mut withdrawn = false;
+        for _ in 0..60 {
+            if matches!(
+                remote.ping().await,
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+            ) {
+                withdrawn = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            withdrawn,
+            "poisoned host must withdraw mesh discovery before owner calls shutdown"
+        );
+
+        within(peer.shutdown()).await.expect("peer shuts down");
+        assert!(matches!(
+            within(host.shutdown()).await,
+            Err(ShutdownError::Unclean { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_fail_closed_aggregate_withdraws_discovery_on_store_fault() {
+        let [host_addr, peer_addr] = reserve_localhost_addresses::<2>();
+        let host_aid: NodeAid = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .expect("valid host aid");
+        let peer_aid: NodeAid = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .expect("valid peer aid");
+        let dep = DeploymentId::try_from(Box::<str>::from("hb-deferred-fault")).expect("dep");
+
+        let (instrumented, _, _) = InstrumentedStore::new();
+        let store = Store::new(instrumented);
+        let store_cfg = StoreConfig::new(store.clone())
+            .fault_escalation(StoreFaultEscalation::FailClosedShutdown);
+
+        // Defect inversion (H-B / M4): register the ONLY FailClosedShutdown aggregate
+        // through `App::actor_with` (no earlier eager aggregate).
+        let host = within(
+            App::new()
+                .store(store_cfg)
+                .test_identity(SimulatedMeshIdentity::new(
+                    host_aid.clone(),
+                    dep.clone(),
+                    Network::peer(
+                        Some(endpoints(&Holder::Recipient, vec![host_addr.clone()])),
+                        Some(endpoints(&Holder::Caller, vec![peer_addr.clone()])),
+                        deployment_roots(),
+                    ),
+                    0x5eed,
+                ))
+                .actor_with(|_ctx| DurableCounter)
+                .actor(PingActor.expose())
+                .start(),
+        )
+        .await
+        .expect("host starts");
+
+        let peer = within(
+            App::new()
+                .test_identity(SimulatedMeshIdentity::new(
+                    peer_aid,
+                    dep,
+                    Network::peer(
+                        Some(endpoints(&Holder::Recipient, vec![peer_addr])),
+                        Some(endpoints(&Holder::Caller, vec![host_addr])),
+                        deployment_roots(),
+                    ),
+                    0x5eed,
+                ))
+                .start(),
+        )
+        .await
+        .expect("peer starts");
+
+        let remote = peer
+            .remote::<PingActor>(host_aid)
+            .with_timeout(Duration::from_secs(2));
+        let mut reachable = false;
+        for _ in 0..60 {
+            if remote.ping().await.is_ok() {
+                reachable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(reachable, "host must be reachable before store fault");
+
+        store.raw().set_mode(InjectedStoreMode::FatalStorageFault);
+        let _fault = within(host.entity::<DurableCounter, _>("x").handle(Add(1))).await;
+        within(host.stopped()).await;
+
+        let mut withdrawn = false;
+        for _ in 0..60 {
+            if matches!(
+                remote.ping().await,
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+            ) {
+                withdrawn = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            withdrawn,
+            "deferred FailClosedShutdown aggregate must withdraw mesh discovery on fatal fault"
+        );
+
+        within(peer.shutdown()).await.expect("peer shuts down");
+        assert!(matches!(
+            within(host.shutdown()).await,
+            Err(ShutdownError::Unclean { .. })
+        ));
+    }
 }
