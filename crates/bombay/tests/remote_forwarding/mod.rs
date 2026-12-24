@@ -363,11 +363,11 @@ impl MeshIdentity for DelegatedIdentity {
         self.inner.node_aid()
     }
 
-    fn grant_issuer(&self, _target: &NodeAid) -> PrincipalAid {
+    fn grant_issuer(&self, _target: &NodeAid, _protocol: &ProtocolName) -> PrincipalAid {
         self.issuer.clone()
     }
 
-    fn authority_revision(&self, _target: &NodeAid) -> u64 {
+    fn authority_revision(&self, _target: &NodeAid, _protocol: &ProtocolName) -> u64 {
         self.revision
     }
 

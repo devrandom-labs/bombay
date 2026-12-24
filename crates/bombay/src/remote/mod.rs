@@ -57,12 +57,12 @@ pub use query_execution::{
 };
 pub(crate) use session::TransportSession;
 pub use startup::TransportStartupError;
-pub(crate) use topic::TopicSubscriberOpenRequest;
+pub(crate) use topic::{DeferredTopicGate, TopicSubscriberOpenRequest};
 pub use topic::{
     NoCheckpoint, TopicCapabilityService, TopicCheckpointCommitError, TopicDelivery,
     TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicReplayCompleteness,
-    TopicReplayedFrame, TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch,
-    TopicSubscriptionAdmission,
+    TopicReplayError, TopicReplayedFrame, TopicSubscribeError, TopicSubscriber,
+    TopicSubscriberMatch, TopicSubscriptionAdmission,
 };
 
 pub use crate::domain::wire::query::{
@@ -83,13 +83,13 @@ pub use crate::domain::wire::query::{
 pub use crate::domain::wire::{discovery, json, key, query, topic as topic_wire};
 pub use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
-    AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorityRevision,
-    AuthorizationDenial, AuthorizationRefusal, CallContext, CompatibilityRefusal,
-    CompatibilityRequirement, DeploymentId, DirectRoute, DiscoveryEpoch, ForwardingHop,
-    ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, HostingGrant,
-    IdentityStartupError, IssuerAuthority, NodeAdvertisement, NodeAid, OperationPermission,
-    RevocationFloorState, RouteCache, RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate,
-    WithdrawalUpdate,
+    AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorityFloor,
+    AuthorityRevision, AuthorizationDenial, AuthorizationRefusal, CallContext,
+    CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DirectRoute, DiscoveryEpoch,
+    ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
+    HostingGrant, IdentityStartupError, IssuerAuthority, NodeAdvertisement, NodeAid,
+    OperationPermission, RevocationFloorState, RouteCache, RouteCacheConfig, RouteResolution,
+    RouteTime, RouteUpdate, WithdrawalUpdate,
 };
 pub use crate::ports::topic::{
     InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig, MAX_TOPIC_NAME_BYTES,

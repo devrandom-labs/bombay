@@ -23,8 +23,8 @@ use crate::ports::identity::InvalidEvidence;
 use crate::ports::identity::{
     AdvertisedProtocol, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, DeploymentId,
     DiscoveryEpoch, EvidenceClaims, ForwardingRefusal, IdentityAssurance, NodeAdvertisement,
-    NodeAid, PrincipalAid, ProtectionInput, RequestBinding, RouteCacheConfig, RuntimeSessionId,
-    TenantId, VerificationContext, VerificationFailure, VerificationInput,
+    NodeAid, PrincipalAid, ProtectionInput, ProtocolName, RequestBinding, RouteCacheConfig,
+    RuntimeSessionId, TenantId, VerificationContext, VerificationFailure, VerificationInput,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 use crate::remote::{ConfiguredIdentity, RemoteActor, RemoteRef};
@@ -241,12 +241,12 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
         self.inner.principal()
     }
 
-    fn grant_issuer(&self, target: &NodeAid) -> PrincipalAid {
-        self.inner.grant_issuer(target)
+    fn grant_issuer(&self, target: &NodeAid, protocol: &ProtocolName) -> PrincipalAid {
+        self.inner.grant_issuer(target, protocol)
     }
 
-    fn authority_revision(&self, target: &NodeAid) -> u64 {
-        self.inner.authority_revision(target)
+    fn authority_revision(&self, target: &NodeAid, protocol: &ProtocolName) -> u64 {
+        self.inner.authority_revision(target, protocol)
     }
 
     fn deployment(&self) -> &DeploymentId {

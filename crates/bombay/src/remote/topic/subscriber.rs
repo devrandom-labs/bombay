@@ -10,20 +10,25 @@ use core::fmt;
 use core::future::{Future, IntoFuture as _, ready};
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
+use core::time::Duration;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use zenoh::sample::Sample;
 
 use super::super::ingress::Charged;
+use super::super::mesh::RemoteCallError;
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
+use super::admission::TopicSubscriptionAdmission;
 use super::subscriber_ingress::{TopicIngressShared, ingress_state_to_end};
 use super::{build_topic_authority_request, join_topic_entry};
 use crate::address::MailAddr;
 use crate::domain::wire::json;
 use crate::domain::wire::topic as wire_topic;
 use crate::observe::Observation;
-use crate::ports::identity::{ProofEvidence, VerificationContext, VerificationInput};
+use crate::ports::identity::{
+    NodeAid, PrincipalAid, ProofEvidence, VerificationContext, VerificationInput,
+};
 use crate::ports::topic::{
     AuthorizationRefusal, PublisherKey, ScopedActorId, SequenceExhausted, SubscriberOverflowNotice,
     TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation,
@@ -161,6 +166,24 @@ pub enum TopicCheckpointCommitError<CheckpointError: Error + Send + Sync + 'stat
     Store(#[source] TopicCheckpointError<CheckpointError>),
 }
 
+/// Failure returned by [`TopicSubscriber::request_replay`].
+///
+/// Preserves the exact local [`TopicSubscriptionEnd`] if this subscriber handle was
+/// revoked, retired, or closed locally, and [`Self::PublisherRevoked`] if the target
+/// publisher was locally evicted, without erasing either into a remote call error.
+#[derive(Debug, thiserror::Error)]
+pub enum TopicReplayError<ProviderError: Error + 'static> {
+    /// Local subscription authority ended before or while fetching replay frames.
+    #[error("local topic subscription ended before replay could be delivered: {0:?}")]
+    Ended(TopicSubscriptionEnd),
+    /// The target publisher was locally evicted (`evict_principal` / `evict_principal_permanently`).
+    #[error("target topic publisher was locally evicted")]
+    PublisherRevoked,
+    /// Remote admission/replay RPC failed, was denied, or ended uncertain.
+    #[error(transparent)]
+    Remote(#[from] RemoteCallError<ProviderError>),
+}
+
 /// Live, permission-gated, actor-scoped Zenoh topic subscriber (`TOPIC-01..05`).
 ///
 /// `Checkpoints = NoCheckpoint` represents an [`TopicContract::Ephemeral`]
@@ -217,6 +240,42 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
     #[must_use]
     pub const fn actor(&self) -> &ScopedActorId {
         &self.actor
+    }
+
+    /// Query `publisher`'s signed topic admission and replay gate (`B6`) for this
+    /// subscriber's topic without requiring a [`RunningApp`](crate::RunningApp) handle.
+    ///
+    /// Verifies both live local subscribe authority and that `publisher` has not been
+    /// locally evicted (via `evict_principal` or `evict_principal_permanently`) before
+    /// sending the request and before returning replayed frames.
+    ///
+    /// # Errors
+    /// Returns [`TopicReplayError::Ended`] if local authority ended or the owner retired,
+    /// [`TopicReplayError::PublisherRevoked`] if `publisher` was locally evicted, or
+    /// [`TopicReplayError::Remote`] if the publisher is unreachable, denies admission,
+    /// or times out.
+    pub async fn request_replay(
+        &self,
+        publisher: &NodeAid,
+        after_sequence: Option<u64>,
+        timeout: Duration,
+    ) -> Result<TopicSubscriptionAdmission, TopicReplayError<Id::Error>> {
+        self.recheck_authority_now()
+            .map_err(TopicReplayError::Ended)?;
+        let publisher_principal = PrincipalAid::from(publisher.clone());
+        if self.mesh.is_principal_evicted(&publisher_principal) {
+            return Err(TopicReplayError::PublisherRevoked);
+        }
+        let admission = Arc::clone(&self.mesh)
+            .request_topic_subscription_admission(publisher, &self.topic, after_sequence, timeout)
+            .await
+            .map_err(TopicReplayError::Remote)?;
+        self.recheck_authority_now()
+            .map_err(TopicReplayError::Ended)?;
+        if self.mesh.is_principal_evicted(&publisher_principal) {
+            return Err(TopicReplayError::PublisherRevoked);
+        }
+        Ok(admission)
     }
 
     /// Re-verify live local subscribe authority immediately; revocation latches

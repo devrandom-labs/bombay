@@ -12,6 +12,8 @@ use super::keyed_pool::KeyedPooled;
 use super::registration::{Registration, StartRegistration};
 #[cfg(feature = "remote")]
 use super::remote::Meshed;
+#[cfg(feature = "remote")]
+use super::remote_topic::TopicPublisherRegistration;
 use super::startup_context::DeferredRegistration;
 use super::virtual_actors::VirtualActorsSpec;
 use super::{App, AppIdentity, Registrations, RunningApp, ShutdownError, StartupError};
@@ -117,6 +119,11 @@ impl<Actor, Key, Factory> NonExposedSlot for VirtualActorsSpec<Actor, Key, Facto
 #[cfg(feature = "durable")]
 impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv> NonExposedSlot
     for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>
+{
+}
+#[cfg(feature = "remote")]
+impl<Payload, Id: crate::remote_adapter::MeshIdentity> NonExposedSlot
+    for TopicPublisherRegistration<Payload, Id>
 {
 }
 impl<Build, Reg, Kind, Older, Store, Identity> NonExposedSlot

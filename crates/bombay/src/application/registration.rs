@@ -25,6 +25,8 @@ use crate::observe::{self, Observation};
 #[cfg(feature = "remote")]
 use crate::ports::identity::{AdvertisedProtocol, ProtocolName};
 #[cfg(feature = "remote")]
+use crate::ports::topic::TopicName;
+#[cfg(feature = "remote")]
 use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
 use crate::terminal::ShutdownReport;
 use crate::termination::{ActorFailureAssessment, ActorRetirementReport, Termination};
@@ -197,6 +199,13 @@ pub(crate) trait RegistrationSlot: Send + 'static {
         NonZeroU64::MIN
     }
 
+    /// Whether this started registration holds a deferred verified topic admission
+    /// gate to activate during [`PreparedApp::expose_mesh`](super::PreparedApp::expose_mesh).
+    #[cfg(feature = "remote")]
+    fn has_deferred_topic_gate(_started: &Self::Started) -> bool {
+        false
+    }
+
     /// Declare this entry's mesh route, when it is exposed.
     #[cfg(feature = "remote")]
     fn expose<Id: MeshIdentity>(
@@ -250,6 +259,11 @@ pub(crate) trait StartRegistrations: Send + 'static {
     #[cfg(feature = "remote")]
     fn advertised_protocols(out: &mut Vec<AdvertisedProtocol>) -> Result<(), MeshStartupError>;
 
+    /// Whether any started registration holds a deferred verified topic admission
+    /// gate to activate during exposure.
+    #[cfg(feature = "remote")]
+    fn has_deferred_topic_gate(running: &Self::Running) -> bool;
+
     /// Declare every exposed registration's mesh route, oldest first.
     #[cfg(feature = "remote")]
     fn expose<'a, Id: MeshIdentity>(
@@ -265,14 +279,10 @@ pub(crate) trait StartFor<Identity: AppIdentity>: StartRegistrations {
     fn check_entries(&self) -> Result<(), StartupRefusal>;
 
     #[cfg(feature = "durable")]
-    fn conflicting_eager_stream_scope(&self, _scope: &StreamScope) -> Option<&'static str> {
-        None
-    }
+    fn conflicting_eager_stream_scope(&self, scope: &StreamScope) -> Option<&'static str>;
 
     #[cfg(feature = "durable")]
-    fn needs_fault_withdrawal(&self) -> bool {
-        false
-    }
+    fn needs_fault_withdrawal(&self) -> bool;
 
     /// Start every registration oldest first with access to the opened identity.
     fn start_with_identity<'a>(
@@ -300,6 +310,11 @@ impl StartRegistrations for () {
     }
 
     #[cfg(feature = "remote")]
+    fn has_deferred_topic_gate(_running: &()) -> bool {
+        false
+    }
+
+    #[cfg(feature = "remote")]
     fn expose<'a, Id: MeshIdentity>(
         _running: &'a (),
         _mesh: &'a Arc<Mesh<Id>>,
@@ -312,6 +327,16 @@ impl StartRegistrations for () {
 impl<Identity: AppIdentity> StartFor<Identity> for () {
     fn check_entries(&self) -> Result<(), StartupRefusal> {
         Ok(())
+    }
+
+    #[cfg(feature = "durable")]
+    fn conflicting_eager_stream_scope(&self, _scope: &StreamScope) -> Option<&'static str> {
+        None
+    }
+
+    #[cfg(feature = "durable")]
+    fn needs_fault_withdrawal(&self) -> bool {
+        false
     }
 
     fn start_with_identity<'a>(
@@ -378,6 +403,12 @@ where
             });
         }
         Ok(())
+    }
+
+    #[cfg(feature = "remote")]
+    fn has_deferred_topic_gate(running: &Self::Running) -> bool {
+        let (newest, older) = running;
+        Slot::has_deferred_topic_gate(newest) || Older::has_deferred_topic_gate(older)
     }
 
     #[cfg(feature = "remote")]
@@ -796,6 +827,11 @@ pub(crate) enum StartupRefusal {
     Stopped {
         actor: &'static str,
     },
+    #[cfg(feature = "remote")]
+    TopicPublisher {
+        topic: TopicName,
+        error: Box<dyn core::error::Error + Send + Sync>,
+    },
 }
 
 impl StartupRefusal {
@@ -837,6 +873,12 @@ impl StartupRefusal {
             },
             Self::NoWorkers { actor } => StartupError::NoWorkers { actor, started },
             Self::Stopped { actor } => StartupError::Stopped { actor, started },
+            #[cfg(feature = "remote")]
+            Self::TopicPublisher { topic, error } => StartupError::TopicPublisher {
+                topic,
+                error,
+                started,
+            },
         }
     }
 }
@@ -939,6 +981,19 @@ pub enum StartupError {
         error: MeshStartupError,
         /// Joined evidence of every started registration; empty when the
         /// session did not open.
+        started: ShutdownReport,
+    },
+    /// A declaratively registered [`TopicPublisher`](crate::remote::TopicPublisher)
+    /// could not be opened during startup.
+    #[cfg(feature = "remote")]
+    #[error("topic publisher `{topic}` did not start")]
+    TopicPublisher {
+        /// The topic name that failed to open.
+        topic: TopicName,
+        /// The underlying topic publication refusal.
+        #[source]
+        error: Box<dyn core::error::Error + Send + Sync>,
+        /// Joined evidence of every started registration before this failure.
         started: ShutdownReport,
     },
 }

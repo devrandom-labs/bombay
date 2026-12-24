@@ -290,12 +290,20 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         self.inner.principal()
     }
 
-    fn grant_issuer(&self, target: &NodeAid) -> PrincipalAid {
-        self.inner.grant_issuer(target)
+    fn grant_issuer(
+        &self,
+        target: &NodeAid,
+        protocol: &crate::ports::identity::ProtocolName,
+    ) -> PrincipalAid {
+        self.inner.grant_issuer(target, protocol)
     }
 
-    fn authority_revision(&self, target: &NodeAid) -> u64 {
-        self.inner.authority_revision(target)
+    fn authority_revision(
+        &self,
+        target: &NodeAid,
+        protocol: &crate::ports::identity::ProtocolName,
+    ) -> u64 {
+        self.inner.authority_revision(target, protocol)
     }
 
     fn deployment(&self) -> &DeploymentId {

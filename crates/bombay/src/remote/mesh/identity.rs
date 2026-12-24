@@ -25,8 +25,8 @@ use crate::ports::identity::{
     AdvertisedProtocol, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallContext,
     CallerSession, DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingProvenance,
     ForwardingRefusal, IdentityAssurance, NodeAdvertisement, NodeAid, OperationPermission,
-    PrincipalAid, ProtectionInput, RequestBinding, RouteCacheConfig, RuntimeSessionId, TenantId,
-    VerificationFailure, VerificationInput,
+    PrincipalAid, ProtectionInput, ProtocolName, RequestBinding, RouteCacheConfig,
+    RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 
@@ -67,13 +67,15 @@ pub trait MeshIdentity: Send + Sync + 'static {
         PrincipalAid::from(self.node_aid().clone())
     }
 
-    /// Issuer of this caller's delegation for calls to `target`. Defaults to [`Self::principal`].
-    fn grant_issuer(&self, _target: &NodeAid) -> PrincipalAid {
+    /// Issuer of this caller's delegation for calls to `target` on `protocol`.
+    /// Defaults to [`Self::principal`].
+    fn grant_issuer(&self, _target: &NodeAid, _protocol: &ProtocolName) -> PrincipalAid {
         self.principal()
     }
 
-    /// Current authority revision of [`Self::grant_issuer`] for calls to `target`. Defaults to `0`.
-    fn authority_revision(&self, _target: &NodeAid) -> u64 {
+    /// Current authority revision of [`Self::grant_issuer`] for calls to `target` on
+    /// `protocol`. Defaults to `0`.
+    fn authority_revision(&self, _target: &NodeAid, _protocol: &ProtocolName) -> u64 {
         0
     }
 

@@ -5,7 +5,9 @@ use std::sync::PoisonError;
 
 use super::super::mesh::{Mesh, MeshIdentity, MeshStartupError};
 use super::super::outbox::{OUTBOX_WIRE_SCHEMA_VERSION, OutboxExposures};
-use super::super::peer_discovery::{DiscoveryPublication, DiscoveryWithdrawnError};
+use super::super::peer_discovery::{
+    DiscoveryPublication, DiscoveryWithdrawnError, PreparedDiscovery,
+};
 use super::{DeclaredDiscovery, DiscoveryPublishPhase, PlacedSessionEnd};
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementVersion, AuthorizationRefusal, DiscoveryEpoch,
@@ -74,6 +76,66 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .advertisable_protocols(DiscoveryPublishPhase::InitialStartup, protocols)
     }
 
+    /// Authorize, encode, and sign this node's [`NodeAdvertisement`] at sequence `0` when
+    /// unpublished, or at the next strictly monotonic version when already published (`DISC-02`).
+    pub(crate) async fn prepare_advertisement(
+        &self,
+        protocols: Vec<AdvertisedProtocol>,
+        forwarding: ForwardingSupport,
+    ) -> Result<PreparedDiscovery, MeshStartupError> {
+        let version = self.republish_version()?;
+        self.prepare_advertisement_with_version(protocols, forwarding, version)
+            .await
+    }
+
+    /// Publish initial exposure discovery under `Mesh::discovery_update`, reusing
+    /// `initial` when still `Unpublished` or strictly newer than the published
+    /// version, or re-signing at the next strictly monotonic version (preserving
+    /// active outbox protocols) under the lock if another startup step published
+    /// concurrently (`M1`).
+    pub(crate) async fn publish_initial_discovery(
+        &self,
+        protocols: Vec<AdvertisedProtocol>,
+        forwarding: ForwardingSupport,
+        initial: PreparedDiscovery,
+    ) -> Result<(), MeshStartupError> {
+        let guard = self.discovery_update_ref().lock().await;
+        let needs_resign = {
+            let slot = self
+                .discovery_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match &*slot {
+                DiscoveryPublication::Unpublished => false,
+                DiscoveryPublication::Published { advertisement, .. } => {
+                    advertisement.version() >= initial.advertisement.version()
+                }
+                DiscoveryPublication::Withdrawn => {
+                    return Err(MeshStartupError::Declaration(Box::new(
+                        DiscoveryWithdrawnError,
+                    )));
+                }
+            }
+        };
+        let prepared = if needs_resign {
+            loop {
+                let outbox = self.outbox_protocols()?;
+                let version = self.republish_version()?;
+                let mut combined = protocols.clone();
+                combined.extend(outbox.protocols);
+                let candidate = self
+                    .prepare_advertisement_with_version(combined, forwarding, version)
+                    .await?;
+                if self.outbox_protocols()?.drop_epoch == outbox.drop_epoch {
+                    break candidate;
+                }
+            }
+        } else {
+            initial
+        };
+        self.publish_discovery_locked(&guard, prepared).await
+    }
+
     /// Re-filter the declared protocols, keep active outbox routes, and publish the advertisement
     /// at the next strictly monotonic version. A node that declared nothing does nothing.
     pub(crate) async fn republish_discovery(&self) -> Result<(), MeshStartupError> {
@@ -123,7 +185,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         })
     }
 
-    fn republish_version(&self) -> Result<AdvertisementVersion, MeshStartupError> {
+    pub(crate) fn republish_version(&self) -> Result<AdvertisementVersion, MeshStartupError> {
         let epoch = self.identity_ref().discovery_epoch();
         let slot = self
             .discovery_ref()

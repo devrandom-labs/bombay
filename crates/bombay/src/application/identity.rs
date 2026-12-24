@@ -46,6 +46,10 @@ pub(crate) trait AppIdentity: Send + 'static {
         ready(Ok(None))
     }
 
+    /// Mark whether exposure is deferred (`App::start_unexposed`), refusing
+    /// dynamic verified topic admission gates until `expose` runs.
+    fn set_exposure_deferred(_running: &Self::Running, _deferred: bool) {}
+
     /// Declare every exposed registration's route, once all actors started.
     fn expose<'a, Actors: StartRegistrations>(
         running: &'a mut Self::Running,

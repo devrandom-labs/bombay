@@ -34,8 +34,8 @@ use crate::ports::identity::{
     AdvertisementVersion, AdvertisementWithdrawal, AuthorityTime, AuthorizationRefusal,
     CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DiscoveryEpoch, EvidenceClaims,
     ForwardingSupport, IdentityAssurance, NodeAdvertisement, NodeAdvertisementInput, NodeAid,
-    PrincipalAid, ProofSubject, ProtectionInput, RouteCacheConfig, RouteUpdateOutcome,
-    RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
+    PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RouteCacheConfig,
+    RouteUpdateOutcome, RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use crate::remote::{Network, request_binding};
 use crate::remote_adapter::envelope;
@@ -250,16 +250,18 @@ impl MeshIdentity for PerTargetGrantIdentity {
         self.inner.node_aid()
     }
 
-    fn grant_issuer(&self, target: &NodeAid) -> PrincipalAid {
-        self.grants
-            .get(target)
-            .map_or_else(|| self.inner.grant_issuer(target), |g| g.issuer.clone())
+    fn grant_issuer(&self, target: &NodeAid, protocol: &ProtocolName) -> PrincipalAid {
+        self.grants.get(target).map_or_else(
+            || self.inner.grant_issuer(target, protocol),
+            |g| g.issuer.clone(),
+        )
     }
 
-    fn authority_revision(&self, target: &NodeAid) -> u64 {
-        self.grants
-            .get(target)
-            .map_or_else(|| self.inner.authority_revision(target), |g| g.revision)
+    fn authority_revision(&self, target: &NodeAid, protocol: &ProtocolName) -> u64 {
+        self.grants.get(target).map_or_else(
+            || self.inner.authority_revision(target, protocol),
+            |g| g.revision,
+        )
     }
 
     fn deployment(&self) -> &DeploymentId {

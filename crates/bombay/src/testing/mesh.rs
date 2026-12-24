@@ -774,13 +774,21 @@ impl MeshIdentity for SimulatedMeshIdentity {
         IdentityAssurance::SimulatedTestOnly
     }
 
-    fn grant_issuer(&self, _target: &NodeAid) -> PrincipalAid {
+    fn grant_issuer(
+        &self,
+        _target: &NodeAid,
+        _protocol: &crate::ports::identity::ProtocolName,
+    ) -> PrincipalAid {
         self.grant_issuer
             .clone()
             .unwrap_or_else(|| self.principal())
     }
 
-    fn authority_revision(&self, _target: &NodeAid) -> u64 {
+    fn authority_revision(
+        &self,
+        _target: &NodeAid,
+        _protocol: &crate::ports::identity::ProtocolName,
+    ) -> u64 {
         self.authority_revision.load(Ordering::Acquire)
     }
 

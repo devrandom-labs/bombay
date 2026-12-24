@@ -1,8 +1,8 @@
 {
   "equivalent_mutants": [
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs:188:5: replace validate_identifier -> Result<(), ValidationError> with Ok(())",
-    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:245:28: replace | with ^ in SequenceWindow::after",
-    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:259:29: replace | with ^ in SequenceWindow::after"
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:259:28: replace | with ^ in SequenceWindow::after",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:273:29: replace | with ^ in SequenceWindow::after"
   ],
   "floors": {
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/cache.rs::VerificationCache::lookup": 8,

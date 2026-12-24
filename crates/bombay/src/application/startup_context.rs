@@ -40,7 +40,7 @@ use super::virtual_actors::{
 use super::{App, Custody, Registrations, StopHandle};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
-use crate::durable::mnesis_port::IdOf;
+use crate::durable::mnesis_port::{IdOf, StreamScope};
 #[cfg(feature = "durable")]
 use crate::durable::placement::Assignments;
 #[cfg(feature = "durable")]
@@ -469,6 +469,18 @@ where
         Self::check_slot_static()
     }
 
+    #[cfg(feature = "durable")]
+    fn conflicting_eager_stream_scope(&self, scope: &StreamScope) -> Option<&'static str> {
+        let (_newest, older) = self;
+        older.conflicting_eager_stream_scope(scope)
+    }
+
+    #[cfg(feature = "durable")]
+    fn needs_fault_withdrawal(&self) -> bool {
+        let (_newest, older) = self;
+        older.needs_fault_withdrawal()
+    }
+
     async fn start_with_identity(
         self,
         custody: &mut Custody,
@@ -484,6 +496,10 @@ where
         };
         let entry = (newest.build)(&context).entry(&newest.store);
         entry.check()?;
+        #[cfg(feature = "durable")]
+        if entry.needs_fault_withdrawal() && custody.mesh_withdraw_tx.is_none() {
+            custody.mesh_withdraw_tx = Identity::fault_withdraw_hook(mesh, custody).await?;
+        }
         #[cfg(feature = "durable")]
         if let Some(claimed) = entry.stream_scope() {
             custody.claim_stream_scope(claimed)?;

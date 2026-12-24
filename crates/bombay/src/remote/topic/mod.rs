@@ -33,12 +33,13 @@ use crate::termination::Termination;
 pub use admission::{TopicReplayCompleteness, TopicReplayedFrame, TopicSubscriptionAdmission};
 pub use effects::TopicCapabilityService;
 use eviction::{RemoteTopicSubscribers, TopicSubscriberFloors};
+pub(crate) use publisher::DeferredTopicGate;
 use publisher::TopicPublisherInner;
 pub use publisher::{TopicMatchError, TopicPublishError, TopicPublisher, TopicSubscriberMatch};
 pub(crate) use subscriber::TopicSubscriberOpenRequest;
 pub use subscriber::{
-    NoCheckpoint, TopicCheckpointCommitError, TopicDelivery, TopicRecv, TopicSubscribeError,
-    TopicSubscriber,
+    NoCheckpoint, TopicCheckpointCommitError, TopicDelivery, TopicRecv, TopicReplayError,
+    TopicSubscribeError, TopicSubscriber,
 };
 use subscriber_ingress::TopicIngressShared;
 

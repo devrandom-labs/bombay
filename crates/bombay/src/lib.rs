@@ -28,16 +28,16 @@ pub use ::behavior_actors::{
 };
 pub mod actors;
 pub use crate::application::{
-    ActorInterface, ActorRef, ActorRegistration, Answer, App, ApplicationClient, ApplicationSender,
-    BehaviorOf, CallReply, CastCalls, ClientTargetError, DefaultVirtualFactory,
+    ActorInterface, ActorRef, ActorRegistration, Answer, App, AppLifecycle, ApplicationClient,
+    ApplicationSender, BehaviorOf, CallReply, CastCalls, ClientTargetError, DefaultVirtualFactory,
     DeferredRegistration, DynamicStopError, DynamicSupervisorEntry, DynamicSupervisorError,
     DynamicSupervisorKey, DynamicSupervisorPolicy, DynamicSupervisorRef, EndpointRef,
     ExternalActor, ExternalActorError, ExternalTarget, ForwardCalls, HasActor,
     HasDynamicSupervisor, HasKeyedPool, HasVirtualActors, IntoMethodAnswer, KeyRetentionPolicy,
     KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError, LocalCallError, LocalClient,
     LocalTrySendError, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor, MethodCalls,
-    Pooled, ProtocolOf, RegisteredActor, Registration, Registrations, ReplyHandle, RunningApp,
-    ShutdownError, StartedChild, StartupContext, StartupError, StopHandle, Supervised,
+    Pooled, PreparedApp, ProtocolOf, RegisteredActor, Registration, Registrations, ReplyHandle,
+    RunningApp, ShutdownError, StartedChild, StartupContext, StartupError, StopHandle, Supervised,
     TryTellCalls, VirtualActorFactory, VirtualActorPolicy, VirtualActorRecovery, VirtualActors,
     VirtualActorsKey, VirtualActorsRegistration, VirtualActorsSpec,
 };
@@ -87,8 +87,9 @@ mod remote_adapter;
 pub mod remote {
     pub use crate::application::{
         ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
-        ExposedVirtualActors, KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor,
-        RemoteFanOutActor, RemoteFanOutRef, RemoteRef,
+        ExposedVirtualActors, HasTopicPublisher, KeyedActorTarget, KeyedRemoteActor, Meshed,
+        RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef, TopicPublisherApp,
+        TopicPublisherKey, TopicPublisherRegistration,
     };
     pub use crate::ports::identity::{
         DelegationChain, DelegationDepth, DelegationGrant, DelegationLimits, DelegationRoot,
@@ -97,9 +98,9 @@ pub mod remote {
     pub use crate::remote_adapter::{
         AcceptedMilestone, AcceptedReplyFrame, AdvertisedProtocol, AdvertisementEndpoint,
         AdvertisementError, AdvertisementLimits, AdvertisementRoute, AdvertisementVersion,
-        AdvertisementWithdrawal, AuthorityRevision, AuthorizationDenial, AuthorizationRefusal,
-        BinaryWireError, CallContext, CallOutput, CollectedCommand, CollectedFanOut,
-        CollectedQuery, CollectedRead, CollectionCompleteness, CollectorDecision,
+        AdvertisementWithdrawal, AuthorityFloor, AuthorityRevision, AuthorizationDenial,
+        AuthorizationRefusal, BinaryWireError, CallContext, CallOutput, CollectedCommand,
+        CollectedFanOut, CollectedQuery, CollectedRead, CollectionCompleteness, CollectorDecision,
         CommandExpectedEpoch, CommittedFraming, CommittedReplyFrame, CompatibilityRefusal,
         CompatibilityRequirement, ConnectEndpoints, ConnectStrategy, ConnectionEndpoints,
         ControllerAuthorityFallback, CredentialSource, DEFAULT_CALL_TIMEOUT,
@@ -137,18 +138,18 @@ pub mod remote {
         TopicProvenanceTracker, TopicPublicationBinding, TopicPublishError, TopicPublishReceipt,
         TopicPublishRefusal, TopicPublishUncertainty, TopicPublisher, TopicPublisherConfig,
         TopicPublisherId, TopicRecv, TopicReplayCapacity, TopicReplayCapacityError,
-        TopicReplayCompleteness, TopicReplayedFrame, TopicSequenceProvenance, TopicSubscribeError,
-        TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriber, TopicSubscriberConfig,
-        TopicSubscriberEvictionReport, TopicSubscriberGate, TopicSubscriberMatch,
-        TopicSubscriptionAdmission, TopicSubscriptionEnd, TopicSubscriptionId,
-        TopicSubscriptionReceipt, TopicUnsubscribeReceipt, TopicUnsubscribeRefusal,
-        TopicUnsubscribeUncertainty, TransportStartupError, UnreleasedClaim,
-        UnsubscribeTopicEffect, VerifiedReplyFrame, WireEncoding, WireExpectedEpoch, WireProfile,
-        WireQueryDirective, WireResponderGrant, WithdrawalUpdate, ZenohOutboxError,
-        ZenohOutboxTransport, decode_query_directive, decode_reply_frame, decode_responder_grant,
-        discovery, encode_query_directive, encode_responder_grant, json, key, outbox_key,
-        outbox_protocol_name, query, request_binding, topic_wire, verify_denial_responder_grant,
-        verify_responder_grant,
+        TopicReplayCompleteness, TopicReplayError, TopicReplayedFrame, TopicSequenceProvenance,
+        TopicSubscribeError, TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriber,
+        TopicSubscriberConfig, TopicSubscriberEvictionReport, TopicSubscriberGate,
+        TopicSubscriberMatch, TopicSubscriptionAdmission, TopicSubscriptionEnd,
+        TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
+        TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, TransportStartupError,
+        UnreleasedClaim, UnsubscribeTopicEffect, VerifiedReplyFrame, WireEncoding,
+        WireExpectedEpoch, WireProfile, WireQueryDirective, WireResponderGrant, WithdrawalUpdate,
+        ZenohOutboxError, ZenohOutboxTransport, decode_query_directive, decode_reply_frame,
+        decode_responder_grant, discovery, encode_query_directive, encode_responder_grant, json,
+        key, outbox_key, outbox_protocol_name, query, request_binding, topic_wire,
+        verify_denial_responder_grant, verify_responder_grant,
     };
 }
 mod retirement;
@@ -196,21 +197,22 @@ pub mod prelude {
     };
     #[cfg(feature = "remote")]
     pub use crate::remote::{
-        AuthorityRevision, ConnectEndpoints, EndpointSelectionReport, EvictionReport,
-        HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshControl, MeshControlError, MeshIdentity,
-        MeshWireLimits, RemoteActor, RemoteCallError, RemoteRef, RevocationFloorState,
-        TopicReplayCapacity, TopicReplayCompleteness, TopicSubscriberEvictionReport, WireEncoding,
+        AuthorityFloor, AuthorityRevision, ConnectEndpoints, EndpointSelectionReport,
+        EvictionReport, HIGH_ASSURANCE_MESH_WIRE_LIMITS, HasTopicPublisher, MeshControl,
+        MeshControlError, MeshIdentity, MeshWireLimits, RemoteActor, RemoteCallError, RemoteRef,
+        RevocationFloorState, TopicReplayCapacity, TopicReplayCompleteness,
+        TopicSubscriberEvictionReport, WireEncoding,
     };
     pub use crate::{
-        ActorEndpoint, ActorInterface, ActorRef, Answer, App, ApplicationCallRefusal,
+        ActorEndpoint, ActorInterface, ActorRef, Answer, App, AppLifecycle, ApplicationCallRefusal,
         ApplicationClient, ApplicationSender, Bytes, CallContext, CallError, CallReply, CastCalls,
         ChannelStreamSource, ClientTargetError, Completion, DynamicSupervisorPolicy,
         DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget,
         ForwardCalls, FramedProcessPort, FramedProcessPortFactory, HasActor, HasDynamicSupervisor,
         HasKeyedPool, IntoMethodAnswer, KeyRetentionPolicy, KeyedPoolRef, LocalCallError,
-        LocalTrySendError, MailAddr, MethodCalls, RegisteredActor, Registrations, Reply,
-        ReplyHandle, ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport,
-        StartedChild, StartupContext, StartupError, StopHandle, StreamSubscription,
+        LocalTrySendError, MailAddr, MethodCalls, PreparedApp, RegisteredActor, Registrations,
+        Reply, ReplyHandle, ReplyToCaller, RunningApp, SettlementFailure, ShutdownError,
+        ShutdownReport, StartedChild, StartupContext, StartupError, StopHandle, StreamSubscription,
         StreamSubscriptionFactory, Supervised, TryTellCalls, VirtualActorPolicy,
         VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
     };

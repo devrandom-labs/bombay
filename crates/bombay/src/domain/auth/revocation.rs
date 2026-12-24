@@ -43,6 +43,51 @@ impl fmt::Display for AuthorityRevision {
     }
 }
 
+/// Lowest authority accepted for one principal or topic subscriber.
+///
+/// [`Self::AtLeast`] admits revisions at or above a finite [`AuthorityRevision`],
+/// while [`Self::Revoked`] refuses every revision including `u64::MAX`.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum AuthorityFloor {
+    /// Refuse revisions strictly below the given revision.
+    AtLeast(AuthorityRevision),
+    /// Refuse every revision, including `AuthorityRevision::new(u64::MAX)`.
+    Revoked,
+}
+
+impl Default for AuthorityFloor {
+    fn default() -> Self {
+        Self::AtLeast(AuthorityRevision::ZERO)
+    }
+}
+
+impl AuthorityFloor {
+    /// Open floor that admits every revision (`AtLeast(AuthorityRevision::ZERO)`).
+    pub const OPEN: Self = Self::AtLeast(AuthorityRevision::ZERO);
+
+    /// Whether this floor imposes no restriction (`AtLeast(AuthorityRevision::ZERO)`).
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::AtLeast(revision) if revision.is_zero())
+    }
+
+    /// Whether `revision` satisfies this floor.
+    #[must_use]
+    pub const fn admits(self, revision: AuthorityRevision) -> bool {
+        match self {
+            Self::AtLeast(minimum) => revision.get() >= minimum.get(),
+            Self::Revoked => false,
+        }
+    }
+}
+
+impl From<AuthorityRevision> for AuthorityFloor {
+    fn from(revision: AuthorityRevision) -> Self {
+        Self::AtLeast(revision)
+    }
+}
+
 /// Whether every recorded revocation still has its own floor.
 #[must_use]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -52,20 +97,20 @@ pub enum RevocationFloorState {
     Exact,
     /// Capacity displaced at least one floor, so `overflow_floor` now applies to
     /// every key and refuses every role that carries no revision.
-    Saturated { overflow_floor: AuthorityRevision },
+    Saturated { overflow_floor: AuthorityFloor },
 }
 
-/// Lowest accepted [`AuthorityRevision`] per key, bounded by `capacity`.
+/// Lowest accepted [`AuthorityFloor`] per key, bounded by `capacity`.
 ///
 /// At capacity the oldest floor is displaced into one floor shared by all keys.
 /// Saturation can refuse authority that was never revoked, but it never accepts
 /// authority that was.
 #[derive(Debug)]
 pub struct RevocationFloors<Key> {
-    entries: BTreeMap<Key, AuthorityRevision>,
+    entries: BTreeMap<Key, AuthorityFloor>,
     order: VecDeque<Key>,
     capacity: NonZeroUsize,
-    overflow_floor: AuthorityRevision,
+    overflow_floor: AuthorityFloor,
 }
 
 impl<Key: Ord + Clone> RevocationFloors<Key> {
@@ -75,26 +120,44 @@ impl<Key: Ord + Clone> RevocationFloors<Key> {
             entries: BTreeMap::new(),
             order: VecDeque::new(),
             capacity,
-            overflow_floor: AuthorityRevision::ZERO,
+            overflow_floor: AuthorityFloor::AtLeast(AuthorityRevision::ZERO),
         }
     }
 
     /// Raise the floor of `key` to at least `minimum` and return the floor that
     /// [`Self::check`] now applies to it, which includes the shared overflow
-    /// floor. A floor never falls, and a zero floor is not recorded.
-    pub fn raise(&mut self, key: Key, minimum: AuthorityRevision) -> AuthorityRevision {
+    /// floor. A floor never falls, and an open floor (`AtLeast(0)`) is not recorded.
+    pub fn raise(&mut self, key: Key, minimum: AuthorityFloor) -> AuthorityFloor {
         let recorded = self.entries.get(&key).copied().unwrap_or_default();
         let floor = recorded.max(minimum);
-        if floor.is_zero() {
+        if floor.is_open() {
             return self.overflow_floor;
         }
-        if !recorded.is_zero() {
+        if !recorded.is_open() {
             self.order.retain(|queued| queued != &key);
-        } else if self.entries.len() >= self.capacity.get()
-            && let Some(oldest) = self.order.pop_front()
-            && let Some(displaced) = self.entries.remove(&oldest)
-        {
-            self.overflow_floor = self.overflow_floor.max(displaced);
+        } else if self.entries.len() >= self.capacity.get() {
+            // Prefer displacing the oldest finite floor so a single permanent
+            // revocation never poisons `overflow_floor` while finite floors remain.
+            // If every slot already holds `Revoked` and the incoming floor is finite,
+            // fold it directly into `overflow_floor` instead of displacing a `Revoked`
+            // entry and locking out honest peers.
+            let finite_victim = self.order.iter().position(|queued| {
+                matches!(self.entries.get(queued), Some(AuthorityFloor::AtLeast(_)))
+            });
+            if let Some(victim_idx) = finite_victim {
+                if let Some(oldest) = self.order.remove(victim_idx)
+                    && let Some(displaced) = self.entries.remove(&oldest)
+                {
+                    self.overflow_floor = self.overflow_floor.max(displaced);
+                }
+            } else if matches!(floor, AuthorityFloor::AtLeast(_)) {
+                self.overflow_floor = self.overflow_floor.max(floor);
+                return self.overflow_floor;
+            } else if let Some(oldest) = self.order.pop_front()
+                && let Some(displaced) = self.entries.remove(&oldest)
+            {
+                self.overflow_floor = self.overflow_floor.max(displaced);
+            }
         }
         self.order.push_back(key.clone());
         self.entries.insert(key, floor);
@@ -112,22 +175,22 @@ impl<Key: Ord + Clone> RevocationFloors<Key> {
         revision: AuthorityRevision,
     ) -> Result<(), AuthorizationRefusal> {
         let recorded = self.entries.get(key).copied().unwrap_or_default();
-        if revision < recorded.max(self.overflow_floor) {
+        if !recorded.max(self.overflow_floor).admits(revision) {
             return Err(AuthorizationRefusal::Stale);
         }
         Ok(())
     }
 
     /// Whether a role that carries no revision, such as a delegated leaf or a
-    /// gateway, is refused. Any floor refuses it, and so does saturation.
+    /// gateway, is refused. Any non-open floor refuses it, and so does saturation.
     #[must_use]
     pub fn is_evicted(&self, key: &Key) -> bool {
-        self.entries.contains_key(key) || !self.overflow_floor.is_zero()
+        self.entries.contains_key(key) || !self.overflow_floor.is_open()
     }
 
     /// Report whether any floor was displaced.
     pub const fn state(&self) -> RevocationFloorState {
-        if self.overflow_floor.is_zero() {
+        if self.overflow_floor.is_open() {
             RevocationFloorState::Exact
         } else {
             RevocationFloorState::Saturated {
