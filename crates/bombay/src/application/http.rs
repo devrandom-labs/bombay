@@ -126,8 +126,8 @@ impl<Payload, Id: crate::remote_adapter::MeshIdentity> NonExposedSlot
     for TopicPublisherRegistration<Payload, Id>
 {
 }
-impl<Build, Reg, Kind, Older, Store, Identity> NonExposedSlot
-    for DeferredRegistration<Build, Reg, Kind, Older, Store, Identity>
+impl<Build, Reg, Kind, Store, Identity> NonExposedSlot
+    for DeferredRegistration<Build, Reg, Kind, Store, Identity>
 where
     Reg: Registration<Store, Identity, Kind>,
     Reg::Entry: NonExposedSlot,

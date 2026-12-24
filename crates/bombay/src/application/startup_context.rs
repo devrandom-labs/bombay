@@ -401,14 +401,14 @@ where
 }
 
 /// Deferred registration entry built via [`App::actor_with`].
-pub struct DeferredRegistration<Build, Reg, Kind, Older, Store, Identity> {
+pub struct DeferredRegistration<Build, Reg, Kind, Store, Identity> {
     build: Build,
     store: Store,
-    marker: PhantomData<fn(Older, Identity, Kind) -> Reg>,
+    marker: PhantomData<fn(Identity, Kind) -> Reg>,
 }
 
-impl<Build, Reg, Kind, Older, Store, Identity> fmt::Debug
-    for DeferredRegistration<Build, Reg, Kind, Older, Store, Identity>
+impl<Build, Reg, Kind, Store, Identity> fmt::Debug
+    for DeferredRegistration<Build, Reg, Kind, Store, Identity>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -418,13 +418,12 @@ impl<Build, Reg, Kind, Older, Store, Identity> fmt::Debug
     }
 }
 
-impl<Build, Reg, Kind, Older, Store, Identity> RegistrationSlot
-    for DeferredRegistration<Build, Reg, Kind, Older, Store, Identity>
+impl<Build, Reg, Kind, Store, Identity> RegistrationSlot
+    for DeferredRegistration<Build, Reg, Kind, Store, Identity>
 where
     Build: Send + 'static,
     Reg: Registration<Store, Identity, Kind> + 'static,
     Kind: 'static,
-    Older: 'static,
     Store: Send + 'static,
     Identity: 'static,
 {
@@ -452,7 +451,7 @@ where
 
 impl<Build, Reg, Kind, Older, Store, Identity> StartFor<Identity>
     for (
-        DeferredRegistration<Build, Reg, Kind, Older, Store, Identity>,
+        DeferredRegistration<Build, Reg, Kind, Store, Identity>,
         Older,
     )
 where
@@ -487,7 +486,7 @@ where
         mesh: &Identity::Running,
     ) -> Result<Self::Running, StartupRefusal> {
         let (newest, older) = self;
-        let older_running = older.start_with_identity(custody, mesh).await?;
+        let older_running = Box::pin(older.start_with_identity(custody, mesh)).await?;
         let context = StartupContext {
             actors: &older_running,
             custody: &*custody,
@@ -512,7 +511,7 @@ where
 /// Application builder extended with one deferred [`App::actor_with`] registration.
 pub type DeferredApp<Build, Reg, Kind, Actors, Store, Identity> = App<
     (
-        DeferredRegistration<Build, Reg, Kind, Actors, Store, Identity>,
+        DeferredRegistration<Build, Reg, Kind, Store, Identity>,
         Actors,
     ),
     Store,

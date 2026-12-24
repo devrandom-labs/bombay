@@ -418,7 +418,7 @@ where
         exposures: &'a mut Vec<Exposure>,
     ) -> Result<(), MeshStartupError> {
         let (newest, older) = running;
-        Older::expose(older, mesh, exposures).await?;
+        Box::pin(Older::expose(older, mesh, exposures)).await?;
         exposures.extend(Slot::expose(newest, mesh).await?);
         Ok(())
     }
@@ -469,7 +469,7 @@ where
         mesh: &Identity::Running,
     ) -> Result<Self::Running, StartupRefusal> {
         let (newest, older) = self;
-        let older = older.start_with_identity(custody, mesh).await?;
+        let older = Box::pin(older.start_with_identity(custody, mesh)).await?;
         #[cfg(feature = "durable")]
         if let Some(claimed) = newest.stream_scope() {
             custody.claim_stream_scope(claimed)?;

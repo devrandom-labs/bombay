@@ -124,7 +124,7 @@ where
         mesh: &Identity::Running,
     ) -> Result<Self::Running, StartupRefusal> {
         let (newest, older) = self;
-        let older_running = older.start_with_identity(custody, mesh).await?;
+        let older_running = Box::pin(older.start_with_identity(custody, mesh)).await?;
         let live_mesh = Arc::clone(Identity::mesh(mesh));
         let actor_name = match newest.config.actor_name().cloned() {
             Some(name) => name,

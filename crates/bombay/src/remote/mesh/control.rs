@@ -326,7 +326,7 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     }
 
     /// Query a publisher node's signed topic subscriber admission & replay gate (`B6`),
-    /// without needing a reference to [`RunningApp`](crate::RunningApp).
+    /// without needing a reference to `RunningApp`.
     ///
     /// # Errors
     /// Returns [`RemoteCallError`] if the peer is unreachable, denies admission, or times out.

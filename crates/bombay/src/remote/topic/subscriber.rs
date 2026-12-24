@@ -243,7 +243,7 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
     }
 
     /// Query `publisher`'s signed topic admission and replay gate (`B6`) for this
-    /// subscriber's topic without requiring a [`RunningApp`](crate::RunningApp) handle.
+    /// subscriber's topic without requiring a `RunningApp` handle.
     ///
     /// Verifies both live local subscribe authority and that `publisher` has not been
     /// locally evicted (via `evict_principal` or `evict_principal_permanently`) before
