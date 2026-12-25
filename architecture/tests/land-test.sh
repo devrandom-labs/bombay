@@ -38,7 +38,7 @@ unset PS_COMMAND PS_DENIED
 tree=$work/tools/architecture
 mkdir -p "$tree/owner"
 "$REAL_GIT" -C "${tree%/*}" init -q
-cp "$architecture/"{project.env,start-common.sh,landing-record.sh} "$tree/"
+cp "$architecture/"{project.env,start-common.sh,controls.sh,landing-record.sh} "$tree/"
 cp "$architecture/owner/"where.sh "$tree/owner/"
 cp "$script" "$tree/land.sh"
 script=$tree/land.sh
@@ -725,7 +725,7 @@ owner_state=$harness_state
 mkdir -p "$owner_state/work/fixture"
 mv "$clone" "$owner_state/work/fixture/clone"
 clone=$owner_state/work/fixture/clone
-cp "$tree/"{land.sh,landing-record.sh,project.env,start-common.sh} "$clone/architecture/"
+cp "$tree/"{land.sh,landing-record.sh,project.env,start-common.sh,controls.sh} "$clone/architecture/"
 mkdir "$clone/architecture/owner"
 cp "$tree/owner/where.sh" "$clone/architecture/owner/"
 "$REAL_GIT" -C "$clone" add architecture

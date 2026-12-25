@@ -20,6 +20,8 @@ export GIT_NO_REPLACE_OBJECTS=1
 
 # shellcheck source=architecture/owner/where.sh
 . "$architecture/owner/where.sh" || return 1
+# shellcheck source=architecture/controls.sh
+. "$architecture/controls.sh" || return 1
 
 show_paths() {
   printf 'main: %s\nhere: %s\nworktrees: %s\nstate: %s\nrole: %s\n' \
@@ -98,11 +100,6 @@ registered_worktree() {
   [ "$listed" -eq 1 ] && [ "$matched" -eq 1 ]
 }
 
-control_lock() {
-  if [[ $OSTYPE == darwin* ]]; then /usr/bin/lockf -s "$1"
-  else flock -x "$1"; fi
-}
-
 process_command() {
   [[ $1 =~ ^[1-9][0-9]*$ ]] && ps -ww -p "$1" -o command= 2>/dev/null
 }
@@ -112,10 +109,6 @@ process_alive() {
   [[ $1 =~ ^[1-9][0-9]*$ ]] &&
     status=$(ps -p "$1" -o stat= 2>/dev/null) &&
     [[ $status =~ ^[[:space:]]*[^Z[:space:]] ]]
-}
-
-process_started() {
-  [[ $1 =~ ^[1-9][0-9]*$ ]] && env LC_ALL=C TZ=UTC ps -p "$1" -o lstart= 2>/dev/null
 }
 
 agent_in_checkout() {
@@ -171,8 +164,18 @@ stopped_on() (
   printf '%s\n' "${stopped:-an unknown date}"
 )
 
+# Whether <command> is the supervisor of <lane>, started from any of its copies.
+supervisor_command() { # lane, command
+  local runner prefix
+  for runner in "$harness_worktrees/$1/architecture/run.sh" "$harness_main/architecture/run.sh" architecture/run.sh; do
+    prefix="bash $runner $1"
+    case "$2" in "$prefix"|*/"$prefix") return 0 ;; esac
+  done
+  return 1
+}
+
 supervisor_pid() {
-  local name=$1 dir=$harness_worktrees/$1 pid command runner prefix
+  local name=$1 dir=$harness_worktrees/$1 pid command
   [ -r "$dir/.cache/run.pid" ] && IFS= read -r pid < "$dir/.cache/run.pid" || return 1
   command=$(process_command "$pid") || return 1
   # direnv exec replaces itself. caffeinate can stay as the supervisor's parent.
@@ -182,13 +185,52 @@ supervisor_pid() {
   case "$command" in
     caffeinate\ -i\ *|*/caffeinate\ -i\ *) command=${command#*caffeinate -i } ;;
   esac
-  for runner in "$dir/architecture/run.sh" "$harness_main/architecture/run.sh" architecture/run.sh; do
-    prefix="bash $runner $name"
-    case "$command" in
-      "$prefix"|*/"$prefix") printf '%s\n' "$pid"; return 0 ;;
-    esac
-  done
+  supervisor_command "$name" "$command" && printf '%s\n' "$pid"
+}
+
+has_controls() { # run.sh
+  grep -q 'controls\.sh' "$1" 2>/dev/null
+}
+
+# direnv still builds the shell of this supervisor, so bash has not read its run.sh.
+supervisor_waits_for_shell() { # pid
+  case "$(process_command "$1")" in
+    direnv\ exec\ .\ *|*/direnv\ exec\ .\ *) return 0 ;;
+  esac
   return 1
+}
+
+# Whether the running supervisor of <lane> reads the run controls. Its file
+# cannot tell: bash keeps the code it has parsed while the file changes. The
+# supervisor therefore records its PID and start time after it loaded them.
+supervisor_reads_controls() { # lane
+  local name=$1 dir=$harness_worktrees/$1 pid recorded started parent runner
+  pid=$(supervisor_pid "$name") || return 1
+  if supervisor_waits_for_shell "$pid"; then
+    for runner in "$dir/architecture/run.sh" "$harness_main/architecture/run.sh"; do
+      case "$(process_command "$pid")" in *"bash $runner $name") has_controls "$runner"; return ;; esac
+    done
+    return 1
+  fi
+  { IFS= read -r recorded && IFS= read -r started; } 2>/dev/null < "$dir/.cache/run.controls-pid" || return 1
+  [ -n "$started" ] && [ "$(process_started "$recorded")" = "$started" ] || return 1
+  [ "$recorded" != "$pid" ] || return 0
+  # caffeinate stays as the parent of the supervisor on macOS.
+  parent=$(ps -p "$recorded" -o ppid= 2>/dev/null) && [ "${parent//[[:space:]]/}" = "$pid" ] &&
+    supervisor_command "$name" "$(process_command "$recorded")"
+}
+
+# A supervisor that cannot read a new window would run past it, so the caller
+# refuses the flag before it writes anything.
+require_controls() { # command name
+  local name lanes
+  IFS=' ' read -r -a lanes <<< "$HARNESS_LANES"
+  for name in "${lanes[@]}"; do
+    if supervisor_pid "$name" >/dev/null && ! supervisor_reads_controls "$name"; then
+      printf '%s: %s runs a supervisor without controls; stop it first\n' "$1" "$name" >&2
+      return 1
+    fi
+  done
 }
 
 free_gib() {

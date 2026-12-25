@@ -384,7 +384,7 @@ for ((i = 0; i < 500; i++)); do [ -e "$WORK_FIRST_IN" ] && break; sleep 0.02; do
 started_second=$(date +%s)
 (
   cd "$repo_b"
-  LANE_TAG=second HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=1 \
+  LANE_TAG=second HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=1 RUN_SLOT_POLL=1 \
     STEP_LEAD='serial-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
     "$BASH" "$supervisor" runtime --once > "$work/serial2.out" 2>&1
 )

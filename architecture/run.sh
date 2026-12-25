@@ -4,7 +4,15 @@
 #   bash architecture/run.sh <lane>                  work a bounded batch (3 steps)
 #   bash architecture/run.sh <lane> --once           one session, then stop
 #   bash architecture/run.sh <lane> --max-steps <N>  stop after N merged/planned steps (0 = unbounded)
+#   bash architecture/run.sh <lane> --for <duration> end after 90m, 2h or 1h30m; --until <HH:MM> ends then
 #
+# --for and --until set the one deadline of every lane and the owner loop
+# (controls.sh); --for 0 and --until - clear it. A run that a person starts
+# without them clears a deadline that is over. The run reads the deadline again
+# before each session and at least every ten minutes of a wait. It bounds each
+# session by the time left and ends when no more than RUN_MIN_SESSION is left.
+# A gate that has started and its landing run on: the most a run can pass the
+# deadline is RUN_GATE_LIMIT plus the landing calls.
 # It selects a ready open-change owner before the first ready card of the backlog.
 # It brings main in, starts a fresh lead with a time limit and acts on the lead's
 # last line. A card that cannot move is parked for this run, or held by its
@@ -49,6 +57,7 @@
 # RUN_TURN_FETCH seconds allowed for fetch while holding the turn (300)
 # RUN_TURN_PS  command that reads holder and waiter process details (ps)
 # RUN_TURN_RESUME passes a queue entry to a replacement supervisor.
+# RUN_MIN_SESSION minutes that a session needs; a window with no more left is over (15)
 # STEP_FREE     free GiB that a session needs               (15)
 # RUN_FULL      free GiB below which the disk counts as full after a session (2)
 # RUN_RETRY_WAIT seconds between tries when the lead, GitHub or the disk is unusable (600)
@@ -59,16 +68,18 @@
 # HARNESS_MAX_ACTIVE_LANES max concurrent active lead sessions across lanes; 0 disables (2)
 # HARNESS_GLOBAL_STATE folder of the slots and the budget that every checkout on the host shares
 #               (~/.local/state/harness/global; HARNESS_STATE when only that is set)
-# RUN_SLOT_POLL seconds between multi-slot lock polls       (5)
+# RUN_SLOT_POLL seconds between active-lane slot polls      (5)
+# RUN_WINDOW_POLL most seconds of a wait between two reads of the time window (600)
 # RUN_NOTIFY    command that tells Joel one line; a macOS notification by default
 # The test also sets RUN_ITEMS, RUN_SYNC, RUN_QUICK, RUN_CLOCK, RUN_CLEAN,
 # RUN_FREE, RUN_OPEN, RUN_BRANCH, RUN_NOW, RUN_CHECKS, RUN_WEEK, RUN_GATE,
 # RUN_PUSH (git) and RUN_GH (gh).
 set -uo pipefail
 
-lane=${1:?usage: run.sh <lane> [--once | --max-steps <count>]}
+lane=${1:?usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>]}
 once=""
 cli_max_steps=""
+window_flag="" window_value=""
 gate_turn=0
 if [ "$lane" = gate ]; then
   # Private entry from gate.sh. Keep its PID, streams and foreground group.
@@ -85,12 +96,19 @@ if [ "$lane" != turn ]; then
       --once) once=--once ;;
       --max-steps)
         [ "$#" -ge 2 ] && [[ $2 =~ ^(0|[1-9][0-9]{0,5})$ ]] || {
-          echo 'usage: run.sh <lane> [--once | --max-steps <count>]'; exit 2
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>]'; exit 2
         }
         cli_max_steps=$2
         shift
         ;;
-      *) echo 'usage: run.sh <lane> [--once | --max-steps <count>]'; exit 2 ;;
+      --for|--until)
+        [ -z "$window_flag" ] && [ -n "${2:-}" ] || {
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>]'; exit 2
+        }
+        window_flag=$1 window_value=$2
+        shift
+        ;;
+      *) echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>]'; exit 2 ;;
     esac
     shift
   done
@@ -155,6 +173,11 @@ if ! [[ $slot_poll =~ ^[1-9][0-9]{0,3}$ ]]; then
   echo 'run: RUN_SLOT_POLL must be a positive integer between 1 and 9999'
   exit 2
 fi
+window_poll=${RUN_WINDOW_POLL:-600}
+if ! [[ $window_poll =~ ^[1-9][0-9]{0,5}$ ]]; then
+  echo 'run: RUN_WINDOW_POLL must be a positive integer between 1 and 999999'
+  exit 2
+fi
 # Cap Cargo/rustc linker parallelism, test runtime threads, and debuginfo size so
 # lane sessions cannot exhaust unified memory or starve macOS swap on disk.
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-${HARNESS_CARGO_JOBS:-2}}
@@ -183,6 +206,19 @@ else turn_enabled=$(command -v timeout) || echo 'run: timeout is not on PATH; ta
 if [ "$lane" != turn ]; then
   mkdir -p .cache
   history=.cache/run.history status=.cache/run.status
+  # shellcheck source=architecture/controls.sh
+  . "$root/architecture/controls.sh" || exit 2
+  # lane.sh and harness.sh read here that this process follows the time window.
+  printf '%s\n%s\n' "$$" "$(process_started "$$")" > .cache/run.controls-pid
+  min_s=$(controls_min_seconds) || exit 2
+  if [ -n "$window_flag" ]; then
+    deadline=$(controls_resolve "$window_flag" "$window_value") && controls_save "$deadline" \
+      && controls_report "$deadline" || exit 2
+  elif [ -z "${RUN_STATE:-}" ] && [ -z "${HARNESS_FROM_LANE:-}" ]; then
+    controls_clear_expired "$min_s" || exit 2
+  fi
+  # A run that the lead starts for itself is not a start by lane.sh.
+  unset HARNESS_FROM_LANE
 fi
 
 say() { echo "run: $*"; }
@@ -261,7 +297,7 @@ return_card() { # number, message
   done
   parked_lines=$kept$rest
   unset 'parked_behind[number]' 'parked_text[number]'
-  unset 'saved_counts[number]' 'last_passed_requests[number]'
+  unset 'saved_counts[number]' 'last_passed_requests[number]' 'cuts[number]'
   # Do not save or reuse the old counts when this was the last session.
   if [ "${last%%$'\t'*}" = "#$number" ]; then last=""; fi
   say "$2"; note "$2"
@@ -431,6 +467,46 @@ release_active_lane() {
   fi
 }
 trap release_turn EXIT
+
+# Sets window_left to the seconds until the deadline, empty without one.
+read_window() {
+  window_left=""
+  controls_read || stop "the time window could not be read" 2
+  [ -z "$controls_deadline" ] || window_left=$((controls_deadline - $(now)))
+}
+
+# Ends the run at the deadline. Nothing clears the deadline here, so every lane
+# ends on the same one.
+window_end_check() {
+  local message
+  read_window
+  if [ -z "$window_left" ] || [ "$window_left" -gt "$min_s" ]; then return 0; fi
+  release_active_lane
+  release_turn
+  summary
+  message="ended: time window reached at $(format_epoch "$controls_deadline" '+%Y-%m-%d %H:%M')"
+  note "$message"; notify "$message"; say "$message"
+  exit 0
+}
+
+# Every idle wait of a lane. It wakes at the deadline, and at least every ten
+# minutes to read a deadline that a flag has set or moved in the meantime.
+window_sleep() { # seconds
+  local rest=$1 chunk
+  if [ "$lane" = turn ]; then sleep "$rest"; return; fi
+  while :; do
+    window_end_check
+    # A poll below a second, as a test sets, needs no parts.
+    if ! [[ $rest =~ ^(0|[1-9][0-9]*)$ ]]; then sleep "$rest"; break; fi
+    chunk=$rest
+    if [ "$chunk" -gt "$window_poll" ]; then chunk=$window_poll; fi
+    if [ -n "$window_left" ] && [ "$chunk" -gt "$((window_left - min_s))" ]; then chunk=$((window_left - min_s)); fi
+    sleep "$chunk"
+    rest=$((rest - chunk))
+    [ "$rest" -gt 0 ] || break
+  done
+  window_end_check
+}
 
 is_run() {
   [[ $1 =~ ^([^[:space:]]*/)?bash[[:space:]]+([^[:space:]]*/)?architecture/run[.]sh([[:space:]]|$) ||
@@ -609,7 +685,7 @@ wait_for_turn_queue() {
     [ "$lane" != turn ] || { say "$message"; return 1; }
     if [ "$told" = 0 ]; then say "$message"; note "$message"; notify "$message"; told=1; fi
     release_active_lane
-    sleep "$turn_poll"
+    window_sleep "$turn_poll"
   done
 }
 
@@ -649,7 +725,7 @@ take_turn() {
       fi
     fi
     release_active_lane
-    sleep "$turn_poll"
+    window_sleep "$turn_poll"
   done
   report_turn_pass "${2:-}"
   minutes=$((($(now) - started) / 60))
@@ -748,7 +824,7 @@ park() { # card line, reason
   local held dependency line
   if [ "$once" != --once ] && held=$(${RUN_GH:-gh} issue view "$number" -R "$repo" --json labels \
     -q 'any(.labels[]; .name == "needs-joel")' 2> /dev/null) && [ "$held" = true ]; then
-    unset 'saved_counts[number]' 'gate_requests[number]' 'gate_branches[number]' 'last_passed_requests[number]'
+    unset 'saved_counts[number]' 'gate_requests[number]' 'gate_branches[number]' 'last_passed_requests[number]' 'cuts[number]'
     # Do not save the counts of the session that just ended on the next card.
     last=""
   else
@@ -815,22 +891,6 @@ acquire_active_lane() {
   [ "${max_active_lanes:-0}" -gt 0 ] || return 0
   [ -n "${HARNESS_GLOBAL_STATE:-}" ] || return 0
   (umask 077; mkdir -p -- "$HARNESS_GLOBAL_STATE") 2>/dev/null || return 0
-  if [ "$max_active_lanes" = 1 ]; then
-    rc=0
-    try_lock_active_slot 1 || rc=$?
-    [ "$rc" = 0 ] && return 0
-    [ "$rc" = 2 ] && { say "active-lane lock unavailable; continuing unlocked"; return 0; }
-    exec 7>> "$HARNESS_GLOBAL_STATE/active-lane.1.control" 2>/dev/null || return 0
-    active_lane_held=1 slot_waited=1
-    say "waiting for the active-lane slot"
-    echo "waiting for the active-lane slot" > "$status"
-    if [[ ${OSTYPE:-} == darwin* ]]; then
-      /usr/bin/lockf -s 7 || { exec 7>&-; active_lane_held=0 slot_waited=0; say "active-lane lock unavailable; continuing unlocked"; }
-    else
-      flock -x 7 || { exec 7>&-; active_lane_held=0 slot_waited=0; say "active-lane lock unavailable; continuing unlocked"; }
-    fi
-    return 0
-  fi
   while true; do
     for ((slot = 1; slot <= max_active_lanes; slot++)); do
       rc=0
@@ -848,7 +908,7 @@ acquire_active_lane() {
       say "waiting for the active-lane slot"
       echo "waiting for the active-lane slot" > "$status"
     fi
-    sleep "$slot_poll"
+    window_sleep "$slot_poll"
   done
 }
 
@@ -990,15 +1050,20 @@ reserve_lead() { # provider, card
   return "$code"
 }
 
-# One session of the lead on a card. Sets `result` and `seconds`.
+# One session of the lead on a card. Sets `result`, `seconds` and
+# `session_outcome`: cut when the time window ended it or left no time for it.
 # The prompt is the next step of the card, unless a third argument gives another.
 # A launch that ends at the Fable limit is started again with Opus inside the
 # same session: one budget slot and one active-lane slot.
 session() { # card line or a label, note for the lead, prompt
   local number=${1%%$'\t'*} started=$SECONDS cap=() provider quota_reason code pr
-  local prompt=${3:-"Lead the next step of card $number in the $lane lane. Follow the automatic run in .agents/project.md.$2"}
+  local full=$((limit * unit)) allowed prompt
+  local request=${3:-"Lead the next step of card $number in the $lane lane. Follow the automatic run in .agents/project.md.$2"}
+  session_outcome="done"
   provider=$(lead_provider)
+  window_end_check
   acquire_active_lane
+  window_end_check
   if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ]; then
     code=0
     reserve_lead "$provider" "$number" || code=$?
@@ -1007,10 +1072,18 @@ session() { # card line or a label, note for the lead, prompt
       stop "$(tail -n 1 .cache/budget.err 2> /dev/null || echo "daily $provider budget or cooldown active")" "$([ "$code" -eq 75 ] && echo 0 || echo "$code")"
     fi
   fi
-  if command -v timeout > /dev/null; then cap=(timeout --signal=TERM "$((limit * unit))"); fi
   say "session on ${1//$'\t'/ }"
   note "session on $number"
   while :; do
+    # Each launch gets the time that is left now, also the one after a Fable limit.
+    allowed=$full prompt=$request
+    read_window
+    if [ -n "$window_left" ] && { [ "$full" = 0 ] || [ "$window_left" -lt "$full" ]; }; then
+      if [ "$window_left" -le "$min_s" ]; then session_outcome='cut' code=0 result=""; break; fi
+      allowed=$window_left
+      prompt="$prompt This session has $((allowed / unit)) minutes; stop at a clean point."
+    fi
+    if command -v timeout > /dev/null; then cap=(timeout --signal=TERM "$allowed"); fi
     rm -f .cache/step
     started=$SECONDS
     case "$provider" in
@@ -1045,13 +1118,16 @@ session() { # card line or a label, note for the lead, prompt
   wrote=1
   if [ -z "$result" ]; then
     wrote=0
-    if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ] &&
+    if [ "$session_outcome" != cut ] && [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ] &&
        quota_reason=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-quota "$provider" .cache/step.log 2> /dev/null); then
       stop "$provider $quota_reason (cooldown recorded)" 2
     fi
     if [ "$code" -eq 124 ] && [[ $number =~ ^#[1-9][0-9]*$ ]] && pr=$(limit_pr "${number#\#}"); then
       wrote=1
-      result="STEP later 10 the session reached its limit of $limit minutes at the head of PR #$pr; the run watches the PR"
+      result="STEP later 10 the session reached its limit of $((allowed / unit)) minutes at the head of PR #$pr; the run watches the PR"
+    elif [ "$session_outcome" = cut ] || { [ "$code" -eq 124 ] && [ "$allowed" != "$full" ]; }; then
+      session_outcome='cut'
+      result="STEP cut by the time window"
     elif [ "$code" -eq 124 ]; then result="STEP failed the session reached its limit of $limit minutes"
     else result="STEP failed the lead wrote no result line"; fi
   fi
@@ -1148,7 +1224,7 @@ land_call() {
     return 1
   fi
 }
-merged_step() { down=0 done_steps=$((done_steps + 1)) last_result="" repeats=0 waits=0 disk_fails=0; if [ -n "${number:-}" ]; then unset 'checks_waits[number]' 'aside_prs[number]'; fi; }
+merged_step() { down=0 done_steps=$((done_steps + 1)) last_result="" repeats=0 waits=0 disk_fails=0; if [ -n "${number:-}" ]; then unset 'checks_waits[number]' 'aside_prs[number]' 'cuts[number]'; fi; }
 pr_number() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
 # Both distances allow only clean merges of main after the reviewed commit.
 main_merges() {
@@ -1309,7 +1385,7 @@ lead_down() {
     say "last lines of the lead:"; tail -n 5 .cache/step.log 2> /dev/null
     stop "the lead could not start $retries times in a row" 2
   fi
-  say "the lead ended within $seconds seconds; next try in $retry_wait seconds"; sleep "$retry_wait"
+  say "the lead ended within $seconds seconds; next try in $retry_wait seconds"; window_sleep "$retry_wait"
 }
 
 # A set-aside polling pass also follows main, without starting a lead.
@@ -1327,13 +1403,14 @@ sync_main() {
   if [ "$once" != --once ] && [ -f architecture/run.sh ]; then
     checksum=$(cksum < architecture/run.sh)
     if { [ "$checksum" != "$supervisor_sum" ] || [ "$supervisor_path" != "$(pwd -P)/architecture/run.sh" ]; } \
-      && git diff --quiet origin/main -- architecture/run.sh 2> /dev/null; then
+      && git diff --quiet origin/main -- architecture/run.sh 2> /dev/null \
+      && grep -q 'controls\.sh' architecture/run.sh; then
       if bash -n architecture/run.sh 2> /dev/null; then
         # github_down and full are 0 here after their successful checks.
         # Configuration and script identity are rebuilt; pass values are
         # recomputed, pending gates follow their cards, and weekly review
         # state stays in .cache/design-review.
-        if declare -p parked parked_lines parked_behind parked_text done_steps max_steps aside_ends aside_runs aside_prs checks_waits saved_counts last last_result repeats waits disk_fails slept down rejected_sums gate_requests gate_results last_passed_requests gate_branches merged_notes \
+        if declare -p parked parked_lines parked_behind parked_text done_steps max_steps aside_ends aside_runs aside_prs checks_waits cuts saved_counts last last_result repeats waits disk_fails slept down rejected_sums gate_requests gate_results last_passed_requests gate_branches merged_notes \
           > .cache/run.state; then
           say "started again with the supervisor of main"
           note "started again with the supervisor of main"
@@ -1367,6 +1444,7 @@ waiting=0
 # A result is its commit followed by the note. Only the last request that passed
 # survives a lead's result line; an empty request still needs a refusal.
 gate_requests=() gate_results=() last_passed_requests=() gate_branches=() merged_notes=()
+cuts=()
 # Read at top level: declare inside a function would restore local variables.
 # Missing variables keep their defaults; extra variables from a later version
 # are harmless. Only the exec hands state to the next run.
@@ -1402,6 +1480,7 @@ unset aside aside_until
 # An older state can name a turn; no turn survives a restart.
 turn_held=0
 while true; do
+  window_end_check
   checks_read=0
   for number in "${!aside_ends[@]}"; do
     if [ "$slept" = 0 ] && ! open_change 7>&-; then aside_over "$number" 7>&-; fi
@@ -1412,7 +1491,7 @@ while true; do
     leave_turn_queue
     github_down=$((github_down + 1))
     [ "$github_down" -lt "$retries" ] || stop "GitHub could not be read $retries times in a row" 2
-    say "GitHub could not be read; next try in $retry_wait seconds"; sleep "$retry_wait"; continue
+    say "GitHub could not be read; next try in $retry_wait seconds"; window_sleep "$retry_wait"; continue
   fi
   github_down=0
   # Once in a calendar week the lane gets its design review before the next
@@ -1454,7 +1533,7 @@ while true; do
       message="${#aside_ends[@]} cards set aside; next end at $next_end"
       if [ "$checks_count" -gt 0 ]; then message="$message; $checks_count of them until the next Checks run"; fi
       echo "$message" > "$status"
-      sleep "$remaining"; continue
+      window_sleep "$remaining"; continue
     fi
     if [ "$once" != --once ] && { [ "$for_joel" -gt 0 ]; }; then
       parked_count=0
@@ -1465,7 +1544,7 @@ while true; do
         waiting=1
       fi
       echo "$message" > "$status"
-      sleep "$retry_wait"; continue
+      window_sleep "$retry_wait"; continue
     fi
     summary
     if [ -n "$parked" ]; then
@@ -1495,7 +1574,7 @@ while true; do
       full=$((full + 1))
       [ $(((full - 1) % 6)) -ne 0 ] || notify "waiting for disk space: $(free_gib) GiB free, $free needed"
       echo "waiting for disk space: $(free_gib) GiB free, $free needed" > "$status"
-      say "waiting for disk space; next try in $retry_wait seconds"; sleep "$retry_wait"; continue
+      say "waiting for disk space; next try in $retry_wait seconds"; window_sleep "$retry_wait"; continue
     fi
   fi
   full=0
@@ -1514,6 +1593,11 @@ while true; do
     slot_ready || continue
     session "the weekly design review" "" \
       "Run the weekly design review of the $lane lane for week $week. Follow the weekly review in .agents/skills/design-review/SKILL.md."
+    # The window ended the review, so it is no try of this week.
+    if [ "$session_outcome" = cut ]; then
+      [ "$once" != --once ] || { summary; exit 0; }
+      continue
+    fi
     if [[ "$result" == "STEP reviewed"* ]]; then down=0; echo "$week done" > .cache/design-review
     elif [ "$wrote" = 0 ] && [ "$seconds" -lt "$quick" ]; then lead_down # no try of the review
     else
@@ -1529,7 +1613,7 @@ while true; do
   slept=0
   gate_note=""
   land_head="" gate_again=0
-  if [ "$once" != --once ] && [ "${gate_requests[number]+set}" = set ]; then full_gate; fi
+  if [ "$once" != --once ] && [ "${gate_requests[number]+set}" = set ]; then window_end_check; full_gate; fi
   if [ -n "$land_head" ] && land_step; then
     release_turn
     post_merge_cleanup
@@ -1543,6 +1627,13 @@ while true; do
     say "taking #$owner with its open change before first ready card #$first"
   fi
   session "$card" "${red:+ The last Checks run of main failed: run $red.}$gate_note${merged_notes[number]:-}"
+  # The window ended the session, so it counts as no wait and no failure of the card.
+  if [ "$session_outcome" = cut ]; then
+    cuts[number]=$((${cuts[number]:-0} + 1))
+    [ "${cuts[number]}" -lt 6 ] || park "$card" "the time window cut six sessions"
+    [ "$once" != --once ] || { summary; exit 0; }
+    continue
+  fi
   request_commit=$(git rev-parse HEAD 2> /dev/null) || request_commit=""
   request_branch=$(git branch --show-current 2> /dev/null) || request_branch=""
   if [ "$wrote" = 1 ]; then
@@ -1616,7 +1707,7 @@ while true; do
           # A sleep holds expired set-aside cards back for the next selection;
           # a ready owner of the open change still comes first.
           slept=1
-          sleep "$((kind * unit))"
+          window_sleep "$((kind * unit))"
         fi
       fi ;;
     "STEP blocked"*)

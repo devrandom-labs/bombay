@@ -4,6 +4,7 @@ set -euo pipefail
 supervisor=${TURN_SUPERVISOR:-$PWD/architecture/run.sh}
 backlog=$PWD/architecture/backlog.jq
 attribution=$PWD/architecture/attribution.sh
+controls=$PWD/architecture/controls.sh
 landing=$PWD/architecture/tests/run-test.sh
 gate_script=${TURN_GATE_SCRIPT:-$PWD/architecture/gate.sh}
 event_limit=${TURN_TEST_LIMIT:-120}
@@ -163,6 +164,12 @@ if [ "${7:-}" = lstart= ]; then
   if [ -e "$TEST_ROOT/zombie.$3" ]; then state=Z; fi
   printf '%s start of process %s\n' "$state" "$3"
   if [ -e "$TEST_ROOT/reused.$3" ]; then echo 'reused PID'; fi
+  exit
+fi
+# A run records its own start time for the time window (controls.sh).
+if [ "$#:$1:$3:$4" = 4:-p:-o:lstart= ]; then
+  printf '%s %s started %s\n' "$(cat "$TEST_ROOT/clock")" "$ID" "$2" >> "$TEST_ROOT/timeline"
+  echo "start of process $2"
   exit
 fi
 printf '%s %s ps %s\n' "$(cat "$TEST_ROOT/clock")" "$ID" "$*" >> "$TEST_ROOT/timeline"
@@ -504,7 +511,7 @@ new_case() {
   echo 1000 > "$TEST_ROOT/clock"
   cp "$supervisor" "$TEST_ROOT/origin/architecture/run.sh"
   cp "$backlog" "$TEST_ROOT/origin/architecture/backlog.jq"
-  cp "$attribution" "$TEST_ROOT/origin/architecture/attribution.sh"
+  cp "$attribution" "$controls" "$TEST_ROOT/origin/architecture/"
   chmod u+w "$TEST_ROOT/origin/architecture/"*
   echo '*' > "$TEST_ROOT/origin/.gitignore"
   "$real_git" -C "$TEST_ROOT/origin" init -q -b main
@@ -2279,6 +2286,8 @@ stale() {
   [ "$(count "$TEST_ROOT/timeline" ' A release ')" = 2 ] || fail 'stale removal or owned release missing'
   if [ "$kind" = dead ]; then
     [ "$(count "$TEST_ROOT/timeline" ' A ps ')" = 0 ] || fail 'dead process needed ps'
+    [ "$(count "$TEST_ROOT/timeline" ' A started ')" = "$(count "$TEST_ROOT/timeline" " A started $a$")" ] ||
+      fail 'the start time of another process was read'
   else
     grep -q " A ps -ww -p $$ -o args=$" "$TEST_ROOT/timeline" || fail 'holder ps arguments changed'
   fi
