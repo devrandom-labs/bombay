@@ -8,13 +8,11 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use allocation_counter::measure;
 use bombay::entity::{
     ActivationId, DirectoryConfig, DispatchId, EffectInterpreter, EntityId, LocalDirectory,
     Refusal, RetirementMode,
 };
-
-#[global_allocator]
-static ALLOC: dhat::Alloc = dhat::Alloc;
 
 type Directory = LocalDirectory<usize, usize, usize, usize>;
 
@@ -67,7 +65,6 @@ impl EffectInterpreter<usize, usize, usize, usize> for Resolving {
 fn active_dispatch_stays_under_allocation_ceiling() {
     const ITERATIONS: usize = 10_000;
 
-    let _profiler = dhat::Profiler::builder().testing().build();
     let directory = Arc::new(Directory::new(DirectoryConfig::default()));
     let entity_id = EntityId::new(1);
     let bootstrap = Bootstrap::default();
@@ -95,15 +92,16 @@ fn active_dispatch_stays_under_allocation_ceiling() {
         directory.interpret(output, &interpreter);
     }
 
-    let before = dhat::HeapStats::get();
-    for command in 0..ITERATIONS {
-        let output = directory.dispatch(entity_id, command).unwrap().decision;
-        directory.interpret(output, &interpreter);
-    }
-    let after = dhat::HeapStats::get();
+    // Only this thread's allocations count: libtest's main thread runs beside
+    // the test and allocates on its own schedule.
+    let allocations = measure(|| {
+        for command in 0..ITERATIONS {
+            let output = directory.dispatch(entity_id, command).unwrap().decision;
+            directory.interpret(output, &interpreter);
+        }
+    });
 
-    let blocks = after.total_blocks - before.total_blocks;
-    let bytes = after.total_bytes - before.total_bytes;
+    let (blocks, bytes) = (allocations.count_total, allocations.bytes_total);
     // Measured 2026-08-11: the representative active dispatch path is
     // allocation-free; any introduced allocation fails this test.
     assert_eq!(
