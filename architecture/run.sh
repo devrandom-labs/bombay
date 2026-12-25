@@ -983,6 +983,8 @@ runtime_ready() {
     [ -n "$cap_state" ] || return "$waited"
     release_active_lane
     rest=$((cap_until - $(now)))
+    # The time came between the two reads of the clock.
+    [ "$rest" -gt 0 ] || continue
     if [ "$cap_state" = reached ]; then
       message="paused: daily runtime cap reached ($cap_used/${controls_daily_s}s); resumes at $(format_epoch "$cap_until" '+%Y-%m-%d %H:%M')"
       if [ "$daily_noted" != "$cap_until/$controls_daily_s" ]; then
@@ -1511,13 +1513,15 @@ sync_main() {
     fi
   fi
 
-  # A merged supervisor must take over before a lead reads main's instructions.
+  # A merged supervisor must take over before a lead reads main's instructions,
+  # but never one that ignores a control which this one follows.
   if [ "$once" != --once ] && [ -f architecture/run.sh ]; then
     checksum=$(cksum < architecture/run.sh)
+    # shellcheck disable=SC2086 # One word for each control.
     if { [ "$checksum" != "$supervisor_sum" ] || [ "$supervisor_path" != "$(pwd -P)/architecture/run.sh" ]; } \
-      && git diff --quiet origin/main -- architecture/run.sh 2> /dev/null \
-      && grep -q 'controls\.sh' architecture/run.sh; then
-      if bash -n architecture/run.sh 2> /dev/null; then
+      && git diff --quiet origin/main -- architecture/run.sh architecture/controls.sh 2> /dev/null \
+      && controls_read_by architecture/run.sh $controls_keys; then
+      if bash -n architecture/run.sh 2> /dev/null && bash -n architecture/controls.sh 2> /dev/null; then
         # github_down and full are 0 here after their successful checks.
         # Configuration and script identity are rebuilt; pass values are
         # recomputed, pending gates follow their cards, and weekly review
@@ -1620,8 +1624,9 @@ while true; do
     [ "$state_week" = "$week" ] || { tries=0 pause=""; }
     [ "$tries" = done ] || [[ "$tries" =~ ^[0-9]+$ ]] || tries=0
     if [ "$tries" != done ] && [ "$tries" -lt 2 ] && [ "$pause" != pause ]; then due=1; fi
-    # A review that waits for the next day must not hold back a requested gate.
-    if [ "$due" = 1 ]; then read_cap; [ "$cap_state" != reached ] || due=0; fi
+    # A review that waits for the next day must not hold back the requested gate
+    # of a card. Without a card the lane pauses for its review and does not end.
+    if [ "$due" = 1 ] && [ -n "$card" ]; then read_cap; [ "$cap_state" != reached ] || due=0; fi
   fi
   if [ -z "$card" ] && [ "$due" = 0 ]; then
     release_active_lane

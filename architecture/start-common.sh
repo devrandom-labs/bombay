@@ -236,6 +236,23 @@ require_controls() { # command name, key...
   done
 }
 
+# Writes the controls of a start: its flags, then the default cap of the host.
+# It checks the supervisors for all of them before it writes anything.
+write_controls() { # command name, 1 to clear a deadline that is over
+  local least
+  local -a keys=()
+  if [ "${#controls_changes[@]}" -gt 0 ]; then keys=("${controls_changes[@]%%=*}"); fi
+  case " ${keys[*]-} " in
+    *' daily '*) ;;
+    *) if controls_seed_due 2>/dev/null; then keys+=(daily); fi ;;
+  esac
+  if [ "${#keys[@]}" -gt 0 ]; then require_controls "$1" "${keys[@]}" || return; fi
+  if [ "${#controls_changes[@]}" -gt 0 ]; then controls_save "${controls_changes[@]}" || return; fi
+  if [ "$2" = 1 ]; then least=$(controls_min_seconds) && controls_clear_expired "$least" || return; fi
+  controls_seed_daily || return
+  if [ "${#controls_changes[@]}" -gt 0 ]; then controls_report; fi
+}
+
 free_gib() {
   df -Pk "$1" | awk 'NR == 2 { print int($4 / 1048576) }'
 }

@@ -682,6 +682,10 @@ mv "$fixture/record" "$worktrees/server/.cache/run.controls-pid"
 BASH_ENV="$fixture/no-launchers" invoke 1 launch_lane start studio --daily 4h </dev/null
 expect 'lane: server runs a supervisor without controls (daily); stop it first' "$actual"
 expect 'deadline=1033200' "$(cat "$controls_file")"
+# The default cap of the host is refused in the same way, before a flag is written.
+HARNESS_DAILY_RUNTIME=4h BASH_ENV="$fixture/no-launchers" invoke 1 launch_lane start studio --for 4h </dev/null
+expect 'lane: server runs a supervisor without controls (deadline daily); stop it first' "$actual"
+expect 'deadline=1033200' "$(cat "$controls_file")"
 { sed 2q "$worktrees/server/.cache/run.controls-pid"; echo 'deadline daily'; } > "$fixture/record"
 mv "$fixture/record" "$worktrees/server/.cache/run.controls-pid"
 start_window server --daily 4h

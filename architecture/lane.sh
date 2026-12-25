@@ -85,7 +85,7 @@ status() {
 }
 
 start() {
-  local pid branch runner attempt stopped name resolved_ancestor remote_tip least running=0
+  local pid branch runner attempt stopped name resolved_ancestor remote_tip least running=0 clear=0
   local -a needed=()
   local -a launcher
   local -a environment=(
@@ -124,13 +124,8 @@ start() {
     return 0
   fi
   least=$(controls_min_seconds) || return
-  if [ "${#controls_changes[@]}" -gt 0 ]; then
-    require_controls lane "${controls_changes[@]%%=*}" || return
-    controls_save "${controls_changes[@]}" || return
-  fi
-  if [ -z "$window_flag" ] && [ "$unless_stopped" = 0 ]; then controls_clear_expired "$least" || return; fi
-  controls_seed_daily || return
-  if [ "${#controls_changes[@]}" -gt 0 ]; then controls_report || return; fi
+  if [ -z "$window_flag" ] && [ "$unless_stopped" = 0 ]; then clear=1; fi
+  write_controls lane "$clear" || return
   controls_read || return
   if [ "$running" = 1 ]; then
     rm -f -- "$dir/.cache/run.stopped"

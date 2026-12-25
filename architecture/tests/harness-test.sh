@@ -413,6 +413,9 @@ rm "$controls_file"
 invoke 1 up --daily 4h --for 2h
 expect 'harness: studio runs a supervisor without controls (deadline daily); stop it first' "${actual##*$'\n'}"
 [ ! -e "$controls_file" ]
+HARNESS_DAILY_RUNTIME=4h invoke 1 up
+expect 'harness: studio runs a supervisor without controls (daily); stop it first' "${actual##*$'\n'}"
+[ ! -e "$controls_file" ]
 [ ! -s "$fixture/calls" ]
 printf '%s\nFri Nov 20 10:00:00 2026\ndeadline daily\n' "$$" > "$HARNESS_WORKTREES/studio/.cache/run.controls-pid"
 invoke 2 up --for 2h --daily 5m

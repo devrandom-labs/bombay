@@ -1187,12 +1187,51 @@ window_case "$name" 1 'takes 3000:later 10 PR #7 checks pending|blocked a|blocke
 [ "$(cat "$dir/pr.views")" = 39600 ] || fail "$name: the pull request was read at $(tr '\n' ' ' < "$dir/pr.views")"
 [ "$(tr '\n' ' ' < "$dir/sleeps")" = '600 600 400 ' ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
 
-name="a due design review does not hold back the cards of a run whose cap is spent"
-daily 1h 36000 "$(used 1000 4600 4600)"
-echo 'echo daily=0 > state/run.controls' > "$dir/poll.1"
-window_case "$name" 1 'reviewed x|blocked a|blocked b' RUN_CLOCK=60 RUN_RETRY_WAIT=600 RUN_REVIEW=1 RUN_WEEK=2026-46 PATH="$work/sleep:$PATH"
-sessions "$name" 3
-[ "$(wc -l < "$dir/sleeps" | tr -d ' ')" -eq 1 ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
+name="a lane without a card pauses for its due design review while the cap is spent"
+daily 1h 84000 "$(used 1000 4600 4600)"
+echo '{"items":[]}' > "$dir/none.json"
+ITEMS="$dir/none.json" window_case "$name" 0 'reviewed 0' RUN_ITEMS=items.json RUN_CLOCK=60 RUN_RETRY_WAIT=1200 RUN_WINDOW_POLL=5000 \
+  RUN_REVIEW=1 RUN_WEEK=2026-46 PATH="$work/sleep:$PATH"
+sessions "$name" 1
+[ "$(tr '\n' ' ' < "$dir/sleeps")" = '1200 1200 ' ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
+[ "$(cat "$dir/.cache/design-review")" = '2026-46 done' ] || fail "$name: the review of the week is not done"
+
+# A bash that runs open.before once ahead of a row that is opened, and
+# check.after once behind a check of the cap: what other lanes and the clock do
+# between two steps of the run.
+mkdir "$work/between"
+cat > "$work/between/bash" << STUB
+#!$BASH
+between() { [ ! -f "\$1" ] || { mv "\$1" "\$1.ran"; "$BASH" -e "\$1.ran"; }; }
+case " \$* " in
+  *'/budget.sh runtime-open '*) between open.before; exec "$BASH" "\$@" ;;
+  *'/budget.sh runtime-check '*) code=0; "$BASH" "\$@" || code=\$?; between check.after; exit "\$code" ;;
+  *) exec "$BASH" "\$@" ;;
+esac
+STUB
+chmod +x "$work/between/bash"
+
+for kind in card review; do
+  name="a $kind session waits and selects again when another lane takes the time just before it"
+  daily 1h 36000
+  echo "printf '%s\n' '$(used 36000 39600 -)' > state/runtime.tsv" > "$dir/open.before"
+  echo "sed 's/-/36060/' state/runtime.tsv > next && mv next state/runtime.tsv" > "$dir/poll.1"
+  script='blocked a' review=0; [ "$kind" = card ] || script='reviewed 0' review=1
+  ONCE=--once window_case "$name" 0 "$script" RUN_CLOCK=60 RUN_REVIEW="$review" RUN_WEEK=2026-46 RUN_OPEN="bash $work/select.sh" \
+    PATH="$work/between:$work/sleep:$PATH"
+  sessions "$name" 1
+  [ "$(cat "$dir/events")" = $'select\nselect\nselect\nsession 1' ] || fail "$name: wrong selections: $(tr '\n' ' ' < "$dir/events")"
+  [ "$(cat "$dir/sleeps")" = 60 ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
+  [ "$(ledger)" = $'36000 39600 36060 nix\n36060 39600 36060 studio' ] || fail "$name: wrong ledger: $(ledger)"
+done
+
+name="a day that ends just after the cap was checked is neither noted nor slept over"
+daily 1h 86399 "$(used 1000 4600 4600)"
+echo 'echo 86401 > clock' > "$dir/check.after"
+ONCE=--once window_case "$name" 0 'blocked a' RUN_CLOCK=60 PATH="$work/between:$work/sleep:$PATH"
+sessions "$name" 1
+[ ! -e "$dir/sleeps" ] || fail "$name: the run slept: $(tr '\n' ' ' < "$dir/sleeps")"
+! grep -q 'paused: ' "$dir/out" || fail "$name: a pause was noted"
 
 name="a failure that the lead states is not taken for a lead that cannot start"
 run_case "$name" 1 'failed real|failed real|blocked b' RUN_QUICK=999
@@ -1794,7 +1833,7 @@ if command -v git > /dev/null; then
     cp "$backlog" architecture/backlog.jq
     cp "${supervisor%/run.sh}/attribution.sh" "${supervisor%/run.sh}/controls.sh" architecture/
     # Cases edit these copies even when the source is a read-only Nix store path.
-    chmod u+w architecture/run.sh architecture/backlog.jq
+    chmod u+w architecture/run.sh architecture/backlog.jq architecture/controls.sh
     git add -f architecture/run.sh architecture/backlog.jq architecture/attribution.sh architecture/controls.sh step
     git -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -qm base
     git clone -q . origin
@@ -3758,6 +3797,23 @@ STUB
     RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
   sessions "$name" 3
   no_restart
+
+  # The supervisor of the launcher follows the daily cap. The one of main is
+  # another file in each case, so only its controls.sh can keep it out.
+  for change in "sed '/^controls_keys=/d'" 'cat; echo if' loose; do
+    name="a supervisor of main does not take over with this controls.sh: $change"
+    supervisor_repo
+    outside_supervisor
+    if [ "$change" = loose ]; then echo '# not of main' >> architecture/controls.sh
+    else
+      eval "$change" < "$(dirname "$outside")/controls.sh" > architecture/controls.sh
+      git commit -qam controls; git update-ref refs/remotes/origin/main HEAD
+    fi
+    SUPERVISOR="$outside" run_case "$name" 1 'blocked a|blocked b' RUN_SYNC=0 RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
+    sessions "$name" 2
+    no_restart
+    [ "$change" != 'cat; echo if' ] || invalid_once
+  done
 
   name="a main update restarts before a due weekly design review"
   supervisor_repo

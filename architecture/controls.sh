@@ -201,8 +201,12 @@ controls_clear_expired() { # seconds
   controls_fail "cannot write $controls_file"
 }
 
-# Writes HARNESS_DAILY_RUNTIME, the default of the host, while the file has no
-# cap. --daily 0 is a cap of its own, so the default does not come back after it.
+# Whether the default of the host, HARNESS_DAILY_RUNTIME, is still to be written.
+# --daily 0 is a cap of its own, so the default does not come back after it.
+controls_seed_due() {
+  [ -n "${HARNESS_DAILY_RUNTIME:-}" ] && controls_read && [ -z "$controls_daily" ]
+}
+
 controls_seed_daily() {
   local value
   [ -n "${HARNESS_DAILY_RUNTIME:-}" ] || return 0

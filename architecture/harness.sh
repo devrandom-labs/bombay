@@ -211,16 +211,8 @@ case "${1:-}:$#" in
     if [ "$harness_role" = owner ]; then controls_plan "$window_flag" "$window_value" "$daily_value" || exit; fi
     doctor || exit 1
     [ "$harness_role" = owner ] || exit 0
-    if [ "${#controls_changes[@]}" -gt 0 ]; then
-      require_controls harness "${controls_changes[@]%%=*}" || exit
-      controls_save "${controls_changes[@]}" || exit
-    fi
-    if [ -z "$window_flag" ]; then
-      least=$(controls_min_seconds) || exit
-      controls_clear_expired "$least" || exit
-    fi
-    controls_seed_daily || exit
-    if [ "${#controls_changes[@]}" -gt 0 ]; then controls_report || exit; fi
+    clear=0; [ -n "$window_flag" ] || clear=1
+    write_controls harness "$clear" || exit
     mkdir -p -- "$harness_worktrees"
     IFS=' ' read -r -a lanes <<< "$HARNESS_LANES"
     for lane in "${lanes[@]}"; do
