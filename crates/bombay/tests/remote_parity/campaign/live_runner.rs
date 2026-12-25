@@ -7,6 +7,8 @@
 
 #[cfg(feature = "durable")]
 mod ledger;
+#[cfg(feature = "durable")]
+mod quarantine;
 
 use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,10 +18,14 @@ use std::path::PathBuf;
 use super::super::network_support::certificates::directory as certs_directory;
 use super::super::zenoh_runner::{ChildGuard, allocate_unique_localhost_addr};
 use super::artifact::DEFAULT_CAMPAIGN_SEED;
+#[cfg(feature = "durable")]
+use super::durable_ledger::CodecRelease;
 use super::fault::{
     AclBlock, AclDirection, DirectedLink, DistinctPair, Fault, FaultPlan, HEAL_ALL_STEP, Peer,
     PlacedFault, RestrictedAcl, RouterPolicy, SkeletonStep, for_live,
 };
+#[cfg(feature = "durable")]
+use super::law::HostRefusal;
 use super::law::{
     AppliedEffect, Attempt, AttemptOrigin, Barrier, CallId, CallerOutcome, CampaignMethod,
     CampaignTranscript, ExercisedFault, ExpectedEpochSpec, FaultEvidence, PreSendRefusal, Refusal,
@@ -27,11 +33,15 @@ use super::law::{
 };
 use super::live_peer::{
     CallBudget, CampaignLine, CampaignPeerReady, CampaignRole, ENV_ADDR, ENV_CERTS, ENV_ROLE,
-    HostLaunch, LINE_PREFIX, LiveCall, LiveCallerCommand, LiveHostCommand, LiveRouterCommand,
-    RouterAwait, SaturateMode, host_routes,
+    HostLaunch, HostObservedRefusal, LINE_PREFIX, LiveCall, LiveCallerCommand, LiveHostCommand,
+    LiveRouterCommand, RouterAwait, SaturateMode, host_routes,
 };
 #[cfg(feature = "durable")]
-use super::live_peer::{LedgerHostLaunch, ledger_host_routes};
+use super::live_peer::{
+    LedgerHostLaunch, SubjectHostLaunch, ledger_host_routes, subject_host_routes,
+};
+#[cfg(feature = "durable")]
+use super::quarantine_runner::RefusedCredit;
 use super::sim_runner::step_delta;
 use super::{
     CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, LiveIdentity, LiveStep,
@@ -47,7 +57,7 @@ const SCHEMA_V2: NonZeroU64 = match NonZeroU64::new(2) {
     None => panic!("schema version 2 is nonzero"),
 };
 
-/// Live cases this runner drives; the rest land with Steps 3-5.
+/// Live cases this runner drives; the rest land with Steps 4 and 5.
 #[must_use]
 pub(super) const fn supports_case(case: CampaignCase) -> bool {
     match case {
@@ -55,10 +65,10 @@ pub(super) const fn supports_case(case: CampaignCase) -> bool {
         | CampaignCase::ShutdownDuringPendingRemoteAndDurable
         | CampaignCase::RollingVersionSkew
         | CampaignCase::InvalidIdentityAndAbsentActorFlood => true,
-        CampaignCase::CrashBetweenCommitAndRelay => cfg!(feature = "durable"),
+        CampaignCase::CrashBetweenCommitAndRelay
+        | CampaignCase::IncompatiblePersistedStateAndMissedWake => cfg!(feature = "durable"),
         CampaignCase::CommitThenCrashDuringRelocation
         | CampaignCase::PartitionSplitBrainAttempt
-        | CampaignCase::IncompatiblePersistedStateAndMissedWake
         | CampaignCase::DuplicateNodeKeyMount
         | CampaignCase::StaleBackupRestore => false,
     }
@@ -79,6 +89,10 @@ impl CampaignLiveRunner {
         #[cfg(feature = "durable")]
         if seed.case == CampaignCase::CrashBetweenCommitAndRelay {
             return ledger::run_c05(seed, plan);
+        }
+        #[cfg(feature = "durable")]
+        if seed.case == CampaignCase::IncompatiblePersistedStateAndMissedWake {
+            return quarantine::run_c06(seed, plan, CodecRelease::Defective);
         }
         let cluster = LiveCluster::boot(seed, PeerApps::Counter);
         match seed.case {
@@ -163,7 +177,7 @@ struct LivePeer {
     ready: CampaignPeerReady,
 }
 
-/// What the caller and host children run: the counter, or the C-05 ledgers.
+/// What the caller and host children run: the counter, the C-05 ledgers or the C-06 subjects.
 #[derive(Clone, Debug)]
 enum PeerApps {
     Counter,
@@ -172,6 +186,12 @@ enum PeerApps {
     Ledgers {
         caller: PathBuf,
         host: PathBuf,
+    },
+    /// Only the host has a store. Each host generation deploys the current `codec`.
+    #[cfg(feature = "durable")]
+    Subjects {
+        host: PathBuf,
+        codec: CodecRelease,
     },
 }
 
@@ -196,6 +216,9 @@ struct LiveCluster {
     attempts: Vec<Attempt>,
     timeline: Vec<TimelineEvent>,
     refusals: Vec<Refusal>,
+    /// C-06: the subject and cause of each refusal that a ledger gave itself.
+    #[cfg(feature = "durable")]
+    quarantined: Vec<RefusedCredit>,
     exercised_plan: Vec<ExercisedFault>,
     barrier: u32,
     next_call: u32,
@@ -220,6 +243,8 @@ impl LiveCluster {
             attempts: Vec::new(),
             timeline: Vec::new(),
             refusals: Vec::new(),
+            #[cfg(feature = "durable")]
+            quarantined: Vec::new(),
             exercised_plan: Vec::new(),
             barrier: 0,
             next_call: 0,
@@ -273,6 +298,18 @@ impl LiveCluster {
                 CampaignRole::LedgerHost(LedgerHostLaunch {
                     generation,
                     store: host.clone(),
+                })
+            }
+            #[cfg(feature = "durable")]
+            (Peer::Caller, PeerApps::Subjects { .. }) => CampaignRole::SubjectCaller,
+            #[cfg(feature = "durable")]
+            (Peer::Host, PeerApps::Subjects { host, codec }) => {
+                CampaignRole::SubjectHost(SubjectHostLaunch {
+                    ledger: LedgerHostLaunch {
+                        generation,
+                        store: host.clone(),
+                    },
+                    codec: *codec,
                 })
             }
             (Peer::Standby | Peer::Authority, _) => {
@@ -334,8 +371,19 @@ impl LiveCluster {
                 PeerApps::Counter => host_routes(),
                 #[cfg(feature = "durable")]
                 PeerApps::Ledgers { .. } => ledger_host_routes(),
+                #[cfg(feature = "durable")]
+                PeerApps::Subjects { .. } => subject_host_routes(),
             },
         }
+    }
+
+    /// Deploy `release` with the next host restart.
+    #[cfg(feature = "durable")]
+    fn deploy_codec(&mut self, release: CodecRelease) {
+        let PeerApps::Subjects { codec, .. } = &mut self.apps else {
+            panic!("only the C-06 host has a codec release");
+        };
+        *codec = release;
     }
 
     fn await_router_ready(&mut self) {
@@ -438,7 +486,7 @@ impl LiveCluster {
         barrier: Barrier,
         session: u64,
         applied: Vec<super::live_peer::HostApply>,
-        refused: Vec<super::live_peer::HostObservedRefusal>,
+        refused: Vec<HostObservedRefusal>,
     ) {
         #[cfg(feature = "durable")]
         if matches!(self.apps, PeerApps::Ledgers { .. }) {
@@ -508,10 +556,25 @@ impl LiveCluster {
         host.child.send_command(&LiveHostCommand::Report);
         let mut applied = Vec::new();
         let mut refused = Vec::new();
+        #[cfg(feature = "durable")]
+        let mut quarantined = Vec::new();
         loop {
             match next_line(&mut host.child) {
                 CampaignLine::Applied(apply) => applied.push(apply),
                 CampaignLine::Refused(refusal) => refused.push(refusal),
+                #[cfg(feature = "durable")]
+                CampaignLine::Quarantined(credit) => {
+                    refused.push(HostObservedRefusal {
+                        call: credit.call,
+                        kind: HostRefusal::Quarantined,
+                    });
+                    quarantined.push(RefusedCredit {
+                        barrier,
+                        call: credit.call,
+                        subject: credit.subject,
+                        cause: credit.cause,
+                    });
+                }
                 CampaignLine::Synced => break,
                 other => {
                     let diagnostics = host.child.kill_and_collect_diagnostics();
@@ -519,6 +582,8 @@ impl LiveCluster {
                 }
             }
         }
+        #[cfg(feature = "durable")]
+        self.quarantined.extend(quarantined);
         self.record_host_lines(barrier, session, applied, refused);
     }
 

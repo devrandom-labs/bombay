@@ -16,6 +16,8 @@ mod live_runner;
 mod quarantine_runner;
 mod sim_runner;
 mod sim_topology;
+#[cfg(feature = "durable")]
+mod wake_subjects;
 
 use core::num::NonZeroU64;
 use std::time::Instant;
@@ -341,6 +343,12 @@ fn live_shutdown_during_pending_remote_and_durable() {
 #[test]
 fn live_crash_between_commit_and_relay() {
     run_live_campaign_case(CampaignCase::CrashBetweenCommitAndRelay);
+}
+
+#[cfg(feature = "durable")]
+#[test]
+fn live_incompatible_persisted_state_and_missed_wake() {
+    run_live_campaign_case(CampaignCase::IncompatiblePersistedStateAndMissedWake);
 }
 
 #[test]
