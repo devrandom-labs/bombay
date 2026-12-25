@@ -188,10 +188,6 @@ supervisor_pid() {
   supervisor_command "$name" "$command" && printf '%s\n' "$pid"
 }
 
-has_controls() { # run.sh
-  grep -q 'controls\.sh' "$1" 2>/dev/null
-}
-
 # direnv still builds the shell of this supervisor, so bash has not read its run.sh.
 supervisor_waits_for_shell() { # pid
   case "$(process_command "$1")" in
@@ -200,19 +196,25 @@ supervisor_waits_for_shell() { # pid
   return 1
 }
 
-# Whether the running supervisor of <lane> reads the run controls. Its file
+# Whether the running supervisor of <lane> follows every named control. Its file
 # cannot tell: bash keeps the code it has parsed while the file changes. The
-# supervisor therefore records its PID and start time after it loaded them.
-supervisor_reads_controls() { # lane
-  local name=$1 dir=$harness_worktrees/$1 pid recorded started parent runner
+# supervisor therefore records its PID, its start time and the controls that it
+# loaded. A record without the third line names the deadline alone.
+supervisor_reads_controls() { # lane, key...
+  local name=$1 dir=$harness_worktrees/$1 pid recorded started keys key parent runner
+  shift
   pid=$(supervisor_pid "$name") || return 1
   if supervisor_waits_for_shell "$pid"; then
     for runner in "$dir/architecture/run.sh" "$harness_main/architecture/run.sh"; do
-      case "$(process_command "$pid")" in *"bash $runner $name") has_controls "$runner"; return ;; esac
+      case "$(process_command "$pid")" in *"bash $runner $name") controls_read_by "$runner" "$@"; return ;; esac
     done
     return 1
   fi
-  { IFS= read -r recorded && IFS= read -r started; } 2>/dev/null < "$dir/.cache/run.controls-pid" || return 1
+  { IFS= read -r recorded && IFS= read -r started && { IFS= read -r keys || keys=''; }; } \
+    2>/dev/null < "$dir/.cache/run.controls-pid" || return 1
+  for key in "$@"; do
+    case " deadline $keys " in *" $key "*) ;; *) return 1 ;; esac
+  done
   [ -n "$started" ] && [ "$(process_started "$recorded")" = "$started" ] || return 1
   [ "$recorded" != "$pid" ] || return 0
   # caffeinate stays as the parent of the supervisor on macOS.
@@ -220,14 +222,15 @@ supervisor_reads_controls() { # lane
     supervisor_command "$name" "$(process_command "$recorded")"
 }
 
-# A supervisor that cannot read a new window would run past it, so the caller
-# refuses the flag before it writes anything.
-require_controls() { # command name
-  local name lanes
+# A supervisor that does not follow a new control would run past it, so the
+# caller refuses the flag before it writes anything.
+require_controls() { # command name, key...
+  local command=$1 name lanes
+  shift
   IFS=' ' read -r -a lanes <<< "$HARNESS_LANES"
   for name in "${lanes[@]}"; do
-    if supervisor_pid "$name" >/dev/null && ! supervisor_reads_controls "$name"; then
-      printf '%s: %s runs a supervisor without controls; stop it first\n' "$1" "$name" >&2
+    if supervisor_pid "$name" >/dev/null && ! supervisor_reads_controls "$name" "$@"; then
+      printf '%s: %s runs a supervisor without controls (%s); stop it first\n' "$command" "$name" "$*" >&2
       return 1
     fi
   done

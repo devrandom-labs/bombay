@@ -835,7 +835,7 @@ if command -v timeout > /dev/null; then
   window_case "$name" 1 'sleep 9|sleep 9|sleep 9|sleep 9|sleep 9|sleep 9|blocked b' RUN_MIN_SESSION=1
   sessions "$name" 7; order 1 1 1 1 1 1 2
   [ "$(grep -c '#1 STEP cut by the time window$' "$dir/.cache/run.history")" -eq 6 ] || fail "$name: not six cuts"
-  expect "$name" '^run: parked #1: the time window cut six sessions$'
+  expect "$name" '^run: parked #1: the time window or the daily cap cut six sessions$'
   ! grep -qE 'STEP failed|STEP later|set aside|waiting [0-9]' "$dir/out" || fail "$name: a cut was taken for a wait or a failure"
 
   name="a cut is no failure of its card, which can still fail twice"
@@ -1015,6 +1015,184 @@ env HARNESS_STATE="$dir/state" RUN_NOW="bash $work/now.sh" RUN_TURN="$dir/turn.l
 [ "$(cat sleeps)" = 400 ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < sleeps)"
 window_kept 1
 case_number=$((case_number + 1))
+
+# The daily cap (#968): the next case gets its own state folder, a day that
+# starts at second 0 and, for each argument, a row of a session of that day.
+daily() { # cap, second, rows
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+  echo "daily=$1" > "$dir/state/run.controls"
+  echo "$2" > "$dir/clock"
+  if [ "$#" -gt 2 ]; then printf '%s\n' "${@:3}" > "$dir/state/runtime.tsv"; fi
+}
+used() { printf '%s\t%s\t%s\tlabcast/labcast-server\t%s\t99' "$1" "$2" "$3" "${4:-nix}"; }
+ledger() { cut -f 1-3,5 "$dir/state/runtime.tsv" | tr '\t' ' '; }
+capped() { echo "This session has $1 minutes; stop at a clean point."; }
+# Each selection of a card asks for the open change once.
+echo 'echo select >> events; exit 1' > "$work/select.sh"
+
+name="run.sh --daily writes the cap, and each session gets what the cap leaves"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"; echo 36000 > "$dir/clock"
+ONCE='--daily 1h' window_case "$name" 1 'takes 600:blocked a|takes 60:blocked b' RUN_CLOCK=60
+sessions "$name" 2
+expect "$name" '^controls: deadline=none daily=1h; '
+[ "$(ledger)" = $'36000 39600 36600 studio\n36600 39600 36660 studio' ] || fail "$name: wrong ledger: $(ledger)"
+grep -q "$(capped 60)" <(sed -n 1p "$dir/prompts") && grep -q "$(capped 50)" <(sed -n 2p "$dir/prompts") || fail "$name: the lead was not told"
+if command -v timeout > /dev/null; then
+  [ "$(session_caps)" = $'3600\n3000' ] || fail "$name: wrong limits: $(session_caps)"
+fi
+
+for flags in '--daily 0m' '--daily 14m' '--for 2h --daily 5'; do
+  name="run.sh refuses $flags and writes nothing"
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+  ONCE=$flags window_case "$name" 2 'blocked a' RUN_CLOCK=60
+  sessions "$name" 0
+  [ ! -e "$dir/state/run.controls" ] || fail "$name: the controls file was written"
+done
+for flags in --daily '--daily 1h --daily 2h'; do
+  name="run.sh prints its usage for $flags"
+  ONCE=$flags run_case "$name" 2 'blocked a'
+  expect "$name" '^usage: run.sh <lane> '
+done
+
+name="a cap that cannot be read stops the run"
+daily often 36000
+window_case "$name" 2 'blocked a'
+sessions "$name" 0
+expect "$name" 'holds an invalid daily cap: often$'
+
+name="without a cap each session keeps its limit and writes its row"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"; echo 36000 > "$dir/clock"
+window_case "$name" 1 'takes 7:blocked a|takes 8:blocked b' RUN_CLOCK=60
+[ "$(ledger)" = $'36000 43200 36007 studio\n36007 43207 36015 studio' ] || fail "$name: wrong ledger: $(ledger)"
+! grep -q 'This session has' "$dir/prompts" || fail "$name: the lead was told of a limit"
+
+name="a session without a limit is planned for a day and gets no limit"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"; echo 36000 > "$dir/clock"
+window_case "$name" 1 'takes 7:blocked a|blocked b' RUN_CLOCK=60 STEP_LIMIT=0
+[ "$(ledger | sed -n 1p)" = '36000 122400 36007 studio' ] || fail "$name: wrong ledger: $(ledger)"
+! grep -q 'This session has' "$dir/prompts" || fail "$name: the lead was told of a limit"
+
+name="a run that is stopped ends its row at the time that it used"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"; echo 36000 > "$dir/clock"
+before 1 'echo 36100 > clock; . "$OWN_HELPER"; own_signal TERM "$(tail -n 1 pids)"'
+window_case "$name" 143 '-' RUN_CLOCK=60
+[ "$(ledger)" = '36000 43200 36100 studio' ] || fail "$name: wrong ledger: $(ledger)"
+
+if command -v timeout > /dev/null; then
+  name="a session that the cap cuts is no failure of its card, and --once ends with 0"
+  daily 1m 36000 "$(used 1000 1058 1058)"
+  ONCE=--once window_case "$name" 0 'takes 2:sleep 9' RUN_MIN_SESSION=1
+  sessions "$name" 1
+  expect "$name" '^run: STEP cut by the daily cap$'
+  [ "$(session_caps)" = 2 ] || fail "$name: wrong limits: $(session_caps)"
+
+  name="without a cap the launch after a Fable limit has its own row with the whole limit"
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+  ONCE=--once window_case "$name" 0 'blocked a' RUN_CLOCK=60 STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" \
+    FABLE_TAKES=2000 PATH="$work/slow-fable:$work/timeout:$PATH"
+  [ "$(ledger)" = $'0 7200 2000 studio\n2000 9200 2000 studio' ] || fail "$name: wrong ledger: $(ledger)"
+
+  name="under a cap the launch after a Fable limit gets what the first one left"
+  daily 1h 0
+  ONCE=--once window_case "$name" 0 'blocked a' RUN_CLOCK=60 STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" \
+    FABLE_TAKES=2000 PATH="$work/slow-fable:$work/timeout:$PATH"
+  [ "$(session_caps)" = $'3600\n1600' ] || fail "$name: wrong limits: $(session_caps)"
+  [ "$(ledger)" = $'0 3600 2000 studio\n2000 3600 2000 studio' ] || fail "$name: wrong ledger: $(ledger)"
+
+  name="no lead is launched again after a Fable limit when the cap leaves no time"
+  daily 1h 0
+  ONCE=--once window_case "$name" 0 'blocked a' RUN_CLOCK=60 STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" \
+    FABLE_TAKES=3000 PATH="$work/slow-fable:$work/timeout:$PATH"
+  sessions "$name" 0
+  expect "$name" '^run: STEP cut by the daily cap$'
+  [ "$(ledger)" = '0 3600 3000 studio' ] || fail "$name: wrong ledger: $(ledger)"
+fi
+
+name="a lead that its budget refuses leaves no open row"
+daily 2h 36000
+window_case "$name" 0 'blocked a' RUN_CLOCK=60 HARNESS_CLAUDE_DAILY_LIMIT=0 STEP_LEAD='claude -p --model opus' PATH="$work/claude-bin:$PATH"
+sessions "$name" 0
+[ "$(ledger)" = '36000 43200 36000 studio' ] || fail "$name: wrong ledger: $(ledger)"
+
+# The nix lane holds the whole cap and ends its session at the fifth minute.
+name="a run waits for the open sessions of other lanes without a read of GitHub, then selects once more"
+daily 2h 36000 "$(used 36000 43200 -)"
+echo "sed 's/-/36300/' state/runtime.tsv > next && mv next state/runtime.tsv" > "$dir/poll.5"
+ONCE=--once window_case "$name" 0 'blocked a' RUN_CLOCK=60 HARNESS_MAX_ACTIVE_LANES=1 RUN_OPEN="bash $work/select.sh" PATH="$work/sleep:$PATH"
+sessions "$name" 1
+[ "$(cat "$dir/events")" = $'select\nselect\nsession 1' ] || fail "$name: wrong selections: $(tr '\n' ' ' < "$dir/events")"
+[ "$(tr '\n' ' ' < "$dir/sleeps")" = '60 60 60 60 60 ' ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
+[ "$(sort -u "$dir/sleep.status")" = 'waiting for the daily runtime cap: open sessions hold 7200s' ] || fail "$name: wrong status"
+[ "$(ledger)" = $'36000 43200 36300 nix\n36300 43200 36300 studio' ] || fail "$name: wrong ledger: $(ledger)"
+sed -n 1p "$dir/prompts" | grep -q "$(capped 115)" || fail "$name: the lead was not told"
+
+name="a run that waits for open sessions holds no active-lane slot"
+daily 2h 36000 "$(used 36000 43200 -)"
+cat > "$dir/poll.1" << 'ACTION'
+( . "$CONTROLS_SH"
+  exec 8>> state/active-lane.1.control
+  if [[ $OSTYPE == darwin* ]]; then /usr/bin/lockf -s -t 0 8; else flock -n -x 8; fi ) && touch slot-free
+sed 's/-/36060/' state/runtime.tsv > next && mv next state/runtime.tsv
+ACTION
+ONCE=--once window_case "$name" 0 'blocked a' RUN_CLOCK=60 HARNESS_MAX_ACTIVE_LANES=1 CONTROLS_SH="${supervisor%/run.sh}/controls.sh" PATH="$work/sleep:$PATH"
+sessions "$name" 1
+[ -e "$dir/slot-free" ] || fail "$name: the slot was held"
+
+name="a cap that is spent pauses the run until the next day, with one selection for each retry wait"
+daily 1h 84000 "$(used 1000 4600 4600)"
+window_case "$name" 1 'blocked a|blocked b' RUN_CLOCK=60 RUN_RETRY_WAIT=1000 RUN_WINDOW_POLL=5000 RUN_OPEN="bash $work/select.sh" PATH="$work/sleep:$PATH"
+sessions "$name" 2
+[ "$(tr '\n' ' ' < "$dir/sleeps")" = '1000 1000 400 ' ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
+[ "$(sed '/session/,$d' "$dir/events" | wc -l | tr -d ' ')" = 4 ] || fail "$name: wrong selections: $(tr '\n' ' ' < "$dir/events")"
+paused='paused: daily runtime cap reached (3600/3600s); resumes at 1970-01-02 00:00'
+[ "$(cut -f 2 "$dir/.cache/run.history" | grep -cxF "$paused")" -eq 1 ] || fail "$name: the pause was not noted once"
+[ "$(sort -u "$dir/sleep.status")" = "$paused" ] || fail "$name: wrong status: $(sort -u "$dir/sleep.status")"
+[ "$(grep -cF "studio: $paused" "$dir/notified")" -eq 1 ] || fail "$name: Joel was not told once"
+
+for change in daily=0 daily=2h; do
+  name="a pause ends when a flag writes $change"
+  daily 1h 36000 "$(used 1000 4600 4600)"
+  echo "echo $change > state/run.controls" > "$dir/poll.2"
+  window_case "$name" 1 'blocked a|blocked b' RUN_CLOCK=60 RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
+  sessions "$name" 2
+  [ "$(tr '\n' ' ' < "$dir/sleeps")" = '600 600 ' ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
+done
+
+name="with --once a cap that is spent ends the run with 0"
+daily 1h 36000 "$(used 1000 4600 4600)"
+ONCE=--once window_case "$name" 0 'blocked a' RUN_CLOCK=60 PATH="$work/sleep:$PATH"
+sessions "$name" 0
+expect "$name" '^run: paused: daily runtime cap reached '
+[ ! -e "$dir/sleeps" ] || fail "$name: the run slept"
+
+name="a pause ends at the deadline of the window"
+daily 1h 36000 "$(used 1000 4600 4600)"
+echo deadline=38000 >> "$dir/state/run.controls"
+window_case "$name" 0 'blocked a' RUN_CLOCK=60 RUN_RETRY_WAIT=1500 PATH="$work/sleep:$PATH"
+sessions "$name" 0
+window_ended
+[ "$(cat "$dir/clock")" -eq 37100 ] || fail "$name: the run ended at second $(cat "$dir/clock")"
+
+name="a pause watches the pull request of a card that is set aside"
+daily 1h 36000
+cat > "$work/merged-gh.sh" << 'SH'
+case "$1 $2" in
+  'pr view') echo "$(cat clock)" >> pr.views; echo '{"state":"MERGED","statusCheckRollup":[]}' ;;
+  *) exec bash "${RUN_TEST_LAND_GH:?}" "$@" ;;
+esac
+SH
+echo 'echo daily=0 > state/run.controls' > "$dir/poll.3"
+window_case "$name" 1 'takes 3000:later 10 PR #7 checks pending|blocked a|blocked b' RUN_CLOCK=60 RUN_RETRY_WAIT=1000 RUN_OPEN=false \
+  RUN_GH="bash $work/merged-gh.sh" RUN_TEST_LAND_GH="$work/land.sh" PATH="$work/sleep:$PATH"
+[ "$(cat "$dir/pr.views")" = 39600 ] || fail "$name: the pull request was read at $(tr '\n' ' ' < "$dir/pr.views")"
+[ "$(tr '\n' ' ' < "$dir/sleeps")" = '600 600 400 ' ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
+
+name="a due design review does not hold back the cards of a run whose cap is spent"
+daily 1h 36000 "$(used 1000 4600 4600)"
+echo 'echo daily=0 > state/run.controls' > "$dir/poll.1"
+window_case "$name" 1 'reviewed x|blocked a|blocked b' RUN_CLOCK=60 RUN_RETRY_WAIT=600 RUN_REVIEW=1 RUN_WEEK=2026-46 PATH="$work/sleep:$PATH"
+sessions "$name" 3
+[ "$(wc -l < "$dir/sleeps" | tr -d ' ')" -eq 1 ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
 
 name="a failure that the lead states is not taken for a lead that cannot start"
 run_case "$name" 1 'failed real|failed real|blocked b' RUN_QUICK=999
@@ -3538,6 +3716,20 @@ STUB
   sessions "$name" 2
   no_restart
   no_supervisor_line
+
+  name="a pause runs a requested gate before a design review that is due"
+  supervisor_repo
+  mkdir architecture/owner
+  cp "${supervisor%/run.sh}/budget.sh" "${supervisor%/run.sh}/project.env" architecture/
+  cp "${supervisor%/run.sh}/owner/where.sh" architecture/owner/
+  daily 1h 36000
+  echo 'echo daily=0 > state/run.controls' > "$dir/poll.2"
+  REVIEWED='2026-46 0 pause' window_case "$name" 1 'takes 3600:gate|reviewed x|blocked a|blocked b' RUN_CLOCK=60 RUN_RETRY_WAIT=600 \
+    GATE_SECONDS=50 RUN_REVIEW=1 RUN_WEEK=2026-46 PATH="$work/sleep:$PATH"
+  sessions "$name" 4
+  sed -n 2p "$dir/prompts" | grep -q '^Run the weekly design review' || fail "$name: the review did not follow the pause"
+  [ "$(sed -n 1,3p "$dir/events")" = $'session 1\ngate 1\nsession 2' ] || fail "$name: wrong order: $(tr '\n' ' ' < "$dir/events")"
+  [ "$(tr '\n' ' ' < "$dir/sleeps")" = '600 600 ' ] || fail "$name: wrong sleeps: $(tr '\n' ' ' < "$dir/sleeps")"
 
   name="a run that restarted with main does not clear a window that is over"
   window 1000; echo 1000 > "$dir/clock"

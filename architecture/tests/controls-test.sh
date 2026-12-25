@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Self-test of the time window: durations, clock times and the controls file.
+# Self-test of the run controls: durations, clock times, the daily cap and the file.
 set -euo pipefail
 architecture=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-unset RUN_NOW RUN_CLOCK RUN_MIN_SESSION STEP_LIMIT HARNESS_STATE harness_state
+unset HARNESS_DAILY_RUNTIME RUN_NOW RUN_CLOCK RUN_MIN_SESSION STEP_LIMIT HARNESS_STATE harness_state
 export TZ=UTC LC_ALL=C
 harness_state="$work/state folder"
 # shellcheck source=architecture/controls.sh
@@ -61,16 +61,20 @@ controls_read
 expect '' "$controls_deadline" 'no file'
 controls_clear_expired 0
 [ ! -e "$harness_state" ] || fail 'a read wrote the state folder'
-controls_save "$((noon + 7200))"
+controls_save "deadline=$((noon + 7200))"
 controls_read
 expect "$((noon + 7200))" "$controls_deadline" 'saved deadline'
-expect 'controls: deadline=2026-11-20 14:59; running lanes and the owner loop take it at their next pass' \
-  "$(controls_report "$controls_deadline")" report
-expect 'controls: deadline=none; running lanes and the owner loop take it at their next pass' "$(controls_report '')" 'empty report'
-controls_state='' refused 'set HARNESS_STATE to keep a time window' controls_save "$noon"
+report() { printf 'controls: deadline=%s daily=%s; running lanes and the owner loop take them at their next pass' "$@"; }
+expect "$(report '2026-11-20 14:59' none)" "$(controls_report)" 'report of a deadline'
+controls_save deadline= daily=90m
+expect "$(report none 90m)" "$(controls_report)" 'report of a cap'
+controls_save daily=0
+expect "$(report none none)" "$(controls_report)" 'empty report'
+rm "$controls_file"
+controls_state='' refused 'set HARNESS_STATE to keep run controls' controls_save "deadline=$noon"
 
 # The threshold is inclusive, and a clear leaves a longer window alone.
-controls_save "$((noon + 900))"
+controls_save "deadline=$((noon + 900))"
 controls_clear_expired 899
 expect "$((noon + 900))" "$controls_deadline" 'a window above the threshold'
 controls_clear_expired 900
@@ -79,7 +83,7 @@ expect '' "$controls_deadline" 'a window at the threshold'
 # Lines of other keys stay, also when several writers overlap.
 printf 'provider=agy\ndeadline=%s\ndaily=2h\n' "$noon" > "$controls_file"
 writers=()
-for offset in 1 2 3 4 5 6 7 8; do controls_save "$((noon + offset))" & writers+=("$!"); done
+for offset in 1 2 3 4 5 6 7 8; do controls_save "deadline=$((noon + offset))" & writers+=("$!"); done
 for writer in "${writers[@]}"; do wait "$writer" || fail 'a concurrent save failed'; done
 expect $'provider=agy\ndaily=2h' "$(sed '$d' "$controls_file")" 'other keys'
 controls_read
@@ -97,18 +101,18 @@ expect $'controls.control\nrun.controls' "$(ls "$harness_state")" 'leftover file
 ) 6>> "$harness_state/controls.control" &
 holder=$!
 until [ -e "$work/read" ]; do sleep 0.01; done
-controls_save "$((noon + 60))"
+controls_save "deadline=$((noon + 60))"
 wait "$holder"
 expect $'provider=agy\ndaily=4h\ndeadline='"$((noon + 60))" "$(cat "$controls_file")" 'a save during another write'
 
 # A clear that waits for the lock must keep the window that the holder sets.
-controls_save "$noon"
+controls_save "deadline=$noon"
 mkfifo "$work/release"
 (
   control_lock 6
   : > "$work/locked"
   read -r _ < "$work/release"
-  controls_replace "$((noon + 7200))"
+  controls_replace "deadline=$((noon + 7200))"
 ) 6>> "$harness_state/controls.control" &
 holder=$!
 until [ -e "$work/locked" ]; do sleep 0.01; done
@@ -133,10 +137,67 @@ expect "$((noon + 7200))" "$controls_deadline" 'a window set while a clear waite
 printf 'other=%0100000d\ndeadline=%s\n' 0 "$noon" > "$controls_file"
 expect "$noon" "$(trap '' XFSZ; ulimit -f 0; controls_read; printf %s "$controls_deadline")" 'a read on a full disk'
 
-# A window that cannot be read is an error, not an open end.
+# The daily cap. A plan checks every flag of a command before the command writes.
+rm "$controls_file"
+expect "$((noon - 12 * 3600 - 59 * 60))" "$(controls_midnight "$noon")" 'the start of the day'
+expect "$((noon - 13 * 3600 - 59 * 60))" "$(TZ=LOCAL-1 controls_midnight "$noon")" 'the start of the local day'
+controls_plan --for 2h 1h30m
+expect "deadline=$((noon + 7200)) daily=1h30m" "${controls_changes[*]}" 'a plan of both flags'
+controls_plan '' '' 0
+expect 'daily=0' "${controls_changes[*]}" 'a plan that ends the cap'
+controls_plan '' '' ''
+expect 0 "${#controls_changes[@]}" 'a plan of no flag'
+controls_plan '' '' 15m
+expect 'daily=15m' "${controls_changes[*]}" 'a cap of exactly one session'
+refused 'a daily cap of 14m leaves no time for a session' controls_plan --for 2h 14m
+refused '2 is not a duration from 1m to 999h, such as 90m or 1h30m' controls_plan --for 2h 2
+[ ! -e "$controls_file" ] || fail 'a plan wrote the controls file'
+controls_read
+expect '0,' "$controls_daily_s,$controls_daily" 'no file, no cap'
+for pair in 90m=5400 999h=3596400 0=0 =0; do
+  controls_save "deadline=$noon" "daily=${pair%=*}"
+  controls_read
+  expect "$noon,${pair#*=}" "$controls_deadline,$controls_daily_s" "the cap ${pair%=*}"
+done
+expect $'deadline='"$noon"$'\ndaily=' "$(cat "$controls_file")" 'one line for each control'
+
+# The default of the host fills an empty cap once; 0 is a cap that a person set.
+HARNESS_DAILY_RUNTIME=3h controls_seed_daily
+expect $'deadline='"$noon"$'\ndaily=3h' "$(cat "$controls_file")" 'the default of the host'
+for kept in 3h 0 45m; do
+  controls_save "daily=$kept"
+  HARNESS_DAILY_RUNTIME=5h controls_seed_daily
+  expect "daily=$kept" "$(grep '^daily=' "$controls_file")" "the default after the cap $kept"
+done
+rm "$controls_file"
+HARNESS_DAILY_RUNTIME='' controls_seed_daily
+[ ! -e "$controls_file" ] || fail 'an empty default wrote the file'
+HARNESS_DAILY_RUNTIME=5 refused '5 is not a duration from 1m to 999h, such as 90m or 1h30m' controls_seed_daily
+[ ! -e "$controls_file" ] || fail 'an invalid default wrote the file'
+
+# A supervisor follows the controls that its own controls.sh names.
+mkdir "$work/old" "$work/first"
+echo '# no controls' > "$work/old/run.sh"
+echo '. controls.sh' > "$work/first/run.sh"
+echo '# the first one names none' > "$work/first/controls.sh"
+follows() { local want=$1 code=0; shift; controls_read_by "$@" || code=$?; expect "$want" "$code" "$*"; }
+follows 1 "$work/old/run.sh"
+follows 1 "$work/none/run.sh"
+follows 0 "$work/first/run.sh"
+follows 0 "$work/first/run.sh" deadline
+follows 1 "$work/first/run.sh" daily
+follows 1 "$work/first/run.sh" deadline daily
+follows 0 "$architecture/run.sh" deadline daily
+follows 1 "$architecture/run.sh" deadline daily unknown
+
+# A control that cannot be read is an error, not an open end.
 for bad in x 0 -5 12.5 1234567890123; do
   printf 'deadline=%s\n' "$bad" > "$controls_file"
   refused "$controls_file holds an invalid deadline: $bad" controls_read
   refused "$controls_file holds an invalid deadline: $bad" controls_clear_expired 0
 done
-echo 'controls-test: durations, clock times, the file, its lock and invalid windows pass'
+for bad in x 5 0m 1000h ' 2h'; do
+  printf 'daily=%s\n' "$bad" > "$controls_file"
+  refused "$controls_file holds an invalid daily cap: $bad" controls_read
+done
+echo 'controls-test: durations, clock times, the file, its lock, the daily cap and invalid controls pass'

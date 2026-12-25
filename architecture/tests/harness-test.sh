@@ -389,12 +389,12 @@ invoke 2 up --for 15m
 expect 'controls: the window is already over: --for 15m leaves no time for a session' "$actual"
 # studio runs, and nothing shows that its process reads the controls.
 invoke 1 up --for 2h
-expect 'harness: studio runs a supervisor without controls; stop it first' "${actual##*$'\n'}"
+expect 'harness: studio runs a supervisor without controls (deadline); stop it first' "${actual##*$'\n'}"
 [ ! -e "$controls_file" ]
 [ ! -s "$fixture/calls" ]
 printf '%s\nFri Nov 20 10:00:00 2026\n' "$$" > "$HARNESS_WORKTREES/studio/.cache/run.controls-pid"
 invoke 0 up --for 2h
-expect "$ready"$'\ncontrols: deadline=1970-01-12 15:46; running lanes and the owner loop take it at their next pass\n'"$started" "$actual"
+expect "$ready"$'\ncontrols: deadline=1970-01-12 15:46 daily=none; running lanes and the owner loop take them at their next pass\n'"$started" "$actual"
 expect_up
 expect 'deadline=1007200' "$(cat "$controls_file")"
 # A plain up keeps a window that goes on and clears one that is over.
@@ -405,6 +405,31 @@ for case in '1006299 1007200' '1006300 '; do
   expect_up
   expect "deadline=${case#* }" "$(cat "$controls_file")"
 done
+
+# A cap goes into the same file with one write. studio's record names no cap, so
+# its process would run past one.
+: > "$fixture/calls"
+rm "$controls_file"
+invoke 1 up --daily 4h --for 2h
+expect 'harness: studio runs a supervisor without controls (deadline daily); stop it first' "${actual##*$'\n'}"
+[ ! -e "$controls_file" ]
+[ ! -s "$fixture/calls" ]
+printf '%s\nFri Nov 20 10:00:00 2026\ndeadline daily\n' "$$" > "$HARNESS_WORKTREES/studio/.cache/run.controls-pid"
+invoke 2 up --for 2h --daily 5m
+expect 'controls: a daily cap of 5m leaves no time for a session' "$actual"
+invoke 0 up --daily 4h --for 2h
+expect "$ready"$'\ncontrols: deadline=1970-01-12 15:46 daily=4h; running lanes and the owner loop take them at their next pass\n'"$started" "$actual"
+expect_up
+expect $'deadline=1007200\ndaily=4h' "$(cat "$controls_file")"
+# --daily alone keeps the window, and the default of the host yields to the cap.
+: > "$fixture/calls"
+HARNESS_DAILY_RUNTIME=9h invoke 0 up --daily 0
+expect $'deadline=1007200\ndaily=0' "$(cat "$controls_file")"
+printf 'daily=\n' > "$controls_file"
+: > "$fixture/calls"
+HARNESS_DAILY_RUNTIME=9h invoke 0 up
+expect "$ready"$'\n'"$started" "$actual"
+expect 'daily=9h' "$(cat "$controls_file")"
 idle_started=$'lane: 1 leftover Nix build folders; run in a terminal: bash lane.sh sweep\nidle: started'
 WINDOW_ENDED=1 invoke 0 up
 expect "$ready"$'\n'"${started/"$idle_started"/idle: the time window ended at 1970-01-12 15:46}" "$actual"
@@ -469,9 +494,9 @@ printf 'close\n' > "$fixture/hold"
 wait "$holder"
 rm "$fixture/holder.parent"
 invoke 2 "$BASH" "$harness" stop
-usage='usage: harness.sh up [--for <duration> | --until <HH:MM>]|status|doctor|--where'
+usage='usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>]|status|doctor|--where'
 expect "$usage" "$actual"
-for flags in 'up --for' 'up --later 2h' 'up --for 1h --until 10:00' 'status --for 1h'; do
+for flags in 'up --for' 'up --later 2h' 'up --for 1h --until 10:00' 'status --for 1h' 'up --daily' 'up --daily 2h --daily 3h' 'status --daily 2h'; do
   # shellcheck disable=SC2086 # Each word is one argument.
   invoke 2 "$BASH" "$harness" $flags
   expect "$usage" "$actual"

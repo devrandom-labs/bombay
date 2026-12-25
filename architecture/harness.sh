@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Usage: harness.sh up [--for <duration> | --until <HH:MM>]|status|doctor|--where
+# Usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>]|status|doctor|--where
 # Check the machine, then start the lanes, both recorders and the owner loop.
 # Up makes the missing lane worktrees and starts their supervisors. With --for or
 # --until every lane and the owner loop end at that one deadline (controls.sh);
 # --for 0 and --until - clear it. Without them, up clears a deadline that is over.
+# --daily caps the lead sessions of a local day (lane.sh); --daily 0 ends the cap.
 # Use the Nix shell for the recorders' tools.
 # The individual commands own the logs and PID files. Use their stop commands
 # to end an individual run. Status also reports who holds the owner lock.
@@ -185,34 +186,41 @@ up_part() {
 }
 
 usage() {
-  echo 'usage: harness.sh up [--for <duration> | --until <HH:MM>]|status|doctor|--where' >&2
+  echo 'usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>]|status|doctor|--where' >&2
   exit 2
 }
 
-result=0 window_flag='' window_value='' deadline=''
-if [ "${1:-}" = up ] && [ "$#" -gt 1 ]; then
-  case "$#:$2" in 3:--for|3:--until) ;; *) usage ;; esac
-  [ -n "$3" ] || usage
-  window_flag=$2 window_value=$3
+result=0 window_flag='' window_value='' daily_value=''
+if [ "${1:-}" = up ]; then
+  shift
+  while [ "$#" -gt 0 ]; do
+    [ -n "${2:-}" ] || usage
+    case "$1" in
+      --for|--until) [ -z "$window_flag" ] || usage; window_flag=$1 window_value=$2 ;;
+      --daily) [ -z "$daily_value" ] || usage; daily_value=$2 ;;
+      *) usage ;;
+    esac
+    shift 2
+  done
   set -- up
 fi
 case "${1:-}:$#" in
   --where:1) show_paths ;;
   doctor:1) doctor ;;
   up:1)
-    if [ -n "$window_flag" ] && [ "$harness_role" = owner ]; then
-      deadline=$(controls_resolve "$window_flag" "$window_value") || exit
-    fi
+    if [ "$harness_role" = owner ]; then controls_plan "$window_flag" "$window_value" "$daily_value" || exit; fi
     doctor || exit 1
     [ "$harness_role" = owner ] || exit 0
-    if [ -n "$window_flag" ]; then
-      require_controls harness || exit
-      controls_save "$deadline" || exit
-      controls_report "$deadline" || exit
-    else
+    if [ "${#controls_changes[@]}" -gt 0 ]; then
+      require_controls harness "${controls_changes[@]%%=*}" || exit
+      controls_save "${controls_changes[@]}" || exit
+    fi
+    if [ -z "$window_flag" ]; then
       least=$(controls_min_seconds) || exit
       controls_clear_expired "$least" || exit
     fi
+    controls_seed_daily || exit
+    if [ "${#controls_changes[@]}" -gt 0 ]; then controls_report || exit; fi
     mkdir -p -- "$harness_worktrees"
     IFS=' ' read -r -a lanes <<< "$HARNESS_LANES"
     for lane in "${lanes[@]}"; do

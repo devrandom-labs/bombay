@@ -3,7 +3,10 @@
 #        budget.sh cooldown <provider> <seconds> <reason>,
 #        budget.sh detect-quota <provider> <log file>,
 #        budget.sh detect-model-limit <provider> <log file>,
-#        budget.sh clear <provider|claude-fable>
+#        budget.sh clear <provider|claude-fable>,
+#        budget.sh runtime-open <lane> <cap> <most> <least> <run pid>,
+#        budget.sh runtime-close <lane> <start> <run pid>,
+#        budget.sh runtime-check <cap> <least>, budget.sh runtime-status
 # Rolling 24-hour session budget and quota/authentication circuit-breaker for
 # Claude Code (claude) and Google Antigravity (agy). Prevents runaway loops from
 # draining subscription pools. Claude Fable reservations (`reserve claude <role>
@@ -11,6 +14,16 @@
 # the Fable cooldown that a model-scoped Fable limit records; other Claude models
 # never wait on either. The ledger is shared by every checkout on this host;
 # each reservation records the repository (HARNESS_REPO) that made it.
+# The runtime commands keep runtime.tsv beside it: one row for each launch of a
+# lead, `start, planned end, end or -, repository, lane, run pid`. The daily cap
+# (controls.sh) is seconds of these rows in one local day, summed over the lanes
+# of a repository. An open row counts to its planned end, so two lanes never
+# spend the same time; a killed run leaves its row, which then counts in full.
+# Open prints `<granted seconds><tab><start>`. A cap that leaves less than
+# <least> refuses open and check with 75, writes no row and prints
+# `reached<tab><seconds used><tab><next local midnight>`, or
+# `held<tab><seconds of open rows><tab><their first planned end>` while open
+# rows can still give time back.
 set -euo pipefail
 unset CDPATH
 architecture=$(cd -- "$(dirname -- "$0")" && pwd -P)
@@ -33,23 +46,14 @@ if ! . "$architecture/owner/where.sh" 2>/dev/null; then
   fi
   harness_global_state=${HARNESS_GLOBAL_STATE:-$HARNESS_STATE}
 fi
+# shellcheck source=architecture/controls.sh
+. "$architecture/controls.sh"
+budget_time='+%Y-%m-%d %H:%M:%S'
 create_budget_state() ( umask 077; mkdir -p -- "$harness_global_state"; )
 # The repository of the checkout that reserves, recorded with each reservation.
 budget_repo=${HARNESS_REPO:--}
 budget_repo=${budget_repo//[[:space:]]/}
 budget_repo=${budget_repo:--}
-
-now_epoch() {
-  if [ -n "${BUDGET_NOW:-}" ]; then
-    printf '%s\n' "$BUDGET_NOW"
-  else
-    date +%s
-  fi
-}
-
-format_epoch() {
-  date -d "@$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -r "$1" '+%Y-%m-%d %H:%M:%S'
-}
 
 provider_limit() {
   local limit
@@ -171,7 +175,7 @@ write_cooldown_unlocked() {
 
 status_report() {
   local state_dir=$1 now cutoff provider limit used cool until reason by_repo
-  now=$(now_epoch)
+  now=$(controls_now)
   cutoff=$((now - 86400))
   for provider in claude agy; do
     limit=$(provider_limit "$provider") || return $?
@@ -179,7 +183,7 @@ status_report() {
     if cool=$(active_cooldown "$state_dir" "$provider" "$now"); then
       IFS=$'\t' read -r until reason <<< "$cool"
       printf '%s: %s/%s in 24h (cooldown until %s: %s)\n' \
-        "$provider" "$used" "$limit" "$(format_epoch "$until")" "$reason"
+        "$provider" "$used" "$limit" "$(format_epoch "$until" "$budget_time")" "$reason"
     elif [ "$limit" -eq 0 ]; then
       printf '%s: %s/%s in 24h (disabled)\n' "$provider" "$used" "$limit"
     elif [ "$used" -ge "$limit" ]; then
@@ -195,7 +199,7 @@ status_report() {
   if cool=$(active_cooldown "$state_dir" claude-fable "$now"); then
     IFS=$'\t' read -r until reason <<< "$cool"
     printf 'claude-fable: %s/%s in 24h (cooldown until %s: %s)\n' \
-      "$used" "$limit" "$(format_epoch "$until")" "$reason"
+      "$used" "$limit" "$(format_epoch "$until" "$budget_time")" "$reason"
   elif [ "$limit" -eq 0 ]; then
     printf 'claude-fable: %s/%s in 24h (disabled)\n' "$used" "$limit"
   elif [ "$used" -ge "$limit" ]; then
@@ -251,13 +255,13 @@ reserve_slot() {
   fi
   create_budget_state
   acquire_budget_lock
-  now=$(now_epoch)
+  now=$(controls_now)
   cutoff=$((now - 86400))
   prune_ledger "$harness_global_state" "$cutoff"
   if cool=$(active_cooldown "$harness_global_state" "$provider" "$now"); then
     IFS=$'\t' read -r until reason <<< "$cool"
     printf 'budget: %s cooling down until %s: %s\n' \
-      "$provider" "$(format_epoch "$until")" "$reason" >&2
+      "$provider" "$(format_epoch "$until" "$budget_time")" "$reason" >&2
     return 75
   fi
   rm -f -- "$harness_global_state/budget-$provider.cooldown"
@@ -273,7 +277,7 @@ reserve_slot() {
   if [ "$fable" = 1 ]; then
     if cool=$(active_cooldown "$harness_global_state" claude-fable "$now"); then
       IFS=$'\t' read -r until reason <<< "$cool"
-      printf 'budget: claude (fable) cooling down until %s: %s\n' "$(format_epoch "$until")" "$reason" >&2
+      printf 'budget: claude (fable) cooling down until %s: %s\n' "$(format_epoch "$until" "$budget_time")" "$reason" >&2
       return 75
     fi
     rm -f -- "$harness_global_state/budget-claude-fable.cooldown"
@@ -308,7 +312,7 @@ set_cooldown() {
   fi
   create_budget_state
   acquire_budget_lock
-  now=$(now_epoch)
+  now=$(controls_now)
   write_cooldown_unlocked "$harness_global_state" "$provider" "$((now + seconds))" "$reason"
 }
 
@@ -369,7 +373,7 @@ detect_model_limit() {
       echo "budget: HARNESS_FABLE_COOLDOWN_SECONDS must be a positive integer (got $seconds); using 86400" >&2
       seconds=86400
     fi
-    if ! { create_budget_state && acquire_budget_lock && now=$(now_epoch) &&
+    if ! { create_budget_state && acquire_budget_lock && now=$(controls_now) &&
            write_cooldown_unlocked "$harness_global_state" claude-fable "$((now + seconds))" 'Fable model limit reached'; }; then
       echo 'budget: could not record the claude (fable) cooldown' >&2
     fi
@@ -378,8 +382,124 @@ detect_model_limit() {
   printf '%s\n' "$model"
 }
 
+runtime_file=$harness_global_state/runtime.tsv
+runtime_now='' runtime_day='' runtime_closed=0 runtime_open=0 runtime_next=0
+
+# Runs a command alone on the ledger. The kernel drops the lock with its holder.
+runtime_locked() {
+  create_budget_state || return
+  (control_lock 6 && "$@") 6>> "$harness_global_state/runtime.control"
+}
+
+# Replaces the ledger with what a command prints. A reader sees the old or the new one.
+runtime_replace() {
+  local next
+  next=$(mktemp "$harness_global_state/.runtime.XXXXXX") || return 1
+  if "$@" > "$next" && mv -f -- "$next" "$runtime_file"; then return 0; fi
+  rm -f -- "$next"
+  return 1
+}
+
+# Sets the time, the start of its local day and what this repository has used of
+# that day: seconds of ended rows, seconds of open rows and the first planned end
+# of an open row. A row whose planned end has passed has ended.
+runtime_read() {
+  local totals
+  runtime_now=$(controls_now) && runtime_day=$(controls_midnight "$runtime_now") || return 1
+  runtime_closed=0 runtime_open=0 runtime_next=0
+  [ -e "$runtime_file" ] || return 0
+  totals=$(awk -F '\t' -v repo="$budget_repo" -v now="$runtime_now" -v day="$runtime_day" '
+    function today(from, to) {
+      if (from < day) from = day
+      if (to > day + 86400) to = day + 86400
+      return to > from ? to - from : 0
+    }
+    $4 != repo { next }
+    $3 == "-" && $2 + 0 > now {
+      held += today($1 + 0, $2 + 0)
+      if (!first || $2 + 0 < first) first = $2 + 0
+      next
+    }
+    { ended += today($1 + 0, ($3 == "-" ? $2 : $3) + 0) }
+    END { printf "%d %d %d\n", ended, held, first }
+  ' "$runtime_file") || return 1
+  read -r runtime_closed runtime_open runtime_next <<< "$totals"
+}
+
+runtime_check() { # cap, least
+  runtime_read || return 1
+  [ "$1" -gt 0 ] || return 0
+  if [ "$(($1 - runtime_closed))" -lt "$2" ]; then
+    printf 'reached\t%s\t%s\n' "$runtime_closed" "$((runtime_day + 86400))"
+    printf 'budget: daily runtime cap reached for %s (%s/%ss); resumes at %s\n' \
+      "$budget_repo" "$runtime_closed" "$1" "$(format_epoch "$((runtime_day + 86400))" "$budget_time")" >&2
+    return 75
+  fi
+  if [ "$(($1 - runtime_closed - runtime_open))" -lt "$2" ]; then
+    printf 'held\t%s\t%s\n' "$runtime_open" "$runtime_next"
+    printf 'budget: daily runtime held by open sessions (%ss) until %s\n' \
+      "$runtime_open" "$(format_epoch "$runtime_next" "$budget_time")" >&2
+    return 75
+  fi
+}
+
+# Rows that ended before yesterday count for no day that a run can still ask for.
+runtime_with_row() { # lane, granted seconds, run pid
+  if [ -e "$runtime_file" ]; then
+    awk -F '\t' -v cutoff="$((runtime_day - 86400))" '($3 == "-" ? $2 : $3) + 0 >= cutoff' "$runtime_file" || return 1
+  fi
+  printf '%s\t%s\t-\t%s\t%s\t%s\n' "$runtime_now" "$((runtime_now + $2))" "$budget_repo" "$1" "$3"
+}
+
+runtime_open_row() { # lane, cap, most, least, run pid
+  local granted=$3
+  runtime_check "$2" "$4" || return
+  if [ "$2" -gt 0 ] && [ "$(($2 - runtime_closed - runtime_open))" -lt "$granted" ]; then
+    granted=$(($2 - runtime_closed - runtime_open))
+  fi
+  runtime_replace runtime_with_row "$1" "$granted" "$5" || return 1
+  printf '%s\t%s\n' "$granted" "$runtime_now"
+}
+
+# Ends the open row alone: a launch that ended within its first second has the
+# start of the next one.
+runtime_without_open() { # lane, start, run pid, now
+  awk -F '\t' -v OFS='\t' -v repo="$budget_repo" -v lane="$1" -v start="$2" -v pid="$3" -v now="$4" '
+    $1 == start && $3 == "-" && $4 == repo && $5 == lane && $6 == pid {
+      $3 = now + 0 < $2 + 0 ? now : $2
+      if ($3 + 0 < $1 + 0) $3 = $1
+      found = 1
+    }
+    { print }
+    END { exit !found }
+  ' "$runtime_file"
+}
+
+runtime_close_row() { # lane, start, run pid
+  local now
+  now=$(controls_now) || return 1
+  if [ -e "$runtime_file" ] && runtime_replace runtime_without_open "$1" "$2" "$3" "$now"; then return 0; fi
+  echo "budget: no open runtime row of $1 from $2 could be ended" >&2
+  return 1
+}
+
+runtime_status() {
+  local cap=none
+  controls_read && runtime_read || return
+  if [ "$controls_daily_s" -gt 0 ]; then cap=${controls_daily_s}s; fi
+  printf '%s: %s+%s/%s today (%s)\n' "$budget_repo" "$runtime_closed" "$runtime_open" \
+    "$cap" "$(format_epoch "$runtime_now" '+%Y-%m-%d')"
+}
+
+whole_numbers() {
+  local number
+  for number in "$@"; do
+    [[ $number =~ ^(0|[1-9][0-9]{0,11})$ ]] || { echo "budget: $number is not a whole number" >&2; return 1; }
+  done
+}
+
 usage() {
-  echo 'usage: budget.sh status [<state folder>], reserve <provider> <role> [model], cooldown <provider> <seconds> <reason>, detect-quota <provider> <log file>, detect-model-limit <provider> <log file>, or clear <provider|claude-fable>' >&2
+  echo 'usage: budget.sh status [<state folder>], reserve <provider> <role> [model], cooldown <provider> <seconds> <reason>, detect-quota <provider> <log file>, detect-model-limit <provider> <log file>, clear <provider|claude-fable>, runtime-open <lane> <cap> <most> <least> <run pid>, runtime-close <lane> <start> <run pid>, runtime-check <cap> <least>, or runtime-status' >&2
   exit 2
 }
 
@@ -408,6 +528,22 @@ case "${1:-}" in
   detect-model-limit)
     [ "$#" -eq 3 ] || usage
     detect_model_limit "$2" "$3"
+    ;;
+  runtime-open)
+    [ "$#" -eq 6 ] && [[ $2 =~ ^[a-zA-Z0-9_-]+$ ]] && whole_numbers "${@:3}" || usage
+    runtime_locked runtime_open_row "${@:2}"
+    ;;
+  runtime-close)
+    [ "$#" -eq 4 ] && [[ $2 =~ ^[a-zA-Z0-9_-]+$ ]] && whole_numbers "$3" "$4" || usage
+    runtime_locked runtime_close_row "${@:2}"
+    ;;
+  runtime-check)
+    [ "$#" -eq 3 ] && whole_numbers "$2" "$3" || usage
+    runtime_check "$2" "$3"
+    ;;
+  runtime-status)
+    [ "$#" -eq 1 ] || usage
+    runtime_status
     ;;
   *) usage ;;
 esac
