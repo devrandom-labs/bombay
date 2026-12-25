@@ -1382,7 +1382,9 @@ fn check_live_cut_isolation(
             LiveStep::WarmRoute(_)
             | LiveStep::RevokedUnderSaturation(_)
             | LiveStep::GateReleased { .. }
+            | LiveStep::GateStalled
             | LiveStep::HostShutdown(_)
+            | LiveStep::SchemaPush
             | LiveStep::SchemaProbe(_) => {}
             LiveStep::Call(call) => {
                 if !scheduled.insert(call) {
@@ -1437,6 +1439,19 @@ fn directly_follows_call(iso: &OsIsolation, index: usize, call: CallId) -> bool 
         .checked_sub(1)
         .and_then(|prior| iso.schedule.get(prior))
         == Some(&LiveStep::Call(call))
+}
+
+/// Live saturation evidence: a counter that applied no held call was never saturated, so the
+/// run proves nothing about calls that wait on it.
+fn check_live_saturation_held(seed: CampaignSeed, iso: &OsIsolation) -> Result<(), LawViolation> {
+    if iso.schedule.contains(&LiveStep::GateStalled) {
+        return Err(violate(
+            seed,
+            CampaignLaw::CaseRefusalsTyped,
+            "the saturated host counter applied no held call before its gate was released",
+        ));
+    }
+    Ok(())
 }
 
 /// Live C-03 evidence: every call issued under a revoked grant settled `Denied` while the
@@ -1588,7 +1603,7 @@ fn check_live_schema_probes(
     Ok(())
 }
 
-/// On separate OS binaries the caller warms its route after `HealAll`; none may stay cold
+/// On separate OS binaries the caller warms its route after `HealAll`; no warm-up may stay cold
 /// and at least one `WarmRoute(Warm)` must fall between the last `HealAll` and `recovery_probe`.
 fn check_live_route_rewarmed(
     seed: CampaignSeed,
@@ -1596,22 +1611,29 @@ fn check_live_route_rewarmed(
     iso: &OsIsolation,
 ) -> Result<(), LawViolation> {
     let law = CampaignLaw::RecoversAfterHeal;
-    if let Some(outcome) = iso.schedule.iter().find_map(|step| {
-        if let LiveStep::WarmRoute(RouteWarmth::Cold(outcome)) = step {
-            Some(*outcome)
-        } else {
-            None
-        }
-    }) {
-        return Err(violate(
-            seed,
-            law,
-            format!("caller route stayed cold after HealAll: warm-up read settled {outcome:?}"),
-        ));
-    }
     let heal_idx = iso.schedule.iter().rposition(
         |step| matches!(step, LiveStep::Fault(placed) if placed.fault == Fault::HealAll),
     );
+    let cold = iso
+        .schedule
+        .iter()
+        .enumerate()
+        .find_map(|(index, step)| match *step {
+            LiveStep::WarmRoute(RouteWarmth::Cold(outcome)) => Some((index, outcome)),
+            _ => None,
+        });
+    if let Some((index, outcome)) = cold {
+        let phase = if heal_idx.is_some_and(|heal| index > heal) {
+            "after"
+        } else {
+            "before"
+        };
+        return Err(violate(
+            seed,
+            law,
+            format!("caller route stayed cold {phase} HealAll: warm-up read settled {outcome:?}"),
+        ));
+    }
     let probe_idx = iso
         .schedule
         .iter()
@@ -2502,6 +2524,7 @@ pub(super) fn judge(
             CampaignLaw::CaseRefusalsTyped => {
                 check_case_refusals_typed(&expectation, &attempt_map, transcript)?;
                 if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
+                    check_live_saturation_held(transcript.seed, iso)?;
                     check_live_revoked_under_saturation(transcript.seed, &attempt_map, iso)?;
                     check_live_shutdown_evidence(transcript.seed, iso)?;
                     check_live_schema_probes(transcript.seed, &attempt_map, iso)?;
@@ -3544,6 +3567,19 @@ mod tests {
             "caller route stayed cold after HealAll: warm-up read settled Uncertain"
         );
 
+        let mut cold_early = valid_c10_live_transcript(&plan);
+        live_iso_mut(&mut cold_early).schedule.insert(
+            0,
+            LiveStep::WarmRoute(RouteWarmth::Cold(CallerOutcome::Uncertain)),
+        );
+        let cold_early_err = judge(&plan, EXPECTED_LIVE, &cold_early)
+            .expect_err("must reject a route that stayed cold before HealAll");
+        assert_eq!(cold_early_err.law, CampaignLaw::RecoversAfterHeal);
+        assert_eq!(
+            cold_early_err.detail,
+            "caller route stayed cold before HealAll: warm-up read settled Uncertain"
+        );
+
         let expected_missing =
             "live schedule records no WarmRoute(Warm) between HealAll and recovery_probe";
         let mut unwarmed = valid_c10_live_transcript(&plan);
@@ -3986,6 +4022,16 @@ mod tests {
             &[
                 defect(
                     |tx| {
+                        replace_step(
+                            tx,
+                            LiveStep::GateReleased { held_applies: 1 },
+                            LiveStep::GateStalled,
+                        );
+                    },
+                    "the saturated host counter applied no held call before its gate was released",
+                ),
+                defect(
+                    |tx| {
                         let revoked = LiveStep::RevokedUnderSaturation(CallId(3));
                         let index = step_position(tx, revoked);
                         live_iso_mut(tx).schedule.remove(index);
@@ -4117,6 +4163,10 @@ mod tests {
             &plan,
             &baseline,
             &[
+                defect(
+                    |tx| live_iso_mut(tx).schedule.insert(0, LiveStep::GateStalled),
+                    "the saturated host counter applied no held call before its gate was released",
+                ),
                 defect(
                     |tx| {
                         let index = step_position(tx, CLEAN_SHUTDOWN);

@@ -3,6 +3,7 @@
 //! `RegisteredActor`/`RemoteActor` + `.expose()` + `app.remote::<A>(peer)` APIs over
 //! real mutual-TLS Zenoh TCP sockets.
 
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ use bombay::behavior::{
 };
 use bombay::ports::identity::{
     AuthorizationDenial, DeploymentId, EvidenceClaims, IdentityAssurance, NodeAid,
-    OperationPermission, PrincipalAid, ProtectionInput, RequestBinding, TenantId,
+    OperationPermission, PrincipalAid, ProtectionInput, RequestBinding, RouteCacheConfig, TenantId,
     VerificationContext, VerificationFailure, VerificationInput,
 };
 use bombay::prelude::*;
@@ -256,6 +257,7 @@ pub(super) struct ParityCallerIdentity {
     authentic: SimulatedMeshIdentity,
     forged: SimulatedMeshIdentity,
     mode: Arc<AtomicU8>,
+    route_cache: RouteCacheConfig,
 }
 
 impl ParityCallerIdentity {
@@ -271,7 +273,13 @@ impl ParityCallerIdentity {
             ),
             forged: SimulatedMeshIdentity::new(node, deployment, forged_network, FORGED_SECRET),
             mode,
+            route_cache: RouteCacheConfig::standard(),
         }
+    }
+
+    pub(super) const fn with_max_route_ttl(mut self, max_ttl_millis: NonZeroU64) -> Self {
+        self.route_cache.max_ttl_millis = max_ttl_millis;
+        self
     }
 
     fn active_signer(&self) -> &SimulatedMeshIdentity {
@@ -327,6 +335,10 @@ impl MeshIdentity for ParityCallerIdentity {
             return Err(VerificationFailure::Stale(None));
         }
         self.authentic.verify(input).await
+    }
+
+    fn route_cache_config(&self) -> RouteCacheConfig {
+        self.route_cache
     }
 }
 

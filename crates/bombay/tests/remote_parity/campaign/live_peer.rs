@@ -16,7 +16,7 @@ use behavior_actors::StopOnShutdown;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 use zenoh_config::Config;
 
 use crate::actors::ActorExt as _;
@@ -75,10 +75,13 @@ const FORGED_CALL_TIMEOUT: Duration = Duration::from_millis(600);
 const RECOVERY_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bounded by the orchestrator's 30 s per-line wait so a stuck child reports its own cause.
 const CHILD_PHASE_BOUND: Duration = Duration::from_secs(25);
-/// One discovery push reaches a subscribed caller well within this window. The bounded pushes of
-/// a schema roll together stay far below the 30 s discovery TTL, whose expiry would otherwise
-/// hide a push that never arrives.
+/// One discovery push reaches a subscribed caller well within this window.
 const PUSH_CONVERGENCE_BOUND: Duration = Duration::from_secs(3);
+/// Longer than any campaign run, because a cached route that expires is pulled again and would
+/// hide a push that never arrives. The host advertises it and the caller, which clamps every
+/// advertised TTL to its own maximum, accepts it.
+const CAMPAIGN_ROUTE_TTL_MILLIS: NonZeroU64 =
+    const { NonZeroU64::new(3_600_000).expect("positive campaign route ttl") };
 const POLL: Duration = Duration::from_millis(25);
 const ROUTER_BIND_ATTEMPTS: u8 = 40;
 
@@ -185,6 +188,8 @@ pub(super) enum CampaignLine {
     GateReleased {
         held_applies: u64,
     },
+    /// The gate opened, but no held call had applied within the phase bound.
+    GateStalled,
     ShutdownComplete(HostShutdown),
     Synced,
 }
@@ -235,22 +240,10 @@ impl CallerGrant {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
 enum GateMode {
-    Open = 0,
-    HoldStayRunning = 1,
-    HoldStopAfterFirst = 2,
-}
-
-impl GateMode {
-    fn from_u8(raw: u8) -> Self {
-        match raw {
-            0 => Self::Open,
-            1 => Self::HoldStayRunning,
-            2 => Self::HoldStopAfterFirst,
-            other => panic!("invalid GateMode tag {other}"),
-        }
-    }
+    Open,
+    HoldStayRunning,
+    HoldStopAfterFirst,
 }
 
 /// Gate token blocking the counter actor while the gate channel is prefilled.
@@ -387,11 +380,17 @@ impl RegisteredActor for HostedCampaignCounter {
     }
 }
 
+/// One lock covers the gate mode and the send that carries it, so once the gate opens no held
+/// increment can still enter the mailbox.
+struct GatedIngress {
+    gate_mode: GateMode,
+    actor: ExternalActor<CampaignGateProtocol>,
+}
+
 /// Process-local host dispatch state initialized once in [`run_host`].
 struct HostDispatchContext {
     observed: Arc<Mutex<Vec<CampaignLine>>>,
-    gate_mode: Arc<AtomicU8>,
-    ingress: Mutex<ExternalActor<CampaignGateProtocol>>,
+    ingress: Mutex<GatedIngress>,
     next_local_id: core::sync::atomic::AtomicU64,
     replies: Mutex<BTreeMap<u64, oneshot::Sender<CounterReply>>>,
     applied_rx: watch::Receiver<u64>,
@@ -449,8 +448,9 @@ impl HostDispatchContext {
         guard.push(CampaignLine::Refused(HostObservedRefusal { call, kind }));
     }
 
-    fn current_gate_mode(&self) -> GateMode {
-        GateMode::from_u8(self.gate_mode.load(Ordering::Acquire))
+    fn set_gate_mode(&self, mode: GateMode) {
+        let mut ingress = self.ingress.lock().unwrap_or_else(PoisonError::into_inner);
+        ingress.gate_mode = mode;
     }
 
     async fn wait_applied(&self, count: u64) {
@@ -478,20 +478,19 @@ async fn dispatch_hosted_increment(
     let local_id = ctx.allocate_local_call_id();
     let reply_rx = ctx.register_reply(local_id);
     let (unread_tx, unread_rx) = oneshot::channel();
-    let hold = ctx.current_gate_mode();
     let recipient = ActorRef::local(actor)
         .recipient()
         .expect("hosted campaign counter is a single actor");
-    let message = CounterMessage::Increment {
-        call: call_id,
-        local_id,
-        by,
-        hold,
-        unread: Some(unread_tx),
-    };
     let send_result = {
         let ingress = ctx.ingress.lock().unwrap_or_else(PoisonError::into_inner);
-        ingress.try_send(&recipient, message)
+        let message = CounterMessage::Increment {
+            call: call_id,
+            local_id,
+            by,
+            hold: ingress.gate_mode,
+            unread: Some(unread_tx),
+        };
+        ingress.actor.try_send(&recipient, message)
     };
     match send_result {
         Ok(()) => {}
@@ -577,11 +576,11 @@ impl CampaignCounter {
 /// `HostRefusal::VerificationInconclusive` (on `Stale`/`Unavailable`) from
 /// `MeshIdentity::verify` with zero edits to `src/remote/exposure.rs`.
 ///
-/// Three methods add campaign state to `inner`'s answer: `authorize_inbound` enforces the dynamic
-/// `CallerGrant`, `advertisable_protocols` advertises the dynamic `schema_version`, and
-/// `discovery_epoch` fences a volatile `inner` with this process generation, so a restarted host
-/// supersedes its cached advertisement. Hosting admission stays `inner`'s own, and every other
-/// method, defaults included, forwards explicitly.
+/// Four methods replace or extend `inner`'s answer: `authorize_inbound` enforces the dynamic
+/// `CallerGrant`, `advertisable_protocols` advertises the dynamic `schema_version`,
+/// `discovery_ttl_millis` outlasts the run, and `discovery_epoch` fences a volatile `inner` with
+/// this process generation, so a restarted host supersedes its cached advertisement. Hosting
+/// admission stays `inner`'s own, and every other method, defaults included, forwards explicitly.
 struct RecordingHostIdentity<Inner: MeshIdentity> {
     inner: Inner,
     observed: Arc<Mutex<Vec<CampaignLine>>>,
@@ -704,7 +703,7 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
     }
 
     fn discovery_ttl_millis(&self) -> NonZeroU64 {
-        self.inner.discovery_ttl_millis()
+        CAMPAIGN_ROUTE_TTL_MILLIS
     }
 
     fn authority_time(&self) -> AuthorityTime {
@@ -1172,7 +1171,8 @@ impl CallerRefs {
 async fn run_caller(addr: &str, certs: &Path) {
     let mode = Arc::new(AtomicU8::new(ProofMode::Authentic as u8));
     let network = Network::client(endpoints_for(certs, "caller", addr), roots_for(certs));
-    let identity = ParityCallerIdentity::new(parse_aid(CALLER_AID), network, Arc::clone(&mode));
+    let identity = ParityCallerIdentity::new(parse_aid(CALLER_AID), network, Arc::clone(&mode))
+        .with_max_route_ttl(CAMPAIGN_ROUTE_TTL_MILLIS);
     let app = App::new()
         .test_identity(identity)
         .start()
@@ -1228,7 +1228,6 @@ type CampaignHostApp = RunningApp<
 struct HostState {
     observed: Arc<Mutex<Vec<CampaignLine>>>,
     caller_grant: Arc<AtomicU8>,
-    gate_mode: Arc<AtomicU8>,
     schema_version: Arc<core::sync::atomic::AtomicU64>,
     gate_ext: ExternalActor<CampaignGateProtocol>,
     gate_recipient: EstablishedRecipient<CampaignGateProtocol>,
@@ -1240,16 +1239,14 @@ struct HostState {
 
 async fn release_host_gate(state: &mut HostState, app: &CampaignHostApp) {
     // The first held increment applies before it blocks on the gate; every later apply is one the
-    // gate held back.
+    // gate held back. A hold that never applies is reported, so that `judge` rejects the run.
     let first_held = state
         .applied_before_hold
         .checked_add(1)
         .expect("the apply count stays below u64::MAX");
-    state.ctx.wait_applied(first_held).await;
+    let held = timeout(CHILD_PHASE_BOUND, state.ctx.wait_applied(first_held)).await;
     let applied_while_held = *state.ctx.applied_rx.borrow();
-    state
-        .gate_mode
-        .store(GateMode::Open as u8, Ordering::Release);
+    state.ctx.set_gate_mode(GateMode::Open);
     let counter = app.actor::<HostedCampaignCounter, _>();
     let local_id = state.ctx.allocate_local_call_id();
     let rx = state.ctx.register_reply(local_id);
@@ -1275,11 +1272,14 @@ async fn release_host_gate(state: &mut HostState, app: &CampaignHostApp) {
         }
     };
     state.ctx.wait_applied(barrier_reply.applied_count).await;
-    emit(&CampaignLine::GateReleased {
-        held_applies: barrier_reply
-            .applied_count
-            .checked_sub(applied_while_held)
-            .expect("the apply count never goes back"),
+    emit(&match held {
+        Ok(()) => CampaignLine::GateReleased {
+            held_applies: barrier_reply
+                .applied_count
+                .checked_sub(applied_while_held)
+                .expect("the apply count never goes back"),
+        },
+        Err(_elapsed) => CampaignLine::GateStalled,
     });
 }
 
@@ -1362,7 +1362,6 @@ fn spawn_replies_router(
 async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState, CampaignHostApp) {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let caller_grant = Arc::new(AtomicU8::new(CallerGrant::Authorized as u8));
-    let gate_mode = Arc::new(AtomicU8::new(GateMode::Open as u8));
     let schema_version = Arc::new(core::sync::atomic::AtomicU64::new(
         launch.initial_schema_version.get(),
     ));
@@ -1400,8 +1399,10 @@ async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState,
 
     let ctx = Arc::new(HostDispatchContext {
         observed: Arc::clone(&observed),
-        gate_mode: Arc::clone(&gate_mode),
-        ingress: Mutex::new(ingress_ext),
+        ingress: Mutex::new(GatedIngress {
+            gate_mode: GateMode::Open,
+            actor: ingress_ext,
+        }),
         next_local_id: core::sync::atomic::AtomicU64::new(1),
         replies: Mutex::new(BTreeMap::new()),
         applied_rx,
@@ -1429,7 +1430,6 @@ async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState,
     let state = HostState {
         observed,
         caller_grant,
-        gate_mode,
         schema_version,
         gate_ext,
         gate_recipient,
@@ -1470,7 +1470,7 @@ async fn run_host(addr: &str, certs: &Path, launch: HostLaunch) {
                     .is_ok()
                 {}
                 state.applied_before_hold = *state.ctx.applied_rx.borrow();
-                state.gate_mode.store(next_mode as u8, Ordering::Release);
+                state.ctx.set_gate_mode(next_mode);
                 emit(&CampaignLine::Synced);
             }
             LiveHostCommand::ReleaseGate => release_host_gate(&mut state, &app).await,
