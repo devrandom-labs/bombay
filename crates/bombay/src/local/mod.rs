@@ -4,15 +4,6 @@ pub(crate) mod environment;
 pub(crate) mod execution;
 pub(crate) mod identity;
 pub(crate) mod ingress;
-#[cfg(unix)]
-pub(crate) mod ipc;
-#[cfg(unix)]
-pub(crate) mod ipc_service;
-#[cfg_attr(
-    not(unix),
-    allow(dead_code, reason = "only Unix sockets bind local IPC")
-)]
-pub(crate) mod ipc_types;
 pub(crate) mod mailbox;
 pub(crate) mod observation;
 pub(crate) mod outbox_relay;

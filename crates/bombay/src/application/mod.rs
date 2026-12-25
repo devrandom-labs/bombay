@@ -11,8 +11,6 @@ mod endpoint;
 #[cfg(feature = "axum")]
 mod http;
 mod identity;
-#[cfg(unix)]
-mod ipc;
 mod keyed_pool;
 mod lifecycle;
 mod pool;
@@ -51,8 +49,6 @@ pub use dynamic_supervisor::{
 pub use endpoint::EndpointRef;
 #[cfg(feature = "axum")]
 pub use http::{LocalHttp, NoExposedActors, ServeError};
-#[cfg(unix)]
-pub use ipc::FramedIpcServeError;
 pub use keyed_pool::{
     HasKeyedPool, KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
 };

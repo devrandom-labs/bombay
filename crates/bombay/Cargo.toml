@@ -71,7 +71,6 @@ bombay-durable-drivers = { path = "../../tests/durable-drivers" }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tokio = { workspace = true, features = ["process", "signal"] }
