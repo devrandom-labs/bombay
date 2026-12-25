@@ -2,12 +2,15 @@
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::ports::transport::Endpoint;
 use crate::sim::{PacketId, ScenarioEvent};
 
 use super::super::sim_runner::CALL_DEADLINE;
-use super::durable_ledger::Credit;
+use super::durable_ledger::{CodecRelease, Credit};
 use super::durable_sim::{
     DrainedOutbox, DurableSimConfig, DurableSimHost, DurableSimInput, DurableSimObservation,
     DurableSimRole, RecipientDedup,
@@ -87,7 +90,10 @@ impl DurableSimCluster {
             seed,
             topology: SimTopology::boot(
                 DurableSimConfig::new(DurableSimRole::Origin),
-                DurableSimConfig::new(DurableSimRole::Recipient(dedup)),
+                DurableSimConfig::new(DurableSimRole::Recipient {
+                    dedup,
+                    codec: Arc::new(Mutex::new(CodecRelease::Corrected)),
+                }),
             ),
             barrier: 0,
             next_call: 1,
@@ -181,6 +187,12 @@ impl DurableSimCluster {
             DurableSimObservation::ReceiptLost => count(&mut self.evidence.receipt_losses),
             DurableSimObservation::ReplayRejected => count(&mut self.evidence.replay_rejections),
             DurableSimObservation::OutboxDrained(drained) => self.evidence.drains.push(*drained),
+            DurableSimObservation::Quarantined { .. }
+            | DurableSimObservation::Answered { .. }
+            | DurableSimObservation::Woke { .. }
+            | DurableSimObservation::RemindersDrained(_) => {
+                panic!("C-05 sends no direct call and has no reminder, got {observation:?}")
+            }
         }
     }
 
@@ -699,6 +711,15 @@ mod tests {
             rejected(|report| {
                 let first_apply = report.transcript.timeline[0];
                 report.transcript.timeline.push(first_apply);
+            }),
+            CampaignLaw::AtMostOnceApply
+        );
+        assert_eq!(
+            rejected(|report| {
+                let retried = report.retried;
+                report.transcript.timeline.retain(|event| {
+                    !matches!(event.kind, TimelineEventKind::EffectApplied(effect) if effect.call == retried)
+                });
             }),
             CampaignLaw::AtMostOnceApply
         );

@@ -12,6 +12,8 @@ mod fault;
 mod law;
 mod live_peer;
 mod live_runner;
+#[cfg(feature = "durable")]
+mod quarantine_runner;
 mod sim_runner;
 mod sim_topology;
 
@@ -355,6 +357,12 @@ fn sim_shutdown_during_pending_remote_and_durable() {
 #[test]
 fn sim_crash_between_commit_and_relay() {
     run_sim_campaign_case(CampaignCase::CrashBetweenCommitAndRelay);
+}
+
+#[cfg(feature = "durable")]
+#[test]
+fn sim_incompatible_persisted_state_and_missed_wake() {
+    run_sim_campaign_case(CampaignCase::IncompatiblePersistedStateAndMissedWake);
 }
 
 #[test]

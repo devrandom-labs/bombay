@@ -5,13 +5,85 @@ use core::convert::Infallible;
 use std::collections::BTreeMap;
 
 use mnesis::{AggregateState, DomainEvent, Events, Handle};
+use mnesis_store::bytes::Bytes;
+use mnesis_store::{Decode, Encode, JsonCodec, PersistedEnvelope};
 use serde::{Deserialize, Serialize};
 
 use super::law::CallId;
 
+/// Whether the defective codec release can read a [`LedgerEvent::Seeded`] event.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum SeedMark {
+    Plain,
+    Unreadable,
+}
+
 #[derive(Debug, Deserialize, Serialize, DomainEvent)]
 pub(super) enum LedgerEvent {
     Credited { call: CallId, by: u64 },
+    Seeded(SeedMark),
+    Woken { reminder: u32, due: u64 },
+}
+
+/// The codec release that a host deploys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CodecRelease {
+    /// Cannot decode [`SeedMark::Unreadable`].
+    Defective,
+    Corrected,
+    /// Defect inversion: replaces the event that it cannot decode instead of refusing it.
+    Lenient,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum LedgerDecodeError {
+    #[error("the ledger event is not valid JSON")]
+    Json(#[from] serde_json::Error),
+    #[error("this codec release cannot read the seeded event")]
+    UnreadableSeed,
+}
+
+pub(super) struct CampaignCodec {
+    release: CodecRelease,
+    json: JsonCodec,
+}
+
+impl CampaignCodec {
+    pub(super) fn new(release: CodecRelease) -> Self {
+        Self {
+            release,
+            json: JsonCodec::default(),
+        }
+    }
+}
+
+impl Encode<LedgerEvent> for CampaignCodec {
+    type Error = <JsonCodec as Encode<LedgerEvent>>::Error;
+
+    fn encode(&self, event: &LedgerEvent) -> Result<Bytes, Self::Error> {
+        self.json.encode(event)
+    }
+}
+
+impl Decode<LedgerEvent> for CampaignCodec {
+    type Output<'event> = LedgerEvent;
+    type Error = LedgerDecodeError;
+
+    fn decode<'event>(
+        &'event self,
+        event: &'event PersistedEnvelope,
+    ) -> Result<LedgerEvent, LedgerDecodeError> {
+        let decoded = serde_json::from_slice(event.payload())?;
+        match (self.release, decoded) {
+            (CodecRelease::Defective, LedgerEvent::Seeded(SeedMark::Unreadable)) => {
+                Err(LedgerDecodeError::UnreadableSeed)
+            }
+            (CodecRelease::Lenient, LedgerEvent::Seeded(SeedMark::Unreadable)) => {
+                Ok(LedgerEvent::Seeded(SeedMark::Plain))
+            }
+            (_, readable) => Ok(readable),
+        }
+    }
 }
 
 /// `settled` maps each call to the total directly after it. The ledger does not refuse a call it
@@ -30,12 +102,16 @@ impl AggregateState for LedgerState {
     }
 
     fn apply(mut self, event: &LedgerEvent) -> Self {
-        let LedgerEvent::Credited { call, by } = event;
-        self.total = self
-            .total
-            .checked_add(*by)
-            .expect("campaign credits fit in u64");
-        self.settled.insert(*call, self.total);
+        match event {
+            LedgerEvent::Credited { call, by } => {
+                self.total = self
+                    .total
+                    .checked_add(*by)
+                    .expect("campaign credits fit in u64");
+                self.settled.insert(*call, self.total);
+            }
+            LedgerEvent::Seeded(_) | LedgerEvent::Woken { .. } => {}
+        }
         self
     }
 }
@@ -77,5 +153,33 @@ impl Handle<Credit> for RecipientLedger {
         credit: Credit,
     ) -> Result<Option<Events<LedgerEvent>>, Infallible> {
         Ok(Some(credit.event()))
+    }
+}
+
+/// The first event of a ledger that starts with persisted state.
+pub(super) struct Seed(pub(super) SeedMark);
+
+impl Handle<Seed> for RecipientLedger {
+    fn handle(
+        _state: &LedgerState,
+        Seed(mark): Seed,
+    ) -> Result<Option<Events<LedgerEvent>>, Infallible> {
+        Ok(Some(Events::new(LedgerEvent::Seeded(mark))))
+    }
+}
+
+/// One delivered reminder tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Wake {
+    pub(super) reminder: u32,
+    pub(super) due: u64,
+}
+
+impl Handle<Wake> for RecipientLedger {
+    fn handle(
+        _state: &LedgerState,
+        Wake { reminder, due }: Wake,
+    ) -> Result<Option<Events<LedgerEvent>>, Infallible> {
+        Ok(Some(Events::new(LedgerEvent::Woken { reminder, due })))
     }
 }
