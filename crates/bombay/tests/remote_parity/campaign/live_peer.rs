@@ -75,6 +75,9 @@ const FORGED_CALL_TIMEOUT: Duration = Duration::from_millis(600);
 const RECOVERY_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bounded by the orchestrator's 30 s per-line wait so a stuck child reports its own cause.
 const CHILD_PHASE_BOUND: Duration = Duration::from_secs(25);
+/// The caller's burst has settled before the gate is released, so its first call applied long ago.
+/// Far below the orchestrator's 30 s line wait, so the release after a stalled hold still answers.
+const HOLD_APPLY_BOUND: Duration = Duration::from_secs(10);
 /// One discovery push reaches a subscribed caller well within this window.
 const PUSH_CONVERGENCE_BOUND: Duration = Duration::from_secs(3);
 /// Longer than any campaign run, because a cached route that expires is pulled again and would
@@ -188,7 +191,7 @@ pub(super) enum CampaignLine {
     GateReleased {
         held_applies: u64,
     },
-    /// The gate opened, but no held call had applied within the phase bound.
+    /// The gate opened, but no held call had applied within `HOLD_APPLY_BOUND`.
     GateStalled,
     ShutdownComplete(HostShutdown),
     Synced,
@@ -1244,7 +1247,7 @@ async fn release_host_gate(state: &mut HostState, app: &CampaignHostApp) {
         .applied_before_hold
         .checked_add(1)
         .expect("the apply count stays below u64::MAX");
-    let held = timeout(CHILD_PHASE_BOUND, state.ctx.wait_applied(first_held)).await;
+    let held = timeout(HOLD_APPLY_BOUND, state.ctx.wait_applied(first_held)).await;
     let applied_while_held = *state.ctx.applied_rx.borrow();
     state.ctx.set_gate_mode(GateMode::Open);
     let counter = app.actor::<HostedCampaignCounter, _>();

@@ -993,12 +993,40 @@ fn a_schema_push_lost_in_a_cut_is_repeated_and_recorded() {
 
     cluster.converge_on_schema_v2();
 
-    assert_eq!(
-        cluster.schedule,
-        [
-            LiveStep::SchemaPush,
-            LiveStep::SchemaPush,
-            LiveStep::WarmRoute(RouteWarmth::Warm),
-        ]
+    let pushes = cluster
+        .schedule
+        .iter()
+        .take_while(|step| **step == LiveStep::SchemaPush)
+        .count();
+    // A loaded host can need the second allowed repeat too.
+    assert!(
+        (2..=1 + usize::from(SCHEMA_PUSH_REPEATS)).contains(&pushes),
+        "the lost push must be repeated: {:?}",
+        cluster.schedule
     );
+    assert_eq!(
+        cluster.schedule[pushes..],
+        [LiveStep::WarmRoute(RouteWarmth::Warm)]
+    );
+}
+
+/// No call reaches the held counter, so the host must report the stall and still open its gate.
+/// Three later calls prove that: a gate that stayed closed holds only two of their tokens.
+#[test]
+fn a_hold_that_no_call_reaches_is_recorded_as_stalled() {
+    let mut cluster = LiveCluster::boot(CampaignSeed {
+        value: DEFAULT_CAMPAIGN_SEED,
+        case: CampaignCase::RevocationDuringSaturatedWait,
+    });
+    cluster.send_host_synced(LiveHostCommand::SaturateMailbox(SaturateMode::StayRunning));
+
+    cluster.release_host_gate();
+
+    assert_eq!(cluster.schedule, [LiveStep::GateStalled]);
+    let outcomes = [(); 3].map(|()| {
+        cluster
+            .call(AttemptOrigin::Authorized, 1, CallBudget::Recovery)
+            .outcome
+    });
+    assert_eq!(outcomes, [1, 2, 3].map(CallerOutcome::Completed));
 }
