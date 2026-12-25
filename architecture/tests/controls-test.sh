@@ -161,6 +161,17 @@ for pair in 90m=5400 999h=3596400 0=0 =0; do
 done
 expect $'deadline='"$noon"$'\ndaily=' "$(cat "$controls_file")" 'one line for each control'
 
+# One flag leaves the other control as it is, so that one has to be readable.
+for line in daily=often deadline=soon; do
+  controls_save "$line"
+  what="invalid deadline: soon" flags=('' '' 3h)
+  if [ "$line" = daily=often ]; then what="invalid daily cap: often" flags=(--for 2h ''); fi
+  refused "$controls_file holds an $what" controls_plan "${flags[@]}"
+  controls_plan --for 2h 3h
+  controls_save 'deadline=' 'daily='
+done
+controls_save "deadline=$noon" daily=
+
 # The default of the host fills an empty cap once; 0 is a cap that a person set.
 HARNESS_DAILY_RUNTIME=3h controls_seed_daily
 expect $'deadline='"$noon"$'\ndaily=3h' "$(cat "$controls_file")" 'the default of the host'

@@ -133,6 +133,9 @@ controls_plan() { # --for|--until or empty, its value, value of --daily or empty
     value=$(controls_resolve_daily "$3") || return
     controls_changes+=("daily=$value")
   fi
+  # A control that no flag replaces has to be readable.
+  if [ "${#controls_changes[@]}" -eq 0 ] || [ "${controls_changes[*]%%=*}" = "$controls_keys" ]; then return 0; fi
+  controls_read
 }
 
 # Sets controls_deadline and controls_daily, empty without one, and
@@ -201,17 +204,18 @@ controls_clear_expired() { # seconds
   controls_fail "cannot write $controls_file"
 }
 
-# Whether the default of the host, HARNESS_DAILY_RUNTIME, is still to be written.
-# --daily 0 is a cap of its own, so the default does not come back after it.
-controls_seed_due() {
-  [ -n "${HARNESS_DAILY_RUNTIME:-}" ] && controls_read && [ -z "$controls_daily" ]
+# Prints HARNESS_DAILY_RUNTIME, the default of the host, while the file has no
+# cap. --daily 0 is a cap of its own, so the default does not come back after it.
+controls_seed() {
+  [ -n "${HARNESS_DAILY_RUNTIME:-}" ] || return 0
+  controls_read || return
+  [ -n "$controls_daily" ] || controls_resolve_daily "$HARNESS_DAILY_RUNTIME"
 }
 
 controls_seed_daily() {
   local value
-  [ -n "${HARNESS_DAILY_RUNTIME:-}" ] || return 0
-  value=$(controls_resolve_daily "$HARNESS_DAILY_RUNTIME") && controls_read || return
-  [ -z "$controls_daily" ] || return 0
+  value=$(controls_seed) || return
+  [ -n "$value" ] || return 0
   if (umask 077; mkdir -p -- "$controls_state") && (
     control_lock 6 && controls_read || exit 1
     [ -n "$controls_daily" ] || controls_replace "daily=$value"
