@@ -27,10 +27,8 @@ use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, ProtocolOf, RegisteredActor, closed,
 };
 use super::endpoint::EndpointRef;
-use super::registration::{
-    RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal, start_root,
-};
-use super::root::{LaunchOn, Outermost, ShutdownLane};
+use super::registration::{RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal};
+use super::root::{LaunchOn, Outermost, ShutdownLane, start_root};
 use super::supervision::{LifecycleDisposal, SettleLifecycle, SettledSupervisor};
 use super::{App, AppIdentity, Custody, RunningApp, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};

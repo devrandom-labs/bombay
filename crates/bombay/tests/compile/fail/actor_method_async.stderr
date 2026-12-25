@@ -1,4 +1,4 @@
-error: an actor method is a synchronous state transition; remove `async`
+error: async actor methods require &self (with Self: Clone + Sync) so the synchronous actor fold never borrows &mut self across .await; take a trailing ReplyHandle<T> and return reply.respond_async(...) to mutate &mut self first
  --> tests/compile/fail/actor_method_async.rs:7:5
   |
 7 |     async fn increment(&mut self) -> u64 {

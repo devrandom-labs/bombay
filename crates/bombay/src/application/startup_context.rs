@@ -31,8 +31,10 @@ use super::registration::{
     StartRegistrations, StartupRefusal,
 };
 #[cfg(feature = "remote")]
-use super::remote::{
-    Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef, actor_operation_policy,
+use super::remote::Meshed;
+#[cfg(feature = "remote")]
+use super::remote_refs::{
+    RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef, actor_operation_policy,
 };
 use super::virtual_actors::{
     HasVirtualActors, SelectVirtualActors, VirtualActors, VirtualEntityBehavior,
@@ -246,7 +248,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     /// Obtain a typed [`RemoteRef`] to `Remote` on `peer`.
     #[cfg(feature = "remote")]
     #[must_use]
-    pub fn remote<Remote: RemoteActor>(
+    pub fn remote<Remote: RemoteProtocol>(
         &self,
         peer: NodeAid,
     ) -> RemoteRef<Remote, <Identity as Meshed>::Id>
@@ -269,7 +271,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     /// Returns [`RemoteRefusal::Query`] if `peers` is empty, contains duplicates,
     /// or exceeds `max_fan_out_responders`.
     #[cfg(feature = "remote")]
-    pub fn remote_fan_out<Remote: RemoteFanOutActor>(
+    pub fn remote_fan_out<Remote: RemoteFanOutProtocol>(
         &self,
         peers: Vec<NodeAid>,
     ) -> Result<RemoteFanOutRef<Remote, <Identity as Meshed>::Id>, RemoteRefusal>

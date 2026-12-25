@@ -38,7 +38,8 @@ use crate::ports::outbox::{OutboxClock, OutboxTransportPort, OwnedStreamScope, S
 use crate::ports::reminder::{PersistentClockPort, ReminderDeliveryPort, SystemPersistentClock};
 
 use super::Custody;
-use super::registration::{StartupRefusal, start_root};
+use super::registration::StartupRefusal;
+use super::root::start_root;
 
 const DEDICATED_FAMILY_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
 const NAMESPACED_STREAM_PREFIX: &[u8] = b"bombay/durable/stream/v1\0";

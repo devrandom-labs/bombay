@@ -29,7 +29,7 @@ use bombay::ports::identity::{
 use bombay::prelude::*;
 use bombay::remote::{
     CallOutput, DispatchError, InboundCall, MeshIdentity, Network, RemoteActor, RemoteCallError,
-    RemoteCaller, RemoteRefusal, RemoteUncertainty, request_binding,
+    RemoteCaller, RemoteProtocol, RemoteRefusal, RemoteUncertainty, request_binding,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{
@@ -614,7 +614,7 @@ impl<Id: MeshIdentity> InitTrackedClient<Id> {
     }
 }
 
-impl RemoteActor for HostedInitTracked {
+impl RemoteProtocol for HostedInitTracked {
     const PROTOCOL: &'static str = "InitTracked";
     type RemoteClient<Id: MeshIdentity> = InitTrackedClient<Id>;
 
@@ -624,7 +624,9 @@ impl RemoteActor for HostedInitTracked {
             _ => None,
         }
     }
+}
 
+impl RemoteActor for HostedInitTracked {
     async fn dispatch(
         actor: &ActorRef<Self>,
         call: InboundCall,
@@ -1343,7 +1345,7 @@ impl<Id: MeshIdentity> C04Client<Id> {
     }
 }
 
-impl RemoteActor for C04HostedGated {
+impl RemoteProtocol for C04HostedGated {
     const PROTOCOL: &'static str = "C04HostedGated";
     type RemoteClient<Id: MeshIdentity> = C04Client<Id>;
 
@@ -1353,7 +1355,9 @@ impl RemoteActor for C04HostedGated {
             _ => None,
         }
     }
+}
 
+impl RemoteActor for C04HostedGated {
     async fn dispatch(
         actor: &ActorRef<Self>,
         call: InboundCall,

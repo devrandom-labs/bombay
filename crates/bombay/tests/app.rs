@@ -457,7 +457,7 @@ async fn a_caller_leaving_a_running_pool_call_does_not_disturb_the_pool() {
 #[tokio::test]
 async fn a_pool_worker_whose_method_panics_retires_and_the_rest_keep_serving() {
     let app = App::new()
-        .actor(Counter::default().workers(2))
+        .actor(Counter::default().workers(2).unsupervised())
         .start()
         .await
         .expect("the application starts");
@@ -1471,7 +1471,7 @@ async fn a_keyed_pool_routes_each_key_with_affinity_and_enforces_binding_capacit
 async fn a_temporary_keyed_pool_retires_a_panicking_shard_and_refuses_its_key() {
     let (failing_key, healthy_key) = distinct_shard_keys(2);
     let app = App::new()
-        .actor(Counter::default().keyed_workers::<String>(2))
+        .actor(Counter::default().keyed_workers::<String>(2).unsupervised())
         .start()
         .await
         .expect("the application starts");

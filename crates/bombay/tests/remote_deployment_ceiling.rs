@@ -23,8 +23,8 @@ use bombay::ports::identity::{
 use bombay::remote::{
     CallOutput, ConfiguredIdentity, ConnectionEndpoints, CredentialSource,
     DEFAULT_MESH_WIRE_LIMITS, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
-    NetworkLayout, RemoteActor, RemoteCallError, RemoteCaller, RemoteRef, RemoteRefusal,
-    RemoteUncertainty, TransportStartupError, json,
+    NetworkLayout, RemoteActor, RemoteCallError, RemoteCaller, RemoteProtocol, RemoteRef,
+    RemoteRefusal, RemoteUncertainty, TransportStartupError, json,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{
@@ -332,7 +332,7 @@ impl<Id: MeshIdentity> HostedGatedClient<Id> {
     }
 }
 
-impl RemoteActor for HostedGated {
+impl RemoteProtocol for HostedGated {
     const PROTOCOL: &'static str = "HostedGated";
     type RemoteClient<Id: MeshIdentity> = HostedGatedClient<Id>;
 
@@ -342,7 +342,9 @@ impl RemoteActor for HostedGated {
             _ => None,
         }
     }
+}
 
+impl RemoteActor for HostedGated {
     async fn dispatch(
         actor: &ActorRef<Self>,
         call: InboundCall,

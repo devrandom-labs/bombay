@@ -22,7 +22,7 @@ error: unknown operation permission; expected `"send"`, `"stop"`, or `"administe
 30 |     #[bombay(permission = "delete")]
    |                           ^^^^^^^^
 
-error: unknown `#[bombay(...)]` attribute; expected `permission = "send" | "stop" | "administer"`
+error: unknown `#[bombay(...)]` attribute; expected `permission = "send" | "stop" | "administer"`, `read_only`, or `mutating`
   --> tests/compile/fail/remote_permission_misuse.rs:39:14
    |
 39 |     #[bombay(role = "admin")]

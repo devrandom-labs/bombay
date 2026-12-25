@@ -924,7 +924,10 @@ async fn verify_shape_catalog_surface(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shape_catalog_method_surface_holds_across_mesh_topologies() {
-    assert_eq!(<ShapeCatalog as RemoteActor>::PROTOCOL, "shape-catalog.v1");
+    assert_eq!(
+        <ShapeCatalog as RemoteProtocol>::PROTOCOL,
+        "shape-catalog.v1"
+    );
     let scenarios = [
         CatalogScenario {
             pattern: TopologyPattern::PeerAsymmetric,

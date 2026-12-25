@@ -1,0 +1,5 @@
+error: a method-call actor must be 'static; remove lifetime parameters
+ --> tests/compile/fail/actor_method_lifetime_impl.rs:6:6
+  |
+6 | impl<'a> Borrowing<'a> {
+  |      ^^

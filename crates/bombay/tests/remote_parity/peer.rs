@@ -26,8 +26,8 @@ use bombay::ports::identity::{
 use bombay::prelude::*;
 use bombay::remote::{
     CallOutput, ConfiguredIdentity, ConnectionEndpoints, CredentialSource, DispatchError, Exposed,
-    InboundCall, MeshIdentity, Network, RemoteActor, RemoteCallError, RemoteCaller, RemoteRef,
-    RemoteRefusal, RemoteUncertainty,
+    InboundCall, MeshIdentity, Network, RemoteActor, RemoteCallError, RemoteCaller, RemoteProtocol,
+    RemoteRef, RemoteRefusal, RemoteUncertainty,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{
@@ -712,7 +712,7 @@ async fn dispatch_gated_hold(
     CallOutput::encode(&value).map_err(DispatchError::Output)
 }
 
-impl RemoteActor for HostedGatedParity {
+impl RemoteProtocol for HostedGatedParity {
     const PROTOCOL: &'static str = "HostedGatedParity";
     type RemoteClient<Id: MeshIdentity> = GatedParityClient<Id>;
 
@@ -722,7 +722,9 @@ impl RemoteActor for HostedGatedParity {
             _ => None,
         }
     }
+}
 
+impl RemoteActor for HostedGatedParity {
     async fn dispatch(
         actor: &ActorRef<Self>,
         call: InboundCall,

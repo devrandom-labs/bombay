@@ -40,7 +40,7 @@ use super::{
     RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder, Sealed, actor_key,
     json, node_key,
 };
-use crate::application::{App, DispatchError, RemoteActor};
+use crate::application::{App, DispatchError, RemoteActor, RemoteProtocol};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow};
 use crate::domain::wire::query::OperationMutability;
 use crate::domain::wire::topic::topic_key;

@@ -6,6 +6,7 @@ use core::hash::Hash;
 use core::ops::Deref;
 use core::pin::pin;
 use core::task::Poll;
+use core::time::Duration;
 use std::sync::Arc;
 
 use behavior::{
@@ -19,6 +20,7 @@ use communication::TrySendError;
 
 use super::answer::{Answer, CallReply, ReplyHandle};
 use super::keyed_pool::{KeyedPooled, KeyedSubmit};
+use super::periodic::PeriodicActor;
 use super::pool::{PoolRoute, Pooled};
 use super::root::RootBehavior;
 use super::supervision::Supervised;
@@ -241,6 +243,15 @@ pub trait MethodCalls: Sized + Send + 'static {
         Self: Clone,
     {
         Supervised::new(self)
+    }
+
+    /// Run `tick` on this actor every `interval`, between its calls,
+    /// supervised by default; see [`PeriodicActor`].
+    fn every(self, interval: Duration, tick: fn(&mut Self) -> Answer) -> PeriodicActor<Self>
+    where
+        Self: Clone,
+    {
+        PeriodicActor::new(self, interval, tick)
     }
 }
 

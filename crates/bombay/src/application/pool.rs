@@ -32,7 +32,8 @@ use super::actor::{
     closed,
 };
 use super::answer::{Answer, SyncPublish};
-use super::registration::{StartRegistration, Started, StartupRefusal, start_root};
+use super::registration::{StartRegistration, Started, StartupRefusal};
+use super::root::start_root;
 use super::root::{LaunchOn, Outermost, ShutdownLane};
 use super::supervision::Supervised;
 use super::{Custody, actor_name};
@@ -46,10 +47,15 @@ use crate::worker_preparation::{WorkerPreparationSource, WorkerPreparationStart}
 ///
 /// Built by [`MethodCalls::workers`]. Each call waits in the queue until a
 /// worker is free and runs on that worker alone. A call the queue cannot hold
-/// fails with [`LocalCallError::Refused`]. By default, a worker whose method
-/// panics retires and the remaining workers keep serving; call
-/// [`Self::supervise`] or [`Self::restart_limit`] to replace failed workers
-/// from a clone of the registered state.
+/// fails with [`LocalCallError::Refused`].
+///
+/// Workers are supervised by default: a worker whose method panics is
+/// replaced from a clone of the registered state behind the same
+/// [`ActorRef`](crate::ActorRef), allowing [`Self::DEFAULT_RESTART_LIMIT`]
+/// restarts. When a worker exceeds its limit the pool stops and
+/// [`RunningApp::stopped`](crate::RunningApp::stopped) wakes. Tune the
+/// budget with [`Self::restart_limit`], or call [`Self::unsupervised`] to let
+/// a failed worker retire while the remaining workers keep serving.
 ///
 /// The pool runs as two actors: its queue, and the actor that settles each
 /// call's outcome. A shutdown report lists both.
@@ -62,8 +68,8 @@ pub struct Pooled<A> {
 }
 
 impl<A> Pooled<A> {
-    /// Default worker restart budget when [`Self::supervise`] is enabled:
-    /// identical to [`Supervised::DEFAULT_RESTART_LIMIT`].
+    /// Default worker restart budget: identical to
+    /// [`Supervised::DEFAULT_RESTART_LIMIT`].
     pub const DEFAULT_RESTART_LIMIT: RestartLimit = Supervised::<A>::DEFAULT_RESTART_LIMIT;
 
     pub(crate) const fn new(state: A, workers: usize) -> Self {
@@ -71,7 +77,7 @@ impl<A> Pooled<A> {
             state,
             workers,
             backlog: None,
-            recovery: None,
+            recovery: Some(Self::DEFAULT_RESTART_LIMIT),
         }
     }
 
@@ -85,12 +91,20 @@ impl<A> Pooled<A> {
     }
 
     /// Restart failed workers from a clone of the registered state using
-    /// [`Self::DEFAULT_RESTART_LIMIT`]. If a worker exhausts its restart limit,
-    /// the pool stops (`PoolFailureReaction::StopPool`) and
+    /// [`Self::DEFAULT_RESTART_LIMIT`], the default. If a worker exhausts its
+    /// restart limit, the pool stops (`PoolFailureReaction::StopPool`) and
     /// [`RunningApp::stopped`](crate::RunningApp::stopped) wakes.
     #[must_use]
     pub const fn supervise(mut self) -> Self {
         self.recovery = Some(Self::DEFAULT_RESTART_LIMIT);
+        self
+    }
+
+    /// Never restart failed workers: a worker whose method panics retires
+    /// and the remaining workers keep serving.
+    #[must_use]
+    pub const fn unsupervised(mut self) -> Self {
+        self.recovery = None;
         self
     }
 

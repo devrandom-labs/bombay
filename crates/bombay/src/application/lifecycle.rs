@@ -26,7 +26,9 @@ use super::identity::{AppIdentity, exposure_refused};
 use super::keyed_pool::{HasKeyedPool, KeyedPoolRef};
 use super::registration::{HasActor, StartRegistrations, StartupError};
 #[cfg(feature = "remote")]
-use super::remote::{Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef};
+use super::remote::Meshed;
+#[cfg(feature = "remote")]
+use super::remote_refs::{RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef};
 #[cfg(feature = "remote")]
 use super::remote_topic::HasTopicPublisher;
 use super::virtual_actors::{HasVirtualActors, VirtualActors, VirtualEntityBehavior};
@@ -285,7 +287,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     /// Obtain a typed [`RemoteRef`] to actor `A` on `peer` before local routes are exposed.
     #[cfg(feature = "remote")]
     #[must_use]
-    pub fn remote<A: RemoteActor>(&self, peer: NodeAid) -> RemoteRef<A, <Identity as Meshed>::Id>
+    pub fn remote<A: RemoteProtocol>(&self, peer: NodeAid) -> RemoteRef<A, <Identity as Meshed>::Id>
     where
         Identity: Meshed,
     {
@@ -298,7 +300,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     /// Returns [`RemoteRefusal::Query`] if `peers` is empty, contains duplicates,
     /// or exceeds `max_fan_out_responders`.
     #[cfg(feature = "remote")]
-    pub fn remote_fan_out<A: RemoteFanOutActor>(
+    pub fn remote_fan_out<A: RemoteFanOutProtocol>(
         &self,
         peers: Vec<NodeAid>,
     ) -> Result<RemoteFanOutRef<A, <Identity as Meshed>::Id>, RemoteRefusal>

@@ -6,6 +6,7 @@ use syn::ext::IdentExt;
 use syn::{Error, Ident, LitStr, Result, Type, Visibility};
 
 use crate::RemoteArg;
+use crate::generics::ActorGenerics;
 use crate::method::{CallMethod, MethodMutability, ParamRole, documentation};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -386,6 +387,7 @@ fn dispatch_method_arm(
     bombay: &TokenStream2,
     wire_mode: RemoteWireMode,
     keyed_pool: bool,
+    client: &TokenStream2,
 ) -> TokenStream2 {
     let name = &call.method.sig.ident;
     let method = wire_name(call);
@@ -403,11 +405,11 @@ fn dispatch_method_arm(
         let key_ident = route_key_ident.expect("validated route_key exists on every keyed method");
         quote! {
             let __bombay_shard = pool.for_key(::core::clone::Clone::clone(&#key_ident));
-            let output = Client::#name(::core::ops::Deref::deref(&__bombay_shard) #(, #client_args)*).await?;
+            let output = <#client>::#name(::core::ops::Deref::deref(&__bombay_shard) #(, #client_args)*).await?;
         }
     } else {
         quote! {
-            let output = Client::#name(::core::ops::Deref::deref(actor) #(, #client_args)*).await?;
+            let output = <#client>::#name(::core::ops::Deref::deref(actor) #(, #client_args)*).await?;
         }
     };
 
@@ -421,20 +423,70 @@ fn dispatch_method_arm(
     }
 }
 
+/// The route key type and wire encoding of one key-routed remote actor.
+struct KeyedRoute {
+    key_ty: Type,
+    wire_mode: RemoteWireMode,
+}
+
+fn keyed_remote_actor(
+    calls: &[CallMethod<'_>],
+    actor: &Type,
+    bombay: &TokenStream2,
+    generics: &ActorGenerics,
+    route: &KeyedRoute,
+) -> TokenStream2 {
+    let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
+    let local_client = quote!(Client #ty_generics);
+    let KeyedRoute { key_ty, wire_mode } = route;
+    let wire_mode = *wire_mode;
+    let keyed_dispatched = calls
+        .iter()
+        .map(|call| dispatch_method_arm(call, bombay, wire_mode, true, &local_client));
+    quote! {
+        impl #impl_generics #bombay::remote::KeyedRemoteActor for #actor #where_clause {
+            type RouteKey = #key_ty;
+
+            async fn dispatch_keyed<Target>(
+                pool: &Target,
+                call: #bombay::remote::InboundCall,
+            ) -> ::core::result::Result<
+                #bombay::remote::CallOutput,
+                #bombay::remote::DispatchError,
+            >
+            where
+                Target: #bombay::remote::KeyedActorTarget<Self, Self::RouteKey>,
+            {
+                match call.method() {
+                    #(#keyed_dispatched)*
+                    other => ::core::result::Result::Err(
+                        #bombay::remote::DispatchError::UnknownMethod(::core::convert::From::from(other)),
+                    ),
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn remote_actor(
     calls: &[CallMethod<'_>],
     actor: &Type,
     remote: &RemoteArg,
     bombay: &TokenStream2,
+    generics: &ActorGenerics,
 ) -> Result<TokenStream2> {
     let route_key_ty = validate_remote_methods(calls)?;
+    generics.require_concrete_wire(calls)?;
+    let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
+    let (protocol_generics, _, _) = generics.unbounded.split_for_impl();
+    let local_client = quote!(Client #ty_generics);
     let protocol = protocol_name(actor, remote)?;
     let identity = Ident::new("__BombayMeshIdentity", Span::mixed_site());
     let caller = Ident::new("__bombay_caller", Span::mixed_site());
     let wire_mode = remote.wire;
     let dispatched = calls
         .iter()
-        .map(|call| dispatch_method_arm(call, bombay, wire_mode, false));
+        .map(|call| dispatch_method_arm(call, bombay, wire_mode, false, &local_client));
     let permissions = calls.iter().map(|call| {
         let method = wire_name(call);
         let conditions = &call.conditions;
@@ -457,39 +509,20 @@ pub(crate) fn remote_actor(
     let fan_out_client = remote_fan_out_client(calls, bombay, &identity, &caller, wire_mode);
 
     let keyed_impl = route_key_ty.map(|key_ty| {
-        let keyed_dispatched = calls
-            .iter()
-            .map(|call| dispatch_method_arm(call, bombay, wire_mode, true));
-        quote! {
-            impl #bombay::remote::KeyedRemoteActor for #actor {
-                type RouteKey = #key_ty;
-
-                async fn dispatch_keyed<Target>(
-                    pool: &Target,
-                    call: #bombay::remote::InboundCall,
-                ) -> ::core::result::Result<
-                    #bombay::remote::CallOutput,
-                    #bombay::remote::DispatchError,
-                >
-                where
-                    Target: #bombay::remote::KeyedActorTarget<Self, Self::RouteKey>,
-                {
-                    match call.method() {
-                        #(#keyed_dispatched)*
-                        other => ::core::result::Result::Err(
-                            #bombay::remote::DispatchError::UnknownMethod(::core::convert::From::from(other)),
-                        ),
-                    }
-                }
-            }
-        }
+        keyed_remote_actor(
+            calls,
+            actor,
+            bombay,
+            generics,
+            &KeyedRoute { key_ty, wire_mode },
+        )
     });
 
     Ok(quote! {
         #client
         #fan_out_client
 
-        impl #bombay::remote::RemoteActor for #actor {
+        impl #protocol_generics #bombay::remote::RemoteProtocol for #actor {
             const PROTOCOL: &'static str = #protocol;
             type RemoteClient<#identity: #bombay::remote::MeshIdentity> = RemoteClient<#identity>;
 
@@ -511,6 +544,14 @@ pub(crate) fn remote_actor(
                 }
             }
 
+        }
+
+        impl #protocol_generics #bombay::remote::RemoteFanOutProtocol for #actor {
+            type RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> =
+                RemoteFanOutClient<#identity>;
+        }
+
+        impl #impl_generics #bombay::remote::RemoteActor for #actor #where_clause {
             async fn dispatch(
                 actor: &#bombay::ActorRef<Self>,
                 call: #bombay::remote::InboundCall,
@@ -527,10 +568,7 @@ pub(crate) fn remote_actor(
             }
         }
 
-        impl #bombay::remote::RemoteFanOutActor for #actor {
-            type RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> =
-                RemoteFanOutClient<#identity>;
-        }
+        impl #impl_generics #bombay::remote::RemoteFanOutActor for #actor #where_clause {}
 
         #keyed_impl
     })

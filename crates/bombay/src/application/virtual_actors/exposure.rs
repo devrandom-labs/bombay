@@ -18,8 +18,9 @@ use crate::application::Custody;
 use crate::application::actor::{ActorRef, BehaviorOf, ProtocolOf, RegisteredActor};
 use crate::application::registration::{Registration, StartEntry, StartupRefusal};
 use crate::application::remote::{
-    ExposedRegistration, KeyedActorTarget, KeyedDispatcher, KeyedRemoteActor, Meshed, RemoteActor,
+    ExposedRegistration, KeyedActorTarget, KeyedDispatcher, KeyedRemoteActor, Meshed,
 };
+use crate::application::remote_refs::RemoteProtocol;
 use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
 
 impl<Actor, Key> KeyedActorTarget<Actor, Key> for VirtualActors<Actor, Key>
@@ -88,11 +89,11 @@ where
     }
 
     fn exposed_protocol() -> Option<&'static str> {
-        Some(<Actor as RemoteActor>::PROTOCOL)
+        Some(<Actor as RemoteProtocol>::PROTOCOL)
     }
 
     fn exposed_schema_version() -> NonZeroU64 {
-        <Actor as RemoteActor>::SCHEMA_VERSION
+        <Actor as RemoteProtocol>::SCHEMA_VERSION
     }
 
     fn start(
@@ -111,7 +112,7 @@ where
             target: VirtualActors::from_started(started),
             actor: PhantomData,
         };
-        mesh.expose(<Actor as RemoteActor>::PROTOCOL, responder)
+        mesh.expose(<Actor as RemoteProtocol>::PROTOCOL, responder)
             .await
             .map(Some)
     }

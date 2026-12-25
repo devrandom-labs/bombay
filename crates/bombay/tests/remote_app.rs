@@ -664,23 +664,23 @@ impl Governed {
 #[test]
 fn remote_actor_macro_projects_declared_operation_permissions_and_fails_closed() {
     assert_eq!(
-        <Governed as RemoteActor>::operation_permission("default_send"),
+        <Governed as RemoteProtocol>::operation_permission("default_send"),
         Some(OperationPermission::Send)
     );
     assert_eq!(
-        <Governed as RemoteActor>::operation_permission("explicit_send"),
+        <Governed as RemoteProtocol>::operation_permission("explicit_send"),
         Some(OperationPermission::Send)
     );
     assert_eq!(
-        <Governed as RemoteActor>::operation_permission("halt"),
+        <Governed as RemoteProtocol>::operation_permission("halt"),
         Some(OperationPermission::Stop)
     );
     assert_eq!(
-        <Governed as RemoteActor>::operation_permission("reconfigure"),
+        <Governed as RemoteProtocol>::operation_permission("reconfigure"),
         Some(OperationPermission::Administer)
     );
     assert_eq!(
-        <Governed as RemoteActor>::operation_permission("unknown"),
+        <Governed as RemoteProtocol>::operation_permission("unknown"),
         None
     );
     let mut actor = Governed::default();
