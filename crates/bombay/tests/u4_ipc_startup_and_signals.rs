@@ -1,7 +1,6 @@
 //! Red-Team adversarial integration witnesses for `U4`:
 //! - `0 ms` scouting delay (5-app boot below the old scouting floor + immediate upstream router RPC, `R1`/`M5`)
 //! - Configurable `Network::open_timeout` fast blackhole failover (`M4`)
-//! - Non-Axum `0700`/`0600` framed Unix IPC (`bombay::ipc::{FramedUnixIpcServer, FramedUnixIpcClient}` + `Service`)
 //! - Cloneable `ShutdownSignal` on `StopHandle::stop()` and actor fault termination (`M3`)
 //! - `bombay::http::extract::ws::WebSocketUpgrade` over `LocalIpcServer`.
 //!
@@ -11,37 +10,21 @@ mod application_support;
 #[cfg(feature = "remote")]
 mod network_support;
 
-use core::num::NonZeroUsize;
+#[cfg(feature = "remote")]
 use core::time::Duration;
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-#[cfg(unix)]
+#[cfg(all(feature = "axum", unix))]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(all(feature = "axum", unix))]
 use std::path::PathBuf;
-#[cfg(unix)]
-use std::sync::Arc;
 
 use application_support::within;
-#[cfg(unix)]
-use behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, InterpreterRequests,
-    MessageProtocol, Never, NoBirths, User,
-};
-#[cfg(unix)]
-use behavior_actors::StopOnShutdown;
 use bombay::ShutdownSignal;
-#[cfg(unix)]
-use bombay::actors::external::{AsyncRequest, Outcome};
 #[cfg(all(feature = "axum", unix))]
 use bombay::http::extract::ws::WebSocketUpgrade;
 #[cfg(all(feature = "axum", unix))]
 use bombay::http::response::Response;
 #[cfg(all(feature = "axum", unix))]
-use bombay::http::{LocalIpcEndpoint, LocalIpcServer, Router, routing};
-#[cfg(unix)]
-use bombay::ipc::{
-    FramedIpcCallError, FramedIpcConfig, FramedIpcError, FramedIpcRequest, FramedUnixIpcClient,
-    LocalIpcPolicy, PeerCredentialPolicy, UnixSocketEndpoint,
-};
+use bombay::http::{LocalIpcEndpoint, LocalIpcServer, Router, UnixSocketEndpoint, routing};
 use bombay::prelude::*;
 #[cfg(feature = "remote")]
 use bombay::remote::{ConnectStrategy, DeploymentId, Network, NodeAid};
@@ -81,65 +64,8 @@ impl FaultingActor {
     }
 }
 
-#[cfg(unix)]
-struct IpcCallerCommand {
-    payload: Bytes,
-    reply: tokio::sync::oneshot::Sender<Result<Bytes, String>>,
-}
-
-#[cfg(unix)]
-#[derive(Default)]
-struct IpcCallerActor {
-    pending: Option<tokio::sync::oneshot::Sender<Result<Bytes, String>>>,
-}
-
-#[cfg(unix)]
-impl BehaviorBase for IpcCallerActor {
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-#[cfg(unix)]
-impl Behavior for IpcCallerActor {
-    type Protocol = MessageProtocol<MailAddr, IpcCallerCommand>;
-    type Event =
-        EventLayer<Outcome<FramedIpcRequest, FramedIpcError>, User<MailAddr, IpcCallerCommand>>;
-    type Sends = InterpreterRequests<AsyncRequest<FramedIpcRequest, FramedIpcError>>;
-    type Ph = Never;
-    type Birth = NoBirths;
-    type Error = Never;
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event {
-            EventLayer::Inner(User { message, .. }) => {
-                self.pending = Some(message.reply);
-                Ok(Actions::send(InterpreterRequests::one(AsyncRequest::new(
-                    FramedIpcRequest {
-                        frame: message.payload,
-                    },
-                ))))
-            }
-            EventLayer::Owned(outcome) => {
-                if let Some(reply) = self.pending.take() {
-                    let mapped = match outcome {
-                        Outcome::Completed(bytes) => Ok(bytes),
-                        Outcome::Rejected { reason, .. } | Outcome::Uncertain { reason, .. } => {
-                            Err(format!("{reason:?}"))
-                        }
-                    };
-                    drop(reply.send(mapped));
-                }
-                Ok(Actions::cont())
-            }
-        }
-    }
-}
-
 /// A fresh directory that only this user can enter.
-#[cfg(unix)]
+#[cfg(all(feature = "axum", unix))]
 fn private_directory(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("bombay-u4-{name}-{}", std::process::id()));
     drop(std::fs::remove_dir_all(&dir));
@@ -239,117 +165,6 @@ async fn shutdown_signal_clones_resolve_on_stop_and_on_actor_fault() {
     within(fault_sig.wait()).await;
     assert!(fault_sig.is_triggered());
     let _report = fault_app.shutdown_with_report().await.expect("report");
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn framed_unix_ipc_serves_without_axum_verifies_peer_uid_and_bounds_frames() {
-    let dir = private_directory("ipc");
-    let sock_path: PathBuf = dir.join("kms.sock");
-    let expected_sock = sock_path.clone();
-    let endpoint = UnixSocketEndpoint {
-        parent_dir: dir.clone(),
-        socket_filename: "kms.sock".into(),
-        policy: LocalIpcPolicy::standard(),
-    };
-    let config = FramedIpcConfig {
-        max_frame_bytes: NonZeroUsize::new(256).expect("256"),
-        exchange_deadline: Duration::from_secs(2),
-    };
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<StopHandle>();
-    let server_fut = App::new().actor(PingActor).serve_framed_unix_ipc(
-        endpoint,
-        config,
-        move |app, bound_path| {
-            assert_eq!(bound_path, expected_sock.as_path());
-            let ping: ActorRef<PingActor> = app.actor();
-            drop(ready_tx.send(app.stop_handle()));
-            move |frame: Bytes| {
-                let ping = ping.clone();
-                async move {
-                    let n = u64::from(frame.first().copied().unwrap_or(0));
-                    let out = ping.ping(n).await.expect("actor call");
-                    Bytes::copy_from_slice(&out.to_be_bytes())
-                }
-            }
-        },
-    );
-    let ((), served_res) = tokio::join!(
-        async {
-            let stop = within(ready_rx).await.expect("ready");
-            let mode = std::fs::metadata(&sock_path).expect("stat").mode() & 0o777;
-            assert_eq!(mode, 0o600);
-
-            // 1. Direct client call + Service<FramedIpcRequest, FramedIpcError> actor interpreter call
-            let client = FramedUnixIpcClient::new(
-                &sock_path,
-                PeerCredentialPolicy::SameEffectiveUid,
-                config,
-            );
-            let direct = within(client.call(Bytes::from_static(&[41])))
-                .await
-                .expect("direct call");
-            assert_eq!(&direct[..], &42u64.to_be_bytes());
-
-            let caller_app = App::new()
-                .actor(
-                    IpcCallerActor::default()
-                        .stop_on_shutdown()
-                        .with_interpreter(move || client.clone()),
-                )
-                .start()
-                .await
-                .expect("start caller");
-            let caller = caller_app.actor::<StopOnShutdown<IpcCallerActor>, _>();
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            within(ActorRef::local(&caller).send(IpcCallerCommand {
-                payload: Bytes::from_static(&[9]),
-                reply: reply_tx,
-            }))
-            .await
-            .expect("mailbox");
-            let via_service = within(reply_rx)
-                .await
-                .expect("reply channel")
-                .expect("ipc service");
-            assert_eq!(&via_service[..], &10u64.to_be_bytes());
-            caller_app.shutdown().await.expect("shutdown caller");
-
-            // 2. Client-side peer_cred UID check MUST reject an unexpected server UID before sending!
-            let euid = unsafe { libc::geteuid() };
-            let wrong_uid_client = FramedUnixIpcClient::new(
-                &sock_path,
-                PeerCredentialPolicy::AllowExplicitUids(Arc::from([euid.wrapping_add(1)])),
-                config,
-            );
-            assert!(matches!(
-                within(wrong_uid_client.call(Bytes::from_static(b"hi"))).await,
-                Err(FramedIpcCallError::Rejected(FramedIpcError::PeerRejected))
-            ));
-
-            // 3. Oversized request frame MUST fail closed before I/O!
-            let good_client = FramedUnixIpcClient::new(
-                &sock_path,
-                PeerCredentialPolicy::SameEffectiveUid,
-                config,
-            );
-            assert!(matches!(
-                within(good_client.call(Bytes::from(vec![0u8; 257]))).await,
-                Err(FramedIpcCallError::Rejected(
-                    FramedIpcError::FrameTooLarge {
-                        observed_bytes: 257,
-                        max_bytes: 256
-                    }
-                ))
-            ));
-
-            stop.stop();
-        },
-        server_fut
-    );
-    served_res.expect("ipc server clean exit");
-    assert!(!sock_path.exists(), "socket must be unlinked on shutdown");
-    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[cfg(feature = "remote")]

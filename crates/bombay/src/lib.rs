@@ -63,21 +63,6 @@ pub mod entity;
 #[cfg(feature = "axum")]
 pub mod http;
 mod interface;
-/// Owner-only Unix Domain Socket IPC without HTTP, on Unix.
-///
-/// Each connection carries one exchange: a request frame and its reply frame,
-/// each a big-endian `u32` byte length and then that many bytes. Serve with
-/// `App::serve_framed_unix_ipc` and call with [`FramedUnixIpcClient`](ipc::FramedUnixIpcClient).
-#[cfg(unix)]
-pub mod ipc {
-    pub use crate::application::FramedIpcServeError;
-    pub use crate::local::ipc::{
-        FramedIpcCallError, FramedIpcConfig, FramedIpcError, FramedUnixIpcClient,
-        FramedUnixIpcServer, LocalIpcPolicy, PeerCredentialPolicy, UnixSocketEndpoint,
-    };
-    pub use crate::local::ipc_service::FramedIpcRequest;
-    pub use crate::local::ipc_types::LocalIpcBindError;
-}
 mod launch;
 mod local;
 pub use capabilities::interpreters::{
