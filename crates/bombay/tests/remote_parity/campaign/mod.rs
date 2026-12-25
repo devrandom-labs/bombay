@@ -160,8 +160,12 @@ enum LiveStep {
     GateReleased {
         held_applies: u64,
     },
+    /// The gate was released, but the saturated host counter had applied no held call.
+    GateStalled,
     /// C-04: graceful shutdown of a saturated host before a host-crashing restart.
     HostShutdown(HostShutdown),
+    /// C-08: the host advertised its rolled schema version to every subscribed caller once.
+    SchemaPush,
     /// C-08: schema versions of the call directly before it, issued with both links open.
     SchemaProbe(SchemaProbe),
 }

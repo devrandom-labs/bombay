@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::network_support::certificates::directory as certs_directory;
 use super::super::zenoh_runner::{ChildGuard, allocate_unique_localhost_addr};
+use super::artifact::DEFAULT_CAMPAIGN_SEED;
 use super::fault::{
     AclBlock, AclDirection, DirectedLink, DistinctPair, Fault, FaultPlan, HEAL_ALL_STEP, Peer,
     PlacedFault, RestrictedAcl, RouterPolicy, SkeletonStep, for_live,
@@ -32,8 +33,8 @@ use super::{
 
 const CHILD_TEST_NAME: &str = "remote_adapter::parity::campaign::campaign_live_peer";
 const SCHEMA_V1: NonZeroU64 = NonZeroU64::MIN;
-/// Bounded repeats of one schema advertisement; see `PUSH_CONVERGENCE_BOUND` in `live_peer.rs`.
-const SCHEMA_PUSH_LIMIT: u8 = 3;
+/// Bounded repeats of a lost schema push; see `PUSH_CONVERGENCE_BOUND` in `live_peer.rs`.
+const SCHEMA_PUSH_REPEATS: u8 = 2;
 const SCHEMA_V2: NonZeroU64 = match NonZeroU64::new(2) {
     Some(version) => version,
     None => panic!("schema version 2 is nonzero"),
@@ -425,15 +426,22 @@ impl LiveCluster {
         );
     }
 
-    /// Open the saturated host counter and record how many held calls applied only then.
+    /// Open the saturated host counter and record how many held calls applied only then, or that
+    /// the hold never took effect.
     fn release_host_gate(&mut self) {
         let host = &mut self.peer_mut(Peer::Host).child;
         host.send_command(&LiveHostCommand::ReleaseGate);
-        let CampaignLine::GateReleased { held_applies } = next_line(host) else {
-            let diagnostics = host.kill_and_collect_diagnostics();
-            panic!("host must answer ReleaseGate with GateReleased\n{diagnostics}");
+        let step = match next_line(host) {
+            CampaignLine::GateReleased { held_applies } => LiveStep::GateReleased { held_applies },
+            CampaignLine::GateStalled => LiveStep::GateStalled,
+            other => {
+                let diagnostics = host.kill_and_collect_diagnostics();
+                panic!(
+                    "host must answer ReleaseGate with GateReleased or GateStalled, got {other:?}\n{diagnostics}"
+                );
+            }
         };
-        self.schedule.push(LiveStep::GateReleased { held_applies });
+        self.schedule.push(step);
     }
 
     /// Drain every host apply and refusal written before the host answers `Report`.
@@ -754,29 +762,31 @@ impl LiveCluster {
         }));
     }
 
-    /// Advertise [`SCHEMA_V2`] over open links until the caller's route answers at it.
+    /// Advertise [`SCHEMA_V2`] once, recording the push.
+    fn push_schema_v2(&mut self) {
+        self.host_schema_version = SCHEMA_V2;
+        self.send_host_synced(LiveHostCommand::SetSchemaVersion(SCHEMA_V2));
+        self.schedule.push(LiveStep::SchemaPush);
+    }
+
+    /// Wait over open links until the caller's route answers at the pushed [`SCHEMA_V2`].
     ///
     /// A discovery push is `CongestionControl::Drop` and can outrun the caller's subscription on
-    /// a respawned router, so it is repeated a bounded number of times. A route that still
-    /// refuses is recorded cold.
+    /// a respawned router, so a push that does not arrive is repeated a bounded number of times.
+    /// A route that still refuses is recorded cold.
     fn converge_on_schema_v2(&mut self) {
-        self.host_schema_version = SCHEMA_V2;
-        let mut pushes = 0_u8;
-        let warmth = loop {
-            self.send_host_synced(LiveHostCommand::SetSchemaVersion(SCHEMA_V2));
-            pushes = pushes.checked_add(1).expect("push count fits in u8");
-            let warmth = self.warm_caller_route(SCHEMA_V2);
-            let stale =
-                RouteWarmth::Cold(CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible));
-            if warmth != stale || pushes == SCHEMA_PUSH_LIMIT {
-                break warmth;
+        let stale = RouteWarmth::Cold(CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible));
+        let mut warmth = self.warm_caller_route(SCHEMA_V2);
+        for _ in 0..SCHEMA_PUSH_REPEATS {
+            if warmth != stale {
+                break;
             }
-        };
-        if pushes > 1 {
             eprintln!(
-                "campaign live c08 seed {:#x} needed {pushes} discovery pushes: {warmth:?}",
+                "campaign live c08 seed {:#x} repeats a lost discovery push",
                 self.seed.value
             );
+            self.push_schema_v2();
+            warmth = self.warm_caller_route(SCHEMA_V2);
         }
         self.schedule.push(LiveStep::WarmRoute(warmth));
     }
@@ -887,8 +897,7 @@ impl LiveCluster {
 
         for step in 0..HEAL_ALL_STEP.0 {
             if step == roll_schema_step {
-                self.host_schema_version = SCHEMA_V2;
-                self.send_host_synced(LiveHostCommand::SetSchemaVersion(SCHEMA_V2));
+                self.push_schema_v2();
             }
             while let Some(placed) = pending.next_if(|placed| placed.at == SkeletonStep(step)) {
                 self.execute_fault(placed);
@@ -909,6 +918,7 @@ impl LiveCluster {
             self.execute_fault(placed);
         }
 
+        self.push_schema_v2();
         self.converge_on_schema_v2();
         self.next_barrier();
         self.record_schema_probe(1, SCHEMA_V1, SCHEMA_V2);
@@ -964,4 +974,59 @@ fn directed_links(pair: DistinctPair) -> [DirectedLink; 2] {
         DirectedLink::new(pair.left(), pair.right()).expect("distinct pair"),
         DirectedLink::new(pair.right(), pair.left()).expect("distinct pair"),
     ]
+}
+
+/// The host pushes its new schema while the caller is cut off, so that push is always lost. The
+/// caller keeps its cached advertisement, and only a repeated push brings it the new version.
+#[test]
+fn a_schema_push_lost_in_a_cut_is_repeated_and_recorded() {
+    let mut cluster = LiveCluster::boot(CampaignSeed {
+        value: DEFAULT_CAMPAIGN_SEED,
+        case: CampaignCase::RollingVersionSkew,
+    });
+    let pair = DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct peers");
+    cluster.apply_cut_change(CutChange::Partition(pair));
+    cluster.respawn_router();
+    cluster.push_schema_v2();
+    cluster.apply_cut_change(CutChange::HealAll);
+    cluster.respawn_router();
+
+    cluster.converge_on_schema_v2();
+
+    let pushes = cluster
+        .schedule
+        .iter()
+        .take_while(|step| **step == LiveStep::SchemaPush)
+        .count();
+    // A loaded host can need the second allowed repeat too.
+    assert!(
+        (2..=1 + usize::from(SCHEMA_PUSH_REPEATS)).contains(&pushes),
+        "the lost push must be repeated: {:?}",
+        cluster.schedule
+    );
+    assert_eq!(
+        cluster.schedule[pushes..],
+        [LiveStep::WarmRoute(RouteWarmth::Warm)]
+    );
+}
+
+/// No call reaches the held counter, so the host must report the stall and still open its gate.
+/// Three later calls prove that: a gate that stayed closed holds only two of their tokens.
+#[test]
+fn a_hold_that_no_call_reaches_is_recorded_as_stalled() {
+    let mut cluster = LiveCluster::boot(CampaignSeed {
+        value: DEFAULT_CAMPAIGN_SEED,
+        case: CampaignCase::RevocationDuringSaturatedWait,
+    });
+    cluster.send_host_synced(LiveHostCommand::SaturateMailbox(SaturateMode::StayRunning));
+
+    cluster.release_host_gate();
+
+    assert_eq!(cluster.schedule, [LiveStep::GateStalled]);
+    let outcomes = [(); 3].map(|()| {
+        cluster
+            .call(AttemptOrigin::Authorized, 1, CallBudget::Recovery)
+            .outcome
+    });
+    assert_eq!(outcomes, [1, 2, 3].map(CallerOutcome::Completed));
 }
