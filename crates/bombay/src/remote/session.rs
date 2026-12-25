@@ -6,7 +6,8 @@ use futures_util::future::try_join_all;
 use std::net::SocketAddr;
 use tokio::net::lookup_host;
 use tokio::runtime::{Handle, RuntimeFlavor};
-use tokio::time::{interval, timeout};
+use tokio::sync::TryAcquireError;
+use tokio::time::{sleep, timeout};
 use zenoh::key_expr::KeyExpr;
 use zenoh::qos::CongestionControl;
 use zenoh::sample::Locality;
@@ -123,9 +124,7 @@ impl TransportSession {
             .map(Iterator::collect)
             .unwrap_or_default();
         let mut probe_timeout = UPSTREAM_PROBE_TIMEOUT;
-        let mut poll = interval(UPSTREAM_READY_POLL);
         loop {
-            poll.tick().await;
             for link in self.0.info().links().await {
                 let leads_upstream = link
                     .dst()
@@ -134,12 +133,22 @@ impl TransportSession {
                     .parse()
                     .is_ok_and(|peer| resolved.contains(&peer));
                 if leads_upstream {
-                    if self.answers_ready(*link.zid(), probe_timeout).await? {
-                        return Ok(());
+                    match self.answers_ready(*link.zid(), probe_timeout).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {
+                            probe_timeout =
+                                probe_timeout.saturating_mul(2).min(UPSTREAM_READY_LIMIT);
+                        }
+                        // Other queries hold all of `Network::max_retained_queries`: nothing was sent.
+                        Err(cause)
+                            if matches!(cause.downcast_ref(), Some(TryAcquireError::NoPermits)) => {
+                        }
+                        Err(cause) => return Err(cause),
                     }
-                    probe_timeout = probe_timeout.saturating_mul(2).min(UPSTREAM_READY_LIMIT);
                 }
             }
+            // An `interval` would not pause after a slow probe, and would spin while no slot is free.
+            sleep(UPSTREAM_READY_POLL).await;
         }
     }
 

@@ -383,10 +383,12 @@ impl Network {
     /// Give at least one direction; startup refuses a peer with neither.
     ///
     /// Startup waits up to 500 ms for every `connect` address to be linked and to answer
-    /// (probing with a 50 ms timeout that doubles on each retry), so that the first call
-    /// finds its route. An address that does not link and answer within that 500 ms window,
-    /// or leads to a node already linked through another address, costs the whole 500 ms;
-    /// startup then succeeds and dialing goes on.
+    /// (probing with a 50 ms timeout that doubles after each unanswered probe), so that the
+    /// first call finds its route. An address that does not link and answer within that
+    /// 500 ms window, or leads to a node already linked through another address, costs the
+    /// whole 500 ms; startup then succeeds and dialing goes on. Each probe takes one of
+    /// [`Self::max_retained_queries`]; when none is free, startup tries again within the
+    /// same 500 ms and does not fail.
     #[must_use]
     pub const fn peer(
         listen: Option<ConnectionEndpoints>,
@@ -402,10 +404,12 @@ impl Network {
     /// [`Self::with_defaults`].
     ///
     /// Startup waits up to 500 ms for every `connect` address to be linked and to answer
-    /// (probing with a 50 ms timeout that doubles on each retry), so that the first call
-    /// finds its route. An address that does not link and answer within that 500 ms window,
-    /// or leads to a node already linked through another address, costs the whole 500 ms;
-    /// startup then succeeds and dialing goes on.
+    /// (probing with a 50 ms timeout that doubles after each unanswered probe), so that the
+    /// first call finds its route. An address that does not link and answer within that
+    /// 500 ms window, or leads to a node already linked through another address, costs the
+    /// whole 500 ms; startup then succeeds and dialing goes on. Each probe takes one of
+    /// [`Self::max_retained_queries`]; when none is free, startup tries again within the
+    /// same 500 ms and does not fail.
     #[must_use]
     pub const fn router(
         listen: ConnectionEndpoints,
