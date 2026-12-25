@@ -12,9 +12,9 @@ use crate::sim::{PacketId, ScenarioEvent};
 use super::super::sim_runner::CALL_DEADLINE;
 use super::durable_ledger::{CodecRelease, Credit};
 use super::durable_sim::{
-    DirectCredit, DrainedReminders, DurableSimConfig, DurableSimHost, DurableSimInput,
-    DurableSimObservation, DurableSimRole, LedgerReply, QuarantineCause, RecipientDedup,
-    seed_subjects,
+    CommittedClaim, DirectCredit, DrainedReminders, DurableSimConfig, DurableSimHost,
+    DurableSimInput, DurableSimObservation, DurableSimRole, LedgerReply, QuarantineCause,
+    RecipientDedup, ReminderSettlement, seed_subjects,
 };
 use super::fault::{Fault, FaultPlan, Peer, PlacedFault};
 use super::law::{
@@ -24,20 +24,58 @@ use super::law::{
     WakePhase, WakeSubject,
 };
 use super::sim_runner::step_delta;
-use super::sim_topology::{SimTopology, host_id_peer};
+use super::sim_topology::{SimTopology, delivered_packets, host_id_peer};
 use super::{CampaignSeed, Substrate};
 
 const SUBJECTS: [WakeSubject; 2] = [
     WakeSubject::CorruptRecovered,
     WakeSubject::FutureSchemaQuarantined,
 ];
-/// Reminder cycles of one subject after the heal; one cycle delivers one tick.
-const RECOVERY_CYCLES: u32 = 8;
+/// Most reminder cycles of one subject after the heal; one cycle delivers one tick.
+const RECOVERY_CYCLES: usize = 8;
 
 const fn seeded_cause(subject: WakeSubject) -> QuarantineCause {
     match subject {
         WakeSubject::CorruptRecovered => QuarantineCause::Decode,
         WakeSubject::FutureSchemaQuarantined => QuarantineCause::FutureSchema,
+    }
+}
+
+/// The one cycle before the recovery claims the first tick and leaves the claim open.
+fn cycles_before_recovery(subject: WakeSubject) -> Vec<DrainedReminders> {
+    vec![DrainedReminders {
+        subject,
+        claim: Some(CommittedClaim::First),
+        settlement: Some(ReminderSettlement::Refused(seeded_cause(subject))),
+    }]
+}
+
+/// The new hosting epoch adopts the open claim. A recovered ledger consumes its two ticks and is
+/// then idle; a quarantined one refuses in each cycle.
+fn cycles_after_recovery(subject: WakeSubject) -> Vec<DrainedReminders> {
+    let cycle = |claim, settlement| DrainedReminders {
+        subject,
+        claim,
+        settlement,
+    };
+    match subject {
+        WakeSubject::CorruptRecovered => vec![
+            cycle(
+                Some(CommittedClaim::Adopted),
+                Some(ReminderSettlement::ConsumedBeforeReplay),
+            ),
+            cycle(
+                Some(CommittedClaim::First),
+                Some(ReminderSettlement::Consumed),
+            ),
+            cycle(None, None),
+        ],
+        WakeSubject::FutureSchemaQuarantined => {
+            let refused = Some(ReminderSettlement::Refused(seeded_cause(subject)));
+            let mut cycles = vec![cycle(None, refused); RECOVERY_CYCLES];
+            cycles[0].claim = Some(CommittedClaim::Adopted);
+            cycles
+        }
     }
 }
 
@@ -59,7 +97,10 @@ struct ReminderCycle {
 /// Quarantine evidence that the transcript does not carry.
 #[derive(Clone, Debug, Default)]
 struct QuarantineEvidence {
+    sent: BTreeMap<CallId, WakeSubject>,
     refused: Vec<RefusedCredit>,
+    /// The cause that the caller read from each signed refusal.
+    denials: BTreeMap<CallId, QuarantineCause>,
     cycles: Vec<ReminderCycle>,
     /// Barrier of the first restart, which deploys the corrected release.
     corrected_at: Option<Barrier>,
@@ -201,6 +242,7 @@ impl QuarantineCluster {
     fn send(&mut self, subject: WakeSubject, by: u64) -> SentCredit {
         let call = CallId(self.next_call);
         self.next_call = self.next_call.checked_add(1).expect("call id fits");
+        self.evidence.sent.insert(call, subject);
         let recipient = self.topology.endpoint(Peer::Host).clone();
         let direct = DirectCredit {
             credit: Credit { call, by },
@@ -224,13 +266,7 @@ impl QuarantineCluster {
     fn deliver_all_due(&mut self) -> Vec<PacketId> {
         let events = self.topology.deliver_all_due();
         self.record(&events);
-        events
-            .into_iter()
-            .filter_map(|event| match event {
-                ScenarioEvent::Delivered { packet, .. } => Some(packet),
-                _ => None,
-            })
-            .collect()
+        delivered_packets(events)
     }
 
     fn advance_clock_by(&mut self, elapsed: Duration) {
@@ -246,7 +282,10 @@ impl QuarantineCluster {
         let delivered = self.deliver_all_due();
         let outcome = match self.answers.remove(&sent.call) {
             Some(LedgerReply::Applied(value)) => CallerOutcome::Completed(value),
-            Some(LedgerReply::Quarantined(_)) => CallerOutcome::Denied,
+            Some(LedgerReply::Quarantined(cause)) => {
+                self.evidence.denials.insert(sent.call, cause);
+                CallerOutcome::Denied
+            }
             Some(reply @ LedgerReply::Settled(_)) => {
                 panic!("a direct credit does not read, got {reply:?}")
             }
@@ -350,11 +389,10 @@ impl QuarantineCluster {
         }
     }
 
-    /// Run reminder cycles until the subject has no failed delivery and no tick left to replay.
-    /// A subject that stays quarantined uses every cycle.
+    /// Run reminder cycles until nothing is due. A subject that stays quarantined uses every cycle.
     fn recover_reminders(&mut self, subject: WakeSubject) {
         for _ in 0..RECOVERY_CYCLES {
-            if is_recovered(self.drain_reminders(subject)) {
+            if self.drain_reminders(subject).settlement.is_none() {
                 return;
             }
         }
@@ -383,10 +421,6 @@ impl QuarantineCluster {
             },
         }
     }
-}
-
-const fn is_recovered(drained: DrainedReminders) -> bool {
-    drained.refused.is_none() && drained.replay_pending == 0
 }
 
 pub(super) struct C06SimReport {
@@ -419,10 +453,18 @@ impl C06SimReport {
         self.evidence.refused.iter().any(|refused| {
             refused.subject == subject
                 && during(refused.barrier)
-                && self.transcript.attempts.iter().any(|attempt| {
-                    attempt.call == refused.call && attempt.outcome == CallerOutcome::Denied
-                })
+                && self.evidence.denials.get(&refused.call) == Some(&refused.cause)
         })
+    }
+
+    fn applies_in_quarantine(&self, event: &TimelineEvent, corrected_at: Barrier) -> bool {
+        let TimelineEventKind::EffectApplied(effect) = &event.kind else {
+            return false;
+        };
+        match self.evidence.sent[&effect.call] {
+            WakeSubject::CorruptRecovered => event.barrier < corrected_at,
+            WakeSubject::FutureSchemaQuarantined => true,
+        }
     }
 
     fn verify_refusals(&self, corrected_at: Barrier) -> Result<(), LawViolation> {
@@ -441,6 +483,25 @@ impl C06SimReport {
             return Err(self.violated(
                 law,
                 format!("C-06 corrected release still refused {refused:?}"),
+            ));
+        }
+        if let Some(denial) = self
+            .evidence
+            .denials
+            .iter()
+            .find(|(call, cause)| **cause != seeded_cause(self.evidence.sent[call]))
+        {
+            return Err(self.violated(law, format!("C-06 caller read a wrong cause: {denial:?}")));
+        }
+        if let Some(event) = self
+            .transcript
+            .timeline
+            .iter()
+            .find(|event| self.applies_in_quarantine(event, corrected_at))
+        {
+            return Err(self.violated(
+                law,
+                format!("C-06 quarantined ledger applied a call: {event:?}"),
             ));
         }
         for subject in SUBJECTS {
@@ -463,7 +524,6 @@ impl C06SimReport {
     }
 
     fn verify_reminder_cycles(&self, corrected_at: Barrier) -> Result<(), LawViolation> {
-        let law = CampaignLaw::WakeFollowsPolicy;
         for subject in SUBJECTS {
             let (before, after): (Vec<ReminderCycle>, Vec<ReminderCycle>) = self
                 .evidence
@@ -471,27 +531,20 @@ impl C06SimReport {
                 .iter()
                 .filter(|cycle| cycle.drained.subject == subject)
                 .partition(|cycle| cycle.barrier < corrected_at);
-            let refuses =
-                |cycle: &ReminderCycle| cycle.drained.refused == Some(seeded_cause(subject));
-            if before.is_empty() || !before.iter().all(refuses) {
-                return Err(self.violated(
-                    law,
-                    format!("C-06 {subject:?} did not refuse its reminder before the recovery: {before:?}"),
-                ));
-            }
-            let settled = match subject {
-                WakeSubject::CorruptRecovered => {
-                    after.last().is_some_and(|last| is_recovered(last.drained))
+            for (cycles, expected) in [
+                (before, cycles_before_recovery(subject)),
+                (after, cycles_after_recovery(subject)),
+            ] {
+                if !cycles
+                    .iter()
+                    .map(|cycle| cycle.drained)
+                    .eq(expected.iter().copied())
+                {
+                    return Err(self.violated(
+                        CampaignLaw::WakeFollowsPolicy,
+                        format!("C-06 reminder cycles {cycles:?} differ from {expected:?}"),
+                    ));
                 }
-                WakeSubject::FutureSchemaQuarantined => {
-                    !after.is_empty() && after.iter().all(refuses)
-                }
-            };
-            if !settled {
-                return Err(self.violated(
-                    law,
-                    format!("C-06 {subject:?} ended its reminder cycles with {after:?}"),
-                ));
             }
         }
         Ok(())
@@ -603,51 +656,68 @@ mod tests {
             CampaignLaw::CaseRefusalsTyped
         );
         assert_eq!(
+            rejected(|report| report.evidence.denials.clear()),
+            CampaignLaw::CaseRefusalsTyped
+        );
+        assert_eq!(
             rejected(|report| {
-                for attempt in &mut report.transcript.attempts {
-                    attempt.outcome = CallerOutcome::Uncertain;
+                for cause in report.evidence.denials.values_mut() {
+                    *cause = QuarantineCause::Decode;
                 }
             }),
             CampaignLaw::CaseRefusalsTyped
         );
-        assert_eq!(
-            rejected(|report| report.evidence.cycles[0].drained.refused = None),
-            CampaignLaw::WakeFollowsPolicy
-        );
-        assert_eq!(
-            rejected(|report| {
-                let _first = report.evidence.cycles.remove(0);
-            }),
-            CampaignLaw::WakeFollowsPolicy
-        );
         for subject in SUBJECTS {
             let mut report = healthy_report(seed);
-            let last = report
+            let refused = *report
                 .evidence
-                .cycles
-                .iter_mut()
-                .rfind(|cycle| cycle.drained.subject == subject)
-                .expect("a reminder cycle");
-            last.drained.refused = match last.drained.refused {
-                None => Some(seeded_cause(subject)),
-                Some(_) => None,
-            };
+                .refused
+                .iter()
+                .rfind(|refused| refused.subject == subject)
+                .expect("a refused call");
+            report.transcript.timeline.push(TimelineEvent {
+                barrier: refused.barrier,
+                kind: TimelineEventKind::EffectApplied(AppliedEffect {
+                    call: refused.call,
+                    writer: Peer::Host,
+                    session: 1,
+                    epoch: 0,
+                    value: 1,
+                }),
+            });
             let violation = report
                 .verify()
-                .expect_err("a wrong final reminder cycle must be rejected");
-            assert_eq!(violation.law, CampaignLaw::WakeFollowsPolicy);
+                .expect_err("an apply on a quarantined ledger must be rejected");
+            assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
         }
-        assert_eq!(
-            rejected(|report| {
-                let last = report
-                    .evidence
-                    .cycles
-                    .iter_mut()
-                    .rfind(|cycle| cycle.drained.subject == WakeSubject::CorruptRecovered)
-                    .expect("a reminder cycle");
-                last.drained.replay_pending = 1;
-            }),
-            CampaignLaw::WakeFollowsPolicy
-        );
+        let cycles = healthy_report(seed).evidence.cycles.len();
+        for index in 0..cycles {
+            let mut missing = healthy_report(seed);
+            let removed = missing.evidence.cycles.remove(index);
+            let mut unclaimed = healthy_report(seed);
+            unclaimed.evidence.cycles[index].drained.claim = match removed.drained.claim {
+                Some(CommittedClaim::Adopted) => Some(CommittedClaim::First),
+                Some(CommittedClaim::First) | None => Some(CommittedClaim::Adopted),
+            };
+            let mut unsettled = healthy_report(seed);
+            unsettled.evidence.cycles[index].drained.settlement = match removed.drained.settlement {
+                Some(ReminderSettlement::Refused(QuarantineCause::Decode)) => {
+                    Some(ReminderSettlement::Refused(QuarantineCause::FutureSchema))
+                }
+                Some(ReminderSettlement::Refused(QuarantineCause::FutureSchema)) => {
+                    Some(ReminderSettlement::Refused(QuarantineCause::Decode))
+                }
+                Some(ReminderSettlement::ConsumedBeforeReplay) | None => {
+                    Some(ReminderSettlement::Consumed)
+                }
+                Some(ReminderSettlement::Consumed) => None,
+            };
+            for inverted in [missing, unclaimed, unsettled] {
+                let violation = inverted
+                    .verify()
+                    .expect_err("a changed reminder cycle must be rejected");
+                assert_eq!(violation.law, CampaignLaw::WakeFollowsPolicy);
+            }
+        }
     }
 }

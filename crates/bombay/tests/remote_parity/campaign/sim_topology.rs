@@ -39,6 +39,18 @@ pub(super) fn host_id_peer(host: HostId) -> Peer {
     }
 }
 
+pub(super) fn delivered_packets<Observation>(
+    events: Vec<ScenarioEvent<Observation>>,
+) -> Vec<PacketId> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            ScenarioEvent::Delivered { packet, .. } => Some(packet),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) struct SimTopology<Host: SimHost> {
     sim: ClusterSimulator<Host>,
     now: Duration,

@@ -5,6 +5,7 @@
 
 use core::convert::Infallible;
 use core::future::Future;
+use core::mem;
 use core::num::{NonZeroU32, NonZeroU128};
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -38,8 +39,9 @@ use crate::ports::outbox::{
     PublicationOutcome, TerminalPoisonDisposition,
 };
 use crate::ports::reminder::{
-    PersistentTimestamp, ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch,
-    ReminderDispatcher, ReminderDraft, ReminderItemFailure, ReminderSchedule,
+    PersistentTimestamp, ReminderCycleReport, ReminderDeliveryOutcome, ReminderDeliveryPort,
+    ReminderDispatch, ReminderDispatcher, ReminderDraft, ReminderItemFailure, ReminderPort,
+    ReminderSchedule,
 };
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 use crate::prelude::Hosted;
@@ -129,7 +131,8 @@ impl DurableSimConfig {
 /// Write the persisted state of both C-06 subjects, each with one periodic reminder.
 ///
 /// The second event of [`WakeSubject::FutureSchemaQuarantined`] has a newer schema than the runtime
-/// reads. No aggregate command can write one, so it is a raw append.
+/// reads. No aggregate command can write one, so it is a raw append. Its payload is unreadable too, so
+/// a runtime that decodes before it checks the schema reports the wrong cause.
 pub(super) fn seed_subjects(store: Store<InMemoryStore>, host: &Endpoint) -> io::Result<()> {
     let runtime = Builder::new_current_thread().build()?;
     runtime.block_on(async {
@@ -174,7 +177,7 @@ pub(super) fn seed_subjects(store: Store<InMemoryStore>, host: &Endpoint) -> io:
             .expect("the seeder reads its stream head")
             .expect("the seeded stream has events");
         let payload = CampaignCodec::new(CodecRelease::Corrected)
-            .encode(&LedgerEvent::Seeded(SeedMark::Plain))
+            .encode(&LedgerEvent::Seeded(SeedMark::Unreadable))
             .expect("encode the future event");
         let envelope = pending_envelope(head.next().expect("a short stream"))
             .event_type("Seeded")
@@ -236,13 +239,32 @@ pub(super) enum LedgerReply {
     Quarantined(QuarantineCause),
 }
 
-/// What one reminder cycle of one subject left behind.
+/// The claim that one reminder cycle committed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CommittedClaim {
+    First,
+    /// The claim of an earlier hosting epoch, taken over.
+    Adopted,
+}
+
+/// How the delivery of one reminder cycle ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReminderSettlement {
+    /// The ledger is quarantined; the claim stays open.
+    Refused(QuarantineCause),
+    /// The tick is consumed and another missed tick is still to be replayed.
+    ConsumedBeforeReplay,
+    Consumed,
+}
+
+/// What one production reminder cycle did with the one reminder of its subject.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct DrainedReminders {
     pub(super) subject: WakeSubject,
-    /// The cause of the delivery that the quarantined ledger refused.
-    pub(super) refused: Option<QuarantineCause>,
-    pub(super) replay_pending: usize,
+    /// `None` when the claim of this epoch was already committed, or nothing was due.
+    pub(super) claim: Option<CommittedClaim>,
+    /// `None` when nothing was due.
+    pub(super) settlement: Option<ReminderSettlement>,
 }
 
 /// What one completed relay cycle left behind.
@@ -760,6 +782,47 @@ fn quarantine_cause(error: &RecipientError) -> QuarantineCause {
     }
 }
 
+type LedgerReminderReport =
+    ReminderCycleReport<<MnesisReminders<InMemoryStore> as ReminderPort>::Error, RecipientError>;
+
+fn committed_claim(report: &LedgerReminderReport) -> Option<CommittedClaim> {
+    match (report.claimed, report.adopted) {
+        (0, 0) => None,
+        (1, 0) => Some(CommittedClaim::First),
+        (0, 1) => Some(CommittedClaim::Adopted),
+        _ => panic!("one reminder commits at most one claim: {report:?}"),
+    }
+}
+
+/// The host is the only writer of its reminders, so each due tick is consumed or refused.
+fn reminder_settlement(report: &LedgerReminderReport) -> Option<ReminderSettlement> {
+    let ReminderCycleReport {
+        rejected: 0,
+        deduplicated: 0,
+        deferred: 0,
+        fenced: 0,
+        superseded: 0,
+        contended: 0,
+        consumed,
+        uncertain,
+        replay_pending,
+        failures,
+        ..
+    } = report
+    else {
+        panic!("nothing competes for the reminder: {report:?}");
+    };
+    match (consumed, uncertain, replay_pending, failures.as_slice()) {
+        (0, 0, 0, []) => None,
+        (1, 0, 0, []) => Some(ReminderSettlement::Consumed),
+        (1, 0, 1, []) => Some(ReminderSettlement::ConsumedBeforeReplay),
+        (0, 1, 0, [ReminderItemFailure::DeliveryFailed { cause, .. }]) => {
+            Some(ReminderSettlement::Refused(quarantine_cause(cause)))
+        }
+        _ => panic!("one reminder settles at most one delivery: {report:?}"),
+    }
+}
+
 struct RecipientHost {
     app: LedgerApp<RecipientLedger, CampaignCodec>,
     entity: RecipientEntity,
@@ -959,18 +1022,14 @@ impl RecipientHost {
             )
             .await
             .expect("the in-memory store loads the reminders");
-        for wake in delivery.woken.lock().drain(..) {
+        let woken = mem::take(&mut *delivery.woken.lock());
+        for wake in woken {
             step.observe(DurableSimObservation::Woke { subject, wake });
         }
-        let refused = match report.failures.as_slice() {
-            [] => None,
-            [ReminderItemFailure::DeliveryFailed { cause, .. }] => Some(quarantine_cause(cause)),
-            other => panic!("one reminder fails at most one delivery, got {other:?}"),
-        };
         step.observe(DurableSimObservation::RemindersDrained(DrainedReminders {
             subject,
-            refused,
-            replay_pending: report.replay_pending,
+            claim: committed_claim(&report),
+            settlement: reminder_settlement(&report),
         }));
     }
 

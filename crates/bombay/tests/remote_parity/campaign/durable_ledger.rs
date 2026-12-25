@@ -73,7 +73,7 @@ impl Decode<LedgerEvent> for CampaignCodec {
         &'event self,
         event: &'event PersistedEnvelope,
     ) -> Result<LedgerEvent, LedgerDecodeError> {
-        let decoded = serde_json::from_slice(event.payload())?;
+        let decoded = self.json.decode(event)?;
         match (self.release, decoded) {
             (CodecRelease::Defective, LedgerEvent::Seeded(SeedMark::Unreadable)) => {
                 Err(LedgerDecodeError::UnreadableSeed)

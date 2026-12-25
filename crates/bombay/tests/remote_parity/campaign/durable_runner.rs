@@ -22,7 +22,7 @@ use super::law::{
     LawViolation, TimelineEvent, TimelineEventKind,
 };
 use super::sim_runner::step_delta;
-use super::sim_topology::{SimTopology, host_id_peer};
+use super::sim_topology::{SimTopology, delivered_packets, host_id_peer};
 use super::{CampaignSeed, PeerGeneration, Substrate};
 
 /// Relay cycles after the heal; each one starts one second after the previous one.
@@ -232,13 +232,7 @@ impl DurableSimCluster {
     fn deliver_all_due(&mut self) -> Vec<PacketId> {
         let events = self.topology.deliver_all_due();
         self.record(&events);
-        events
-            .into_iter()
-            .filter_map(|event| match event {
-                ScenarioEvent::Delivered { packet, .. } => Some(packet),
-                _ => None,
-            })
-            .collect()
+        delivered_packets(events)
     }
 
     fn advance_clock_by(&mut self, elapsed: Duration) {

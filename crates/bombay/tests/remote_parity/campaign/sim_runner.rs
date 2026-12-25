@@ -41,7 +41,7 @@ use super::law::{
 };
 #[cfg(feature = "durable")]
 use super::quarantine_runner::run_c06_sim;
-use super::sim_topology::{SimTopology, host_id_peer};
+use super::sim_topology::{SimTopology, delivered_packets, host_id_peer};
 use super::{
     CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, PeerGeneration, Substrate,
 };
@@ -559,13 +559,7 @@ impl TwoPeerSimCluster {
     fn deliver_all_due(&mut self) -> Vec<PacketId> {
         let events = self.topology.deliver_all_due();
         self.record_events(&events);
-        events
-            .into_iter()
-            .filter_map(|event| match event {
-                ScenarioEvent::Delivered { packet, .. } => Some(packet),
-                _ => None,
-            })
-            .collect()
+        delivered_packets(events)
     }
 
     fn advance_past_deadline(&mut self) {
