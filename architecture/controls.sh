@@ -1,19 +1,19 @@
 # shellcheck shell=bash
-# The time window and the daily cap of this repository's runs (#968). One file
-# holds both: $harness_state/run.controls. Only an explicit --for, --until or
-# --daily writes it, and every lane and the owner loop read it again at each
-# decision. No process keeps a copy or passes one on, so a restart from any shell
+# The time window, the daily cap and the provider pin of this repository's runs
+# (#968). One file holds them: $harness_state/run.controls. Only an explicit --for,
+# --until, --daily or --provider writes it, and every lane, the owner loop and
+# budget.sh read it again at each decision. No process keeps a copy or passes one on, so a restart from any shell
 # and a running supervisor always see the same controls. A start by lane.sh or
 # harness.sh writes HARNESS_DAILY_RUNTIME once, when the file has no cap yet.
 # start-common.sh and run.sh source this file once the state folder is known.
 # It writes nothing on load. Lines of other keys in the file stay as they are.
 controls_state=${harness_state:-${HARNESS_STATE:-}}
 controls_file=$controls_state/run.controls
-controls_deadline='' controls_daily='' controls_daily_s=0 controls_changes=()
+controls_deadline='' controls_daily='' controls_daily_s=0 controls_provider=auto controls_changes=()
 # The controls that a supervisor with this file follows. It records them, and
 # controls_read_by reads this line, so it stays one literal.
 # shellcheck disable=SC2034 # run.sh records it.
-controls_keys='deadline daily'
+controls_keys='deadline daily provider'
 
 # The kernel drops the lock with its holder, so no stale lock can stay behind.
 control_lock() {
@@ -120,9 +120,17 @@ controls_resolve_daily() { # duration, or 0
   printf '%s\n' "$1"
 }
 
+# Checks a provider pin and prints it. auto is no pin.
+controls_resolve_provider() {
+  case "$1" in
+    auto|claude|agy) printf '%s\n' "$1" ;;
+    *) controls_fail "$1 is not a provider; use auto, claude or agy" ;;
+  esac
+}
+
 # Sets controls_changes to the lines that the flags of one command write. It
 # checks every flag before the command writes anything.
-controls_plan() { # --for|--until or empty, its value, value of --daily or empty
+controls_plan() { # --for|--until or empty, its value, value of --daily or empty, of --provider or empty
   local value
   controls_changes=()
   if [ -n "$1" ]; then
@@ -133,21 +141,28 @@ controls_plan() { # --for|--until or empty, its value, value of --daily or empty
     value=$(controls_resolve_daily "$3") || return
     controls_changes+=("daily=$value")
   fi
+  if [ -n "${4:-}" ]; then
+    value=$(controls_resolve_provider "$4") || return
+    controls_changes+=("provider=$value")
+  fi
   # A control that no flag replaces has to be readable.
-  if [ "${#controls_changes[@]}" -eq 0 ] || [ "${controls_changes[*]%%=*}" = "$controls_keys" ]; then return 0; fi
-  controls_read
+  if [ "${#controls_changes[@]}" -gt 0 ]; then controls_read "${controls_changes[@]}"; fi
 }
 
-# Sets controls_deadline and controls_daily, empty without one, and
-# controls_daily_s, 0 without a cap. A control that cannot be read is an error
-# and never an open end: it bounds what the runs may spend.
-controls_read() {
-  local text
-  controls_deadline='' controls_daily='' controls_daily_s=0
-  if [ -z "$controls_state" ] || [ ! -e "$controls_file" ]; then return 0; fi
-  text=$(cat -- "$controls_file") || { controls_fail "cannot read $controls_file"; return; }
+# Sets controls_deadline and controls_daily, empty without one, controls_daily_s,
+# 0 without a cap, and controls_provider, auto without a pin. A control that
+# cannot be read is an error and never an open end: it bounds what the runs may spend.
+# With the lines that a command is about to write, it reads the file as they will leave it.
+controls_read() { # <key>=<value>...
+  local text='' pin=''
+  controls_deadline='' controls_daily='' controls_daily_s=0 controls_provider=auto
+  if [ -n "$controls_state" ] && [ -e "$controls_file" ]; then
+    text=$(cat -- "$controls_file") || { controls_fail "cannot read $controls_file"; return; }
+  fi
+  if [ "$#" -gt 0 ]; then text=$text$'\n'$(printf '%s\n' "$@"); fi
   # No here-string: bash can put it in a temporary file, and on a full disk the
   # loop over it would then read nothing, which looks like no deadline.
+  # The last line of a key counts.
   text=$'\n'$text$'\n'
   case "$text" in
     *$'\n'deadline=*) controls_deadline=${text##*$'\n'deadline=} controls_deadline=${controls_deadline%%$'\n'*} ;;
@@ -164,7 +179,16 @@ controls_read() {
     *) controls_daily_s=$(controls_duration "$controls_daily" 2>/dev/null) || {
          controls_daily_s=0
          controls_fail "$controls_file holds an invalid daily cap: $controls_daily"
+         return
        } ;;
+  esac
+  case "$text" in
+    *$'\n'provider=*) pin=${text##*$'\n'provider=} pin=${pin%%$'\n'*} ;;
+  esac
+  case "$pin" in
+    ''|auto) ;;
+    claude|agy) controls_provider=$pin ;;
+    *) controls_fail "$controls_file holds an invalid provider: $pin" ;;
   esac
 }
 
@@ -228,8 +252,89 @@ controls_report() {
   controls_read || return
   if [ -n "$controls_deadline" ]; then at=$(format_epoch "$controls_deadline" '+%Y-%m-%d %H:%M') || return; fi
   [ "$controls_daily_s" -gt 0 ] || controls_daily=none
-  printf 'controls: deadline=%s daily=%s; running lanes and the owner loop take them at their next pass\n' \
-    "$at" "$controls_daily"
+  printf 'controls: deadline=%s daily=%s provider=%s; running lanes and the owner loop take them at their next pass\n' \
+    "$at" "$controls_daily" "$controls_provider"
+}
+
+# Prints the provider whose program the first word of a lead command names.
+lead_provider_of() { # command
+  local first
+  read -r first _ <<< "$1"
+  case "${first##*/}" in
+    claude) echo claude ;;
+    agy|antigravity) echo agy ;;
+    *) echo custom ;;
+  esac
+}
+
+# Whether the pin of the last read lets a session of <provider> start.
+controls_pin_allows() { # provider
+  [ "$controls_provider" = auto ] || [ "$controls_provider" = "$1" ]
+}
+
+# Prints the name of the variable with the lead command under the pin of the last
+# read: STEP_LEAD while the pin allows it, else the lead of this project for the
+# pinned provider. It never replaces a command of neither provider.
+controls_lead_var() {
+  local own var=STEP_LEAD
+  own=$(lead_provider_of "${STEP_LEAD:-}")
+  if ! controls_pin_allows "$own"; then
+    if [ -n "${STEP_LEAD:-}" ] && [ "$own" = custom ]; then
+      controls_fail "pinned to $controls_provider; STEP_LEAD is not a claude or agy command"
+      return
+    fi
+    if [ "$controls_provider" = claude ]; then var=HARNESS_LEAD; else var=HARNESS_AGY_LEAD; fi
+    own=${!var:-}
+    if [ "$(lead_provider_of "$own")" != "$controls_provider" ]; then
+      controls_fail "pinned to $controls_provider; $var does not start $controls_provider"
+      return
+    fi
+  fi
+  printf '%s\n' "$var"
+}
+
+# Writes programs that refuse in place of the other provider, and prints their folder.
+controls_shims() {
+  local folder=$controls_state/pin-bin/$controls_provider other=claude name text next names=(claude)
+  if [ "$controls_provider" = claude ]; then other=agy names=(agy antigravity); fi
+  # The words of the refusal by budget.sh, on which a lead ends its step.
+  text="#!/bin/sh
+echo 'budget: $other refused: pinned to $controls_provider' >&2
+exit 75"
+  if [ -n "$controls_state" ] && (umask 077; mkdir -p -- "$folder"); then
+    for name in "${names[@]}"; do
+      if [ -x "$folder/$name" ] && [ "$(cat -- "$folder/$name")" = "$text" ]; then continue; fi
+      if ! { next=$(mktemp "$folder/.$name.XXXXXX") && printf '%s\n' "$text" > "$next" &&
+        chmod 755 "$next" && mv -f -- "$next" "$folder/$name"; }; then
+        controls_fail "cannot write $folder/$name"
+        return
+      fi
+    done
+    printf '%s\n' "$folder"
+    return
+  fi
+  controls_fail "cannot write the provider pin in ${controls_state:-the missing state folder}"
+}
+
+# Prints PATH without the programs of a pin, which a pinned session leaves to all it starts.
+controls_clean_path() {
+  local rest=$PATH: entry path=''
+  while [ -n "$rest" ]; do
+    entry=${rest%%:*} rest=${rest#*:}
+    case "$entry" in "$controls_state"/pin-bin/*) ;; *) path=$path:$entry ;; esac
+  done
+  printf '%s\n' "${path#:}"
+}
+
+# Prints the PATH of a session that the harness starts under the pin of the last read.
+controls_path() {
+  local path folder
+  path=$(controls_clean_path)
+  if [ "$controls_provider" != auto ]; then
+    folder=$(controls_shims) || return
+    path=$folder:$path
+  fi
+  printf '%s\n' "$path"
 }
 
 # Whether the supervisor file <run.sh> follows every named control. The first

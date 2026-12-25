@@ -81,7 +81,7 @@ got=0
 [ "$got" -eq 2 ] || fail "an unreadable range fails closed: exit $got, wanted 2"
 
 cd "$root"
-for settings in architecture/lead-settings.json architecture/owner/settings.json; do
+for settings in architecture/lead-settings.json architecture/pin-lead-settings.json architecture/owner/settings.json; do
   [ "$(jq -c .attribution "$settings")" = '{"commit":"","pr":"","sessionUrl":false}' ] ||
     fail "$settings turns off every Claude attribution line"
 done

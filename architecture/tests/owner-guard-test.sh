@@ -283,6 +283,12 @@ for writer in rm rmdir touch mkdir tee; do
   deny lane-worktree "writes $W/server/note" "$writer $W/server/note"
 done
 deny lane-worktree "writes $W/server/note" "mv $fixture/scratch/note $W/server/note"
+deny lane-worktree "writes $W/server/note" "A=1 B=\"\$(date)\" rm $W/server/note"
+deny lane-worktree "writes $W/server/note" "bash -euo pipefail -c 'rm $W/server/note'"
+for form in 'bash -login' 'bash -norc' 'bash +' 'zsh -oerrexit'; do
+  deny lane-worktree "writes $W/server/note" "$form -c 'rm $W/server/note'"
+done
+deny main-branch "pushes to main" "bash -c \"true \$(true \"'\"); git push origin main #'\\\")\""
 deny lane-worktree "writes $W/server/note" "ln -s $fixture/scratch/note $W/server/note"
 deny lane-worktree "writes $W/server/note" "chmod 644 $W/server/note"
 deny lane-worktree "writes $W/server/note" "chown someone $W/server/note"

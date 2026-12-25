@@ -6,6 +6,8 @@
 # folder. Stop the loop and end any talk before removing the saved records.
 # The loop ends at the deadline of the time window (controls.sh), and no check
 # runs past it. A start of the loop or a check by a person clears one that is over.
+# A check starts only the provider that the runs are pinned to (--provider), and
+# measures without a model when that one cannot run. A talk is not pinned.
 set -euo pipefail
 unset CDPATH
 architecture=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -386,6 +388,7 @@ talk() {
 automatic_check() {
   local last
   owner_cli=claude
+  controls_pin_allows agy || return 0
   # 2026-12-06 00:00 UTC.
   [ "$check_started" -ge 1796515200 ] || return 0
   if ! command -v agy >/dev/null; then
@@ -426,7 +429,9 @@ reserve_gemini() {
   return 1
 }
 
+# A runner that the pin refuses gives way to a check without a model.
 check_runner() {
+  if ! controls_pin_allows "$owner_cli"; then owner_cli=bash; return; fi
   command -v "$owner_cli" >/dev/null || { fail_start 127 "owner: $owner_cli is not on PATH"; return; }
   if [ "$owner_cli" = agy ]; then check_agy_files; else check_claude_files; fi
 }
@@ -528,7 +533,7 @@ watch_provider() { # own limit in seconds or empty, epoch end of the present wat
 
 check() {
   local stamp log limit=${OWNER_CHECK_LOG_LIMIT:-50} permission=()
-  local minutes=${OWNER_CHECK_MINUTES:-60} seconds code=0 result mode loop fp prev_fp=''
+  local minutes=${OWNER_CHECK_MINUTES:-60} seconds code=0 result mode loop fp prev_fp='' runner_path pin_guard reason='' checked=''
   local prompt='Run one harness check and stop.'
   valid_runner || return
   # A loop started on an older revision can still export agy. Apply the
@@ -548,8 +553,9 @@ check() {
   if [ "$mode" = auto ]; then automatic_check; fi
   if [ "$mode" = on-change ]; then
     owner_cli=claude
+    if ! controls_pin_allows claude; then owner_cli=agy; fi
     check_runner || return
-    owner_cli=bash
+    checked=$owner_cli owner_cli=bash
   elif [ "$mode" != bash ]; then
     if [ "$owner_cli" = agy ]; then prepare_agy_permission || return; fi
     check_runner || return
@@ -637,26 +643,36 @@ check() {
             owner_cli=claude
           fi
         fi
+        # The pin on agy ended while the check measured, so nothing has looked for Claude.
+        if [ "$owner_cli/$checked" = claude/agy ] && controls_pin_allows claude; then owner_cli=bash reason='the pin changed'; fi
         if [ "$owner_cli" = claude ] && [ -f "$architecture/budget.sh" ] &&
            ! HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" reserve claude owner-check sonnet 2>> "$log"; then
           owner_cli=bash
         fi
         printf 'owner: runner %s\n' "$owner_cli" >> "$log"
       fi
+      # window_closes has read the pin again: a flag can set it while the check measures.
+      if ! controls_pin_allows "$owner_cli" || ! runner_path=$(controls_path); then owner_cli=bash; fi
       if [ "$owner_cli" = bash ]; then
-        printf 'owner check (0-token bash, budget cap): %s\n' "$summary" >> "$log"
+        if [ -z "$reason" ]; then
+          reason='budget cap'
+          if [ "$controls_provider" != auto ]; then reason="pinned to $controls_provider"; fi
+        fi
+        printf 'owner check (0-token bash, %s): %s\n' "$reason" "$summary" >> "$log"
       else
+        pin_guard=''
+        if [ "$controls_provider" != auto ]; then pin_guard=$architecture/owner/guard.sh; fi
         watch_provider "$own_limit" "$watch_end" "$starts" || return
         set -m
         hold_signals
         child_signal=KILL
         {
           if [ "$owner_cli" = agy ]; then
-            HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+            PATH=$runner_path HARNESS_PIN_GUARD=$pin_guard HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
               agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
               "${permission[@]}" -p "$prompt" </dev/null >> "$log" 2>&1 &
           else
-            HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+            PATH=$runner_path HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
               claude -p --model sonnet --strict-mcp-config --agent harness-owner --settings "$settings" \
               --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
               </dev/null >> "$log" 2>&1 &

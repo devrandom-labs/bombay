@@ -4,9 +4,13 @@
 # The lists below define the contract for direct calls.
 # A program outside the lists that writes to its argument is outside this hook and joins the list when found.
 # The operating system sandbox is the wall.
+# With --pin <provider> it is the guard of a session that is pinned to one provider
+# (--provider in controls.sh), and has one rule: a call must not start the other one.
+# The programs that run.sh puts in front of PATH refuse too, but a path passes them,
+# and so does the login shell in which Antigravity runs each command.
 set -euo pipefail
 export LC_ALL=C CDPATH=
-hook_format=claude
+hook_format=claude guard='owner guard' pinned='' other='' refusal=''
 
 allow() {
   if [ "$hook_format" = agy ]; then printf '{"decision":"allow"}\n'; fi
@@ -15,7 +19,7 @@ allow() {
 
 unreadable() {
   # All callers pass fixed text so this also works when jq is missing.
-  local reason="owner guard: can not read this call ($1); start the session from the Nix shell of the repository"
+  local reason="$guard: can not read this call ($1); start the session from the Nix shell of the repository"
   if [ "$hook_format" = agy ]; then
     printf '{"decision":"deny","reason":"%s"}\n' "$reason"
   else
@@ -32,6 +36,7 @@ deny() {
     main-branch) action='Land through the gate and the merge turn (architecture/land.sh).' ;;
     machine) action='Ask Joel in one sentence with the cost and the choices.' ;;
     deploy) action='Put it on the card with the label needs-joel.' ;;
+    provider-pin) deny_reason "$refusal" ;;
     *) unreadable 'rule check failed' ;;
   esac
   deny_reason "owner guard: $1: $2. $action"
@@ -50,11 +55,23 @@ if [ "${1:-}" = --agy ]; then
   hook_format=agy
   shift
 fi
+if [ "${1:-}" = --pin ]; then
+  guard='pin guard' pinned=${2:-}
+  case "$pinned" in
+    claude) other='agy antigravity' refusal='budget: agy refused: pinned to claude' ;;
+    agy) other=claude refusal='budget: claude refused: pinned to agy' ;;
+    *) unreadable 'unexpected arguments' ;;
+  esac
+  shift 2
+  # A hook that runs too long lets the call pass, so a program that works too long
+  # on a very long call is stopped: seconds of processor time.
+  ulimit -t 5 || unreadable 'no time limit'
+fi
 [ "$#" -eq 0 ] || unreadable 'unexpected arguments'
 command -v jq >/dev/null || unreadable 'jq is missing'
 # The separator is forbidden in cwd. The final dot preserves trailing newlines.
 # Keep the format marker when an Antigravity field is invalid.
-if ! call=$(jq -jers --arg format "$hook_format" '
+if ! call=$(jq -jers --arg format "$hook_format" --arg pinned "$pinned" '
   def fields($tool; $cwd; $input):
     if ($cwd | type != "string" or (startswith("/") | not) or contains("\u001f") or contains("\u0000"))
     then error("cwd")
@@ -64,6 +81,7 @@ if ! call=$(jq -jers --arg format "$hook_format" '
   def agy_call:
     .toolCall.name as $name
     | if ($name | type) != "string" then error("tool name")
+      elif $pinned != "" and $name != "run_command" then "other"
       elif $name == "run_command" then
         fields("Bash"; .toolCall.args.Cwd // .cwd // .workspacePaths[0]; .toolCall.args.CommandLine)
       elif (["write_file", "write_to_file", "edit_file", "replace_file_content",
@@ -127,30 +145,35 @@ command -v ast-grep >/dev/null || unreadable 'ast-grep is missing'
 here=${BASH_SOURCE[0]%/*}
 # shellcheck source=architecture/project.env
 source "$here/../project.env" || unreadable 'project settings are unavailable'
-[ -n "${CLAUDE_PROJECT_DIR:-}" ] || unreadable 'project folder is unavailable'
-project=$(cd -P -- "$CLAUDE_PROJECT_DIR" && pwd -P) 2>/dev/null ||
-  unreadable 'project folder is unavailable'
-checkout=$(git -C "$project" rev-parse --show-toplevel 2>/dev/null) ||
-  unreadable 'project checkout is unavailable'
-worktrees=$(git -C "$project" worktree list --porcelain -z 2>/dev/null |
-  while IFS= read -r -d '' record; do
-    case "$record" in
-      ('worktree '*)
-        folder=${record#worktree }
-        git_dir=$folder/.git
-        if [ -f "$git_dir" ] && IFS= read -r pointer < "$git_dir"; then
-          case "$pointer" in
-            ('gitdir: '/*) git_dir=${pointer#gitdir: } ;;
-            ('gitdir: '*) git_dir=$folder/${pointer#gitdir: } ;;
-          esac
-        fi
-        printf '%s\0%s\0' "$folder" "$git_dir"
-        ;;
-    esac
-  done | jq -Rc '
-    (split("\u0000") | .[:-1]) as $parts
-    | [range(0; $parts | length; 2) as $i | {folder: $parts[$i], git_dir: $parts[$i+1]}]') ||
-  unreadable 'worktree list is unavailable'
+if [ -n "$pinned" ]; then
+  # The rules about folders do not count here.
+  project=/dev/null checkout=/dev/null worktrees='[]'
+else
+  [ -n "${CLAUDE_PROJECT_DIR:-}" ] || unreadable 'project folder is unavailable'
+  project=$(cd -P -- "$CLAUDE_PROJECT_DIR" && pwd -P) 2>/dev/null ||
+    unreadable 'project folder is unavailable'
+  checkout=$(git -C "$project" rev-parse --show-toplevel 2>/dev/null) ||
+    unreadable 'project checkout is unavailable'
+  worktrees=$(git -C "$project" worktree list --porcelain -z 2>/dev/null |
+    while IFS= read -r -d '' record; do
+      case "$record" in
+        ('worktree '*)
+          folder=${record#worktree }
+          git_dir=$folder/.git
+          if [ -f "$git_dir" ] && IFS= read -r pointer < "$git_dir"; then
+            case "$pointer" in
+              ('gitdir: '/*) git_dir=${pointer#gitdir: } ;;
+              ('gitdir: '*) git_dir=$folder/${pointer#gitdir: } ;;
+            esac
+          fi
+          printf '%s\0%s\0' "$folder" "$git_dir"
+          ;;
+      esac
+    done | jq -Rc '
+      (split("\u0000") | .[:-1]) as $parts
+      | [range(0; $parts | length; 2) as $i | {folder: $parts[$i], git_dir: $parts[$i+1]}]') ||
+    unreadable 'worktree list is unavailable'
+fi
 
 # ast-grep only supports the first child of a repeated field in an inside
 # rule. Collect the relevant node kinds and use their ranges to find parents.
@@ -540,14 +563,23 @@ def deploy_check($name; $sub; $words):
   then finding("deploy"; "runs " + $name + " " + $sub)
   else empty end;
 
-def shell_args:
-  if length == 0 or .[0] == "--" then {args: (if .[0] == "--" then .[1:] else . end)}
-  elif .[0] | test("^[-+][^-]") and length > 1 then
-    if .[0] | test("^-[a-zA-Z]*c[a-zA-Z]*$") then
-      .[1:] | if .[0] == "--" then .[1:] else . end | {code: .[0]}
-    else (if .[0] | one_of("-O +O -o +o") then .[2:] else .[1:] end) | shell_args end
-  elif .[0] | startswith("--") then .[1:] | shell_args
-  else {args: .} end;
+# The script of -c is the first word after all options. An o or O among the short
+# flags takes the next word as its value; zsh takes the rest of the same word, when
+# there is one. Bash also reads its long options with one dash.
+def shell_options($name):
+  (.[0] // "") as $first
+  | if $first | one_of("- --") then {args: .[1:]}
+    elif $first == "--emulate" or ($name != "zsh" and ($first | test("^--?(?:rcfile|init-file)$"))) then
+      .[2:] | shell_options($name)
+    elif ($first | startswith("--")) or ($name != "zsh" and ($first | one_of(
+        "-debug -debugger -dump-po-strings -dump-strings -help -login -noediting -noprofile -norc -posix -pretty-print -restricted -verbose -version"))) then
+      .[1:] | shell_options($name)
+    elif $first | test("^[-+]") then
+      (if $name == "zsh" then $first | sub("o.+$"; "") else $first end) as $flags
+      | .[1 + ([$flags | scan("[oO]")] | length):] | shell_options($name)
+      | if $flags | contains("c") then .command = true else . end
+    else {args: .} end;
+def shell_args($name): shell_options($name) | if .command then {code: .args[0]} else {args} end;
 def all_argument_writers: "rm rmdir touch mkdir chmod chown truncate sd patch tee";
 def last_argument_writers: "cp mv ln install rsync";
 def runners: "cargo nix just make npm pnpm codex claude agy antigravity";
@@ -697,7 +729,7 @@ def program_targets($name; $cwd):
       else empty end
   else empty end;
 def runner_paths($name; $sub; $words; $cwd):
-  if $name | one_of(shells) then shell_args | .args[0] // empty
+  if $name | one_of(shells) then shell_args($name) | .args[0] // empty
   elif $name | one_of(runners) then
     select($name != "nix" or ($sub | one_of("build run develop shell")) or
            ($sub == "flake" and $words[1] == "check"))
@@ -786,6 +818,7 @@ def redirection($cwd):
   | select($op != ">&" or ($fd == "" and (test("^[0-9]+-?$|^-$") | not)))
   | write_target("redirects to"; $cwd);
 
+def pin_check($name): select($name | one_of($other)) | finding("provider-pin"; $name);
 def command_checks($name; $args; $cwd; $state; $remote):
   ($args | if $name == "cargo" and (.[0] // "" | startswith("+")) then .[1:] else . end
   | option_split(
@@ -801,7 +834,8 @@ def command_checks($name; $args; $cwd; $state; $remote):
   | $words[0] as $sub
   | (if $name == "git" then $args | git_info($cwd) else null end) as $git
   | (if $git != null then $git.args | git_read($git.sub) else false end) as $read_git
-  | (machine_check($name; $args; $words; $remote), deploy_check($name; $sub; $words)),
+  | pin_check($name),
+    (machine_check($name; $args; $words; $remote), deploy_check($name; $sub; $words)),
     (if $name == "gh" then ([$name] + $args | gh_check) else empty end),
      (if $git.sub == "push" then push_check($git; $state.runtime_args) else empty end),
     (if $name == "git" and $git.sub == "worktree" and ($git.args[0] | one_of("add remove")) then
@@ -842,7 +876,7 @@ def command_checks($name; $args; $cwd; $state; $remote):
           else . end
      else empty end),
      (if $name | one_of(shells) then
-       $args | shell_args | .code // empty
+       $args | shell_args($name) | .code // empty
      elif $name == "eval" then $args | join(" ")
      elif $name == "ssh" then
        $args | option_split("-B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -P -p -Q -R -S -W -w"; false)
@@ -867,25 +901,44 @@ def scope_node:
   or (.background and (.kind | one_of("list redirected_statement")));
 def within($parent; $nodes):
   $nodes[] | . as $node | select($parent | encloses($node));
-def bare_word($vars; $mask):
+# The index of the character at a byte offset.
+def character($offset):
+  if utf8bytelength == length then $offset
+  else reduce (explode[] | if . < 128 then 1 elif . < 2048 then 2 elif . < 65536 then 3 else 4 end) as $size
+    ({left: $offset, at: 0}; if .left > 0 then .left -= $size | .at += 1 else . end) | .at end;
+# The text of a node for the scan of its quotes. A substitution and an expansion
+# inside it hold quotes of their own. The commands of a substitution are checked by
+# themselves, so it becomes $(); an expansion only loses its quotes.
+def outer_text($nodes):
+  . as $node
+  | if .text | test("[$\u0060]") | not then .text
+    else reduce ([within($node; $nodes) | select(.kind | one_of("command_substitution expansion"))] | children[]) as $inner
+        ({text: "", at: 0};
+         ($node.text | character($inner.start - $node.start)) as $start
+         | .text += $node.text[.at:$start] + (if $inner.kind == "command_substitution" then "$()"
+             else $inner | outer_text($nodes) | gsub("\\\\?[\"']"; "") end)
+         | .at = $start + ($inner.text | length))
+      | .text + $node.text[.at:] end;
+def bare_word($nodes; $vars; $mask):
   if .kind | one_of("command_substitution process_substitution arithmetic_expansion") then "$()"
-  else .text | brace_words($vars; $mask) end;
-def bare_word($vars): bare_word($vars; false);
+  else outer_text($nodes) | brace_words($vars; $mask) end;
 def redir_words($nodes):
   . as $redirect | [within($redirect; $nodes) | select(word_node)] | children;
 def command_words($nodes; $vars; $redirects; $mask):
   . as $cmd
-  | ([ $nodes[] | . as $node | select(.kind == "command_name" and ($cmd | contains_node($node))) ]
-     | sort_by(.start, -.end) | .[0]) as $name
+  # A substitution in an assignment before the command has a name of its own.
+  | ([ $nodes[] | . as $node | select((.kind | one_of("command_name variable_assignment file_redirect"))
+       and ($cmd | contains_node($node))) ]
+     | children | map(select(.kind == "command_name")) | .[0]) as $name
   | if $name == null then []
     else
-      [$name | bare_word($vars; $mask)] +
+      [$name | bare_word($nodes; $vars; $mask)] +
       ([within($cmd; $nodes) | select(.start >= $name.end and (word_node or
          (.kind | one_of("file_redirect heredoc_redirect herestring_redirect"))))] | children |
-       map(if .kind == "file_redirect" then redir_words($nodes)[1:] | map(bare_word($vars; $mask))
+       map(if .kind == "file_redirect" then redir_words($nodes)[1:] | map(bare_word($nodes; $vars; $mask))
            elif .kind | one_of("heredoc_redirect herestring_redirect") then []
-           else [bare_word($vars; $mask)] end) | add // []) +
-      [$redirects[] | select(.start >= $cmd.end) | redir_words($nodes)[1:][] | bare_word($vars; $mask)]
+           else [bare_word($nodes; $vars; $mask)] end) | add // []) +
+      [$redirects[] | select(.start >= $cmd.end) | redir_words($nodes)[1:][] | bare_word($nodes; $vars; $mask)]
     end;
 # Nodes are in source order, with enclosing spans first. A statement only
 # looks at the slice covered by its span, or by its redirection wrapper.
@@ -897,7 +950,8 @@ def statements($nodes):
      .item = null
      | if $i < .skip then .
        else $nodes[$i] as $node
-       | if $node | scope_node or .kind == "heredoc_body" then
+       # A pin also reads the substitutions that run in the text of a heredoc.
+       | if $node | scope_node or (.kind == "heredoc_body" and $other == "") then
            .skip = after($nodes; $i+1; $node.end)
            | if $node.kind == "heredoc_body" then .
              else .item = ($node + {nodes: $nodes[$i+1:.skip]}) end
@@ -925,7 +979,7 @@ def set_vars($assignments; $nodes):
     | if ($value | word({}; true) | runtime_ref) or any(within($node; $nodes); scope_node) then del(.vars[$key])
       else .vars[$key] = ($value | word({})) end);
 def redirect_checks($nodes; $state):
-  . as $redirect | redir_words($nodes)[0] | select(. != null) | bare_word($state.vars) as $target
+  . as $redirect | redir_words($nodes)[0] | select(. != null) | bare_word($nodes; $state.vars; false) as $target
   | ($redirect.text | capture("^(?<descriptor>[0-9]*)(?<operator>&>>|&>|>>|>\\||>&|<>|>|<)"))
   | . + {target: $target} | redirection($state.cwd);
 
@@ -938,7 +992,7 @@ def execute($nodes; $state):
             ([$body[] | select(.kind == "do_group")] | sort_by(.start, -.end) | .[0]) as $group
             | ($item.text | capture("^(?:for|select)[ \\t]+(?<name>[A-Za-z_][A-Za-z_0-9]*)").name) as $var
             | ([$body[] | select(.end <= $group.start and word_node)] | children
-                | map(bare_word($before.vars))) as $values
+                | map(bare_word($body; $before.vars; false))) as $values
             | .events += [(if $values == [] then [null] else $values end)[] as $value |
                 execute([within($group; $body)];
                   ($before | .vars[$var] = $value | .events = [])) | .events[]]
@@ -1001,17 +1055,22 @@ def fallback:
     | select(($cwd | lane("/") // null) != null or fallback_lane))) as $risk
   | {reason: ("owner guard: can not read this call (the Bash grammar does not parse it, and it holds " +
               $risk + "). Write it in plain Bash.")};
+def pin_fallback:
+  first($input | scan("(?<![[:alnum:]._-])(" + ($other | gsub(" "; "|")) + ")(?![[:alnum:]/._-])") | .[0])
+  | {reason: ("pin guard: can not read this call (the Bash grammar does not parse it, and it names " + . + "). Write it in plain Bash.")};
 if $tool != "Bash" then ($input, $real_path) | write_target("edits"; $cwd)
 else
   [inputs | node] as $nodes
   | [$nodes[] | select(.kind == "ERROR") | .text
        | select(test("^\\[[ \\t]+[A-Za-z0-9_.-]+[ \\t]+\\\\>[ \\t]+[A-Za-z0-9_.-]+[ \\t]+\\]$") | not)] as $errors
-  | if any($errors[]; test("^<<-?[^<]")) then {syntax: true}
+  | if $other != "" and ($errors != [] or $bash_syntax) then pin_fallback
+    elif any($errors[]; test("^<<-?[^<]")) then {syntax: true}
     elif $errors != [] or ($bash_syntax and any($nodes[]; .kind == "command" and (.text | startswith("=("))))
     then fallback
     elif $bash_syntax then {syntax: true}
     else $nodes | sort_by(.start, -.end, (if .kind == "redirected_statement" then 0 else 1 end), .kind)
       | execute(.; {cwd: $cwd, dirs: [], vars: $vars, events: [], track_cwd: true}) | .events[]
+      | select($other == "" or .script != null or .rule == "provider-pin")
     end
 end
 JQ
@@ -1030,7 +1089,7 @@ inspect() {
       ast-grep scan --stdin --inline-rules "$rules" --json=stream 2>/dev/null |
       jq -cn --arg tool "$tool_name" --arg cwd "$folder" --arg project "$project" \
         --arg checkout "$checkout" --arg main "$HARNESS_MAIN" --arg workflows "$HARNESS_OWNER_WORKFLOWS" \
-        --argjson worktrees "$worktrees" --argjson remote "$remote" --argjson vars "$vars" \
+        --argjson worktrees "$worktrees" --argjson remote "$remote" --argjson vars "$vars" --arg other "$other" \
         --arg input "$code" --arg real_path '' --argjson bash_syntax "$bash_syntax" "$check" 2>/dev/null) ||
       unreadable 'Bash parse or rule check failed'
   else
@@ -1040,7 +1099,7 @@ inspect() {
     fi
     events=$(jq -cn --arg tool "$tool_name" --arg cwd "$folder" --arg project "$project" \
       --arg checkout "$checkout" --arg main "$HARNESS_MAIN" --arg workflows "$HARNESS_OWNER_WORKFLOWS" \
-      --argjson worktrees "$worktrees" --argjson remote "$remote" --argjson vars "$vars" \
+      --argjson worktrees "$worktrees" --argjson remote "$remote" --argjson vars "$vars" --arg other "$other" \
       --arg input "$code" --arg real_path "$real_path" --argjson bash_syntax false "$check" 2>/dev/null) ||
       unreadable 'file path check failed'
   fi
@@ -1087,7 +1146,8 @@ inspect() {
         deny main-branch "pushes to $HARNESS_MAIN"
       fi
     elif [ -n "$nested" ] && [ "$depth" -lt 2 ]; then
-      inspect Bash "$nested" "$nested_cwd" "$nested_remote" "$((depth + 1))" "$nested_vars"
+      inspect Bash "$nested" "$nested_cwd" "$nested_remote" "$((depth + 1))" "$nested_vars" ||
+        unreadable 'rule check failed'
     fi
   done <<< "$events"
 }

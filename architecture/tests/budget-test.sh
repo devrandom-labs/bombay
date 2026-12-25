@@ -221,6 +221,31 @@ export RUN_TURN=$work/turn.lock
 # An inherited ceiling: only a claude lead may receive another value.
 export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=600000
 
+# 3z. A provider pin refuses the other provider before every other check, and writes nothing (#968).
+pin_state=$work/pin
+mkdir "$pin_state"
+pinned() { # wanted exit, wanted stderr, arguments of reserve
+  local code=0 output
+  output=$(HARNESS_STATE=$pin_state HARNESS_GLOBAL_STATE=$pin_state "$BASH" "$budget" reserve "${@:3}" 2>&1) || code=$?
+  expect "$1 $2" "$code $output"
+}
+echo provider=agy > "$pin_state/run.controls"
+HARNESS_CLAUDE_DAILY_LIMIT=0 pinned 75 'budget: claude refused: pinned to agy' claude r2 opus
+HARNESS_FABLE_DAILY_LIMIT=0 pinned 75 'budget: claude refused: pinned to agy' claude r3 fable
+expect run.controls "$(ls -A "$pin_state")"
+pinned 0 '' agy r2 gemini-4-carbon-high
+expect $'agy\tr2\tgemini-4-carbon-high' "$(cut -f 2-4 "$pin_state/budget.tsv")"
+echo provider=claude > "$pin_state/run.controls"
+pinned 75 'budget: agy refused: pinned to claude' agy r2 gemini-4-carbon-high
+pinned 0 '' claude r2 opus
+expect $'agy\nclaude' "$(cut -f 2 "$pin_state/budget.tsv")"
+# A pin that cannot be read refuses every reservation; one that ended refuses none.
+echo provider=gemini > "$pin_state/run.controls"
+pinned 2 "controls: $pin_state/run.controls holds an invalid provider: gemini" claude r2 opus
+expect 2 "$(awk 'END { print NR }' "$pin_state/budget.tsv")"
+echo provider=auto > "$pin_state/run.controls"
+pinned 0 '' agy r2 gemini-4-carbon-high
+
 # 4a. claude lead uses `-- <prompt>` and stops cleanly at --max-steps 2.
 rm -rf -- "$state" "$WORK_CALLS" "$repo_dir/.cache"
 : > "$WORK_CALLS"

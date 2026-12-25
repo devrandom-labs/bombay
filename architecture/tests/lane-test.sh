@@ -130,7 +130,7 @@ expect 'lane: unknown lane extra (choose from server studio nix)' "$actual"
 
 bad_start() {
   invoke 2 "$BASH" "$lane_script" start "$@"
-  expect 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>] [--daily <duration>], lane.sh stop <lane>, lane.sh status|sweep|--where' "$actual"
+  expect 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy], lane.sh stop <lane>, lane.sh status|sweep|--where' "$actual"
 }
 bad_start
 bad_start server --unknown
@@ -148,6 +148,9 @@ bad_start server --for 1h --until 10:00
 bad_start server --daily
 bad_start server --daily ''
 bad_start server --daily 1h --daily 2h
+bad_start server --provider
+bad_start server --provider ''
+bad_start server --provider agy --provider agy
 invoke 2 "$BASH" "$lane_script" start server --for 0m
 expect 'controls: 0m is not a duration from 1m to 999h, such as 90m or 1h30m' "$actual"
 [ ! -e "$state" ]
@@ -636,7 +639,7 @@ start_window() {
   BASH_ENV="$fixture/no-launchers" invoke 0 launch_lane start "$@" </dev/null
 }
 launched() { expect "$((launches + $1))" "$(awk 'END {print NR}' "$fixture/launches")"; }
-window_line() { printf 'controls: deadline=%s daily=%s; running lanes and the owner loop take them at their next pass' "$1" "${2:-none}"; }
+window_line() { printf 'controls: deadline=%s daily=%s provider=%s; running lanes and the owner loop take them at their next pass' "$1" "${2:-none}" "${3:-auto}"; }
 stop_server() {
   pid=$(cat "$worktrees/server/.cache/run.pid")
   await ready_to_stop "$pid"
@@ -704,6 +707,24 @@ echo deadline=1033200 > "$controls_file"
 HARNESS_DAILY_RUNTIME=5m invoke 2 launch_lane start server --for 4h </dev/null
 expect 'controls: a daily cap of 5m leaves no time for a session' "$actual"
 expect 'deadline=1033200' "$(cat "$controls_file")"
+# A supervisor that follows the window and the cap would start the provider that a pin refuses.
+echo deadline=1033200 > "$controls_file"
+STEP_LEAD='agy own' BASH_ENV="$fixture/no-launchers" invoke 1 launch_lane start studio --provider agy </dev/null
+expect 'lane: server runs a supervisor without controls (provider); stop it first' "$actual"
+expect 'deadline=1033200' "$(cat "$controls_file")"
+{ sed 2q "$worktrees/server/.cache/run.controls-pid"; echo 'deadline daily provider'; } > "$fixture/record"
+mv "$fixture/record" "$worktrees/server/.cache/run.controls-pid"
+invoke 2 launch_lane start server --provider gemini </dev/null
+expect 'controls: gemini is not a provider; use auto, claude or agy' "$actual"
+expect 'deadline=1033200' "$(cat "$controls_file")"
+STEP_LEAD='bash own lead' invoke 2 launch_lane start server --provider agy </dev/null
+expect 'controls: pinned to agy; STEP_LEAD is not a claude or agy command' "$actual"
+expect 'deadline=1033200' "$(cat "$controls_file")"
+STEP_LEAD='agy own' start_window server --provider agy
+expect "$(window_line '1970-01-12 23:00' none agy)" "${actual%%$'\n'*}"
+expect $'deadline=1033200\nprovider=agy' "$(cat "$controls_file")"
+start_window server --provider auto
+expect $'deadline=1033200\nprovider=auto' "$(cat "$controls_file")"
 # A stop does not read the controls.
 echo daily=often > "$controls_file"
 stop_server
@@ -810,9 +831,13 @@ rm "$controls_file"
 HARNESS_DAILY_RUNTIME=3h start_window_refused server
 expect 'lane: no supervisor here follows the run controls (daily); update the main checkout' "${actual##*$'\n'}"
 expect 'daily=3h' "$(cat "$controls_file")"
+echo provider=agy > "$controls_file"
+STEP_LEAD='agy own' start_window_refused server
+expect 'lane: no supervisor here follows the run controls (provider); update the main checkout' "${actual##*$'\n'}"
+echo daily=3h > "$controls_file"
 mv "$checkout/architecture/controls.sh.bak" "$checkout/architecture/controls.sh"
 start_window server
 launched 1
 expect "$checkout/architecture/run.sh" "$(tail -n 1 "$fixture/launches" | cut -f 1)"
 stop_server
-echo 'lane-test: start, stop, worktrees, process identity, sweep, status, the time window and the daily cap pass'
+echo 'lane-test: start, stop, worktrees, process identity, sweep, status, the time window, the daily cap and the provider pin pass'

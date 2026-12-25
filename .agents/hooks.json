@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "if [ \"${HARNESS_OWNER_SESSION:-0}\" = 1 ]; then [ -n \"${CLAUDE_PROJECT_DIR:-}\" ] && out=$(bash \"${CLAUDE_PROJECT_DIR:-}/architecture/owner/guard.sh\" --agy 2>/dev/null) && [ -n \"$out\" ] && printf '%s\\n' \"$out\" || printf '{\"decision\":\"deny\",\"reason\":\"owner guard: hook execution failed\"}\\n'; else printf '{\"decision\":\"allow\"}\\n'; fi"
+            "command": "if [ -n \"${HARNESS_PIN_GUARD:-}\" ] || [ \"${HARNESS_OWNER_SESSION:-0}\" = 1 ]; then call=$(cat); fi; out='{\"decision\":\"allow\"}'; ask() { name=$1 guard=$2; shift 2; [ -n \"$guard\" ] && out=$(printf '%s' \"$call\" | bash \"$guard\" --agy \"$@\" 2>/dev/null) && [ -n \"$out\" ] || out=\"{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"$name guard: hook execution failed\\\"}\"; }; if [ -n \"${HARNESS_PIN_GUARD:-}\" ]; then ask pin \"$HARNESS_PIN_GUARD\" --pin agy; fi; if [ \"$out\" = '{\"decision\":\"allow\"}' ] && [ \"${HARNESS_OWNER_SESSION:-0}\" = 1 ]; then ask owner \"${CLAUDE_PROJECT_DIR:+$CLAUDE_PROJECT_DIR/architecture/owner/guard.sh}\"; fi; printf '%s\\n' \"$out\""
           }
         ]
       }

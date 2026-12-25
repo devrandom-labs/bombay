@@ -64,7 +64,7 @@ controls_clear_expired 0
 controls_save "deadline=$((noon + 7200))"
 controls_read
 expect "$((noon + 7200))" "$controls_deadline" 'saved deadline'
-report() { printf 'controls: deadline=%s daily=%s; running lanes and the owner loop take them at their next pass' "$@"; }
+report() { printf 'controls: deadline=%s daily=%s provider=auto; running lanes and the owner loop take them at their next pass' "$@"; }
 expect "$(report '2026-11-20 14:59' none)" "$(controls_report)" 'report of a deadline'
 controls_save deadline= daily=90m
 expect "$(report none 90m)" "$(controls_report)" 'report of a cap'
@@ -187,6 +187,80 @@ HARNESS_DAILY_RUNTIME='' controls_seed_daily
 HARNESS_DAILY_RUNTIME=5 refused '5 is not a duration from 1m to 999h, such as 90m or 1h30m' controls_seed_daily
 [ ! -e "$controls_file" ] || fail 'an invalid default wrote the file'
 
+# The provider pin.
+controls_plan '' '' '' agy
+expect 'provider=agy' "${controls_changes[*]}" 'a plan of a pin'
+controls_plan --for 2h 1h claude
+expect "deadline=$((noon + 7200)) daily=1h provider=claude" "${controls_changes[*]}" 'a plan of every flag'
+for bad in gemini Claude 'agy claude' none; do
+  refused "$bad is not a provider; use auto, claude or agy" controls_plan --for 2h '' "$bad"
+done
+[ ! -e "$controls_file" ] || fail 'a plan of a pin wrote the controls file'
+controls_read
+expect auto "$controls_provider" 'no file is no pin'
+export HARNESS_LEAD='claude -p project' HARNESS_AGY_LEAD='/opt/bin/agy project'
+lead_is() { # wanted variable, provider, STEP_LEAD
+  controls_save "provider=$2"
+  controls_read
+  expect "$1" "$(STEP_LEAD=$3 controls_lead_var)" "the lead under $2 for <$3>"
+}
+lead_is STEP_LEAD auto 'claude -p x'
+lead_is STEP_LEAD auto 'agy x'
+lead_is STEP_LEAD auto 'bash lead.sh'
+lead_is STEP_LEAD claude '/usr/bin/claude -p x'
+lead_is HARNESS_LEAD claude 'agy x'
+lead_is HARNESS_LEAD claude 'antigravity x'
+lead_is HARNESS_LEAD claude ''
+lead_is STEP_LEAD agy 'agy x'
+lead_is STEP_LEAD agy 'antigravity x'
+lead_is HARNESS_AGY_LEAD agy 'claude -p x'
+lead_is HARNESS_AGY_LEAD agy ''
+STEP_LEAD='bash lead.sh' refused 'pinned to agy; STEP_LEAD is not a claude or agy command' controls_lead_var
+HARNESS_AGY_LEAD='claude -p' STEP_LEAD='claude -p x' refused 'pinned to agy; HARNESS_AGY_LEAD does not start agy' controls_lead_var
+allows() { local code=0; controls_pin_allows "$2" || code=$?; expect "$1" "$code" "$controls_provider allows $2"; }
+allows 0 agy; allows 1 claude; allows 1 custom
+
+# The PATH of a session starts with programs that refuse the other provider.
+bins=$controls_state/pin-bin
+shim() { # name, provider it refuses, pin
+  local code=0 output
+  output=$("$bins/$3/$1" -p x 2>&1) || code=$?
+  expect "75 budget: $2 refused: pinned to $3" "$code $output" "the $1 of $3"
+}
+expect "$bins/agy:$PATH" "$(controls_path)" 'the folder of the pin is first'
+expect "$bins/agy::/a::$PATH:" "$(PATH=":/a::$PATH:"; controls_path)" 'empty entries stay'
+shim claude claude agy
+expect claude "$(ls -A "$bins/agy")" 'the programs of the pin agy'
+before=$(ls -i "$bins/agy/claude")
+controls_path > /dev/null
+expect "$before" "$(ls -i "$bins/agy/claude")" 'an unchanged program is not written again'
+printf '#!/bin/sh\nexit 0\n' > "$bins/agy/claude"
+controls_path > /dev/null
+shim claude claude agy
+chmod 644 "$bins/agy/claude"
+controls_path > /dev/null
+shim claude claude agy
+pinned=$(controls_path)
+controls_save provider=claude
+controls_read
+# A PATH that an earlier pinned session left keeps nothing of that pin.
+expect "$bins/claude:$PATH" "$(PATH=$pinned; controls_path)" 'the PATH of the other pin'
+expect 'agy antigravity' "$(ls -A "$bins/claude" | tr '\n' ' ' | sed 's/ $//')" 'the programs of the pin claude'
+shim agy agy claude
+shim antigravity agy claude
+controls_save provider=auto
+controls_read
+expect "$PATH" "$(PATH=$pinned; controls_path)" 'the PATH without a pin'
+expect "$PATH" "$(controls_path)" 'an ordinary PATH'
+(
+  controls_state='' controls_provider=agy
+  refused 'cannot write the provider pin in the missing state folder' controls_path
+)
+expect 'controls: deadline=none daily=none provider=auto; running lanes and the owner loop take them at their next pass' "$(controls_report)" 'report of no pin'
+controls_save provider=agy
+expect 'controls: deadline=none daily=none provider=agy; running lanes and the owner loop take them at their next pass' "$(controls_report)" 'report of a pin'
+rm "$controls_file"
+
 # A supervisor follows the controls that its own controls.sh names.
 mkdir "$work/old" "$work/first"
 echo '# no controls' > "$work/old/run.sh"
@@ -200,7 +274,8 @@ follows 0 "$work/first/run.sh" deadline
 follows 1 "$work/first/run.sh" daily
 follows 1 "$work/first/run.sh" deadline daily
 follows 0 "$architecture/run.sh" deadline daily
-follows 1 "$architecture/run.sh" deadline daily unknown
+follows 0 "$architecture/run.sh" deadline daily provider
+follows 1 "$architecture/run.sh" deadline daily provider unknown
 
 # A control that cannot be read is an error, not an open end.
 for bad in x 0 -5 12.5 1234567890123; do
@@ -212,4 +287,8 @@ for bad in x 5 0m 1000h ' 2h'; do
   printf 'daily=%s\n' "$bad" > "$controls_file"
   refused "$controls_file holds an invalid daily cap: $bad" controls_read
 done
-echo 'controls-test: durations, clock times, the file, its lock, the daily cap and invalid controls pass'
+for bad in x Claude 'agy ' 'claude agy'; do
+  printf 'provider=%s\n' "$bad" > "$controls_file"
+  refused "$controls_file holds an invalid provider: $bad" controls_read
+done
+echo 'controls-test: durations, clock times, the file, its lock, the daily cap, the provider pin and invalid controls pass'
