@@ -108,7 +108,8 @@ impl<Identity: AppIdentity> AppLifecycle<Identity> {
     /// evidence, including failures, for the caller to judge.
     ///
     /// # Errors
-    /// Returns [`ShutdownError::Unjoined`] or [`ShutdownError::Mesh`].
+    /// Returns [`ShutdownError::Unjoined`] or, with the `remote` feature,
+    /// `ShutdownError::Mesh`.
     pub async fn shutdown_with_report(self) -> Result<ShutdownReport, ShutdownError> {
         shutdown_parts_with_report::<Identity>(self.custody, self.mesh).await
     }
@@ -156,8 +157,8 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     ///
     /// # Errors
     /// Returns [`StartupError::Stopped`] if the application was stopped or an
-    /// actor terminated before exposure, or [`StartupError::Mesh`] if route
-    /// exposure or discovery fails.
+    /// actor terminated before exposure, or, with the `remote` feature,
+    /// `StartupError::Mesh` if route exposure or discovery fails.
     pub async fn expose_mesh(
         mut self,
     ) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
@@ -317,7 +318,8 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     /// Shut down like [`Self::shutdown`] and return the complete [`ShutdownReport`].
     ///
     /// # Errors
-    /// Returns [`ShutdownError::Unjoined`] or [`ShutdownError::Mesh`].
+    /// Returns [`ShutdownError::Unjoined`] or, with the `remote` feature,
+    /// `ShutdownError::Mesh`.
     pub async fn shutdown_with_report(self) -> Result<ShutdownReport, ShutdownError> {
         self.inner.shutdown_with_report().await
     }
