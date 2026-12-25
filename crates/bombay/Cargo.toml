@@ -68,6 +68,7 @@ dhat = "0.3"
 loom = { version = "0.7.2", features = ["futures"] }
 proptest = { workspace = true }
 bombay-durable-drivers = { path = "../../tests/durable-drivers" }
+allocation-counter = "0.8.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
