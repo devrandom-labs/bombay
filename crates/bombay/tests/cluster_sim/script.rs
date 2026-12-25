@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::testing::LinkState;
+use crate::testing::sim::LinkState;
 
 use super::actor::AttemptId;
 

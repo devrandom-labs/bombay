@@ -24,7 +24,7 @@ use crate::ports::identity::{
 #[cfg(feature = "conformance")]
 use crate::ports::identity::{AuthorizationDenial, CallerSession};
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use crate::testing::{HostInput, HostStep, LinkError, SimHost};
+use crate::testing::sim::{HostInput, HostStep, LinkError, SimHost};
 
 use super::actor::{AttemptId, Effect, Expiry, Native, Notice, Ticket};
 use super::identity::{Directory, Policy, ProofError, Provider, deployment};

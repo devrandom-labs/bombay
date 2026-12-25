@@ -12,7 +12,7 @@ use crate::ports::identity::{
     ProofPurpose, ReplayRefusal, RequestBinding, RuntimeSessionId, VerificationFailure,
 };
 use crate::ports::transport::{Endpoint, Handoff};
-use crate::testing::{
+use crate::testing::sim::{
     ClusterSimulator, DropReason, HostId, LinkError, LinkState, PacketAction, PacketId,
     ScenarioEvent, ScenarioInput,
 };

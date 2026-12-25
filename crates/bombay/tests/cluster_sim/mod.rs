@@ -24,7 +24,7 @@ use crate::ports::identity::{
 #[cfg(feature = "conformance")]
 use crate::ports::identity::{AuthorizationDenial, InvalidEvidence};
 use crate::ports::transport::{Datagram, Endpoint, Handoff};
-use crate::testing::{
+use crate::testing::sim::{
     ClusterSimulator, DropReason, HostId, LinkError, PacketAction, PacketId, ScenarioEvent,
     ScenarioInput,
 };

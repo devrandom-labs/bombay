@@ -24,7 +24,7 @@ use crate::entity::durable::{Answer, DurableCall, DurableEntity};
 use crate::entity::{DirectoryConfig, EntityCapacity};
 use crate::ports::identity::ProtocolName;
 use crate::ports::transport::Endpoint;
-use crate::testing::{
+use crate::testing::sim::{
     ClusterSimulator, HostId, HostInput, HostStep, ScenarioEvent, ScenarioInput, SimHost,
 };
 

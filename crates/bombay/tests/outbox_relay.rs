@@ -23,7 +23,7 @@ use bombay::ports::outbox::{
     SystemOutboxClock, TerminalPoisonDisposition, UncertainPublication,
 };
 use bombay::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use bombay::testing::{
+use bombay::testing::sim::{
     ClusterSimulator, HostId, HostInput, HostStep, LinkState, PacketAction, PacketId,
     ScenarioEvent, ScenarioInput, SimHost,
 };

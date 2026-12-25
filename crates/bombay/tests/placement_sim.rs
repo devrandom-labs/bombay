@@ -28,7 +28,7 @@ use bombay::ports::placement::{
     Resources, ScopedActorId, StaticMembership, TenantId,
 };
 use bombay::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use bombay::testing::{
+use bombay::testing::sim::{
     ClusterSimulator, DropReason, HostId, HostInput, HostStep, LinkState, PacketAction, PacketId,
     ScenarioEvent, ScenarioInput, SimHost,
 };

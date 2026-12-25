@@ -27,9 +27,10 @@ use bombay::ports::identity::{
 };
 use bombay::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 use bombay::remote::{CredentialSource, MeshIdentity, Network, discovery, json};
-use bombay::testing::{
+use bombay::testing::SimulatedMeshIdentity;
+use bombay::testing::sim::{
     ClusterSimulator, HostId, HostInput, HostStep, PacketAction, PacketId, ScenarioEvent,
-    ScenarioInput, SimHost, SimulatedMeshIdentity,
+    ScenarioInput, SimHost,
 };
 
 const CALLER: HostId = HostId::new(0);

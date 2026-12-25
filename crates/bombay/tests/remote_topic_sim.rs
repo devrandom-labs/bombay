@@ -20,7 +20,7 @@ use bombay::ports::topic::{
     TopicProvenanceTracker, TopicPublisherId, TopicSequenceProvenance,
 };
 use bombay::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use bombay::testing::{
+use bombay::testing::sim::{
     ClusterSimulator, HostId, HostInput, HostStep, PacketAction, PacketId, ScenarioEvent,
     ScenarioInput, SimHost,
 };
