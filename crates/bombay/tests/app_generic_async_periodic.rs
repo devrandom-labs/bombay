@@ -551,32 +551,47 @@ async fn a_periodic_actor_ticks_between_concurrent_method_calls() {
     let heartbeat = app.actor::<Heartbeat, _>();
 
     assert_eq!(next_beats(&mut received, 3).await, [1, 2, 3]);
-    let observed = concurrent_ticks(&heartbeat).await;
-    assert!(observed.windows(2).all(|pair| pair[0] <= pair[1]));
-    assert!(observed[0] >= 3, "the calls observe the ticks already run");
+    for observed in concurrent_ticks(&heartbeat).await {
+        assert!(observed[0] >= 3, "a call observes the ticks already run");
+        assert!(
+            observed.windows(2).all(|pair| pair[0] <= pair[1]),
+            "one caller's sequential calls never see the ticks go back: {observed:?}"
+        );
+    }
     within(app.shutdown())
         .await
         .expect("the application retires");
 }
 
-/// Four concurrent `ticks` calls through clones of one reference.
-async fn concurrent_ticks(heartbeat: &ActorRef<Heartbeat>) -> Vec<u64> {
-    let calls: Vec<_> = (0..4)
+/// Four concurrent callers, each calling `ticks` in sequence until its answer
+/// has changed twice, so ticks ran between its calls. Answers stay in each caller's own order.
+async fn concurrent_ticks(heartbeat: &ActorRef<Heartbeat>) -> Vec<Vec<u64>> {
+    let callers: Vec<_> = (0..4)
         .map(|_| {
             let heartbeat = heartbeat.clone();
-            tokio::spawn(async move { heartbeat.ticks().await })
+            tokio::spawn(async move {
+                let mut observed = vec![heartbeat.ticks().await?];
+                let mut changes = 0;
+                while changes < 2 {
+                    let ticks = heartbeat.ticks().await?;
+                    if observed.last() != Some(&ticks) {
+                        changes += 1;
+                    }
+                    observed.push(ticks);
+                }
+                Ok::<_, LocalCallError>(observed)
+            })
         })
         .collect();
-    let mut observed = Vec::with_capacity(calls.len());
-    for call in calls {
+    let mut observed = Vec::with_capacity(callers.len());
+    for caller in callers {
         observed.push(
-            within(call)
+            within(caller)
                 .await
                 .expect("the caller task")
                 .expect("the periodic actor answers"),
         );
     }
-    observed.sort_unstable();
     observed
 }
 

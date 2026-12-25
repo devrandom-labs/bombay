@@ -139,7 +139,9 @@ impl<A: RegisteredActor> ActorRef<A> {
     /// `Result<(), LocalTrySendError<()>>` without waiting for capacity.
     ///
     /// Methods returning a value or taking a [`ReplyHandle`] are absent: an
-    /// attempt observes admission only, never an answer.
+    /// attempt observes admission only, never an answer. Every `async fn`
+    /// method is absent too, even one returning `()`: its effect ends after
+    /// the turn, which an attempt cannot observe.
     ///
     /// For external boundaries only: a `Service`, an Axum route, an
     /// orchestrator. Never call it inside a `Behavior` transition or an actor

@@ -184,6 +184,21 @@ pub(crate) fn without_self(ty: &Type, actor: &Type) -> Type {
             *array.elem = without_self(&array.elem, actor);
             Type::Array(array)
         }
+        Type::Reference(reference) => {
+            let mut reference = reference.clone();
+            *reference.elem = without_self(&reference.elem, actor);
+            Type::Reference(reference)
+        }
+        Type::Slice(slice) => {
+            let mut slice = slice.clone();
+            *slice.elem = without_self(&slice.elem, actor);
+            Type::Slice(slice)
+        }
+        Type::Ptr(pointer) => {
+            let mut pointer = pointer.clone();
+            *pointer.elem = without_self(&pointer.elem, actor);
+            Type::Ptr(pointer)
+        }
         Type::Group(group) => without_self(&group.elem, actor),
         Type::Paren(paren) => without_self(&paren.elem, actor),
         Type::Tuple(tuple) => {
@@ -776,7 +791,7 @@ pub(crate) fn call_type(
         };
         quote! {
             #(#conditions)*
-            Call::#name(#(#positions,)* #reply) => { #body }
+            __BombayCall::#name(#(#positions,)* #reply) => { #body }
         }
     });
     let unread = calls.iter().map(|call| {
@@ -784,7 +799,7 @@ pub(crate) fn call_type(
         let conditions = &call.conditions;
         quote! {
             #(#conditions)*
-            Call::#name(.., #reply) => #reply.settle_unread(),
+            __BombayCall::#name(.., #reply) => #reply.settle_unread(),
         }
     });
     let phantom = generics.phantom_variant();
@@ -793,8 +808,8 @@ pub(crate) fn call_type(
         .as_ref()
         .map(|_| {
             (
-                quote!(Call::__BombayPhantom(#never, _) => match #never {}),
-                quote!(Call::__BombayPhantom(#never, _) => match *#never {}),
+                quote!(__BombayCall::__BombayPhantom(#never, _) => match #never {}),
+                quote!(__BombayCall::__BombayPhantom(#never, _) => match *#never {}),
             )
         })
         .unzip();
@@ -805,22 +820,22 @@ pub(crate) fn call_type(
             non_camel_case_types,
             reason = "one generated call per actor method, named after it"
         )]
-        pub enum Call #impl_generics #where_clause {
+        pub enum __BombayCall #impl_generics #where_clause {
             #(#variants,)*
             #phantom
         }
 
         impl #impl_generics #bombay::MethodCalls for #actor #where_clause {
-            type Call = Call #ty_generics;
+            type Call = __BombayCall #ty_generics;
 
-            fn answer(&mut self, call: Call #ty_generics) -> #bombay::Answer {
+            fn answer(&mut self, call: __BombayCall #ty_generics) -> #bombay::Answer {
                 match call {
                     #(#answers)*
                     #phantom_answer
                 }
             }
 
-            fn settle_unread(call: &mut Call #ty_generics) {
+            fn settle_unread(call: &mut __BombayCall #ty_generics) {
                 match call {
                     #(#unread)*
                     #phantom_unread

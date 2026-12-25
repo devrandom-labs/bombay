@@ -123,12 +123,12 @@ fn remote_client(
     quote! {
         #[doc(hidden)]
         #[allow(missing_docs, reason = "generated remote client reached through `RemoteRef`")]
-        pub struct RemoteClient<#identity: #bombay::remote::MeshIdentity> {
+        pub struct __BombayRemoteClient<#identity: #bombay::remote::MeshIdentity> {
             #caller: #bombay::remote::RemoteCaller<#identity>,
         }
 
         impl<#identity: #bombay::remote::MeshIdentity> ::core::clone::Clone
-            for RemoteClient<#identity>
+            for __BombayRemoteClient<#identity>
         {
             fn clone(&self) -> Self {
                 Self {
@@ -139,7 +139,7 @@ fn remote_client(
 
         impl<#identity: #bombay::remote::MeshIdentity>
             ::core::convert::From<#bombay::remote::RemoteCaller<#identity>>
-            for RemoteClient<#identity>
+            for __BombayRemoteClient<#identity>
         {
             fn from(#caller: #bombay::remote::RemoteCaller<#identity>) -> Self {
                 Self {
@@ -148,7 +148,7 @@ fn remote_client(
             }
         }
 
-        impl<#identity: #bombay::remote::MeshIdentity> RemoteClient<#identity> {
+        impl<#identity: #bombay::remote::MeshIdentity> __BombayRemoteClient<#identity> {
             #(#methods)*
         }
     }
@@ -200,7 +200,7 @@ fn remote_fan_out_client(
     quote! {
         #[doc(hidden)]
         #[allow(missing_docs, reason = "generated read-only fan-out client reached through `RemoteFanOutRef`")]
-        pub struct RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> {
+        pub struct __BombayRemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> {
             #[allow(
                 dead_code,
                 reason = "write-only remote actors project a zero-method fan-out client"
@@ -209,7 +209,7 @@ fn remote_fan_out_client(
         }
 
         impl<#identity: #bombay::remote::MeshIdentity> ::core::clone::Clone
-            for RemoteFanOutClient<#identity>
+            for __BombayRemoteFanOutClient<#identity>
         {
             fn clone(&self) -> Self {
                 Self {
@@ -220,7 +220,7 @@ fn remote_fan_out_client(
 
         impl<#identity: #bombay::remote::MeshIdentity>
             ::core::convert::From<#bombay::remote::FanOutCaller<#identity>>
-            for RemoteFanOutClient<#identity>
+            for __BombayRemoteFanOutClient<#identity>
         {
             fn from(#caller: #bombay::remote::FanOutCaller<#identity>) -> Self {
                 Self {
@@ -229,7 +229,7 @@ fn remote_fan_out_client(
             }
         }
 
-        impl<#identity: #bombay::remote::MeshIdentity> RemoteFanOutClient<#identity> {
+        impl<#identity: #bombay::remote::MeshIdentity> __BombayRemoteFanOutClient<#identity> {
             #(#methods)*
         }
     }
@@ -437,7 +437,7 @@ fn keyed_remote_actor(
     route: &KeyedRoute,
 ) -> TokenStream2 {
     let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
-    let local_client = quote!(Client #ty_generics);
+    let local_client = quote!(__BombayClient #ty_generics);
     let KeyedRoute { key_ty, wire_mode } = route;
     let wire_mode = *wire_mode;
     let keyed_dispatched = calls
@@ -447,15 +447,15 @@ fn keyed_remote_actor(
         impl #impl_generics #bombay::remote::KeyedRemoteActor for #actor #where_clause {
             type RouteKey = #key_ty;
 
-            async fn dispatch_keyed<Target>(
-                pool: &Target,
+            async fn dispatch_keyed<__BombayTarget>(
+                pool: &__BombayTarget,
                 call: #bombay::remote::InboundCall,
             ) -> ::core::result::Result<
                 #bombay::remote::CallOutput,
                 #bombay::remote::DispatchError,
             >
             where
-                Target: #bombay::remote::KeyedActorTarget<Self, Self::RouteKey>,
+                __BombayTarget: #bombay::remote::KeyedActorTarget<Self, Self::RouteKey>,
             {
                 match call.method() {
                     #(#keyed_dispatched)*
@@ -479,7 +479,7 @@ pub(crate) fn remote_actor(
     generics.require_concrete_wire(calls)?;
     let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
     let (protocol_generics, _, _) = generics.unbounded.split_for_impl();
-    let local_client = quote!(Client #ty_generics);
+    let local_client = quote!(__BombayClient #ty_generics);
     let protocol = protocol_name(actor, remote)?;
     let identity = Ident::new("__BombayMeshIdentity", Span::mixed_site());
     let caller = Ident::new("__bombay_caller", Span::mixed_site());
@@ -524,7 +524,7 @@ pub(crate) fn remote_actor(
 
         impl #protocol_generics #bombay::remote::RemoteProtocol for #actor {
             const PROTOCOL: &'static str = #protocol;
-            type RemoteClient<#identity: #bombay::remote::MeshIdentity> = RemoteClient<#identity>;
+            type RemoteClient<#identity: #bombay::remote::MeshIdentity> = __BombayRemoteClient<#identity>;
 
             fn operation_permission(
                 method: &str,
@@ -548,7 +548,7 @@ pub(crate) fn remote_actor(
 
         impl #protocol_generics #bombay::remote::RemoteFanOutProtocol for #actor {
             type RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> =
-                RemoteFanOutClient<#identity>;
+                __BombayRemoteFanOutClient<#identity>;
         }
 
         impl #impl_generics #bombay::remote::RemoteActor for #actor #where_clause {

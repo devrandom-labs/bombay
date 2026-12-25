@@ -422,7 +422,7 @@ fn expand_method_calls(
 
             impl #impl_generics #bombay::RegisteredActor for #actor #where_clause {
                 type Behavior = #bombay::prelude::StopOnShutdown<#bombay::MethodActor<#actor>>;
-                type Client = Client #ty_generics;
+                type Client = __BombayClient #ty_generics;
 
                 fn into_behavior(self) -> Self::Behavior {
                     #bombay::prelude::StopOnShutdown::new(#bombay::MethodActor::new(self))
@@ -444,6 +444,9 @@ fn expand_method_calls(
 
 #[cfg(test)]
 mod tests {
+    use quote::ToTokens;
+
+    use super::method::without_self;
     use super::*;
 
     fn json_remote() -> RemoteArg {
@@ -485,8 +488,8 @@ mod tests {
             },
             None,
         );
-        assert!(expanded.contains("pub enum Call < S : Store , const N : usize >"));
-        assert!(expanded.contains("__BombayPhantom (:: core :: convert :: Infallible , :: core :: marker :: PhantomData < fn () -> (S ,) > ,)"));
+        assert!(expanded.contains("pub enum __BombayCall < S : Store , const N : usize >"));
+        assert!(expanded.contains("__BombayPhantom (:: core :: convert :: Infallible , :: core :: marker :: PhantomData < fn () -> (:: core :: marker :: PhantomData < S > ,) > ,)"));
         assert!(expanded.contains("S : 'static"));
         assert!(expanded.contains("S :: Key : :: core :: marker :: Send + 'static"));
         assert!(expanded.contains("Directory < S , N > : :: core :: marker :: Send + 'static"));
@@ -518,9 +521,9 @@ mod tests {
                 .contains("Lookup < S > : :: core :: clone :: Clone + :: core :: marker :: Sync")
         );
         let try_tell = expanded
-            .split("impl < S : Store > TryTellClient < S >")
+            .split("impl < S : Store > __BombayTryTellClient < S >")
             .nth(1)
-            .expect("TryTellClient methods emitted");
+            .expect("__BombayTryTellClient methods emitted");
         assert!(
             !try_tell
                 .split("TryTellCalls")
@@ -559,7 +562,80 @@ mod tests {
             "impl < S > :: bombay :: remote :: RemoteFanOutProtocol for Directory < S > {"
         ));
         assert!(expanded.contains("impl < S : Store > :: bombay :: remote :: RemoteActor for Directory < S > where S : Clone"));
-        assert!(expanded.contains("< Client < S > > :: get"));
+        assert!(expanded.contains("< __BombayClient < S > > :: get"));
+    }
+
+    #[test]
+    fn relaxed_sized_bounds_reach_the_unbounded_protocol_impls() {
+        let remote = json_remote();
+        for implementation in [
+            parse_quote! {
+                impl<S: ?Sized + Store> Shared<S> { pub fn len(&self) -> u64 { 0 } }
+            },
+            parse_quote! {
+                impl<S> Shared<S> where S: Store + ?Sized { pub fn len(&self) -> u64 { 0 } }
+            },
+        ] {
+            let expanded = expansion(implementation, Some(&remote));
+            assert!(expanded.contains(
+                "impl < S : ? Sized > :: bombay :: remote :: RemoteProtocol for Shared < S > {"
+            ));
+            assert!(expanded.contains(
+                "impl < S : ? Sized > :: bombay :: remote :: RemoteFanOutProtocol for Shared < S > {"
+            ));
+        }
+    }
+
+    #[test]
+    fn only_a_leading_path_segment_or_const_expression_names_a_parameter() {
+        let generics = ActorGenerics::new(&parse_quote!(<State, const N: usize>))
+            .expect("type and const parameters are accepted");
+        let mentioning: [Type; 14] = [
+            parse_quote!(State),
+            parse_quote!(State::Key),
+            parse_quote!(<State as Store>::Key),
+            parse_quote!(<u8 as Into<State>>::Output),
+            parse_quote!(api::Page<State>),
+            parse_quote!(Page<N>),
+            parse_quote!(Page<{ N + 1 }>),
+            parse_quote!([u8; N]),
+            parse_quote!(&'static [State]),
+            parse_quote!(*const State),
+            parse_quote!((u8, State)),
+            parse_quote!(fn(u8) -> State),
+            parse_quote!(Box<dyn Fn(State) -> u8>),
+            parse_quote!(Box<dyn Iterator<Item = State>>),
+        ];
+        for ty in &mentioning {
+            assert!(generics.mentions(ty), "{}", quote!(#ty));
+        }
+        let concrete: [Type; 6] = [
+            parse_quote!(api::State),
+            parse_quote!(::State),
+            parse_quote!(<u8 as api::State>::N),
+            parse_quote!(Box<dyn Iterator<State = u8>>),
+            parse_quote!(Vec<api::State>),
+            parse_quote!([api::State; 4]),
+        ];
+        for ty in &concrete {
+            assert!(!generics.mentions(ty), "{}", quote!(#ty));
+        }
+    }
+
+    #[test]
+    fn self_names_the_actor_behind_references_slices_and_pointers() {
+        let actor: Type = parse_quote!(Node<S>);
+        for (written, named) in [
+            (parse_quote!(&'static Self), parse_quote!(&'static Node<S>)),
+            (parse_quote!(Box<[Self]>), parse_quote!(Box<[Node<S>]>)),
+            (parse_quote!(*const Self), parse_quote!(*const Node<S>)),
+        ] {
+            let (written, named): (Type, Type) = (written, named);
+            assert_eq!(
+                without_self(&written, &actor).to_token_stream().to_string(),
+                named.to_token_stream().to_string()
+            );
+        }
     }
 
     #[test]
@@ -677,12 +753,12 @@ mod tests {
         assert!(expanded.contains("call_with_permission"));
         assert!(expanded.contains("read_fan_out"));
         let fan_out_section = expanded
-            .split("pub struct RemoteFanOutClient")
+            .split("pub struct __BombayRemoteFanOutClient")
             .nth(1)
-            .expect("RemoteFanOutClient emitted")
+            .expect("__BombayRemoteFanOutClient emitted")
             .split("impl :: actor_runtime :: remote :: RemoteActor")
             .next()
-            .expect("RemoteActor follows RemoteFanOutClient");
+            .expect("RemoteActor follows __BombayRemoteFanOutClient");
         assert!(fan_out_section.contains("async fn balance"));
         assert!(!fan_out_section.contains("async fn deposit"));
         assert!(!fan_out_section.contains("async fn halt"));

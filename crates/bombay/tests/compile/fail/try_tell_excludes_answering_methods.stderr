@@ -1,17 +1,17 @@
-error[E0599]: no method named `current_total` found for struct `TryTellClient` in the current scope
+error[E0599]: no method named `current_total` found for struct `__BombayTryTellClient` in the current scope
   --> tests/compile/fail/try_tell_excludes_answering_methods.rs:24:47
    |
  7 | #[bombay::actor]
    | ---------------- method `current_total` not found for this struct
 ...
 24 |     let _answer = ActorRef::try_tell(counter).current_total();
-   |                                               ^^^^^^^^^^^^^ method not found in `TryTellClient`
+   |                                               ^^^^^^^^^^^^^ method not found in `__BombayTryTellClient`
 
-error[E0599]: no method named `reset_later` found for struct `TryTellClient` in the current scope
+error[E0599]: no method named `reset_later` found for struct `__BombayTryTellClient` in the current scope
   --> tests/compile/fail/try_tell_excludes_answering_methods.rs:25:49
    |
  7 | #[bombay::actor]
    | ---------------- method `reset_later` not found for this struct
 ...
 25 |     let _deferred = ActorRef::try_tell(counter).reset_later();
-   |                                                 ^^^^^^^^^^^ method not found in `TryTellClient`
+   |                                                 ^^^^^^^^^^^ method not found in `__BombayTryTellClient`

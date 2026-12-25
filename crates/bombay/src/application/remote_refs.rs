@@ -161,8 +161,10 @@ impl<A: RemoteProtocol, Id: MeshIdentity> fmt::Debug for RemoteRef<A, Id> {
 /// Live typed fan-out read handle across a validated bounded set of peer nodes (`QUERY-01..04`).
 ///
 /// Dereferences to `A::RemoteFanOutClient<Id>`, which projects only `ReadOnly`
-/// (`&self` with `OperationPermission::Send`) methods. Mutating (`&mut self`) and
-/// lifecycle (`stop` / `administer`) methods do not exist on the fan-out client:
+/// methods with `OperationPermission::Send`: a synchronous `&self` method, or an
+/// `async fn(&self)` marked `#[bombay(read_only)]`. Mutating (`&mut self`,
+/// unmarked `async fn(&self)` or `#[bombay(mutating)]`) and lifecycle (`stop` /
+/// `administer`) methods do not exist on the fan-out client:
 ///
 /// ```compile_fail,E0599
 /// use bombay::prelude::*;
@@ -220,6 +222,46 @@ impl<A: RemoteProtocol, Id: MeshIdentity> fmt::Debug for RemoteRef<A, Id> {
 ///
 /// async fn cannot_fan_out_administer<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Admin, Id>) {
 ///     let _ = fan_out.inspect_admin().await;
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use bombay::prelude::*;
+/// use bombay::remote::RemoteFanOutRef;
+///
+/// #[derive(Clone, Default)]
+/// struct Audited { value: u64 }
+///
+/// #[bombay::actor(remote)]
+/// impl Audited {
+///     async fn audit(&self) -> u64 { self.value }
+///     #[bombay(read_only)]
+///     async fn balance(&self) -> u64 { self.value }
+/// }
+///
+/// async fn cannot_fan_out_unmarked_async<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Audited, Id>) {
+///     let _ = fan_out.balance().await;
+///     let _ = fan_out.audit().await;
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use bombay::prelude::*;
+/// use bombay::remote::RemoteFanOutRef;
+///
+/// #[derive(Default)]
+/// struct Touched { value: u64 }
+///
+/// #[bombay::actor(remote)]
+/// impl Touched {
+///     #[bombay(mutating)]
+///     const fn touch(&self) -> u64 { self.value }
+///     const fn value(&self) -> u64 { self.value }
+/// }
+///
+/// async fn cannot_fan_out_marked_mutating<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Touched, Id>) {
+///     let _ = fan_out.value().await;
+///     let _ = fan_out.touch().await;
 /// }
 /// ```
 pub struct RemoteFanOutRef<A: RemoteFanOutProtocol, Id: MeshIdentity> {

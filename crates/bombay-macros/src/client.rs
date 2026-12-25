@@ -32,7 +32,7 @@ fn client_method_tokens(
             #(, #arguments: #argument_types)*
         ) -> ::core::result::Result<#output, #bombay::LocalCallError> {
             self.local
-                .call_method(move |#reply| Call::#name(#(#arguments,)* #reply))
+                .call_method(move |#reply| __BombayCall::#name(#(#arguments,)* #reply))
                 .await
         }
     }
@@ -60,7 +60,7 @@ fn forward_method_tokens(
         ) -> #bombay::Answer {
             self.local
                 .deliver_with_reply(#forwarded_reply, move |#reply| {
-                    Call::#name(#(#arguments,)* #reply)
+                    __BombayCall::#name(#(#arguments,)* #reply)
                 })
         }
     }
@@ -80,7 +80,7 @@ fn cast_method_tokens(call: &CallMethod<'_>, bombay: &TokenStream2) -> TokenStre
             #(, #arguments: #argument_types)*
         ) -> #bombay::Answer {
             self.local
-                .deliver(Call::#name(#(#arguments,)* #bombay::CallReply::detached()))
+                .deliver(__BombayCall::#name(#(#arguments,)* #bombay::CallReply::detached()))
         }
     }
 }
@@ -107,7 +107,7 @@ fn try_tell_method_tokens(call: &CallMethod<'_>, bombay: &TokenStream2) -> Token
             #(, #arguments: #argument_types)*
         ) -> ::core::result::Result<(), #bombay::LocalTrySendError<()>> {
             self.local
-                .try_send(Call::#name(#(#arguments,)* #bombay::CallReply::detached()))
+                .try_send(__BombayCall::#name(#(#arguments,)* #bombay::CallReply::detached()))
                 .map_err(|refused| refused.map_message(|_| ()))
         }
     }
@@ -142,11 +142,11 @@ pub(crate) fn client(
     quote! {
         #[doc(hidden)]
         #[allow(missing_docs, reason = "generated client reached through `ActorRef`")]
-        pub struct Client #impl_generics #where_clause {
+        pub struct __BombayClient #impl_generics #where_clause {
             local: #bombay::LocalClient<#actor>,
         }
 
-        impl #impl_generics ::core::clone::Clone for Client #ty_generics #where_clause {
+        impl #impl_generics ::core::clone::Clone for __BombayClient #ty_generics #where_clause {
             fn clone(&self) -> Self {
                 Self {
                     local: ::core::clone::Clone::clone(&self.local),
@@ -154,45 +154,45 @@ pub(crate) fn client(
             }
         }
 
-        impl #impl_generics ::core::convert::From<#bombay::LocalClient<#actor>> for Client #ty_generics #where_clause {
+        impl #impl_generics ::core::convert::From<#bombay::LocalClient<#actor>> for __BombayClient #ty_generics #where_clause {
             fn from(local: #bombay::LocalClient<#actor>) -> Self {
                 Self { local }
             }
         }
 
-        impl #impl_generics ::core::convert::AsRef<#bombay::LocalClient<#actor>> for Client #ty_generics #where_clause {
+        impl #impl_generics ::core::convert::AsRef<#bombay::LocalClient<#actor>> for __BombayClient #ty_generics #where_clause {
             fn as_ref(&self) -> &#bombay::LocalClient<#actor> {
                 &self.local
             }
         }
 
-        impl #impl_generics Client #ty_generics #where_clause {
+        impl #impl_generics __BombayClient #ty_generics #where_clause {
             #(#methods)*
         }
 
         #[doc(hidden)]
         #[allow(missing_docs, reason = "generated forward client reached through `ActorRef::forward`")]
-        pub struct ForwardClient #impl_generics #where_clause {
+        pub struct __BombayForwardClient #impl_generics #where_clause {
             local: #bombay::LocalClient<#actor>,
         }
 
-        impl #impl_generics ::core::convert::From<#bombay::LocalClient<#actor>> for ForwardClient #ty_generics #where_clause {
+        impl #impl_generics ::core::convert::From<#bombay::LocalClient<#actor>> for __BombayForwardClient #ty_generics #where_clause {
             fn from(local: #bombay::LocalClient<#actor>) -> Self {
                 Self { local }
             }
         }
 
-        impl #impl_generics ForwardClient #ty_generics #where_clause {
+        impl #impl_generics __BombayForwardClient #ty_generics #where_clause {
             #(#forward_methods)*
         }
 
         impl #impl_generics #bombay::ForwardCalls for #actor #where_clause {
-            type ForwardClient = ForwardClient #ty_generics;
+            type ForwardClient = __BombayForwardClient #ty_generics;
         }
 
         #[doc(hidden)]
         #[allow(missing_docs, reason = "generated cast client reached through `ActorRef::cast`")]
-        pub struct CastClient #impl_generics #where_clause {
+        pub struct __BombayCastClient #impl_generics #where_clause {
             #[allow(
                 dead_code,
                 reason = "value-returning actors project a zero-method cast client"
@@ -200,23 +200,23 @@ pub(crate) fn client(
             local: #bombay::LocalClient<#actor>,
         }
 
-        impl #impl_generics ::core::convert::From<#bombay::LocalClient<#actor>> for CastClient #ty_generics #where_clause {
+        impl #impl_generics ::core::convert::From<#bombay::LocalClient<#actor>> for __BombayCastClient #ty_generics #where_clause {
             fn from(local: #bombay::LocalClient<#actor>) -> Self {
                 Self { local }
             }
         }
 
-        impl #impl_generics CastClient #ty_generics #where_clause {
+        impl #impl_generics __BombayCastClient #ty_generics #where_clause {
             #(#cast_methods)*
         }
 
         impl #impl_generics #bombay::CastCalls for #actor #where_clause {
-            type CastClient = CastClient #ty_generics;
+            type CastClient = __BombayCastClient #ty_generics;
         }
 
         #[doc(hidden)]
         #[allow(missing_docs, reason = "generated try-tell client reached through `ActorRef::try_tell`")]
-        pub struct TryTellClient #impl_generics #where_clause {
+        pub struct __BombayTryTellClient #impl_generics #where_clause {
             #[allow(
                 dead_code,
                 reason = "value-returning actors project a zero-method try-tell client"
@@ -224,18 +224,18 @@ pub(crate) fn client(
             local: #bombay::LocalClient<#actor>,
         }
 
-        impl #impl_generics ::core::convert::From<#bombay::LocalClient<#actor>> for TryTellClient #ty_generics #where_clause {
+        impl #impl_generics ::core::convert::From<#bombay::LocalClient<#actor>> for __BombayTryTellClient #ty_generics #where_clause {
             fn from(local: #bombay::LocalClient<#actor>) -> Self {
                 Self { local }
             }
         }
 
-        impl #impl_generics TryTellClient #ty_generics #where_clause {
+        impl #impl_generics __BombayTryTellClient #ty_generics #where_clause {
             #(#try_tell_methods)*
         }
 
         impl #impl_generics #bombay::TryTellCalls for #actor #where_clause {
-            type TryTellClient = TryTellClient #ty_generics;
+            type TryTellClient = __BombayTryTellClient #ty_generics;
         }
     }
 }
