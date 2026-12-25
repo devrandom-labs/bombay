@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.23.0...bombay-rs-v0.24.0) - 2026-12-25
+
+### Other
+
+- [**breaking**] remove non-Axum framed Unix IPC and unconditional tokio/net from core bombay ([#1035](https://github.com/devrandom-labs/bombay/pull/1035))
+- *(remote)* close the live campaign runner's open Lows (#486 Step 3d) ([#1034](https://github.com/devrandom-labs/bombay/pull/1034))
+
 ## [0.23.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.22.0...bombay-rs-v0.23.0) - 2026-12-25
 
 ### Added
