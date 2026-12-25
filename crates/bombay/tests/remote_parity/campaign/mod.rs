@@ -7,6 +7,7 @@ mod law;
 mod live_peer;
 mod live_runner;
 mod sim_runner;
+mod sim_topology;
 
 use core::num::NonZeroU64;
 use std::time::Instant;

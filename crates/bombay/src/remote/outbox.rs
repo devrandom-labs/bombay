@@ -41,7 +41,9 @@ use exposure::OutboxAdmission;
 pub(crate) use exposure::OutboxExposures;
 pub use exposure::{InboundOutboxDelivery, OutboxDeliveryOutcome, OutboxExposure, OutboxResponder};
 pub(crate) use wire::is_outbox_protocol;
-use wire::{OUTBOX_DELIVER_OPERATION, WireOutboxReply, WireOutboxReplyOutcome, WireOutboxRequest};
+pub(super) use wire::{
+    OUTBOX_DELIVER_OPERATION, WireOutboxReply, WireOutboxReplyOutcome, WireOutboxRequest,
+};
 pub use wire::{OUTBOX_WIRE_SCHEMA_VERSION, OutboxRouteError, outbox_key, outbox_protocol_name};
 
 /// Validated target mesh node resolved for one durable outbox recipient stream.
