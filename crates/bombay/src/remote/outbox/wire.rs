@@ -22,7 +22,7 @@ const OUTBOX_PROTOCOL_PREFIX: &str = "outbox/";
 const MAX_OUTBOX_FAMILY_BYTES: usize = 256 - OUTBOX_PROTOCOL_PREFIX.len();
 const OUTBOX_WIRE_VERSION: u64 = 1;
 
-pub(super) const OUTBOX_DELIVER_OPERATION: &str = "deliver";
+pub(in super::super) const OUTBOX_DELIVER_OPERATION: &str = "deliver";
 
 /// Pure route-syntax refusal for an outbox family, protocol name, or Zenoh route key.
 #[derive(Debug, thiserror::Error)]
@@ -185,7 +185,7 @@ impl From<&OwnedDeliveryToken> for WireDeliveryToken {
 // Intentionally omits `#[derive(Debug)]` so raw `payload`/`entity_id` bytes cannot leak to logs (`OBS-05`).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireOutboxRequest {
+pub(in super::super) struct WireOutboxRequest {
     pub(super) version: u64,
     pub(super) kind: WireOutboxRequestKind,
     pub(super) token: WireDeliveryToken,
@@ -196,11 +196,11 @@ pub(super) struct WireOutboxRequest {
     pub(super) payload: Vec<u8>,
 }
 
-pub(super) struct ValidatedOutboxPayload {
-    pub(super) stamp: OwnedOutboxStamp,
-    pub(super) recipient: OwnedStreamScope,
-    pub(super) acknowledgement: PublicationAck,
-    pub(super) payload: Arc<[u8]>,
+pub(in super::super) struct ValidatedOutboxPayload {
+    pub(in super::super) stamp: OwnedOutboxStamp,
+    pub(in super::super) recipient: OwnedStreamScope,
+    pub(in super::super) acknowledgement: PublicationAck,
+    pub(in super::super) payload: Arc<[u8]>,
 }
 
 fn parse_canonical_discriminator(raw: &str) -> Option<NonZeroU128> {
@@ -209,7 +209,7 @@ fn parse_canonical_discriminator(raw: &str) -> Option<NonZeroU128> {
 }
 
 impl WireOutboxRequest {
-    pub(super) fn from_dispatch(
+    pub(in super::super) fn from_dispatch(
         dispatch: &OutboxDispatch,
         recipient: &OwnedStreamScope,
         acknowledgement: PublicationAck,
@@ -226,7 +226,7 @@ impl WireOutboxRequest {
         }
     }
 
-    pub(super) fn into_validated(self) -> Option<ValidatedOutboxPayload> {
+    pub(in super::super) fn into_validated(self) -> Option<ValidatedOutboxPayload> {
         if self.version != OUTBOX_WIRE_VERSION || self.kind != WireOutboxRequestKind::DeliverV1 {
             return None;
         }
@@ -253,7 +253,7 @@ impl WireOutboxRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum WireOutboxReplyOutcome {
+pub(in super::super) enum WireOutboxReplyOutcome {
     Committed,
     Recorded,
     TransportAccepted,
@@ -275,16 +275,16 @@ impl From<OutboxDeliveryOutcome> for WireOutboxReplyOutcome {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireOutboxReply {
+pub(in super::super) struct WireOutboxReply {
     pub(super) version: u64,
     pub(super) kind: WireOutboxReplyKind,
     pub(super) attempt_epoch: u64,
     pub(super) attempt_revision: u64,
-    pub(super) outcome: WireOutboxReplyOutcome,
+    pub(in super::super) outcome: WireOutboxReplyOutcome,
 }
 
 impl WireOutboxReply {
-    pub(super) const fn new(
+    pub(in super::super) const fn new(
         epoch: HostingEpoch,
         revision: u64,
         outcome: OutboxDeliveryOutcome,
@@ -306,7 +306,7 @@ impl WireOutboxReply {
         }
     }
 
-    pub(super) const fn matches_dispatch(&self, dispatch: &OutboxDispatch) -> bool {
+    pub(in super::super) const fn matches_dispatch(&self, dispatch: &OutboxDispatch) -> bool {
         self.version == OUTBOX_WIRE_VERSION
             && matches!(self.kind, WireOutboxReplyKind::ReplyV1)
             && self.attempt_epoch == dispatch.epoch().get().get()

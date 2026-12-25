@@ -7,7 +7,7 @@
 use core::convert::Infallible;
 use core::num::NonZeroU64;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput,
@@ -16,17 +16,13 @@ use crate::ports::identity::{
 };
 use crate::ports::transport::Endpoint;
 use crate::remote::{RemoteCallError, RemoteRefusal};
-use crate::sim::{
-    ClusterSimulator, DropReason, HostId, LinkState, PacketAction, PacketId, ScenarioEvent,
-    ScenarioInput,
-};
+use crate::sim::{DropReason, LinkState, PacketId, ScenarioEvent};
 
 use super::super::scenario::CallSettlement;
 use super::super::sim_runner::{
     CALL_DEADLINE, CallMethod, CallTargetActor, CallerGrantState, CompatibilityProbe,
-    OutboundCallSpec, PACKET_LIMIT, PRIMARY_PROTOCOL, ParitySimConfig, ParitySimHost,
-    ParitySimInput, ParitySimObservation, ProofAuthenticity, ReplayEnforcement, protocol_name,
-    sim_deployment, start_host,
+    OutboundCallSpec, PRIMARY_PROTOCOL, ParitySimConfig, ParitySimHost, ParitySimInput,
+    ParitySimObservation, ProofAuthenticity, ReplayEnforcement, protocol_name, sim_deployment,
 };
 use super::fault::{
     DirectedLink, DistinctPair, Fault, FaultPlan, HEAL_ALL_STEP, Peer, PlacedFault, SkeletonStep,
@@ -37,12 +33,11 @@ use super::law::{
     HostRefusal, LawViolation, PreSendRefusal, Refusal, TimelineEvent, TimelineEventKind,
     classify_remote_call,
 };
+use super::sim_topology::{SimTopology, host_id_peer};
 use super::{
     CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, PeerGeneration, Substrate,
 };
 
-const CALLER_HOST_ID: HostId = HostId::new(0);
-const PRIMARY_HOST_ID: HostId = HostId::new(1);
 const ABSENT_PROTOCOL: &str = "AbsentActor";
 const DEFAULT_DISCOVERY_TTL_MS: NonZeroU64 =
     NonZeroU64::new(60_000).expect("positive discovery ttl");
@@ -179,26 +174,6 @@ fn host_advertisement(
     .expect("valid SIM host advertisement")
 }
 
-fn peer_host_id(peer: Peer) -> HostId {
-    match peer {
-        Peer::Caller => CALLER_HOST_ID,
-        Peer::Host => PRIMARY_HOST_ID,
-        Peer::Standby | Peer::Authority => {
-            panic!("2-peer SIM cluster has no HostId for {peer:?}")
-        }
-    }
-}
-
-fn host_id_peer(host: HostId) -> Peer {
-    if host == CALLER_HOST_ID {
-        Peer::Caller
-    } else if host == PRIMARY_HOST_ID {
-        Peer::Host
-    } else {
-        panic!("unknown 2-peer HostId {host:?}")
-    }
-}
-
 fn settlement_to_outcome(settlement: CallSettlement) -> CallerOutcome {
     match settlement {
         CallSettlement::Completed(value) => CallerOutcome::Completed(value),
@@ -234,12 +209,7 @@ struct PendingAttemptMeta {
 
 struct TwoPeerSimCluster {
     seed: CampaignSeed,
-    sim: ClusterSimulator<ParitySimHost>,
-    now: Duration,
-    endpoints: BTreeMap<Peer, Endpoint>,
-    generations: BTreeMap<Peer, u8>,
-    link_states: BTreeMap<DirectedLink, LinkState>,
-    deferred_packets: BTreeSet<PacketId>,
+    topology: SimTopology<ParitySimHost>,
     host_versions: VersionPair,
     adv_sequence: u64,
     host_adv: NodeAdvertisement,
@@ -264,47 +234,18 @@ impl TwoPeerSimCluster {
     }
 
     fn boot_with_replay(seed: CampaignSeed, replay_enforcement: ReplayEnforcement) -> Self {
-        let mut sim = ClusterSimulator::new(
-            vec![
-                ParitySimConfig::standard(),
-                ParitySimConfig {
-                    replay_enforcement,
-                    ..ParitySimConfig::standard()
-                },
-            ],
-            PACKET_LIMIT,
-        )
-        .expect("2-peer ParitySimHost cluster boots");
-        let caller_ep = start_host(&mut sim, CALLER_HOST_ID);
-        let host_ep = start_host(&mut sim, PRIMARY_HOST_ID);
-        let host_adv = host_advertisement(&host_ep, 1, VersionPair::V1_V1);
-
-        let mut endpoints = BTreeMap::new();
-        endpoints.insert(Peer::Caller, caller_ep);
-        endpoints.insert(Peer::Host, host_ep);
-
-        let mut generations = BTreeMap::new();
-        generations.insert(Peer::Caller, 1);
-        generations.insert(Peer::Host, 1);
-
-        let mut link_states = BTreeMap::new();
-        link_states.insert(
-            DirectedLink::new(Peer::Caller, Peer::Host).expect("distinct"),
-            LinkState::Connected,
+        let topology = SimTopology::boot(
+            ParitySimConfig::standard(),
+            ParitySimConfig {
+                replay_enforcement,
+                ..ParitySimConfig::standard()
+            },
         );
-        link_states.insert(
-            DirectedLink::new(Peer::Host, Peer::Caller).expect("distinct"),
-            LinkState::Connected,
-        );
+        let host_adv = host_advertisement(topology.endpoint(Peer::Host), 1, VersionPair::V1_V1);
 
         Self {
             seed,
-            sim,
-            now: Duration::ZERO,
-            endpoints,
-            generations,
-            link_states,
-            deferred_packets: BTreeSet::new(),
+            topology,
             host_versions: VersionPair::V1_V1,
             adv_sequence: 1,
             host_adv,
@@ -324,51 +265,37 @@ impl TwoPeerSimCluster {
         }
     }
 
-    fn is_connected(&self, from: Peer, to: Peer) -> bool {
-        DirectedLink::new(from, to)
-            .ok()
-            .and_then(|link| self.link_states.get(&link))
-            == Some(&LinkState::Connected)
-    }
-
     fn set_host_versions(&mut self, versions: VersionPair) {
         self.host_versions = versions;
+        self.readvertise_host();
+    }
+
+    fn readvertise_host(&mut self) {
         self.adv_sequence = self.adv_sequence.checked_add(1).expect("adv sequence fits");
-        let host_ep = self.endpoints.get(&Peer::Host).expect("host endpoint");
-        self.host_adv = host_advertisement(host_ep, self.adv_sequence, versions);
+        self.host_adv = host_advertisement(
+            self.topology.endpoint(Peer::Host),
+            self.adv_sequence,
+            self.host_versions,
+        );
     }
 
     fn read_host_unread_on_stop(&mut self) -> usize {
-        let events = self
-            .sim
-            .advance(ScenarioInput::Local {
-                host: PRIMARY_HOST_ID,
-                input: ParitySimInput::ReadState,
-            })
-            .expect("host reads state");
+        let events = self.topology.local(Peer::Host, ParitySimInput::ReadState);
         self.record_events(&events);
         self.last_unread_on_stop
     }
 
     fn hold_primary_gate(&mut self, capacity: usize) {
         let events = self
-            .sim
-            .advance(ScenarioInput::Local {
-                host: PRIMARY_HOST_ID,
-                input: ParitySimInput::HoldPrimaryGate { capacity },
-            })
-            .expect("host holds primary gate");
+            .topology
+            .local(Peer::Host, ParitySimInput::HoldPrimaryGate { capacity });
         self.record_events(&events);
     }
 
     fn release_primary_gate(&mut self) -> Vec<PacketId> {
         let events = self
-            .sim
-            .advance(ScenarioInput::Local {
-                host: PRIMARY_HOST_ID,
-                input: ParitySimInput::ReleasePrimaryGate,
-            })
-            .expect("host releases primary gate");
+            .topology
+            .local(Peer::Host, ParitySimInput::ReleasePrimaryGate);
         self.record_events(&events);
         events
             .into_iter()
@@ -381,65 +308,28 @@ impl TwoPeerSimCluster {
 
     fn set_caller_grant(&mut self, grant: CallerGrantState) {
         let events = self
-            .sim
-            .advance(ScenarioInput::Local {
-                host: PRIMARY_HOST_ID,
-                input: ParitySimInput::SetCallerGrant(grant),
-            })
-            .expect("host updates caller grant");
+            .topology
+            .local(Peer::Host, ParitySimInput::SetCallerGrant(grant));
         self.record_events(&events);
     }
 
     fn schedule_host_timer(&mut self, id: u8, at: Duration) {
         let events = self
-            .sim
-            .advance(ScenarioInput::Local {
-                host: PRIMARY_HOST_ID,
-                input: ParitySimInput::ScheduleTimer { id, at },
-            })
-            .expect("host schedules timer");
+            .topology
+            .local(Peer::Host, ParitySimInput::ScheduleTimer { id, at });
         self.record_events(&events);
     }
 
     /// Deterministic C-04 scenario-level packet capture used to produce delayed stale
     /// gen-1 artifacts across restarts; distinct from `FaultPlan` perturbations.
     fn duplicate_and_defer(&mut self, packet: PacketId, until: Duration) -> PacketId {
-        let dup_events = self
-            .sim
-            .advance(ScenarioInput::Packet {
-                id: packet,
-                action: PacketAction::Duplicate,
-            })
-            .expect("duplicate packet for deferred delivery");
-        let copy = dup_events
-            .iter()
-            .find_map(|event| match event {
-                ScenarioEvent::Duplicated { copy, .. } => Some(*copy),
-                _ => None,
-            })
-            .expect("duplicated packet id");
-        self.record_events(&dup_events);
-        let delayed = self
-            .sim
-            .advance(ScenarioInput::Packet {
-                id: copy,
-                action: PacketAction::Delay { until },
-            })
-            .expect("delay deferred packet");
-        self.record_events(&delayed);
-        self.deferred_packets.insert(copy);
+        let copy = self.topology.duplicate(packet);
+        self.topology.defer(copy, until);
         copy
     }
 
     fn advance_clock_to(&mut self, target: Duration) {
-        if target <= self.now {
-            return;
-        }
-        self.now = target;
-        let events = self
-            .sim
-            .advance(ScenarioInput::AdvanceMonotonic(self.now))
-            .expect("monotonic clock advances to target");
+        let events = self.topology.advance_clock_to(target);
         self.record_events(&events);
     }
 
@@ -515,7 +405,7 @@ impl TwoPeerSimCluster {
                 });
             }
             ParitySimObservation::EffectApplied { call_id, value } => {
-                let session = u64::from(*self.generations.get(&observer).expect("peer generation"));
+                let session = u64::from(self.topology.generation(observer));
                 self.timeline.push(TimelineEvent {
                     barrier: Barrier(self.barrier),
                     kind: TimelineEventKind::EffectApplied(AppliedEffect {
@@ -582,11 +472,7 @@ impl TwoPeerSimCluster {
                 origin: request.origin,
             },
         );
-        let host_ep = self
-            .endpoints
-            .get(&Peer::Host)
-            .expect("host endpoint")
-            .clone();
+        let host_ep = self.topology.endpoint(Peer::Host).clone();
         let required_protocol = match request.origin {
             AttemptOrigin::AbsentActor => protocol_name(ABSENT_PROTOCOL),
             AttemptOrigin::Authorized | AttemptOrigin::ForgedIdentity => {
@@ -626,12 +512,8 @@ impl TwoPeerSimCluster {
             ..OutboundCallSpec::authentic(host_ep, CallTargetActor::Primary, call_method)
         };
         let events = self
-            .sim
-            .advance(ScenarioInput::Local {
-                host: CALLER_HOST_ID,
-                input: ParitySimInput::SendCall(spec),
-            })
-            .expect("caller accepts SendCall");
+            .topology
+            .local(Peer::Caller, ParitySimInput::SendCall(spec));
         self.record_events(&events);
         events
             .into_iter()
@@ -650,22 +532,12 @@ impl TwoPeerSimCluster {
     fn deliver_all_due(&mut self) -> Vec<PacketId> {
         let mut delivered = Vec::new();
         loop {
-            let pending: Vec<PacketId> = self
-                .sim
-                .pending()
-                .filter(|id| !self.deferred_packets.contains(id))
-                .collect();
+            let pending = self.topology.deliverable();
             if pending.is_empty() {
                 break;
             }
             for id in pending {
-                let events = self
-                    .sim
-                    .advance(ScenarioInput::Packet {
-                        id,
-                        action: PacketAction::Deliver,
-                    })
-                    .expect("deliver pending packet");
+                let events = self.topology.deliver(id);
                 for event in &events {
                     if let ScenarioEvent::Delivered { packet, .. } = event {
                         delivered.push(*packet);
@@ -678,12 +550,7 @@ impl TwoPeerSimCluster {
     }
 
     fn advance_past_deadline(&mut self) {
-        self.now += CALL_DEADLINE + Duration::from_secs(1);
-        let events = self
-            .sim
-            .advance(ScenarioInput::AdvanceMonotonic(self.now))
-            .expect("monotonic clock advances");
-        self.record_events(&events);
+        self.advance_clock_to(self.topology.now() + CALL_DEADLINE + Duration::from_secs(1));
     }
 
     fn call_request_and_settle(&mut self, request: SimCallRequest) -> Attempt {
@@ -707,75 +574,48 @@ impl TwoPeerSimCluster {
         self.call_request_and_settle(request)
     }
 
-    /// Toggle a directed link and return `1` iff the tracked link state changed
-    /// (simulator crashes preserve link state per `src/sim/mod.rs:501-519`).
-    fn toggle_link(&mut self, from: Peer, to: Peer, desired: LinkState) -> u8 {
-        let link = DirectedLink::new(from, to).expect("distinct peers");
-        let prev = self
-            .link_states
-            .get(&link)
-            .copied()
-            .unwrap_or(LinkState::Connected);
-        let events = self
-            .sim
-            .advance(ScenarioInput::SetLink {
-                from: peer_host_id(from),
-                to: peer_host_id(to),
-                state: desired,
-            })
-            .expect("toggle link state");
-        self.record_events(&events);
-        self.link_states.insert(link, desired);
-        u8::from(prev != desired)
-    }
-
-    fn record_reboot(&mut self, peer: Peer, endpoint: Endpoint) -> PeerGeneration {
-        let gen_entry = self.generations.entry(peer).or_insert(1);
-        *gen_entry = gen_entry.checked_add(1).expect("generation fits in u8");
-        let generation = *gen_entry;
+    fn start_peer(&mut self, peer: Peer) -> PeerGeneration {
+        let started = self.topology.start(peer);
         if peer == Peer::Host {
-            self.adv_sequence = self.adv_sequence.checked_add(1).expect("adv sequence fits");
-            self.host_adv = host_advertisement(&endpoint, self.adv_sequence, self.host_versions);
+            self.readvertise_host();
         }
-        self.endpoints.insert(peer, endpoint);
-        PeerGeneration {
-            peer,
-            generation,
-            pid: 0,
-        }
-    }
-
-    fn restart_peer(&mut self, peer: Peer) -> PeerGeneration {
-        let host_id = peer_host_id(peer);
-        let crashed = self
-            .sim
-            .advance(ScenarioInput::Crash(host_id))
-            .expect("crash peer");
-        self.record_events(&crashed);
-        let new_ep = start_host(&mut self.sim, host_id);
-        self.record_reboot(peer, new_ep)
+        started
     }
 
     fn execute_fault(&mut self, placed: PlacedFault, delta: u64) {
         self.barrier = self.barrier.checked_add(1).expect("barrier fits");
         let evidence = match placed.fault {
             Fault::Partition(pair) => {
-                let a = self.toggle_link(pair.left(), pair.right(), LinkState::Partitioned);
-                let b = self.toggle_link(pair.right(), pair.left(), LinkState::Partitioned);
+                let a =
+                    self.topology
+                        .toggle_link(pair.left(), pair.right(), LinkState::Partitioned);
+                let b =
+                    self.topology
+                        .toggle_link(pair.right(), pair.left(), LinkState::Partitioned);
                 FaultEvidence::SimLinkToggled { links: a + b }
             }
             Fault::Cut(link) => {
-                let toggled = self.toggle_link(link.from(), link.to(), LinkState::Partitioned);
+                let toggled =
+                    self.topology
+                        .toggle_link(link.from(), link.to(), LinkState::Partitioned);
                 FaultEvidence::SimLinkToggled { links: toggled }
             }
             Fault::Heal(pair) => {
-                let a = self.toggle_link(pair.left(), pair.right(), LinkState::Connected);
-                let b = self.toggle_link(pair.right(), pair.left(), LinkState::Connected);
+                let a = self
+                    .topology
+                    .toggle_link(pair.left(), pair.right(), LinkState::Connected);
+                let b = self
+                    .topology
+                    .toggle_link(pair.right(), pair.left(), LinkState::Connected);
                 FaultEvidence::SimLinkToggled { links: a + b }
             }
             Fault::HealAll => {
-                let a = self.toggle_link(Peer::Caller, Peer::Host, LinkState::Connected);
-                let b = self.toggle_link(Peer::Host, Peer::Caller, LinkState::Connected);
+                let a = self
+                    .topology
+                    .toggle_link(Peer::Caller, Peer::Host, LinkState::Connected);
+                let b = self
+                    .topology
+                    .toggle_link(Peer::Host, Peer::Caller, LinkState::Connected);
                 FaultEvidence::SimLinkToggled { links: a + b }
             }
             Fault::Restart(peer) => self.execute_restart_fault(peer, delta),
@@ -802,42 +642,24 @@ impl TwoPeerSimCluster {
         // retired if pre-crash stop already ran) and an in-flight wire request experience
         // consecutive Caller+Host crashes.
         if self.seed.case == CampaignCase::ShutdownDuringPendingRemoteAndDurable {
-            if self.is_connected(Peer::Caller, Peer::Host) {
+            if self.topology.is_connected(Peer::Caller, Peer::Host) {
                 let pre_crash_packets = self.submit_call(AttemptOrigin::Authorized, delta);
                 if let Some(&req_id) = pre_crash_packets.first() {
-                    let events = self
-                        .sim
-                        .advance(ScenarioInput::Packet {
-                            id: req_id,
-                            action: PacketAction::Deliver,
-                        })
-                        .expect("deliver request right before simultaneous crash");
+                    let events = self.topology.deliver(req_id);
                     self.record_events(&events);
                 }
             }
             let _in_flight = self.submit_call(AttemptOrigin::Authorized, delta);
         }
-        let left_id = peer_host_id(pair.left());
-        let right_id = peer_host_id(pair.right());
-        let c1 = self
-            .sim
-            .advance(ScenarioInput::Crash(left_id))
-            .expect("crash left");
-        let c2 = self
-            .sim
-            .advance(ScenarioInput::Crash(right_id))
-            .expect("crash right");
-        self.record_events(&c1);
-        self.record_events(&c2);
+        self.topology.crash(pair.left());
+        self.topology.crash(pair.right());
         // Any call that was still outstanding on Caller when Caller crashed has no
         // observed completion or denial; settle it honestly as Uncertain.
         if pair.left() == Peer::Caller || pair.right() == Peer::Caller {
             self.settle_crashed_caller_pending();
         }
-        let left_ep = start_host(&mut self.sim, left_id);
-        let right_ep = start_host(&mut self.sim, right_id);
-        let left_gen = self.record_reboot(pair.left(), left_ep);
-        let right_gen = self.record_reboot(pair.right(), right_ep);
+        let left_gen = self.start_peer(pair.left());
+        let right_gen = self.start_peer(pair.right());
         let _drained = self.deliver_all_due();
         FaultEvidence::SimCrashed {
             peers: vec![left_gen, right_gen],
@@ -852,7 +674,8 @@ impl TwoPeerSimCluster {
         } else {
             None
         };
-        let restarted = self.restart_peer(peer);
+        self.topology.crash(peer);
+        let restarted = self.start_peer(peer);
         if let Some(before) = in_flight {
             let _delivered = self.deliver_all_due();
             if self.attempts.len() == before {
@@ -868,29 +691,14 @@ impl TwoPeerSimCluster {
         let before = self.attempts.len();
         let packets = self.submit_call(AttemptOrigin::Authorized, delta);
         let packet_id = *packets.first().expect("authorized call enqueues a request");
-        let until = self.now + Duration::from_secs(u64::from(seconds));
-        let delayed = self
-            .sim
-            .advance(ScenarioInput::Packet {
-                id: packet_id,
-                action: PacketAction::Delay { until },
-            })
-            .expect("delay packet");
-        let saw_delay = delayed.iter().any(
-            |event| matches!(event, ScenarioEvent::Delayed { packet, .. } if *packet == packet_id),
-        );
-        self.record_events(&delayed);
-        self.now = until;
-        let ticked = self
-            .sim
-            .advance(ScenarioInput::AdvanceMonotonic(self.now))
-            .expect("advance to delayed delivery time");
-        self.record_events(&ticked);
+        let until = self.topology.now() + Duration::from_secs(u64::from(seconds));
+        self.topology.delay(packet_id, until);
+        self.advance_clock_to(until);
         let delivered = self.deliver_all_due();
         if self.attempts.len() == before {
             self.advance_past_deadline();
         }
-        let delivered_delayed = u32::from(saw_delay && delivered.contains(&packet_id));
+        let delivered_delayed = u32::from(delivered.contains(&packet_id));
         FaultEvidence::SimPacketFault {
             packets: delivered_delayed,
         }
@@ -900,37 +708,20 @@ impl TwoPeerSimCluster {
         let before_attempts = self.attempts.len();
         let packets = self.submit_call(AttemptOrigin::Authorized, delta);
         let packet_id = *packets.first().expect("authorized call enqueues a request");
-        let duplicated = self
-            .sim
-            .advance(ScenarioInput::Packet {
-                id: packet_id,
-                action: PacketAction::Duplicate,
-            })
-            .expect("duplicate packet");
-        let copy_id = duplicated.iter().find_map(|event| match event {
-            ScenarioEvent::Duplicated { copy, .. } => Some(*copy),
-            _ => None,
-        });
-        self.record_events(&duplicated);
+        let copy_id = self.topology.duplicate(packet_id);
         let delivered = self.deliver_all_due();
         if self.attempts.len() == before_attempts {
             self.advance_past_deadline();
         }
         let orig_delivered = delivered.contains(&packet_id);
-        let copy_delivered = copy_id.is_some_and(|copy| delivered.contains(&copy));
+        let copy_delivered = delivered.contains(&copy_id);
 
         if self.seed.case == CampaignCase::InvalidIdentityAndAbsentActorFlood {
             // Also duplicate a forged request to prove forged duplicates are rejected too.
             let before_forged = self.attempts.len();
             let forged_packets = self.submit_call(AttemptOrigin::ForgedIdentity, delta);
             if let Some(&forged_id) = forged_packets.first() {
-                let _dup = self
-                    .sim
-                    .advance(ScenarioInput::Packet {
-                        id: forged_id,
-                        action: PacketAction::Duplicate,
-                    })
-                    .expect("duplicate forged packet");
+                let _copy = self.topology.duplicate(forged_id);
             }
             let _delivered = self.deliver_all_due();
             if self.attempts.len() == before_forged {
@@ -945,13 +736,7 @@ impl TwoPeerSimCluster {
 
     fn execute_receipt_loss_fault(&mut self, link: DirectedLink, delta: u64) -> FaultEvidence {
         let before_losses = self.receipt_losses;
-        let _events = self
-            .sim
-            .advance(ScenarioInput::LoseNextReceipt {
-                from: peer_host_id(link.from()),
-                to: peer_host_id(link.to()),
-            })
-            .expect("arm LoseNextReceipt");
+        self.topology.lose_next_receipt(link);
         let _attempt = self.call_and_settle(AttemptOrigin::Authorized, delta);
         let observed = self.receipt_losses.saturating_sub(before_losses);
         FaultEvidence::SimPacketFault { packets: observed }
@@ -1194,13 +979,8 @@ fn prepare_c04_saturated_phase(
     cluster: &mut TwoPeerSimCluster,
     seed: CampaignSeed,
 ) -> C04StaleArtifacts {
-    let delayed_until = cluster.now + C04_DEFERRED_HORIZON;
-    let gen1_host_runtime = cluster
-        .endpoints
-        .get(&Peer::Host)
-        .expect("gen-1 host endpoint")
-        .session()
-        .clone();
+    let delayed_until = cluster.topology.now() + C04_DEFERRED_HORIZON;
+    let gen1_host_runtime = cluster.topology.endpoint(Peer::Host).session().clone();
     cluster.schedule_host_timer(1, delayed_until);
     cluster.hold_primary_gate(1);
 
@@ -1277,13 +1057,7 @@ fn send_read_and_deliver_to_host(cluster: &mut TwoPeerSimCluster) -> PacketId {
         stop_primary_after: StopAfterApply::Continue,
     });
     let req_id = *req_packets.first().expect("Read request enqueued");
-    let host_events = cluster
-        .sim
-        .advance(ScenarioInput::Packet {
-            id: req_id,
-            action: PacketAction::Deliver,
-        })
-        .expect("deliver Read request to host");
+    let host_events = cluster.topology.deliver(req_id);
     cluster.record_events(&host_events);
     host_events
         .iter()
@@ -1303,41 +1077,15 @@ fn verify_c04_live_caller_stale_reply_rejection(
     // declines the mismatched reply against Read #2's binding, leaving Read #2 unsettled
     // and letting request-decode fallback emit `StaleOrInvalidDropped`.
     let read1_reply = send_read_and_deliver_to_host(cluster);
-    let dup_events = cluster
-        .sim
-        .advance(ScenarioInput::Packet {
-            id: read1_reply,
-            action: PacketAction::Duplicate,
-        })
-        .expect("duplicate Read #1 reply for live-caller stale check");
-    let stale_live_reply = dup_events
-        .iter()
-        .find_map(|event| match event {
-            ScenarioEvent::Duplicated { copy, .. } => Some(*copy),
-            _ => None,
-        })
-        .expect("duplicated live reply id");
-    cluster.record_events(&dup_events);
+    let stale_live_reply = cluster.topology.duplicate(read1_reply);
 
-    let settle_read1 = cluster
-        .sim
-        .advance(ScenarioInput::Packet {
-            id: read1_reply,
-            action: PacketAction::Deliver,
-        })
-        .expect("deliver genuine Read #1 reply");
+    let settle_read1 = cluster.topology.deliver(read1_reply);
     cluster.record_events(&settle_read1);
 
     let read2_before = cluster.attempts.len();
     let read2_reply = send_read_and_deliver_to_host(cluster);
 
-    let stale_delivery = cluster
-        .sim
-        .advance(ScenarioInput::Packet {
-            id: stale_live_reply,
-            action: PacketAction::Deliver,
-        })
-        .expect("deliver stale reply to live Caller");
+    let stale_delivery = cluster.topology.deliver(stale_live_reply);
     cluster.record_events(&stale_delivery);
     let delivered_to_caller = stale_delivery
         .iter()
@@ -1358,13 +1106,7 @@ fn verify_c04_live_caller_stale_reply_rejection(
             ObservationCheck::Missed
         };
 
-    let deliver_read2 = cluster
-        .sim
-        .advance(ScenarioInput::Packet {
-            id: read2_reply,
-            action: PacketAction::Deliver,
-        })
-        .expect("deliver genuine Read #2 reply");
+    let deliver_read2 = cluster.topology.deliver(read2_reply);
     cluster.record_events(&deliver_read2);
     let read_completed = if cluster.attempts.len() == read2_before + 1
         && matches!(
@@ -1390,15 +1132,8 @@ fn verify_c04_post_heal_isolation(
     cluster.advance_clock_to(stale.delayed_until);
 
     // 1. Stale gen-1 request packet targeting the crashed session drops as StaleDestination.
-    cluster.deferred_packets.remove(&stale.delayed_stale_req);
     let effects_before_req = cluster.timeline.len();
-    let stale_req_events = cluster
-        .sim
-        .advance(ScenarioInput::Packet {
-            id: stale.delayed_stale_req,
-            action: PacketAction::Deliver,
-        })
-        .expect("deliver delayed stale gen-1 request");
+    let stale_req_events = cluster.topology.deliver(stale.delayed_stale_req);
     cluster.record_events(&stale_req_events);
     let stale_req_dropped = if cluster.timeline.len() == effects_before_req
         && stale_req_events.iter().any(|event| {
@@ -1435,14 +1170,7 @@ fn verify_c04_post_heal_isolation(
     };
 
     // 3. Cross-restart delayed gen-1 reply drops as StaleDestination (or StaleOrInvalidDropped).
-    cluster.deferred_packets.remove(&stale.delayed_stale_reply);
-    let cross_restart_events = cluster
-        .sim
-        .advance(ScenarioInput::Packet {
-            id: stale.delayed_stale_reply,
-            action: PacketAction::Deliver,
-        })
-        .expect("deliver cross-restart delayed gen-1 reply");
+    let cross_restart_events = cluster.topology.deliver(stale.delayed_stale_reply);
     cluster.record_events(&cross_restart_events);
     let cross_restart_reply_dropped = if cross_restart_events.iter().any(|event| {
         matches!(
@@ -1490,7 +1218,7 @@ fn run_c04_sim(
             let placed = faults[next_fault];
             if placed.fault.crashes_host()
                 && retired_before_crash == PrimaryStopPhase::Pending
-                && cluster.is_connected(Peer::Caller, Peer::Host)
+                && cluster.topology.is_connected(Peer::Caller, Peer::Host)
             {
                 unread_on_stop = run_c04_saturated_stop_before_crash(&mut cluster, seed, step_idx);
                 retired_before_crash = PrimaryStopPhase::Done;
@@ -1688,14 +1416,7 @@ fn run_c08_sim(seed: CampaignSeed, plan: &FaultPlan) -> C08SimReport {
 
     let incompatibilities = cluster.incompatibilities.clone();
     let adv_sequence = cluster.adv_sequence;
-    let host_restarts = u64::from(
-        cluster
-            .generations
-            .get(&Peer::Host)
-            .copied()
-            .unwrap_or(1)
-            .saturating_sub(1),
-    );
+    let host_restarts = u64::from(cluster.topology.generation(Peer::Host).saturating_sub(1));
     let transcript = cluster.finish_with_recovery_probe(seed);
     C08SimReport {
         transcript,

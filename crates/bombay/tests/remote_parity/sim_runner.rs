@@ -6,6 +6,7 @@
 
 use core::cell::RefCell;
 use core::convert::Infallible;
+use core::fmt::Debug;
 use core::future::{Future, poll_fn};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::ops::ControlFlow;
@@ -1522,7 +1523,10 @@ impl SimCluster {
     }
 }
 
-pub(super) fn start_host(sim: &mut ClusterSimulator<ParitySimHost>, host: HostId) -> Endpoint {
+pub(super) fn start_host<Host: SimHost>(sim: &mut ClusterSimulator<Host>, host: HostId) -> Endpoint
+where
+    Host::StartupError: Debug,
+{
     let events = sim
         .advance(ScenarioInput::Start(host))
         .expect("host starts");
