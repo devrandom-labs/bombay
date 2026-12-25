@@ -167,6 +167,7 @@ for line in daily=often deadline=soon; do
   what="invalid deadline: soon" flags=('' '' 3h)
   if [ "$line" = daily=often ]; then what="invalid daily cap: often" flags=(--for 2h ''); fi
   refused "$controls_file holds an $what" controls_plan "${flags[@]}"
+  controls_plan '' '' ''
   controls_plan --for 2h 3h
   controls_save 'deadline=' 'daily='
 done

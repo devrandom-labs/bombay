@@ -694,6 +694,7 @@ expect $'deadline=1033200\ndaily=4h' "$(cat "$controls_file")"
 launched 0
 # The default of the host does not replace a cap that a person set or ended.
 for daily in 4h 0; do
+  echo deadline=1033200 > "$controls_file"
   HARNESS_DAILY_RUNTIME=5m start_window server --daily "$daily"
   HARNESS_DAILY_RUNTIME=9h start_window server
   expect "daily=$daily" "$(sed -n 2p "$controls_file")"
@@ -703,8 +704,10 @@ echo deadline=1033200 > "$controls_file"
 HARNESS_DAILY_RUNTIME=5m invoke 2 launch_lane start server --for 4h </dev/null
 expect 'controls: a daily cap of 5m leaves no time for a session' "$actual"
 expect 'deadline=1033200' "$(cat "$controls_file")"
-echo deadline=1033200 > "$controls_file"
+# A stop does not read the controls.
+echo daily=often > "$controls_file"
 stop_server
+echo deadline=1033200 > "$controls_file"
 
 # The routine restart starts nothing after the deadline; a person's start does.
 echo 1032300 > "$fixture/now"
