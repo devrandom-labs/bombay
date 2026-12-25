@@ -25,6 +25,8 @@ use super::super::sim_runner::{
     ParitySimObservation, ProofAuthenticity, ReplayEnforcement, protocol_name, sim_deployment,
 };
 #[cfg(feature = "durable")]
+use super::durable_ledger::CodecRelease;
+#[cfg(feature = "durable")]
 use super::durable_runner::run_c05_sim;
 #[cfg(feature = "durable")]
 use super::durable_sim::RecipientDedup;
@@ -37,7 +39,9 @@ use super::law::{
     HostRefusal, LawViolation, PreSendRefusal, Refusal, TimelineEvent, TimelineEventKind,
     classify_remote_call,
 };
-use super::sim_topology::{SimTopology, host_id_peer};
+#[cfg(feature = "durable")]
+use super::quarantine_runner::run_c06_sim;
+use super::sim_topology::{SimTopology, delivered_packets, host_id_peer};
 use super::{
     CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, PeerGeneration, Substrate,
 };
@@ -82,10 +86,10 @@ pub(super) const fn supports_case(case: CampaignCase) -> bool {
         | CampaignCase::ShutdownDuringPendingRemoteAndDurable
         | CampaignCase::RollingVersionSkew
         | CampaignCase::InvalidIdentityAndAbsentActorFlood => true,
-        CampaignCase::CrashBetweenCommitAndRelay => cfg!(feature = "durable"),
+        CampaignCase::CrashBetweenCommitAndRelay
+        | CampaignCase::IncompatiblePersistedStateAndMissedWake => cfg!(feature = "durable"),
         CampaignCase::CommitThenCrashDuringRelocation
         | CampaignCase::PartitionSplitBrainAttempt
-        | CampaignCase::IncompatiblePersistedStateAndMissedWake
         | CampaignCase::DuplicateNodeKeyMount
         | CampaignCase::StaleBackupRestore => false,
     }
@@ -129,6 +133,15 @@ impl CampaignSimRunner {
             CampaignCase::CrashBetweenCommitAndRelay => {
                 let report = run_c05_sim(seed, plan, RecipientDedup::Token);
                 let scenario_check = report.verify(seed);
+                CampaignRunOutcome {
+                    transcript: report.transcript,
+                    scenario_check,
+                }
+            }
+            #[cfg(feature = "durable")]
+            CampaignCase::IncompatiblePersistedStateAndMissedWake => {
+                let report = run_c06_sim(seed, plan, CodecRelease::Defective);
+                let scenario_check = report.verify();
                 CampaignRunOutcome {
                     transcript: report.transcript,
                     scenario_check,
@@ -546,13 +559,7 @@ impl TwoPeerSimCluster {
     fn deliver_all_due(&mut self) -> Vec<PacketId> {
         let events = self.topology.deliver_all_due();
         self.record_events(&events);
-        events
-            .into_iter()
-            .filter_map(|event| match event {
-                ScenarioEvent::Delivered { packet, .. } => Some(packet),
-                _ => None,
-            })
-            .collect()
+        delivered_packets(events)
     }
 
     fn advance_past_deadline(&mut self) {
