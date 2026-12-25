@@ -22,6 +22,9 @@ export GIT_NO_REPLACE_OBJECTS=1
 . "$architecture/owner/where.sh" || return 1
 # shellcheck source=architecture/controls.sh
 . "$architecture/controls.sh" || return 1
+# These commands look for the real programs, also when a pinned session calls them.
+PATH=$(controls_clean_path)
+unset HARNESS_PIN_GUARD
 
 show_paths() {
   printf 'main: %s\nhere: %s\nworktrees: %s\nstate: %s\nrole: %s\n' \
@@ -237,10 +240,12 @@ require_controls() { # command name, key...
 }
 
 # Writes the controls of a start: its flags, then the default cap of the host.
-# It checks all of them, and the supervisors for them, before it writes anything.
+# It checks all of them, the lead command under their pin and the supervisors for
+# them, before it writes anything.
 write_controls() { # command name, 1 to clear a deadline that is over
   local least seed
   local -a keys=()
+  controls_read ${controls_changes[@]+"${controls_changes[@]}"} && controls_lead_var > /dev/null || return
   if [ "${#controls_changes[@]}" -gt 0 ]; then keys=("${controls_changes[@]%%=*}"); fi
   case " ${keys[*]-} " in
     *' daily '*) ;;

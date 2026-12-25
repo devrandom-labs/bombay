@@ -6,6 +6,7 @@
 #   bash architecture/run.sh <lane> --max-steps <N>  stop after N merged/planned steps (0 = unbounded)
 #   bash architecture/run.sh <lane> --for <duration> end after 90m, 2h or 1h30m; --until <HH:MM> ends then
 #   bash architecture/run.sh <lane> --daily <duration> cap the lead sessions of one local day; 0 ends the cap
+#   bash architecture/run.sh <lane> --provider agy   start only this provider (claude, agy); auto ends the pin
 #
 # --for and --until set the one deadline of every lane and the owner loop
 # (controls.sh); --for 0 and --until - clear it. A run that a person starts
@@ -20,6 +21,11 @@
 # open sessions of other lanes hold the rest, the run waits for them. When the
 # cap is spent, no session starts before the next local midnight or a higher
 # cap; requested gates, landings and set-aside cards go on.
+# --provider claude or agy pins every lane and the owner loop to that provider
+# (controls.sh); auto ends the pin. The run reads the pin before each launch. A
+# STEP_LEAD of the other provider gives way to HARNESS_LEAD or HARNESS_AGY_LEAD
+# while the pin holds. budget.sh, programs in front of PATH and a hook of the lead
+# (owner/guard.sh --pin) refuse the other provider inside a session.
 # It selects a ready open-change owner before the first ready card of the backlog.
 # It brings main in, starts a fresh lead with a time limit and acts on the lead's
 # last line. A card that cannot move is parked for this run, or held by its
@@ -83,10 +89,10 @@
 # RUN_PUSH (git) and RUN_GH (gh).
 set -uo pipefail
 
-lane=${1:?usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]}
+lane=${1:?usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]}
 once=""
 cli_max_steps=""
-window_flag="" window_value="" daily_value=""
+window_flag="" window_value="" daily_value="" provider_value=""
 gate_turn=0
 if [ "$lane" = gate ]; then
   # Private entry from gate.sh. Keep its PID, streams and foreground group.
@@ -103,26 +109,33 @@ if [ "$lane" != turn ]; then
       --once) once=--once ;;
       --max-steps)
         [ "$#" -ge 2 ] && [[ $2 =~ ^(0|[1-9][0-9]{0,5})$ ]] || {
-          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]'; exit 2
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]'; exit 2
         }
         cli_max_steps=$2
         shift
         ;;
       --for|--until)
         [ -z "$window_flag" ] && [ -n "${2:-}" ] || {
-          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]'; exit 2
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]'; exit 2
         }
         window_flag=$1 window_value=$2
         shift
         ;;
       --daily)
         [ -z "$daily_value" ] && [ -n "${2:-}" ] || {
-          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]'; exit 2
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]'; exit 2
         }
         daily_value=$2
         shift
         ;;
-      *) echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]'; exit 2 ;;
+      --provider)
+        [ -z "$provider_value" ] && [ -n "${2:-}" ] || {
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]'; exit 2
+        }
+        provider_value=$2
+        shift
+        ;;
+      *) echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]'; exit 2 ;;
     esac
     shift
   done
@@ -225,15 +238,7 @@ if [ "$lane" != turn ]; then
   # lane.sh and harness.sh read here which run controls this process follows.
   printf '%s\n%s\n%s\n' "$$" "$(process_started "$$")" "$controls_keys" > .cache/run.controls-pid
   min_s=$(controls_min_seconds) || exit 2
-  controls_plan "$window_flag" "$window_value" "$daily_value" || exit 2
-  if [ -z "$window_flag" ] && [ -z "${RUN_STATE:-}" ] && [ -z "${HARNESS_FROM_LANE:-}" ]; then
-    controls_clear_expired "$min_s" || exit 2
-  fi
-  if [ "${#controls_changes[@]}" -gt 0 ]; then
-    controls_save "${controls_changes[@]}" && controls_report || exit 2
-  fi
-  # A run that the lead starts for itself is not a start by lane.sh.
-  unset HARNESS_FROM_LANE
+  controls_plan "$window_flag" "$window_value" "$daily_value" "$provider_value" || exit 2
 fi
 
 say() { echo "run: $*"; }
@@ -257,11 +262,22 @@ if [ "$lane" != turn ]; then
     say "HARNESS_ASSIGNEE is not set"
     exit 2
   fi
+  # The lead has to suit the pin that this command is about to write.
+  controls_read ${controls_changes[@]+"${controls_changes[@]}"} && lead_var=$(controls_lead_var) || exit 2
+  if [ -z "${STEP_LEAD:-}" ]; then export STEP_LEAD=${!lead_var:-}; fi
   if [ -z "${STEP_LEAD:-}" ]; then
     say "STEP_LEAD is not set. Set the lead command first, for example:"
     say '  export STEP_LEAD="claude -p --model opus --effort high --strict-mcp-config --permission-mode auto"'
     exit 2
   fi
+  if [ -z "$window_flag" ] && [ -z "${RUN_STATE:-}" ] && [ -z "${HARNESS_FROM_LANE:-}" ]; then
+    controls_clear_expired "$min_s" || exit 2
+  fi
+  if [ "${#controls_changes[@]}" -gt 0 ]; then
+    controls_save "${controls_changes[@]}" && controls_report || exit 2
+  fi
+  # A run that the lead starts for itself is not a start by lane.sh.
+  unset HARNESS_FROM_LANE
   if [ -z "${RUN_ITEMS:-}" ]; then
     export GH_TOKEN=${GH_TOKEN:-$(gh auth token --user "$assignee")}
     export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://github.com.helper GIT_CONFIG_VALUE_0='!gh auth git-credential'
@@ -876,14 +892,19 @@ park() { # card line, reason
   notify "parked ${1%%$'\t'*}: $2"
 }
 
-lead_provider() {
-  local first
-  read -r first _ <<< "$STEP_LEAD"
-  case "${first##*/}" in
-    claude) echo claude ;;
-    agy|antigravity) echo agy ;;
-    *) echo custom ;;
-  esac
+# lead_var names the variable that holds the lead command of the session.
+lead_var=STEP_LEAD pin_noted=auto
+lead_provider() { lead_provider_of "${!lead_var}"; }
+
+# Chooses the lead command for the pin that the last read found. STEP_LEAD keeps
+# the lead of this run, so the run goes back to it when the pin ends.
+choose_lead() {
+  lead_var=$(controls_lead_var 2>&1) || stop "${lead_var#controls: }" 2
+  if [ "$pin_noted" != "$controls_provider" ] && [ "$lead_var" != STEP_LEAD ]; then
+    say "pinned to $controls_provider: the lead goes on as ${!lead_var}"
+    note "pinned to $controls_provider: the lead goes on as ${!lead_var}"
+  fi
+  pin_noted=$controls_provider
 }
 
 try_lock_active_slot() {
@@ -1062,11 +1083,11 @@ limit_pr() { # card number
   echo "$pr"
 }
 
-# The model that STEP_LEAD names with `--model <name>` or `--model=<name>`, in
+# The model that the lead command names with `--model <name>` or `--model=<name>`, in
 # lower case, or `-` when it names none. budget.sh counts Fable by this name.
 lead_model() {
   local IFS=$' \t\n' words=() index=0 model=-
-  read -ra words <<< "$STEP_LEAD"
+  read -ra words <<< "${!lead_var}"
   while [ "$index" -lt "${#words[@]}" ]; do
     case "${words[index]}" in
       --model) model=${words[index + 1]:--} index=$((index + 2)) ;;
@@ -1087,15 +1108,15 @@ fable_fallback() {
   model=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-model-limit claude .cache/step.log 2> /dev/null 7>&-) || return 1
   [ "$model" = fable ] || return 1
   lead_as_opus || return 1
-  say "the Fable limit is reached; the lead goes on as: $STEP_LEAD"
+  say "the Fable limit is reached; the lead goes on as: ${!lead_var}"
   note "the Fable limit is reached; the lead goes on with Opus" || true
 }
 
-# Rewrites a STEP_LEAD that names Fable to `--model opus --effort high`, for
-# the rest of this run. Fails, leaving STEP_LEAD as it was, for any other lead.
+# Rewrites a lead command that names Fable to `--model opus --effort high`, for
+# the rest of this run. Fails, leaving the command as it was, for any other lead.
 lead_as_opus() {
   local IFS=$' \t\n' words=() lead=() index=0 fable=0 lowered=''
-  read -ra words <<< "$STEP_LEAD"
+  read -ra words <<< "${!lead_var}"
   while [ "$index" -lt "${#words[@]}" ]; do
     lowered=$(printf '%s' "${words[index]}" | env LC_ALL=C tr '[:upper:]' '[:lower:]')
     case "$lowered" in
@@ -1111,7 +1132,7 @@ lead_as_opus() {
     esac
   done
   [ "$fable" = 1 ] || return 1
-  STEP_LEAD=${lead[*]}
+  printf -v "$lead_var" '%s' "${lead[*]}"
 }
 
 # Reserves the lead's budget slot under the model it names. A Fable lead that
@@ -1122,7 +1143,7 @@ reserve_lead() { # provider, card
   HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" reserve "$1" "lane:$lane:$2" "$(lead_model)" 2> .cache/budget.err 7>&- || code=$?
   refusal=$(tail -n 1 .cache/budget.err 2> /dev/null) || true
   if [ "$code" -eq 75 ] && [ "$1" = claude ] && [[ $refusal == 'budget: claude (fable) '* ]] && lead_as_opus; then
-    say "${refusal#budget: }; the lead goes on as: $STEP_LEAD"
+    say "${refusal#budget: }; the lead goes on as: ${!lead_var}"
     note "the Fable budget is spent; the lead goes on with Opus" || true
     code=0
     HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" reserve "$1" "lane:$lane:$2" "$(lead_model)" 2> .cache/budget.err 7>&- || code=$?
@@ -1133,11 +1154,13 @@ reserve_lead() { # provider, card
 # Takes the time of one launch: the shortest of the session limit, the time left
 # in the window and what the daily cap leaves. Opens its row in the ledger, also
 # without a cap, so that a cap set later in the day counts it. Sets `allowed`, 0
-# for no limit, and `bound`, what shortened it. Fails when no launch may start.
+# for no limit, and `bound`, what shortened it. Fails when no launch may start,
+# also when a pin set in the meantime refuses the provider of this session.
 grant_launch() { # session limit in seconds, 0 for none
   local answer code=0 granted most
   allowed=$1
   read_window
+  if ! controls_pin_allows "$(lead_provider)"; then bound='the provider pin'; return 1; fi
   if [ -n "$window_left" ] && { [ "$1" = 0 ] || [ "$window_left" -lt "$1" ]; }; then
     bound='the time window'
     [ "$window_left" -gt "$min_s" ] || return 1
@@ -1159,20 +1182,22 @@ grant_launch() { # session limit in seconds, 0 for none
 
 # One session of the lead on a card. Sets `result`, `seconds` and
 # `session_outcome`: cut when the time window or the daily cap ended it or left
-# no time to launch it again, and held when neither left time to start it. A held
+# no time to launch it again, or a new pin refused that launch, and held when one
+# of them kept it from starting. A held
 # session launched no lead and spent no budget slot; the caller selects again.
 # The prompt is the next step of the card, unless a third argument gives another.
 # A launch that ends at the Fable limit is started again with Opus inside the
 # same session: one budget slot and one active-lane slot.
 session() { # card line or a label, note for the lead, prompt
   local number=${1%%$'\t'*} started=$SECONDS cap=() provider quota_reason code pr
-  local full=$((limit * unit)) allowed bound="" prompt
+  local full=$((limit * unit)) allowed bound="" prompt lead_path lead_settings pin_guard
   local request=${3:-"Lead the next step of card $number in the $lane lane. Follow the automatic run in .agents/project.md.$2"}
   session_outcome="done"
-  provider=$(lead_provider)
   window_end_check
   acquire_active_lane
   window_end_check
+  choose_lead
+  provider=$(lead_provider)
   # Another lane can take the time between runtime_ready and here.
   if ! grant_launch "$full"; then
     release_active_lane
@@ -1184,6 +1209,12 @@ session() { # card line or a label, note for the lead, prompt
     reserve_lead "$provider" "$number" || code=$?
     if [ "$code" -ne 0 ]; then
       release_active_lane
+      # A pin that came after the grant: the caller selects again, with another lead.
+      if [ "$code" -eq 75 ] && grep -q ' refused: pinned to ' .cache/budget.err; then
+        close_runtime
+        session_outcome="held"
+        return
+      fi
       stop "$(tail -n 1 .cache/budget.err 2> /dev/null || echo "daily $provider budget or cooldown active")" "$([ "$code" -eq 75 ] && echo 0 || echo "$code")"
     fi
   fi
@@ -1195,6 +1226,10 @@ session() { # card line or a label, note for the lead, prompt
       prompt="$prompt This session has $((allowed / unit)) minutes; stop at a clean point."
     fi
     if command -v timeout > /dev/null; then cap=(timeout --signal=TERM "$allowed"); fi
+    lead_path=$(controls_path) || stop "the provider pin could not be put in place" 2
+    lead_settings=$root/architecture/lead-settings.json pin_guard=
+    if [ "$controls_provider" != auto ]; then pin_guard=$root/architecture/owner/guard.sh; fi
+    if [ "$controls_provider" = claude ]; then lead_settings=$root/architecture/pin-lead-settings.json; fi
     rm -f .cache/step
     started=$SECONDS
     case "$provider" in
@@ -1203,19 +1238,20 @@ session() { # card line or a label, note for the lead, prompt
         # the card then parks with its change not committed. STEP_LIMIT bounds it.
         # The lead settings stop the Claude co-author trailer and PR line (#785).
         # shellcheck disable=SC2086
-        CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 ${cap[@]+"${cap[@]}"} $STEP_LEAD --settings "$root/architecture/lead-settings.json" -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+        PATH=$lead_path HARNESS_PIN_GUARD=$pin_guard CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 \
+          ${cap[@]+"${cap[@]}"} ${!lead_var} --settings "$lead_settings" -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
         code=$?
         cp .cache/step.log .cache/step 2> /dev/null || true
         ;;
       agy)
         # shellcheck disable=SC2086
-        ${cap[@]+"${cap[@]}"} $STEP_LEAD -p "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+        PATH=$lead_path HARNESS_PIN_GUARD=$pin_guard ${cap[@]+"${cap[@]}"} ${!lead_var} -p "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
         code=$?
         cp .cache/step.log .cache/step 2> /dev/null || true
         ;;
       *)
         # shellcheck disable=SC2086
-        ${cap[@]+"${cap[@]}"} $STEP_LEAD -C . -o .cache/step "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+        PATH=$lead_path ${cap[@]+"${cap[@]}"} ${!lead_var} -C . -o .cache/step "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
         code=$?
         ;;
     esac
@@ -1774,6 +1810,9 @@ while true; do
       down=0
       if [ "$last_result" = planned ]; then park "$card" "planned twice without a step"
       else done_steps=$((done_steps + 1)); last_result=planned; fi ;;
+    # Nothing in this run answers a review that the pin refuses.
+    "STEP "*"refused by provider pin"*)
+      down=0; park "$card" "${result#STEP }" ;;
     "STEP gate"*)
       if [ "$once" = --once ]; then
         say "with --once the run runs no gate; run just gate"

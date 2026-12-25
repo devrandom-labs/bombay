@@ -1,0 +1,20 @@
+{
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${HARNESS_PIN_GUARD:-missing}\" --pin claude || exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -27,6 +27,7 @@ suites=(
   owner-tools
   owner-guard
   controls
+  pin-guard
   lane
   owner-check
   owner-session

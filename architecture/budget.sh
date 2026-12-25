@@ -12,7 +12,8 @@
 # draining subscription pools. Claude Fable reservations (`reserve claude <role>
 # fable`) also count against their own sub-cap, HARNESS_FABLE_DAILY_LIMIT, and
 # the Fable cooldown that a model-scoped Fable limit records; other Claude models
-# never wait on either. The ledger is shared by every checkout on this host;
+# never wait on either. Under a provider pin (controls.sh) a reservation of the
+# other provider is refused with 75 before anything else. The ledger is shared by every checkout on this host;
 # each reservation records the repository (HARNESS_REPO) that made it.
 # The runtime commands keep runtime.tsv beside it: one row for each launch of a
 # lead, `start, planned end, end or -, repository, lane, run pid`. The daily cap
@@ -247,6 +248,11 @@ reserve_slot() {
   if ! [[ $role =~ [^[:space:]] ]]; then
     echo 'budget: role must be non-empty' >&2
     return 2
+  fi
+  controls_read || return 2
+  if ! controls_pin_allows "$provider"; then
+    printf 'budget: %s refused: pinned to %s\n' "$provider" "$controls_provider" >&2
+    return 75
   fi
   limit=$(provider_limit "$provider") || return $?
   if [ "$provider" = claude ] && is_fable "$model"; then

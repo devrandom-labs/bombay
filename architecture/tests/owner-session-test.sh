@@ -218,6 +218,7 @@ esac
 STUB
 fixture_stub agy <<'STUB'
 set -eu
+{ type -P claude || true; echo "${HARNESS_PIN_GUARD:-none}"; } > "$FIXTURE/other-cli"
 if [ -n "${HARNESS_OWNER_REPORT:-}" ]; then tail -n 1 "$HARNESS_OWNER_REPORT" > "$FIXTURE/agy-measure"; fi
 if [ "$#" = 0 ]; then
   printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd"
@@ -292,6 +293,7 @@ STUB
 # The Claude runner: the agy stub above already models every outcome of the
 # runner-independent session code, so this one records its call.
 fixture_stub claude <<'STUB'
+type -P agy > "$FIXTURE/other-cli" || true
 if [ -n "${HARNESS_OWNER_REPORT:-}" ]; then tail -n 1 "$HARNESS_OWNER_REPORT" > "$FIXTURE/claude-measure"; fi
 set -eu
 if [ "$#" = 0 ]; then
@@ -1559,4 +1561,62 @@ FIXTURE_REAL_PS='' FIXTURE_PROC="$fixture/fake-proc" invoke 1 ps -p "$$" -o stat
 rm -rf "$fixture/fake-proc"
 
 rm -f "$fixture/clock"
-echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions and loop pass'
+# A provider pin (#968): no path of a check starts the other provider, also when
+# the pinned one cannot run, and a host needs only the pinned one.
+moved=0
+whole='check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 =='
+pinned_check() { # pin, HARNESS_OWNER_CLI, wanted output, then settings
+  echo "provider=$1" > "$controls_file"
+  moved=$((moved + 1))
+  # Each check sees a report that changed.
+  printf "printf 'check: main is at %s\\\\n%s\\\\n'\n" "$moved" "$whole" > "$checkout/architecture/owner/check.sh"
+  rm -f "$state/owner-agy.last"
+  # An earlier case left the cooldown of a quota error.
+  rm -f "${state%/*}/global/budget-agy.cooldown"
+  env HARNESS_OWNER_CLI="$2" HARNESS_CLAUDE_DAILY_LIMIT=1000 HARNESS_AGY_DAILY_LIMIT=1000 "${@:4}" \
+    "$BASH" "$session" check > /dev/null 2>&1 || { echo "owner-session-test: pinned check $* failed"; exit 1; }
+  expect_history ok "$3"
+}
+printf '%s\n' "$cutover" > "$fixture/clock"
+for mode in on-change auto claude; do
+  pinned_check claude "$mode" 'Claude check output' FIXTURE_NO_AGY=1
+  expect "$state/pin-bin/claude/agy" "$(cat "$fixture/other-cli")"
+  pinned_check claude "$mode" 'Claude check output'
+done
+for mode in on-change auto agy; do
+  pinned_check agy "$mode" 'Antigravity check output' FIXTURE_NO_CLAUDE=1
+  expect "$state/pin-bin/agy/claude"$'\n'"$checkout/architecture/owner/guard.sh" "$(cat "$fixture/other-cli")"
+done
+pinned_check claude agy "owner check (0-token bash, pinned to claude): $whole" FIXTURE_NO_CLAUDE=1 FIXTURE_NO_AGY=1
+pinned_check agy claude "owner check (0-token bash, pinned to agy): $whole" FIXTURE_NO_CLAUDE=1 FIXTURE_NO_AGY=1
+# Gemini has its one session of the day behind it, or the permission mode is not for it.
+pinned_check agy on-change "owner check (0-token bash, pinned to agy): $whole" OWNER_PERMISSION_MODE=acceptEdits FIXTURE_NO_CLAUDE=1
+pinned_check agy auto "owner check (0-token bash, pinned to agy): $whole" OWNER_PERMISSION_MODE=acceptEdits FIXTURE_NO_CLAUDE=1
+pinned_check agy on-change "owner check (0-token bash, pinned to agy): $whole" HARNESS_AGY_DAILY_LIMIT=0 FIXTURE_NO_CLAUDE=1
+printf '%s\n' "$((cutover - 1))" > "$fixture/clock"
+pinned_check agy auto "owner check (0-token bash, pinned to agy): $whole" FIXTURE_NO_CLAUDE=1
+# The pinned program has to exist.
+echo provider=agy > "$controls_file"
+FIXTURE_NO_AGY=1 HARNESS_OWNER_CLI=on-change invoke 127 "$BASH" "$session" check
+# A flag that pins the runs while a check measures holds for its runner.
+echo provider=auto > "$controls_file"
+cp "$checkout/architecture/owner/check.sh" "$fixture/check.next"
+{ echo "echo provider=agy > '$controls_file'"; cat "$fixture/check.next"; } > "$checkout/architecture/owner/check.sh"
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" check
+expect_history ok "owner check (0-token bash, pinned to agy): $whole"
+# The pin on agy ends while a check measures. Nothing has looked for Claude, so none starts.
+{ echo "echo provider=claude > '$controls_file'"; cat "$fixture/check.next"; } |
+  sed "s/main is at $moved/main is at late/" > "$checkout/architecture/owner/check.sh"
+echo provider=agy > "$controls_file"
+FIXTURE_NO_CLAUDE=1 HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
+expect_history ok "owner check (0-token bash, the pin changed): $whole"
+# A pinned session leaves its PATH to a check and a talk, which look for the real programs.
+echo provider=auto > "$controls_file"
+PATH="$state/pin-bin/claude:$state/pin-bin/agy:$PATH" HARNESS_PIN_GUARD="$checkout/architecture/owner/guard.sh" \
+  HARNESS_OWNER_CLI=agy invoke 0 "$BASH" "$session" talk </dev/null
+expect 'Antigravity check output' "$actual"
+expect "$fixture/bin/claude"$'\nnone' "$(cat "$fixture/other-cli")"
+cp "$fixture/check.next" "$checkout/architecture/owner/check.sh"
+rm "$controls_file"
+
+echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions, the provider pin and loop pass'

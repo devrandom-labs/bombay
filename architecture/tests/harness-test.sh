@@ -327,6 +327,39 @@ for file in .agents/agents/harness-owner.md .agents/hooks.json architecture/owne
 done
 mv "$fixture/removed-agy" "$fixture/probe/agy"
 
+# Under a pin the doctor checks what that provider needs, and not the other one.
+export HARNESS_LEAD='claude lead' HARNESS_AGY_LEAD='agy lead'
+lead_line='ok       lead: bash fixture lead (from STEP_LEAD)'
+mkdir -p "$HARNESS_STATE"
+pin_ready() { # pin, provider without use, its tools line, STEP_LEAD line
+  local text=${claude_ready/"$claude_ok"/"ok       tools $1: $fixture/probe/$1"$'\n'"note     tools $2: not needed (pinned to $1)"}
+  printf '%s\n' "${text/"$lead_line"/"$3"}"
+}
+for case in 'agy claude HARNESS_AGY_LEAD' 'claude agy HARNESS_LEAD'; do
+  read -r pin other source <<< "$case"
+  echo "provider=$pin" > "$HARNESS_STATE/run.controls"
+  mv "$fixture/probe/$other" "$fixture/removed"
+  if [ "$pin" = agy ]; then file=architecture/owner/settings.json; else file=architecture/owner/agy-settings.json; fi
+  mv "$checkout/$file" "$fixture/removed-file"
+  for mode in on-change auto bash "$pin"; do
+    STEP_LEAD="$other -p own" HARNESS_OWNER_CLI=$mode invoke 0 probe doctor
+    expect "$(pin_ready "$pin" "$other" "ok       lead: $pin lead (from $source, pinned to $pin)")" "$actual"
+  done
+  STEP_LEAD="$pin -p own" HARNESS_OWNER_CLI=on-change invoke 0 probe doctor
+  expect "$(pin_ready "$pin" "$other" "ok       lead: $pin -p own (from STEP_LEAD)")" "$actual"
+  mv "$fixture/removed" "$fixture/probe/$other"
+  mv "$fixture/removed-file" "$checkout/$file"
+  # What contradicts the pin stops up before it starts anything.
+  STEP_LEAD="$pin -p own" HARNESS_OWNER_CLI=$other invoke 1 probe doctor
+  grep -Fqx "MISSING  owner: HARNESS_OWNER_CLI is $other, but the runs are pinned to $pin -> export HARNESS_OWNER_CLI=on-change, or end the pin with --provider auto" <<< "$actual"
+  HARNESS_OWNER_CLI=on-change missing 1 "$(pin_ready "$pin" "$other" "MISSING  lead: pinned to $pin; STEP_LEAD is not a claude or agy command -> unset STEP_LEAD, or end the pin with --provider auto")" probe doctor
+done
+echo provider=gemini > "$HARNESS_STATE/run.controls"
+invoke 1 probe doctor
+grep -Fqx "MISSING  controls: cannot read $HARNESS_STATE/run.controls -> set the control again, or remove the file" <<< "${actual#*provider: gemini$'\n'}"
+rm "$HARNESS_STATE/run.controls"
+unset HARNESS_LEAD HARNESS_AGY_LEAD
+
 bad_owner='MISSING  owner: HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude (got unknown) -> export HARNESS_OWNER_CLI=on-change'
 expected=${claude_ready/$claude_ok/"$bad_owner"}
 HARNESS_OWNER_CLI=unknown missing 1 "$expected" probe doctor
@@ -394,7 +427,7 @@ expect 'harness: studio runs a supervisor without controls (deadline); stop it f
 [ ! -s "$fixture/calls" ]
 printf '%s\nFri Nov 20 10:00:00 2026\n' "$$" > "$HARNESS_WORKTREES/studio/.cache/run.controls-pid"
 invoke 0 up --for 2h
-expect "$ready"$'\ncontrols: deadline=1970-01-12 15:46 daily=none; running lanes and the owner loop take them at their next pass\n'"$started" "$actual"
+expect "$ready"$'\ncontrols: deadline=1970-01-12 15:46 daily=none provider=auto; running lanes and the owner loop take them at their next pass\n'"$started" "$actual"
 expect_up
 expect 'deadline=1007200' "$(cat "$controls_file")"
 # A plain up keeps a window that goes on and clears one that is over.
@@ -421,7 +454,7 @@ printf '%s\nFri Nov 20 10:00:00 2026\ndeadline daily\n' "$$" > "$HARNESS_WORKTRE
 invoke 2 up --for 2h --daily 5m
 expect 'controls: a daily cap of 5m leaves no time for a session' "$actual"
 invoke 0 up --daily 4h --for 2h
-expect "$ready"$'\ncontrols: deadline=1970-01-12 15:46 daily=4h; running lanes and the owner loop take them at their next pass\n'"$started" "$actual"
+expect "$ready"$'\ncontrols: deadline=1970-01-12 15:46 daily=4h provider=auto; running lanes and the owner loop take them at their next pass\n'"$started" "$actual"
 expect_up
 expect $'deadline=1007200\ndaily=4h' "$(cat "$controls_file")"
 # --daily alone keeps the window, and the default of the host yields to the cap.
@@ -433,6 +466,24 @@ printf 'daily=\n' > "$controls_file"
 HARNESS_DAILY_RUNTIME=9h invoke 0 up
 expect "$ready"$'\n'"$started" "$actual"
 expect 'daily=9h' "$(cat "$controls_file")"
+# up checks the machine for the pin that it is about to write, and writes it once.
+rm "$controls_file"
+: > "$fixture/calls"
+invoke 1 up --for 2h --provider agy
+grep -Fqx 'MISSING  lead: pinned to agy; STEP_LEAD is not a claude or agy command -> unset STEP_LEAD, or end the pin with --provider auto' <<< "$actual"
+[ ! -e "$controls_file" ] && [ ! -s "$fixture/calls" ]
+invoke 2 up --provider gemini
+expect 'controls: gemini is not a provider; use auto, claude or agy' "$actual"
+STEP_LEAD='agy own' invoke 1 up --for 2h --provider agy
+expect 'harness: studio runs a supervisor without controls (deadline provider); stop it first' "${actual##*$'\n'}"
+[ ! -e "$controls_file" ] && [ ! -s "$fixture/calls" ]
+printf '%s\nFri Nov 20 10:00:00 2026\ndeadline daily provider\n' "$$" > "$HARNESS_WORKTREES/studio/.cache/run.controls-pid"
+STEP_LEAD='agy own' invoke 0 up --for 2h --provider agy
+grep -Fqx 'controls: deadline=1970-01-12 15:46 daily=none provider=agy; running lanes and the owner loop take them at their next pass' <<< "$actual"
+expect_up
+expect $'deadline=1007200\nprovider=agy' "$(cat "$controls_file")"
+invoke 0 up --provider auto
+expect $'deadline=1007200\nprovider=auto' "$(cat "$controls_file")"
 idle_started=$'lane: 1 leftover Nix build folders; run in a terminal: bash lane.sh sweep\nidle: started'
 WINDOW_ENDED=1 invoke 0 up
 expect "$ready"$'\n'"${started/"$idle_started"/idle: the time window ended at 1970-01-12 15:46}" "$actual"
@@ -497,9 +548,9 @@ printf 'close\n' > "$fixture/hold"
 wait "$holder"
 rm "$fixture/holder.parent"
 invoke 2 "$BASH" "$harness" stop
-usage='usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>]|status|doctor|--where'
+usage='usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]|status|doctor|--where'
 expect "$usage" "$actual"
-for flags in 'up --for' 'up --later 2h' 'up --for 1h --until 10:00' 'status --for 1h' 'up --daily' 'up --daily 2h --daily 3h' 'status --daily 2h'; do
+for flags in 'up --for' 'up --later 2h' 'up --for 1h --until 10:00' 'status --for 1h' 'up --daily' 'up --daily 2h --daily 3h' 'status --daily 2h' 'up --provider' 'up --provider agy --provider agy' 'status --provider agy'; do
   # shellcheck disable=SC2086 # Each word is one argument.
   invoke 2 "$BASH" "$harness" $flags
   expect "$usage" "$actual"

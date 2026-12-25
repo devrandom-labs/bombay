@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>] [--daily <duration>],
+# Usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy],
 #        lane.sh stop <lane>, lane.sh status|sweep|--where
 # Start or stop a lane's background supervisor. Start can fetch main, fast-forward
 # clean checkouts and create a missing worktree. Writes .cache/run.{pid,log} in
@@ -12,6 +12,8 @@
 # --daily caps the time of all lead sessions of this repository in one local day,
 # summed over its lanes; --daily 0 ends the cap. HARNESS_DAILY_RUNTIME is the cap
 # of a host where no --daily was given yet.
+# --provider claude or agy pins every session of the lanes and of the owner loop,
+# and every reservation, to that provider; --provider auto ends the pin.
 set -euo pipefail
 unset CDPATH
 architecture=$(cd -- "$(dirname -- "$0")" && pwd -P)
@@ -99,7 +101,7 @@ start() {
     CARGO_BUILD_JOBS RUST_TEST_THREADS CARGO_PROFILE_DEV_DEBUG CARGO_INCREMENTAL
     HARNESS_CLAUDE_DAILY_LIMIT HARNESS_AGY_DAILY_LIMIT HARNESS_FABLE_DAILY_LIMIT HARNESS_FABLE_COOLDOWN_SECONDS
     HARNESS_QUOTA_COOLDOWN_SECONDS HARNESS_AUTH_COOLDOWN_SECONDS
-    STEP_LEAD STEP_LIMIT STEP_FREE RUN_MAX_STEPS RUN_MIN_SESSION HARNESS_FROM_LANE
+    STEP_LEAD HARNESS_LEAD HARNESS_AGY_LEAD STEP_LIMIT STEP_FREE RUN_MAX_STEPS RUN_MIN_SESSION HARNESS_FROM_LANE
     RUN_GATE_LIMIT RUN_LAND_LIMIT RUN_LAND_KILL RUN_TURN RUN_TURN_POLL
     RUN_TURN_TELL RUN_TURN_FETCH RUN_FULL RUN_RETRY_WAIT RUN_RETRIES RUN_REVIEW RUN_NOTIFY
     GATE_KEEP GATE_PASSED GATE_FREE GATE_AGAIN
@@ -202,6 +204,7 @@ start() {
     runner=$harness_main/architecture/run.sh
   if [ -n "$controls_deadline" ]; then needed+=(deadline); fi
   if [ "$controls_daily_s" -gt 0 ]; then needed+=(daily); fi
+  if [ "$controls_provider" != auto ]; then needed+=(provider); fi
   if [ "${#needed[@]}" -gt 0 ] && ! controls_read_by "$runner" "${needed[@]}"; then
     runner=$harness_main/architecture/run.sh
     if ! controls_read_by "$runner" "${needed[@]}"; then
@@ -286,7 +289,7 @@ stop() {
 }
 
 usage() {
-  echo 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>] [--daily <duration>], lane.sh stop <lane>, lane.sh status|sweep|--where' >&2
+  echo 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy], lane.sh stop <lane>, lane.sh status|sweep|--where' >&2
   exit 2
 }
 
@@ -294,7 +297,7 @@ action=${1:-}
 lane=${2:-}
 unless_stopped=0
 required_ancestor=''
-window_flag='' window_value='' daily_value=''
+window_flag='' window_value='' daily_value='' provider_value=''
 case "$action" in
   --where) [ "$#" -eq 1 ] || usage; show_paths; exit ;;
   sweep) [ "$#" -eq 1 ] || usage; sweep; exit ;;
@@ -324,6 +327,11 @@ case "$action" in
           daily_value=$2
           shift
           ;;
+        --provider)
+          [ -z "$provider_value" ] && [ -n "${2:-}" ] || usage
+          provider_value=$2
+          shift
+          ;;
         *) usage ;;
       esac
       shift
@@ -341,7 +349,7 @@ case " ${lanes[*]} " in
   *) echo "lane: unknown lane $lane (choose from $HARNESS_LANES)" >&2; exit 2 ;;
 esac
 dir=$harness_worktrees/$lane
-controls_plan "$window_flag" "$window_value" "$daily_value" || exit
+controls_plan "$window_flag" "$window_value" "$daily_value" "$provider_value" || exit
 create_state
 exec 8>> "$harness_state/lane-$lane.control"
 control_lock 8

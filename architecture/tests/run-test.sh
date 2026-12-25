@@ -1016,6 +1016,164 @@ env HARNESS_STATE="$dir/state" RUN_NOW="bash $work/now.sh" RUN_TURN="$dir/turn.l
 window_kept 1
 case_number=$((case_number + 1))
 
+# The provider pin (#968): the next case gets its own state folder with a pin.
+# A claude and an agy on PATH record how they start and what the other one answers
+# them. The first claude launch runs claude.limit, when there is one, and then
+# ends at the Fable limit.
+mkdir "$work/pin-bin"
+for program in claude agy; do
+  { printf '#!%s\nprogram=%s\n' "$BASH" "$program"; cat << 'STUB'; } > "$work/pin-bin/$program"
+arguments=$*
+printf '%s %s\n' "$program" "${arguments%% Lead the next step*}" >> "$STUB_DIR/leads"
+if [ "$program" = claude ]; then others='agy antigravity'; else others=claude; fi
+echo "${HARNESS_PIN_GUARD:-none}" >> "$STUB_DIR/guards"
+if [ "$program" = claude ] && [ -e "$STUB_DIR/claude.limit" ]; then
+  . "$STUB_DIR/claude.limit"; rm "$STUB_DIR/claude.limit"
+  echo "You've hit your Fable limit · resets Dec 14 at 5pm (Europe/Oslo)."
+  exit 1
+fi
+for other in $others; do
+  case "$(command -v "$other")" in
+    "$STUB_DIR"/*) "$other" -p x >> "$STUB_DIR/others" 2>&1; echo "$?" >> "$STUB_DIR/others" ;;
+    *) echo "$other is free" >> "$STUB_DIR/others" ;;
+  esac
+done
+result=$(mktemp "$STUB_DIR/result.XXXXXX")
+"$RUN_TEST_BASH" "$LEAD_STUB" -o "$result" "${@: -1}"
+cat "$result"; rm -f "$result"
+STUB
+done
+chmod +x "$work/pin-bin/claude" "$work/pin-bin/agy"
+pin() { dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"; echo "provider=$1" > "$dir/state/run.controls"; }
+pin_case() { # name, wanted exit, script, settings
+  run_case "$1" "$2" "$3" HARNESS_STATE="$dir/state" HARNESS_GLOBAL_STATE="$dir/state" LEAD_STUB="$work/lead.sh" \
+    HARNESS_LEAD='claude project' HARNESS_AGY_LEAD='agy project' STEP_LEAD='claude own' PATH="$work/pin-bin:$PATH" "${@:4}"
+}
+leads() { [ "$(cat "$dir/leads")" = "$1" ] || fail "$name: wrong leads: $(cat "$dir/leads")"; }
+others() { [ "$(sort -u "$dir/others")" = "$1" ] || fail "$name: the other provider answered: $(cat "$dir/others")"; }
+guarded() { [ "$(sort -u "$dir/guards")" = "${1-${supervisor%/run.sh}/owner/guard.sh}" ] || fail "$name: wrong guard: $(cat "$dir/guards")"; }
+own_settings="--settings $lead_settings --"
+pin_settings="--settings ${supervisor%/run.sh}/pin-lead-settings.json --"
+
+name="a pin on agy gives a Claude lead way to the agy lead of the project, and claude refuses inside it"
+pin agy
+pin_case "$name" 1 'blocked a|blocked b'
+sessions "$name" 2; order 1 2
+leads $'agy project -p\nagy project -p'
+others $'75\nbudget: claude refused: pinned to agy'
+guarded
+[ "$(grep -c 'pinned to agy: the lead goes on as agy project$' "$dir/.cache/run.history")" -eq 1 ] || fail "$name: the change of the lead is not noted once"
+[ "$(cut -f 2 "$dir/state/budget.tsv")" = $'agy\nagy' ] || fail "$name: wrong reservations"
+
+name="a pin on claude gives an agy lead way to the Claude lead, with the guard and no attribution"
+pin claude
+pin_case "$name" 1 'blocked a|blocked b' STEP_LEAD='agy own'
+leads "claude project $pin_settings"$'\n'"claude project $pin_settings"
+others $'75\nbudget: agy refused: pinned to claude'
+guarded
+
+name="a lead of the pinned provider keeps its own command"
+pin claude
+pin_case "$name" 1 'blocked a|blocked b'
+leads "claude own $pin_settings"$'\n'"claude own $pin_settings"
+! grep -q 'the lead goes on as' "$dir/out" || fail "$name: a change of the lead was noted"
+
+name="without a pin the lead, its settings and the other provider stay free, also on the PATH of a pinned session"
+pin auto
+for provider in agy claude; do
+  (harness_state=$dir/state; . "${supervisor%/run.sh}/controls.sh"; controls_provider=$provider; controls_shims > /dev/null)
+done
+pin_case "$name" 1 'blocked a|blocked b' PATH="$dir/state/pin-bin/agy:$dir/state/pin-bin/claude:$work/pin-bin:$PATH"
+leads "claude own $own_settings"$'\n'"claude own $own_settings"
+others $'agy is free\nantigravity is free'
+guarded none
+
+name="a run without STEP_LEAD takes the lead of its pin"
+pin agy
+pin_case "$name" 1 'blocked a|blocked b' STEP_LEAD=
+leads $'agy project -p\nagy project -p'
+name="a run without STEP_LEAD and without a pin does not start"
+pin auto
+pin_case "$name" 2 'blocked a' STEP_LEAD=
+sessions "$name" 0
+
+name="a pin stops a run whose lead is neither provider"
+pin agy
+pin_case "$name" 2 'blocked a' STEP_LEAD="bash $work/lead.sh"
+sessions "$name" 0
+expect "$name" '^controls: pinned to agy; STEP_LEAD is not a claude or agy command$'
+
+for case in "STEP_LEAD=bash $work/lead.sh" 'HARNESS_AGY_LEAD=claude project'; do
+  name="run.sh --provider writes nothing for a run that cannot start: $case"
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+  ONCE='--for 2h --provider agy' pin_case "$name" 2 'blocked a' "$case"
+  sessions "$name" 0
+  [ ! -e "$dir/state/run.controls" ] || fail "$name: the controls file was written"
+done
+
+name="a pin set after the time of a launch was granted gives the session to the other lead"
+pin auto
+mkdir -p "$work/late-pin"
+# The first reservation finds the pin that a flag has just written. It ends in the
+# next second, because the ledger knows the launches of a run by their start second.
+{ printf '#!%s\n' "$BASH"; cat << 'STUB'; } > "$work/late-pin/bash"
+case "$*" in
+  *'/budget.sh reserve '*)
+    if [ ! -e "$STUB_DIR/late" ]; then
+      touch "$STUB_DIR/late"; echo provider=agy > "$STUB_DIR/state/run.controls"
+      start=$EPOCHSECONDS; while [ "$EPOCHSECONDS" = "$start" ]; do :; done
+    fi ;;
+esac
+exec "$RUN_TEST_BASH" "$@"
+STUB
+chmod +x "$work/late-pin/bash"
+pin_case "$name" 1 'blocked a|blocked b' PATH="$work/late-pin:$work/pin-bin:$PATH"
+sessions "$name" 2
+leads $'agy project -p\nagy project -p'
+! awk -F '\t' '$3 == "-"' "$dir/state/runtime.tsv" | grep -q . || fail "$name: the refused launch is still open in the ledger"
+
+name="a pin that a flag ends or sets takes effect at the next session"
+pin agy
+echo 'echo provider=auto > state/run.controls' > "$dir/before.1"
+echo 'echo provider=agy > state/run.controls' > "$dir/before.2"
+echo 'exit 1' > "$work/no-open.sh"
+pin_case "$name" 1 'later 0 x|failed x|blocked a|blocked b' ONCE=
+[ "$(sed -n '1s/ .*//p; 2s/ .*//p; 3s/ .*//p' "$dir/leads" | tr '\n' ' ')" = 'agy claude agy ' ] || fail "$name: wrong leads: $(cat "$dir/leads")"
+
+name="a pin set while a Fable lead runs refuses its launch with Opus"
+pin auto
+echo 'echo provider=agy > "$STUB_DIR/state/run.controls"' > "$dir/claude.limit"
+pin_case "$name" 1 'blocked a|blocked b' STEP_LEAD='claude own --model fable'
+leads "claude own --model fable $own_settings"$'\nagy project -p\nagy project -p'
+expect "$name" '^run: STEP cut by the provider pin$'
+! awk -F '\t' '$3 == "-"' "$dir/state/runtime.tsv" | grep -q . || fail "$name: a launch is still open in the ledger"
+
+for open in 1 0; do
+  name="a review that the pin refuses parks its card at once, open change $open"
+  pin claude
+  echo "exit $((1 - open))" > "$work/pin-open.sh"
+  pin_case "$name" 1 'later 720 agy refused by provider pin|blocked b' RUN_OPEN="bash $work/pin-open.sh" RUN_BRANCH=true
+  sessions "$name" 2; order 1 2
+  expect "$name" '^run: parked #1: later 720 agy refused by provider pin$'
+  ! grep -qE 'set aside|waiting [0-9]' "$dir/out" || fail "$name: the card waited"
+done
+
+name="run.sh --provider writes the pin before the first session"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+ONCE='--provider agy' pin_case "$name" 1 'blocked a|blocked b'
+leads $'agy project -p\nagy project -p'
+expect "$name" '^controls: deadline=none daily=none provider=agy; '
+name="run.sh refuses an unknown provider and writes nothing"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"
+ONCE='--for 2h --provider gemini' pin_case "$name" 2 'blocked a'
+sessions "$name" 0
+[ ! -e "$dir/state/run.controls" ] || fail "$name: the controls file was written"
+for flags in --provider '--provider agy --provider agy'; do
+  name="run.sh prints its usage for $flags"
+  ONCE=$flags run_case "$name" 2 'blocked a'
+  expect "$name" '^usage: run.sh <lane> '
+done
+
 # The daily cap (#968): the next case gets its own state folder, a day that
 # starts at second 0 and, for each argument, a row of a session of that day.
 daily() { # cap, second, rows
@@ -1034,7 +1192,7 @@ name="run.sh --daily writes the cap, and each session gets what the cap leaves"
 dir=$work/case$((case_number + 1)); mkdir -p "$dir/state"; echo 36000 > "$dir/clock"
 ONCE='--daily 1h' window_case "$name" 1 'takes 600:blocked a|takes 60:blocked b' RUN_CLOCK=60
 sessions "$name" 2
-expect "$name" '^controls: deadline=none daily=1h; '
+expect "$name" '^controls: deadline=none daily=1h provider=auto; '
 [ "$(ledger)" = $'36000 39600 36600 studio\n36600 39600 36660 studio' ] || fail "$name: wrong ledger: $(ledger)"
 grep -q "$(capped 60)" <(sed -n 1p "$dir/prompts") && grep -q "$(capped 50)" <(sed -n 2p "$dir/prompts") || fail "$name: the lead was not told"
 if command -v timeout > /dev/null; then

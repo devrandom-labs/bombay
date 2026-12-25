@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>]|status|doctor|--where
+# Usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]|status|doctor|--where
 # Check the machine, then start the lanes, both recorders and the owner loop.
 # Up makes the missing lane worktrees and starts their supervisors. With --for or
 # --until every lane and the owner loop end at that one deadline (controls.sh);
 # --for 0 and --until - clear it. Without them, up clears a deadline that is over.
 # --daily caps the lead sessions of a local day (lane.sh); --daily 0 ends the cap.
+# --provider pins the lanes and the owner loop to one provider (lane.sh); auto ends
+# the pin. Under a pin the doctor checks only what that provider needs.
 # Use the Nix shell for the recorders' tools.
 # The individual commands own the logs and PID files. Use their stop commands
 # to end an individual run. Status also reports who holds the owner lock.
@@ -92,8 +94,15 @@ check_github() {
 }
 
 check_lead() {
-  local first command=${STEP_LEAD-$HARNESS_LEAD} source=architecture/project.env
+  local first command=${STEP_LEAD-$HARNESS_LEAD} source=architecture/project.env var
   if [ "${STEP_LEAD+x}" = x ]; then source=STEP_LEAD; fi
+  if [ "$controls_provider" != auto ]; then
+    if ! var=$(controls_lead_var 2>&1); then
+      missing_part lead "${var#controls: }" 'unset STEP_LEAD, or end the pin with --provider auto'
+      return
+    fi
+    if [ "$var" != STEP_LEAD ]; then command=${!var} source="$var, pinned to $controls_provider"; fi
+  fi
   read -r first _ <<< "$command"
   if [ -n "$first" ] && command -v -- "$first" >/dev/null 2>&1; then
     printf 'ok       lead: %s (from %s)\n' "$command" "$source"
@@ -133,18 +142,32 @@ doctor() {
   role_line
   [ "$harness_role" = owner ] || return 0
   for name in git gh jq ast-grep nix just oxigraph; do check_tool "$name"; done
-  case "$HARNESS_OWNER_CLI" in
-    agy) check_tool claude; check_tool agy ;;
-    auto|on-change|claude|bash) check_tool claude ;;
+  # up checks the machine for the pin that it is about to write.
+  controls_read ${controls_changes[@]+"${controls_changes[@]}"} ||
+    missing_part controls "cannot read $controls_file" 'set the control again, or remove the file'
+  case "$controls_provider/$HARNESS_OWNER_CLI" in
+    claude/agy|agy/claude)
+      missing_part owner "HARNESS_OWNER_CLI is $HARNESS_OWNER_CLI, but the runs are pinned to $controls_provider" \
+        'export HARNESS_OWNER_CLI=on-change, or end the pin with --provider auto' ;;
+    claude/auto|claude/on-change|claude/claude|claude/bash)
+      check_tool claude
+      echo 'note     tools agy: not needed (pinned to claude)' ;;
+    agy/auto|agy/on-change|agy/agy|agy/bash)
+      check_tool agy
+      echo 'note     tools claude: not needed (pinned to agy)' ;;
+    auto/agy) check_tool claude; check_tool agy ;;
+    auto/auto|auto/on-change|auto/claude|auto/bash) check_tool claude ;;
     *) missing_part owner "HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude (got $HARNESS_OWNER_CLI)" \
          'export HARNESS_OWNER_CLI=on-change' ;;
   esac
   check_github
   check_lead
-  if [ "$HARNESS_OWNER_CLI" = agy ]; then
+  if [ "$controls_provider" = agy ] || [ "$controls_provider/$HARNESS_OWNER_CLI" = auto/agy ]; then
     check_owner_files .agents/agents/harness-owner.md .agents/hooks.json architecture/owner/agy-settings.json
   fi
-  check_owner_files .claude/agents/harness-owner.md architecture/owner/settings.json
+  if [ "$controls_provider" != agy ]; then
+    check_owner_files .claude/agents/harness-owner.md architecture/owner/settings.json
+  fi
   IFS=' ' read -r -a lanes <<< "$HARNESS_LANES"
   for name in "${lanes[@]}"; do
     if stopped=$(stopped_on "$name"); then
@@ -186,11 +209,11 @@ up_part() {
 }
 
 usage() {
-  echo 'usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>]|status|doctor|--where' >&2
+  echo 'usage: harness.sh up [--for <duration> | --until <HH:MM>] [--daily <duration>] [--provider auto|claude|agy]|status|doctor|--where' >&2
   exit 2
 }
 
-result=0 window_flag='' window_value='' daily_value=''
+result=0 window_flag='' window_value='' daily_value='' provider_value=''
 if [ "${1:-}" = up ]; then
   shift
   while [ "$#" -gt 0 ]; do
@@ -198,6 +221,7 @@ if [ "${1:-}" = up ]; then
     case "$1" in
       --for|--until) [ -z "$window_flag" ] || usage; window_flag=$1 window_value=$2 ;;
       --daily) [ -z "$daily_value" ] || usage; daily_value=$2 ;;
+      --provider) [ -z "$provider_value" ] || usage; provider_value=$2 ;;
       *) usage ;;
     esac
     shift 2
@@ -208,7 +232,7 @@ case "${1:-}:$#" in
   --where:1) show_paths ;;
   doctor:1) doctor ;;
   up:1)
-    if [ "$harness_role" = owner ]; then controls_plan "$window_flag" "$window_value" "$daily_value" || exit; fi
+    if [ "$harness_role" = owner ]; then controls_plan "$window_flag" "$window_value" "$daily_value" "$provider_value" || exit; fi
     doctor || exit 1
     [ "$harness_role" = owner ] || exit 0
     clear=0; [ -n "$window_flag" ] || clear=1
