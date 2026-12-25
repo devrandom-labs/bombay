@@ -671,7 +671,16 @@ mod tests {
             CampaignLaw::CaseRefusalsTyped
         );
         assert_eq!(
-            rejected(|report| report.evidence.denials.clear()),
+            rejected(|report| {
+                report.evidence.denials.clear();
+                for attempt in &mut report.transcript.attempts {
+                    attempt.outcome = CallerOutcome::Uncertain;
+                }
+            }),
+            CampaignLaw::CaseRefusalsTyped
+        );
+        assert_eq!(
+            rejected(|report| report.transcript.recovery_probe.outcome = CallerOutcome::Denied),
             CampaignLaw::CaseRefusalsTyped
         );
         assert_eq!(
