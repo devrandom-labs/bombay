@@ -122,7 +122,7 @@ use root::{RootBehavior, RootHost};
 ///
 /// Each [`actor`](Self::actor) call extends the type, so the started
 /// [`RunningApp`] looks every registration up at compile time. With the
-/// `remote` feature, [`identity`](Self::identity) joins the application to
+/// `remote` feature, `App::identity` joins the application to
 /// its deployment's mTLS mesh.
 ///
 /// ```
@@ -351,7 +351,7 @@ where
 
     /// Start every registration in order on the current Tokio runtime.
     ///
-    /// With an [`identity`](Self::identity), the mesh session opens first and
+    /// With an `App::identity`, the mesh session opens first and
     /// every exposed actor's route is declared once all actors started.
     ///
     /// # Errors
@@ -736,7 +736,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// handle owning this application's shutdown custody and mesh session.
     ///
     /// Extract any needed actor, entity, or declarative topic publisher handles
-    /// before calling this method; any declarative [`TopicPublisher`](crate::remote::TopicPublisher)
+    /// before calling this method; any declarative `remote::TopicPublisher`
     /// stays active while at least one `Arc` clone is retained (for example by a
     /// running actor or caller) and retires cleanly on [`AppLifecycle::shutdown`].
     /// Zero dynamic dispatch or allocation is introduced.
