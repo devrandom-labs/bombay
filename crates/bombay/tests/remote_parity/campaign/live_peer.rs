@@ -77,7 +77,7 @@ use super::law::{
     classify_remote_call,
 };
 #[cfg(feature = "durable")]
-use super::wake_subjects::{DirectCredit, QuarantineCause, ReminderDrain};
+use super::wake_subjects::{DirectCredit, QuarantineCause, ReminderDrain, StoppedCredit};
 use super::{HostRetirement, HostShutdown};
 
 pub(super) const ENV_ROLE: &str = "BOMBAY_CAMPAIGN_ROLE";
@@ -235,6 +235,8 @@ pub(super) enum CampaignLine {
     /// C-06: the ledger itself refused this credit.
     #[cfg(feature = "durable")]
     Quarantined(QuarantinedCredit),
+    #[cfg(feature = "durable")]
+    CreditStopped(StoppedCredit),
     #[cfg(feature = "durable")]
     DirectSettled(DirectSettlement),
     #[cfg(feature = "durable")]

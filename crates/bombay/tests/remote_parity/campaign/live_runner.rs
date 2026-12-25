@@ -43,6 +43,8 @@ use super::live_peer::{
 #[cfg(feature = "durable")]
 use super::quarantine_runner::RefusedCredit;
 use super::sim_runner::step_delta;
+#[cfg(feature = "durable")]
+use super::wake_subjects::StoppedCredit;
 use super::{
     CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, LiveIdentity, LiveStep,
     OsIsolation, PeerGeneration, RouteWarmth, SchemaProbe, Substrate,
@@ -219,6 +221,8 @@ struct LiveCluster {
     /// C-06: the subject and cause of each refusal that a ledger gave itself.
     #[cfg(feature = "durable")]
     quarantined: Vec<RefusedCredit>,
+    #[cfg(feature = "durable")]
+    stopped: Vec<StoppedCredit>,
     exercised_plan: Vec<ExercisedFault>,
     barrier: u32,
     next_call: u32,
@@ -245,6 +249,8 @@ impl LiveCluster {
             refusals: Vec::new(),
             #[cfg(feature = "durable")]
             quarantined: Vec::new(),
+            #[cfg(feature = "durable")]
+            stopped: Vec::new(),
             exercised_plan: Vec::new(),
             barrier: 0,
             next_call: 0,
@@ -558,6 +564,8 @@ impl LiveCluster {
         let mut refused = Vec::new();
         #[cfg(feature = "durable")]
         let mut quarantined = Vec::new();
+        #[cfg(feature = "durable")]
+        let mut stopped = Vec::new();
         loop {
             match next_line(&mut host.child) {
                 CampaignLine::Applied(apply) => applied.push(apply),
@@ -575,6 +583,8 @@ impl LiveCluster {
                         cause: credit.cause,
                     });
                 }
+                #[cfg(feature = "durable")]
+                CampaignLine::CreditStopped(credit) => stopped.push(credit),
                 CampaignLine::Synced => break,
                 other => {
                     let diagnostics = host.child.kill_and_collect_diagnostics();
@@ -584,6 +594,8 @@ impl LiveCluster {
         }
         #[cfg(feature = "durable")]
         self.quarantined.extend(quarantined);
+        #[cfg(feature = "durable")]
+        self.stopped.extend(stopped);
         self.record_host_lines(barrier, session, applied, refused);
     }
 

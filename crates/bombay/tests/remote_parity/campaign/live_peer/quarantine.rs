@@ -29,7 +29,7 @@ use super::super::durable_ledger::{CampaignCodec, CodecRelease, RecipientLedger}
 use super::super::durable_sim::{LedgerReply, RECIPIENT_FAMILY, ledger_namespace};
 use super::super::law::{WakeSubject, classify_remote_call};
 use super::super::wake_subjects::{
-    DirectCredit, SubjectEntity, credit_subject, drain_subject, subject_id,
+    DirectCredit, StoppedCredit, SubjectEntity, credit_subject, drain_subject, subject_id,
 };
 use super::ledger::{
     LedgerHostLaunch, call_timeout, caller_identity, open_store, recording_identity, warm_route,
@@ -86,19 +86,21 @@ impl SubjectHost {
         }
     }
 
-    /// Record what the ledger decided before the caller can read it.
-    async fn credit(
-        &self,
-        DirectCredit { credit, subject }: DirectCredit,
-    ) -> Result<LedgerReply, DispatchError> {
+    /// Record how the credit ended before the caller can read it.
+    async fn credit(&self, direct: DirectCredit) -> Result<LedgerReply, DispatchError> {
+        let DirectCredit { credit, subject } = direct;
         let _dispatching = self.gate.lock().await;
-        let reply = credit_subject(self.entity(subject), credit)
-            .await
-            .map_err(|error| {
-                eprintln!("C-06 host left {credit:?} unanswered: {error:?}");
-                DispatchError::Local(LocalCallError::Unanswered)
-            })?;
-        let line = match reply {
+        let reply = match credit_subject(self.entity(subject), credit).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.record(CampaignLine::CreditStopped(StoppedCredit {
+                    direct,
+                    error: format!("{error:?}"),
+                }));
+                return Err(DispatchError::Local(LocalCallError::Unanswered));
+            }
+        };
+        self.record(match reply {
             LedgerReply::Applied(value) => CampaignLine::Applied(HostApply {
                 call: credit.call,
                 value,
@@ -109,12 +111,15 @@ impl SubjectHost {
                 cause,
             }),
             LedgerReply::Settled(_) => panic!("a credit does not read, got {reply:?}"),
-        };
+        });
+        Ok(reply)
+    }
+
+    fn record(&self, line: CampaignLine) {
         self.observed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(line);
-        Ok(reply)
     }
 }
 

@@ -1,6 +1,7 @@
 //! C-06 over separate OS binaries: the host opens a `FjallStore` that holds events its codec
 //! cannot replay, and its first restart deploys a corrected release.
 
+use core::mem;
 use std::path::Path;
 
 use tokio::runtime::Builder;
@@ -175,7 +176,8 @@ pub(super) fn run_c06(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcom
         wakes,
     } = run;
     let recovery_probe = cluster.attempts.pop().expect("the recovery probe settles");
-    evidence.refused = core::mem::take(&mut cluster.quarantined);
+    evidence.refused = mem::take(&mut cluster.quarantined);
+    evidence.stopped = mem::take(&mut cluster.stopped);
     let mut transcript = cluster
         .finish_transcript(live.sim_only, recovery_probe)
         .transcript;

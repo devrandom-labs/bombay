@@ -144,6 +144,14 @@ pub(super) struct DirectCredit {
     pub(super) subject: WakeSubject,
 }
 
+/// A credit that anything but a campaign quarantine stopped. Its caller gets no answer, and no
+/// healthy run records one.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct StoppedCredit {
+    pub(super) direct: DirectCredit,
+    pub(super) error: String,
+}
+
 /// Why the runtime refused to replay a ledger.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum QuarantineCause {

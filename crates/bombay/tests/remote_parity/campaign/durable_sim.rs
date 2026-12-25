@@ -54,8 +54,8 @@ use super::durable_ledger::{
 };
 use super::law::{C06_RECOVERED_AT_MS, CallId, WakeSubject};
 use super::wake_subjects::{
-    DirectCredit, DrainedReminders, QuarantineCause, SubjectEntity, credit_subject, drain_subject,
-    seed_subjects, subject_id,
+    DirectCredit, DrainedReminders, QuarantineCause, StoppedCredit, SubjectEntity, credit_subject,
+    drain_subject, seed_subjects, subject_id,
 };
 
 /// Scheduler passes of one host turn, as in the `durable_whitebox` simulation.
@@ -179,6 +179,7 @@ pub(super) enum DurableSimObservation {
         subject: WakeSubject,
         cause: QuarantineCause,
     },
+    CreditStopped(StoppedCredit),
     Answered {
         call: CallId,
         reply: LedgerReply,
@@ -823,16 +824,19 @@ impl RecipientHost {
 
     /// Run one direct credit on its subject. `None` leaves the caller without an answer, as the
     /// live host does when anything but a campaign quarantine stops the ledger.
-    async fn credit(
-        &self,
-        DirectCredit { credit, subject }: DirectCredit,
-        step: Observed<'_, '_>,
-    ) -> Option<LedgerReply> {
+    async fn credit(&self, direct: DirectCredit, step: Observed<'_, '_>) -> Option<LedgerReply> {
+        let DirectCredit { credit, subject } = direct;
         let entity = self.app.entity::<RecipientLedger, _>(subject_id(subject));
-        let reply = credit_subject(&entity, credit)
-            .await
-            .inspect_err(|error| eprintln!("SIM host left {credit:?} unanswered: {error:?}"))
-            .ok()?;
+        let reply = match credit_subject(&entity, credit).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                step.observe(DurableSimObservation::CreditStopped(StoppedCredit {
+                    direct,
+                    error: format!("{error:?}"),
+                }));
+                return None;
+            }
+        };
         match reply {
             LedgerReply::Applied(value) => step.observe(DurableSimObservation::Applied {
                 call: credit.call,

@@ -27,6 +27,7 @@ use super::sim_runner::step_delta;
 use super::sim_topology::{SimTopology, delivered_packets, host_id_peer};
 use super::wake_subjects::{
     CommittedClaim, DirectCredit, DrainedReminders, QuarantineCause, ReminderSettlement,
+    StoppedCredit,
 };
 use super::{CampaignSeed, Substrate};
 
@@ -102,6 +103,7 @@ pub(super) struct ReminderCycle {
 pub(super) struct QuarantineEvidence {
     pub(super) sent: BTreeMap<CallId, WakeSubject>,
     pub(super) refused: Vec<RefusedCredit>,
+    pub(super) stopped: Vec<StoppedCredit>,
     /// The cause that the caller read from each signed refusal.
     denials: BTreeMap<CallId, QuarantineCause>,
     pub(super) cycles: Vec<ReminderCycle>,
@@ -230,6 +232,9 @@ impl QuarantineCluster {
                     subject,
                     cause,
                 });
+            }
+            DurableSimObservation::CreditStopped(stopped) => {
+                self.evidence.stopped.push(stopped.clone());
             }
             &DurableSimObservation::Answered { call, reply } => {
                 let earlier = self.answers.insert(call, reply);
@@ -486,6 +491,9 @@ impl C06Report {
 
     fn verify_refusals(&self, corrected_at: Barrier) -> Result<(), LawViolation> {
         let law = CampaignLaw::CaseRefusalsTyped;
+        if let Some(stopped) = self.evidence.stopped.first() {
+            return Err(self.violated(law, format!("C-06 credit stopped untyped: {stopped:?}")));
+        }
         if let Some(refused) = self
             .evidence
             .refused
@@ -740,6 +748,26 @@ mod tests {
                 .expect_err("an apply on a quarantined ledger must be rejected");
             assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
         }
+    }
+
+    #[test]
+    fn sim_c06_rejects_a_credit_that_stopped_without_a_typed_cause() {
+        let mut report = healthy_report(seed(0x0486_0006));
+        report.evidence.stopped.push(StoppedCredit {
+            direct: DirectCredit {
+                credit: Credit {
+                    call: CallId(1),
+                    by: 1,
+                },
+                subject: WakeSubject::CorruptRecovered,
+            },
+            error: "a store failure".to_owned(),
+        });
+
+        let violation = report
+            .verify()
+            .expect_err("a credit that stopped untyped must be rejected");
+        assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
     }
 
     #[test]
