@@ -30,9 +30,9 @@ use timers::TimerQueue;
 use crate::domain::auth::{ReplayWindow, RequestSequence};
 use crate::ports::identity::{
     ActorHost, ActorName, AuthorizationDenial, CallerSession, CompatibilityRefusal,
-    CompatibilityRequirement, DeploymentId, EvidenceClaims, NodeAdvertisement, Operation,
-    OperationName, OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName,
-    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
+    CompatibilityRequirement, DeploymentId, NodeAdvertisement, Operation, OperationName,
+    OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
     VerificationInput, check_compatibility,
 };
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
@@ -109,6 +109,90 @@ pub(super) fn actor_name(name: &str) -> ActorName {
 
 pub(super) fn operation_name(name: &str) -> OperationName {
     OperationName::try_from(Box::<str>::from(name)).expect("valid operation")
+}
+
+/// The protocol, which is also the actor name, and the operation of one simulated remote call.
+pub(super) struct SimRoute<'name> {
+    pub(super) protocol: &'name str,
+    pub(super) operation: &'name str,
+    pub(super) permission: OperationPermission,
+}
+
+pub(super) fn request_binding(
+    caller: &Endpoint,
+    target: &Endpoint,
+    route: &SimRoute<'_>,
+    sequence: u64,
+) -> RequestBinding {
+    RequestBinding {
+        caller: CallerSession {
+            principal: PrincipalAid::from(caller.node().clone()),
+            runtime: caller.session().clone(),
+        },
+        deployment: sim_deployment(),
+        scope: RequestScope {
+            tenant: TenantId::default(),
+            actor: ScopedActorId {
+                controller: PrincipalAid::from(target.node().clone()),
+                name: actor_name(route.protocol),
+            },
+            protocol: protocol_name(route.protocol),
+            operation: Operation {
+                name: operation_name(route.operation),
+                permission: route.permission,
+            },
+        },
+        target: ActorHost {
+            node: target.node().clone(),
+            runtime: target.session().clone(),
+            generation: 0,
+        },
+        sequence,
+        grant_issuer: PrincipalAid::from(target.node().clone()),
+        authority_revision: 0,
+        forwarding: None,
+    }
+}
+
+pub(super) fn signed_datagram(
+    signer: &SimulatedMeshIdentity,
+    protected: &[u8],
+    subject: ProofSubject<'_>,
+) -> Datagram {
+    let proof = poll_immediate(signer.protect(ProtectionInput { protected, subject }))
+        .expect("the simulated identity signs every payload");
+    Datagram::new(Arc::from(protected), Arc::from(proof))
+}
+
+/// Whether the proof of `datagram` covers exactly the request `binding`.
+pub(super) fn proves_request(
+    identity: &SimulatedMeshIdentity,
+    datagram: &Datagram,
+    binding: &RequestBinding,
+) -> bool {
+    let deployment = sim_deployment();
+    poll_immediate(identity.verify(VerificationInput {
+        protected: datagram.protected(),
+        proof: datagram.proof(),
+        context: VerificationContext::InboundRequest {
+            deployment: &deployment,
+        },
+    }))
+    .is_ok_and(|claims| claims.request_binding() == Some(binding))
+}
+
+/// Whether the proof of `datagram` covers a reply to exactly the request `binding`.
+pub(super) fn proves_reply(
+    identity: &SimulatedMeshIdentity,
+    datagram: &Datagram,
+    binding: &RequestBinding,
+) -> bool {
+    poll_immediate(identity.verify(VerificationInput {
+        protected: datagram.protected(),
+        proof: datagram.proof(),
+        context: VerificationContext::Expected(ProofSubject::Reply(binding)),
+    }))
+    .is_ok_and(|claims| claims.request_binding() == Some(binding))
 }
 
 // ---------------------------------------------------------------------------
@@ -736,49 +820,30 @@ impl ParitySimHost {
             .sequence
             .issue()
             .expect("simulator sequence never exhausts");
-        let (proto, actor, op_name, permission) = match (spec.actor, spec.method) {
-            (CallTargetActor::Primary, CallMethod::Increment(_)) => (
-                PRIMARY_PROTOCOL,
-                PRIMARY_PROTOCOL,
-                "increment",
-                OperationPermission::Send,
-            ),
-            (CallTargetActor::Primary, CallMethod::HoldAndStop(_)) => (
-                PRIMARY_PROTOCOL,
-                PRIMARY_PROTOCOL,
-                "hold",
-                OperationPermission::Send,
-            ),
+        let (protocol, operation, permission) = match (spec.actor, spec.method) {
+            (CallTargetActor::Primary, CallMethod::Increment(_)) => {
+                (PRIMARY_PROTOCOL, "increment", OperationPermission::Send)
+            }
+            (CallTargetActor::Primary, CallMethod::HoldAndStop(_)) => {
+                (PRIMARY_PROTOCOL, "hold", OperationPermission::Send)
+            }
             (CallTargetActor::Primary, CallMethod::IncrementAndStop(_)) => (
-                PRIMARY_PROTOCOL,
                 PRIMARY_PROTOCOL,
                 "increment_and_stop",
                 OperationPermission::Send,
             ),
-            (CallTargetActor::Primary, CallMethod::TriggerStop) => (
-                PRIMARY_PROTOCOL,
-                PRIMARY_PROTOCOL,
-                "trigger_stop",
-                OperationPermission::Stop,
-            ),
-            (CallTargetActor::Primary, CallMethod::Value) => (
-                PRIMARY_PROTOCOL,
-                PRIMARY_PROTOCOL,
-                "value",
-                OperationPermission::Send,
-            ),
-            (CallTargetActor::Sibling, CallMethod::Increment(_)) => (
-                SIBLING_PROTOCOL,
-                SIBLING_PROTOCOL,
-                "increment",
-                OperationPermission::Send,
-            ),
-            (CallTargetActor::Sibling, CallMethod::Value) => (
-                SIBLING_PROTOCOL,
-                SIBLING_PROTOCOL,
-                "value",
-                OperationPermission::Send,
-            ),
+            (CallTargetActor::Primary, CallMethod::TriggerStop) => {
+                (PRIMARY_PROTOCOL, "trigger_stop", OperationPermission::Stop)
+            }
+            (CallTargetActor::Primary, CallMethod::Value) => {
+                (PRIMARY_PROTOCOL, "value", OperationPermission::Send)
+            }
+            (CallTargetActor::Sibling, CallMethod::Increment(_)) => {
+                (SIBLING_PROTOCOL, "increment", OperationPermission::Send)
+            }
+            (CallTargetActor::Sibling, CallMethod::Value) => {
+                (SIBLING_PROTOCOL, "value", OperationPermission::Send)
+            }
             (
                 CallTargetActor::Sibling,
                 CallMethod::HoldAndStop(_)
@@ -788,38 +853,16 @@ impl ParitySimHost {
                 panic!("sibling only supports increment and value")
             }
         };
-        let target_runtime = spec
-            .binding_runtime_override
-            .clone()
-            .unwrap_or_else(|| spec.target.session().clone());
-        RequestBinding {
-            caller: CallerSession {
-                principal: PrincipalAid::from(self.endpoint.node().clone()),
-                runtime: self.endpoint.session().clone(),
-            },
-            deployment: sim_deployment(),
-            scope: RequestScope {
-                tenant: TenantId::default(),
-                actor: ScopedActorId {
-                    controller: PrincipalAid::from(spec.target.node().clone()),
-                    name: actor_name(actor),
-                },
-                protocol: protocol_name(proto),
-                operation: Operation {
-                    name: operation_name(op_name),
-                    permission,
-                },
-            },
-            target: ActorHost {
-                node: spec.target.node().clone(),
-                runtime: target_runtime,
-                generation: 0,
-            },
-            sequence,
-            grant_issuer: PrincipalAid::from(spec.target.node().clone()),
-            authority_revision: 0,
-            forwarding: None,
+        let route = SimRoute {
+            protocol,
+            operation,
+            permission,
+        };
+        let mut binding = request_binding(&self.endpoint, &spec.target, &route, sequence);
+        if let Some(runtime) = &spec.binding_runtime_override {
+            binding.target.runtime = runtime.clone();
         }
+        binding
     }
 
     fn send_call(
@@ -852,12 +895,7 @@ impl ParitySimHost {
             ProofAuthenticity::Authentic => &self.identity,
             ProofAuthenticity::Forged => &self.forged_identity,
         };
-        let proof = poll_immediate(signer.protect(ProtectionInput {
-            protected: &protected,
-            subject: ProofSubject::Request(&binding),
-        }))
-        .expect("protect request");
-        let datagram = Datagram::new(Arc::from(protected), Arc::from(proof));
+        let datagram = signed_datagram(signer, &protected, ProofSubject::Request(&binding));
         match step.try_send(&spec.target, datagram) {
             Handoff::Enqueued => {
                 self.outstanding.insert(
@@ -902,15 +940,8 @@ impl ParitySimHost {
     ) {
         let output = Value::from(value);
         let protected = envelope::encode_reply(binding, &output).expect("encode reply");
-        let proof = poll_immediate(self.identity.protect(ProtectionInput {
-            protected: &protected,
-            subject: ProofSubject::Reply(binding),
-        }))
-        .expect("protect reply");
-        if matches!(
-            step.try_send(to, Datagram::new(Arc::from(protected), Arc::from(proof))),
-            Handoff::Uncertain { .. }
-        ) {
+        let datagram = signed_datagram(&self.identity, &protected, ProofSubject::Reply(binding));
+        if matches!(step.try_send(to, datagram), Handoff::Uncertain { .. }) {
             step.observe(ParitySimObservation::ReceiptLost {
                 sequence: binding.sequence,
             });
@@ -925,12 +956,8 @@ impl ParitySimHost {
         step: &mut HostStep<'_, ParitySimObservation>,
     ) {
         let protected = denial.protected_bytes();
-        let proof = poll_immediate(self.identity.protect(ProtectionInput {
-            protected,
-            subject: ProofSubject::Denial(binding),
-        }))
-        .expect("protect denial");
-        let _handoff = step.try_send(to, Datagram::new(Arc::from(protected), Arc::from(proof)));
+        let datagram = signed_datagram(&self.identity, protected, ProofSubject::Denial(binding));
+        let _handoff = step.try_send(to, datagram);
     }
 
     fn handle_inbound_packet(
@@ -962,20 +989,7 @@ impl ParitySimHost {
             step.observe(ParitySimObservation::StaleOrInvalidDropped);
             return;
         }
-        let deployment = sim_deployment();
-        let verified: Result<Arc<EvidenceClaims>, _> =
-            poll_immediate(self.identity.verify(VerificationInput {
-                protected: datagram.protected(),
-                proof: datagram.proof(),
-                context: VerificationContext::InboundRequest {
-                    deployment: &deployment,
-                },
-            }));
-        let Ok(claims) = verified else {
-            observe_unverified(step, call_id);
-            return;
-        };
-        if claims.request_binding() != Some(&binding) {
+        if !proves_request(&self.identity, datagram, &binding) {
             observe_unverified(step, call_id);
             return;
         }
@@ -1118,13 +1132,7 @@ impl ParitySimHost {
         }
         // Check verified reply against any outstanding binding.
         let matched = self.outstanding.iter().find_map(|(seq, call)| {
-            let verified = poll_immediate(self.identity.verify(VerificationInput {
-                protected: datagram.protected(),
-                proof: datagram.proof(),
-                context: VerificationContext::Expected(ProofSubject::Reply(&call.binding)),
-            }))
-            .ok()?;
-            if verified.request_binding() != Some(&call.binding) {
+            if !proves_reply(&self.identity, datagram, &call.binding) {
                 return None;
             }
             let value: u64 = envelope::decode_reply(datagram.protected(), &call.binding).ok()?;

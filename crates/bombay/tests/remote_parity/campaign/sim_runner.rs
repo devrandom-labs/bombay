@@ -16,7 +16,7 @@ use crate::ports::identity::{
 };
 use crate::ports::transport::Endpoint;
 use crate::remote::{RemoteCallError, RemoteRefusal};
-use crate::sim::{DropReason, LinkState, PacketId, ScenarioEvent};
+use crate::sim::{DropReason, PacketId, ScenarioEvent};
 
 use super::super::scenario::CallSettlement;
 use super::super::sim_runner::{
@@ -24,6 +24,10 @@ use super::super::sim_runner::{
     OutboundCallSpec, PRIMARY_PROTOCOL, ParitySimConfig, ParitySimHost, ParitySimInput,
     ParitySimObservation, ProofAuthenticity, ReplayEnforcement, protocol_name, sim_deployment,
 };
+#[cfg(feature = "durable")]
+use super::durable_runner::run_c05_sim;
+#[cfg(feature = "durable")]
+use super::durable_sim::RecipientDedup;
 use super::fault::{
     DirectedLink, DistinctPair, Fault, FaultPlan, HEAL_ALL_STEP, Peer, PlacedFault, SkeletonStep,
 };
@@ -73,13 +77,18 @@ impl VersionPair {
 /// Returns whether [`CampaignSimRunner`] implements `case` in the current step.
 #[must_use]
 pub(super) const fn supports_case(case: CampaignCase) -> bool {
-    matches!(
-        case,
+    match case {
         CampaignCase::RevocationDuringSaturatedWait
-            | CampaignCase::ShutdownDuringPendingRemoteAndDurable
-            | CampaignCase::RollingVersionSkew
-            | CampaignCase::InvalidIdentityAndAbsentActorFlood
-    )
+        | CampaignCase::ShutdownDuringPendingRemoteAndDurable
+        | CampaignCase::RollingVersionSkew
+        | CampaignCase::InvalidIdentityAndAbsentActorFlood => true,
+        CampaignCase::CrashBetweenCommitAndRelay => cfg!(feature = "durable"),
+        CampaignCase::CommitThenCrashDuringRelocation
+        | CampaignCase::PartitionSplitBrainAttempt
+        | CampaignCase::IncompatiblePersistedStateAndMissedWake
+        | CampaignCase::DuplicateNodeKeyMount
+        | CampaignCase::StaleBackupRestore => false,
+    }
 }
 
 /// Deterministic simulator implementation of [`CampaignRunner`].
@@ -116,11 +125,16 @@ impl CampaignSimRunner {
                 transcript: run_c10_sim(seed, plan),
                 scenario_check: Ok(()),
             },
-            other => {
-                panic!(
-                    "CampaignSimRunner does not yet implement {other:?} in Step 1b (lands in Steps 3-5)"
-                )
+            #[cfg(feature = "durable")]
+            CampaignCase::CrashBetweenCommitAndRelay => {
+                let report = run_c05_sim(seed, plan, RecipientDedup::Token);
+                let scenario_check = report.verify(seed);
+                CampaignRunOutcome {
+                    transcript: report.transcript,
+                    scenario_check,
+                }
             }
+            other => panic!("this build has no SIM campaign for {other:?}"),
         }
     }
 }
@@ -530,23 +544,15 @@ impl TwoPeerSimCluster {
     }
 
     fn deliver_all_due(&mut self) -> Vec<PacketId> {
-        let mut delivered = Vec::new();
-        loop {
-            let pending = self.topology.deliverable();
-            if pending.is_empty() {
-                break;
-            }
-            for id in pending {
-                let events = self.topology.deliver(id);
-                for event in &events {
-                    if let ScenarioEvent::Delivered { packet, .. } = event {
-                        delivered.push(*packet);
-                    }
-                }
-                self.record_events(&events);
-            }
-        }
-        delivered
+        let events = self.topology.deliver_all_due();
+        self.record_events(&events);
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                ScenarioEvent::Delivered { packet, .. } => Some(packet),
+                _ => None,
+            })
+            .collect()
     }
 
     fn advance_past_deadline(&mut self) {
@@ -585,39 +591,10 @@ impl TwoPeerSimCluster {
     fn execute_fault(&mut self, placed: PlacedFault, delta: u64) {
         self.barrier = self.barrier.checked_add(1).expect("barrier fits");
         let evidence = match placed.fault {
-            Fault::Partition(pair) => {
-                let a =
-                    self.topology
-                        .toggle_link(pair.left(), pair.right(), LinkState::Partitioned);
-                let b =
-                    self.topology
-                        .toggle_link(pair.right(), pair.left(), LinkState::Partitioned);
-                FaultEvidence::SimLinkToggled { links: a + b }
-            }
-            Fault::Cut(link) => {
-                let toggled =
-                    self.topology
-                        .toggle_link(link.from(), link.to(), LinkState::Partitioned);
-                FaultEvidence::SimLinkToggled { links: toggled }
-            }
-            Fault::Heal(pair) => {
-                let a = self
-                    .topology
-                    .toggle_link(pair.left(), pair.right(), LinkState::Connected);
-                let b = self
-                    .topology
-                    .toggle_link(pair.right(), pair.left(), LinkState::Connected);
-                FaultEvidence::SimLinkToggled { links: a + b }
-            }
-            Fault::HealAll => {
-                let a = self
-                    .topology
-                    .toggle_link(Peer::Caller, Peer::Host, LinkState::Connected);
-                let b = self
-                    .topology
-                    .toggle_link(Peer::Host, Peer::Caller, LinkState::Connected);
-                FaultEvidence::SimLinkToggled { links: a + b }
-            }
+            link @ (Fault::Partition(_) | Fault::Cut(_) | Fault::Heal(_) | Fault::HealAll) => self
+                .topology
+                .execute_link_fault(link)
+                .expect("a link fault toggles links"),
             Fault::Restart(peer) => self.execute_restart_fault(peer, delta),
             Fault::SimultaneousRestart(pair) => {
                 self.execute_simultaneous_restart_fault(pair, delta)

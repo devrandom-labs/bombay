@@ -2,6 +2,12 @@
 //! and simultaneous host-restart campaign suite (`#486`, `DIST1`).
 
 mod artifact;
+#[cfg(feature = "durable")]
+mod durable_ledger;
+#[cfg(feature = "durable")]
+mod durable_runner;
+#[cfg(feature = "durable")]
+mod durable_sim;
 mod fault;
 mod law;
 mod live_peer;
@@ -339,6 +345,12 @@ fn sim_revocation_during_saturated_wait() {
 #[test]
 fn sim_shutdown_during_pending_remote_and_durable() {
     run_sim_campaign_case(CampaignCase::ShutdownDuringPendingRemoteAndDurable);
+}
+
+#[cfg(feature = "durable")]
+#[test]
+fn sim_crash_between_commit_and_relay() {
+    run_sim_campaign_case(CampaignCase::CrashBetweenCommitAndRelay);
 }
 
 #[test]

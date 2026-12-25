@@ -33,7 +33,7 @@ use crate::ports::identity::{
 };
 use crate::ports::outbox::{
     OutboxDispatch, OutboxTransportPort, OwnedOutboxRoute, OwnedStreamScope, PublicationAck,
-    PublicationConfirmation, PublicationOutcome, PublicationRefusal,
+    PublicationOutcome, PublicationRefusal,
 };
 
 #[cfg(test)]
@@ -41,9 +41,7 @@ use exposure::OutboxAdmission;
 pub(crate) use exposure::OutboxExposures;
 pub use exposure::{InboundOutboxDelivery, OutboxDeliveryOutcome, OutboxExposure, OutboxResponder};
 pub(crate) use wire::is_outbox_protocol;
-pub(super) use wire::{
-    OUTBOX_DELIVER_OPERATION, WireOutboxReply, WireOutboxReplyOutcome, WireOutboxRequest,
-};
+pub(super) use wire::{OUTBOX_DELIVER_OPERATION, WireOutboxReply, WireOutboxRequest};
 pub use wire::{OUTBOX_WIRE_SCHEMA_VERSION, OutboxRouteError, outbox_key, outbox_protocol_name};
 
 /// Validated target mesh node resolved for one durable outbox recipient stream.
@@ -423,20 +421,7 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
                             .get_or_insert(RemoteUncertainty::Envelope(EnvelopeError::Binding));
                         continue;
                     }
-                    outcome = Some(match decoded.outcome {
-                        WireOutboxReplyOutcome::Committed | WireOutboxReplyOutcome::Recorded => {
-                            PublicationOutcome::Confirmed(
-                                PublicationConfirmation::RecipientCommitted,
-                            )
-                        }
-                        WireOutboxReplyOutcome::TransportAccepted => PublicationOutcome::Confirmed(
-                            PublicationConfirmation::TransportAccepted,
-                        ),
-                        WireOutboxReplyOutcome::Rejected => {
-                            PublicationOutcome::Refused(PublicationRefusal::Attempt)
-                        }
-                        WireOutboxReplyOutcome::Uncertain => PublicationOutcome::Uncertain,
-                    });
+                    outcome = Some(PublicationOutcome::from(decoded.outcome));
                     break;
                 }
             }
