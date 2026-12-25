@@ -41,6 +41,9 @@ struct OpenCall {
 }
 
 /// A call that was committed directly before its caller crashed.
+///
+/// `dispatched_before_crash` guards the shape of the scenario: a relay cycle between the commit and
+/// the crash would make it a different case.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CrashedCommit {
     call: CallId,
@@ -54,6 +57,8 @@ struct RelayEvidence {
     dispatched: BTreeMap<CallId, u32>,
     deduplicated: BTreeMap<CallId, u32>,
     drains: Vec<DrainedOutbox>,
+    /// Calls that no relay cycle and no read after the heal could settle.
+    open_after_heal: Vec<CallId>,
     crashed_commits: Vec<CrashedCommit>,
     replay_rejections: u32,
     receipt_losses: u32,
@@ -348,6 +353,8 @@ impl DurableSimCluster {
         });
         self.topology.crash(Peer::Caller);
         self.settle_open_as_uncertain();
+        // An apply before the crash and one after it must not share a barrier.
+        self.next_barrier();
     }
 
     fn restart_both(&mut self, pair: DistinctPair, by: u64) -> FaultEvidence {
@@ -427,6 +434,7 @@ impl DurableSimCluster {
 
     fn finish(mut self, retried: CallId) -> C05SimReport {
         self.drain_backlog();
+        self.evidence.open_after_heal = self.open.keys().copied().collect();
         let events = self
             .topology
             .local(Peer::Host, DurableSimInput::ReportLedger);
@@ -532,7 +540,7 @@ impl C05SimReport {
         for crashed in &self.evidence.crashed_commits {
             let applied = self.applied_at(crashed.call);
             let outcome = self.outcome(crashed.call);
-            let relayed_after_crash = matches!(applied[..], [at] if at >= crashed.crashed_at);
+            let relayed_after_crash = matches!(applied[..], [at] if at > crashed.crashed_at);
             if crashed.dispatched_before_crash != 0
                 || !relayed_after_crash
                 || outcome != Some(CallerOutcome::Uncertain)
@@ -566,6 +574,15 @@ impl C05SimReport {
             return Err(BrokenScenario {
                 law,
                 detail: format!("C-05 left an outbox backlog: {last:?}"),
+            });
+        }
+        if !self.evidence.open_after_heal.is_empty() {
+            return Err(BrokenScenario {
+                law: CampaignLaw::RecoversAfterHeal,
+                detail: format!(
+                    "C-05 calls {:?} did not settle after the heal",
+                    self.evidence.open_after_heal
+                ),
             });
         }
         let committed: BTreeSet<CallId> = self
@@ -668,6 +685,24 @@ mod tests {
             CampaignLaw::AtMostOnceApply
         );
         assert_eq!(
+            rejected(|report| {
+                let retried = report.retried;
+                for attempt in &mut report.transcript.attempts {
+                    if attempt.call == retried {
+                        attempt.outcome = CallerOutcome::Uncertain;
+                    }
+                }
+            }),
+            CampaignLaw::AtMostOnceApply
+        );
+        assert_eq!(
+            rejected(|report| {
+                let first_apply = report.transcript.timeline[0];
+                report.transcript.timeline.push(first_apply);
+            }),
+            CampaignLaw::AtMostOnceApply
+        );
+        assert_eq!(
             rejected(|report| report.evidence.crashed_commits.clear()),
             CampaignLaw::FaultsExercised
         );
@@ -676,7 +711,10 @@ mod tests {
             CampaignLaw::UncertainIsHonest
         );
         assert_eq!(
-            rejected(|report| report.evidence.crashed_commits[0].crashed_at = Barrier(u32::MAX)),
+            rejected(|report| {
+                let crashed = report.evidence.crashed_commits[0].call;
+                report.evidence.crashed_commits[0].crashed_at = report.applied_at(crashed)[0];
+            }),
             CampaignLaw::UncertainIsHonest
         );
         assert_eq!(
@@ -704,6 +742,10 @@ mod tests {
                 last.remaining = 1;
             }),
             CampaignLaw::AcknowledgedSurvivesRestart
+        );
+        assert_eq!(
+            rejected(|report| report.evidence.open_after_heal.push(report.retried)),
+            CampaignLaw::RecoversAfterHeal
         );
         assert_eq!(
             rejected(|report| {

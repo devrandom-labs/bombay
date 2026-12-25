@@ -19,12 +19,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, yield_now};
 
 use crate::application::{App, HostedAggregate, RunningApp};
-use crate::domain::auth::{ReplayWindow, RequestSequence};
+use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence};
 use crate::durable::{
     ConfiguredStore, Decision, EntityRef, Handled, MnesisOutbox, Namespace, OrdinaryCommandId,
     OutboxDelivery,
 };
-use crate::ports::identity::{OperationPermission, ProofSubject, RequestBinding, TenantId};
+use crate::ports::identity::{
+    OperationPermission, ProofSubject, ProtocolName, RequestBinding, TenantId,
+};
 use crate::ports::outbox::{
     CommandId, HostingEpoch, OutboxDispatch, OutboxDraft, OutboxPort, OutboxRelay,
     OutboxRelayConfig, OutboxRetryPolicy, OutboxTime, OutboxTransportPort, OwnedOutboxRoute,
@@ -33,7 +35,7 @@ use crate::ports::outbox::{
 };
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 use crate::prelude::Hosted;
-use crate::remote::{OutboxDeliveryOutcome, outbox_protocol_name};
+use crate::remote::{DEFAULT_MESH_WIRE_LIMITS, OutboxDeliveryOutcome, json, outbox_protocol_name};
 use crate::remote_adapter::envelope;
 use crate::remote_adapter::outbox::{OUTBOX_DELIVER_OPERATION, WireOutboxReply, WireOutboxRequest};
 use crate::sim::{HostInput, HostStep, SimHost};
@@ -51,8 +53,11 @@ const TURN_YIELDS: usize = 32;
 const ORIGIN_FAMILY: &str = "campaign-origin";
 const RECIPIENT_FAMILY: &str = "campaign-recipient";
 const LEDGER_ID: &str = "ledger";
-const READER_PROTOCOL: &str = "LedgerReader";
-const READ_OPERATION: &str = "settled";
+const READER_ROUTE: SimRoute<'static> = SimRoute {
+    protocol: "LedgerReader",
+    operation: "settled",
+    permission: OperationPermission::Send,
+};
 /// Later than every retry deadline, so a read at this time sees each row that is not settled.
 const BACKLOG_HORIZON: OutboxTime = OutboxTime::from_unix_millis(u64::MAX / 2);
 
@@ -133,6 +138,14 @@ fn settle<Output>(runtime: &Runtime, future: impl Future<Output = Output>) -> Ou
 async fn pass_turn() {
     for _ in 0..TURN_YIELDS {
         yield_now().await;
+    }
+}
+
+fn outbox_route(protocol: &ProtocolName) -> SimRoute<'_> {
+    SimRoute {
+        protocol: protocol.as_str(),
+        operation: OUTBOX_DELIVER_OPERATION,
+        permission: OperationPermission::Send,
     }
 }
 
@@ -417,13 +430,8 @@ impl OriginHost {
             serde_json::from_slice(intent.payload()).expect("the origin encoded this credit");
         let body = WireOutboxRequest::from_dispatch(&pending.dispatch, scope, *acknowledgement);
         let protocol = outbox_protocol_name(scope.family()).expect("valid outbox family");
-        let route = SimRoute {
-            protocol: protocol.as_str(),
-            operation: OUTBOX_DELIVER_OPERATION,
-            permission: OperationPermission::Send,
-        };
         step.observe(DurableSimObservation::Dispatched(credit.call));
-        if let Some(binding) = node.send_request(recipient, &route, &body, step) {
+        if let Some(binding) = node.send_request(recipient, &outbox_route(&protocol), &body, step) {
             let awaited = AwaitedReply::Publication {
                 call: credit.call,
                 pending: Box::new(pending),
@@ -439,12 +447,7 @@ impl OriginHost {
         node: &mut SimNode,
         step: Observed<'_, '_>,
     ) {
-        let route = SimRoute {
-            protocol: READER_PROTOCOL,
-            operation: READ_OPERATION,
-            permission: OperationPermission::Send,
-        };
-        if let Some(binding) = node.send_request(recipient, &route, &call, step) {
+        if let Some(binding) = node.send_request(recipient, &READER_ROUTE, &call, step) {
             self.await_reply(binding, node.now, AwaitedReply::Settled(call));
         }
     }
@@ -486,10 +489,10 @@ impl OriginHost {
                 {
                     step.observe(DurableSimObservation::Published(call));
                 }
-                assert!(
-                    pending.answer.send(outcome).is_ok(),
-                    "the relay awaits each open publication"
-                );
+                pending
+                    .answer
+                    .send(outcome)
+                    .expect("the relay awaits each open publication");
             }
             AwaitedReply::Settled(call) => {
                 let value = envelope::decode_reply(datagram.protected(), &request.binding)
@@ -538,18 +541,21 @@ impl RecipientHost {
         }
     }
 
-    fn decode(&self, protected: &[u8], node: &SimNode) -> Option<InboundLedgerRequest> {
+    /// Check the wire limits and the whole route, as production does before it verifies a proof.
+    fn decode(&self, packet: InboundPacket<'_>, node: &SimNode) -> Option<InboundLedgerRequest> {
+        let protected = packet.datagram.protected();
+        json::check(
+            protected,
+            packet.datagram.proof(),
+            &DEFAULT_MESH_WIRE_LIMITS,
+        )
+        .ok()?;
         let binding = envelope::decode_request_head(protected).ok()?.binding;
-        let target = &binding.target;
-        if binding.deployment != sim_deployment()
-            || target.node != *node.endpoint.node()
-            || target.runtime != *node.endpoint.session()
-            || target.generation != 0
-        {
-            return None;
-        }
+        let routed_by = |route: &SimRoute<'_>| {
+            binding == request_binding(packet.from, &node.endpoint, route, binding.sequence)
+        };
         let served = outbox_protocol_name(RECIPIENT_FAMILY).expect("valid outbox family");
-        let body = if binding.scope.protocol == served {
+        let body = if routed_by(&outbox_route(&served)) {
             let request = envelope::decode_request_as::<WireOutboxRequest>(protected).ok()?;
             let delivery = request.arguments.into_validated()?;
             if delivery.recipient != self.entity.outbox_scope() {
@@ -559,7 +565,7 @@ impl RecipientHost {
                 stamp: delivery.stamp,
                 payload: delivery.payload,
             }
-        } else if binding.scope.protocol.as_str() == READER_PROTOCOL {
+        } else if routed_by(&READER_ROUTE) {
             LedgerRequest::ReadSettled(envelope::decode_request_as(protected).ok()?.arguments)
         } else {
             return None;
@@ -575,21 +581,20 @@ impl RecipientHost {
         node: &SimNode,
         step: Observed<'_, '_>,
     ) {
-        let InboundPacket { from, datagram } = packet;
-        let Some(InboundLedgerRequest { binding, body }) = self.decode(datagram.protected(), node)
-        else {
+        let Some(InboundLedgerRequest { binding, body }) = self.decode(packet, node) else {
             return;
         };
+        let InboundPacket { from, datagram } = packet;
         if !proves_request(&node.identity, datagram, &binding) {
             return;
         }
-        if self
-            .replay
-            .reserve(&binding.caller, binding.sequence)
-            .is_err()
-        {
-            step.observe(DurableSimObservation::ReplayRejected);
-            return;
+        match self.replay.reserve(&binding.caller, binding.sequence) {
+            Ok(()) => {}
+            Err(ReplayRefusal::Replayed) => {
+                step.observe(DurableSimObservation::ReplayRejected);
+                return;
+            }
+            Err(refusal) => panic!("the campaign only replays a packet, got {refusal:?}"),
         }
         match body {
             LedgerRequest::Deliver { stamp, payload } => {
