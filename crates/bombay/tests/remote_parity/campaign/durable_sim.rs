@@ -778,8 +778,9 @@ impl RecipientHost {
                 node.send_reply(from, &binding, &LedgerReply::Settled(value), step);
             }
             LedgerRequest::Credit(direct) => {
-                let reply = settle(runtime, self.credit(direct, step));
-                node.send_reply(from, &binding, &reply, step);
+                if let Some(reply) = settle(runtime, self.credit(direct, step)) {
+                    node.send_reply(from, &binding, &reply, step);
+                }
             }
         }
     }
@@ -820,16 +821,18 @@ impl RecipientHost {
         }
     }
 
-    /// Run one direct credit on its subject. The refusal comes from the entity, not from admission.
+    /// Run one direct credit on its subject. `None` leaves the caller without an answer, as the
+    /// live host does when anything but a campaign quarantine stops the ledger.
     async fn credit(
         &self,
         DirectCredit { credit, subject }: DirectCredit,
         step: Observed<'_, '_>,
-    ) -> LedgerReply {
+    ) -> Option<LedgerReply> {
         let entity = self.app.entity::<RecipientLedger, _>(subject_id(subject));
         let reply = credit_subject(&entity, credit)
             .await
-            .expect("only a quarantine stops an in-memory ledger");
+            .inspect_err(|error| eprintln!("SIM host left {credit:?} unanswered: {error:?}"))
+            .ok()?;
         match reply {
             LedgerReply::Applied(value) => step.observe(DurableSimObservation::Applied {
                 call: credit.call,
@@ -842,7 +845,7 @@ impl RecipientHost {
             }),
             LedgerReply::Settled(_) => panic!("a credit does not read, got {reply:?}"),
         }
-        reply
+        Some(reply)
     }
 
     /// Run one production reminder cycle at the authority time of the recovery.

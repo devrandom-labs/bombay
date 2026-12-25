@@ -46,19 +46,16 @@ pub(in super::super) struct SubjectHostLaunch {
     pub(in super::super) codec: CodecRelease,
 }
 
-/// Caller-side protocol of the host's [`HostedDirectLedger`].
+/// Caller-side protocol of the host's [`HostedDirectLedger`], which serves both methods itself.
 #[derive(Clone, Debug, Default)]
 struct DirectLedger {
-    generation: u8,
     total: u64,
 }
 
 #[bombay::actor(remote)]
 impl DirectLedger {
-    /// The host generation that serves the route; a warm-up reads it and touches no ledger.
-    fn generation(&self) -> u8 {
-        self.generation
-    }
+    /// A warm-up read, which the host answers without a ledger.
+    fn warm(&self) {}
 
     fn credit(&mut self, direct: DirectCredit) -> LedgerReply {
         self.total = self
@@ -72,7 +69,6 @@ impl DirectLedger {
 /// What a remote dispatch needs. A dispatch holds `gate` from its command to its record, so a
 /// report taken under the gate misses no credit that already began.
 struct SubjectHost {
-    generation: u8,
     corrupt: SubjectEntity<FjallStore>,
     future: SubjectEntity<FjallStore>,
     observed: Arc<Mutex<Vec<CampaignLine>>>,
@@ -153,7 +149,7 @@ impl RemoteActor for HostedDirectLedger {
     ) -> Result<CallOutput, DispatchError> {
         let host = SUBJECT_HOST.get().ok_or(LocalCallError::Closed)?;
         match call.method() {
-            "generation" => CallOutput::encode(&host.generation).map_err(DispatchError::Output),
+            "warm" => CallOutput::encode(&()).map_err(DispatchError::Output),
             "credit" => {
                 let (direct,): (DirectCredit,) =
                     call.arguments().map_err(DispatchError::Arguments)?;
@@ -196,7 +192,6 @@ pub(super) async fn run_host(addr: &str, certs: &Path, launch: &SubjectHostLaunc
         .expect("the C-06 host starts");
     let ledger = |subject| app.entity::<RecipientLedger, _>(subject_id(subject));
     let host = SUBJECT_HOST.get_or_init(|| SubjectHost {
-        generation: *generation,
         corrupt: ledger(WakeSubject::CorruptRecovered),
         future: ledger(WakeSubject::FutureSchemaQuarantined),
         observed: Arc::clone(&observed),
@@ -266,7 +261,7 @@ pub(super) async fn run_caller(addr: &str, certs: &Path) {
             LiveCallerCommand::WarmRoute { .. } => {
                 let read = async || {
                     within(&ledger, CallBudget::Campaign)
-                        .generation()
+                        .warm()
                         .await
                         .map_err(|error| classify_remote_call(Err(error)))
                 };

@@ -131,18 +131,13 @@ impl SubjectRun {
     }
 }
 
-/// Run C-06 on a host child whose seeded store outlives each restart. `release` is the codec
-/// before the first one.
-pub(super) fn run_c06(
-    seed: CampaignSeed,
-    plan: &FaultPlan,
-    release: CodecRelease,
-) -> CampaignRunOutcome {
+/// Run C-06 on a host child whose seeded store outlives each restart.
+pub(super) fn run_c06(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcome {
     let directory = bombay_durable_drivers::tempdir().expect("create the host ledger directory");
     seed_host(directory.path());
     let apps = PeerApps::Subjects {
         host: directory.path().to_owned(),
-        codec: release,
+        codec: CodecRelease::Defective,
     };
     let mut run = SubjectRun {
         cluster: LiveCluster::boot(seed, apps),

@@ -100,6 +100,9 @@ where
         .await
         .expect("the seeder reads its stream head")
         .expect("the seeded stream has events");
+    app.shutdown()
+        .await
+        .expect("the seeding application shuts down");
     let payload = CampaignCodec::new(CodecRelease::Corrected)
         .encode(&LedgerEvent::Seeded(SeedMark::Unreadable))
         .expect("encode the future event");

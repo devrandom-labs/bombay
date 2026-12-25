@@ -92,7 +92,7 @@ impl CampaignLiveRunner {
         }
         #[cfg(feature = "durable")]
         if seed.case == CampaignCase::IncompatiblePersistedStateAndMissedWake {
-            return quarantine::run_c06(seed, plan, CodecRelease::Defective);
+            return quarantine::run_c06(seed, plan);
         }
         let cluster = LiveCluster::boot(seed, PeerApps::Counter);
         match seed.case {
