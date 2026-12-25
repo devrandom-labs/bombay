@@ -13,6 +13,7 @@ use std::io;
 use std::sync::Arc;
 
 use bombay_durable_drivers::memory::InMemoryStore;
+use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::{
     Encode, JsonCodec, PendingBatch, RawEventStore, SchemaVersion, Store, pending_envelope,
 };
@@ -30,7 +31,8 @@ use crate::durable::{
 };
 use crate::entity::EntityId;
 use crate::ports::identity::{
-    OperationPermission, ProofSubject, ProtocolName, RequestBinding, TenantId,
+    DeploymentId, NodeAid, OperationPermission, ProofSubject, ProtocolName, RequestBinding,
+    TenantId,
 };
 use crate::ports::outbox::{
     CommandId, HostingEpoch, OutboxDispatch, OutboxDraft, OutboxPort, OutboxRelay,
@@ -66,9 +68,9 @@ use super::law::{
 
 /// Scheduler passes of one host turn, as in the `durable_whitebox` simulation.
 const TURN_YIELDS: usize = 32;
-const ORIGIN_FAMILY: &str = "campaign-origin";
-const RECIPIENT_FAMILY: &str = "campaign-recipient";
-const LEDGER_ID: &str = "ledger";
+pub(super) const ORIGIN_FAMILY: &str = "campaign-origin";
+pub(super) const RECIPIENT_FAMILY: &str = "campaign-recipient";
+pub(super) const LEDGER_ID: &str = "ledger";
 const READER_ROUTE: SimRoute<'static> = SimRoute {
     protocol: "LedgerReader",
     operation: "settled",
@@ -136,7 +138,7 @@ impl DurableSimConfig {
 pub(super) fn seed_subjects(store: Store<InMemoryStore>, host: &Endpoint) -> io::Result<()> {
     let runtime = Builder::new_current_thread().build()?;
     runtime.block_on(async {
-        let namespace = ledger_namespace(RECIPIENT_FAMILY, host);
+        let namespace = ledger_namespace(sim_deployment(), RECIPIENT_FAMILY, host.node());
         let raw = store.clone();
         let app = App::new()
             .store(StoreConfig::new(store).codec(CampaignCodec::new(CodecRelease::Corrected)))
@@ -268,10 +270,11 @@ pub(super) struct DrainedReminders {
 }
 
 /// What one completed relay cycle left behind.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct DrainedOutbox {
     pub(super) remaining: usize,
     pub(super) quarantined: usize,
+    pub(super) dead_lettered: usize,
     pub(super) fenced: usize,
 }
 
@@ -342,13 +345,125 @@ fn outbox_route(protocol: &ProtocolName) -> SimRoute<'_> {
     }
 }
 
-fn ledger_namespace(family: &str, endpoint: &Endpoint) -> Namespace {
+pub(super) fn ledger_namespace(
+    deployment: DeploymentId,
+    family: &str,
+    node: &NodeAid,
+) -> Namespace {
     Namespace::new(
-        sim_deployment(),
+        deployment,
         TenantId::default(),
         protocol_name(family),
-        endpoint.node().clone().into(),
+        node.clone().into(),
     )
+}
+
+/// The standard relay with a retry budget that the campaign cannot exhaust: the standard policy
+/// quarantines a row at its fifth unresolved attempt, which a plan with five drains under a cut
+/// reaches.
+pub(super) fn relay_config() -> OutboxRelayConfig {
+    let retry = OutboxRetryPolicy::new(
+        NonZeroU32::new(64).expect("positive attempts"),
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+        TerminalPoisonDisposition::Quarantine,
+    )
+    .expect("ordered backoff bounds");
+    OutboxRelayConfig::standard().with_retry(retry)
+}
+
+/// The durable route of every campaign credit: the one recipient ledger of `deployment`.
+pub(super) fn recipient_scope(deployment: &DeploymentId) -> OwnedStreamScope {
+    OwnedStreamScope::new(deployment.as_str(), RECIPIENT_FAMILY, LEDGER_ID.as_bytes())
+}
+
+/// Commit the credit and its outbox intent in one append.
+///
+/// The relay pages rows in token order, so the call chooses the command identity: a random one
+/// would reorder a backlog between two runs of one seed. Bit 0 is reserved for reminders.
+pub(super) async fn commit_credit<Backend: PolicyInbox + 'static>(
+    entity: &EntityRef<OriginLedger, Backend>,
+    credit: Credit,
+    recipient: OwnedStreamScope,
+) {
+    let issued = entity
+        .issue_command_id()
+        .await
+        .expect("the open window issues a command identity");
+    let discriminator = u128::from(credit.call.0)
+        .checked_mul(2)
+        .and_then(NonZeroU128::new)
+        .expect("call identities start at one");
+    let command =
+        OrdinaryCommandId::try_from(CommandId::new(issued.get().generation(), discriminator))
+            .expect("an even discriminator is an ordinary command");
+    let payload = serde_json::to_vec(&credit).expect("encode credit");
+    let draft = OutboxDraft::new(
+        OwnedOutboxRoute::Durable {
+            recipient,
+            acknowledgement: PublicationAck::RecipientCommitted,
+        },
+        payload.clone(),
+    );
+    let handled = entity
+        .handle_with_id_and_outbox(command, &payload, credit, &[draft])
+        .await
+        .expect("the origin commits its intent");
+    assert!(
+        matches!(handled, Handled::Decided(Decision::Changed(_))),
+        "a new command identity commits a new event"
+    );
+}
+
+/// One relay cycle at `now`, and the calls whose rows it left unsettled.
+pub(super) async fn drain_cycle<Backend, Transport>(
+    relay: &OutboxRelay<MnesisOutbox<Backend>, Transport>,
+    outbox: &MnesisOutbox<Backend>,
+    origin: &OwnedStreamScope,
+    epoch: HostingEpoch,
+    now: OutboxTime,
+) -> LedgerDrain
+where
+    Backend: PolicyInbox + Send + Sync + 'static,
+    Transport: OutboxTransportPort,
+{
+    let report = relay
+        .drain_origin(origin, epoch, now)
+        .await
+        .expect("the store loads the backlog");
+    let backlog = outbox
+        .load_actionable(origin, BACKLOG_HORIZON, None, PACKET_LIMIT)
+        .await
+        .expect("the store loads the backlog");
+    assert!(
+        backlog.next_cursor().is_none(),
+        "the campaign backlog fits one page"
+    );
+    let pending = backlog
+        .records()
+        .iter()
+        .map(|record| {
+            serde_json::from_slice::<Credit>(record.intent().payload())
+                .expect("the origin encoded this credit")
+                .call
+        })
+        .collect::<Vec<_>>();
+    LedgerDrain {
+        drained: DrainedOutbox {
+            remaining: pending.len(),
+            quarantined: report.quarantined,
+            dead_lettered: report.dead_lettered,
+            fenced: report.fenced,
+        },
+        pending,
+    }
+}
+
+/// What one relay cycle left behind, with the calls of its unsettled rows.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct LedgerDrain {
+    pub(super) drained: DrainedOutbox,
+    pub(super) pending: Vec<CallId>,
 }
 
 /// The identity, session and clock of one booted host.
@@ -485,7 +600,11 @@ impl OriginHost {
     async fn boot(store: Store<InMemoryStore>, endpoint: &Endpoint) -> Self {
         let app = App::new()
             .store(store)
-            .actor(OriginLedger.namespace(ledger_namespace(ORIGIN_FAMILY, endpoint)))
+            .actor(OriginLedger.namespace(ledger_namespace(
+                sim_deployment(),
+                ORIGIN_FAMILY,
+                endpoint.node(),
+            )))
             .start()
             .await
             .expect("the origin application starts");
@@ -496,19 +615,10 @@ impl OriginHost {
             .expect("the origin writer activates");
         let outbox = Arc::new(app.outbox_for::<OriginLedger, _>());
         let (sender, outbound) = mpsc::channel(PACKET_LIMIT.get());
-        // The standard policy quarantines a row at its fifth unresolved attempt, which a plan with
-        // five drains under a cut reaches.
-        let retry = OutboxRetryPolicy::new(
-            NonZeroU32::new(64).expect("positive attempts"),
-            Duration::from_millis(50),
-            Duration::from_millis(200),
-            TerminalPoisonDisposition::Quarantine,
-        )
-        .expect("ordered backoff bounds");
         let relay = OutboxRelay::new(
             Arc::clone(&outbox),
             Arc::new(SimOutboxTransport { outbound: sender }),
-            OutboxRelayConfig::standard().with_retry(retry),
+            relay_config(),
         );
         Self {
             _app: app,
@@ -522,40 +632,8 @@ impl OriginHost {
         }
     }
 
-    /// Commit the event and its outbox intent in one append.
-    ///
-    /// The relay pages rows in token order, so the call chooses the command identity: a random one
-    /// would reorder a backlog between two runs of one seed. Bit 0 is reserved for reminders.
-    async fn commit(&self, credit: Credit, recipient: OwnedStreamScope) {
-        let issued = self
-            .entity
-            .issue_command_id()
-            .await
-            .expect("the open window issues a command identity");
-        let discriminator = u128::from(credit.call.0)
-            .checked_mul(2)
-            .and_then(NonZeroU128::new)
-            .expect("call identities start at one");
-        let command =
-            OrdinaryCommandId::try_from(CommandId::new(issued.get().generation(), discriminator))
-                .expect("an even discriminator is an ordinary command");
-        let payload = serde_json::to_vec(&credit).expect("encode credit");
-        let draft = OutboxDraft::new(
-            OwnedOutboxRoute::Durable {
-                recipient,
-                acknowledgement: PublicationAck::RecipientCommitted,
-            },
-            payload.clone(),
-        );
-        let handled = self
-            .entity
-            .handle_with_id_and_outbox(command, &payload, credit, &[draft])
-            .await
-            .expect("the origin commits its intent");
-        assert!(
-            matches!(handled, Handled::Decided(Decision::Changed(_))),
-            "a new command identity commits a new event"
-        );
+    async fn commit(&self, credit: Credit) {
+        commit_credit(&self.entity, credit, recipient_scope(&sim_deployment())).await;
     }
 
     fn start_drain(&mut self, runtime: &Runtime, recipient: Endpoint, now: OutboxTime) {
@@ -565,19 +643,9 @@ impl OriginHost {
         let origin = self.entity.outbox_scope();
         let epoch = self.epoch;
         let cycle = runtime.spawn(async move {
-            let report = relay
-                .drain_origin(&origin, epoch, now)
+            drain_cycle(&relay, &outbox, &origin, epoch, now)
                 .await
-                .expect("the in-memory store loads the backlog");
-            let backlog = outbox
-                .load_actionable(&origin, BACKLOG_HORIZON, None, PACKET_LIMIT)
-                .await
-                .expect("the in-memory store loads the backlog");
-            DrainedOutbox {
-                remaining: backlog.records().len(),
-                quarantined: report.quarantined,
-                fenced: report.fenced,
-            }
+                .drained
         });
         self.drain = Some(ActiveDrain { recipient, cycle });
     }
@@ -839,7 +907,11 @@ impl RecipientHost {
     ) -> Self {
         let app = App::new()
             .store(StoreConfig::new(store).codec(codec))
-            .actor(RecipientLedger.namespace(ledger_namespace(RECIPIENT_FAMILY, endpoint)))
+            .actor(RecipientLedger.namespace(ledger_namespace(
+                sim_deployment(),
+                RECIPIENT_FAMILY,
+                endpoint.node(),
+            )))
             .start()
             .await
             .expect("the recipient application starts");
@@ -1102,12 +1174,7 @@ impl SimHost for DurableSimHost {
             LedgerRole::Origin(origin) => {
                 match input {
                     HostInput::Local(DurableSimInput::Commit(credit)) => {
-                        let recipient = OwnedStreamScope::new(
-                            sim_deployment().as_str(),
-                            RECIPIENT_FAMILY,
-                            LEDGER_ID.as_bytes(),
-                        );
-                        settle(runtime, origin.commit(credit, recipient));
+                        settle(runtime, origin.commit(credit));
                         step.observe(DurableSimObservation::Committed(credit.call));
                     }
                     HostInput::Local(DurableSimInput::DrainOutbox { recipient }) => {
