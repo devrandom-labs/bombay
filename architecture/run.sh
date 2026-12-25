@@ -5,6 +5,7 @@
 #   bash architecture/run.sh <lane> --once           one session, then stop
 #   bash architecture/run.sh <lane> --max-steps <N>  stop after N merged/planned steps (0 = unbounded)
 #   bash architecture/run.sh <lane> --for <duration> end after 90m, 2h or 1h30m; --until <HH:MM> ends then
+#   bash architecture/run.sh <lane> --daily <duration> cap the lead sessions of one local day; 0 ends the cap
 #
 # --for and --until set the one deadline of every lane and the owner loop
 # (controls.sh); --for 0 and --until - clear it. A run that a person starts
@@ -13,6 +14,12 @@
 # session by the time left and ends when no more than RUN_MIN_SESSION is left.
 # A gate that has started and its landing run on: the most a run can pass the
 # deadline is RUN_GATE_LIMIT plus the landing calls.
+# --daily caps the time of the lead sessions of all lanes of this repository in
+# one local day (controls.sh). budget.sh keeps the ledger: every launch opens a
+# row there, also without a cap, and gets at most what the cap leaves. While
+# open sessions of other lanes hold the rest, the run waits for them. When the
+# cap is spent, no session starts before the next local midnight or a higher
+# cap; requested gates, landings and set-aside cards go on.
 # It selects a ready open-change owner before the first ready card of the backlog.
 # It brings main in, starts a fresh lead with a time limit and acts on the lead's
 # last line. A card that cannot move is parked for this run, or held by its
@@ -76,10 +83,10 @@
 # RUN_PUSH (git) and RUN_GH (gh).
 set -uo pipefail
 
-lane=${1:?usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>]}
+lane=${1:?usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]}
 once=""
 cli_max_steps=""
-window_flag="" window_value=""
+window_flag="" window_value="" daily_value=""
 gate_turn=0
 if [ "$lane" = gate ]; then
   # Private entry from gate.sh. Keep its PID, streams and foreground group.
@@ -96,19 +103,26 @@ if [ "$lane" != turn ]; then
       --once) once=--once ;;
       --max-steps)
         [ "$#" -ge 2 ] && [[ $2 =~ ^(0|[1-9][0-9]{0,5})$ ]] || {
-          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>]'; exit 2
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]'; exit 2
         }
         cli_max_steps=$2
         shift
         ;;
       --for|--until)
         [ -z "$window_flag" ] && [ -n "${2:-}" ] || {
-          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>]'; exit 2
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]'; exit 2
         }
         window_flag=$1 window_value=$2
         shift
         ;;
-      *) echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>]'; exit 2 ;;
+      --daily)
+        [ -z "$daily_value" ] && [ -n "${2:-}" ] || {
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]'; exit 2
+        }
+        daily_value=$2
+        shift
+        ;;
+      *) echo 'usage: run.sh <lane> [--once | --max-steps <count>] [--for <duration> | --until <HH:MM>] [--daily <duration>]'; exit 2 ;;
     esac
     shift
   done
@@ -208,14 +222,15 @@ if [ "$lane" != turn ]; then
   history=.cache/run.history status=.cache/run.status
   # shellcheck source=architecture/controls.sh
   . "$root/architecture/controls.sh" || exit 2
-  # lane.sh and harness.sh read here that this process follows the time window.
-  printf '%s\n%s\n' "$$" "$(process_started "$$")" > .cache/run.controls-pid
+  # lane.sh and harness.sh read here which run controls this process follows.
+  printf '%s\n%s\n%s\n' "$$" "$(process_started "$$")" "$controls_keys" > .cache/run.controls-pid
   min_s=$(controls_min_seconds) || exit 2
-  if [ -n "$window_flag" ]; then
-    deadline=$(controls_resolve "$window_flag" "$window_value") && controls_save "$deadline" \
-      && controls_report "$deadline" || exit 2
-  elif [ -z "${RUN_STATE:-}" ] && [ -z "${HARNESS_FROM_LANE:-}" ]; then
+  controls_plan "$window_flag" "$window_value" "$daily_value" || exit 2
+  if [ -z "$window_flag" ] && [ -z "${RUN_STATE:-}" ] && [ -z "${HARNESS_FROM_LANE:-}" ]; then
     controls_clear_expired "$min_s" || exit 2
+  fi
+  if [ "${#controls_changes[@]}" -gt 0 ]; then
+    controls_save "${controls_changes[@]}" && controls_report || exit 2
   fi
   # A run that the lead starts for itself is not a start by lane.sh.
   unset HARNESS_FROM_LANE
@@ -466,12 +481,24 @@ release_active_lane() {
     active_lane_held=0
   fi
 }
-trap release_turn EXIT
+# The open row of this run in the runtime ledger. A run that lane.sh stops ends
+# it here, so the day is charged with the time that was used.
+runtime_start=""
+close_runtime() {
+  [ -n "$runtime_start" ] || return 0
+  runtime_call runtime-close "$lane" "$runtime_start" "$$" || say "$(tail -n 1 .cache/budget.err 2> /dev/null)"
+  runtime_start=""
+}
+runtime_call() {
+  HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" "$@" 2> .cache/budget.err 7>&-
+}
+end_run() { close_runtime; release_turn; }
+trap end_run EXIT
 
 # Sets window_left to the seconds until the deadline, empty without one.
 read_window() {
   window_left=""
-  controls_read || stop "the time window could not be read" 2
+  controls_read || stop "the run controls could not be read" 2
   [ -z "$controls_deadline" ] || window_left=$((controls_deadline - $(now)))
 }
 
@@ -928,6 +955,59 @@ slot_ready() {
   return 1
 }
 
+# Sets cap_state: empty when a session may start, reached when the daily cap is
+# spent and held while open sessions hold the rest of it. Then cap_used holds the
+# seconds and cap_until the time at which that can change.
+read_cap() {
+  local answer code=0
+  cap_state=""
+  read_window
+  [ "$controls_daily_s" -gt 0 ] || return 0
+  answer=$(runtime_call runtime-check "$controls_daily_s" "$min_s") || code=$?
+  [ "$code" -ne 0 ] || return 0
+  if [ "$code" -ne 75 ] || ! IFS=$'\t' read -r cap_state cap_used cap_until <<< "$answer"; then
+    stop "the runtime of today could not be read: $(tail -n 1 .cache/budget.err 2> /dev/null)" 2
+  fi
+}
+
+# Waits, with no active-lane slot, until the daily cap leaves time for a session.
+# Like slot_ready it fails after a wait, so that the run selects again (#777).
+# Only the wait for open sessions stays in here, because it can end each minute
+# and must not read GitHub that often. When the cap is spent the caller goes on
+# with its loop at most every RUN_RETRY_WAIT seconds, for gates and set-aside cards.
+daily_noted=""
+runtime_ready() {
+  local rest number end waited=0 message
+  while :; do
+    read_cap
+    [ -n "$cap_state" ] || return "$waited"
+    release_active_lane
+    rest=$((cap_until - $(now)))
+    # The time came between the two reads of the clock.
+    [ "$rest" -gt 0 ] || continue
+    if [ "$cap_state" = reached ]; then
+      message="paused: daily runtime cap reached ($cap_used/${controls_daily_s}s); resumes at $(format_epoch "$cap_until" '+%Y-%m-%d %H:%M')"
+      if [ "$daily_noted" != "$cap_until/$controls_daily_s" ]; then
+        say "$message"; note "$message"; notify "$message"
+        daily_noted=$cap_until/$controls_daily_s
+      fi
+      [ "$once" != --once ] || { summary; exit 0; }
+      echo "$message" > "$status"
+      for number in "${!aside_ends[@]}"; do
+        end=$((aside_ends[number] - $(now)))
+        if [ "$end" -gt 0 ] && [ "$end" -lt "$rest" ]; then rest=$end; fi
+      done
+      [ "$rest" -le "$retry_wait" ] || rest=$retry_wait
+      window_sleep "$rest"
+      return 1
+    fi
+    echo "waiting for the daily runtime cap: open sessions hold ${cap_used}s" > "$status"
+    [ "$rest" -le 60 ] || rest=60
+    waited=1
+    window_sleep "$rest"
+  done
+}
+
 post_merge_cleanup() {
   local target_mib cap_mib=${HARNESS_MAX_TARGET_MIB:-4096}
   if [ -d target ] && [ ! -L target ] && [ -f target/.rustc_info.json ]; then
@@ -1050,20 +1130,55 @@ reserve_lead() { # provider, card
   return "$code"
 }
 
+# Takes the time of one launch: the shortest of the session limit, the time left
+# in the window and what the daily cap leaves. Opens its row in the ledger, also
+# without a cap, so that a cap set later in the day counts it. Sets `allowed`, 0
+# for no limit, and `bound`, what shortened it. Fails when no launch may start.
+grant_launch() { # session limit in seconds, 0 for none
+  local answer code=0 granted most
+  allowed=$1
+  read_window
+  if [ -n "$window_left" ] && { [ "$1" = 0 ] || [ "$window_left" -lt "$1" ]; }; then
+    bound='the time window'
+    [ "$window_left" -gt "$min_s" ] || return 1
+    allowed=$window_left
+  fi
+  [ "$controls_daily_s" -gt 0 ] || [ -f "$root/architecture/budget.sh" ] || return 0
+  # A session without a limit is planned for a day.
+  most=$allowed; [ "$most" -gt 0 ] || most=86400
+  answer=$(runtime_call runtime-open "$lane" "$controls_daily_s" "$most" "$min_s" "$$") || code=$?
+  if [ "$code" -eq 75 ]; then bound='the daily cap'; return 1; fi
+  if [ "$code" -ne 0 ] || ! IFS=$'\t' read -r granted runtime_start <<< "$answer"; then
+    answer="the runtime of this session could not be recorded: $(tail -n 1 .cache/budget.err 2> /dev/null)"
+    [ "$controls_daily_s" = 0 ] || stop "$answer" 2
+    say "$answer"
+    return 0
+  fi
+  if [ "$controls_daily_s" -gt 0 ] && [ "$granted" != "$allowed" ]; then allowed=$granted bound='the daily cap'; fi
+}
+
 # One session of the lead on a card. Sets `result`, `seconds` and
-# `session_outcome`: cut when the time window ended it or left no time for it.
+# `session_outcome`: cut when the time window or the daily cap ended it or left
+# no time to launch it again, and held when neither left time to start it. A held
+# session launched no lead and spent no budget slot; the caller selects again.
 # The prompt is the next step of the card, unless a third argument gives another.
 # A launch that ends at the Fable limit is started again with Opus inside the
 # same session: one budget slot and one active-lane slot.
 session() { # card line or a label, note for the lead, prompt
   local number=${1%%$'\t'*} started=$SECONDS cap=() provider quota_reason code pr
-  local full=$((limit * unit)) allowed prompt
+  local full=$((limit * unit)) allowed bound="" prompt
   local request=${3:-"Lead the next step of card $number in the $lane lane. Follow the automatic run in .agents/project.md.$2"}
   session_outcome="done"
   provider=$(lead_provider)
   window_end_check
   acquire_active_lane
   window_end_check
+  # Another lane can take the time between runtime_ready and here.
+  if ! grant_launch "$full"; then
+    release_active_lane
+    session_outcome="held"
+    return
+  fi
   if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ]; then
     code=0
     reserve_lead "$provider" "$number" || code=$?
@@ -1075,12 +1190,8 @@ session() { # card line or a label, note for the lead, prompt
   say "session on ${1//$'\t'/ }"
   note "session on $number"
   while :; do
-    # Each launch gets the time that is left now, also the one after a Fable limit.
-    allowed=$full prompt=$request
-    read_window
-    if [ -n "$window_left" ] && { [ "$full" = 0 ] || [ "$window_left" -lt "$full" ]; }; then
-      if [ "$window_left" -le "$min_s" ]; then session_outcome='cut' code=0 result=""; break; fi
-      allowed=$window_left
+    prompt=$request
+    if [ "$allowed" != "$full" ]; then
       prompt="$prompt This session has $((allowed / unit)) minutes; stop at a clean point."
     fi
     if command -v timeout > /dev/null; then cap=(timeout --signal=TERM "$allowed"); fi
@@ -1108,9 +1219,12 @@ session() { # card line or a label, note for the lead, prompt
         code=$?
         ;;
     esac
+    close_runtime
     result=$(tail -n 15 .cache/step 2> /dev/null | grep -E '^STEP (merged|planned|waiting|later|blocked|failed|reviewed|gate)' | tail -n 1)
     # A session cut by its limit keeps the limit's own handling.
     if [ -n "$result" ] || [ "$provider" != claude ] || [ "$code" -eq 124 ] || ! fable_fallback; then break; fi
+    # The launch after a Fable limit gets the time that is left now, and its own row.
+    if ! grant_launch "$full"; then session_outcome='cut' code=0 result=""; break; fi
   done
   release_active_lane
   post_merge_cleanup
@@ -1127,7 +1241,7 @@ session() { # card line or a label, note for the lead, prompt
       result="STEP later 10 the session reached its limit of $((allowed / unit)) minutes at the head of PR #$pr; the run watches the PR"
     elif [ "$session_outcome" = cut ] || { [ "$code" -eq 124 ] && [ "$allowed" != "$full" ]; }; then
       session_outcome='cut'
-      result="STEP cut by the time window"
+      result="STEP cut by $bound"
     elif [ "$code" -eq 124 ]; then result="STEP failed the session reached its limit of $limit minutes"
     else result="STEP failed the lead wrote no result line"; fi
   fi
@@ -1399,18 +1513,20 @@ sync_main() {
     fi
   fi
 
-  # A merged supervisor must take over before a lead reads main's instructions.
+  # A merged supervisor must take over before a lead reads main's instructions,
+  # but never one that ignores a control which this one follows.
   if [ "$once" != --once ] && [ -f architecture/run.sh ]; then
     checksum=$(cksum < architecture/run.sh)
+    # shellcheck disable=SC2086 # One word for each control.
     if { [ "$checksum" != "$supervisor_sum" ] || [ "$supervisor_path" != "$(pwd -P)/architecture/run.sh" ]; } \
-      && git diff --quiet origin/main -- architecture/run.sh 2> /dev/null \
-      && grep -q 'controls\.sh' architecture/run.sh; then
-      if bash -n architecture/run.sh 2> /dev/null; then
+      && git diff --quiet origin/main -- architecture/run.sh architecture/controls.sh 2> /dev/null \
+      && controls_read_by architecture/run.sh $controls_keys; then
+      if bash -n architecture/run.sh 2> /dev/null && bash -n architecture/controls.sh 2> /dev/null; then
         # github_down and full are 0 here after their successful checks.
         # Configuration and script identity are rebuilt; pass values are
         # recomputed, pending gates follow their cards, and weekly review
         # state stays in .cache/design-review.
-        if declare -p parked parked_lines parked_behind parked_text done_steps max_steps aside_ends aside_runs aside_prs checks_waits cuts saved_counts last last_result repeats waits disk_fails slept down rejected_sums gate_requests gate_results last_passed_requests gate_branches merged_notes \
+        if declare -p parked parked_lines parked_behind parked_text done_steps max_steps aside_ends aside_runs aside_prs checks_waits cuts saved_counts last last_result repeats waits disk_fails slept down rejected_sums gate_requests gate_results last_passed_requests gate_branches merged_notes daily_noted \
           > .cache/run.state; then
           say "started again with the supervisor of main"
           note "started again with the supervisor of main"
@@ -1508,6 +1624,9 @@ while true; do
     [ "$state_week" = "$week" ] || { tries=0 pause=""; }
     [ "$tries" = done ] || [[ "$tries" =~ ^[0-9]+$ ]] || tries=0
     if [ "$tries" != done ] && [ "$tries" -lt 2 ] && [ "$pause" != pause ]; then due=1; fi
+    # A review that waits for the next day must not hold back the requested gate
+    # of a card. Without a card the lane pauses for its review and does not end.
+    if [ "$due" = 1 ] && [ -n "$card" ]; then read_cap; [ "$cap_state" != reached ] || due=0; fi
   fi
   if [ -z "$card" ] && [ "$due" = 0 ]; then
     release_active_lane
@@ -1590,10 +1709,12 @@ while true; do
 
   waiting=0
   if [ "$due" = 1 ]; then
+    runtime_ready || continue
     slot_ready || continue
     session "the weekly design review" "" \
       "Run the weekly design review of the $lane lane for week $week. Follow the weekly review in .agents/skills/design-review/SKILL.md."
-    # The window ended the review, so it is no try of this week.
+    [ "$session_outcome" != held ] || continue
+    # The window or the cap ended the review, so it is no try of this week.
     if [ "$session_outcome" = cut ]; then
       [ "$once" != --once ] || { summary; exit 0; }
       continue
@@ -1622,15 +1743,17 @@ while true; do
   fi
   release_turn
   [ "$gate_again" = 0 ] || continue
+  runtime_ready || continue
   slot_ready || continue
   if [ "${card%%$'\t'*}" != "#$first" ]; then
     say "taking #$owner with its open change before first ready card #$first"
   fi
   session "$card" "${red:+ The last Checks run of main failed: run $red.}$gate_note${merged_notes[number]:-}"
-  # The window ended the session, so it counts as no wait and no failure of the card.
+  [ "$session_outcome" != held ] || continue
+  # The window or the cap ended the session, so it counts as no wait and no failure of the card.
   if [ "$session_outcome" = cut ]; then
     cuts[number]=$((${cuts[number]:-0} + 1))
-    [ "${cuts[number]}" -lt 6 ] || park "$card" "the time window cut six sessions"
+    [ "${cuts[number]}" -lt 6 ] || park "$card" "the time window or the daily cap cut six sessions"
     [ "$once" != --once ] || { summary; exit 0; }
     continue
   fi

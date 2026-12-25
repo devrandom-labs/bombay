@@ -639,4 +639,150 @@ grep -Fq 'waiting for the active-lane slot' "$work/shared2.out"
 [ ! -e "$state_a/active-lane.1.control" ]
 [ ! -e "$state_b/active-lane.1.control" ]
 
-echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization, reselection after the slot wait, bounded batches and the budget and slots two repositories share pass'
+# 10. The runtime ledger (#968): one row for each launch, and the daily cap.
+export TZ=UTC
+day=1795132800 # 2026-11-20 00:00:00 UTC
+ten=$((day + 36000))
+runtime=$work/runtime ledger=$work/runtime/runtime.tsv
+row() { printf '%s\t%s\t%s\t%s\t%s\t%s' "$1" "$2" "$3" "${6:-devrandom-labs/bombay}" "$4" "$5"; }
+# Runs one runtime command at a time and checks its exit, stdout and stderr.
+at() { # time, wanted exit, wanted stdout, wanted stderr, command...
+  local code=0 out
+  out=$(HARNESS_STATE=$runtime BUDGET_NOW=$1 "$BASH" "$budget" "${@:5}" 2> "$work/runtime.err") || code=$?
+  expect "$2 $3" "$code $out"
+  expect "$4" "$(cat "$work/runtime.err")"
+}
+fresh() { rm -rf -- "$runtime"; mkdir "$runtime"; if [ "$#" -gt 0 ]; then printf '%s\n' "$@" > "$ledger"; fi; }
+
+# Two lanes under a cap of two hours. The first gets it all, and what it gives
+# back goes to the second. A refusal writes no row.
+fresh
+at "$ten" 0 "7200"$'\t'"$ten" '' runtime-open studio 7200 7200 900 11
+held="held"$'\t'"7200"$'\t'"$((ten + 7200))"
+at "$((ten + 60))" 75 "$held" 'budget: daily runtime held by open sessions (7200s) until 2026-11-20 12:00:00' runtime-open nix 7200 7200 900 12
+at "$((ten + 60))" 75 "$held" 'budget: daily runtime held by open sessions (7200s) until 2026-11-20 12:00:00' runtime-check 7200 900
+expect "$(row "$ten" "$((ten + 7200))" - studio 11)" "$(cat "$ledger")"
+at "$((ten + 300))" 0 '' '' runtime-close studio "$ten" 11
+at "$((ten + 300))" 0 '' '' runtime-check 7200 900
+at "$((ten + 300))" 0 "6900"$'\t'"$((ten + 300))" '' runtime-open nix 7200 7200 900 12
+expect "$(row "$ten" "$((ten + 7200))" "$((ten + 300))" studio 11)"$'\n'"$(row "$((ten + 300))" "$((ten + 7200))" - nix 12)" "$(cat "$ledger")"
+expect 'devrandom-labs/bombay: 300+6900/none today (2026-11-20)' "$(HARNESS_STATE=$runtime BUDGET_NOW=$((ten + 300)) "$BASH" "$budget" runtime-status)"
+echo daily=2h > "$runtime/run.controls"
+expect 'devrandom-labs/bombay: 300+6900/7200s today (2026-11-20)' "$(HARNESS_STATE=$runtime BUDGET_NOW=$((ten + 300)) "$BASH" "$budget" runtime-status)"
+
+# A cap that leaves less than one session is reached. No other session can give
+# time back then, also while one is open.
+fresh "$(row "$day" "$((day + 7200))" "$((day + 6300))" studio 11)"
+at "$ten" 0 "900"$'\t'"$ten" '' runtime-open nix 7200 7200 900 12
+fresh "$(row "$day" "$((day + 7200))" "$((day + 6301))" studio 11)" "$(row "$ten" "$((ten + 800))" - studio 11)"
+before=$(cat "$ledger")
+for command in 'runtime-open nix 7200 7200 900 12' 'runtime-check 7200 900'; do
+  # shellcheck disable=SC2086 # Each word is one argument.
+  at "$ten" 75 "reached"$'\t'"6301"$'\t'"$((day + 86400))" \
+    'budget: daily runtime cap reached for devrandom-labs/bombay (6301/7200s); resumes at 2026-11-21 00:00:00' $command
+done
+expect "$before" "$(cat "$ledger")"
+
+# A killed run leaves its row open. After its planned end it holds no lane.
+fresh "$(row "$ten" "$((ten + 7200))" - studio 11)"
+at "$((ten + 7199))" 75 "$held" 'budget: daily runtime held by open sessions (7200s) until 2026-11-20 12:00:00' runtime-check 7200 900
+at "$((ten + 7200))" 75 "reached"$'\t'"7200"$'\t'"$((day + 86400))" \
+  'budget: daily runtime cap reached for devrandom-labs/bombay (7200/7200s); resumes at 2026-11-21 00:00:00' runtime-check 7200 900
+at "$((ten + 7200))" 0 "1800"$'\t'"$((ten + 7200))" '' runtime-open nix 9000 7200 900 12
+
+# The first planned end of several open sessions ends the wait.
+fresh "$(row "$ten" "$((ten + 5000))" - studio 11)" "$(row "$ten" "$((ten + 2000))" - nix 12)"
+at "$ten" 75 "held"$'\t'"7000"$'\t'"$((ten + 2000))" 'budget: daily runtime held by open sessions (7000s) until 2026-11-20 10:33:20' runtime-check 7200 900
+
+# Midnight splits a session between its two days, open or ended.
+for end in - "$((day + 1800))"; do
+  fresh "$(row "$((day - 3600))" "$((day + 1800))" "$end" studio 11)"
+  at "$((day - 1))" 0 '' '' runtime-check 4500 900
+  if [ "$end" = - ]; then state_of=held until=$((day + 1800)) why='held by open sessions (1800s) until 2026-11-20 00:30:00'
+  else state_of=reached until=$((day + 86400)) why='cap reached for devrandom-labs/bombay (1800/2699s); resumes at 2026-11-21 00:00:00'; fi
+  at "$day" 75 "$state_of"$'\t'"1800"$'\t'"$until" "budget: daily runtime $why" runtime-check 2699 900
+  at "$day" 0 '' '' runtime-check 2700 900
+done
+# The local day counts, not the UTC day.
+fresh "$(row "$((day - 1800))" "$((day + 1800))" "$((day + 1800))" studio 11)"
+TZ=LOCAL-1 at "$day" 75 "reached"$'\t'"3600"$'\t'"$((day + 82800))" \
+  'budget: daily runtime cap reached for devrandom-labs/bombay (3600/4000s); resumes at 2026-11-21 00:00:00' runtime-check 4000 900
+
+# A clock that steps back charges nothing, and no session charges past its planned end.
+for pair in '-500 0' '0 0' '7300 7200'; do
+  fresh "$(row "$ten" "$((ten + 7200))" - studio 11)"
+  at "$((ten + ${pair% *}))" 0 '' '' runtime-close studio "$ten" 11
+  expect "$(row "$ten" "$((ten + 7200))" "$((ten + ${pair#* }))" studio 11)" "$(cat "$ledger")"
+done
+
+# Without a cap a session is never refused, and its row counts for a later cap.
+fresh "$(row "$ten" "$((ten + 80000))" - studio 11)"
+at "$ten" 0 "7200"$'\t'"$ten" '' runtime-open nix 0 7200 900 12
+at "$ten" 0 "60"$'\t'"$ten" '' runtime-open nix 0 60 900 13
+expect 3 "$(awk 'END { print NR }' "$ledger")"
+
+# A launch that failed within its first second shares its start with the next.
+# The close ends the open row alone, and only the row of its own run and lane.
+fresh "$(row "$ten" "$((ten + 7200))" "$ten" studio 11)" "$(row "$ten" "$((ten + 7200))" - studio 11)" \
+  "$(row "$ten" "$((ten + 7200))" - studio 12)" "$(row "$ten" "$((ten + 7200))" - nix 11)" "$(row "$ten" "$((ten + 7200))" - studio 11 example/other)"
+before=$(cat "$ledger")
+at "$((ten + 50))" 0 '' '' runtime-close studio "$ten" 11
+expect "$(awk -F '\t' -v OFS='\t' -v end="$((ten + 50))" 'NR == 2 { $3 = end } { print }' <<< "$before")" "$(cat "$ledger")"
+before=$(cat "$ledger")
+at "$((ten + 60))" 1 '' "budget: no open runtime row of studio from $ten could be ended" runtime-close studio "$ten" 11
+expect "$before" "$(cat "$ledger")"
+# Another repository on the host has its own cap.
+fresh "$(row "$ten" "$((ten + 7200))" - studio 11 example/other)"
+at "$ten" 0 "7200"$'\t'"$ten" '' runtime-open studio 7200 7200 900 11
+
+# An open drops the rows that ended before yesterday.
+fresh "$(row "$((day - 90000))" "$((day - 80000))" "$((day - 86401))" studio 1)" "$(row "$((day - 90000))" "$((day - 80000))" "$((day - 86400))" studio 2)" \
+  "$(row "$((day - 90000))" "$((day - 86401))" - studio 3)" "$(row "$((day - 90000))" "$((day - 86400))" - studio 4)"
+at "$ten" 0 "60"$'\t'"$ten" '' runtime-open studio 0 60 60 5
+expect $'2\n4\n5' "$(cut -f 6 "$ledger")"
+
+# Opens that overlap share the cap and lose no row.
+fresh
+opens=()
+for pid in 1 2 3 4 5 6 7 8; do
+  HARNESS_STATE=$runtime BUDGET_NOW=$ten "$BASH" "$budget" runtime-open studio 7200 1800 900 "$pid" > "$work/open.$pid" 2>/dev/null & opens+=("$!")
+done
+granted=0
+for open in "${opens[@]}"; do if wait "$open"; then granted=$((granted + 1)); fi; done
+expect '4 4 7200' "$granted $(awk '{ sum += $2 - $1 } END { print NR, sum }' "$ledger")"
+# An open waits for a writer that has read the ledger and not yet written it. The
+# pause gives an open without the lock the time to finish, and so to be lost.
+fresh "$(row "$ten" "$((ten + 60))" "$ten" studio 1)"
+(
+  . "$root/architecture/controls.sh"
+  control_lock 6
+  text=$(cat "$ledger")
+  : > "$work/ledger-read"
+  sleep 0.7
+  printf '%s\n%s\n' "$text" "$(row "$ten" "$((ten + 60))" "$ten" studio 2)" > "$ledger"
+) 6>> "$runtime/runtime.control" &
+holder=$!
+until [ -e "$work/ledger-read" ]; do sleep 0.01; done
+at "$ten" 0 "60"$'\t'"$ten" '' runtime-open studio 0 60 60 3
+wait "$holder"
+expect $'1\n2\n3' "$(cut -f 6 "$ledger")"
+expect $'runtime.control\nruntime.tsv' "$(ls -A "$runtime")"
+
+# A ledger that cannot be read is an error and never an unused day. root reads it.
+fresh "$(row "$ten" "$((ten + 7200))" - studio 3)"
+chmod 0 "$ledger"
+if [ ! -r "$ledger" ]; then
+  for command in 'runtime-check 7200 900' 'runtime-open studio 7200 60 60 3' "runtime-close studio $ten 3" runtime-status; do
+    # shellcheck disable=SC2086 # Each word is one argument.
+    HARNESS_STATE=$runtime BUDGET_NOW=$ten expect_code 1 "$BASH" "$budget" $command
+  done
+fi
+chmod 600 "$ledger"
+expect "$(row "$ten" "$((ten + 7200))" - studio 3)" "$(cat "$ledger")"
+for bad in 'runtime-open studio 1 2 3' 'runtime-open studio x 2 3 4' 'runtime-open a/b 1 2 3 4' 'runtime-close studio 1' \
+  'runtime-close studio -1 2' 'runtime-check 1' 'runtime-check 01 2' 'runtime-status all'; do
+  # shellcheck disable=SC2086 # Each word is one argument.
+  expect_code 2 "$BASH" "$budget" $bad
+done
+
+echo 'budget-test: the runtime ledger and the daily cap, rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization, reselection after the slot wait, bounded batches and the budget and slots two repositories share pass'

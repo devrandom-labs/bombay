@@ -1,14 +1,19 @@
 # shellcheck shell=bash
-# The time window of this repository's runs (#968). One file holds the
-# deadline: $harness_state/run.controls. Only an explicit --for or --until
-# writes it, and every lane and the owner loop read it again at each decision.
-# No process keeps a copy or passes one on, so a restart from any shell and a
-# running supervisor always see the same window.
+# The time window and the daily cap of this repository's runs (#968). One file
+# holds both: $harness_state/run.controls. Only an explicit --for, --until or
+# --daily writes it, and every lane and the owner loop read it again at each
+# decision. No process keeps a copy or passes one on, so a restart from any shell
+# and a running supervisor always see the same controls. A start by lane.sh or
+# harness.sh writes HARNESS_DAILY_RUNTIME once, when the file has no cap yet.
 # start-common.sh and run.sh source this file once the state folder is known.
 # It writes nothing on load. Lines of other keys in the file stay as they are.
 controls_state=${harness_state:-${HARNESS_STATE:-}}
 controls_file=$controls_state/run.controls
-controls_deadline=''
+controls_deadline='' controls_daily='' controls_daily_s=0 controls_changes=()
+# The controls that a supervisor with this file follows. It records them, and
+# controls_read_by reads this line, so it stays one literal.
+# shellcheck disable=SC2034 # run.sh records it.
+controls_keys='deadline daily'
 
 # The kernel drops the lock with its holder, so no stale lock can stay behind.
 control_lock() {
@@ -49,17 +54,23 @@ controls_duration() {
   printf '%s\n' "$seconds"
 }
 
-# Prints the next local <HH:MM> strictly after <now>. It counts from midnight in
-# seconds, so a clock change in between moves it by that hour (accepted limit).
+# Prints the start of the local day of <now>. It counts back in seconds, so on
+# the day of a clock change it is off by that hour (accepted limit).
+controls_midnight() { # now
+  local clock
+  clock=$(format_epoch "$1" '+%H:%M:%S') || return
+  printf '%s\n' "$(($1 - 10#${clock:0:2} * 3600 - 10#${clock:3:2} * 60 - 10#${clock:6:2}))"
+}
+
+# Prints the next local <HH:MM> strictly after <now>.
 controls_clock() { # HH:MM, now
-  local clock epoch
+  local midnight epoch
   if ! [[ $1 =~ ^([01][0-9]|2[0-3]):([0-5][0-9])$ ]]; then
     controls_fail "$1 is not a time from 00:00 to 23:59"
     return
   fi
-  clock=$(format_epoch "$2" '+%H:%M:%S') || return
-  epoch=$(($2 - 10#${clock:0:2} * 3600 - 10#${clock:3:2} * 60 - 10#${clock:6:2} +
-    10#${1:0:2} * 3600 + 10#${1:3:2} * 60))
+  midnight=$(controls_midnight "$2") || return
+  epoch=$((midnight + 10#${1:0:2} * 3600 + 10#${1:3:2} * 60))
   if [ "$epoch" -le "$2" ]; then epoch=$((epoch + 86400)); fi
   printf '%s\n' "$epoch"
 }
@@ -96,11 +107,43 @@ controls_resolve() { # --for|--until, value
   printf '%s\n' "$deadline"
 }
 
-# Sets controls_deadline, empty without one. A window that cannot be read is an
-# error and never an open end: it bounds what the runs may spend.
+# Checks a daily cap and prints it as the file holds it. 0 is no cap.
+controls_resolve_daily() { # duration, or 0
+  local seconds least
+  if [ "$1" != 0 ]; then
+    seconds=$(controls_duration "$1") && least=$(controls_min_seconds) || return
+    if [ "$seconds" -lt "$least" ]; then
+      controls_fail "a daily cap of $1 leaves no time for a session"
+      return
+    fi
+  fi
+  printf '%s\n' "$1"
+}
+
+# Sets controls_changes to the lines that the flags of one command write. It
+# checks every flag before the command writes anything.
+controls_plan() { # --for|--until or empty, its value, value of --daily or empty
+  local value
+  controls_changes=()
+  if [ -n "$1" ]; then
+    value=$(controls_resolve "$1" "$2") || return
+    controls_changes+=("deadline=$value")
+  fi
+  if [ -n "$3" ]; then
+    value=$(controls_resolve_daily "$3") || return
+    controls_changes+=("daily=$value")
+  fi
+  # A control that no flag replaces has to be readable.
+  if [ "${#controls_changes[@]}" -eq 0 ] || [ "${controls_changes[*]%%=*}" = "$controls_keys" ]; then return 0; fi
+  controls_read
+}
+
+# Sets controls_deadline and controls_daily, empty without one, and
+# controls_daily_s, 0 without a cap. A control that cannot be read is an error
+# and never an open end: it bounds what the runs may spend.
 controls_read() {
   local text
-  controls_deadline=''
+  controls_deadline='' controls_daily='' controls_daily_s=0
   if [ -z "$controls_state" ] || [ ! -e "$controls_file" ]; then return 0; fi
   text=$(cat -- "$controls_file") || { controls_fail "cannot read $controls_file"; return; }
   # No here-string: bash can put it in a temporary file, and on a full disk the
@@ -111,7 +154,18 @@ controls_read() {
   esac
   if ! [[ $controls_deadline =~ ^([1-9][0-9]{0,11})?$ ]]; then
     controls_fail "$controls_file holds an invalid deadline: $controls_deadline"
+    return
   fi
+  case "$text" in
+    *$'\n'daily=*) controls_daily=${text##*$'\n'daily=} controls_daily=${controls_daily%%$'\n'*} ;;
+  esac
+  case "$controls_daily" in
+    ''|0) ;;
+    *) controls_daily_s=$(controls_duration "$controls_daily" 2>/dev/null) || {
+         controls_daily_s=0
+         controls_fail "$controls_file holds an invalid daily cap: $controls_daily"
+       } ;;
+  esac
 }
 
 # Whether the deadline of the last read is <seconds> away or less.
@@ -121,19 +175,20 @@ controls_expired() {
 }
 
 # Call with controls.control locked. A reader sees the old or the new file.
-controls_replace() { # deadline, or empty
-  local next
+controls_replace() { # <key>=<value>...
+  local next change drop=()
+  for change in "$@"; do drop+=(-e "/^${change%%=*}=/d"); done
   next=$(mktemp "$controls_file.XXXXXX") || return 1
-  if { [ ! -e "$controls_file" ] || sed '/^deadline=/d' "$controls_file"; } > "$next" &&
-    printf 'deadline=%s\n' "$1" >> "$next" && mv -f -- "$next" "$controls_file"; then return 0; fi
+  if { [ ! -e "$controls_file" ] || sed "${drop[@]}" "$controls_file"; } > "$next" &&
+    printf '%s\n' "$@" >> "$next" && mv -f -- "$next" "$controls_file"; then return 0; fi
   rm -f -- "$next"
   return 1
 }
 
-controls_save() { # deadline, or empty
-  if [ -z "$controls_state" ]; then controls_fail 'set HARNESS_STATE to keep a time window'; return; fi
+controls_save() { # <key>=<value>...
+  if [ -z "$controls_state" ]; then controls_fail 'set HARNESS_STATE to keep run controls'; return; fi
   if (umask 077; mkdir -p -- "$controls_state") &&
-    (control_lock 6 && controls_replace "$1") 6>> "$controls_state/controls.control"; then return 0; fi
+    (control_lock 6 && controls_replace "$@") 6>> "$controls_state/controls.control"; then return 0; fi
   controls_fail "cannot write $controls_file"
 }
 
@@ -144,13 +199,47 @@ controls_clear_expired() { # seconds
   controls_expired "$1" || return 0
   if (
     control_lock 6 && controls_read || exit 1
-    ! controls_expired "$1" || controls_replace ''
+    ! controls_expired "$1" || controls_replace deadline=
   ) 6>> "$controls_state/controls.control"; then controls_read; return; fi
   controls_fail "cannot write $controls_file"
 }
 
-controls_report() { # deadline, or empty
+# Prints HARNESS_DAILY_RUNTIME, the default of the host, while the file has no
+# cap. --daily 0 is a cap of its own, so the default does not come back after it.
+controls_seed() {
+  [ -n "${HARNESS_DAILY_RUNTIME:-}" ] || return 0
+  controls_read || return
+  [ -n "$controls_daily" ] || controls_resolve_daily "$HARNESS_DAILY_RUNTIME"
+}
+
+controls_seed_daily() {
+  local value
+  value=$(controls_seed) || return
+  [ -n "$value" ] || return 0
+  if (umask 077; mkdir -p -- "$controls_state") && (
+    control_lock 6 && controls_read || exit 1
+    [ -n "$controls_daily" ] || controls_replace "daily=$value"
+  ) 6>> "$controls_state/controls.control"; then return 0; fi
+  controls_fail "cannot write $controls_file"
+}
+
+controls_report() {
   local at=none
-  if [ -n "$1" ]; then at=$(format_epoch "$1" '+%Y-%m-%d %H:%M') || return; fi
-  printf 'controls: deadline=%s; running lanes and the owner loop take it at their next pass\n' "$at"
+  controls_read || return
+  if [ -n "$controls_deadline" ]; then at=$(format_epoch "$controls_deadline" '+%Y-%m-%d %H:%M') || return; fi
+  [ "$controls_daily_s" -gt 0 ] || controls_daily=none
+  printf 'controls: deadline=%s daily=%s; running lanes and the owner loop take them at their next pass\n' \
+    "$at" "$controls_daily"
+}
+
+# Whether the supervisor file <run.sh> follows every named control. The first
+# one with a controls.sh had no controls_keys and followed the deadline alone.
+controls_read_by() { # run.sh, key...
+  local runner=$1 key keys
+  shift
+  grep -q 'controls\.sh' "$runner" 2>/dev/null || return 1
+  keys=$(sed -n "s/^controls_keys='\(.*\)'\$/\1/p" "${runner%/*}/controls.sh" 2>/dev/null) || keys=''
+  for key in "$@"; do
+    case " deadline $keys " in *" $key "*) ;; *) return 1 ;; esac
+  done
 }

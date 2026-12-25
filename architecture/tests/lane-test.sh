@@ -130,7 +130,7 @@ expect 'lane: unknown lane extra (choose from server studio nix)' "$actual"
 
 bad_start() {
   invoke 2 "$BASH" "$lane_script" start "$@"
-  expect 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>], lane.sh stop <lane>, lane.sh status|sweep|--where' "$actual"
+  expect 'usage: lane.sh start <lane> [--unless-stopped] [--require-ancestor <commit>] [--for <duration> | --until <HH:MM>] [--daily <duration>], lane.sh stop <lane>, lane.sh status|sweep|--where' "$actual"
 }
 bad_start
 bad_start server --unknown
@@ -145,6 +145,9 @@ bad_start server --for
 bad_start server --for ''
 bad_start server --for 1h --for 2h
 bad_start server --for 1h --until 10:00
+bad_start server --daily
+bad_start server --daily ''
+bad_start server --daily 1h --daily 2h
 invoke 2 "$BASH" "$lane_script" start server --for 0m
 expect 'controls: 0m is not a duration from 1m to 999h, such as 90m or 1h30m' "$actual"
 [ ! -e "$state" ]
@@ -633,7 +636,7 @@ start_window() {
   BASH_ENV="$fixture/no-launchers" invoke 0 launch_lane start "$@" </dev/null
 }
 launched() { expect "$((launches + $1))" "$(awk 'END {print NR}' "$fixture/launches")"; }
-window_line() { printf 'controls: deadline=%s; running lanes and the owner loop take it at their next pass' "$1"; }
+window_line() { printf 'controls: deadline=%s daily=%s; running lanes and the owner loop take them at their next pass' "$1" "${2:-none}"; }
 stop_server() {
   pid=$(cat "$worktrees/server/.cache/run.pid")
   await ready_to_stop "$pid"
@@ -668,12 +671,43 @@ for record in none "$$" "$server_pid"; do
   if [ "$record" != none ]; then printf '%s\nan earlier start\n' "$record" > "$worktrees/server/.cache/run.controls-pid"; fi
   for lane in server studio; do
     BASH_ENV="$fixture/no-launchers" invoke 1 launch_lane start "$lane" --for 4h </dev/null
-    expect 'lane: server runs a supervisor without controls; stop it first' "$actual"
+    expect 'lane: server runs a supervisor without controls (deadline); stop it first' "$actual"
   done
   expect 'deadline=1033200' "$(cat "$controls_file")"
 done
 mv "$fixture/record" "$worktrees/server/.cache/run.controls-pid"
+
+# This record names no third line, as the first supervisors with a window wrote
+# it: they follow the deadline and not the cap.
+BASH_ENV="$fixture/no-launchers" invoke 1 launch_lane start studio --daily 4h </dev/null
+expect 'lane: server runs a supervisor without controls (daily); stop it first' "$actual"
+expect 'deadline=1033200' "$(cat "$controls_file")"
+# The default cap of the host is refused in the same way, before a flag is written.
+HARNESS_DAILY_RUNTIME=4h BASH_ENV="$fixture/no-launchers" invoke 1 launch_lane start studio --for 4h </dev/null
+expect 'lane: server runs a supervisor without controls (deadline daily); stop it first' "$actual"
+expect 'deadline=1033200' "$(cat "$controls_file")"
+{ sed 2q "$worktrees/server/.cache/run.controls-pid"; echo 'deadline daily'; } > "$fixture/record"
+mv "$fixture/record" "$worktrees/server/.cache/run.controls-pid"
+start_window server --daily 4h
+expect "$(window_line '1970-01-12 23:00' 4h)" "${actual%%$'\n'*}"
+expect $'deadline=1033200\ndaily=4h' "$(cat "$controls_file")"
+launched 0
+# The default of the host does not replace a cap that a person set or ended.
+for daily in 4h 0; do
+  echo deadline=1033200 > "$controls_file"
+  HARNESS_DAILY_RUNTIME=5m start_window server --daily "$daily"
+  HARNESS_DAILY_RUNTIME=9h start_window server
+  expect "daily=$daily" "$(sed -n 2p "$controls_file")"
+done
+# A default or a cap that is invalid is refused before a flag is written.
+echo deadline=1033200 > "$controls_file"
+HARNESS_DAILY_RUNTIME=5m invoke 2 launch_lane start server --for 4h </dev/null
+expect 'controls: a daily cap of 5m leaves no time for a session' "$actual"
+expect 'deadline=1033200' "$(cat "$controls_file")"
+# A stop does not read the controls.
+echo daily=often > "$controls_file"
 stop_server
+echo deadline=1033200 > "$controls_file"
 
 # The routine restart starts nothing after the deadline; a person's start does.
 echo 1032300 > "$fixture/now"
@@ -757,11 +791,28 @@ printf '# started again with the supervisor of main\nexit 88\n' > "$worktrees/se
 launches=$(awk 'END {print NR}' "$fixture/launches")
 git -C "$checkout" switch -q --detach "$fifth"
 BASH_ENV="$fixture/no-launchers" invoke 2 launch_lane start server </dev/null
-expect 'lane: no supervisor here reads the time window; update the main checkout' "${actual##*$'\n'}"
+expect 'lane: no supervisor here follows the run controls (deadline); update the main checkout' "${actual##*$'\n'}"
 launched 0
 git -C "$checkout" switch -q --detach origin/trunk
 start_window server
 launched 1
 expect "$checkout/architecture/run.sh" "$(tail -n 1 "$fixture/launches" | cut -f 1)"
 stop_server
-echo 'lane-test: start, stop, worktrees, process identity, sweep, status and the time window pass'
+
+# A cap needs a supervisor whose controls.sh names it, and here none does.
+sed -i.bak '/^controls_keys=/d' "$checkout/architecture/controls.sh"
+start_window_refused() {
+  launches=$(awk 'END {print NR}' "$fixture/launches")
+  BASH_ENV="$fixture/no-launchers" invoke 2 launch_lane start "$@" </dev/null
+  launched 0
+}
+rm "$controls_file"
+HARNESS_DAILY_RUNTIME=3h start_window_refused server
+expect 'lane: no supervisor here follows the run controls (daily); update the main checkout' "${actual##*$'\n'}"
+expect 'daily=3h' "$(cat "$controls_file")"
+mv "$checkout/architecture/controls.sh.bak" "$checkout/architecture/controls.sh"
+start_window server
+launched 1
+expect "$checkout/architecture/run.sh" "$(tail -n 1 "$fixture/launches" | cut -f 1)"
+stop_server
+echo 'lane-test: start, stop, worktrees, process identity, sweep, status, the time window and the daily cap pass'
