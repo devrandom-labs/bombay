@@ -493,6 +493,21 @@ impl C06SimReport {
         {
             return Err(self.violated(law, format!("C-06 caller read a wrong cause: {denial:?}")));
         }
+        if let Some(attempt) = self
+            .transcript
+            .attempts
+            .iter()
+            .chain([&self.transcript.recovery_probe])
+            .find(|attempt| {
+                (attempt.outcome == CallerOutcome::Denied)
+                    != self.evidence.denials.contains_key(&attempt.call)
+            })
+        {
+            return Err(self.violated(
+                law,
+                format!("C-06 outcome disagrees with the signed reply: {attempt:?}"),
+            ));
+        }
         if let Some(event) = self
             .transcript
             .timeline
@@ -661,6 +676,14 @@ mod tests {
         );
         assert_eq!(
             rejected(|report| {
+                for attempt in &mut report.transcript.attempts {
+                    attempt.outcome = CallerOutcome::Uncertain;
+                }
+            }),
+            CampaignLaw::CaseRefusalsTyped
+        );
+        assert_eq!(
+            rejected(|report| {
                 for cause in report.evidence.denials.values_mut() {
                     *cause = QuarantineCause::Decode;
                 }
@@ -690,6 +713,11 @@ mod tests {
                 .expect_err("an apply on a quarantined ledger must be rejected");
             assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
         }
+    }
+
+    #[test]
+    fn sim_c06_reminder_checks_reject_each_changed_cycle() {
+        let seed = seed(0x0486_0006);
         let cycles = healthy_report(seed).evidence.cycles.len();
         for index in 0..cycles {
             let mut missing = healthy_report(seed);
