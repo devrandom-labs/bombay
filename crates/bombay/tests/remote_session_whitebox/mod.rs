@@ -4,6 +4,8 @@ use super::super::Network;
 use super::{TransportSession, UPSTREAM_PROBE_TIMEOUT, ready_key};
 use core::slice::from_ref;
 use core::time::Duration;
+use futures_util::future::join_all;
+use std::num::NonZeroUsize;
 use tokio::time::{sleep, timeout};
 use zenoh::key_expr::KeyExpr;
 
@@ -114,4 +116,60 @@ async fn only_a_link_this_node_dialed_satisfies_an_upstream() {
     for session in [downstream, hub, upstream] {
         session.close().await.expect("the session closes");
     }
+}
+
+/// A query that nobody answers yet holds the only slot, so no probe can be sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_query_budget_delays_readiness_and_never_fails_the_start() {
+    let addresses: [String; 3] = reserve_localhost_addresses();
+    let upstreams = join_all(addresses.iter().map(|address| router(address))).await;
+    let network = Network {
+        max_retained_queries: NonZeroUsize::MIN,
+        ..Network::router(
+            endpoints(&Holder::Router, vec!["localhost:0".to_owned()]),
+            Some(endpoints(&Holder::Caller, addresses.to_vec())),
+            deployment_roots(),
+        )
+    };
+    let node = TransportSession::open(&network)
+        .await
+        .expect("more upstreams than query slots do not fail the start");
+
+    let key = "bombay-test/held";
+    let queries = node
+        .native()
+        .declare_queryable(key)
+        .await
+        .expect("the queryable is declared");
+    let replies = timeout(LIMIT, async {
+        loop {
+            // The startup probes can still hold the slot.
+            if let Ok(replies) = node.native().get(key).timeout(LIMIT).await {
+                break replies;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the startup probes free the slot");
+    let held = timeout(LIMIT, queries.recv_async())
+        .await
+        .expect("the query arrives in time")
+        .expect("the queryable is open");
+    let refused = timeout(Duration::from_millis(300), node.await_upstreams(&addresses)).await;
+    assert!(
+        refused.is_err(),
+        "a probe without a slot must wait, not end with {refused:?}"
+    );
+
+    drop((held, replies));
+    timeout(LIMIT, node.await_upstreams(&addresses))
+        .await
+        .expect("every upstream answers through the one slot")
+        .expect("the node can ask its upstreams");
+    // The upstreams close first: an SDK router can panic when its peer leaves while it closes (#1039).
+    for upstream in upstreams {
+        upstream.close().await.expect("the upstream closes");
+    }
+    node.close().await.expect("the node closes");
 }

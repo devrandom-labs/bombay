@@ -6,6 +6,7 @@ use futures_util::future::try_join_all;
 use std::net::SocketAddr;
 use tokio::net::lookup_host;
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::TryAcquireError;
 use tokio::time::{interval, timeout};
 use zenoh::key_expr::KeyExpr;
 use zenoh::qos::CongestionControl;
@@ -134,10 +135,18 @@ impl TransportSession {
                     .parse()
                     .is_ok_and(|peer| resolved.contains(&peer));
                 if leads_upstream {
-                    if self.answers_ready(*link.zid(), probe_timeout).await? {
-                        return Ok(());
+                    match self.answers_ready(*link.zid(), probe_timeout).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {
+                            probe_timeout =
+                                probe_timeout.saturating_mul(2).min(UPSTREAM_READY_LIMIT);
+                        }
+                        // Other queries hold all of `Network::max_retained_queries`: nothing was sent.
+                        Err(cause)
+                            if matches!(cause.downcast_ref(), Some(TryAcquireError::NoPermits)) => {
+                        }
+                        Err(cause) => return Err(cause),
                     }
-                    probe_timeout = probe_timeout.saturating_mul(2).min(UPSTREAM_READY_LIMIT);
                 }
             }
         }

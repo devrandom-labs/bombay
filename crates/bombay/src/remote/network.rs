@@ -386,7 +386,9 @@ impl Network {
     /// (probing with a 50 ms timeout that doubles on each retry), so that the first call
     /// finds its route. An address that does not link and answer within that 500 ms window,
     /// or leads to a node already linked through another address, costs the whole 500 ms;
-    /// startup then succeeds and dialing goes on.
+    /// startup then succeeds and dialing goes on. Each probe takes one of
+    /// [`Self::max_retained_queries`]; when none is free, it is asked again within the
+    /// same 500 ms.
     #[must_use]
     pub const fn peer(
         listen: Option<ConnectionEndpoints>,
@@ -405,7 +407,9 @@ impl Network {
     /// (probing with a 50 ms timeout that doubles on each retry), so that the first call
     /// finds its route. An address that does not link and answer within that 500 ms window,
     /// or leads to a node already linked through another address, costs the whole 500 ms;
-    /// startup then succeeds and dialing goes on.
+    /// startup then succeeds and dialing goes on. Each probe takes one of
+    /// [`Self::max_retained_queries`]; when none is free, it is asked again within the
+    /// same 500 ms.
     #[must_use]
     pub const fn router(
         listen: ConnectionEndpoints,
