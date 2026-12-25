@@ -249,6 +249,38 @@ Also in the repository: `architecture/board.sh` (the board in one cheap read),
 command under the merge turn; it refuses a terminal on any of its three
 streams), `just gate` (the full gate).
 
+### Run controls
+
+`harness.sh up`, `lane.sh start <lane>` and `run.sh <lane>` take four flags.
+Each writes `run.controls` in the state folder. All lanes, the owner loop and
+`budget.sh` read that file again at each decision, so a flag on one lane changes
+every lane of the repository. A start without a flag keeps the controls, but a
+start by a person clears a deadline that is over. The header of
+`architecture/run.sh` has the details.
+
+| Flag | What it does | How to end it |
+| --- | --- | --- |
+| `--for <duration>` or `--until <HH:MM>` | Sets one deadline, at which the lanes and the owner loop end. A gate that has started and its landing run on. | `--for 0` or `--until -` |
+| `--daily <duration>` | Caps the time of the lead sessions of one local day, added up over all lanes. `HARNESS_DAILY_RUNTIME` in the environment is the default of a host: `harness.sh up` and `lane.sh start` write it to the file while the file has no cap. | `--daily 0`, which also keeps the default away |
+| `--provider claude` or `--provider agy` | Pins the lanes, the owner loop with its checks, and each reservation to one provider. A `talk` is not pinned. | `--provider auto` |
+
+A duration is `90m`, `2h` or `1h30m`.
+
+- `bash architecture/budget.sh runtime-status` prints the seconds used today as
+  `<ended>+<open>/<cap>`. They come from `runtime.tsv` in the shared state
+  folder, which has a row for each launch of a lead, also without a cap.
+- Under a pin, a `STEP_LEAD` of the other provider gives way to `HARNESS_LEAD`
+  or `HARNESS_AGY_LEAD` (`architecture/project.env`). The lead for `agy` is
+  `gemini-4-carbon-high`; Neon stays reserved for R3 and `## Design` (Joel's D2
+  on #968).
+- Three things refuse the other provider under a pin. `budget.sh reserve` refuses
+  it everywhere. The hook `architecture/owner/guard.sh --pin <provider>` refuses
+  a shell call that starts it, in the leads and in an `agy` owner check. Programs
+  in front of `PATH` refuse it in `claude` sessions, and are all that a `claude`
+  owner check has besides `reserve`; the login shell of Antigravity passes them.
+- The [bindings](../../project.md#models) (Quota Pacing, item 5) say which
+  reviews go on under a pin and which wait.
+
 ### Recorders
 
 For an authorized recording window, the operator uses the Nix shell in the

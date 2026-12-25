@@ -29,13 +29,15 @@ share what the host has once: the active-lane slots (`HARNESS_MAX_ACTIVE_LANES`)
 and the rolling 24-hour Claude, Fable and Antigravity budgets. `owner/where.sh`
 puts them in `$harness_global_state`, `~/.local/state/harness/global` (or
 `HARNESS_GLOBAL_STATE`): `run.sh` locks `active-lane.<slot>.control` there, and
-`budget.sh` keeps `budget.tsv`, `budget-*.cooldown` and `budget.lock` there.
+`budget.sh` keeps `budget.tsv`, `budget-*.cooldown`, `budget.lock` and
+`runtime.tsv` there.
 Each reservation records the repository (`HARNESS_REPO`) that made it, and
 `budget.sh status` prints a `<provider> by repo:` line when more than one
 repository reserved in the window. Everything else stays in the repository's
 own `$harness_state` (`~/.local/state/harness/<checkout>-<hash>`): lane locks,
-parked cards, owner records, work clones and logs. A caller that sets
-`HARNESS_STATE` alone, as the tests do, keeps the shared state in that folder.
+the run controls (`run.controls`), parked cards, owner records, work clones and
+logs. A caller that sets `HARNESS_STATE` alone, as the tests do, keeps the
+shared state in that folder.
 
 To bind the harness in a sibling repository, copy `architecture/` and
 `.agents/`, then edit only:
