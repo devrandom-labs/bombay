@@ -942,6 +942,7 @@ fn b16_killed_host_takes_its_child_with_it() {
             "--test-threads=1",
         ])
         .env("B16_PROBE", "host")
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("spawn host");

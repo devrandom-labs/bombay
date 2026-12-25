@@ -449,7 +449,7 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test actor_interface --test fixed_supervisor_recovery -- --nocapture --skip ${campaignLiveFilter}
+                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --nocapture --skip ${campaignLiveFilter}
                 ${remoteTests} --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
                 ${remoteTests} --locked -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
                 ${remoteTests} --locked -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
@@ -465,7 +465,7 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test actor_interface --test fixed_supervisor_recovery -- --skip ${campaignLiveFilter}
+                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --skip ${campaignLiveFilter}
                 ${remoteTests} --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
                 ${remoteTests} --locked --release -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
                 ${remoteTests} --locked --release -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
@@ -521,6 +521,15 @@
                 cargo llvm-cov --no-report --locked --workspace --lib --bins --tests --examples \
                   -- --skip ${campaignLiveFilter}
                 cargo llvm-cov --no-report --locked --workspace --benches
+                # Subprocesses killed mid-run by SIGKILL tests can leave an
+                # ftruncate-allocated .profraw without an LLVM raw profile magic header.
+                for profraw in target/llvm-cov-target/*.profraw; do
+                  [ -e "$profraw" ] || continue
+                  magic=$(od -An -tx1 -N8 "$profraw" | tr -d ' \n')
+                  if [ "$magic" != "8172666f72706cff" ] && [ "$magic" != "ff6c70726f667281" ]; then
+                    rm -f "$profraw"
+                  fi
+                done
                 cargo llvm-cov report --json --output-path "$out/coverage.json"
                 set -o pipefail
                 jq -ers '

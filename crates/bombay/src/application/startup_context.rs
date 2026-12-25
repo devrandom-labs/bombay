@@ -37,7 +37,7 @@ use super::remote::{
 use super::virtual_actors::{
     HasVirtualActors, SelectVirtualActors, VirtualActors, VirtualEntityBehavior,
 };
-use super::{App, Custody, Registrations, StopHandle};
+use super::{App, Custody, Registrations, ShutdownSignal, StopHandle};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
 use crate::durable::mnesis_port::{IdOf, StreamScope};
@@ -223,6 +223,13 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
         StopHandle {
             requested: self.custody.stop.clone(),
         }
+    }
+
+    /// Obtain a cloneable [`ShutdownSignal`]. It also observes the actors that start
+    /// after the one being constructed.
+    #[must_use]
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.custody.shutdown_signal()
     }
 
     /// Obtain a cloneable runtime [`MeshControl`] handle before actors finish

@@ -37,6 +37,9 @@ const MIN_KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(100);
 const STANDARD_LINK_LEASE_MILLIS: u64 = 10_000;
 const CELLULAR_LINK_LEASE_MILLIS: u64 = 60_000;
 const DEFAULT_KEEP_ALIVES_PER_LEASE: NonZeroU16 = NonZeroU16::new(4).unwrap();
+const DEFAULT_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_OPEN_TIMEOUT: Duration = Duration::from_millis(100);
+const MAX_OPEN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How an outbound-only client dials the addresses in its `ConnectionEndpoints`.
 ///
@@ -54,12 +57,12 @@ pub enum ConnectStrategy {
     /// endpoint connects.
     ///
     /// Startup latency: TCP connection refusals fail over immediately, while a silently
-    /// blackholed primary IP or stalled TLS handshake waits up to Zenoh's unicast
-    /// `open_timeout` (10 s default) before trying the next endpoint.
+    /// blackholed primary IP or stalled TLS handshake waits up to
+    /// [`Network::open_timeout`] (10 s default) before trying the next endpoint.
     ///
     /// Reconnection: if an established session later closes, Zenoh retries the configured
     /// endpoints in unspecified order with per-endpoint backoff (a blackholed endpoint can
-    /// still cost up to `open_timeout`) and stops on the first reconnection. There is no
+    /// still cost up to [`Network::open_timeout`]) and stops on the first reconnection. There is no
     /// automatic fail-back to a higher-priority endpoint while connected to a
     /// lower-priority endpoint.
     PriorityFailover,
@@ -229,6 +232,11 @@ pub struct Network {
     pub deployment_roots: CredentialSource,
     /// Unicast transport link lease and outbound keep-alive cadence ([`LinkKeepAlive`]).
     pub link_keep_alive: LinkKeepAlive,
+    /// How long opening one unicast link may take before it fails, 10 s by default.
+    /// Startup refuses values outside 100 ms to 600 s and sub-millisecond precision.
+    /// Keep it above the slowest handshake expected on the path; a cellular link can
+    /// need seconds.
+    pub open_timeout: Duration,
     pub max_retained_queries: NonZeroUsize,
     /// Maximum registered unicast transports in this Node's native session.
     pub max_sessions: NonZeroUsize,
@@ -373,6 +381,12 @@ impl Network {
     /// the bounded defaults of [`Self::with_defaults`].
     ///
     /// Give at least one direction; startup refuses a peer with neither.
+    ///
+    /// Startup waits up to 500 ms for every `connect` address to be linked and to answer
+    /// (probing with a 50 ms timeout that doubles on each retry), so that the first call
+    /// finds its route. An address that does not link and answer within that 500 ms window,
+    /// or leads to a node already linked through another address, costs the whole 500 ms;
+    /// startup then succeeds and dialing goes on.
     #[must_use]
     pub const fn peer(
         listen: Option<ConnectionEndpoints>,
@@ -386,6 +400,12 @@ impl Network {
     /// optionally connects upstream to other routers, and can host exposed
     /// actors in the same application, with the bounded defaults of
     /// [`Self::with_defaults`].
+    ///
+    /// Startup waits up to 500 ms for every `connect` address to be linked and to answer
+    /// (probing with a 50 ms timeout that doubles on each retry), so that the first call
+    /// finds its route. An address that does not link and answer within that 500 ms window,
+    /// or leads to a node already linked through another address, costs the whole 500 ms;
+    /// startup then succeeds and dialing goes on.
     #[must_use]
     pub const fn router(
         listen: ConnectionEndpoints,
@@ -412,6 +432,7 @@ impl Network {
             layout,
             deployment_roots,
             link_keep_alive,
+            open_timeout: DEFAULT_OPEN_TIMEOUT,
             max_retained_queries: DEFAULT_RETAINED_QUERIES,
             max_sessions: DEFAULT_LINKS,
             max_pending_links: DEFAULT_LINKS,
@@ -468,6 +489,43 @@ impl Network {
         }
     }
 
+    /// The upstream addresses a router or peer dials in the background while startup goes on.
+    ///
+    /// A client has none, under either [`ConnectStrategy`]: opening its session already
+    /// returns only once one address is connected, so a failover never waits for the rest.
+    pub(super) fn background_upstreams(&self) -> &[String] {
+        match &self.layout {
+            NetworkLayout::Client { .. } => &[],
+            NetworkLayout::Peer { connect, .. } | NetworkLayout::Router { connect, .. } => connect
+                .as_ref()
+                .map_or(&[], |direction| direction.addresses.as_slice()),
+        }
+    }
+
+    /// Whether other nodes can dial this one.
+    pub(super) const fn accepts_connections(&self) -> bool {
+        matches!(
+            &self.layout,
+            NetworkLayout::Router { .. }
+                | NetworkLayout::Peer {
+                    listen: Some(_),
+                    ..
+                }
+        )
+    }
+
+    fn open_timeout_millis(&self) -> Result<u64, TransportStartupError> {
+        let unsupported = TransportStartupError::Unsupported {
+            field: "transport/unicast/open_timeout",
+        };
+        if !(MIN_OPEN_TIMEOUT..=MAX_OPEN_TIMEOUT).contains(&self.open_timeout)
+            || !self.open_timeout.subsec_nanos().is_multiple_of(1_000_000)
+        {
+            return Err(unsupported);
+        }
+        u64::try_from(self.open_timeout.as_millis()).or(Err(unsupported))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one coherent connection profile preserves every supplied direction and credential"
@@ -517,6 +575,7 @@ impl Network {
                 field: "transport/link/tx/queue/congestion_control/drop/wait_before_drop",
             });
         };
+        let open_timeout_millis = self.open_timeout_millis()?;
         // Zenoh's setters return rejected setting values. Report the field
         // here so diagnostics never include credential contents.
         let mut config = Config::default();
@@ -541,6 +600,12 @@ impl Network {
             .set_accept_pending(self.max_pending_links.get())
             .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/unicast/accept_pending",
+            })?;
+        transport
+            .unicast
+            .set_open_timeout(open_timeout_millis)
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+                field: "transport/unicast/open_timeout",
             })?;
         self.link_keep_alive.apply(&mut transport.link.tx)?;
         disable_shared_memory(&mut transport.shared_memory)?;
@@ -644,6 +709,21 @@ impl Network {
             .set_enabled(Some(false))
             .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "scouting",
+            })?;
+        // Scouting is off, so the SDK's own wait only delays startup: a router sleeps for
+        // the whole delay. `TransportSession::open` waits for real readiness.
+        config
+            .scouting
+            .set_delay(Some(0))
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+                field: "scouting/delay",
+            })?;
+        config
+            .open
+            .return_conditions
+            .set_connect_scouted(Some(false))
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+                field: "open/return_conditions/connect_scouted",
             })?;
         config
             .adminspace

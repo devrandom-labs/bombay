@@ -584,6 +584,40 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
         ))
     }
 
+    /// Construct a wired Layer 3 replayable [`TopicCapabilityService`] backed by
+    /// `checkpoints` and bound to earlier registered actor `A` and `recipient`
+    /// (`B1`, `TOPIC-05`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityNameError`] if `actor_name` is invalid.
+    pub fn replayable_topic_capability_service<A, P, Index, Checkpoints>(
+        &self,
+        recipient: EstablishedRecipient<P>,
+        actor_name: Option<ActorName>,
+        checkpoints: Arc<Checkpoints>,
+    ) -> Result<TopicCapabilityService<<Identity as Meshed>::Id, P, Checkpoints>, IdentityNameError>
+    where
+        A: RegisteredActor,
+        Actors: HasActor<A, Index>,
+        Identity: Meshed,
+        P: Protocol<Addr = MailAddr> + 'static,
+        P::Msg: From<TopicEffectEvent<Checkpoints::Error>> + Send + 'static,
+        Checkpoints: TopicCheckpointPort,
+    {
+        let mesh = Arc::clone(Identity::mesh(self.mesh));
+        let actor = resolve_topic_actor::<A, _>(&mesh, actor_name)?;
+        let termination = Actors::started(self.actors).termination.clone();
+        Ok(TopicCapabilityService::new_replayable(
+            mesh,
+            actor,
+            termination,
+            MailAddr::APPLICATION_ROOT,
+            recipient,
+            checkpoints,
+        ))
+    }
+
     /// Build a Layer 3 [`ZenohOutboxTransport`] backed by this application's live mTLS mesh (`B1`).
     #[must_use]
     pub fn outbox_transport<Resolver: OutboxPeerResolver>(

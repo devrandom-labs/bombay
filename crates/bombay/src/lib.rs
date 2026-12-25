@@ -37,9 +37,10 @@ pub use crate::application::{
     KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError, LocalCallError, LocalClient,
     LocalTrySendError, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor, MethodCalls,
     Pooled, PreparedApp, ProtocolOf, RegisteredActor, Registration, Registrations, ReplyHandle,
-    RunningApp, ShutdownError, StartedChild, StartupContext, StartupError, StopHandle, Supervised,
-    TryTellCalls, VirtualActorFactory, VirtualActorPolicy, VirtualActorRecovery, VirtualActors,
-    VirtualActorsKey, VirtualActorsRegistration, VirtualActorsSpec,
+    RunningApp, ShutdownError, ShutdownSignal, StartedChild, StartupContext, StartupError,
+    StopHandle, Supervised, TryTellCalls, VirtualActorFactory, VirtualActorPolicy,
+    VirtualActorRecovery, VirtualActors, VirtualActorsKey, VirtualActorsRegistration,
+    VirtualActorsSpec,
 };
 #[cfg(feature = "durable")]
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
@@ -62,6 +63,21 @@ pub mod entity;
 #[cfg(feature = "axum")]
 pub mod http;
 mod interface;
+/// Owner-only Unix Domain Socket IPC without HTTP, on Unix.
+///
+/// Each connection carries one exchange: a request frame and its reply frame,
+/// each a big-endian `u32` byte length and then that many bytes. Serve with
+/// `App::serve_framed_unix_ipc` and call with [`FramedUnixIpcClient`](ipc::FramedUnixIpcClient).
+#[cfg(unix)]
+pub mod ipc {
+    pub use crate::application::FramedIpcServeError;
+    pub use crate::local::ipc::{
+        FramedIpcCallError, FramedIpcConfig, FramedIpcError, FramedUnixIpcClient,
+        FramedUnixIpcServer, LocalIpcPolicy, PeerCredentialPolicy, UnixSocketEndpoint,
+    };
+    pub use crate::local::ipc_service::FramedIpcRequest;
+    pub use crate::local::ipc_types::LocalIpcBindError;
+}
 mod launch;
 mod local;
 pub use capabilities::interpreters::{
@@ -165,6 +181,7 @@ pub(crate) use crate::actor_outcome::ActorExecutionOutcome;
 pub use crate::launch::{ActorSpace, LaunchPhase};
 pub use crate::local::endpoint::{ActorRef as ActorEndpoint, InstalledActor, SendError};
 pub use crate::local::environment::LocalActivationRejection;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use crate::local::process_port::{FramedProcessPort, FramedProcessPortFactory};
 pub use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub use crate::local::stream_port::{
@@ -208,14 +225,16 @@ pub mod prelude {
         ApplicationClient, ApplicationSender, Bytes, CallContext, CallError, CallReply, CastCalls,
         ChannelStreamSource, ClientTargetError, Completion, DynamicSupervisorPolicy,
         DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget,
-        ForwardCalls, FramedProcessPort, FramedProcessPortFactory, HasActor, HasDynamicSupervisor,
-        HasKeyedPool, IntoMethodAnswer, KeyRetentionPolicy, KeyedPoolRef, LocalCallError,
-        LocalTrySendError, MailAddr, MethodCalls, PreparedApp, RegisteredActor, Registrations,
-        Reply, ReplyHandle, ReplyToCaller, RunningApp, SettlementFailure, ShutdownError,
-        ShutdownReport, StartedChild, StartupContext, StartupError, StopHandle, StreamSubscription,
-        StreamSubscriptionFactory, Supervised, TryTellCalls, VirtualActorPolicy,
-        VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
+        ForwardCalls, HasActor, HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer,
+        KeyRetentionPolicy, KeyedPoolRef, LocalCallError, LocalTrySendError, MailAddr, MethodCalls,
+        PreparedApp, RegisteredActor, Registrations, Reply, ReplyHandle, ReplyToCaller, RunningApp,
+        SettlementFailure, ShutdownError, ShutdownReport, ShutdownSignal, StartedChild,
+        StartupContext, StartupError, StopHandle, StreamSubscription, StreamSubscriptionFactory,
+        Supervised, TryTellCalls, VirtualActorPolicy, VirtualActorRecovery, VirtualActors,
+        VirtualActorsSpec,
     };
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub use crate::{FramedProcessPort, FramedProcessPortFactory};
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,
         TimerId,

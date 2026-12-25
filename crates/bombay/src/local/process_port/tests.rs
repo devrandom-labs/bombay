@@ -406,7 +406,9 @@ fn descriptor_listing_marks_every_open_descriptor_close_on_exec() {
         (&reporter).write_all(&scrubbed)
     };
     let mut child = Command::new("/bin/sh");
-    child.args(["-c", ":"]);
+    child
+        .args(["-c", ":"])
+        .env("LLVM_PROFILE_FILE", "/dev/null");
     // SAFETY: the closure neither allocates, locks nor panics.
     unsafe { child.pre_exec(scrub_and_report) };
     // A child killed before `exec` reports no spawn error and may leave the pipe empty.

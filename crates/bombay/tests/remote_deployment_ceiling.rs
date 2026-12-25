@@ -633,6 +633,7 @@ fn network_buffer_bytes(
         reassembly_bytes,
         tx_data_batches,
         wait_before_drop: _,
+        open_timeout: _,
     } = network;
     let active_links = max_sessions.get().min(max_tls_connections.get());
     let pending_links = match omit {
@@ -848,6 +849,7 @@ fn clone_network(source: &Network, layout: NetworkLayout) -> Network {
         reassembly_bytes: source.reassembly_bytes,
         tx_data_batches: source.tx_data_batches,
         wait_before_drop: source.wait_before_drop,
+        open_timeout: source.open_timeout,
     }
 }
 

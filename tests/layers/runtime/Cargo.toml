@@ -32,7 +32,7 @@ mnesis-store = { workspace = true, optional = true, features = ["json", "subscri
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 timers = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "signal", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "io-util"] }
 tokio-util = { workspace = true }
 triomphe = { workspace = true }
 
@@ -44,6 +44,10 @@ proptest = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+tokio = { workspace = true, features = ["process", "signal"] }
 
 [target.'cfg(bombay_entity_loom)'.dependencies]
 loom = "0.7.2"

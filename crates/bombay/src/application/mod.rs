@@ -11,6 +11,8 @@ mod endpoint;
 #[cfg(feature = "axum")]
 mod http;
 mod identity;
+#[cfg(unix)]
+mod ipc;
 mod keyed_pool;
 mod lifecycle;
 mod pool;
@@ -49,10 +51,12 @@ pub use dynamic_supervisor::{
 pub use endpoint::EndpointRef;
 #[cfg(feature = "axum")]
 pub use http::{LocalHttp, NoExposedActors, ServeError};
+#[cfg(unix)]
+pub use ipc::FramedIpcServeError;
 pub use keyed_pool::{
     HasKeyedPool, KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
 };
-pub use lifecycle::{AppLifecycle, PreparedApp};
+pub use lifecycle::{AppLifecycle, PreparedApp, ShutdownSignal};
 pub use pool::Pooled;
 pub use registration::{
     ActorRegistration, HasActor, LaunchError, Registration, Registrations, StartupError,
@@ -249,6 +253,7 @@ where
             Identity::set_exposure_deferred(&mesh, true);
         }
         let (stop, _unobserved) = watch::channel(false);
+        let (terminations, _unobserved) = watch::channel(Vec::new());
         let mut custody = Custody {
             entities: EntityHost {
                 allocations: allocations.clone(),
@@ -273,6 +278,7 @@ where
             #[cfg(feature = "durable")]
             mesh_withdraw_tx: None,
             stop,
+            terminations,
         };
         #[cfg(feature = "durable")]
         if actors.needs_fault_withdrawal() {
@@ -455,9 +461,15 @@ pub(crate) struct Custody {
     mesh_withdraw_tx: Option<tokio::sync::mpsc::Sender<()>>,
     /// Latched once any `StopHandle` requests the stop.
     pub(crate) stop: watch::Sender<bool>,
+    /// The termination of every tracked actor, for signals taken before it started.
+    terminations: watch::Sender<Vec<Observation<Termination<MailAddr>>>>,
 }
 
 impl Custody {
+    pub(crate) fn shutdown_signal(&self) -> ShutdownSignal {
+        ShutdownSignal::observing(&self.stop, &self.terminations)
+    }
+
     pub(crate) const fn host(&self) -> &RootHost {
         &self.host
     }
@@ -468,6 +480,8 @@ impl Custody {
 
     /// Own one started root's lifecycle.
     pub(crate) fn track(&mut self, actor: RunningActor) {
+        self.terminations
+            .send_modify(|terminations| terminations.push(actor.termination.clone()));
         self.actors.push(actor);
     }
 
@@ -753,7 +767,13 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// The owner of this application then calls [`shutdown`](Self::shutdown).
     /// Any number of waiters, before or after the stop request, all resolve.
     pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Actors, Store, Identity> {
-        lifecycle::stopped_future(&self.custody)
+        self.custody.shutdown_signal().resolved()
+    }
+
+    /// A cloneable [`ShutdownSignal`] that resolves like [`Self::stopped`].
+    #[must_use]
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.custody.shutdown_signal()
     }
 
     /// Establish one external mailbox that receives protocol `P`.

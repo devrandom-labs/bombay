@@ -11,13 +11,12 @@ use std::net::SocketAddr;
 
 mod local_ipc;
 
+#[cfg(unix)]
+pub use crate::local::ipc::{LocalIpcPolicy, PeerCredentialPolicy, UnixSocketEndpoint};
+pub use crate::local::ipc_types::LocalIpcBindError;
 pub use axum;
 pub use axum::{Json, Router, extract, http as types, response, routing};
-pub use local_ipc::{
-    BoundLocalIpcAddr, LocalIpcBindError, LocalIpcEndpoint, LocalIpcServer, LoopbackIpcPolicy,
-};
-#[cfg(unix)]
-pub use local_ipc::{LocalIpcPolicy, PeerCredentialPolicy, UnixSocketEndpoint};
+pub use local_ipc::{BoundLocalIpcAddr, LocalIpcEndpoint, LocalIpcServer, LoopbackIpcPolicy};
 pub use tokio::net::TcpListener;
 
 /// Bind a TCP listener for an HTTP server.

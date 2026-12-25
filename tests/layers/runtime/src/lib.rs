@@ -75,6 +75,13 @@ pub use interface::{
 pub use launch::ActorSpace;
 pub use local::endpoint::{ActorRef, InstalledActor, SendError};
 pub use local::environment::LocalActivationRejection;
+#[cfg(unix)]
+pub use local::ipc::{
+    FramedIpcCallError, FramedIpcConfig, FramedIpcError, FramedUnixIpcClient, FramedUnixIpcServer,
+    LocalIpcPolicy, PeerCredentialPolicy, UnixSocketEndpoint,
+};
+#[cfg(unix)]
+pub use local::ipc_types::LocalIpcBindError;
 pub use local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use retirement::Retirement;

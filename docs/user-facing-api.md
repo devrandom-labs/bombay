@@ -123,12 +123,16 @@ evidence in its `started` field.
 | `external::<P>()` | One external mailbox that receives protocol `P` |
 | `call_to(&target, build).await` | One correlated call to a recipient |
 | `stop_handle()` | A cloneable `StopHandle` |
+| `shutdown_signal()` | A cloneable `ShutdownSignal`: `is_triggered()`, or `wait().await` for what `stopped()` waits for; also on `PreparedApp`, `AppLifecycle` and `StartupContext` |
 | `stopped().await` | Resolves on a stop request or when any started actor terminates |
 | `shutdown().await` | Retire everything; `Ok(())` only when clean |
 | `shutdown_with_report().await` | Retire everything; return the `ShutdownReport` |
 
 `StopHandle::stop` only resolves `stopped`; it shuts no actor down. The
 request is latched: every `stopped` waiter, before or after it, resolves.
+A `ShutdownSignal` can be cloned into tasks and actors, also from the `StartupContext`
+before the application has started. It observes actors that start or launch later, and it
+also resolves when the application is dropped. It keeps no actor alive.
 Dropping a `RunningApp` without calling a shutdown method cancels its actors
 without waiting for their retirement.
 
@@ -552,6 +556,79 @@ aggregate over `mnesis-fjall`.
 (`EntityId`, `DirectoryConfig`, `LocalDirectory`, `EntityRuntime`, ...) that
 aggregate hosting is built on.
 
+## Framed local IPC (Unix)
+
+`App::serve_framed_unix_ipc(endpoint, config, responder)` answers requests from other
+processes on the same host without HTTP. Each connection carries one request and one
+reply, each a big-endian `u32` byte length and then that many bytes. The types are in
+`bombay::ipc`.
+
+```rust
+# #[cfg(unix)]
+# mod ipc_example {
+use bombay::ipc::{
+    FramedIpcCallError, FramedIpcConfig, FramedIpcServeError, FramedUnixIpcClient,
+    UnixSocketEndpoint,
+};
+use bombay::prelude::*;
+
+struct Doubler;
+
+#[bombay::actor]
+impl Doubler {
+    pub fn double(&self, value: u8) -> u8 {
+        value.wrapping_mul(2)
+    }
+}
+
+pub async fn serve() -> Result<(), FramedIpcServeError> {
+    App::new()
+        .actor(Doubler)
+        .serve_framed_unix_ipc(
+            UnixSocketEndpoint::new("/run/user/1000/doubler", "ipc.sock"),
+            FramedIpcConfig::standard(),
+            |app, _socket_path| {
+                let doubler: ActorRef<Doubler> = app.actor();
+                move |request: Bytes| {
+                    let doubler = doubler.clone();
+                    async move {
+                        match (request.first(), request.len()) {
+                            (Some(value), 1) => match doubler.double(*value).await {
+                                Ok(doubled) => Bytes::copy_from_slice(&[doubled]),
+                                Err(_unavailable) => Bytes::new(),
+                            },
+                            _ => Bytes::new(),
+                        }
+                    }
+                }
+            },
+        )
+        .await
+}
+
+pub async fn call() -> Result<Bytes, FramedIpcCallError> {
+    FramedUnixIpcClient::standard("/run/user/1000/doubler/ipc.sock")
+        .call(Bytes::from_static(&[21]))
+        .await
+}
+# }
+# fn main() {}
+```
+
+The socket is `0600` and its directory must already be a `0700` directory of the server's
+user. Both ends check the other's user against a `PeerCredentialPolicy`. The standard
+`FramedIpcConfig` allows frames of 1 MiB and 5 seconds per exchange.
+
+The socket is bound before any actor starts, and unlinked if startup fails. Serving ends
+when `stopped()` resolves: the socket is unlinked, accepted exchanges finish, and every
+actor is shut down and joined. A request that fails, passes its deadline or panics loses
+only its own connection.
+
+A failed `call` is `FramedIpcCallError::Rejected` when no byte was sent, so the server did
+not act on it, or `Uncertain` when sending had begun and the server may have. As an actor's
+interpreter, `FramedUnixIpcClient` reports the same difference as `Outcome::Rejected` and
+`Outcome::Uncertain` of a `FramedIpcRequest`.
+
 ## HTTP (`axum`)
 
 ```rust,no_run
@@ -677,7 +754,8 @@ input and proof bytes exceed `Network::max_deliverable_message_bytes()`
   `ConnectStrategy::PriorityFailover` dials listed addresses in priority order
   (such as `[lan_router, cloud_hub]`) and stops at the first endpoint that
   connects; TCP refusals fail over immediately while a silently blackholed
-  address waits up to Zenoh's 10 s unicast `open_timeout`. If an established
+  address waits up to `Network::open_timeout` (10 s by default; whole
+  milliseconds from 100 ms to 600 s, anything else fails startup). If an established
   session later closes, Zenoh retries configured endpoints in unspecified order
   with per-endpoint backoff and does not automatically fail back to a
   higher-priority endpoint while connected (use
