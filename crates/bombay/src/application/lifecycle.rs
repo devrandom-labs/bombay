@@ -38,14 +38,16 @@ use crate::durable::mnesis_port::IdOf;
 use crate::durable::placement::Assignments;
 #[cfg(feature = "durable")]
 use crate::durable::{ConfiguredStore, EventCodec, Hosted, MnesisOutbox, MnesisReminders};
+use crate::observe::Observation;
 #[cfg(feature = "remote")]
 use crate::ports::identity::NodeAid;
 #[cfg(feature = "remote")]
 use crate::remote_adapter::{MeshControl, RemoteRefusal, TopicPublisher};
 use crate::terminal::ShutdownReport;
-use crate::termination::{ActorFailureAssessment, RetirementAssessment};
+use crate::termination::{ActorFailureAssessment, RetirementAssessment, Termination};
 use behavior::Protocol;
 use behavior_actors::StopOnShutdown;
+use tokio::sync::watch;
 
 /// Nameable lifecycle handle for a running application, independent of its
 /// registered `Actors` tuple type.
@@ -78,7 +80,13 @@ impl<Identity: AppIdentity> AppLifecycle<Identity> {
 
     /// Wait until a [`StopHandle`] requests a stop or any registered actor terminates.
     pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Identity> {
-        stopped_future(&self.custody)
+        self.custody.shutdown_signal().resolved()
+    }
+
+    /// A cloneable [`ShutdownSignal`] that resolves like [`Self::stopped`].
+    #[must_use]
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.custody.shutdown_signal()
     }
 
     /// Obtain the runtime [`MeshControl`] handle for dynamic endpoint probing
@@ -198,7 +206,14 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     /// Wait until a [`StopHandle`] requests a stop or any registered actor
     /// terminates while this application is still unexposed.
     pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Actors, Store, Identity> {
-        stopped_future(&self.inner.custody)
+        self.inner.stopped()
+    }
+
+    /// A cloneable [`ShutdownSignal`] that resolves like [`Self::stopped`] and stays
+    /// valid once the routes are exposed.
+    #[must_use]
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.inner.shutdown_signal()
     }
 
     /// Obtain the typed [`ActorRef`] of registered actor `A`.
@@ -442,15 +457,73 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> fmt::Debug
     }
 }
 
-pub(crate) fn stopped_future(custody: &Custody) -> impl Future<Output = ()> + Send + use<> {
-    let mut requested = custody.stop.subscribe();
-    let mut terminations: Vec<_> = custody
-        .actors
-        .iter()
-        .map(|running| running.termination.clone().into_future())
-        .collect();
-    async move {
-        let terminated = poll_fn(move |context| {
+/// A cloneable observer of the moment an application should shut down.
+///
+/// Resolves once a [`StopHandle`] requests a stop, any registered actor terminates, or
+/// the application itself is gone. It keeps no actor alive and stops none; the owner of
+/// the application still calls [`RunningApp::shutdown`]. A signal taken from a
+/// [`StartupContext`](super::StartupContext) also observes the actors that start later.
+#[derive(Clone)]
+pub struct ShutdownSignal {
+    requested: watch::Receiver<bool>,
+    /// Every started actor so far. Closed when the application is gone.
+    terminations: watch::Receiver<Vec<Observation<Termination<MailAddr>>>>,
+}
+
+impl ShutdownSignal {
+    pub(crate) fn observing(
+        requested: &watch::Sender<bool>,
+        terminations: &watch::Sender<Vec<Observation<Termination<MailAddr>>>>,
+    ) -> Self {
+        Self {
+            requested: requested.subscribe(),
+            terminations: terminations.subscribe(),
+        }
+    }
+
+    /// Whether [`Self::wait`] would resolve at once. Never reverts to `false`.
+    #[must_use]
+    pub fn is_triggered(&self) -> bool {
+        *self.requested.borrow()
+            || self.terminations.has_changed().is_err()
+            || self
+                .terminations
+                .borrow()
+                .iter()
+                .any(|termination| termination.try_get().is_some())
+    }
+
+    /// Wait for the signal. Any number of waiters, early or late, all resolve.
+    pub async fn wait(&self) {
+        self.clone().resolved().await;
+    }
+
+    pub(crate) async fn resolved(mut self) {
+        tokio::select! {
+            _requested = self.requested.wait_for(|stopped| *stopped) => {}
+            () = any_terminated(self.terminations) => {}
+        }
+    }
+}
+
+impl fmt::Debug for ShutdownSignal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ShutdownSignal")
+            .field("triggered", &self.is_triggered())
+            .finish()
+    }
+}
+
+/// Resolves when any published actor terminates or the application is gone.
+async fn any_terminated(mut published: watch::Receiver<Vec<Observation<Termination<MailAddr>>>>) {
+    loop {
+        let mut terminations: Vec<_> = published
+            .borrow_and_update()
+            .iter()
+            .map(|termination| termination.clone().into_future())
+            .collect();
+        let terminated = poll_fn(|context| {
             if terminations
                 .iter_mut()
                 .any(|termination| Pin::new(termination).poll(context).is_ready())
@@ -461,9 +534,10 @@ pub(crate) fn stopped_future(custody: &Custody) -> impl Future<Output = ()> + Se
             }
         });
         tokio::select! {
-            // Dropping the application closes the channel, which also ends the wait.
-            _requested = requested.wait_for(|stopped| *stopped) => {}
-            () = terminated => {}
+            () = terminated => return,
+            started = published.changed() => if started.is_err() {
+                return;
+            }
         }
     }
 }

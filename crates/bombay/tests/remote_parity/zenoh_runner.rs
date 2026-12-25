@@ -132,6 +132,7 @@ impl ChildGuard {
                 "--test-threads=1",
             ])
             .env_remove("RUST_LOG")
+            .env("LLVM_PROFILE_FILE", "/dev/null")
             .envs(envs)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

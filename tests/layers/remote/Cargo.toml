@@ -14,7 +14,7 @@ workspace = true
 conformance = []
 default = ["remote"]
 durable = ["dep:mnesis", "dep:mnesis-store"]
-remote = ["bytes/serde", "dep:ciborium", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol"]
+remote = ["bytes/serde", "dep:ciborium", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "tokio/net"]
 
 [dependencies]
 behavior = { workspace = true }
@@ -37,7 +37,7 @@ serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 timers = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "signal", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "io-util"] }
 tokio-util = { workspace = true }
 triomphe = { workspace = true }
 zenoh = { workspace = true, optional = true }
@@ -46,6 +46,10 @@ zenoh_protocol = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+tokio = { workspace = true, features = ["process", "signal"] }
 
 [dev-dependencies]
 behavior-macros = { workspace = true }

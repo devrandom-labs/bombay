@@ -27,11 +27,12 @@ use bombay::ports::topic::{
     InMemoryTopicCheckpoints, PublishTopicEffect, SubscribeTopicEffect, SubscriberOverflowNotice,
     SubscriberOverflowPolicy, TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError,
     TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope,
-    TopicContract, TopicEffectEvent, TopicName, TopicOperation, TopicPublicationBinding,
-    TopicPublishReceipt, TopicPublishRefusal, TopicPublishUncertainty, TopicPublisherConfig,
-    TopicPublisherId, TopicSequenceProvenance, TopicSubscribeRefusal, TopicSubscribeUncertainty,
-    TopicSubscriberConfig, TopicSubscriptionEnd, TopicSubscriptionId, TopicSubscriptionReceipt,
-    TopicUnsubscribeReceipt, TopicUnsubscribeUncertainty, UnsubscribeTopicEffect,
+    TopicContract, TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation,
+    TopicPublicationBinding, TopicPublishReceipt, TopicPublishRefusal, TopicPublishUncertainty,
+    TopicPublisherConfig, TopicPublisherId, TopicSequenceProvenance, TopicSubscribeRefusal,
+    TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriptionEnd, TopicSubscriptionId,
+    TopicSubscriptionReceipt, TopicUnsubscribeReceipt, TopicUnsubscribeUncertainty,
+    UnsubscribeTopicEffect,
 };
 use bombay::prelude::*;
 use bombay::remote::{
@@ -2200,4 +2201,190 @@ async fn pure_behavior_replayable_capability_service_end_to_end() {
 
     within(replay_pub.close()).await.expect("close replay_pub");
     pair.shutdown().await;
+}
+
+async fn subscribe_replayable(
+    cmd: &ExternalActor<TopicActorProtocol>,
+    target: &EstablishedRecipient<TopicActorProtocol>,
+    reports: &mut ExternalActor<TopicReportProtocol>,
+    topic: &TopicName,
+) -> TopicSubscriptionId {
+    send_cmd(
+        cmd,
+        target,
+        TopicActorCommand::Subscribe {
+            topic: topic.clone(),
+            contract: TopicContract::ReplayableHistory,
+        },
+    )
+    .await;
+    match next_report(reports).await {
+        TopicActorReport::SubscribeCompleted(receipt) => receipt.subscription_id,
+        other => panic!("expected SubscribeCompleted, got {other:?}"),
+    }
+}
+
+async fn unsubscribe(
+    cmd: &ExternalActor<TopicActorProtocol>,
+    target: &EstablishedRecipient<TopicActorProtocol>,
+    reports: &mut ExternalActor<TopicReportProtocol>,
+    subscription: TopicSubscriptionId,
+) {
+    send_cmd(cmd, target, TopicActorCommand::Unsubscribe(subscription)).await;
+    assert!(matches!(
+        next_report(reports).await,
+        TopicActorReport::UnsubscribeCompleted(_)
+    ));
+}
+
+async fn next_delivery(sink: &mut ExternalActor<TopicActorProtocol>) -> TopicEffectDelivery {
+    let event = within(sink.receive()).await.expect("a topic event").message;
+    let TopicActorCommand::TopicEvent(event) = event else {
+        panic!("expected a topic event, got {event:?}");
+    };
+    let TopicEffectEvent::Delivered(delivery) = *event else {
+        panic!("expected Delivered, got {event:?}");
+    };
+    delivery
+}
+
+fn topic_identity(aid: &str, tls_addr: &str, role: &EndpointRole) -> SimulatedMeshIdentity {
+    SimulatedMeshIdentity::new(
+        node(aid),
+        deployment(),
+        configuration(tls_addr, role),
+        SECRET,
+    )
+}
+
+/// Commit `delivery` as the first checkpoint of subscriber `startup-sub`.
+async fn commit_first(
+    checkpoints: &InMemoryTopicCheckpoints,
+    delivery: &TopicEffectDelivery,
+) -> TopicCheckpoint {
+    let advance = TopicCheckpointAdvance::new(
+        TopicCheckpointKey {
+            deployment: delivery.binding.deployment.clone(),
+            tenant: delivery.binding.tenant.clone(),
+            subscriber: ScopedActorId {
+                controller: PrincipalAid::from(node(SUBSCRIBER_AID)),
+                name: actor_name("startup-sub"),
+            },
+            topic: delivery.binding.topic.clone(),
+            publisher: delivery.binding.publisher.key(),
+        },
+        delivery.binding.epoch,
+        delivery.binding.publisher.runtime.clone(),
+        delivery.binding.sequence,
+    )
+    .expect("a finite sequence");
+    within(checkpoints.commit(TopicCheckpointExpectation::Initial, advance))
+        .await
+        .expect("the consumer commits what it handled")
+}
+
+/// The service reads its checkpoints and the consumer commits them, so the store's effect
+/// shows in the provenance of the first delivery after a new subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_context_replayable_service_resumes_from_its_checkpoints() {
+    let [listen_addr] = reserve_localhost_addresses::<1>();
+    let tls_addr = format!("tls/{listen_addr}");
+    let checkpoints = Arc::new(InMemoryTopicCheckpoints::standard());
+    let subscriber = App::new().test_identity(topic_identity(
+        SUBSCRIBER_AID,
+        &tls_addr,
+        &EndpointRole::Receiver,
+    ));
+    let mut reports = subscriber
+        .external::<TopicReportProtocol>()
+        .expect("reports");
+    let cmd = subscriber.external::<TopicActorProtocol>().expect("cmd");
+    let mut sink = subscriber.external::<TopicActorProtocol>().expect("sink");
+    let (reports_to, events_to) = (reports.recipient(), sink.recipient());
+    let service_checkpoints = Arc::clone(&checkpoints);
+    let subscriber = within(
+        subscriber
+            .actor(TopicOwner::default())
+            .actor_with(move |ctx| {
+                let service = ctx
+                    .replayable_topic_capability_service::<TopicOwner, TopicActorProtocol, _, _>(
+                        events_to,
+                        Some(actor_name("startup-sub")),
+                        service_checkpoints,
+                    )
+                    .expect("a valid actor name");
+                PureTopicActor {
+                    reports: reports_to,
+                }
+                .stop_on_shutdown()
+                .with_interpreter(move || service.clone())
+            })
+            .start(),
+    )
+    .await
+    .expect("subscriber app starts");
+    let target = ActorRef::endpoint(&subscriber.actor::<StopOnShutdown<PureTopicActor>, _>())
+        .expect("a single actor has an endpoint")
+        .into_recipient();
+    let publisher_app = within(
+        App::new()
+            .test_identity(
+                topic_identity(PUBLISHER_AID, &tls_addr, &EndpointRole::Caller)
+                    .with_discovery_epoch(DiscoveryEpoch::Fenced(NonZeroU64::MIN)),
+            )
+            .actor(TopicOwner::default())
+            .start(),
+    )
+    .await
+    .expect("publisher app starts");
+    let orders = topic("effects/startup");
+    let publisher = within(publisher_app.topic_publisher::<TopicOwner, OrderEvent, _>(
+        orders.clone(),
+        TopicPublisherConfig::replayable().with_actor_name(actor_name("startup-pub")),
+    ))
+    .await
+    .expect("publisher opens");
+
+    let first_subscription = subscribe_replayable(&cmd, &target, &mut reports, &orders).await;
+    expect_matched(&publisher).await;
+    assert_eq!(publish_order(&publisher, 40, "first").await.sequence, 0);
+    let first = next_delivery(&mut sink).await;
+    assert_eq!(first.subscription_id, first_subscription);
+    assert_eq!(
+        first.provenance,
+        TopicSequenceProvenance::Initial { sequence: 0 }
+    );
+    assert_eq!(
+        serde_json::from_slice::<OrderEvent>(&first.payload_json).expect("json"),
+        OrderEvent {
+            id: 40,
+            label: "first".to_owned()
+        }
+    );
+    assert!(checkpoints.is_empty());
+
+    let committed = commit_first(&checkpoints, &first).await;
+    assert_eq!(
+        (committed.revision, committed.last_sequence),
+        (NonZeroU64::MIN, 0)
+    );
+    assert_eq!(checkpoints.len(), 1);
+
+    unsubscribe(&cmd, &target, &mut reports, first_subscription).await;
+    wait_for_unmatched(&publisher).await;
+    let second_subscription = subscribe_replayable(&cmd, &target, &mut reports, &orders).await;
+    expect_matched(&publisher).await;
+    assert_eq!(publish_order(&publisher, 41, "second").await.sequence, 1);
+    let second = next_delivery(&mut sink).await;
+    assert_eq!(second.subscription_id, second_subscription);
+    // Without the checkpoint a new subscription's first delivery is `Initial`.
+    assert_eq!(second.provenance, TopicSequenceProvenance::InOrder);
+
+    within(publisher.close()).await.expect("publisher closes");
+    within(publisher_app.shutdown())
+        .await
+        .expect("publisher app retires");
+    within(subscriber.shutdown())
+        .await
+        .expect("subscriber app retires");
 }

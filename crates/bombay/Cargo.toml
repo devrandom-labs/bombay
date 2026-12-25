@@ -22,7 +22,7 @@ workspace = true
 default = []
 conformance = []
 durable = ["dep:mnesis", "dep:mnesis-store", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "bombay-durable-drivers/durable"]
-remote = ["bytes/serde", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser"]
+remote = ["bytes/serde", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser", "tokio/net"]
 axum = ["dep:axum", "dep:http-body", "tokio/net"]
 
 [dependencies]
@@ -38,7 +38,7 @@ communication = { workspace = true }
 keri-events = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "process", "signal", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "io-util"] }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
 timers = { workspace = true }
@@ -71,6 +71,10 @@ bombay-durable-drivers = { path = "../../tests/durable-drivers" }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+tokio = { workspace = true, features = ["process", "signal"] }
 
 [target.'cfg(bombay_entity_loom)'.dependencies]
 loom = "0.7.2"

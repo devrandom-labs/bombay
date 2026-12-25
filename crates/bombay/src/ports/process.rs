@@ -143,8 +143,8 @@ pub enum InvalidDescriptorError {
 #[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct InheritedDescriptor {
-    parent_fd: Arc<OwnedFd>,
-    child_target_fd: u32,
+    pub(crate) parent_fd: Arc<OwnedFd>,
+    pub(crate) child_target_fd: u32,
 }
 
 #[cfg(unix)]
@@ -171,14 +171,6 @@ impl InheritedDescriptor {
             child_target_fd,
         })
     }
-
-    pub(crate) fn parent_fd(&self) -> &OwnedFd {
-        &self.parent_fd
-    }
-
-    pub(crate) const fn child_target_fd(&self) -> u32 {
-        self.child_target_fd
-    }
 }
 
 #[cfg(unix)]
@@ -195,7 +187,7 @@ impl Eq for InheritedDescriptor {}
 /// Descriptors a child inherits beyond its framed pipes; all others are closed (`B16`).
 #[cfg(unix)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct InheritedDescriptors(Vec<InheritedDescriptor>);
+pub struct InheritedDescriptors(pub(crate) Vec<InheritedDescriptor>);
 
 #[cfg(unix)]
 impl InheritedDescriptors {
@@ -211,10 +203,6 @@ impl InheritedDescriptors {
             return Err(InvalidDescriptorError::NonContiguousTargets);
         }
         Ok(Self(descriptors))
-    }
-
-    pub(crate) fn as_slice(&self) -> &[InheritedDescriptor] {
-        &self.0
     }
 }
 

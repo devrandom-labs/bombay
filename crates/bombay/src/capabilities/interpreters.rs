@@ -6,8 +6,10 @@ use super::{
 use crate::actors::external::{AsyncRequest, Outcome, Service};
 use crate::address::MailAddr;
 use crate::local::endpoint::ActorSpace;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::local::process_port::FramedProcessPort;
 use crate::local::stream_port::StreamSubscription;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::ports::process::{ProcessPortCommand, ProcessPortEvent};
 use crate::ports::stream::{StreamCommand, StreamEvent, StreamSource};
 use crate::topology::Hosts;
@@ -305,6 +307,7 @@ where
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl<Actor, Spaces, Parent, Bindings, Id, Path>
     InterpretItem<ProcessPortCommand<Id>, Actor::Event, Path>
     for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Option<FramedProcessPort<Id>>>

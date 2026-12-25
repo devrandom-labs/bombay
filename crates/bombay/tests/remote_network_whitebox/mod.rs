@@ -50,6 +50,7 @@ fn peer() -> Network {
         },
         deployment_roots: CredentialSource::File("unopened-deployment-roots.pem".into()),
         link_keep_alive: LinkKeepAlive::standard(),
+        open_timeout: Duration::from_secs(10),
         max_retained_queries: NonZeroUsize::new(7).unwrap(),
         max_sessions: NonZeroUsize::new(1_000).unwrap(),
         max_pending_links: NonZeroUsize::new(100).unwrap(),
@@ -94,6 +95,121 @@ fn transport_limits_reach_their_native_owners() {
         ),
         (11, 13, Some(17), 4_096, Some(196_608), 32_768)
     );
+}
+
+#[test]
+fn startup_never_waits_for_scouting_under_any_layout() {
+    for layout in [
+        NetworkLayout::Client {
+            connect: connecting(),
+            strategy: ConnectStrategy::All,
+        },
+        NetworkLayout::Client {
+            connect: connecting(),
+            strategy: ConnectStrategy::PriorityFailover,
+        },
+        NetworkLayout::Peer {
+            connect: Some(connecting()),
+            listen: Some(listening()),
+        },
+        NetworkLayout::Router {
+            listen: listening(),
+            connect: Some(connecting()),
+        },
+    ] {
+        let config = Network { layout, ..peer() }.to_configuration().unwrap();
+        assert_eq!(config.scouting().delay(), &Some(0));
+        assert_eq!(
+            config.open().return_conditions().connect_scouted(),
+            &Some(false)
+        );
+    }
+}
+
+#[test]
+fn open_timeout_reaches_the_sdk_exactly_and_refuses_values_outside_its_bounds() {
+    for (open_timeout, millis) in [
+        (Duration::from_millis(100), 100),
+        (Duration::from_millis(101), 101),
+        (Duration::from_secs(10), 10_000),
+        (Duration::from_millis(599_999), 599_999),
+        (Duration::from_secs(600), 600_000),
+    ] {
+        let network = Network {
+            open_timeout,
+            ..peer()
+        };
+        let config = network.to_configuration().unwrap();
+        assert_eq!(*config.transport().unicast().open_timeout(), millis);
+    }
+    for open_timeout in [
+        Duration::ZERO,
+        Duration::from_millis(99),
+        Duration::from_nanos(100_000_001),
+        Duration::from_millis(600_001),
+        Duration::MAX,
+    ] {
+        let network = Network {
+            open_timeout,
+            ..peer()
+        };
+        assert!(
+            matches!(
+                network.to_configuration(),
+                Err(TransportStartupError::Unsupported {
+                    field: "transport/unicast/open_timeout"
+                })
+            ),
+            "{open_timeout:?}"
+        );
+    }
+}
+
+#[test]
+fn only_routers_and_peers_have_upstreams_to_wait_for() {
+    let addresses = connecting().addresses;
+    for (layout, expected) in [
+        (
+            NetworkLayout::Client {
+                connect: connecting(),
+                strategy: ConnectStrategy::All,
+            },
+            Vec::new(),
+        ),
+        (
+            NetworkLayout::Client {
+                connect: connecting(),
+                strategy: ConnectStrategy::PriorityFailover,
+            },
+            Vec::new(),
+        ),
+        (
+            NetworkLayout::Peer {
+                connect: Some(connecting()),
+                listen: None,
+            },
+            addresses.clone(),
+        ),
+        (
+            NetworkLayout::Router {
+                listen: listening(),
+                connect: Some(connecting()),
+            },
+            addresses,
+        ),
+        (
+            NetworkLayout::Router {
+                listen: listening(),
+                connect: None,
+            },
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(
+            Network { layout, ..peer() }.background_upstreams(),
+            expected
+        );
+    }
 }
 
 #[test]

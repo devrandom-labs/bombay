@@ -55,7 +55,7 @@ impl SpawnedProcess {
                 Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
                     for _ in 0..HOLD_PASSES_PER_RETRY {
                         hold_free_targets(
-                            spec.inherited_descriptors.as_slice(),
+                            spec.inherited_descriptors.0.as_slice(),
                             &mut held_targets,
                         )?;
                         yield_now();
@@ -256,7 +256,7 @@ fn isolate(
     ) {
         command.process_group(0);
     }
-    hold_free_targets(spec.inherited_descriptors.as_slice(), held_targets)?;
+    hold_free_targets(spec.inherited_descriptors.0.as_slice(), held_targets)?;
     let mut isolation = ForkedChildIsolation::prepare(spec)?;
     #[cfg(target_os = "macos")]
     finish_notify_setup();
@@ -276,11 +276,11 @@ fn hold_free_targets(
     };
     loop {
         // `try_clone` takes the lowest free number from 3.
-        let clone = source.parent_fd().try_clone()?;
+        let clone = source.parent_fd.try_clone()?;
         let number = u32::try_from(clone.as_raw_fd()).map_err(io::Error::other)?;
         if descriptors
             .iter()
-            .all(|descriptor| descriptor.child_target_fd() < number)
+            .all(|descriptor| descriptor.child_target_fd < number)
         {
             return Ok(());
         }
@@ -396,7 +396,7 @@ struct ForkedChildIsolation {
 #[cfg(unix)]
 impl ForkedChildIsolation {
     fn prepare(spec: &ProcessSpawnSpec) -> io::Result<Self> {
-        let descriptors = spec.inherited_descriptors.as_slice();
+        let descriptors = spec.inherited_descriptors.0.as_slice();
         // Targets are contiguous from 3.
         let first_scrubbed = RawFd::try_from(descriptors.len())
             .ok()
@@ -474,10 +474,10 @@ impl ForkedChildIsolation {
 #[cfg(unix)]
 impl DescriptorRelocation {
     fn prepare(descriptor: &InheritedDescriptor, first_untargeted: RawFd) -> io::Result<Self> {
-        let target = RawFd::try_from(descriptor.child_target_fd())
+        let target = RawFd::try_from(descriptor.child_target_fd)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Ok(Self {
-            source: descriptor.parent_fd().as_raw_fd(),
+            source: descriptor.parent_fd.as_raw_fd(),
             target,
             occupant: TargetOccupant::hold(target, first_untargeted)?,
         })

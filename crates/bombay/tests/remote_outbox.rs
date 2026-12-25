@@ -1425,6 +1425,7 @@ fn spawn_recipient_child(exe: &Path, mode: &str, addr: &str, store_path: &Path) 
             "--nocapture",
         ])
         .env_remove("RUST_LOG")
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .env(ENV_CHILD_ROLE, "recipient")
         .env(ENV_CHILD_MODE, mode)
         .env(ENV_CHILD_ADDR, addr)
