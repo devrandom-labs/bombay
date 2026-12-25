@@ -11,7 +11,8 @@ use crate::domain::auth::validate_concrete_segments;
 use crate::ports::identity::{DeploymentId, IdentityNameError, NodeAid, ProtocolName};
 use crate::ports::outbox::{
     CommandGeneration, CommandId, HostingEpoch, OutboxDispatch, OwnedDeliveryToken,
-    OwnedOutboxStamp, OwnedStreamScope, PublicationAck,
+    OwnedOutboxStamp, OwnedStreamScope, PublicationAck, PublicationConfirmation,
+    PublicationOutcome, PublicationRefusal,
 };
 
 /// Wire schema version advertised and required for Layer 3 Zenoh outbox delivery (`DISC-03`).
@@ -269,6 +270,21 @@ impl From<OutboxDeliveryOutcome> for WireOutboxReplyOutcome {
             OutboxDeliveryOutcome::TransportAccepted => Self::TransportAccepted,
             OutboxDeliveryOutcome::Rejected => Self::Rejected,
             OutboxDeliveryOutcome::Uncertain => Self::Uncertain,
+        }
+    }
+}
+
+impl From<WireOutboxReplyOutcome> for PublicationOutcome {
+    fn from(outcome: WireOutboxReplyOutcome) -> Self {
+        match outcome {
+            WireOutboxReplyOutcome::Committed | WireOutboxReplyOutcome::Recorded => {
+                Self::Confirmed(PublicationConfirmation::RecipientCommitted)
+            }
+            WireOutboxReplyOutcome::TransportAccepted => {
+                Self::Confirmed(PublicationConfirmation::TransportAccepted)
+            }
+            WireOutboxReplyOutcome::Rejected => Self::Refused(PublicationRefusal::Attempt),
+            WireOutboxReplyOutcome::Uncertain => Self::Uncertain,
         }
     }
 }

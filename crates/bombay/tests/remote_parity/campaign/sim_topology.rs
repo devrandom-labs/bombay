@@ -13,7 +13,8 @@ use crate::sim::{
 
 use super::super::sim_runner::{PACKET_LIMIT, start_host};
 use super::PeerGeneration;
-use super::fault::{DirectedLink, Peer};
+use super::fault::{DirectedLink, Fault, Peer};
+use super::law::FaultEvidence;
 
 const CALLER_HOST_ID: HostId = HostId::new(0);
 const PRIMARY_HOST_ID: HostId = HostId::new(1);
@@ -146,6 +147,21 @@ where
         })
     }
 
+    /// Deliver every deliverable packet, and the packets that those deliveries send, until none is
+    /// left.
+    pub(super) fn deliver_all_due(&mut self) -> Vec<ScenarioEvent<Host::Observation>> {
+        let mut events = Vec::new();
+        loop {
+            let pending = self.deliverable();
+            if pending.is_empty() {
+                return events;
+            }
+            for id in pending {
+                events.extend(self.deliver(id));
+            }
+        }
+    }
+
     #[track_caller]
     pub(super) fn duplicate(&mut self, id: PacketId) -> PacketId {
         self.advance(ScenarioInput::Packet {
@@ -158,6 +174,15 @@ where
             _ => None,
         })
         .expect("duplicated packet id")
+    }
+
+    #[cfg(feature = "durable")]
+    #[track_caller]
+    pub(super) fn drop_packet(&mut self, id: PacketId) {
+        let _dropped = self.advance(ScenarioInput::Packet {
+            id,
+            action: PacketAction::Drop,
+        });
     }
 
     #[track_caller]
@@ -195,6 +220,37 @@ where
         });
         let previous = self.link_states.insert(link, desired);
         u8::from(previous != Some(desired))
+    }
+
+    fn toggle_pair(&mut self, left: Peer, right: Peer, desired: LinkState) -> FaultEvidence {
+        let outbound = self.toggle_link(left, right, desired);
+        let inbound = self.toggle_link(right, left, desired);
+        FaultEvidence::SimLinkToggled {
+            links: outbound + inbound,
+        }
+    }
+
+    /// Execute a fault that only changes links; `None` for every other fault.
+    pub(super) fn execute_link_fault(&mut self, fault: Fault) -> Option<FaultEvidence> {
+        match fault {
+            Fault::Partition(pair) => {
+                Some(self.toggle_pair(pair.left(), pair.right(), LinkState::Partitioned))
+            }
+            Fault::Cut(link) => Some(FaultEvidence::SimLinkToggled {
+                links: self.toggle_link(link.from(), link.to(), LinkState::Partitioned),
+            }),
+            Fault::Heal(pair) => {
+                Some(self.toggle_pair(pair.left(), pair.right(), LinkState::Connected))
+            }
+            Fault::HealAll => {
+                Some(self.toggle_pair(Peer::Caller, Peer::Host, LinkState::Connected))
+            }
+            Fault::Restart(_)
+            | Fault::SimultaneousRestart(_)
+            | Fault::DelayNext { .. }
+            | Fault::DuplicateNext
+            | Fault::LoseNextReceipt(_) => None,
+        }
     }
 
     #[track_caller]
