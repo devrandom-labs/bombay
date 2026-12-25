@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use tokio::net::lookup_host;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::TryAcquireError;
-use tokio::time::{interval, timeout};
+use tokio::time::{sleep, timeout};
 use zenoh::key_expr::KeyExpr;
 use zenoh::qos::CongestionControl;
 use zenoh::sample::Locality;
@@ -124,9 +124,7 @@ impl TransportSession {
             .map(Iterator::collect)
             .unwrap_or_default();
         let mut probe_timeout = UPSTREAM_PROBE_TIMEOUT;
-        let mut poll = interval(UPSTREAM_READY_POLL);
         loop {
-            poll.tick().await;
             for link in self.0.info().links().await {
                 let leads_upstream = link
                     .dst()
@@ -149,6 +147,8 @@ impl TransportSession {
                     }
                 }
             }
+            // An `interval` would not pause after a slow probe, and would spin while no slot is free.
+            sleep(UPSTREAM_READY_POLL).await;
         }
     }
 
