@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.22.0...bombay-rs-v0.23.0) - 2026-12-25
+
+### Added
+
+- [**breaking**] add non-Axum framed Unix IPC, ShutdownSignal, 0ms scouting readiness, and open_timeout ([#1030](https://github.com/devrandom-labs/bombay/pull/1030))
+- *(testing)* document seeded replay in bombay::testing::sim (#965 Step 2) ([#1029](https://github.com/devrandom-labs/bombay/pull/1029))
+
+### Other
+
+- *(remote)* SIM C-05 crash between commit and relay (#486 Step 3b) ([#1031](https://github.com/devrandom-labs/bombay/pull/1031))
+- *(remote)* share the campaign SIM topology (#486 Step 3a) ([#1028](https://github.com/devrandom-labs/bombay/pull/1028))
+- *(bombay-rs)* make the default-feature rustdoc links valid ([#1023](https://github.com/devrandom-labs/bombay/pull/1023)) ([#1027](https://github.com/devrandom-labs/bombay/pull/1027))
+- *(testing)* [**breaking**] publish the cluster simulator as bombay::testing::sim (#965 Step 1) ([#1024](https://github.com/devrandom-labs/bombay/pull/1024))
+- *(process)* run the descriptor-scrub test in a forked child ([#1020](https://github.com/devrandom-labs/bombay/pull/1020)) ([#1021](https://github.com/devrandom-labs/bombay/pull/1021))
+- *(remote)* live C-03, C-04 and C-08 combined-failure campaigns (#486 Step 2b) ([#1019](https://github.com/devrandom-labs/bombay/pull/1019))
+
 ## [0.22.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.21.0...bombay-rs-v0.22.0) - 2026-12-24
 
 ### Added
