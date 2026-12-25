@@ -5,8 +5,13 @@
 //! TCP link drop and reconnect), restarts SIGKILL and respawn the peer and re-render the
 //! router ACL for its fresh `ZenohId`, and no command is released before `RouterReady`.
 
+#[cfg(feature = "durable")]
+mod ledger;
+
 use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "durable")]
+use std::path::PathBuf;
 
 use super::super::network_support::certificates::directory as certs_directory;
 use super::super::zenoh_runner::{ChildGuard, allocate_unique_localhost_addr};
@@ -25,6 +30,8 @@ use super::live_peer::{
     HostLaunch, LINE_PREFIX, LiveCall, LiveCallerCommand, LiveHostCommand, LiveRouterCommand,
     RouterAwait, SaturateMode, host_routes,
 };
+#[cfg(feature = "durable")]
+use super::live_peer::{LedgerHostLaunch, ledger_host_routes};
 use super::sim_runner::step_delta;
 use super::{
     CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, LiveIdentity, LiveStep,
@@ -43,13 +50,18 @@ const SCHEMA_V2: NonZeroU64 = match NonZeroU64::new(2) {
 /// Live cases this runner drives; the rest land with Steps 3-5.
 #[must_use]
 pub(super) const fn supports_case(case: CampaignCase) -> bool {
-    matches!(
-        case,
+    match case {
         CampaignCase::RevocationDuringSaturatedWait
-            | CampaignCase::ShutdownDuringPendingRemoteAndDurable
-            | CampaignCase::RollingVersionSkew
-            | CampaignCase::InvalidIdentityAndAbsentActorFlood
-    )
+        | CampaignCase::ShutdownDuringPendingRemoteAndDurable
+        | CampaignCase::RollingVersionSkew
+        | CampaignCase::InvalidIdentityAndAbsentActorFlood => true,
+        CampaignCase::CrashBetweenCommitAndRelay => cfg!(feature = "durable"),
+        CampaignCase::CommitThenCrashDuringRelocation
+        | CampaignCase::PartitionSplitBrainAttempt
+        | CampaignCase::IncompatiblePersistedStateAndMissedWake
+        | CampaignCase::DuplicateNodeKeyMount
+        | CampaignCase::StaleBackupRestore => false,
+    }
 }
 
 /// Separate-OS-binary mTLS Zenoh implementation of [`CampaignRunner`].
@@ -64,7 +76,11 @@ impl CampaignLiveRunner {
             "live campaign runner does not drive {:?} yet",
             seed.case
         );
-        let cluster = LiveCluster::boot(seed);
+        #[cfg(feature = "durable")]
+        if seed.case == CampaignCase::CrashBetweenCommitAndRelay {
+            return ledger::run_c05(seed, plan);
+        }
+        let cluster = LiveCluster::boot(seed, PeerApps::Counter);
         match seed.case {
             CampaignCase::RevocationDuringSaturatedWait => cluster.run_c03(plan),
             CampaignCase::ShutdownDuringPendingRemoteAndDurable => cluster.run_c04(plan),
@@ -147,6 +163,18 @@ struct LivePeer {
     ready: CampaignPeerReady,
 }
 
+/// What the caller and host children run: the counter, or the C-05 ledgers.
+#[derive(Clone, Debug)]
+enum PeerApps {
+    Counter,
+    /// Each ledger lives in a directory that this orchestrator owns, so it outlives a SIGKILL.
+    #[cfg(feature = "durable")]
+    Ledgers {
+        caller: PathBuf,
+        host: PathBuf,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HostLifecycle {
     Running,
@@ -155,6 +183,7 @@ enum HostLifecycle {
 
 struct LiveCluster {
     seed: CampaignSeed,
+    apps: PeerApps,
     addr: String,
     router: LiveRouter,
     peers: BTreeMap<Peer, LivePeer>,
@@ -173,11 +202,12 @@ struct LiveCluster {
 }
 
 impl LiveCluster {
-    fn boot(seed: CampaignSeed) -> Self {
+    fn boot(seed: CampaignSeed, apps: PeerApps) -> Self {
         let addr = allocate_unique_localhost_addr();
         let router = Self::spawn_router(&addr, &RouterPolicy::Open, 1);
         let mut cluster = Self {
             seed,
+            apps,
             addr,
             router,
             peers: BTreeMap::new(),
@@ -228,13 +258,24 @@ impl LiveCluster {
     }
 
     fn spawn_peer(&self, peer: Peer, generation: u8) -> LivePeer {
-        let role = match peer {
-            Peer::Caller => CampaignRole::Caller,
-            Peer::Host => CampaignRole::Host(HostLaunch {
+        let role = match (peer, &self.apps) {
+            (Peer::Caller, PeerApps::Counter) => CampaignRole::Caller,
+            (Peer::Host, PeerApps::Counter) => CampaignRole::Host(HostLaunch {
                 generation,
                 initial_schema_version: self.host_schema_version,
             }),
-            Peer::Standby | Peer::Authority => {
+            #[cfg(feature = "durable")]
+            (Peer::Caller, PeerApps::Ledgers { caller, .. }) => {
+                CampaignRole::LedgerCaller(caller.clone())
+            }
+            #[cfg(feature = "durable")]
+            (Peer::Host, PeerApps::Ledgers { host, .. }) => {
+                CampaignRole::LedgerHost(LedgerHostLaunch {
+                    generation,
+                    store: host.clone(),
+                })
+            }
+            (Peer::Standby | Peer::Authority, _) => {
                 panic!("{peer:?} lands with the placement campaign steps")
             }
         };
@@ -289,7 +330,11 @@ impl LiveCluster {
                 .values()
                 .flat_map(|peer| peer.ready.zids.iter().cloned())
                 .collect(),
-            routes: host_routes(),
+            routes: match self.apps {
+                PeerApps::Counter => host_routes(),
+                #[cfg(feature = "durable")]
+                PeerApps::Ledgers { .. } => ledger_host_routes(),
+            },
         }
     }
 
@@ -395,6 +440,14 @@ impl LiveCluster {
         applied: Vec<super::live_peer::HostApply>,
         refused: Vec<super::live_peer::HostObservedRefusal>,
     ) {
+        #[cfg(feature = "durable")]
+        if matches!(self.apps, PeerApps::Ledgers { .. }) {
+            self.schedule.extend(
+                applied
+                    .iter()
+                    .map(|apply| LiveStep::DurableApplied(apply.call)),
+            );
+        }
         self.timeline
             .extend(applied.into_iter().map(|apply| TimelineEvent {
                 barrier,
@@ -980,10 +1033,13 @@ fn directed_links(pair: DistinctPair) -> [DirectedLink; 2] {
 /// caller keeps its cached advertisement, and only a repeated push brings it the new version.
 #[test]
 fn a_schema_push_lost_in_a_cut_is_repeated_and_recorded() {
-    let mut cluster = LiveCluster::boot(CampaignSeed {
-        value: DEFAULT_CAMPAIGN_SEED,
-        case: CampaignCase::RollingVersionSkew,
-    });
+    let mut cluster = LiveCluster::boot(
+        CampaignSeed {
+            value: DEFAULT_CAMPAIGN_SEED,
+            case: CampaignCase::RollingVersionSkew,
+        },
+        PeerApps::Counter,
+    );
     let pair = DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct peers");
     cluster.apply_cut_change(CutChange::Partition(pair));
     cluster.respawn_router();
@@ -1014,10 +1070,13 @@ fn a_schema_push_lost_in_a_cut_is_repeated_and_recorded() {
 /// Three later calls prove that: a gate that stayed closed holds only two of their tokens.
 #[test]
 fn a_hold_that_no_call_reaches_is_recorded_as_stalled() {
-    let mut cluster = LiveCluster::boot(CampaignSeed {
-        value: DEFAULT_CAMPAIGN_SEED,
-        case: CampaignCase::RevocationDuringSaturatedWait,
-    });
+    let mut cluster = LiveCluster::boot(
+        CampaignSeed {
+            value: DEFAULT_CAMPAIGN_SEED,
+            case: CampaignCase::RevocationDuringSaturatedWait,
+        },
+        PeerApps::Counter,
+    );
     cluster.send_host_synced(LiveHostCommand::SaturateMailbox(SaturateMode::StayRunning));
 
     cluster.release_host_gate();

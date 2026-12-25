@@ -488,12 +488,14 @@ impl C05SimReport {
     pub(super) fn verify(&self, seed: CampaignSeed) -> Result<(), LawViolation> {
         self.verify_retried_call()
             .and_then(|()| self.verify_crashed_commits())
-            .and_then(|()| self.verify_backlog())
-            .map_err(|broken| LawViolation {
-                law: broken.law,
-                seed,
-                detail: broken.detail,
+            .and_then(|()| {
+                verify_relay_backlog(
+                    &self.evidence.drains,
+                    &self.evidence.open_after_heal,
+                    &self.transcript,
+                )
             })
+            .map_err(|broken| broken.bind(seed))
     }
 
     fn applied_at(&self, wanted: CallId) -> Vec<Barrier> {
@@ -561,64 +563,76 @@ impl C05SimReport {
         }
         Ok(())
     }
+}
 
-    fn verify_backlog(&self) -> Result<(), BrokenScenario> {
-        let law = CampaignLaw::AcknowledgedSurvivesRestart;
-        if let Some(stuck) = self
-            .evidence
-            .drains
-            .iter()
-            .find(|drained| drained.quarantined != 0 || drained.fenced != 0)
-        {
-            return Err(BrokenScenario {
-                law,
-                detail: format!("C-05 relay cycle quarantined or fenced a row: {stuck:?}"),
-            });
-        }
-        let last = self.evidence.drains.last();
-        if last.map(|drained| drained.remaining) != Some(0) {
-            return Err(BrokenScenario {
-                law,
-                detail: format!("C-05 left an outbox backlog: {last:?}"),
-            });
-        }
-        if !self.evidence.open_after_heal.is_empty() {
-            return Err(BrokenScenario {
-                law: CampaignLaw::RecoversAfterHeal,
-                detail: format!(
-                    "C-05 calls {:?} did not settle after the heal",
-                    self.evidence.open_after_heal
-                ),
-            });
-        }
-        let committed: BTreeSet<CallId> = self
-            .transcript
-            .attempts
-            .iter()
-            .map(|attempt| attempt.call)
-            .collect();
-        let recovered: BTreeSet<CallId> = self
-            .transcript
-            .durable_after_recovery
-            .iter()
-            .copied()
-            .collect();
-        if committed != recovered {
-            return Err(BrokenScenario {
-                law,
-                detail: format!(
-                    "C-05 committed {committed:?} but the recipient recovered {recovered:?}"
-                ),
-            });
-        }
-        Ok(())
+/// Every relay cycle settled each row without a quarantine or a fence, the last one left no
+/// backlog, every call settled after the heal, and the recipient recovered every committed call.
+pub(super) fn verify_relay_backlog(
+    drains: &[DrainedOutbox],
+    open_after_heal: &[CallId],
+    transcript: &CampaignTranscript,
+) -> Result<(), BrokenScenario> {
+    let law = CampaignLaw::AcknowledgedSurvivesRestart;
+    if let Some(stuck) = drains
+        .iter()
+        .find(|drained| drained.quarantined != 0 || drained.fenced != 0)
+    {
+        return Err(BrokenScenario {
+            law,
+            detail: format!("C-05 relay cycle quarantined or fenced a row: {stuck:?}"),
+        });
     }
+    // A dead-lettered row leaves the actionable backlog without a publication.
+    if let Some(dead) = drains.iter().find(|drained| drained.dead_lettered != 0) {
+        return Err(BrokenScenario {
+            law,
+            detail: format!("C-05 relay cycle dead-lettered a row: {dead:?}"),
+        });
+    }
+    let last = drains.last();
+    if last.map(|drained| drained.remaining) != Some(0) {
+        return Err(BrokenScenario {
+            law,
+            detail: format!("C-05 left an outbox backlog: {last:?}"),
+        });
+    }
+    if !open_after_heal.is_empty() {
+        return Err(BrokenScenario {
+            law: CampaignLaw::RecoversAfterHeal,
+            detail: format!("C-05 calls {open_after_heal:?} did not settle after the heal"),
+        });
+    }
+    let committed: BTreeSet<CallId> = transcript
+        .attempts
+        .iter()
+        .map(|attempt| attempt.call)
+        .collect();
+    let recovered: BTreeSet<CallId> = transcript.durable_after_recovery.iter().copied().collect();
+    if committed != recovered {
+        return Err(BrokenScenario {
+            law,
+            detail: format!(
+                "C-05 committed {committed:?} but the recipient recovered {recovered:?}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// A failed scenario check, before it is bound to its seed.
-struct BrokenScenario {
+pub(super) struct BrokenScenario {
     law: CampaignLaw,
     detail: String,
+}
+
+impl BrokenScenario {
+    pub(super) fn bind(self, seed: CampaignSeed) -> LawViolation {
+        LawViolation {
+            law: self.law,
+            seed,
+            detail: self.detail,
+        }
+    }
 }
 
 pub(super) fn run_c05_sim(
@@ -745,6 +759,10 @@ mod tests {
         );
         assert_eq!(
             rejected(|report| report.evidence.drains[0].quarantined = 1),
+            CampaignLaw::AcknowledgedSurvivesRestart
+        );
+        assert_eq!(
+            rejected(|report| report.evidence.drains[0].dead_lettered = 1),
             CampaignLaw::AcknowledgedSurvivesRestart
         );
         assert_eq!(

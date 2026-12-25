@@ -50,11 +50,21 @@ use crate::{
     MailboxCapacity, RegisteredActor, RetirementAssessment, RunningApp, TrySendError,
 };
 
+#[cfg(feature = "durable")]
+mod ledger;
+
+#[cfg(feature = "durable")]
+pub(super) use ledger::{LedgerHostLaunch, ledger_host_routes};
+
 use super::super::peer::{
     CALLER_AID, HOST_AID, HostPolicy, ParityCallerIdentity, ParityHostIdentity, ProofMode,
     SiblingParityCounter, emit_line, endpoints_for, host_identity, parity_deployment, parse_aid,
     roots_for, spawn_stdin_lines,
 };
+#[cfg(feature = "durable")]
+use super::durable_ledger::Credit;
+#[cfg(feature = "durable")]
+use super::durable_sim::LedgerDrain;
 use super::fault::{AclBlock, AclDirection, RestrictedAcl, RouterPolicy};
 use super::law::{
     AttemptOrigin, CallId, CallerOutcome, CampaignMethod, HostRefusal, PreSendRefusal,
@@ -101,6 +111,11 @@ pub(super) enum CampaignRole {
     Router(RouterPolicy),
     Caller,
     Host(HostLaunch),
+    /// C-05: a caller whose origin ledger lives in this `FjallStore` directory.
+    #[cfg(feature = "durable")]
+    LedgerCaller(PathBuf),
+    #[cfg(feature = "durable")]
+    LedgerHost(LedgerHostLaunch),
 }
 
 /// Emitted by every peer child right after `App::start()`; `runtime_id` is the mesh
@@ -195,6 +210,23 @@ pub(super) enum CampaignLine {
     GateStalled,
     ShutdownComplete(HostShutdown),
     Synced,
+    #[cfg(feature = "durable")]
+    DurableCommitted(CallId),
+    #[cfg(feature = "durable")]
+    OutboxDrained(LedgerDrain),
+    #[cfg(feature = "durable")]
+    SettledRead(SettledRead),
+    /// The calls that the recipient ledger has settled.
+    #[cfg(feature = "durable")]
+    LedgerSettled(Vec<CallId>),
+}
+
+/// What the caller learned when it asked the recipient ledger for the total after `call`.
+#[cfg(feature = "durable")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct SettledRead {
+    pub(super) call: CallId,
+    pub(super) read: Result<Option<u64>, CallerOutcome>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -206,7 +238,22 @@ pub(super) enum LiveRouterCommand {
 pub(super) enum LiveCallerCommand {
     Call(LiveCall),
     CallBatch(Vec<LiveCall>),
-    WarmRoute { schema_version: NonZeroU64 },
+    WarmRoute {
+        schema_version: NonZeroU64,
+    },
+    /// C-05: commit the credit and its outbox intent; nothing is relayed yet.
+    #[cfg(feature = "durable")]
+    CommitDurable(Credit),
+    /// C-05: run one relay cycle at this authority time.
+    #[cfg(feature = "durable")]
+    DrainOutbox {
+        now_ms: u64,
+    },
+    #[cfg(feature = "durable")]
+    ReadSettled {
+        call: CallId,
+        budget: CallBudget,
+    },
 }
 
 /// Restart is never a peer command: the orchestrator SIGKILLs and respawns the child.
@@ -219,6 +266,10 @@ pub(super) enum LiveHostCommand {
     Shutdown,
     SetSchemaVersion(NonZeroU64),
     Report,
+    #[cfg(feature = "durable")]
+    ReportLedger,
+    #[cfg(feature = "durable")]
+    RepublishDiscovery,
 }
 
 // ---------------------------------------------------------------------------
@@ -919,6 +970,10 @@ pub(super) async fn run_from_env() {
         CampaignRole::Router(policy) => run_router(&policy, &addr, &certs).await,
         CampaignRole::Caller => run_caller(&addr, &certs).await,
         CampaignRole::Host(launch) => run_host(&addr, &certs, launch).await,
+        #[cfg(feature = "durable")]
+        CampaignRole::LedgerCaller(store) => ledger::run_caller(&addr, &certs, &store).await,
+        #[cfg(feature = "durable")]
+        CampaignRole::LedgerHost(launch) => ledger::run_host(&addr, &certs, &launch).await,
     }
 }
 
@@ -1203,6 +1258,12 @@ async fn run_caller(addr: &str, certs: &Path) {
                     .await
                     .map_or_else(CampaignLine::RouteCold, |()| CampaignLine::RouteWarm);
                 emit(&line);
+            }
+            #[cfg(feature = "durable")]
+            ledger @ (LiveCallerCommand::CommitDurable(_)
+            | LiveCallerCommand::DrainOutbox { .. }
+            | LiveCallerCommand::ReadSettled { .. }) => {
+                panic!("the counter caller has no ledger for {ledger:?}")
             }
         }
     }
@@ -1491,6 +1552,10 @@ async fn run_host(addr: &str, certs: &Path, launch: HostLaunch) {
             LiveHostCommand::Report => {
                 drain_observed(&state.observed);
                 emit(&CampaignLine::Synced);
+            }
+            #[cfg(feature = "durable")]
+            LiveHostCommand::ReportLedger | LiveHostCommand::RepublishDiscovery => {
+                panic!("the counter host has no ledger")
             }
         }
     }

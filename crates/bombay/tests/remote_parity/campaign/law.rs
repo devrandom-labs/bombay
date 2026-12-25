@@ -1239,6 +1239,24 @@ impl ScheduledCallEvidence {
         })
     }
 
+    fn attempt(&self, seed: CampaignSeed, call: CallId) -> Result<&Attempt, LawViolation> {
+        self.attempts.get(&call).ok_or_else(|| {
+            violate(
+                seed,
+                CampaignLaw::FaultsExercised,
+                format!("schedule names {call:?}, which no attempt records"),
+            )
+        })
+    }
+
+    /// Whether `call` commits a C-05 outbox intent, whose apply and confirmation cross the
+    /// links at their own later schedule steps.
+    fn commits_outbox(&self, seed: CampaignSeed, call: CallId) -> Result<bool, LawViolation> {
+        let attempt = self.attempt(seed, call)?;
+        Ok(seed.case == CampaignCase::CrashBetweenCommitAndRelay
+            && matches!(attempt.method, CampaignMethod::DurableIncrement(_)))
+    }
+
     /// The cut `call` ran under, rejecting a call that crossed it: the target's answer, a
     /// completion or its signed denial, never crosses a cut, and a request across a
     /// `Caller -> target` cut is neither applied nor refused.
@@ -1249,20 +1267,8 @@ impl ScheduledCallEvidence {
         call: CallId,
     ) -> Result<CallReach, LawViolation> {
         let law = CampaignLaw::FaultsExercised;
-        let attempt = self.attempts.get(&call).ok_or_else(|| {
-            violate(
-                seed,
-                law,
-                format!("schedule names {call:?}, which no attempt records"),
-            )
-        })?;
-        let reach = if model.is_cut(Peer::Caller, attempt.target) {
-            CallReach::Request
-        } else if model.is_cut(attempt.target, Peer::Caller) {
-            CallReach::Reply
-        } else {
-            CallReach::Open
-        };
+        let attempt = self.attempt(seed, call)?;
+        let reach = link_reach(model, attempt.target);
         let answered = matches!(
             attempt.outcome,
             CallerOutcome::Completed(_) | CallerOutcome::Denied
@@ -1284,6 +1290,197 @@ impl ScheduledCallEvidence {
             ));
         }
         Ok(reach)
+    }
+}
+
+fn link_reach(model: &LinkStateModel, target: Peer) -> CallReach {
+    if model.is_cut(Peer::Caller, target) {
+        CallReach::Request
+    } else if model.is_cut(target, Peer::Caller) {
+        CallReach::Reply
+    } else {
+        CallReach::Open
+    }
+}
+
+/// The live C-05 outbox steps replayed in schedule order. A `Call` only commits; its
+/// [`LiveStep::DurableApplied`] follows once the relay delivered it over an open
+/// `Caller -> target` link, and its [`LiveStep::DurableConfirmed`] once the caller read the
+/// settled value back over both links. A call still unconfirmed when its caller crashed lost
+/// the process that could confirm it.
+#[derive(Default)]
+struct DurableSteps {
+    applied: BTreeSet<CallId>,
+    confirmed: BTreeSet<CallId>,
+    crashed: BTreeSet<CallId>,
+}
+
+impl DurableSteps {
+    /// The target of the outbox call that `step` names, once its committing `Call` ran.
+    fn outbox_target(
+        seed: CampaignSeed,
+        calls: &ScheduledCallEvidence,
+        scheduled: &BTreeSet<CallId>,
+        step: LiveStep,
+        call: CallId,
+    ) -> Result<Peer, LawViolation> {
+        let law = CampaignLaw::FaultsExercised;
+        if !calls.commits_outbox(seed, call)? {
+            return Err(violate(
+                seed,
+                law,
+                format!("{step:?} names a call that commits no C-05 outbox intent"),
+            ));
+        }
+        if !scheduled.contains(&call) {
+            return Err(violate(
+                seed,
+                law,
+                format!("{step:?} precedes the Call that commits it"),
+            ));
+        }
+        Ok(calls.attempt(seed, call)?.target)
+    }
+
+    /// Record the apply of `call`, which crosses only the `Caller -> target` link.
+    fn record_applied(
+        &mut self,
+        seed: CampaignSeed,
+        model: &LinkStateModel,
+        call: CallId,
+        target: Peer,
+    ) -> Result<(), LawViolation> {
+        let step = LiveStep::DurableApplied(call);
+        if link_reach(model, target) == CallReach::Request {
+            return Err(violate(
+                seed,
+                CampaignLaw::FaultsExercised,
+                format!("{step:?} crossed the cut link Caller -> {target:?}"),
+            ));
+        }
+        if !self.applied.insert(call) {
+            return Err(violate(
+                seed,
+                CampaignLaw::AtMostOnceApply,
+                format!("schedule records {step:?} twice"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Record the confirmation of `call`, read back by the caller generation that committed it.
+    fn record_confirmed(
+        &mut self,
+        seed: CampaignSeed,
+        model: &LinkStateModel,
+        call: CallId,
+        target: Peer,
+    ) -> Result<(), LawViolation> {
+        let law = CampaignLaw::FaultsExercised;
+        let step = LiveStep::DurableConfirmed(call);
+        let reach = link_reach(model, target);
+        if reach != CallReach::Open {
+            return Err(violate(
+                seed,
+                law,
+                format!("{step:?} crossed an active router cut ({reach:?})"),
+            ));
+        }
+        if !self.applied.contains(&call) {
+            return Err(violate(
+                seed,
+                law,
+                format!("{step:?} precedes its DurableApplied"),
+            ));
+        }
+        if self.crashed.contains(&call) {
+            return Err(violate(
+                seed,
+                CampaignLaw::UncertainIsHonest,
+                format!("{step:?} confirms a call that its crashed caller left unconfirmed"),
+            ));
+        }
+        if !self.confirmed.insert(call) {
+            return Err(violate(
+                seed,
+                law,
+                format!("schedule records {step:?} twice"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The caller crashed: every committed outbox call it had not confirmed stays unconfirmed.
+    fn crash(
+        &mut self,
+        seed: CampaignSeed,
+        calls: &ScheduledCallEvidence,
+        scheduled: &BTreeSet<CallId>,
+    ) -> Result<(), LawViolation> {
+        for &call in scheduled {
+            if calls.commits_outbox(seed, call)? && !self.confirmed.contains(&call) {
+                self.crashed.insert(call);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every outbox call settles `Completed` or `Uncertain` and is never refused by its target,
+    /// with exactly one apply step per applied call and one confirmation per completed one.
+    fn finish(
+        &self,
+        seed: CampaignSeed,
+        calls: &ScheduledCallEvidence,
+    ) -> Result<(), LawViolation> {
+        let law = CampaignLaw::FaultsExercised;
+        let mut applied = BTreeSet::new();
+        let mut completed = BTreeSet::new();
+        for (&call, attempt) in &calls.attempts {
+            if !calls.commits_outbox(seed, call)? {
+                continue;
+            }
+            let settled = matches!(
+                attempt.outcome,
+                CallerOutcome::Completed(_) | CallerOutcome::Uncertain
+            );
+            if !settled || calls.target_refused.contains(&call) {
+                return Err(violate(
+                    seed,
+                    law,
+                    format!(
+                        "C-05 outbox {call:?} settled {:?} or was refused by its target; an outbox commit settles Completed or Uncertain",
+                        attempt.outcome
+                    ),
+                ));
+            }
+            if calls.applied.contains(&call) {
+                applied.insert(call);
+            }
+            if matches!(attempt.outcome, CallerOutcome::Completed(_)) {
+                completed.insert(call);
+            }
+        }
+        if applied != self.applied {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "C-05 outbox calls {applied:?} applied, but the schedule records DurableApplied for {:?}",
+                    self.applied
+                ),
+            ));
+        }
+        if completed != self.confirmed {
+            return Err(violate(
+                seed,
+                law,
+                format!(
+                    "C-05 outbox calls {completed:?} completed, but the schedule records DurableConfirmed for {:?}",
+                    self.confirmed
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1309,6 +1506,42 @@ fn check_restart_rerender(
     }
 }
 
+/// The router policy recorded with a replayed fault enforces exactly the replayed cut set for
+/// the current peer identities.
+fn check_replayed_evidence(
+    seed: CampaignSeed,
+    table: &mut LiveIdentityTable<'_>,
+    model: &LinkStateModel,
+    fault: &ExercisedFault,
+) -> Result<(), LawViolation> {
+    let placed = fault.planned;
+    match &fault.evidence {
+        FaultEvidence::RouterRespawned { policy, .. } => {
+            check_router_policy(seed, table, model, placed, policy)?;
+        }
+        FaultEvidence::PeerRestarted {
+            generation,
+            router_rerender,
+        } => {
+            table.restart(*generation);
+            check_restart_rerender(seed, table, model, placed, router_rerender.as_ref())?;
+        }
+        FaultEvidence::PairRestarted {
+            generations,
+            router_rerender,
+        } => {
+            for entry in generations {
+                table.restart(*entry);
+            }
+            check_restart_rerender(seed, table, model, placed, router_rerender.as_ref())?;
+        }
+        FaultEvidence::SimLinkToggled { .. }
+        | FaultEvidence::SimPacketFault { .. }
+        | FaultEvidence::SimCrashed { .. } => {}
+    }
+    Ok(())
+}
+
 /// Replay [`OsIsolation::schedule`] through the plan's link model: after every router fault
 /// the respawned policy enforces exactly the replayed cut set, no call completes across a
 /// cut, no request sent across a `Caller -> target` cut reaches the target, and at least one
@@ -1326,6 +1559,7 @@ fn check_live_cut_isolation(
     let mut scheduled = BTreeSet::new();
     let mut link_faults = 0_usize;
     let mut calls_under_cut = 0_usize;
+    let mut durable = DurableSteps::default();
     for step in &iso.schedule {
         match *step {
             LiveStep::Fault(placed) => {
@@ -1342,41 +1576,9 @@ fn check_live_cut_isolation(
                         .checked_add(1)
                         .ok_or_else(|| violate(seed, law, "link fault count overflowed usize"))?;
                 }
-                match &fault.evidence {
-                    FaultEvidence::RouterRespawned { policy, .. } => {
-                        check_router_policy(seed, &table, &model, placed, policy)?;
-                    }
-                    FaultEvidence::PeerRestarted {
-                        generation,
-                        router_rerender,
-                    } => {
-                        table.restart(*generation);
-                        check_restart_rerender(
-                            seed,
-                            &table,
-                            &model,
-                            placed,
-                            router_rerender.as_ref(),
-                        )?;
-                    }
-                    FaultEvidence::PairRestarted {
-                        generations,
-                        router_rerender,
-                    } => {
-                        for entry in generations {
-                            table.restart(*entry);
-                        }
-                        check_restart_rerender(
-                            seed,
-                            &table,
-                            &model,
-                            placed,
-                            router_rerender.as_ref(),
-                        )?;
-                    }
-                    FaultEvidence::SimLinkToggled { .. }
-                    | FaultEvidence::SimPacketFault { .. }
-                    | FaultEvidence::SimCrashed { .. } => {}
+                check_replayed_evidence(seed, &mut table, &model, fault)?;
+                if placed.fault.crashes_caller() {
+                    durable.crash(seed, &calls, &scheduled)?;
                 }
             }
             LiveStep::WarmRoute(_)
@@ -1386,11 +1588,25 @@ fn check_live_cut_isolation(
             | LiveStep::HostShutdown(_)
             | LiveStep::SchemaPush
             | LiveStep::SchemaProbe(_) => {}
+            LiveStep::DurableApplied(call) => {
+                let target = DurableSteps::outbox_target(seed, &calls, &scheduled, *step, call)?;
+                durable.record_applied(seed, &model, call, target)?;
+            }
+            LiveStep::DurableConfirmed(call) => {
+                let target = DurableSteps::outbox_target(seed, &calls, &scheduled, *step, call)?;
+                durable.record_confirmed(seed, &model, call, target)?;
+            }
             LiveStep::Call(call) => {
                 if !scheduled.insert(call) {
                     return Err(violate(seed, law, format!("schedule names {call:?} twice")));
                 }
-                if calls.reach(seed, &model, call)? != CallReach::Open {
+                // An outbox commit is local; its own steps above check what crosses the links.
+                let reach = if calls.commits_outbox(seed, call)? {
+                    link_reach(&model, calls.attempt(seed, call)?.target)
+                } else {
+                    calls.reach(seed, &model, call)?
+                };
+                if reach != CallReach::Open {
                     calls_under_cut = calls_under_cut
                         .checked_add(1)
                         .ok_or_else(|| violate(seed, law, "cut call count overflowed usize"))?;
@@ -1408,6 +1624,7 @@ fn check_live_cut_isolation(
     if let Some(missing) = calls.attempts.keys().find(|call| !scheduled.contains(call)) {
         return Err(violate(seed, law, format!("schedule omits {missing:?}")));
     }
+    durable.finish(seed, &calls)?;
     if link_faults > 0 && calls_under_cut == 0 {
         return Err(violate(
             seed,
@@ -1439,6 +1656,36 @@ fn directly_follows_call(iso: &OsIsolation, index: usize, call: CallId) -> bool 
         .checked_sub(1)
         .and_then(|prior| iso.schedule.get(prior))
         == Some(&LiveStep::Call(call))
+}
+
+/// Live C-05 crash evidence: an outbox call committed directly before a fault that restarts
+/// the caller applies only after that fault, and settles `Uncertain`, because the process that
+/// could have confirmed it is gone.
+fn check_live_crashed_commit(
+    seed: CampaignSeed,
+    attempt_map: &BTreeMap<CallId, Attempt>,
+    iso: &OsIsolation,
+) -> Result<(), LawViolation> {
+    if seed.case != CampaignCase::CrashBetweenCommitAndRelay {
+        return Ok(());
+    }
+    let crashed_commit = |(index, pair): (usize, &[LiveStep])| match *pair {
+        [LiveStep::Call(call), LiveStep::Fault(placed)] if placed.fault.crashes_caller() => {
+            attempt_map.get(&call).is_some_and(|attempt| {
+                matches!(attempt.method, CampaignMethod::DurableIncrement(_))
+                    && attempt.outcome == CallerOutcome::Uncertain
+            }) && iso.schedule[index..].contains(&LiveStep::DurableApplied(call))
+        }
+        _ => false,
+    };
+    if iso.schedule.windows(2).enumerate().any(crashed_commit) {
+        return Ok(());
+    }
+    Err(violate(
+        seed,
+        CampaignLaw::UncertainIsHonest,
+        "live C-05 never crashed the caller between an outbox commit and its apply",
+    ))
 }
 
 /// Live saturation evidence: a counter that applied no held call was never saturated, so the
@@ -2520,6 +2767,9 @@ pub(super) fn judge(
             }
             CampaignLaw::UncertainIsHonest => {
                 check_uncertain_is_honest(&expectation, transcript)?;
+                if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
+                    check_live_crashed_commit(transcript.seed, &attempt_map, iso)?;
+                }
             }
             CampaignLaw::CaseRefusalsTyped => {
                 check_case_refusals_typed(&expectation, &attempt_map, transcript)?;
@@ -4085,6 +4335,292 @@ mod tests {
         );
     }
 
+    fn durable(call: u32, outcome: CallerOutcome) -> Attempt {
+        Attempt {
+            method: CampaignMethod::DurableIncrement(1),
+            ..increment(call, outcome)
+        }
+    }
+
+    fn c05_plan() -> FaultPlan {
+        FaultPlan::new(vec![
+            placed(0, Fault::SimultaneousRestart(caller_host())),
+            placed(1, Fault::Restart(Peer::Host)),
+            placed(2, Fault::Partition(caller_host())),
+            placed(3, Fault::Heal(caller_host())),
+            placed(4, Fault::Cut(host_to_caller())),
+            placed(HEAL_ALL_STEP.0, Fault::HealAll),
+        ])
+        .expect("valid C-05 plan")
+    }
+
+    /// Call 1 commits directly before the pair restart, applies afterwards and stays uncertain.
+    /// Call 3 commits under the partition and applies after the heal. Call 5 applies under the
+    /// `Host -> Caller` cut and is confirmed only after `HealAll`. Call 7 is the recovery probe.
+    fn live_c05_transcript(plan: &FaultPlan) -> CampaignTranscript {
+        let faults = for_live(plan).faults;
+        let applied = |call| LiveStep::DurableApplied(CallId(call));
+        let confirmed = |call| LiveStep::DurableConfirmed(CallId(call));
+        let mut transcript = live_baseline(
+            CampaignCase::CrashBetweenCommitAndRelay,
+            plan,
+            &[
+                started(Peer::Caller, 2, 4_242),
+                started(Peer::Host, 2, 4_243),
+                started(Peer::Host, 3, 4_244),
+            ],
+            vec![
+                LiveStep::Call(CallId(1)),
+                LiveStep::Fault(faults[0]),
+                applied(1),
+                LiveStep::Fault(faults[1]),
+                LiveStep::Call(CallId(2)),
+                applied(2),
+                confirmed(2),
+                LiveStep::Fault(faults[2]),
+                LiveStep::Call(CallId(3)),
+                LiveStep::Fault(faults[3]),
+                LiveStep::Call(CallId(4)),
+                applied(3),
+                applied(4),
+                confirmed(3),
+                confirmed(4),
+                LiveStep::Fault(faults[4]),
+                LiveStep::Call(CallId(5)),
+                applied(5),
+                LiveStep::Fault(faults[5]),
+                LiveStep::WarmRoute(RouteWarmth::Warm),
+                LiveStep::Call(CallId(6)),
+                applied(6),
+                confirmed(5),
+                confirmed(6),
+                LiveStep::Call(CallId(7)),
+                applied(7),
+                confirmed(7),
+            ],
+            vec![
+                durable(1, CallerOutcome::Uncertain),
+                durable(2, CallerOutcome::Completed(2)),
+                durable(3, CallerOutcome::Completed(3)),
+                durable(4, CallerOutcome::Completed(4)),
+                durable(5, CallerOutcome::Completed(5)),
+                durable(6, CallerOutcome::Completed(6)),
+                durable(7, CallerOutcome::Completed(7)),
+            ],
+        );
+        transcript.timeline = (1..=7)
+            .map(|call| host_applied(call, if call == 1 { 2 } else { 3 }, u64::from(call)))
+            .collect();
+        transcript.durable_after_recovery = (1..=6).map(CallId).collect();
+        transcript
+    }
+
+    fn move_step(transcript: &mut CampaignTranscript, moved: LiveStep, after: LiveStep) {
+        let from = step_position(transcript, moved);
+        live_iso_mut(transcript).schedule.remove(from);
+        let to = step_position(transcript, after);
+        live_iso_mut(transcript).schedule.insert(to + 1, moved);
+    }
+
+    fn remove_step(transcript: &mut CampaignTranscript, removed: LiveStep) {
+        let index = step_position(transcript, removed);
+        live_iso_mut(transcript).schedule.remove(index);
+    }
+
+    /// One edit to a valid transcript and the law and detail `judge` must report for it.
+    struct LawDefect {
+        inject: fn(&mut CampaignTranscript),
+        law: CampaignLaw,
+        detail: &'static str,
+    }
+
+    const C05_FAULTS: LawDefect = LawDefect {
+        inject: |_| {},
+        law: CampaignLaw::FaultsExercised,
+        detail: "",
+    };
+
+    /// `judge` accepts the live C-05 baseline, then rejects each edit with its law and detail.
+    fn assert_c05_defects_rejected(defects: &[LawDefect]) {
+        let plan = c05_plan();
+        let baseline = live_c05_transcript(&plan);
+        assert_eq!(judge(&plan, EXPECTED_LIVE, &baseline), Ok(()));
+        for defect in defects {
+            let mut defective = baseline.clone();
+            (defect.inject)(&mut defective);
+            let violation = judge(&plan, EXPECTED_LIVE, &defective)
+                .expect_err("judge must reject the injected defect");
+            assert_eq!(
+                (violation.law, violation.detail.as_str()),
+                (defect.law, defect.detail)
+            );
+        }
+    }
+
+    #[test]
+    fn live_judge_rejects_c05_outbox_steps_that_cross_a_cut_or_break_their_order() {
+        let faults = C05_FAULTS;
+        assert_c05_defects_rejected(&[
+            LawDefect {
+                inject: |tx| {
+                    move_step(
+                        tx,
+                        LiveStep::DurableApplied(CallId(3)),
+                        LiveStep::Call(CallId(3)),
+                    );
+                },
+                detail: "DurableApplied(CallId(3)) crossed the cut link Caller -> Host",
+                ..faults
+            },
+            LawDefect {
+                inject: |tx| {
+                    move_step(
+                        tx,
+                        LiveStep::DurableConfirmed(CallId(5)),
+                        LiveStep::DurableApplied(CallId(5)),
+                    );
+                },
+                detail: "DurableConfirmed(CallId(5)) crossed an active router cut (Reply)",
+                ..faults
+            },
+            LawDefect {
+                inject: |tx| {
+                    move_step(
+                        tx,
+                        LiveStep::DurableApplied(CallId(2)),
+                        LiveStep::DurableConfirmed(CallId(2)),
+                    );
+                },
+                detail: "DurableConfirmed(CallId(2)) precedes its DurableApplied",
+                ..faults
+            },
+            LawDefect {
+                inject: |tx| {
+                    move_step(
+                        tx,
+                        LiveStep::Call(CallId(2)),
+                        LiveStep::DurableConfirmed(CallId(2)),
+                    );
+                },
+                detail: "DurableApplied(CallId(2)) precedes the Call that commits it",
+                ..faults
+            },
+            LawDefect {
+                inject: |tx| {
+                    let index = step_position(tx, LiveStep::DurableApplied(CallId(2)));
+                    live_iso_mut(tx)
+                        .schedule
+                        .insert(index, LiveStep::DurableApplied(CallId(2)));
+                },
+                law: CampaignLaw::AtMostOnceApply,
+                detail: "schedule records DurableApplied(CallId(2)) twice",
+            },
+            LawDefect {
+                inject: |tx| tx.attempts[1].method = CampaignMethod::Increment(1),
+                detail: "DurableApplied(CallId(2)) names a call that commits no C-05 outbox intent",
+                ..faults
+            },
+        ]);
+    }
+
+    #[test]
+    fn live_judge_rejects_c05_outbox_calls_that_settle_wrongly_or_outlive_their_crash() {
+        // A call left open across a host-only restart may still be confirmed afterwards.
+        let plan = c05_plan();
+        let mut across_host_restart = live_c05_transcript(&plan);
+        move_step(
+            &mut across_host_restart,
+            LiveStep::Call(CallId(2)),
+            LiveStep::DurableApplied(CallId(1)),
+        );
+        assert_eq!(judge(&plan, EXPECTED_LIVE, &across_host_restart), Ok(()));
+        let faults = C05_FAULTS;
+        assert_c05_defects_rejected(&[
+            LawDefect {
+                inject: |tx| {
+                    tx.attempts[0].outcome = CallerOutcome::Completed(1);
+                    let index = step_position(tx, LiveStep::DurableApplied(CallId(6)));
+                    live_iso_mut(tx)
+                        .schedule
+                        .insert(index + 1, LiveStep::DurableConfirmed(CallId(1)));
+                },
+                law: CampaignLaw::UncertainIsHonest,
+                detail: "DurableConfirmed(CallId(1)) confirms a call that its crashed caller left unconfirmed",
+            },
+            LawDefect {
+                inject: |tx| tx.attempts[1].outcome = CallerOutcome::Denied,
+                detail: "C-05 outbox CallId(2) settled Denied or was refused by its target; an outbox commit settles Completed or Uncertain",
+                ..faults
+            },
+            LawDefect {
+                inject: |tx| {
+                    tx.refusals.push(Refusal {
+                        call: CallId(2),
+                        observer: Peer::Host,
+                        kind: HostRefusal::StaleEpoch,
+                    });
+                },
+                detail: "C-05 outbox CallId(2) settled Completed(2) or was refused by its target; an outbox commit settles Completed or Uncertain",
+                ..faults
+            },
+            LawDefect {
+                inject: |tx| remove_step(tx, LiveStep::DurableApplied(CallId(1))),
+                detail: "C-05 outbox calls {CallId(1), CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)} applied, but the schedule records DurableApplied for {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)}",
+                ..faults
+            },
+            LawDefect {
+                inject: |tx| remove_step(tx, LiveStep::DurableConfirmed(CallId(6))),
+                detail: "C-05 outbox calls {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)} completed, but the schedule records DurableConfirmed for {CallId(2), CallId(3), CallId(4), CallId(5), CallId(7)}",
+                ..faults
+            },
+            LawDefect {
+                inject: |tx| {
+                    let fault = live_iso_mut(tx).schedule[1];
+                    move_step(tx, LiveStep::Call(CallId(1)), fault);
+                },
+                law: CampaignLaw::UncertainIsHonest,
+                detail: "live C-05 never crashed the caller between an outbox commit and its apply",
+            },
+        ]);
+    }
+
+    /// The crash evidence needs a caller-crashing fault directly after the commit, an apply
+    /// after that fault and an `Uncertain` outcome; each missing conjunct alone rejects it.
+    #[test]
+    fn live_crashed_commit_needs_a_caller_crash_a_later_apply_and_an_uncertain_outcome() {
+        let plan = c05_plan();
+        let baseline = live_c05_transcript(&plan);
+        let accepted: [fn(&mut CampaignTranscript); 2] = [
+            |_| {},
+            |tx| {
+                live_iso_mut(tx).schedule[1] =
+                    LiveStep::Fault(placed(0, Fault::Restart(Peer::Caller)));
+            },
+        ];
+        let rejected: [fn(&mut CampaignTranscript); 3] = [
+            |tx| {
+                live_iso_mut(tx).schedule[1] =
+                    LiveStep::Fault(placed(0, Fault::Restart(Peer::Host)));
+            },
+            |tx| tx.attempts[0].outcome = CallerOutcome::Completed(1),
+            |tx| remove_step(tx, LiveStep::DurableApplied(CallId(1))),
+        ];
+        let edits = accepted
+            .into_iter()
+            .map(|inject| (inject, true))
+            .chain(rejected.into_iter().map(|inject| (inject, false)));
+        for (inject, accepted) in edits {
+            let mut edited = baseline.clone();
+            inject(&mut edited);
+            let attempts = build_attempt_map(&edited).expect("unique call ids");
+            let Substrate::SeparateOsBinaries(iso) = &edited.substrate else {
+                panic!("expected live substrate");
+            };
+            let verdict = check_live_crashed_commit(edited.seed, &attempts, iso);
+            assert_eq!(verdict.is_ok(), accepted, "{verdict:?}");
+        }
+    }
+
     #[test]
     fn live_judge_rejects_a_signed_denial_that_crossed_a_cut() {
         let plan = c03_plan();
@@ -4097,18 +4633,25 @@ mod tests {
             let cut_plan = FaultPlan::new(faults).expect("valid C-03 plan");
             let mut crossed = live_c03_transcript(&cut_plan);
             crossed.attempts[3].outcome = CallerOutcome::Denied;
-            // The plan without a partition would also miss a required fault, so judge isolation
-            // directly for both directions.
-            let Substrate::SeparateOsBinaries(iso) = &crossed.substrate else {
-                panic!("expected live substrate");
-            };
-            let violation = check_live_cut_isolation(&crossed, iso)
-                .expect_err("a denial signed by the host cannot cross a cut");
-            assert_eq!(violation.law, CampaignLaw::FaultsExercised);
-            assert_eq!(
-                violation.detail,
-                format!("CallId(4) to Host crossed an active router cut ({reach}): Denied")
-            );
+            // Only C-05 commits an outbox intent, so a durable call elsewhere still crosses.
+            for method in [
+                crossed.attempts[3].method,
+                CampaignMethod::DurableIncrement(1),
+            ] {
+                crossed.attempts[3].method = method;
+                // The plan without a partition would also miss a required fault, so judge
+                // isolation directly for both directions.
+                let Substrate::SeparateOsBinaries(iso) = &crossed.substrate else {
+                    panic!("expected live substrate");
+                };
+                let violation = check_live_cut_isolation(&crossed, iso)
+                    .expect_err("a denial signed by the host cannot cross a cut");
+                assert_eq!(violation.law, CampaignLaw::FaultsExercised);
+                assert_eq!(
+                    violation.detail,
+                    format!("CallId(4) to Host crossed an active router cut ({reach}): Denied")
+                );
+            }
         }
     }
 

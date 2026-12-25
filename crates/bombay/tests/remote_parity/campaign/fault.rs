@@ -290,6 +290,24 @@ impl Fault {
         }
     }
 
+    /// Whether this fault kills the caller process.
+    #[must_use]
+    pub(super) const fn crashes_caller(self) -> bool {
+        match self {
+            Self::Restart(peer) => matches!(peer, Peer::Caller),
+            Self::SimultaneousRestart(pair) => {
+                matches!(pair.left(), Peer::Caller) || matches!(pair.right(), Peer::Caller)
+            }
+            Self::Partition(_)
+            | Self::Cut(_)
+            | Self::Heal(_)
+            | Self::HealAll
+            | Self::DelayNext { .. }
+            | Self::DuplicateNext
+            | Self::LoseNextReceipt(_) => false,
+        }
+    }
+
     /// Whether this fault kills the host process.
     #[must_use]
     pub(super) const fn crashes_host(self) -> bool {

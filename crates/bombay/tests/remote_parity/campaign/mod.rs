@@ -170,6 +170,10 @@ enum LiveStep {
     SchemaPush,
     /// C-08: schema versions of the call directly before it, issued with both links open.
     SchemaProbe(SchemaProbe),
+    /// C-05: the host applied this outbox call, which an earlier `Call` committed.
+    DurableApplied(CallId),
+    /// C-05: the caller read the settled value of this applied outbox call back.
+    DurableConfirmed(CallId),
 }
 
 /// Result of one caller warm-up read: the route answered, or the last read settled cold.
@@ -331,6 +335,12 @@ fn live_revocation_during_saturated_wait() {
 #[test]
 fn live_shutdown_during_pending_remote_and_durable() {
     run_live_campaign_case(CampaignCase::ShutdownDuringPendingRemoteAndDurable);
+}
+
+#[cfg(feature = "durable")]
+#[test]
+fn live_crash_between_commit_and_relay() {
+    run_live_campaign_case(CampaignCase::CrashBetweenCommitAndRelay);
 }
 
 #[test]
