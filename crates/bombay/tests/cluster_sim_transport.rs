@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bombay::ports::identity::{AuthorityTime, NodeAid};
 use bombay::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use bombay::testing::{
+use bombay::testing::sim::{
     ClusterSimulator, DropReason, HostId, HostInput, HostStep, LinkError, LinkState, PacketAction,
     PacketId, ScenarioError, ScenarioEvent, ScenarioInput, SimHost,
 };

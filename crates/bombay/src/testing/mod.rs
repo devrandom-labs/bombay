@@ -18,10 +18,14 @@ pub use mesh::{SimulatedMeshIdentity, SimulatedProofError, SimulatedResponderGra
 pub use topic::SimulatedTopicAuthority;
 
 #[cfg(any(not(bombay_layer_check), bombay_runtime_layer_check))]
-pub use crate::sim::{
-    ClusterSimulator, DropReason, HostId, HostInput, HostStep, LinkError, LinkState, PacketAction,
-    PacketId, ScenarioError, ScenarioEvent, ScenarioInput, SimHost,
-};
+pub mod sim {
+    //! Deterministic multi-host simulation of partitions, crashes, packet schedules and clocks.
+
+    pub use crate::sim::{
+        ClusterSimulator, DropReason, HostId, HostInput, HostStep, LinkError, LinkState,
+        PacketAction, PacketId, ScenarioError, ScenarioEvent, ScenarioInput, SimHost,
+    };
+}
 
 /// Extract the value from a result whose error is statically uninhabited.
 ///
