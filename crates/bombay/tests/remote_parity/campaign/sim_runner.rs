@@ -1488,11 +1488,7 @@ fn run_c04_sim(
     for step_idx in 0..HEAL_ALL_STEP.0 {
         while next_fault < faults.len() && faults[next_fault].at == SkeletonStep(step_idx) {
             let placed = faults[next_fault];
-            let crashes_host = matches!(
-                placed.fault,
-                Fault::Restart(Peer::Host) | Fault::SimultaneousRestart(_)
-            );
-            if crashes_host
+            if placed.fault.crashes_host()
                 && retired_before_crash == PrimaryStopPhase::Pending
                 && cluster.is_connected(Peer::Caller, Peer::Host)
             {

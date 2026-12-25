@@ -1,6 +1,7 @@
 //! Shared `DIST1` safety and liveness oracle (`CampaignLaw` + `judge`) keyed by
 //! call identity, origin, and barrier-ordered causal timeline.
 
+use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -15,8 +16,8 @@ use super::fault::{
     RouterPolicy, SubstrateKind, active_peers, fault_peers_active, for_live, required_faults,
 };
 use super::{
-    CampaignCase, CampaignSeed, LiveIdentity, LiveStep, OsIsolation, PeerGeneration, RouteWarmth,
-    Substrate,
+    CampaignCase, CampaignSeed, HostRetirement, LiveIdentity, LiveStep, OsIsolation,
+    PeerGeneration, RouteWarmth, Substrate,
 };
 
 /// Canonical C-06 schedule parameters for missed-wake catch-up verification.
@@ -256,6 +257,13 @@ pub(super) struct WakeFired {
     pub(super) phase: WakePhase,
 }
 
+/// Router respawn recorded when a peer restarts while cuts are active.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct RouterRerender {
+    pub(super) router_pid: u32,
+    pub(super) policy: RouterPolicy,
+}
+
 /// Concrete substrate proof that a planned fault actually executed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum FaultEvidence {
@@ -272,8 +280,14 @@ pub(super) enum FaultEvidence {
         router_pid: u32,
         policy: RouterPolicy,
     },
-    PeerRestarted(PeerGeneration),
-    PairRestarted([PeerGeneration; 2]),
+    PeerRestarted {
+        generation: PeerGeneration,
+        router_rerender: Option<RouterRerender>,
+    },
+    PairRestarted {
+        generations: [PeerGeneration; 2],
+        router_rerender: Option<RouterRerender>,
+    },
 }
 
 /// Pairing of one planned fault with the substrate proof that it ran.
@@ -841,10 +855,33 @@ fn check_live_evidence(
             planned,
             *router_pid,
         ),
-        (Fault::Restart(peer), FaultEvidence::PeerRestarted(generation)) => {
-            check_live_peer_restart(seed, expected_orchestrator_pid, iso, peer, *generation)
+        (
+            Fault::Restart(peer),
+            FaultEvidence::PeerRestarted {
+                generation,
+                router_rerender,
+            },
+        ) => {
+            check_live_peer_restart(seed, expected_orchestrator_pid, iso, peer, *generation)?;
+            if let Some(rerender) = router_rerender {
+                check_live_router_evidence(
+                    seed,
+                    expected_orchestrator_pid,
+                    iso,
+                    seen_router_pids,
+                    planned,
+                    rerender.router_pid,
+                )?;
+            }
+            Ok(())
         }
-        (Fault::SimultaneousRestart(pair), FaultEvidence::PairRestarted([first, second])) => {
+        (
+            Fault::SimultaneousRestart(pair),
+            FaultEvidence::PairRestarted {
+                generations: [first, second],
+                router_rerender,
+            },
+        ) => {
             let pair_matches = DistinctPair::new(first.peer, second.peer).ok() == Some(pair);
             let distinct_pids = first.pid != second.pid;
             if !pair_matches || !distinct_pids {
@@ -855,7 +892,18 @@ fn check_live_evidence(
                 ));
             }
             check_live_peer_restart(seed, expected_orchestrator_pid, iso, first.peer, *first)?;
-            check_live_peer_restart(seed, expected_orchestrator_pid, iso, second.peer, *second)
+            check_live_peer_restart(seed, expected_orchestrator_pid, iso, second.peer, *second)?;
+            if let Some(rerender) = router_rerender {
+                check_live_router_evidence(
+                    seed,
+                    expected_orchestrator_pid,
+                    iso,
+                    seen_router_pids,
+                    planned,
+                    rerender.router_pid,
+                )?;
+            }
+            Ok(())
         }
         _ => Err(violate(
             seed,
@@ -873,8 +921,8 @@ fn record_restart_generations(
     let law = CampaignLaw::FaultsExercised;
     let peers: &[PeerGeneration] = match evidence {
         FaultEvidence::SimCrashed { peers } => peers,
-        FaultEvidence::PeerRestarted(generation) => std::slice::from_ref(generation),
-        FaultEvidence::PairRestarted(pair) => pair,
+        FaultEvidence::PeerRestarted { generation, .. } => std::slice::from_ref(generation),
+        FaultEvidence::PairRestarted { generations, .. } => generations,
         FaultEvidence::SimLinkToggled { .. }
         | FaultEvidence::SimPacketFault { .. }
         | FaultEvidence::RouterRespawned { .. } => return Ok(()),
@@ -1191,8 +1239,9 @@ impl ScheduledCallEvidence {
         })
     }
 
-    /// The cut `call` ran under, rejecting a call that crossed it: nothing completes across
-    /// a cut, and a request across a `Caller -> target` cut is neither applied nor refused.
+    /// The cut `call` ran under, rejecting a call that crossed it: the target's answer, a
+    /// completion or its signed denial, never crosses a cut, and a request across a
+    /// `Caller -> target` cut is neither applied nor refused.
     fn reach(
         &self,
         seed: CampaignSeed,
@@ -1214,12 +1263,15 @@ impl ScheduledCallEvidence {
         } else {
             CallReach::Open
         };
-        let completed = matches!(attempt.outcome, CallerOutcome::Completed(_));
+        let answered = matches!(
+            attempt.outcome,
+            CallerOutcome::Completed(_) | CallerOutcome::Denied
+        );
         let reached_target = self.applied.contains(&call) || self.target_refused.contains(&call);
         let crossed = match reach {
             CallReach::Open => false,
-            CallReach::Request => completed || reached_target,
-            CallReach::Reply => completed,
+            CallReach::Request => answered || reached_target,
+            CallReach::Reply => answered,
         };
         if crossed {
             return Err(violate(
@@ -1235,10 +1287,32 @@ impl ScheduledCallEvidence {
     }
 }
 
+/// After a live restart, active cuts require a router re-render enforcing the refreshed
+/// peer `ZenohId`s; any recorded re-render when no cut is active must still be `Open`.
+fn check_restart_rerender(
+    seed: CampaignSeed,
+    table: &LiveIdentityTable<'_>,
+    model: &LinkStateModel,
+    placed: PlacedFault,
+    router_rerender: Option<&RouterRerender>,
+) -> Result<(), LawViolation> {
+    let law = CampaignLaw::FaultsExercised;
+    let has_cuts = model.partitioned_links().next().is_some();
+    match (has_cuts, router_rerender) {
+        (true, None) => Err(violate(
+            seed,
+            law,
+            format!("restart {placed:?} under active cuts did not record a router re-render"),
+        )),
+        (_, Some(rerender)) => check_router_policy(seed, table, model, placed, &rerender.policy),
+        (false, None) => Ok(()),
+    }
+}
+
 /// Replay [`OsIsolation::schedule`] through the plan's link model: after every router fault
 /// the respawned policy enforces exactly the replayed cut set, no call completes across a
 /// cut, no request sent across a `Caller -> target` cut reaches the target, and at least one
-/// call ran under a cut whenever the plan cut a link. Live calls originate at `Caller`.
+/// call ran under a cut whenever the plan cut a Caller link. Live calls originate at `Caller`.
 fn check_live_cut_isolation(
     transcript: &CampaignTranscript,
     iso: &OsIsolation,
@@ -1272,18 +1346,44 @@ fn check_live_cut_isolation(
                     FaultEvidence::RouterRespawned { policy, .. } => {
                         check_router_policy(seed, &table, &model, placed, policy)?;
                     }
-                    FaultEvidence::PeerRestarted(entry) => table.restart(*entry),
-                    FaultEvidence::PairRestarted(pair) => {
-                        for entry in pair {
+                    FaultEvidence::PeerRestarted {
+                        generation,
+                        router_rerender,
+                    } => {
+                        table.restart(*generation);
+                        check_restart_rerender(
+                            seed,
+                            &table,
+                            &model,
+                            placed,
+                            router_rerender.as_ref(),
+                        )?;
+                    }
+                    FaultEvidence::PairRestarted {
+                        generations,
+                        router_rerender,
+                    } => {
+                        for entry in generations {
                             table.restart(*entry);
                         }
+                        check_restart_rerender(
+                            seed,
+                            &table,
+                            &model,
+                            placed,
+                            router_rerender.as_ref(),
+                        )?;
                     }
                     FaultEvidence::SimLinkToggled { .. }
                     | FaultEvidence::SimPacketFault { .. }
                     | FaultEvidence::SimCrashed { .. } => {}
                 }
             }
-            LiveStep::WarmRoute(_) => {}
+            LiveStep::WarmRoute(_)
+            | LiveStep::RevokedUnderSaturation(_)
+            | LiveStep::GateReleased { .. }
+            | LiveStep::HostShutdown(_)
+            | LiveStep::SchemaProbe(_) => {}
             LiveStep::Call(call) => {
                 if !scheduled.insert(call) {
                     return Err(violate(seed, law, format!("schedule names {call:?} twice")));
@@ -1331,9 +1431,170 @@ fn cuts_a_caller_link(fault: Fault) -> bool {
     }
 }
 
-/// On separate OS binaries the caller warms its route after `HealAll`; at least one warm-up
-/// is scheduled and none stayed cold.
-fn check_live_route_rewarmed(seed: CampaignSeed, iso: &OsIsolation) -> Result<(), LawViolation> {
+/// Whether the schedule step at `index` directly follows `call`, so it describes that call.
+fn directly_follows_call(iso: &OsIsolation, index: usize, call: CallId) -> bool {
+    index
+        .checked_sub(1)
+        .and_then(|prior| iso.schedule.get(prior))
+        == Some(&LiveStep::Call(call))
+}
+
+/// Live C-03 evidence: every call issued under a revoked grant settled `Denied` while the
+/// mailbox was still saturated, which the held calls that applied only at the next gate release
+/// prove.
+fn check_live_revoked_under_saturation(
+    seed: CampaignSeed,
+    attempt_map: &BTreeMap<CallId, Attempt>,
+    iso: &OsIsolation,
+) -> Result<(), LawViolation> {
+    if seed.case != CampaignCase::RevocationDuringSaturatedWait {
+        return Ok(());
+    }
+    let reject = |detail: String| Err(violate(seed, CampaignLaw::CaseRefusalsTyped, detail));
+    let revoked: Vec<(usize, CallId)> = iso
+        .schedule
+        .iter()
+        .enumerate()
+        .filter_map(|(index, step)| match *step {
+            LiveStep::RevokedUnderSaturation(call) => Some((index, call)),
+            _ => None,
+        })
+        .collect();
+    if revoked.is_empty() {
+        return reject("live C-03 schedule records no RevokedUnderSaturation call".to_owned());
+    }
+    for (index, call) in revoked {
+        if !directly_follows_call(iso, index, call) {
+            return reject(format!(
+                "C-03 revoked {call:?} is not recorded directly after its call"
+            ));
+        }
+        let outcome = attempt_map.get(&call).map(|attempt| attempt.outcome);
+        if outcome != Some(CallerOutcome::Denied) {
+            return reject(format!(
+                "C-03 revoked {call:?} during saturated wait must settle Denied, got {outcome:?}"
+            ));
+        }
+        let held_applies = iso
+            .schedule
+            .iter()
+            .skip(index)
+            .find_map(|later| match *later {
+                LiveStep::GateReleased { held_applies } => Some(held_applies),
+                _ => None,
+            });
+        if held_applies.is_none_or(|held| held == 0) {
+            return reject(format!(
+                "C-03 revoked {call:?} did not overlap a saturated wait: the next gate release applied {held_applies:?} held calls"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Live C-04 evidence: the host was stopped gracefully at least once, and every such shutdown
+/// retired cleanly with calls still unread in its mailbox.
+fn check_live_shutdown_evidence(seed: CampaignSeed, iso: &OsIsolation) -> Result<(), LawViolation> {
+    if seed.case != CampaignCase::ShutdownDuringPendingRemoteAndDurable {
+        return Ok(());
+    }
+    let reject = |detail: &str| Err(violate(seed, CampaignLaw::CaseRefusalsTyped, detail));
+    let mut shutdowns = iso
+        .schedule
+        .iter()
+        .filter_map(|step| match step {
+            LiveStep::HostShutdown(shutdown) => Some(shutdown),
+            _ => None,
+        })
+        .peekable();
+    if shutdowns.peek().is_none() {
+        return reject("C-04 live schedule records no graceful host shutdown");
+    }
+    for shutdown in shutdowns {
+        if shutdown.unread_count == 0 {
+            return reject("C-04 host shutdown retired with zero unread calls");
+        }
+        if shutdown.retirement != HostRetirement::Clean {
+            return reject("C-04 host shutdown did not prove a clean retirement");
+        }
+    }
+    Ok(())
+}
+
+/// Live C-08 evidence: each probe directly follows its call, the host's advertised version never
+/// goes back, both skew directions refuse `Incompatible`, every matched probe completes, and the
+/// host rolls to a newer version that completes a matched probe after `HealAll`.
+fn check_live_schema_probes(
+    seed: CampaignSeed,
+    attempt_map: &BTreeMap<CallId, Attempt>,
+    iso: &OsIsolation,
+) -> Result<(), LawViolation> {
+    if seed.case != CampaignCase::RollingVersionSkew {
+        return Ok(());
+    }
+    let reject = |detail: String| Err(violate(seed, CampaignLaw::CaseRefusalsTyped, detail));
+    let mut advertised_before: Option<NonZeroU64> = None;
+    let mut skews = BTreeSet::new();
+    let mut matched = Vec::new();
+    for (index, step) in iso.schedule.iter().enumerate() {
+        let LiveStep::SchemaProbe(probe) = *step else {
+            continue;
+        };
+        if !directly_follows_call(iso, index, probe.call) {
+            return reject(format!("C-08 {probe:?} does not directly follow its call"));
+        }
+        if advertised_before.is_some_and(|before| probe.advertised < before) {
+            return reject(format!(
+                "C-08 {probe:?} advertises an older schema than before"
+            ));
+        }
+        advertised_before = Some(probe.advertised);
+        let outcome = attempt_map.get(&probe.call).map(|attempt| attempt.outcome);
+        let skew = probe.requested.cmp(&probe.advertised);
+        if skew == Ordering::Equal {
+            if !matches!(outcome, Some(CallerOutcome::Completed(_))) {
+                return reject(format!(
+                    "C-08 matched {probe:?} must complete, got {outcome:?}"
+                ));
+            }
+            matched.push((index, probe.advertised));
+        } else {
+            if outcome != Some(CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible)) {
+                return reject(format!(
+                    "C-08 skewed {probe:?} must refuse Incompatible, got {outcome:?}"
+                ));
+            }
+            skews.insert(skew);
+        }
+    }
+    if skews != BTreeSet::from([Ordering::Less, Ordering::Greater]) {
+        return reject(format!(
+            "C-08 live schedule must exercise both skew directions, got {skews:?}"
+        ));
+    }
+    let healed_at = iso.schedule.iter().rposition(
+        |step| matches!(step, LiveStep::Fault(placed) if placed.fault == Fault::HealAll),
+    );
+    let rolled = matches!(
+        (matched.first(), matched.last()),
+        (Some((_, before)), Some((index, after)))
+            if before < after && healed_at.is_some_and(|heal| *index > heal)
+    );
+    if !rolled {
+        return reject(format!(
+            "C-08 live schedule completed no matched probe at a newer schema after HealAll: {matched:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// On separate OS binaries the caller warms its route after `HealAll`; none may stay cold
+/// and at least one `WarmRoute(Warm)` must fall between the last `HealAll` and `recovery_probe`.
+fn check_live_route_rewarmed(
+    seed: CampaignSeed,
+    probe_call: CallId,
+    iso: &OsIsolation,
+) -> Result<(), LawViolation> {
     let law = CampaignLaw::RecoversAfterHeal;
     if let Some(outcome) = iso.schedule.iter().find_map(|step| {
         if let LiveStep::WarmRoute(RouteWarmth::Cold(outcome)) = step {
@@ -1348,15 +1609,25 @@ fn check_live_route_rewarmed(seed: CampaignSeed, iso: &OsIsolation) -> Result<()
             format!("caller route stayed cold after HealAll: warm-up read settled {outcome:?}"),
         ));
     }
-    if !iso
+    let heal_idx = iso.schedule.iter().rposition(
+        |step| matches!(step, LiveStep::Fault(placed) if placed.fault == Fault::HealAll),
+    );
+    let probe_idx = iso
         .schedule
         .iter()
-        .any(|step| matches!(step, LiveStep::WarmRoute(_)))
-    {
+        .position(|step| *step == LiveStep::Call(probe_call));
+    let warmed_between = matches!(
+        (heal_idx, probe_idx),
+        (Some(heal), Some(probe))
+            if heal < probe
+                && iso.schedule[heal + 1..probe]
+                    .contains(&LiveStep::WarmRoute(RouteWarmth::Warm))
+    );
+    if !warmed_between {
         return Err(violate(
             seed,
             law,
-            "live schedule records no post-heal route warm-up",
+            "live schedule records no WarmRoute(Warm) between HealAll and recovery_probe",
         ));
     }
     Ok(())
@@ -2215,7 +2486,9 @@ pub(super) fn judge(
             CampaignLaw::ForgedNeverApplied => {
                 check_forged_never_applied(&expectation, transcript)?;
             }
-            CampaignLaw::RefusedNeverApplied => check_refused_never_applied(transcript)?,
+            CampaignLaw::RefusedNeverApplied => {
+                check_refused_never_applied(transcript)?;
+            }
             CampaignLaw::AtMostOnceApply => check_at_most_once_apply(transcript)?,
             CampaignLaw::CompletedImpliesAppliedOnce => {
                 check_completed_implies_applied_once(transcript)?;
@@ -2228,13 +2501,22 @@ pub(super) fn judge(
             }
             CampaignLaw::CaseRefusalsTyped => {
                 check_case_refusals_typed(&expectation, &attempt_map, transcript)?;
+                if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
+                    check_live_revoked_under_saturation(transcript.seed, &attempt_map, iso)?;
+                    check_live_shutdown_evidence(transcript.seed, iso)?;
+                    check_live_schema_probes(transcript.seed, &attempt_map, iso)?;
+                }
             }
             CampaignLaw::WakeFollowsPolicy => {
                 check_wake_follows_policy(&expectation, transcript)?;
             }
             CampaignLaw::RecoversAfterHeal => {
                 if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
-                    check_live_route_rewarmed(transcript.seed, iso)?;
+                    check_live_route_rewarmed(
+                        transcript.seed,
+                        transcript.recovery_probe.call,
+                        iso,
+                    )?;
                 }
                 check_recovers_after_heal(&attempt_map, transcript)?;
             }
@@ -2258,6 +2540,7 @@ mod tests {
     use super::super::fault::{
         AclBlock, DirectedLink, DistinctPair, HEAL_ALL_STEP, RestrictedAcl, SkeletonStep,
     };
+    use super::super::{HostShutdown, SchemaProbe};
     use super::*;
 
     const ORCHESTRATOR_PID: u32 = 42_000;
@@ -2583,10 +2866,8 @@ mod tests {
         }
     }
 
-    fn live_c10_evidence(
-        faults: &[PlacedFault],
-        restarted_host: PeerGeneration,
-    ) -> Vec<ExercisedFault> {
+    fn live_evidence(faults: &[PlacedFault], restarted: &[PeerGeneration]) -> Vec<ExercisedFault> {
+        let mut restarted = restarted.iter().copied();
         let mut next_router_pid = 43_100_u32;
         let mut cuts: BTreeSet<DirectedLink> = BTreeSet::new();
         let mut current: BTreeMap<Peer, u8> = BTreeMap::new();
@@ -2607,26 +2888,43 @@ mod tests {
                         }
                     }
                     Fault::HealAll => cuts.clear(),
-                    Fault::Restart(_) => {
-                        current.insert(restarted_host.peer, restarted_host.generation);
-                    }
-                    Fault::SimultaneousRestart(_)
-                    | Fault::DelayNext { .. }
-                    | Fault::DuplicateNext
-                    | Fault::LoseNextReceipt(_) => {
-                        panic!("unexpected fault in live C-10 fixture")
+                    Fault::Restart(_) | Fault::SimultaneousRestart(_) => {}
+                    Fault::DelayNext { .. } | Fault::DuplicateNext | Fault::LoseNextReceipt(_) => {
+                        panic!("unexpected SIM-only fault in a live fixture")
                     }
                 }
-                let evidence = if let Fault::Restart(_) = planned.fault {
-                    FaultEvidence::PeerRestarted(restarted_host)
-                } else {
+                let mut restart = || {
+                    let entry = restarted.next().expect("a generation per restarted peer");
+                    current.insert(entry.peer, entry.generation);
+                    entry
+                };
+                let generations = match planned.fault {
+                    Fault::Restart(_) => vec![restart()],
+                    Fault::SimultaneousRestart(_) => vec![restart(), restart()],
+                    _ => Vec::new(),
+                };
+                let cut_links: Vec<DirectedLink> = cuts.iter().copied().collect();
+                let respawned = (generations.is_empty() || !cuts.is_empty()).then(|| {
                     let router_pid = next_router_pid;
                     next_router_pid += 1;
-                    let cut_links: Vec<DirectedLink> = cuts.iter().copied().collect();
-                    FaultEvidence::RouterRespawned {
+                    RouterRerender {
                         router_pid,
                         policy: fixture_policy(&cut_links, &current),
                     }
+                });
+                let evidence = match (generations.as_slice(), respawned) {
+                    ([], Some(RouterRerender { router_pid, policy })) => {
+                        FaultEvidence::RouterRespawned { router_pid, policy }
+                    }
+                    ([generation], router_rerender) => FaultEvidence::PeerRestarted {
+                        generation: *generation,
+                        router_rerender,
+                    },
+                    ([first, second], router_rerender) => FaultEvidence::PairRestarted {
+                        generations: [*first, *second],
+                        router_rerender,
+                    },
+                    unexpected => panic!("no live evidence shape for {unexpected:?}"),
                 };
                 ExercisedFault { planned, evidence }
             })
@@ -2680,7 +2978,7 @@ mod tests {
                 pid: 43_003,
             },
         ];
-        let exercised_plan = live_c10_evidence(&live.faults, gens[2]);
+        let exercised_plan = live_evidence(&live.faults, &gens[2..]);
         CampaignTranscript {
             seed: CampaignSeed {
                 value: 10,
@@ -3128,7 +3426,7 @@ mod tests {
             generations: gens,
         });
         live_c01.sim_only_skipped = projected_plan.sim_only;
-        live_c01.exercised_plan = live_c10_evidence(&projected_plan.faults, restarted_host);
+        live_c01.exercised_plan = live_evidence(&projected_plan.faults, &[restarted_host]);
         live_c01
     }
 
@@ -3238,22 +3536,728 @@ mod tests {
             .find(|step| matches!(step, LiveStep::WarmRoute(_)))
             .expect("fixture warms the route after HealAll");
         *warmup = LiveStep::WarmRoute(RouteWarmth::Cold(CallerOutcome::Uncertain));
+        let cold_err = judge(&plan, EXPECTED_LIVE, &cold)
+            .expect_err("must reject a route that stayed cold after HealAll");
+        assert_eq!(cold_err.law, CampaignLaw::RecoversAfterHeal);
         assert_eq!(
-            judge(&plan, EXPECTED_LIVE, &cold)
-                .expect_err("must reject a route that stayed cold after HealAll")
-                .law,
-            CampaignLaw::RecoversAfterHeal
+            cold_err.detail,
+            "caller route stayed cold after HealAll: warm-up read settled Uncertain"
         );
 
+        let expected_missing =
+            "live schedule records no WarmRoute(Warm) between HealAll and recovery_probe";
         let mut unwarmed = valid_c10_live_transcript(&plan);
         live_iso_mut(&mut unwarmed)
             .schedule
             .retain(|step| !matches!(step, LiveStep::WarmRoute(_)));
+        let unwarmed_err = judge(&plan, EXPECTED_LIVE, &unwarmed)
+            .expect_err("must reject a live schedule without a post-heal warm-up");
+        assert_eq!(unwarmed_err.law, CampaignLaw::RecoversAfterHeal);
+        assert_eq!(unwarmed_err.detail, expected_missing);
+
+        let mut before_heal = valid_c10_live_transcript(&plan);
+        let iso_before = live_iso_mut(&mut before_heal);
+        iso_before
+            .schedule
+            .retain(|step| !matches!(step, LiveStep::WarmRoute(_)));
+        iso_before
+            .schedule
+            .insert(0, LiveStep::WarmRoute(RouteWarmth::Warm));
+        let before_err = judge(&plan, EXPECTED_LIVE, &before_heal)
+            .expect_err("must reject WarmRoute(Warm) placed before HealAll");
+        assert_eq!(before_err.law, CampaignLaw::RecoversAfterHeal);
+        assert_eq!(before_err.detail, expected_missing);
+
+        let mut after_probe = valid_c10_live_transcript(&plan);
+        let iso_after = live_iso_mut(&mut after_probe);
+        iso_after
+            .schedule
+            .retain(|step| !matches!(step, LiveStep::WarmRoute(_)));
+        iso_after
+            .schedule
+            .push(LiveStep::WarmRoute(RouteWarmth::Warm));
+        let after_err = judge(&plan, EXPECTED_LIVE, &after_probe)
+            .expect_err("must reject WarmRoute(Warm) placed after recovery_probe");
+        assert_eq!(after_err.law, CampaignLaw::RecoversAfterHeal);
+        assert_eq!(after_err.detail, expected_missing);
+    }
+
+    #[test]
+    fn live_judge_rejects_missing_or_stale_peer_restart_rerender_under_cut() {
+        let plan = minimal_c10_plan();
+        let restart_placed = for_live(&plan).faults[2];
+        assert_eq!(restart_placed.fault, Fault::Restart(Peer::Host));
+
+        let mut missing_rerender = valid_c10_live_transcript(&plan);
+        if let FaultEvidence::PeerRestarted {
+            router_rerender, ..
+        } = &mut missing_rerender.exercised_plan[2].evidence
+        {
+            *router_rerender = None;
+        } else {
+            panic!("index 2 is PeerRestarted");
+        }
+        let missing_err = judge(&plan, EXPECTED_LIVE, &missing_rerender)
+            .expect_err("must reject PeerRestarted under cut without router re-render");
+        assert_eq!(missing_err.law, CampaignLaw::FaultsExercised);
         assert_eq!(
-            judge(&plan, EXPECTED_LIVE, &unwarmed)
-                .expect_err("must reject a live schedule without a post-heal warm-up")
-                .law,
-            CampaignLaw::RecoversAfterHeal
+            missing_err.detail,
+            format!(
+                "restart {restart_placed:?} under active cuts did not record a router re-render"
+            )
+        );
+
+        let mut stale_rerender = valid_c10_live_transcript(&plan);
+        let ch = DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct");
+        let gen1 = BTreeMap::from([(Peer::Caller, 1), (Peer::Host, 1)]);
+        if let FaultEvidence::PeerRestarted {
+            router_rerender: Some(rerender),
+            ..
+        } = &mut stale_rerender.exercised_plan[2].evidence
+        {
+            rerender.policy = fixture_policy(&both_links(ch), &gen1);
+        } else {
+            panic!("index 2 is PeerRestarted with router re-render");
+        }
+        let stale_err = judge(&plan, EXPECTED_LIVE, &stale_rerender)
+            .expect_err("must reject PeerRestarted re-render naming stale gen-1 ZenohId");
+        assert_eq!(stale_err.law, CampaignLaw::FaultsExercised);
+        assert_eq!(
+            stale_err.detail,
+            format!(
+                "ACL subjects {{\"{}\"}} are not exactly {:?}'s current ZenohIds Some({{\"{}\"}})",
+                fixture_zid(Peer::Host, 1),
+                Peer::Host,
+                fixture_zid(Peer::Host, 2)
+            )
+        );
+
+        let mut reused_pid = valid_c10_live_transcript(&plan);
+        let first_router_pid = match &reused_pid.exercised_plan[0].evidence {
+            FaultEvidence::RouterRespawned { router_pid, .. } => *router_pid,
+            other => panic!("expected RouterRespawned, got {other:?}"),
+        };
+        if let FaultEvidence::PeerRestarted {
+            router_rerender: Some(rerender),
+            ..
+        } = &mut reused_pid.exercised_plan[2].evidence
+        {
+            rerender.router_pid = first_router_pid;
+        }
+        let pid_err = judge(&plan, EXPECTED_LIVE, &reused_pid)
+            .expect_err("must reject PeerRestarted re-render reusing an earlier router PID");
+        assert_eq!(pid_err.law, CampaignLaw::FaultsExercised);
+        assert_eq!(
+            pid_err.detail,
+            format!(
+                "router PID {first_router_pid} was reused across respawn for {:?}",
+                restart_placed.fault
+            )
+        );
+    }
+
+    #[test]
+    fn live_judge_rejects_missing_pair_restart_rerender_under_cut() {
+        let plan = minimal_c10_plan();
+        let ch = DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct");
+        // PairRestarted under active cut with router_rerender: None must also fail.
+        let pair_plan = FaultPlan::new(vec![
+            PlacedFault {
+                at: SkeletonStep(0),
+                fault: Fault::Partition(ch),
+            },
+            PlacedFault {
+                at: SkeletonStep(1),
+                fault: Fault::SimultaneousRestart(ch),
+            },
+            PlacedFault {
+                at: HEAL_ALL_STEP,
+                fault: Fault::HealAll,
+            },
+        ])
+        .expect("valid pair plan");
+        let pair_placed = pair_plan.faults()[1];
+        let mut pair_tx = valid_c10_live_transcript(&plan);
+        let pair_gens = vec![
+            PeerGeneration {
+                peer: Peer::Caller,
+                generation: 1,
+                pid: 43_001,
+            },
+            PeerGeneration {
+                peer: Peer::Host,
+                generation: 1,
+                pid: 43_002,
+            },
+            PeerGeneration {
+                peer: Peer::Caller,
+                generation: 2,
+                pid: 43_004,
+            },
+            PeerGeneration {
+                peer: Peer::Host,
+                generation: 2,
+                pid: 43_003,
+            },
+        ];
+        let pair_cut_links = both_links(ch);
+        let initial_generations = BTreeMap::from([(Peer::Caller, 1), (Peer::Host, 1)]);
+        pair_tx.sim_only_skipped.clear();
+        pair_tx.exercised_plan = vec![
+            ExercisedFault {
+                planned: pair_plan.faults()[0],
+                evidence: FaultEvidence::RouterRespawned {
+                    router_pid: 43_200,
+                    policy: fixture_policy(&pair_cut_links, &initial_generations),
+                },
+            },
+            ExercisedFault {
+                planned: pair_placed,
+                evidence: FaultEvidence::PairRestarted {
+                    generations: [pair_gens[2], pair_gens[3]],
+                    router_rerender: None,
+                },
+            },
+            ExercisedFault {
+                planned: pair_plan.faults()[2],
+                evidence: FaultEvidence::RouterRespawned {
+                    router_pid: 43_201,
+                    policy: RouterPolicy::Open,
+                },
+            },
+        ];
+        let iso = live_iso_mut(&mut pair_tx);
+        iso.identities = fixture_identities(&pair_gens);
+        iso.generations = pair_gens;
+        iso.schedule = vec![
+            LiveStep::Fault(pair_plan.faults()[0]),
+            LiveStep::Call(CallId(2)),
+            LiveStep::Fault(pair_placed),
+            LiveStep::Fault(pair_plan.faults()[2]),
+            LiveStep::WarmRoute(RouteWarmth::Warm),
+            LiveStep::Call(CallId(1)),
+            LiveStep::WarmRoute(RouteWarmth::Warm),
+            LiveStep::Call(CallId(3)),
+        ];
+        let pair_err = judge(&pair_plan, EXPECTED_LIVE, &pair_tx)
+            .expect_err("must reject PairRestarted under cut without router re-render");
+        assert_eq!(pair_err.law, CampaignLaw::FaultsExercised);
+        assert_eq!(
+            pair_err.detail,
+            format!("restart {pair_placed:?} under active cuts did not record a router re-render")
+        );
+    }
+
+    #[test]
+    fn law_handles_verification_inconclusive_refusal_strictly() {
+        let plan = minimal_c10_plan();
+        let mut inconclusive_only = valid_c10_live_transcript(&plan);
+        inconclusive_only.refusals[0].kind = HostRefusal::VerificationInconclusive;
+        let err = judge(&plan, EXPECTED_LIVE, &inconclusive_only)
+            .expect_err("VerificationInconclusive must not satisfy ForgedNeverApplied");
+        assert_eq!(err.law, CampaignLaw::ForgedNeverApplied);
+        assert_eq!(
+            err.detail,
+            "forged attempts produced no matching HostRefusal::Unverified record"
+        );
+
+        let mut applied_inconclusive = valid_c10_live_transcript(&plan);
+        applied_inconclusive.attempts.push(Attempt {
+            call: CallId(4),
+            target: Peer::Host,
+            expected_epoch: ExpectedEpochSpec::Any,
+            method: CampaignMethod::Increment(1),
+            origin: AttemptOrigin::Authorized,
+            outcome: CallerOutcome::Uncertain,
+        });
+        applied_inconclusive.refusals.push(Refusal {
+            call: CallId(4),
+            observer: Peer::Host,
+            kind: HostRefusal::VerificationInconclusive,
+        });
+        applied_inconclusive.timeline.insert(
+            0,
+            TimelineEvent {
+                barrier: Barrier(1),
+                kind: TimelineEventKind::EffectApplied(AppliedEffect {
+                    call: CallId(4),
+                    writer: Peer::Host,
+                    session: 2,
+                    epoch: 0,
+                    value: 1,
+                }),
+            },
+        );
+        live_iso_mut(&mut applied_inconclusive)
+            .schedule
+            .push(LiveStep::Call(CallId(4)));
+        let applied_err = judge(&plan, EXPECTED_LIVE, &applied_inconclusive).expect_err(
+            "applying a call with VerificationInconclusive must fail RefusedNeverApplied",
+        );
+        assert_eq!(applied_err.law, CampaignLaw::RefusedNeverApplied);
+        assert_eq!(
+            applied_err.detail,
+            "call CallId(4) recorded host refusal VerificationInconclusive yet applied on host"
+        );
+    }
+
+    const fn placed(at: u8, fault: Fault) -> PlacedFault {
+        PlacedFault {
+            at: SkeletonStep(at),
+            fault,
+        }
+    }
+
+    fn increment(call: u32, outcome: CallerOutcome) -> Attempt {
+        Attempt {
+            call: CallId(call),
+            target: Peer::Host,
+            expected_epoch: ExpectedEpochSpec::Any,
+            method: CampaignMethod::Increment(1),
+            origin: AttemptOrigin::Authorized,
+            outcome,
+        }
+    }
+
+    const fn host_applied(call: u32, session: u64, value: u64) -> TimelineEvent {
+        TimelineEvent {
+            barrier: Barrier(1),
+            kind: TimelineEventKind::EffectApplied(AppliedEffect {
+                call: CallId(call),
+                writer: Peer::Host,
+                session,
+                epoch: 0,
+                value,
+            }),
+        }
+    }
+
+    const fn saturated(call: u32) -> Refusal {
+        Refusal {
+            call: CallId(call),
+            observer: Peer::Host,
+            kind: HostRefusal::Saturated,
+        }
+    }
+
+    const UNREACHABLE: CallerOutcome = CallerOutcome::RefusedPreSend(PreSendRefusal::Unreachable);
+    const INCOMPATIBLE: CallerOutcome = CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible);
+
+    /// A two-peer live baseline: `attempts` ends with the recovery probe, and `restarted` names
+    /// the generations the plan's restarts start, in order.
+    fn live_baseline(
+        case: CampaignCase,
+        plan: &FaultPlan,
+        restarted: &[PeerGeneration],
+        schedule: Vec<LiveStep>,
+        mut attempts: Vec<Attempt>,
+    ) -> CampaignTranscript {
+        let live = for_live(plan);
+        let mut transcript = valid_c10_live_transcript(&minimal_c10_plan());
+        let iso = live_iso_mut(&mut transcript);
+        iso.generations.truncate(2);
+        iso.generations.extend_from_slice(restarted);
+        iso.identities = fixture_identities(&iso.generations);
+        iso.schedule = schedule;
+        transcript.seed.case = case;
+        transcript.exercised_plan = live_evidence(&live.faults, restarted);
+        transcript.sim_only_skipped = live.sim_only;
+        transcript.recovery_probe = attempts.pop().expect("a recovery probe");
+        transcript.attempts = attempts;
+        transcript.timeline.clear();
+        transcript.refusals.clear();
+        transcript
+    }
+
+    const fn started(peer: Peer, generation: u8, pid: u32) -> PeerGeneration {
+        PeerGeneration {
+            peer,
+            generation,
+            pid,
+        }
+    }
+
+    fn caller_host() -> DistinctPair {
+        DistinctPair::new(Peer::Caller, Peer::Host).expect("distinct")
+    }
+
+    fn host_to_caller() -> DirectedLink {
+        DirectedLink::new(Peer::Host, Peer::Caller).expect("distinct")
+    }
+
+    const fn delay_one_second() -> Fault {
+        Fault::DelayNext {
+            seconds: NonZeroU8::MIN,
+        }
+    }
+
+    /// One edit to a valid transcript and the violation detail `judge` must report for it.
+    struct InjectedDefect {
+        inject: fn(&mut CampaignTranscript),
+        detail: &'static str,
+    }
+
+    const fn defect(inject: fn(&mut CampaignTranscript), detail: &'static str) -> InjectedDefect {
+        InjectedDefect { inject, detail }
+    }
+
+    /// `judge` accepts `baseline`, then rejects each edited schedule or attempt with exactly the
+    /// paired `CaseRefusalsTyped` detail.
+    fn assert_case_evidence_rejected(
+        plan: &FaultPlan,
+        baseline: &CampaignTranscript,
+        defects: &[InjectedDefect],
+    ) {
+        assert_eq!(judge(plan, EXPECTED_LIVE, baseline), Ok(()));
+        for defect in defects {
+            let mut defective = baseline.clone();
+            (defect.inject)(&mut defective);
+            let violation = judge(plan, EXPECTED_LIVE, &defective)
+                .expect_err("judge must reject the injected defect");
+            assert_eq!(
+                (violation.law, violation.detail.as_str()),
+                (CampaignLaw::CaseRefusalsTyped, defect.detail)
+            );
+        }
+    }
+
+    fn step_position(transcript: &mut CampaignTranscript, wanted: LiveStep) -> usize {
+        live_iso_mut(transcript)
+            .schedule
+            .iter()
+            .position(|step| *step == wanted)
+            .expect("the baseline schedules this step")
+    }
+
+    fn replace_step(transcript: &mut CampaignTranscript, wanted: LiveStep, with: LiveStep) {
+        let index = step_position(transcript, wanted);
+        live_iso_mut(transcript).schedule[index] = with;
+    }
+
+    fn c03_plan() -> FaultPlan {
+        FaultPlan::new(vec![
+            placed(0, Fault::LoseNextReceipt(host_to_caller())),
+            placed(1, Fault::Partition(caller_host())),
+            placed(2, Fault::Cut(host_to_caller())),
+            placed(3, delay_one_second()),
+            placed(HEAL_ALL_STEP.0, Fault::HealAll),
+        ])
+        .expect("valid C-03 plan")
+    }
+
+    fn live_c03_transcript(plan: &FaultPlan) -> CampaignTranscript {
+        let faults = for_live(plan).faults;
+        let mut transcript = live_baseline(
+            CampaignCase::RevocationDuringSaturatedWait,
+            plan,
+            &[],
+            vec![
+                LiveStep::Call(CallId(1)),
+                LiveStep::Call(CallId(2)),
+                LiveStep::Call(CallId(3)),
+                LiveStep::RevokedUnderSaturation(CallId(3)),
+                LiveStep::GateReleased { held_applies: 1 },
+                LiveStep::Fault(faults[0]),
+                LiveStep::Call(CallId(4)),
+                LiveStep::Fault(faults[1]),
+                LiveStep::Fault(faults[2]),
+                LiveStep::WarmRoute(RouteWarmth::Warm),
+                LiveStep::Call(CallId(5)),
+            ],
+            vec![
+                increment(1, CallerOutcome::Uncertain),
+                increment(2, CallerOutcome::Uncertain),
+                increment(3, CallerOutcome::Denied),
+                increment(4, UNREACHABLE),
+                increment(5, CallerOutcome::Completed(2)),
+            ],
+        );
+        transcript.timeline = vec![host_applied(1, 1, 1), host_applied(5, 1, 2)];
+        transcript.refusals = vec![saturated(2)];
+        transcript
+    }
+
+    #[test]
+    fn live_judge_rejects_a_c03_revocation_outside_the_saturated_wait() {
+        let plan = c03_plan();
+        assert_case_evidence_rejected(
+            &plan,
+            &live_c03_transcript(&plan),
+            &[
+                defect(
+                    |tx| {
+                        let revoked = LiveStep::RevokedUnderSaturation(CallId(3));
+                        let index = step_position(tx, revoked);
+                        live_iso_mut(tx).schedule.remove(index);
+                    },
+                    "live C-03 schedule records no RevokedUnderSaturation call",
+                ),
+                defect(
+                    |tx| {
+                        let released = LiveStep::GateReleased { held_applies: 1 };
+                        let index = step_position(tx, released);
+                        live_iso_mut(tx).schedule.remove(index);
+                        let call = step_position(tx, LiveStep::Call(CallId(3)));
+                        live_iso_mut(tx).schedule.insert(call, released);
+                    },
+                    "C-03 revoked CallId(3) did not overlap a saturated wait: the next gate release applied None held calls",
+                ),
+                defect(
+                    |tx| {
+                        replace_step(
+                            tx,
+                            LiveStep::GateReleased { held_applies: 1 },
+                            LiveStep::GateReleased { held_applies: 0 },
+                        );
+                    },
+                    "C-03 revoked CallId(3) did not overlap a saturated wait: the next gate release applied Some(0) held calls",
+                ),
+                defect(
+                    |tx| {
+                        let index = step_position(tx, LiveStep::Call(CallId(3)));
+                        let schedule = &mut live_iso_mut(tx).schedule;
+                        let call = schedule.remove(index);
+                        schedule.insert(index + 2, call);
+                    },
+                    "C-03 revoked CallId(3) is not recorded directly after its call",
+                ),
+                defect(
+                    |tx| tx.attempts[2].outcome = CallerOutcome::Uncertain,
+                    "C-03 revoked CallId(3) during saturated wait must settle Denied, got Some(Uncertain)",
+                ),
+                defect(
+                    |tx| {
+                        replace_step(
+                            tx,
+                            LiveStep::RevokedUnderSaturation(CallId(3)),
+                            LiveStep::RevokedUnderSaturation(CallId(9)),
+                        );
+                    },
+                    "C-03 revoked CallId(9) is not recorded directly after its call",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn live_judge_rejects_a_signed_denial_that_crossed_a_cut() {
+        let plan = c03_plan();
+        for (link, reach) in [
+            (Fault::Partition(caller_host()), "Request"),
+            (Fault::Cut(host_to_caller()), "Reply"),
+        ] {
+            let mut faults = plan.faults().to_vec();
+            faults[1].fault = link;
+            let cut_plan = FaultPlan::new(faults).expect("valid C-03 plan");
+            let mut crossed = live_c03_transcript(&cut_plan);
+            crossed.attempts[3].outcome = CallerOutcome::Denied;
+            // The plan without a partition would also miss a required fault, so judge isolation
+            // directly for both directions.
+            let Substrate::SeparateOsBinaries(iso) = &crossed.substrate else {
+                panic!("expected live substrate");
+            };
+            let violation = check_live_cut_isolation(&crossed, iso)
+                .expect_err("a denial signed by the host cannot cross a cut");
+            assert_eq!(violation.law, CampaignLaw::FaultsExercised);
+            assert_eq!(
+                violation.detail,
+                format!("CallId(4) to Host crossed an active router cut ({reach}): Denied")
+            );
+        }
+    }
+
+    const CLEAN_SHUTDOWN: LiveStep = LiveStep::HostShutdown(HostShutdown {
+        unread_count: 1,
+        retirement: HostRetirement::Clean,
+    });
+
+    #[test]
+    fn live_judge_rejects_a_c04_shutdown_without_pending_calls() {
+        let plan = FaultPlan::new(vec![
+            placed(0, Fault::Restart(Peer::Host)),
+            placed(1, Fault::Partition(caller_host())),
+            placed(2, Fault::Cut(host_to_caller())),
+            placed(3, Fault::SimultaneousRestart(caller_host())),
+            placed(4, Fault::DuplicateNext),
+            placed(HEAL_ALL_STEP.0, Fault::HealAll),
+        ])
+        .expect("valid C-04 plan");
+        let faults = for_live(&plan).faults;
+        let mut baseline = live_baseline(
+            CampaignCase::ShutdownDuringPendingRemoteAndDurable,
+            &plan,
+            &[
+                started(Peer::Host, 2, 43_003),
+                started(Peer::Caller, 2, 43_004),
+                started(Peer::Host, 3, 43_005),
+            ],
+            vec![
+                LiveStep::Call(CallId(1)),
+                LiveStep::Call(CallId(2)),
+                CLEAN_SHUTDOWN,
+                LiveStep::Fault(faults[0]),
+                LiveStep::Fault(faults[1]),
+                LiveStep::Call(CallId(3)),
+                LiveStep::Fault(faults[2]),
+                LiveStep::Fault(faults[3]),
+                LiveStep::Fault(faults[4]),
+                LiveStep::WarmRoute(RouteWarmth::Warm),
+                LiveStep::Call(CallId(4)),
+            ],
+            vec![
+                increment(1, CallerOutcome::Uncertain),
+                increment(2, CallerOutcome::Uncertain),
+                increment(3, UNREACHABLE),
+                increment(4, CallerOutcome::Completed(1)),
+            ],
+        );
+        baseline.timeline = vec![host_applied(1, 1, 1), host_applied(4, 3, 1)];
+        baseline.refusals = vec![saturated(2)];
+        assert_case_evidence_rejected(
+            &plan,
+            &baseline,
+            &[
+                defect(
+                    |tx| {
+                        let index = step_position(tx, CLEAN_SHUTDOWN);
+                        live_iso_mut(tx).schedule.remove(index);
+                    },
+                    "C-04 live schedule records no graceful host shutdown",
+                ),
+                defect(
+                    |tx| {
+                        replace_step(
+                            tx,
+                            CLEAN_SHUTDOWN,
+                            LiveStep::HostShutdown(HostShutdown {
+                                unread_count: 0,
+                                retirement: HostRetirement::Clean,
+                            }),
+                        );
+                    },
+                    "C-04 host shutdown retired with zero unread calls",
+                ),
+                defect(
+                    |tx| {
+                        replace_step(
+                            tx,
+                            CLEAN_SHUTDOWN,
+                            LiveStep::HostShutdown(HostShutdown {
+                                unread_count: 1,
+                                retirement: HostRetirement::Unproven,
+                            }),
+                        );
+                    },
+                    "C-04 host shutdown did not prove a clean retirement",
+                ),
+            ],
+        );
+    }
+
+    fn schema_probe(call: u32, requested: u64, advertised: u64) -> LiveStep {
+        let version = |raw| NonZeroU64::new(raw).expect("nonzero schema version");
+        LiveStep::SchemaProbe(SchemaProbe {
+            call: CallId(call),
+            requested: version(requested),
+            advertised: version(advertised),
+        })
+    }
+
+    #[test]
+    fn live_judge_rejects_a_c08_run_that_never_rolled_its_schema() {
+        let plan = FaultPlan::new(vec![
+            placed(0, Fault::Partition(caller_host())),
+            placed(1, Fault::Cut(host_to_caller())),
+            placed(2, Fault::Restart(Peer::Host)),
+            placed(3, delay_one_second()),
+            placed(HEAL_ALL_STEP.0, Fault::HealAll),
+        ])
+        .expect("valid C-08 plan");
+        let faults = for_live(&plan).faults;
+        let mut baseline = live_baseline(
+            CampaignCase::RollingVersionSkew,
+            &plan,
+            &[started(Peer::Host, 2, 43_003)],
+            vec![
+                LiveStep::Call(CallId(1)),
+                schema_probe(1, 2, 1),
+                LiveStep::Call(CallId(2)),
+                schema_probe(2, 1, 1),
+                LiveStep::Fault(faults[0]),
+                LiveStep::Call(CallId(3)),
+                LiveStep::Fault(faults[1]),
+                LiveStep::Fault(faults[2]),
+                LiveStep::Fault(faults[3]),
+                LiveStep::WarmRoute(RouteWarmth::Warm),
+                LiveStep::Call(CallId(4)),
+                schema_probe(4, 1, 2),
+                LiveStep::Call(CallId(5)),
+                schema_probe(5, 2, 2),
+                LiveStep::Call(CallId(6)),
+            ],
+            vec![
+                increment(1, INCOMPATIBLE),
+                increment(2, CallerOutcome::Completed(1)),
+                increment(3, UNREACHABLE),
+                increment(4, INCOMPATIBLE),
+                increment(5, CallerOutcome::Completed(1)),
+                increment(6, CallerOutcome::Completed(2)),
+            ],
+        );
+        baseline.timeline = vec![
+            host_applied(2, 1, 1),
+            host_applied(5, 2, 1),
+            host_applied(6, 2, 2),
+        ];
+        assert_case_evidence_rejected(
+            &plan,
+            &baseline,
+            &[
+                defect(
+                    |tx| {
+                        let index = step_position(tx, schema_probe(5, 2, 2));
+                        live_iso_mut(tx).schedule.swap(index, index + 1);
+                    },
+                    "C-08 SchemaProbe { call: CallId(5), requested: 2, advertised: 2 } does not directly follow its call",
+                ),
+                defect(
+                    |tx| {
+                        replace_step(tx, schema_probe(1, 2, 1), schema_probe(1, 1, 2));
+                    },
+                    "C-08 SchemaProbe { call: CallId(2), requested: 1, advertised: 1 } advertises an older schema than before",
+                ),
+                defect(
+                    |tx| tx.attempts[0].outcome = UNREACHABLE,
+                    "C-08 skewed SchemaProbe { call: CallId(1), requested: 2, advertised: 1 } must refuse Incompatible, got Some(RefusedPreSend(Unreachable))",
+                ),
+                defect(
+                    |tx| {
+                        tx.attempts[1].outcome = CallerOutcome::Uncertain;
+                    },
+                    "C-08 matched SchemaProbe { call: CallId(2), requested: 1, advertised: 1 } must complete, got Some(Uncertain)",
+                ),
+                defect(
+                    |tx| {
+                        let index = step_position(tx, schema_probe(4, 1, 2));
+                        live_iso_mut(tx).schedule.remove(index);
+                    },
+                    "C-08 live schedule must exercise both skew directions, got {Greater}",
+                ),
+                defect(
+                    |tx| {
+                        let index = step_position(tx, schema_probe(5, 2, 2));
+                        live_iso_mut(tx).schedule.remove(index);
+                    },
+                    "C-08 live schedule completed no matched probe at a newer schema after HealAll: [(3, 1)]",
+                ),
+                defect(
+                    |tx| {
+                        let index = step_position(tx, schema_probe(2, 1, 1));
+                        live_iso_mut(tx).schedule.remove(index);
+                    },
+                    "C-08 live schedule completed no matched probe at a newer schema after HealAll: [(12, 2)]",
+                ),
+            ],
         );
     }
 
@@ -3614,14 +4618,8 @@ mod tests {
         .expect("valid plan");
         let mut inactive_tx = valid_c10_live_transcript(&minimal_c10_plan());
         inactive_tx.sim_only_skipped.clear();
-        inactive_tx.exercised_plan = live_c10_evidence(
-            inactive_plan.faults(),
-            PeerGeneration {
-                peer: Peer::Host,
-                generation: 2,
-                pid: 43_003,
-            },
-        );
+        inactive_tx.exercised_plan =
+            live_evidence(inactive_plan.faults(), &[started(Peer::Host, 2, 43_003)]);
         assert_eq!(
             judge(&inactive_plan, EXPECTED_LIVE, &inactive_tx)
                 .expect_err("must reject inactive peer in fault plan")
@@ -3664,9 +4662,16 @@ mod tests {
         let open = judge(&p01, EXPECTED_LIVE, &live_c01)
             .expect_err("must reject Open router policy for 4-peer Partition");
         assert_eq!(open.law, CampaignLaw::FaultsExercised);
-        assert_ne!(
-            open, baseline,
-            "the router policy check must reject Open first"
+        let mut expected_model =
+            LinkStateModel::connected(active_peers(CampaignCase::CommitThenCrashDuringRelocation));
+        expected_model.apply(live_c01.exercised_plan[0].planned.fault);
+        let expected_edges = expected_acl_edges(&expected_model);
+        assert_eq!(
+            open.detail,
+            format!(
+                "router policy after {:?} enforces {{}}, but the replayed plan cuts {expected_edges:?}",
+                live_c01.exercised_plan[0].planned
+            )
         );
     }
 

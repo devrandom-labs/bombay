@@ -8,6 +8,7 @@ mod live_peer;
 mod live_runner;
 mod sim_runner;
 
+use core::num::NonZeroU64;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -117,13 +118,45 @@ struct LiveIdentity {
     zids: Vec<String>,
 }
 
-/// One orchestrator step in execution order: a planned fault, a caller call, or a caller
-/// warm-up read of the host counter route.
+/// Whether every actor of a gracefully stopped host retired completely and without a failure.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum HostRetirement {
+    Clean,
+    Unproven,
+}
+
+/// What one graceful host shutdown settled.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct HostShutdown {
+    unread_count: usize,
+    retirement: HostRetirement,
+}
+
+/// One caller call paired with the schema version it requested and the host advertised.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct SchemaProbe {
+    call: CallId,
+    requested: NonZeroU64,
+    advertised: NonZeroU64,
+}
+
+/// One orchestrator step in execution order: a planned fault, a caller call, a caller
+/// warm-up read, or live case evidence judged directly from the replayable transcript.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum LiveStep {
     Fault(PlacedFault),
     Call(CallId),
     WarmRoute(RouteWarmth),
+    /// C-03: call issued while the caller grant was revoked and the mailbox was saturated.
+    RevokedUnderSaturation(CallId),
+    /// The saturated host counter was released, and this many held calls applied only then.
+    GateReleased {
+        held_applies: u64,
+    },
+    /// C-04: graceful shutdown of a saturated host before a host-crashing restart.
+    HostShutdown(HostShutdown),
+    /// C-08: schema versions of the call directly before it, issued with both links open.
+    SchemaProbe(SchemaProbe),
 }
 
 /// Result of one caller warm-up read: the route answered, or the last read settled cold.
@@ -275,6 +308,21 @@ fn run_live_campaign_case(case: CampaignCase) {
 #[ignore = "spawned by CampaignLiveRunner as an isolated OS peer or router process"]
 async fn campaign_live_peer() {
     live_peer::run_from_env().await;
+}
+
+#[test]
+fn live_revocation_during_saturated_wait() {
+    run_live_campaign_case(CampaignCase::RevocationDuringSaturatedWait);
+}
+
+#[test]
+fn live_shutdown_during_pending_remote_and_durable() {
+    run_live_campaign_case(CampaignCase::ShutdownDuringPendingRemoteAndDurable);
+}
+
+#[test]
+fn live_rolling_version_skew() {
+    run_live_campaign_case(CampaignCase::RollingVersionSkew);
 }
 
 #[test]

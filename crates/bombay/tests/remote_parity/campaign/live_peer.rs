@@ -7,27 +7,36 @@ use core::future::Future;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU8, Ordering};
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env::{self, VarError};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use behavior_actors::StopOnShutdown;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 use zenoh_config::Config;
 
+use crate::actors::ActorExt as _;
+use crate::behavior::{
+    Actions, BehaviorActed, EstablishedDelivery, EstablishedRecipient, MessageProtocol, User,
+};
 #[cfg(test)]
 use crate::ports::identity::InvalidEvidence;
 use crate::ports::identity::{
-    AdvertisedProtocol, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, DeploymentId,
-    DiscoveryEpoch, EvidenceClaims, ForwardingRefusal, IdentityAssurance, NodeAdvertisement,
-    NodeAid, PrincipalAid, ProtectionInput, ProtocolName, RequestBinding, RouteCacheConfig,
-    RuntimeSessionId, TenantId, VerificationContext, VerificationFailure, VerificationInput,
+    AdvertisedProtocol, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
+    DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingRefusal, IdentityAssurance,
+    NodeAdvertisement, NodeAid, OperationPermission, PrincipalAid, ProtectionInput, ProtocolName,
+    RequestBinding, RouteCacheConfig, RuntimeSessionId, TenantId, VerificationContext,
+    VerificationFailure, VerificationInput,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
-use crate::remote::{ConfiguredIdentity, RemoteActor, RemoteRef};
+use crate::remote::{
+    CallOutput, ConfiguredIdentity, DispatchError, InboundCall, OperationMutability, RemoteActor,
+    RemoteRef,
+};
 use crate::remote_adapter::envelope::decode_request;
 use crate::remote_adapter::mesh::node_key;
 use crate::remote_adapter::{
@@ -35,7 +44,11 @@ use crate::remote_adapter::{
     OwnershipEpoch, PlacedSessionEnd, QueryLimits, ResponderGrantRefusal, TransportSession,
     actor_key, json as wire_json,
 };
-use crate::{App, RunningApp};
+use crate::terminal::RetiredActor;
+use crate::{
+    ActorFailureAssessment, ActorRef, App, ExternalActor, LocalCallError, LocalClient, MailAddr,
+    MailboxCapacity, RegisteredActor, RetirementAssessment, RunningApp, TrySendError,
+};
 
 use super::super::peer::{
     CALLER_AID, HOST_AID, HostPolicy, ParityCallerIdentity, ParityHostIdentity, ProofMode,
@@ -47,6 +60,7 @@ use super::law::{
     AttemptOrigin, CallId, CallerOutcome, CampaignMethod, HostRefusal, PreSendRefusal,
     classify_remote_call,
 };
+use super::{HostRetirement, HostShutdown};
 
 pub(super) const ENV_ROLE: &str = "BOMBAY_CAMPAIGN_ROLE";
 pub(super) const ENV_ADDR: &str = "BOMBAY_CAMPAIGN_ADDR";
@@ -61,15 +75,26 @@ const FORGED_CALL_TIMEOUT: Duration = Duration::from_millis(600);
 const RECOVERY_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bounded by the orchestrator's 30 s per-line wait so a stuck child reports its own cause.
 const CHILD_PHASE_BOUND: Duration = Duration::from_secs(25);
+/// One discovery push reaches a subscribed caller well within this window. The bounded pushes of
+/// a schema roll together stay far below the 30 s discovery TTL, whose expiry would otherwise
+/// hide a push that never arrives.
+const PUSH_CONVERGENCE_BOUND: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(25);
 const ROUTER_BIND_ATTEMPTS: u8 = 40;
+
+/// Host launch parameters carried across restarts so generation and schema version persist.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct HostLaunch {
+    pub(super) generation: u8,
+    pub(super) initial_schema_version: NonZeroU64,
+}
 
 /// Live campaign roles; `Standby` and `Authority` land with the placement steps (`4a`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum CampaignRole {
     Router(RouterPolicy),
     Caller,
-    Host,
+    Host(HostLaunch),
 }
 
 /// Emitted by every peer child right after `App::start()`; `runtime_id` is the mesh
@@ -125,6 +150,13 @@ pub(super) enum CallBudget {
     Recovery,
 }
 
+/// Whether a saturated mailbox leaves the counter running or retires it after the first apply.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum SaturateMode {
+    StayRunning,
+    StopAfterFirst,
+}
+
 /// One caller call against the host's counter (or, for `AbsentActor`, an unexposed protocol).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct LiveCall {
@@ -132,6 +164,7 @@ pub(super) struct LiveCall {
     pub(super) method: CampaignMethod,
     pub(super) origin: AttemptOrigin,
     pub(super) budget: CallBudget,
+    pub(super) schema_version: NonZeroU64,
 }
 
 /// Every control line a campaign child writes to stdout.
@@ -145,9 +178,14 @@ pub(super) enum CampaignLine {
     Applied(HostApply),
     Refused(HostObservedRefusal),
     Settled(CallerSettlement),
+    BatchSettled(Vec<CallerSettlement>),
     RouteWarm,
     /// The caller's last warm-up read settled with this outcome instead of completing.
     RouteCold(CallerOutcome),
+    GateReleased {
+        held_applies: u64,
+    },
+    ShutdownComplete(HostShutdown),
     Synced,
 }
 
@@ -156,57 +194,400 @@ pub(super) enum LiveRouterCommand {
     AwaitPeers(RouterAwait),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum LiveCallerCommand {
     Call(LiveCall),
-    WarmRoute,
+    CallBatch(Vec<LiveCall>),
+    WarmRoute { schema_version: NonZeroU64 },
 }
 
 /// Restart is never a peer command: the orchestrator SIGKILLs and respawns the child.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum LiveHostCommand {
+    Revoke,
+    RestoreGrant,
+    SaturateMailbox(SaturateMode),
+    ReleaseGate,
+    Shutdown,
+    SetSchemaVersion(NonZeroU64),
     Report,
 }
 
 // ---------------------------------------------------------------------------
-// Host counter and refusal-recording identity
+// Host counter (pure Behavior + bounded mailbox) and refusal-recording identity
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum CallerGrant {
+    Authorized = 0,
+    Revoked = 1,
+}
+
+impl CallerGrant {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Authorized,
+            1 => Self::Revoked,
+            other => panic!("invalid CallerGrant tag {other}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum GateMode {
+    Open = 0,
+    HoldStayRunning = 1,
+    HoldStopAfterFirst = 2,
+}
+
+impl GateMode {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Open,
+            1 => Self::HoldStayRunning,
+            2 => Self::HoldStopAfterFirst,
+            other => panic!("invalid GateMode tag {other}"),
+        }
+    }
+}
+
+/// Gate token blocking the counter actor while the gate channel is prefilled.
+#[derive(Clone, Copy, Debug)]
+struct CampaignGateToken;
+
+#[derive(Clone, Copy, Debug)]
+struct CounterReply {
+    local_id: u64,
+    value: u64,
+    applied_count: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AppliedOutcome {
+    apply: HostApply,
+    applied_count: u64,
+}
+
+type AppliedOutcomeProtocol = MessageProtocol<MailAddr, AppliedOutcome>;
+type CampaignGateProtocol = MessageProtocol<MailAddr, CampaignGateToken>;
+type ReplyOutcomeProtocol = MessageProtocol<MailAddr, CounterReply>;
+
+enum CounterMessage {
+    Increment {
+        call: CallId,
+        local_id: u64,
+        by: u64,
+        hold: GateMode,
+        unread: Option<oneshot::Sender<LocalCallError>>,
+    },
+    Value {
+        local_id: u64,
+        unread: Option<oneshot::Sender<LocalCallError>>,
+    },
+}
+
+struct GatedCampaignCounter {
+    value: u64,
+    applied_count: u64,
+    applied: EstablishedRecipient<AppliedOutcomeProtocol>,
+    gate: EstablishedRecipient<CampaignGateProtocol>,
+    replies: EstablishedRecipient<ReplyOutcomeProtocol>,
+}
+
+#[bombay::actor(sends = {
+    applied: Vec<EstablishedDelivery<AppliedOutcomeProtocol>>,
+    gate: Vec<EstablishedDelivery<CampaignGateProtocol>>,
+    replies: Vec<EstablishedDelivery<ReplyOutcomeProtocol>>,
+})]
+impl GatedCampaignCounter {
+    fn receive(&mut self, message: CounterMessage) -> BehaviorActed<Self> {
+        match message {
+            CounterMessage::Increment {
+                call,
+                local_id,
+                by,
+                hold,
+                unread,
+            } => {
+                drop(unread);
+                self.value = self
+                    .value
+                    .checked_add(by)
+                    .expect("campaign counter stays below u64::MAX");
+                self.applied_count = self
+                    .applied_count
+                    .checked_add(1)
+                    .expect("campaign apply count stays below u64::MAX");
+                let base = match hold {
+                    GateMode::Open | GateMode::HoldStayRunning => Actions::cont(),
+                    GateMode::HoldStopAfterFirst => Actions::stop(),
+                };
+                let actions = base.send_applied(EstablishedDelivery::new(
+                    self.applied.clone(),
+                    AppliedOutcome {
+                        apply: HostApply {
+                            call,
+                            value: self.value,
+                        },
+                        applied_count: self.applied_count,
+                    },
+                ));
+                let actions = if hold == GateMode::Open {
+                    actions
+                } else {
+                    actions.send_gate(EstablishedDelivery::new(
+                        self.gate.clone(),
+                        CampaignGateToken,
+                    ))
+                };
+                Ok(actions.send_replies(EstablishedDelivery::new(
+                    self.replies.clone(),
+                    CounterReply {
+                        local_id,
+                        value: self.value,
+                        applied_count: self.applied_count,
+                    },
+                )))
+            }
+            CounterMessage::Value { local_id, unread } => {
+                drop(unread);
+                Ok(Actions::cont().send_replies(EstablishedDelivery::new(
+                    self.replies.clone(),
+                    CounterReply {
+                        local_id,
+                        value: self.value,
+                        applied_count: self.applied_count,
+                    },
+                )))
+            }
+        }
+    }
+}
+
+struct HostedCampaignCounter(GatedCampaignCounter);
+
+impl RegisteredActor for HostedCampaignCounter {
+    type Behavior = StopOnShutdown<GatedCampaignCounter>;
+    type Client = LocalClient<Self>;
+
+    fn into_behavior(self) -> Self::Behavior {
+        self.0.stop_on_shutdown()
+    }
+
+    fn settle_unread(unread: &mut Vec<User<MailAddr, CounterMessage>>) {
+        for envelope in unread {
+            let (CounterMessage::Increment { unread, .. } | CounterMessage::Value { unread, .. }) =
+                &mut envelope.message;
+            if let Some(tx) = unread.take() {
+                let _sent = tx.send(LocalCallError::Unread);
+            }
+        }
+    }
+}
+
+/// Process-local host dispatch state initialized once in [`run_host`].
+struct HostDispatchContext {
+    observed: Arc<Mutex<Vec<CampaignLine>>>,
+    gate_mode: Arc<AtomicU8>,
+    ingress: Mutex<ExternalActor<CampaignGateProtocol>>,
+    next_local_id: core::sync::atomic::AtomicU64,
+    replies: Mutex<BTreeMap<u64, oneshot::Sender<CounterReply>>>,
+    applied_rx: watch::Receiver<u64>,
+}
+
+impl HostDispatchContext {
+    fn allocate_local_call_id(&self) -> u64 {
+        self.next_local_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register_reply(&self, local_id: u64) -> oneshot::Receiver<CounterReply> {
+        let (tx, rx) = oneshot::channel();
+        let mut map = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
+        map.insert(local_id, tx);
+        rx
+    }
+
+    fn remove_reply(&self, local_id: u64) {
+        let mut map = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
+        map.remove(&local_id);
+    }
+
+    fn deliver_reply(&self, reply: CounterReply) {
+        let sender = {
+            let mut map = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
+            map.remove(&reply.local_id)
+        };
+        if let Some(tx) = sender {
+            let _sent = tx.send(reply);
+        }
+    }
+
+    /// Await the counter's reply, or the refusal a retiring counter settles for an unread message.
+    async fn await_reply(
+        &self,
+        local_id: u64,
+        mut reply: oneshot::Receiver<CounterReply>,
+        unread: oneshot::Receiver<LocalCallError>,
+    ) -> Result<CounterReply, DispatchError> {
+        let answered = tokio::select! {
+            answered = &mut reply => answered,
+            unsettled = unread => match unsettled {
+                Ok(refusal) => {
+                    self.remove_reply(local_id);
+                    return Err(DispatchError::Local(refusal));
+                }
+                Err(_read_by_actor) => reply.await,
+            },
+        };
+        answered.map_err(|_dropped| DispatchError::Local(LocalCallError::Unanswered))
+    }
+
+    fn record_refusal(&self, call: CallId, kind: HostRefusal) {
+        let mut guard = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push(CampaignLine::Refused(HostObservedRefusal { call, kind }));
+    }
+
+    fn current_gate_mode(&self) -> GateMode {
+        GateMode::from_u8(self.gate_mode.load(Ordering::Acquire))
+    }
+
+    async fn wait_applied(&self, count: u64) {
+        let mut rx = self.applied_rx.clone();
+        while *rx.borrow() < count {
+            rx.changed().await.expect("applied outcome watch live");
+        }
+    }
+}
+
+static HOST_CONTEXT: OnceLock<Arc<HostDispatchContext>> = OnceLock::new();
+
+fn host_context() -> &'static Arc<HostDispatchContext> {
+    HOST_CONTEXT
+        .get()
+        .expect("campaign host dispatch context initialized before App::start")
+}
+
+async fn dispatch_hosted_increment(
+    actor: &ActorRef<HostedCampaignCounter>,
+    call: InboundCall,
+) -> Result<CallOutput, DispatchError> {
+    let (call_id, by): (CallId, u64) = call.arguments().map_err(DispatchError::Arguments)?;
+    let ctx = host_context();
+    let local_id = ctx.allocate_local_call_id();
+    let reply_rx = ctx.register_reply(local_id);
+    let (unread_tx, unread_rx) = oneshot::channel();
+    let hold = ctx.current_gate_mode();
+    let recipient = ActorRef::local(actor)
+        .recipient()
+        .expect("hosted campaign counter is a single actor");
+    let message = CounterMessage::Increment {
+        call: call_id,
+        local_id,
+        by,
+        hold,
+        unread: Some(unread_tx),
+    };
+    let send_result = {
+        let ingress = ctx.ingress.lock().unwrap_or_else(PoisonError::into_inner);
+        ingress.try_send(&recipient, message)
+    };
+    match send_result {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            ctx.remove_reply(local_id);
+            ctx.record_refusal(call_id, HostRefusal::Saturated);
+            return Err(DispatchError::Local(LocalCallError::Closed));
+        }
+        Err(TrySendError::Closed(_)) => {
+            ctx.remove_reply(local_id);
+            return Err(DispatchError::Local(LocalCallError::Closed));
+        }
+    }
+    let reply = ctx.await_reply(local_id, reply_rx, unread_rx).await?;
+    CallOutput::encode(&reply.value).map_err(DispatchError::Output)
+}
+
+impl RemoteActor for HostedCampaignCounter {
+    const PROTOCOL: &'static str = <CampaignCounter as RemoteActor>::PROTOCOL;
+    const SCHEMA_VERSION: NonZeroU64 = <CampaignCounter as RemoteActor>::SCHEMA_VERSION;
+    type RemoteClient<Id: MeshIdentity> = <CampaignCounter as RemoteActor>::RemoteClient<Id>;
+
+    fn operation_permission(method: &str) -> Option<OperationPermission> {
+        <CampaignCounter as RemoteActor>::operation_permission(method)
+    }
+
+    fn operation_mutability(method: &str) -> Option<OperationMutability> {
+        <CampaignCounter as RemoteActor>::operation_mutability(method)
+    }
+
+    async fn dispatch(
+        actor: &ActorRef<Self>,
+        call: InboundCall,
+    ) -> Result<CallOutput, DispatchError> {
+        match call.method() {
+            "increment" => dispatch_hosted_increment(actor, call).await,
+            "value" => {
+                let ctx = host_context();
+                let local_id = ctx.allocate_local_call_id();
+                let reply_rx = ctx.register_reply(local_id);
+                let (unread_tx, unread_rx) = oneshot::channel();
+                let sent = ActorRef::local(actor)
+                    .send(CounterMessage::Value {
+                        local_id,
+                        unread: Some(unread_tx),
+                    })
+                    .await;
+                if let Err(error) = sent {
+                    ctx.remove_reply(local_id);
+                    return Err(error.into());
+                }
+                let reply = ctx.await_reply(local_id, reply_rx, unread_rx).await?;
+                CallOutput::encode(&reply.value).map_err(DispatchError::Output)
+            }
+            other => Err(DispatchError::UnknownMethod(other.into())),
+        }
+    }
+}
+
+/// Caller-side remote protocol definition mirroring [`HostedCampaignCounter`].
 #[derive(Clone, Debug, Default)]
 struct CampaignCounter {
     value: u64,
-    applied: Vec<HostApply>,
 }
 
 #[bombay::actor(remote)]
 impl CampaignCounter {
     fn increment(&mut self, call: CallId, by: u64) -> u64 {
+        let _ = call;
         self.value = self
             .value
             .checked_add(by)
             .expect("campaign counter stays below u64::MAX");
-        self.applied.push(HostApply {
-            call,
-            value: self.value,
-        });
         self.value
     }
 
     const fn value(&self) -> u64 {
         self.value
     }
-
-    fn take_applied(&mut self) -> Vec<HostApply> {
-        core::mem::take(&mut self.applied)
-    }
 }
 
-/// Test-only host identity capturing `HostRefusal::Unverified` from `MeshIdentity::verify`
-/// (`src/remote/mesh.rs` `verify_inbound_proofs`) with zero edits to `src/remote/exposure.rs`.
-/// Every `MeshIdentity` method, defaults included, forwards to `inner` explicitly.
+/// Test-only host identity capturing `HostRefusal::Unverified` (on `Invalid`) and
+/// `HostRefusal::VerificationInconclusive` (on `Stale`/`Unavailable`) from
+/// `MeshIdentity::verify` with zero edits to `src/remote/exposure.rs`.
+///
+/// Three methods add campaign state to `inner`'s answer: `authorize_inbound` enforces the dynamic
+/// `CallerGrant`, `advertisable_protocols` advertises the dynamic `schema_version`, and
+/// `discovery_epoch` fences a volatile `inner` with this process generation, so a restarted host
+/// supersedes its cached advertisement. Hosting admission stays `inner`'s own, and every other
+/// method, defaults included, forwards explicitly.
 struct RecordingHostIdentity<Inner: MeshIdentity> {
     inner: Inner,
     observed: Arc<Mutex<Vec<CampaignLine>>>,
+    generation: NonZeroU64,
+    caller_grant: Arc<AtomicU8>,
+    schema_version: Arc<core::sync::atomic::AtomicU64>,
 }
 
 /// Only a definitive `Invalid` verdict proves a forged request; `Stale` and `Unavailable`
@@ -301,6 +682,9 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
         claims: &EvidenceClaims,
         request: &RequestBinding,
     ) -> Result<(), AuthorizationDenial> {
+        if CallerGrant::from_u8(self.caller_grant.load(Ordering::Acquire)) == CallerGrant::Revoked {
+            return Err(AuthorizationDenial::Forbidden);
+        }
         self.inner.authorize_inbound(claims, request)
     }
 
@@ -313,7 +697,10 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
     }
 
     fn discovery_epoch(&self) -> DiscoveryEpoch {
-        self.inner.discovery_epoch()
+        match self.inner.discovery_epoch() {
+            DiscoveryEpoch::Volatile => DiscoveryEpoch::Fenced(self.generation),
+            fenced @ DiscoveryEpoch::Fenced(_) => fenced,
+        }
     }
 
     fn discovery_ttl_millis(&self) -> NonZeroU64 {
@@ -363,6 +750,14 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
         self.inner.authorize_topic(request)
     }
 
+    fn authorize_topic_subscribe(
+        &self,
+        subscriber: &CallerSession,
+        topic: &TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        self.inner.authorize_topic_subscribe(subscriber, topic)
+    }
+
     fn authorize_inbound_publication(
         &self,
         claims: &EvidenceClaims,
@@ -408,7 +803,15 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
         phase: DiscoveryPublishPhase,
         declared: Vec<AdvertisedProtocol>,
     ) -> Vec<AdvertisedProtocol> {
-        self.inner.advertisable_protocols(phase, declared)
+        let mut protocols = self.inner.advertisable_protocols(phase, declared);
+        let version = NonZeroU64::new(self.schema_version.load(Ordering::Acquire))
+            .expect("campaign schema version is nonzero");
+        for advertised in &mut protocols {
+            if advertised.protocol.as_str() == <CampaignCounter as RemoteActor>::PROTOCOL {
+                advertised.schema_version = version;
+            }
+        }
+        protocols
     }
 }
 
@@ -513,7 +916,7 @@ pub(super) async fn run_from_env() {
     match role {
         CampaignRole::Router(policy) => run_router(&policy, &addr, &certs).await,
         CampaignRole::Caller => run_caller(&addr, &certs).await,
-        CampaignRole::Host => run_host(&addr, &certs).await,
+        CampaignRole::Host(launch) => run_host(&addr, &certs, launch).await,
     }
 }
 
@@ -650,17 +1053,25 @@ impl CallerRefs {
         let CampaignMethod::Increment(delta) = live.method else {
             panic!("live campaign caller issues only Increment calls, got {live:?}");
         };
+        let counter = self
+            .counter
+            .clone()
+            .with_schema_version(live.schema_version);
         match live.origin {
             AttemptOrigin::Authorized => {
                 let timeout = match live.budget {
                     CallBudget::Campaign => CAMPAIGN_CALL_TIMEOUT,
                     CallBudget::Recovery => RECOVERY_CALL_TIMEOUT,
                 };
-                let counter = self.counter.clone().with_timeout(timeout);
-                classify_remote_call(counter.increment(live.call, delta).await)
+                classify_remote_call(
+                    counter
+                        .with_timeout(timeout)
+                        .increment(live.call, delta)
+                        .await,
+                )
             }
             AttemptOrigin::ForgedIdentity => {
-                let counter = self.counter.clone().with_timeout(FORGED_CALL_TIMEOUT);
+                let counter = counter.with_timeout(FORGED_CALL_TIMEOUT);
                 self.mode.store(ProofMode::Forged as u8, Ordering::Release);
                 let outcome = classify_remote_call(counter.increment(live.call, delta).await);
                 self.mode
@@ -669,6 +1080,47 @@ impl CallerRefs {
             }
             AttemptOrigin::AbsentActor => self.settle_absent(delta).await,
         }
+    }
+
+    async fn settle_batch(&self, calls: Vec<LiveCall>) -> Vec<CallerSettlement> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, live) in calls.into_iter().enumerate() {
+            let counter = self
+                .counter
+                .clone()
+                .with_schema_version(live.schema_version)
+                .with_timeout(match live.budget {
+                    CallBudget::Campaign => CAMPAIGN_CALL_TIMEOUT,
+                    CallBudget::Recovery => RECOVERY_CALL_TIMEOUT,
+                });
+            assert_eq!(
+                live.origin,
+                AttemptOrigin::Authorized,
+                "CallBatch issues only Authorized calls, got {live:?}"
+            );
+            let CampaignMethod::Increment(delta) = live.method else {
+                panic!("CallBatch issues only Increment calls, got {live:?}");
+            };
+            tasks.spawn(async move {
+                let outcome = classify_remote_call(counter.increment(live.call, delta).await);
+                (
+                    index,
+                    CallerSettlement {
+                        call: live.call,
+                        outcome,
+                    },
+                )
+            });
+        }
+        let mut indexed = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            indexed.push(joined.expect("batch caller task joins"));
+        }
+        indexed.sort_by_key(|(index, _)| *index);
+        indexed
+            .into_iter()
+            .map(|(_, settlement)| settlement)
+            .collect()
     }
 
     /// An absent protocol refuses before sending only once a host advertisement is cached;
@@ -686,14 +1138,25 @@ impl CallerRefs {
         }
     }
 
-    /// Read until the host answers; reads never mutate, so they are not campaign attempts.
-    /// A route still unrouted or unanswered when the phase bound runs out settles `Err`.
-    async fn warm_route(&self) -> Result<(), CallerOutcome> {
-        let counter = self.counter.clone().with_timeout(CAMPAIGN_CALL_TIMEOUT);
+    /// Read until the host answers at `schema_version`; reads never mutate, so they are not
+    /// campaign attempts. `Unreachable` and `Uncertain` retry within the phase bound,
+    /// `Incompatible` only while an in-flight `republish_discovery` push can still arrive.
+    async fn warm_route(&self, schema_version: NonZeroU64) -> Result<(), CallerOutcome> {
+        let counter = self
+            .counter
+            .clone()
+            .with_schema_version(schema_version)
+            .with_timeout(CAMPAIGN_CALL_TIMEOUT);
         let deadline = phase_deadline();
+        let push_window = Instant::now();
         loop {
             match classify_remote_call(counter.value().await) {
                 CallerOutcome::Completed(_) => return Ok(()),
+                CallerOutcome::RefusedPreSend(PreSendRefusal::Incompatible)
+                    if push_window.elapsed() < PUSH_CONVERGENCE_BOUND =>
+                {
+                    sleep(POLL).await;
+                }
                 CallerOutcome::RefusedPreSend(PreSendRefusal::Unreachable)
                 | CallerOutcome::Uncertain
                     if another_call_fits(deadline, CAMPAIGN_CALL_TIMEOUT) =>
@@ -727,9 +1190,13 @@ async fn run_caller(addr: &str, certs: &Path) {
                     outcome,
                 }));
             }
-            LiveCallerCommand::WarmRoute => {
+            LiveCallerCommand::CallBatch(calls) => {
+                let settlements = refs.settle_batch(calls).await;
+                emit(&CampaignLine::BatchSettled(settlements));
+            }
+            LiveCallerCommand::WarmRoute { schema_version } => {
                 let line = refs
-                    .warm_route()
+                    .warm_route(schema_version)
                     .await
                     .map_or_else(CampaignLine::RouteCold, |()| CampaignLine::RouteWarm);
                 emit(&line);
@@ -742,38 +1209,290 @@ async fn run_caller(addr: &str, certs: &Path) {
 // Host
 // ---------------------------------------------------------------------------
 
-async fn run_host(addr: &str, certs: &Path) {
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let identity = RecordingHostIdentity::<ParityHostIdentity> {
-        inner: host_identity(addr, certs, HostPolicy::AllowAll),
-        observed: Arc::clone(&observed),
+fn drain_observed(observed: &Arc<Mutex<Vec<CampaignLine>>>) {
+    let lines = {
+        let mut guard = observed.lock().unwrap_or_else(PoisonError::into_inner);
+        core::mem::take(&mut *guard)
     };
-    let app = App::new()
-        .test_identity(identity)
-        .actor(CampaignCounter::default().expose())
+    for line in &lines {
+        emit(line);
+    }
+}
+
+type CampaignHostApp = RunningApp<
+    (crate::remote::Exposed<HostedCampaignCounter>, ()),
+    (),
+    ConfiguredIdentity<RecordingHostIdentity<ParityHostIdentity>>,
+>;
+
+struct HostState {
+    observed: Arc<Mutex<Vec<CampaignLine>>>,
+    caller_grant: Arc<AtomicU8>,
+    gate_mode: Arc<AtomicU8>,
+    schema_version: Arc<core::sync::atomic::AtomicU64>,
+    gate_ext: ExternalActor<CampaignGateProtocol>,
+    gate_recipient: EstablishedRecipient<CampaignGateProtocol>,
+    ctx: Arc<HostDispatchContext>,
+    applied_router: tokio::task::JoinHandle<()>,
+    replies_router: tokio::task::JoinHandle<()>,
+    applied_before_hold: u64,
+}
+
+async fn release_host_gate(state: &mut HostState, app: &CampaignHostApp) {
+    // The first held increment applies before it blocks on the gate; every later apply is one the
+    // gate held back.
+    let first_held = state
+        .applied_before_hold
+        .checked_add(1)
+        .expect("the apply count stays below u64::MAX");
+    state.ctx.wait_applied(first_held).await;
+    let applied_while_held = *state.ctx.applied_rx.borrow();
+    state
+        .gate_mode
+        .store(GateMode::Open as u8, Ordering::Release);
+    let counter = app.actor::<HostedCampaignCounter, _>();
+    let local_id = state.ctx.allocate_local_call_id();
+    let rx = state.ctx.register_reply(local_id);
+    let value_fut = async {
+        ActorRef::local(&counter)
+            .send(CounterMessage::Value {
+                local_id,
+                unread: None,
+            })
+            .await
+            .expect("send local value barrier");
+        rx.await.expect("receive local value barrier")
+    };
+    tokio::pin!(value_fut);
+    let barrier_reply = loop {
+        tokio::select! {
+            done = &mut value_fut => break done,
+            token = state.gate_ext.receive() => {
+                if token.is_none() {
+                    break value_fut.await;
+                }
+            }
+        }
+    };
+    state.ctx.wait_applied(barrier_reply.applied_count).await;
+    emit(&CampaignLine::GateReleased {
+        held_applies: barrier_reply
+            .applied_count
+            .checked_sub(applied_while_held)
+            .expect("the apply count never goes back"),
+    });
+}
+
+async fn shutdown_host_app(mut state: HostState, app: CampaignHostApp) {
+    let mut shutdown_task = tokio::spawn(app.shutdown_with_report());
+    let report = loop {
+        tokio::select! {
+            finished = &mut shutdown_task => {
+                break finished
+                    .expect("campaign host shutdown joins")
+                    .expect("campaign host shuts down cleanly");
+            }
+            token = state.gate_ext.receive() => {
+                if token.is_none() {
+                    break shutdown_task
+                        .await
+                        .expect("campaign host shutdown joins")
+                        .expect("campaign host shuts down cleanly");
+                }
+            }
+        }
+    };
+    let retired_cleanly = |actor: &RetiredActor| {
+        actor.retirement().retirement() == RetirementAssessment::Established
+            && actor.retirement().failures() == ActorFailureAssessment::NoFailuresFound
+    };
+    let retirement = if report.actors().iter().all(retired_cleanly) {
+        HostRetirement::Clean
+    } else {
+        HostRetirement::Unproven
+    };
+    let unread_count = report
+        .actors()
+        .iter()
+        .map(RetiredActor::unread_count)
+        .max()
+        .unwrap_or(0);
+    // `Exposure::withdraw` joins every in-flight `answer` task, and each `answer` awaits
+    // `reply_rx`, which `replies_router` resolves only after `ctx.wait_applied`. Every
+    // applied outcome is therefore already in `state.observed` when `shutdown_task` ends.
+    state.applied_router.abort();
+    state.replies_router.abort();
+    drain_observed(&state.observed);
+    emit(&CampaignLine::ShutdownComplete(HostShutdown {
+        unread_count,
+        retirement,
+    }));
+}
+
+fn spawn_applied_router(
+    mut applied_ext: ExternalActor<AppliedOutcomeProtocol>,
+    observed: Arc<Mutex<Vec<CampaignLine>>>,
+    applied_tx: watch::Sender<u64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(envelope) = applied_ext.receive().await {
+            let outcome = envelope.message;
+            {
+                let mut guard = observed.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.push(CampaignLine::Applied(outcome.apply));
+            }
+            let _sent = applied_tx.send(outcome.applied_count);
+        }
+    })
+}
+
+fn spawn_replies_router(
+    mut replies_ext: ExternalActor<ReplyOutcomeProtocol>,
+    ctx: Arc<HostDispatchContext>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(envelope) = replies_ext.receive().await {
+            let reply = envelope.message;
+            ctx.wait_applied(reply.applied_count).await;
+            ctx.deliver_reply(reply);
+        }
+    })
+}
+
+async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState, CampaignHostApp) {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let caller_grant = Arc::new(AtomicU8::new(CallerGrant::Authorized as u8));
+    let gate_mode = Arc::new(AtomicU8::new(GateMode::Open as u8));
+    let schema_version = Arc::new(core::sync::atomic::AtomicU64::new(
+        launch.initial_schema_version.get(),
+    ));
+    let generation =
+        NonZeroU64::new(u64::from(launch.generation)).expect("campaign host generation is nonzero");
+
+    let builder = App::new()
+        .mailbox_capacity(MailboxCapacity::new(1).expect("positive mailbox capacity"))
+        .test_identity(RecordingHostIdentity::<ParityHostIdentity> {
+            inner: host_identity(addr, certs, HostPolicy::AllowAll),
+            observed: Arc::clone(&observed),
+            generation,
+            caller_grant: Arc::clone(&caller_grant),
+            schema_version: Arc::clone(&schema_version),
+        });
+
+    let applied_ext = builder
+        .external::<AppliedOutcomeProtocol>()
+        .expect("applied outcome external actor");
+    let applied_recipient = applied_ext.recipient();
+    let (applied_tx, applied_rx) = watch::channel(0_u64);
+    let applied_router = spawn_applied_router(applied_ext, Arc::clone(&observed), applied_tx);
+
+    let gate_ext = builder
+        .external::<CampaignGateProtocol>()
+        .expect("gate external actor");
+    let gate_recipient = gate_ext.recipient();
+    let ingress_ext = builder
+        .external::<CampaignGateProtocol>()
+        .expect("ingress external actor");
+    let replies_ext = builder
+        .external::<ReplyOutcomeProtocol>()
+        .expect("reply outcome external actor");
+    let replies_recipient = replies_ext.recipient();
+
+    let ctx = Arc::new(HostDispatchContext {
+        observed: Arc::clone(&observed),
+        gate_mode: Arc::clone(&gate_mode),
+        ingress: Mutex::new(ingress_ext),
+        next_local_id: core::sync::atomic::AtomicU64::new(1),
+        replies: Mutex::new(BTreeMap::new()),
+        applied_rx,
+    });
+    HOST_CONTEXT
+        .set(Arc::clone(&ctx))
+        .ok()
+        .expect("host dispatch context initialized once per process");
+    let replies_router = spawn_replies_router(replies_ext, Arc::clone(&ctx));
+
+    let app = builder
+        .actor(
+            HostedCampaignCounter(GatedCampaignCounter {
+                value: 0,
+                applied_count: 0,
+                applied: applied_recipient,
+                gate: gate_recipient.clone(),
+                replies: replies_recipient,
+            })
+            .expose(),
+        )
         .start()
         .await
         .expect("campaign host starts");
+    let state = HostState {
+        observed,
+        caller_grant,
+        gate_mode,
+        schema_version,
+        gate_ext,
+        gate_recipient,
+        ctx,
+        applied_router,
+        replies_router,
+        applied_before_hold: 0,
+    };
+    (state, app)
+}
+
+async fn run_host(addr: &str, certs: &Path, launch: HostLaunch) {
+    let (mut state, app) = start_host(addr, certs, launch).await;
     emit_peer_ready(app.remote_runtime_id(), HOST_AID);
     let mut lines = spawn_stdin_lines();
-    while let Some(LiveHostCommand::Report) = next_command(&mut lines).await {
-        let applied = app
-            .actor::<CampaignCounter, _>()
-            .take_applied()
-            .await
-            .expect("campaign host reads its own counter");
-        for apply in applied {
-            emit(&CampaignLine::Applied(apply));
+    while let Some(command) = next_command::<LiveHostCommand>(&mut lines).await {
+        match command {
+            LiveHostCommand::Revoke => {
+                state
+                    .caller_grant
+                    .store(CallerGrant::Revoked as u8, Ordering::Release);
+                emit(&CampaignLine::Synced);
+            }
+            LiveHostCommand::RestoreGrant => {
+                state
+                    .caller_grant
+                    .store(CallerGrant::Authorized as u8, Ordering::Release);
+                emit(&CampaignLine::Synced);
+            }
+            LiveHostCommand::SaturateMailbox(mode) => {
+                let next_mode = match mode {
+                    SaturateMode::StayRunning => GateMode::HoldStayRunning,
+                    SaturateMode::StopAfterFirst => GateMode::HoldStopAfterFirst,
+                };
+                while state
+                    .gate_ext
+                    .try_send(&state.gate_recipient, CampaignGateToken)
+                    .is_ok()
+                {}
+                state.applied_before_hold = *state.ctx.applied_rx.borrow();
+                state.gate_mode.store(next_mode as u8, Ordering::Release);
+                emit(&CampaignLine::Synced);
+            }
+            LiveHostCommand::ReleaseGate => release_host_gate(&mut state, &app).await,
+            LiveHostCommand::Shutdown => {
+                shutdown_host_app(state, app).await;
+                return;
+            }
+            LiveHostCommand::SetSchemaVersion(version) => {
+                state.schema_version.store(version.get(), Ordering::Release);
+                app.republish_discovery()
+                    .await
+                    .expect("campaign host republishes discovery with new schema version");
+                emit(&CampaignLine::Synced);
+            }
+            LiveHostCommand::Report => {
+                drain_observed(&state.observed);
+                emit(&CampaignLine::Synced);
+            }
         }
-        let verifications = {
-            let mut guard = observed.lock().unwrap_or_else(PoisonError::into_inner);
-            core::mem::take(&mut *guard)
-        };
-        for line in &verifications {
-            emit(line);
-        }
-        emit(&CampaignLine::Synced);
     }
+    state.applied_router.abort();
+    state.replies_router.abort();
 }
 
 #[test]
