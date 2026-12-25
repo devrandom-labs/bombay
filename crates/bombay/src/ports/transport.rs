@@ -68,7 +68,7 @@ impl fmt::Debug for Datagram {
 
 /// The sender's evidence about local transport custody.
 #[must_use]
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum Handoff<Cause> {
     /// The local transport accepted custody.
     Enqueued,
