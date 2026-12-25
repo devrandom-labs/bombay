@@ -455,6 +455,7 @@
                 ${remoteTests} --locked -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
                 cargo clippy --locked -p bombay-rs --features remote --all-targets -- --deny warnings
                 cargo clippy --locked -p bombay-rs --all-features --all-targets -- --deny warnings
+                cargo doc --locked -p bombay-rs --no-deps
                 cargo doc --locked -p bombay-rs --features remote --no-deps
               '';
             }
