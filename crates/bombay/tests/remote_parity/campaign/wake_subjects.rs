@@ -28,9 +28,12 @@ use crate::ports::reminder::{
 };
 use crate::prelude::Hosted;
 
+use super::durable_evidence::{
+    CommittedClaim, Credit, DrainedReminders, QuarantineCause, ReminderSettlement,
+};
 use super::durable_ledger::{
-    CampaignCodec, CodecRelease, Credit, LedgerDecodeError, LedgerEvent, RecipientLedger, Seed,
-    SeedMark, Wake,
+    CampaignCodec, CodecRelease, LedgerDecodeError, LedgerEvent, RecipientLedger, Seed, SeedMark,
+    Wake,
 };
 use super::durable_sim::LedgerReply;
 use super::law::{C06_CATCH_UP_POLICY, C06_FIRST_DUE_MS, C06_INTERVAL_MS, WakeSubject};
@@ -137,28 +140,6 @@ async fn append_event<Backend: RawEventStore>(
         .expect("the store accepts a raw append");
 }
 
-/// One credit that the caller sends to a ledger without the outbox.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct DirectCredit {
-    pub(super) credit: Credit,
-    pub(super) subject: WakeSubject,
-}
-
-/// A credit that anything but a campaign quarantine stopped. Its caller gets no answer, and no
-/// healthy run records one.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct StoppedCredit {
-    pub(super) direct: DirectCredit,
-    pub(super) error: String,
-}
-
-/// Why the runtime refused to replay a ledger.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) enum QuarantineCause {
-    FutureSchema,
-    Decode,
-}
-
 /// The cause of a campaign quarantine, or `None` when something else stopped the ledger.
 fn quarantine_cause<Backend: PolicyInbox + 'static>(
     error: &SubjectError<Backend>,
@@ -194,36 +175,6 @@ pub(super) async fn credit_subject<Backend: PolicyInbox + 'static>(
             .map(LedgerReply::Quarantined)
             .ok_or(error),
     }
-}
-
-/// The claim that one reminder cycle committed.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) enum CommittedClaim {
-    First,
-    /// The claim of an earlier hosting epoch, taken over.
-    Adopted,
-}
-
-/// How the delivery of one reminder cycle ended.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) enum ReminderSettlement {
-    /// The ledger is quarantined; the claim stays open.
-    Refused(QuarantineCause),
-    /// The tick is consumed and another missed tick is still to be replayed.
-    ConsumedBeforeReplay,
-    Consumed,
-    /// Any other end, with its report or error. No campaign run expects one.
-    Unexpected(String),
-}
-
-/// What one production reminder cycle did with the one reminder of its subject.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct DrainedReminders {
-    pub(super) subject: WakeSubject,
-    /// `None` when the claim of this epoch was already committed, or nothing was due.
-    pub(super) claim: Option<CommittedClaim>,
-    /// `None` when nothing was due.
-    pub(super) settlement: Option<ReminderSettlement>,
 }
 
 /// One reminder cycle and the ticks that woke its ledger.

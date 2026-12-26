@@ -2,6 +2,7 @@
 //! and simultaneous host-restart campaign suite (`#486`, `DIST1`).
 
 mod artifact;
+mod durable_evidence;
 #[cfg(feature = "durable")]
 mod durable_ledger;
 #[cfg(feature = "durable")]
@@ -28,6 +29,7 @@ use artifact::{
     CampaignEnv, CampaignReplay, REPLAY_VERSION, decode_replay, encode_replay, read_replay,
     write_replay,
 };
+use durable_evidence::DurableEvidence;
 use fault::{FaultPlan, Peer, PlacedFault, plan_for};
 use law::{CallId, CallerOutcome, CampaignTranscript, ExpectedSubstrate, LawViolation, judge};
 use live_runner::CampaignLiveRunner;
@@ -117,6 +119,8 @@ struct OsIsolation {
     generations: Vec<PeerGeneration>,
     identities: Vec<LiveIdentity>,
     schedule: Vec<LiveStep>,
+    /// What a durable case observed beyond the schedule; `None` for every other case.
+    durable: Option<Box<DurableEvidence>>,
 }
 
 /// Node AID and mesh `ZenohId`s one live peer generation reported at startup; router ACL
@@ -174,8 +178,13 @@ enum LiveStep {
     SchemaProbe(SchemaProbe),
     /// C-05: the host applied this outbox call, which an earlier `Call` committed.
     DurableApplied(CallId),
+    /// C-05: the outbox acknowledgement of this applied call crossed back to a caller generation,
+    /// which stored its row as published.
+    DurableAcknowledged(CallId),
     /// C-05: the caller read the settled value of this applied outbox call back.
     DurableConfirmed(CallId),
+    /// C-05: the host advertised its outbox to every subscribed caller again.
+    DiscoveryRepublished,
 }
 
 /// Result of one caller warm-up read: the route answered, or the last read settled cold.
@@ -210,8 +219,9 @@ impl LiveSeeds {
     }
 }
 
-/// Output of one campaign run, pairing its [`CampaignTranscript`] with any case- or
-/// substrate-specific invariant check so every failure produces a [`CampaignReplay`].
+/// Output of one SIM run, pairing its [`CampaignTranscript`] with the check of the evidence that
+/// only a re-execution reproduces. A live run cannot be re-executed, so its transcript carries
+/// everything that [`judge`] needs.
 struct CampaignRunOutcome {
     transcript: CampaignTranscript,
     scenario_check: Result<(), LawViolation>,
@@ -284,6 +294,44 @@ fn fail_with_replay(env: &CampaignEnv, replay: &CampaignReplay) -> ! {
     panic!("campaign law violation: {}", replay.violation);
 }
 
+/// Break the durable evidence of a passing live run, and require that the stored artifact alone
+/// reproduces the violation. A case without durable evidence has nothing to break.
+fn assert_artifact_reproduces_broken_evidence(
+    seed: CampaignSeed,
+    expected_substrate: ExpectedSubstrate,
+    plan: &FaultPlan,
+    mut transcript: CampaignTranscript,
+) {
+    let Substrate::SeparateOsBinaries(OsIsolation {
+        durable: Some(evidence),
+        ..
+    }) = &mut transcript.substrate
+    else {
+        return;
+    };
+    match evidence.as_mut() {
+        DurableEvidence::Relay(backlog) => backlog.drains.clear(),
+        DurableEvidence::Quarantine(quarantine) => quarantine.cycles.clear(),
+    }
+    let violation = judge(plan, expected_substrate, &transcript)
+        .expect_err("broken durable evidence must fail the live campaign");
+    let bytes = encode_replay(&CampaignReplay {
+        version: REPLAY_VERSION,
+        seed,
+        expected_substrate,
+        plan: plan.clone(),
+        violation: violation.clone(),
+        transcript,
+    })
+    .expect("encode the live artifact");
+    let loaded = decode_replay(&bytes).expect("decode the live artifact");
+    assert_eq!(
+        judge(&loaded.plan, loaded.expected_substrate, &loaded.transcript),
+        Err(violation),
+        "a stored live artifact must reproduce its violation for {seed:?}"
+    );
+}
+
 fn run_live_campaign_case(case: CampaignCase) {
     let env = CampaignEnv::from_process().expect("valid BOMBAY_CAMPAIGN_* environment");
     let count = env.live_seeds.seed_count();
@@ -297,11 +345,8 @@ fn run_live_campaign_case(case: CampaignCase) {
             case,
         };
         let plan = plan_for(seed);
-        let CampaignRunOutcome {
-            transcript,
-            scenario_check,
-        } = CampaignLiveRunner::run_checked(seed, &plan);
-        if let Err(violation) = judge(&plan, expected, &transcript).and(scenario_check) {
+        let transcript = CampaignLiveRunner.run(seed, &plan);
+        if let Err(violation) = judge(&plan, expected, &transcript) {
             fail_with_replay(
                 &env,
                 &CampaignReplay {
@@ -314,6 +359,7 @@ fn run_live_campaign_case(case: CampaignCase) {
                 },
             );
         }
+        assert_artifact_reproduces_broken_evidence(seed, expected, &plan, transcript);
         eprintln!(
             "campaign live {} seed {:#x} passed in {:.3}s",
             case.slug(),

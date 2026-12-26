@@ -1,7 +1,7 @@
 //! C-05 on SIM: the origin crashes between its durable commit and the relay of the outbox intent.
 
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -10,10 +10,11 @@ use crate::ports::transport::Endpoint;
 use crate::sim::{PacketId, ScenarioEvent};
 
 use super::super::sim_runner::CALL_DEADLINE;
-use super::durable_ledger::{CodecRelease, Credit};
+use super::durable_evidence::{Credit, DrainedOutbox, RelayBacklog};
+use super::durable_ledger::CodecRelease;
 use super::durable_sim::{
-    DrainedOutbox, DurableSimConfig, DurableSimHost, DurableSimInput, DurableSimObservation,
-    DurableSimRole, RecipientDedup,
+    DurableSimConfig, DurableSimHost, DurableSimInput, DurableSimObservation, DurableSimRole,
+    RecipientDedup,
 };
 use super::fault::{DirectedLink, DistinctPair, Fault, FaultPlan, Peer, PlacedFault};
 use super::law::{
@@ -489,14 +490,12 @@ impl C05SimReport {
     pub(super) fn verify(&self, seed: CampaignSeed) -> Result<(), LawViolation> {
         self.verify_retried_call()
             .and_then(|()| self.verify_crashed_commits())
-            .and_then(|()| {
-                verify_relay_backlog(
-                    &self.evidence.drains,
-                    &self.evidence.open_after_heal,
-                    &self.transcript,
-                )
-            })
-            .map_err(|broken| broken.bind(seed))
+            .map_err(|broken| broken.bind(seed))?;
+        RelayBacklog {
+            drains: self.evidence.drains.clone(),
+            open_after_heal: self.evidence.open_after_heal.clone(),
+        }
+        .verify(&self.transcript)
     }
 
     fn applied_at(&self, wanted: CallId) -> Vec<Barrier> {
@@ -566,68 +565,14 @@ impl C05SimReport {
     }
 }
 
-/// Every relay cycle settled each row without a quarantine or a fence, the last one left no
-/// backlog, every call settled after the heal, and the recipient recovered every committed call.
-pub(super) fn verify_relay_backlog(
-    drains: &[DrainedOutbox],
-    open_after_heal: &[CallId],
-    transcript: &CampaignTranscript,
-) -> Result<(), BrokenScenario> {
-    let law = CampaignLaw::AcknowledgedSurvivesRestart;
-    if let Some(stuck) = drains
-        .iter()
-        .find(|drained| drained.quarantined != 0 || drained.fenced != 0)
-    {
-        return Err(BrokenScenario {
-            law,
-            detail: format!("C-05 relay cycle quarantined or fenced a row: {stuck:?}"),
-        });
-    }
-    // A dead-lettered row leaves the actionable backlog without a publication.
-    if let Some(dead) = drains.iter().find(|drained| drained.dead_lettered != 0) {
-        return Err(BrokenScenario {
-            law,
-            detail: format!("C-05 relay cycle dead-lettered a row: {dead:?}"),
-        });
-    }
-    let last = drains.last();
-    if last.map(|drained| drained.remaining) != Some(0) {
-        return Err(BrokenScenario {
-            law,
-            detail: format!("C-05 left an outbox backlog: {last:?}"),
-        });
-    }
-    if !open_after_heal.is_empty() {
-        return Err(BrokenScenario {
-            law: CampaignLaw::RecoversAfterHeal,
-            detail: format!("C-05 calls {open_after_heal:?} did not settle after the heal"),
-        });
-    }
-    let committed: BTreeSet<CallId> = transcript
-        .attempts
-        .iter()
-        .map(|attempt| attempt.call)
-        .collect();
-    let recovered: BTreeSet<CallId> = transcript.durable_after_recovery.iter().copied().collect();
-    if committed != recovered {
-        return Err(BrokenScenario {
-            law,
-            detail: format!(
-                "C-05 committed {committed:?} but the recipient recovered {recovered:?}"
-            ),
-        });
-    }
-    Ok(())
-}
-
 /// A failed scenario check, before it is bound to its seed.
-pub(super) struct BrokenScenario {
+struct BrokenScenario {
     law: CampaignLaw,
     detail: String,
 }
 
 impl BrokenScenario {
-    pub(super) fn bind(self, seed: CampaignSeed) -> LawViolation {
+    fn bind(self, seed: CampaignSeed) -> LawViolation {
         LawViolation {
             law: self.law,
             seed,

@@ -12,7 +12,7 @@ use super::fault::FaultPlan;
 use super::law::{CampaignTranscript, ExpectedSubstrate, LawViolation};
 use super::{CampaignSeed, LiveSeeds};
 
-pub(super) const REPLAY_VERSION: u16 = 2;
+pub(super) const REPLAY_VERSION: u16 = 3;
 pub(super) const DEFAULT_CAMPAIGN_SEED: u64 = 0x0486_ca11_5eed_0001;
 pub(super) const SIM_SEEDS_PER_CASE: u32 = 128;
 pub(super) const LIVE_SEEDS_PR: u32 = 1;
@@ -330,8 +330,8 @@ mod tests {
         assert!(matches!(
             err,
             ArtifactError::Version {
-                found: 3,
-                expected: 2
+                found: 4,
+                expected: 3
             }
         ));
     }

@@ -9,6 +9,7 @@ use mnesis_store::bytes::Bytes;
 use mnesis_store::{Decode, Encode, JsonCodec, PersistedEnvelope};
 use serde::{Deserialize, Serialize};
 
+use super::durable_evidence::Credit;
 use super::law::CallId;
 
 /// Whether the defective codec release can read a [`LedgerEvent::Seeded`] event.
@@ -121,13 +122,6 @@ pub(super) struct OriginLedger;
 
 #[mnesis::aggregate(state = LedgerState, error = Infallible, id = String)]
 pub(super) struct RecipientLedger;
-
-/// One credit; its JSON form is the outbox payload.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct Credit {
-    pub(super) call: CallId,
-    pub(super) by: u64,
-}
 
 impl Credit {
     fn event(self) -> Events<LedgerEvent> {

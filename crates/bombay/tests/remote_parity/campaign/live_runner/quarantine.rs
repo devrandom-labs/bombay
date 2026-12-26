@@ -7,24 +7,23 @@ use std::path::Path;
 use tokio::runtime::Builder;
 
 use super::super::super::peer::{HOST_AID, parity_deployment, parse_aid};
-use super::super::durable_ledger::{CodecRelease, Credit};
+use super::super::durable_evidence::{
+    Credit, DirectCredit, DrainedReminders, DurableEvidence, QuarantineEvidence, RECOVERY_CYCLES,
+    ReminderCycle, ReminderSettlement, SUBJECTS,
+};
+use super::super::durable_ledger::CodecRelease;
 use super::super::durable_sim::{RECIPIENT_FAMILY, ledger_namespace};
 use super::super::fault::{Fault, FaultPlan, Peer, PlacedFault, for_live};
 use super::super::law::{
-    Attempt, AttemptOrigin, Barrier, C06_RECOVERED_AT_MS, CampaignMethod, ExpectedEpochSpec,
-    WakeFired, WakeSubject,
+    Attempt, AttemptOrigin, Barrier, C06_RECOVERED_AT_MS, CampaignMethod, CampaignTranscript,
+    ExpectedEpochSpec, WakeFired, WakeSubject,
 };
 use super::super::live_peer::{
     CallBudget, DirectSettlement, LiveCallerCommand, LiveHostCommand, open_store,
 };
-use super::super::quarantine_runner::{
-    C06Report, QuarantineEvidence, RECOVERY_CYCLES, ReminderCycle, SUBJECTS,
-};
 use super::super::sim_runner::step_delta;
-use super::super::wake_subjects::{
-    DirectCredit, DrainedReminders, ReminderDrain, ReminderSettlement, seed_subjects,
-};
-use super::super::{CampaignRunOutcome, CampaignSeed, LiveStep};
+use super::super::wake_subjects::{ReminderDrain, seed_subjects};
+use super::super::{CampaignSeed, LiveStep};
 use super::{CampaignLine, LiveCluster, PeerApps, next_line};
 
 /// Seed both ledgers in this process and close the store: Fjall locks its directory exclusively.
@@ -133,7 +132,7 @@ impl SubjectRun {
 }
 
 /// Run C-06 on a host child whose seeded store outlives each restart.
-pub(super) fn run_c06(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcome {
+pub(super) fn run_c06(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
     let directory = bombay_durable_drivers::tempdir().expect("create the host ledger directory");
     seed_host(directory.path());
     let apps = PeerApps::Subjects {
@@ -178,17 +177,8 @@ pub(super) fn run_c06(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcom
     let recovery_probe = cluster.attempts.pop().expect("the recovery probe settles");
     evidence.refused = mem::take(&mut cluster.quarantined);
     evidence.stopped = mem::take(&mut cluster.stopped);
-    let mut transcript = cluster
-        .finish_transcript(live.sim_only, recovery_probe)
-        .transcript;
+    let evidence = DurableEvidence::Quarantine(evidence);
+    let mut transcript = cluster.finish_transcript(live.sim_only, recovery_probe, Some(evidence));
     transcript.wakes = wakes;
-    let report = C06Report {
-        transcript,
-        evidence,
-    };
-    let scenario_check = report.verify();
-    CampaignRunOutcome {
-        transcript: report.transcript,
-        scenario_check,
-    }
+    transcript
 }

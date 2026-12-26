@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::durable::CatchUpPolicy;
 use crate::remote::{RemoteCallError, RemoteRefusal, ResponderGrantRefusal};
 
+use super::durable_evidence::check_live_durable_evidence;
 use super::fault::{
     AclBlock, AclDirection, DistinctPair, Fault, FaultPlan, LinkStateModel, Peer, PlacedFault,
     RouterPolicy, SubstrateKind, active_peers, fault_peers_active, for_live, required_faults,
@@ -575,7 +576,11 @@ pub(super) fn expectation_for(case: CampaignCase, substrate: SubstrateKind) -> C
     }
 }
 
-fn violate(seed: CampaignSeed, law: CampaignLaw, detail: impl Into<String>) -> LawViolation {
+pub(super) fn violate(
+    seed: CampaignSeed,
+    law: CampaignLaw,
+    detail: impl Into<String>,
+) -> LawViolation {
     LawViolation {
         law,
         seed,
@@ -1305,12 +1310,14 @@ fn link_reach(model: &LinkStateModel, target: Peer) -> CallReach {
 
 /// The live C-05 outbox steps replayed in schedule order. A `Call` only commits; its
 /// [`LiveStep::DurableApplied`] follows once the relay delivered it over an open
-/// `Caller -> target` link, and its [`LiveStep::DurableConfirmed`] once the caller read the
-/// settled value back over both links. A call still unconfirmed when its caller crashed lost
+/// `Caller -> target` link, its [`LiveStep::DurableAcknowledged`] once a caller generation relayed
+/// it over both links and received the acknowledgement, and its [`LiveStep::DurableConfirmed`] once
+/// the caller read the settled value back over both links. A call still unconfirmed when its caller crashed lost
 /// the process that could confirm it.
 #[derive(Default)]
 struct DurableSteps {
     applied: BTreeSet<CallId>,
+    acknowledged: BTreeSet<CallId>,
     confirmed: BTreeSet<CallId>,
     crashed: BTreeSet<CallId>,
 }
@@ -1368,6 +1375,30 @@ impl DurableSteps {
         Ok(())
     }
 
+    /// Record the acknowledgement of `call`. Any later caller generation may receive it, but one
+    /// relay cycle sends the request and receives the answer, so both links are open.
+    fn record_acknowledged(
+        &mut self,
+        seed: CampaignSeed,
+        model: &LinkStateModel,
+        call: CallId,
+        target: Peer,
+    ) -> Result<(), LawViolation> {
+        let step = LiveStep::DurableAcknowledged(call);
+        let reject = |detail| Err(violate(seed, CampaignLaw::FaultsExercised, detail));
+        let reach = link_reach(model, target);
+        if reach != CallReach::Open {
+            return reject(format!("{step:?} crossed an active router cut ({reach:?})"));
+        }
+        if !self.applied.contains(&call) {
+            return reject(format!("{step:?} precedes its DurableApplied"));
+        }
+        if !self.acknowledged.insert(call) {
+            return reject(format!("schedule records {step:?} twice"));
+        }
+        Ok(())
+    }
+
     /// Record the confirmation of `call`, read back by the caller generation that committed it.
     fn record_confirmed(
         &mut self,
@@ -1391,6 +1422,13 @@ impl DurableSteps {
                 seed,
                 law,
                 format!("{step:?} precedes its DurableApplied"),
+            ));
+        }
+        if !self.acknowledged.contains(&call) {
+            return Err(violate(
+                seed,
+                law,
+                format!("{step:?} precedes its DurableAcknowledged"),
             ));
         }
         if self.crashed.contains(&call) {
@@ -1587,10 +1625,15 @@ fn check_live_cut_isolation(
             | LiveStep::GateStalled
             | LiveStep::HostShutdown(_)
             | LiveStep::SchemaPush
-            | LiveStep::SchemaProbe(_) => {}
+            | LiveStep::SchemaProbe(_)
+            | LiveStep::DiscoveryRepublished => {}
             LiveStep::DurableApplied(call) => {
                 let target = DurableSteps::outbox_target(seed, &calls, &scheduled, *step, call)?;
                 durable.record_applied(seed, &model, call, target)?;
+            }
+            LiveStep::DurableAcknowledged(call) => {
+                let target = DurableSteps::outbox_target(seed, &calls, &scheduled, *step, call)?;
+                durable.record_acknowledged(seed, &model, call, target)?;
             }
             LiveStep::DurableConfirmed(call) => {
                 let target = DurableSteps::outbox_target(seed, &calls, &scheduled, *step, call)?;
@@ -1900,6 +1943,35 @@ fn check_live_route_rewarmed(
         ));
     }
     Ok(())
+}
+
+/// After `HealAll` the C-05 host advertises its outbox again before the recovery probe, because a
+/// caller that kept an older advertisement refuses every relay (#1048). Without the step, an
+/// artifact cannot show how much of the recovery needed that repeat.
+fn check_live_outbox_readvertised(
+    seed: CampaignSeed,
+    probe_call: CallId,
+    iso: &OsIsolation,
+) -> Result<(), LawViolation> {
+    if seed.case != CampaignCase::CrashBetweenCommitAndRelay {
+        return Ok(());
+    }
+    let readvertised = iso
+        .schedule
+        .iter()
+        .skip_while(
+            |step| !matches!(step, LiveStep::Fault(placed) if placed.fault == Fault::HealAll),
+        )
+        .take_while(|step| **step != LiveStep::Call(probe_call))
+        .any(|step| *step == LiveStep::DiscoveryRepublished);
+    if readvertised {
+        return Ok(());
+    }
+    Err(violate(
+        seed,
+        CampaignLaw::RecoversAfterHeal,
+        "live C-05 records no DiscoveryRepublished between HealAll and recovery_probe",
+    ))
 }
 
 fn check_faults_exercised(
@@ -2790,10 +2862,18 @@ pub(super) fn judge(
                         transcript.recovery_probe.call,
                         iso,
                     )?;
+                    check_live_outbox_readvertised(
+                        transcript.seed,
+                        transcript.recovery_probe.call,
+                        iso,
+                    )?;
                 }
                 check_recovers_after_heal(&attempt_map, transcript)?;
             }
         }
+    }
+    if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
+        check_live_durable_evidence(transcript, iso)?;
     }
     Ok(())
 }
@@ -2810,6 +2890,9 @@ mod tests {
     };
     use crate::remote::{EnvelopeError, QueryRefusal, RemoteUncertainty, json, key};
 
+    use super::super::durable_evidence::{
+        DrainedOutbox, DurableEvidence, QuarantineEvidence, RelayBacklog,
+    };
     use super::super::fault::{
         AclBlock, DirectedLink, DistinctPair, HEAL_ALL_STEP, RestrictedAcl, SkeletonStep,
     };
@@ -3261,6 +3344,7 @@ mod tests {
                 orchestrator_pid: ORCHESTRATOR_PID,
                 identities: fixture_identities(&gens),
                 schedule: c10_live_schedule(&live.faults),
+                durable: None,
                 generations: gens,
             }),
             attempts: vec![
@@ -3696,6 +3780,7 @@ mod tests {
             orchestrator_pid: ORCHESTRATOR_PID,
             identities: fixture_identities(&gens),
             schedule: c01_schedule,
+            durable: None,
             generations: gens,
         });
         live_c01.sim_only_skipped = projected_plan.sim_only;
@@ -4177,18 +4262,24 @@ mod tests {
         }
     }
 
-    /// One edit to a valid transcript and the violation detail `judge` must report for it.
+    /// One edit to a valid transcript and the law and detail `judge` must report for it.
     struct InjectedDefect {
         inject: fn(&mut CampaignTranscript),
+        law: CampaignLaw,
         detail: &'static str,
     }
 
+    /// A defect that `judge` reports as `CaseRefusalsTyped`.
     const fn defect(inject: fn(&mut CampaignTranscript), detail: &'static str) -> InjectedDefect {
-        InjectedDefect { inject, detail }
+        InjectedDefect {
+            inject,
+            law: CampaignLaw::CaseRefusalsTyped,
+            detail,
+        }
     }
 
-    /// `judge` accepts `baseline`, then rejects each edited schedule or attempt with exactly the
-    /// paired `CaseRefusalsTyped` detail.
+    /// `judge` accepts `baseline`, then rejects each edited transcript with exactly the paired law
+    /// and detail.
     fn assert_case_evidence_rejected(
         plan: &FaultPlan,
         baseline: &CampaignTranscript,
@@ -4202,8 +4293,12 @@ mod tests {
                 .expect_err("judge must reject the injected defect");
             assert_eq!(
                 (violation.law, violation.detail.as_str()),
-                (CampaignLaw::CaseRefusalsTyped, defect.detail)
+                (defect.law, defect.detail)
             );
+            let stored = serde_json::to_vec(&defective).expect("encode the defective transcript");
+            let loaded: CampaignTranscript =
+                serde_json::from_slice(&stored).expect("decode the defective transcript");
+            assert_eq!(judge(plan, EXPECTED_LIVE, &loaded), Err(violation));
         }
     }
 
@@ -4356,10 +4451,11 @@ mod tests {
 
     /// Call 1 commits directly before the pair restart, applies afterwards and stays uncertain.
     /// Call 3 commits under the partition and applies after the heal. Call 5 applies under the
-    /// `Host -> Caller` cut and is confirmed only after `HealAll`. Call 7 is the recovery probe.
+    /// `Host -> Caller` cut and is acknowledged and confirmed only after `HealAll`. Call 7 is the recovery probe.
     fn live_c05_transcript(plan: &FaultPlan) -> CampaignTranscript {
         let faults = for_live(plan).faults;
         let applied = |call| LiveStep::DurableApplied(CallId(call));
+        let acknowledged = |call| LiveStep::DurableAcknowledged(CallId(call));
         let confirmed = |call| LiveStep::DurableConfirmed(CallId(call));
         let mut transcript = live_baseline(
             CampaignCase::CrashBetweenCommitAndRelay,
@@ -4373,9 +4469,11 @@ mod tests {
                 LiveStep::Call(CallId(1)),
                 LiveStep::Fault(faults[0]),
                 applied(1),
+                acknowledged(1),
                 LiveStep::Fault(faults[1]),
                 LiveStep::Call(CallId(2)),
                 applied(2),
+                acknowledged(2),
                 confirmed(2),
                 LiveStep::Fault(faults[2]),
                 LiveStep::Call(CallId(3)),
@@ -4383,6 +4481,8 @@ mod tests {
                 LiveStep::Call(CallId(4)),
                 applied(3),
                 applied(4),
+                acknowledged(3),
+                acknowledged(4),
                 confirmed(3),
                 confirmed(4),
                 LiveStep::Fault(faults[4]),
@@ -4390,12 +4490,16 @@ mod tests {
                 applied(5),
                 LiveStep::Fault(faults[5]),
                 LiveStep::WarmRoute(RouteWarmth::Warm),
+                LiveStep::DiscoveryRepublished,
                 LiveStep::Call(CallId(6)),
                 applied(6),
+                acknowledged(5),
+                acknowledged(6),
                 confirmed(5),
                 confirmed(6),
                 LiveStep::Call(CallId(7)),
                 applied(7),
+                acknowledged(7),
                 confirmed(7),
             ],
             vec![
@@ -4412,7 +4516,25 @@ mod tests {
             .map(|call| host_applied(call, if call == 1 { 2 } else { 3 }, u64::from(call)))
             .collect();
         transcript.durable_after_recovery = (1..=6).map(CallId).collect();
+        live_iso_mut(&mut transcript).durable =
+            Some(Box::new(DurableEvidence::Relay(RelayBacklog {
+                drains: vec![DrainedOutbox {
+                    remaining: 0,
+                    quarantined: 0,
+                    dead_lettered: 0,
+                    fenced: 0,
+                }],
+                open_after_heal: Vec::new(),
+            })));
         transcript
+    }
+
+    fn relay_backlog_mut(transcript: &mut CampaignTranscript) -> &mut RelayBacklog {
+        let Some(DurableEvidence::Relay(backlog)) = live_iso_mut(transcript).durable.as_deref_mut()
+        else {
+            panic!("expected C-05 relay evidence");
+        };
+        backlog
     }
 
     fn move_step(transcript: &mut CampaignTranscript, moved: LiveStep, after: LiveStep) {
@@ -4427,41 +4549,23 @@ mod tests {
         live_iso_mut(transcript).schedule.remove(index);
     }
 
-    /// One edit to a valid transcript and the law and detail `judge` must report for it.
-    struct LawDefect {
-        inject: fn(&mut CampaignTranscript),
-        law: CampaignLaw,
-        detail: &'static str,
-    }
-
-    const C05_FAULTS: LawDefect = LawDefect {
+    const C05_FAULTS: InjectedDefect = InjectedDefect {
         inject: |_| {},
         law: CampaignLaw::FaultsExercised,
         detail: "",
     };
 
     /// `judge` accepts the live C-05 baseline, then rejects each edit with its law and detail.
-    fn assert_c05_defects_rejected(defects: &[LawDefect]) {
+    fn assert_c05_defects_rejected(defects: &[InjectedDefect]) {
         let plan = c05_plan();
-        let baseline = live_c05_transcript(&plan);
-        assert_eq!(judge(&plan, EXPECTED_LIVE, &baseline), Ok(()));
-        for defect in defects {
-            let mut defective = baseline.clone();
-            (defect.inject)(&mut defective);
-            let violation = judge(&plan, EXPECTED_LIVE, &defective)
-                .expect_err("judge must reject the injected defect");
-            assert_eq!(
-                (violation.law, violation.detail.as_str()),
-                (defect.law, defect.detail)
-            );
-        }
+        assert_case_evidence_rejected(&plan, &live_c05_transcript(&plan), defects);
     }
 
     #[test]
     fn live_judge_rejects_c05_outbox_steps_that_cross_a_cut_or_break_their_order() {
         let faults = C05_FAULTS;
         assert_c05_defects_rejected(&[
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| {
                     move_step(
                         tx,
@@ -4472,7 +4576,7 @@ mod tests {
                 detail: "DurableApplied(CallId(3)) crossed the cut link Caller -> Host",
                 ..faults
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| {
                     move_step(
                         tx,
@@ -4483,8 +4587,9 @@ mod tests {
                 detail: "DurableConfirmed(CallId(5)) crossed an active router cut (Reply)",
                 ..faults
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| {
+                    remove_step(tx, LiveStep::DurableAcknowledged(CallId(2)));
                     move_step(
                         tx,
                         LiveStep::DurableApplied(CallId(2)),
@@ -4494,7 +4599,7 @@ mod tests {
                 detail: "DurableConfirmed(CallId(2)) precedes its DurableApplied",
                 ..faults
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| {
                     move_step(
                         tx,
@@ -4505,7 +4610,7 @@ mod tests {
                 detail: "DurableApplied(CallId(2)) precedes the Call that commits it",
                 ..faults
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| {
                     let index = step_position(tx, LiveStep::DurableApplied(CallId(2)));
                     live_iso_mut(tx)
@@ -4515,7 +4620,7 @@ mod tests {
                 law: CampaignLaw::AtMostOnceApply,
                 detail: "schedule records DurableApplied(CallId(2)) twice",
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| tx.attempts[1].method = CampaignMethod::Increment(1),
                 detail: "DurableApplied(CallId(2)) names a call that commits no C-05 outbox intent",
                 ..faults
@@ -4536,7 +4641,7 @@ mod tests {
         assert_eq!(judge(&plan, EXPECTED_LIVE, &across_host_restart), Ok(()));
         let faults = C05_FAULTS;
         assert_c05_defects_rejected(&[
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| {
                     tx.attempts[0].outcome = CallerOutcome::Completed(1);
                     let index = step_position(tx, LiveStep::DurableApplied(CallId(6)));
@@ -4547,12 +4652,12 @@ mod tests {
                 law: CampaignLaw::UncertainIsHonest,
                 detail: "DurableConfirmed(CallId(1)) confirms a call that its crashed caller left unconfirmed",
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| tx.attempts[1].outcome = CallerOutcome::Denied,
                 detail: "C-05 outbox CallId(2) settled Denied or was refused by its target; an outbox commit settles Completed or Uncertain",
                 ..faults
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| {
                     tx.refusals.push(Refusal {
                         call: CallId(2),
@@ -4563,17 +4668,20 @@ mod tests {
                 detail: "C-05 outbox CallId(2) settled Completed(2) or was refused by its target; an outbox commit settles Completed or Uncertain",
                 ..faults
             },
-            LawDefect {
-                inject: |tx| remove_step(tx, LiveStep::DurableApplied(CallId(1))),
+            InjectedDefect {
+                inject: |tx| {
+                    remove_step(tx, LiveStep::DurableApplied(CallId(1)));
+                    remove_step(tx, LiveStep::DurableAcknowledged(CallId(1)));
+                },
                 detail: "C-05 outbox calls {CallId(1), CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)} applied, but the schedule records DurableApplied for {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)}",
                 ..faults
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| remove_step(tx, LiveStep::DurableConfirmed(CallId(6))),
                 detail: "C-05 outbox calls {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)} completed, but the schedule records DurableConfirmed for {CallId(2), CallId(3), CallId(4), CallId(5), CallId(7)}",
                 ..faults
             },
-            LawDefect {
+            InjectedDefect {
                 inject: |tx| {
                     let fault = live_iso_mut(tx).schedule[1];
                     move_step(tx, LiveStep::Call(CallId(1)), fault);
@@ -4582,6 +4690,157 @@ mod tests {
                 detail: "live C-05 never crashed the caller between an outbox commit and its apply",
             },
         ]);
+    }
+
+    #[test]
+    fn live_judge_rejects_c05_acknowledgements_out_of_order_or_across_a_cut() {
+        let faults = C05_FAULTS;
+        assert_c05_defects_rejected(&[
+            InjectedDefect {
+                inject: |tx| {
+                    move_step(
+                        tx,
+                        LiveStep::DurableAcknowledged(CallId(5)),
+                        LiveStep::DurableApplied(CallId(5)),
+                    );
+                },
+                detail: "DurableAcknowledged(CallId(5)) crossed an active router cut (Reply)",
+                ..faults
+            },
+            InjectedDefect {
+                inject: |tx| {
+                    move_step(
+                        tx,
+                        LiveStep::DurableApplied(CallId(2)),
+                        LiveStep::DurableAcknowledged(CallId(2)),
+                    );
+                },
+                detail: "DurableAcknowledged(CallId(2)) precedes its DurableApplied",
+                ..faults
+            },
+            InjectedDefect {
+                inject: |tx| {
+                    let index = step_position(tx, LiveStep::DurableAcknowledged(CallId(2)));
+                    live_iso_mut(tx)
+                        .schedule
+                        .insert(index, LiveStep::DurableAcknowledged(CallId(2)));
+                },
+                detail: "schedule records DurableAcknowledged(CallId(2)) twice",
+                ..faults
+            },
+            InjectedDefect {
+                inject: |tx| remove_step(tx, LiveStep::DurableAcknowledged(CallId(2))),
+                detail: "DurableConfirmed(CallId(2)) precedes its DurableAcknowledged",
+                ..faults
+            },
+        ]);
+    }
+
+    /// Call 2 commits before call 1, so it is open but not adjacent when the caller crashes.
+    #[test]
+    fn live_judge_rejects_a_confirmation_of_a_non_adjacent_call_after_its_caller_crashed() {
+        assert_c05_defects_rejected(&[InjectedDefect {
+            inject: |tx| {
+                remove_step(tx, LiveStep::Call(CallId(2)));
+                live_iso_mut(tx)
+                    .schedule
+                    .insert(0, LiveStep::Call(CallId(2)));
+            },
+            law: CampaignLaw::UncertainIsHonest,
+            detail: "DurableConfirmed(CallId(2)) confirms a call that its crashed caller left unconfirmed",
+        }]);
+    }
+
+    #[test]
+    fn live_judge_rejects_a_c05_recovery_without_a_republished_outbox() {
+        let unrecorded = InjectedDefect {
+            inject: |_| {},
+            law: CampaignLaw::RecoversAfterHeal,
+            detail: "live C-05 records no DiscoveryRepublished between HealAll and recovery_probe",
+        };
+        assert_c05_defects_rejected(&[
+            InjectedDefect {
+                inject: |tx| remove_step(tx, LiveStep::DiscoveryRepublished),
+                ..unrecorded
+            },
+            InjectedDefect {
+                inject: |tx| {
+                    move_step(
+                        tx,
+                        LiveStep::DiscoveryRepublished,
+                        LiveStep::Call(CallId(5)),
+                    );
+                },
+                ..unrecorded
+            },
+            InjectedDefect {
+                inject: |tx| {
+                    move_step(
+                        tx,
+                        LiveStep::DiscoveryRepublished,
+                        LiveStep::Call(CallId(7)),
+                    );
+                },
+                ..unrecorded
+            },
+        ]);
+    }
+
+    #[test]
+    fn live_judge_rejects_c05_relay_evidence_that_is_broken_or_missing() {
+        let survives = InjectedDefect {
+            inject: |_| {},
+            law: CampaignLaw::AcknowledgedSurvivesRestart,
+            detail: "",
+        };
+        assert_c05_defects_rejected(&[
+            InjectedDefect {
+                inject: |tx| relay_backlog_mut(tx).drains[0].remaining = 1,
+                detail: "C-05 left an outbox backlog: Some(DrainedOutbox { remaining: 1, quarantined: 0, dead_lettered: 0, fenced: 0 })",
+                ..survives
+            },
+            InjectedDefect {
+                inject: |tx| relay_backlog_mut(tx).open_after_heal.push(CallId(5)),
+                law: CampaignLaw::RecoversAfterHeal,
+                detail: "C-05 calls [CallId(5)] did not settle after the heal",
+            },
+            // Call 1 stays uncertain, so no confirmation needs its acknowledgement.
+            InjectedDefect {
+                inject: |tx| remove_step(tx, LiveStep::DurableAcknowledged(CallId(1))),
+                law: CampaignLaw::FaultsExercised,
+                detail: "C-05 left no backlog, but the schedule records no DurableAcknowledged(CallId(1))",
+            },
+            // The caller never learned the fate of call 1, so no other law misses its commit.
+            InjectedDefect {
+                inject: |tx| tx.durable_after_recovery.retain(|call| *call != CallId(1)),
+                detail: "C-05 committed {CallId(1), CallId(2), CallId(3), CallId(4), CallId(5), CallId(6)} but the recipient recovered {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6)}",
+                ..survives
+            },
+            InjectedDefect {
+                inject: |tx| live_iso_mut(tx).durable = None,
+                law: CampaignLaw::FaultsExercised,
+                detail: "the live transcript carries the wrong durable evidence: None",
+            },
+        ]);
+    }
+
+    #[test]
+    fn live_judge_rejects_durable_evidence_of_another_case() {
+        let c05 = c05_plan();
+        let relay = live_iso_mut(&mut live_c05_transcript(&c05)).durable.clone();
+        let c03 = c03_plan();
+        let mut with_relay = live_c03_transcript(&c03);
+        live_iso_mut(&mut with_relay).durable = relay;
+        let mut with_quarantine = live_c05_transcript(&c05);
+        live_iso_mut(&mut with_quarantine).durable = Some(Box::new(DurableEvidence::Quarantine(
+            QuarantineEvidence::default(),
+        )));
+
+        for (plan, transcript) in [(c03, with_relay), (c05, with_quarantine)] {
+            let violation = judge(&plan, EXPECTED_LIVE, &transcript)
+                .expect_err("evidence of another case must be rejected");
+            assert_eq!(violation.law, CampaignLaw::FaultsExercised);
+        }
     }
 
     /// The crash evidence needs a caller-crashing fault directly after the commit, an apply

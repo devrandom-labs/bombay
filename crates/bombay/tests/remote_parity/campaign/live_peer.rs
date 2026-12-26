@@ -66,7 +66,7 @@ use super::super::peer::{
     roots_for, spawn_stdin_lines,
 };
 #[cfg(feature = "durable")]
-use super::durable_ledger::Credit;
+use super::durable_evidence::{Credit, DirectCredit, QuarantineCause, StoppedCredit};
 #[cfg(feature = "durable")]
 use super::durable_sim::{LedgerDrain, LedgerReply};
 use super::fault::{AclBlock, AclDirection, RestrictedAcl, RouterPolicy};
@@ -77,7 +77,7 @@ use super::law::{
     classify_remote_call,
 };
 #[cfg(feature = "durable")]
-use super::wake_subjects::{DirectCredit, QuarantineCause, ReminderDrain, StoppedCredit};
+use super::wake_subjects::ReminderDrain;
 use super::{HostRetirement, HostShutdown};
 
 pub(super) const ENV_ROLE: &str = "BOMBAY_CAMPAIGN_ROLE";

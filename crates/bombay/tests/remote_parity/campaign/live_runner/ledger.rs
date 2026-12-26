@@ -3,16 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use super::super::durable_ledger::Credit;
-use super::super::durable_runner::verify_relay_backlog;
-use super::super::durable_sim::DrainedOutbox;
+use super::super::durable_evidence::{Credit, DrainedOutbox, DurableEvidence, RelayBacklog};
 use super::super::fault::{Fault, FaultPlan, Peer, for_live};
 use super::super::law::{
-    Attempt, AttemptOrigin, CallId, CallerOutcome, CampaignMethod, ExpectedEpochSpec,
+    Attempt, AttemptOrigin, CallId, CallerOutcome, CampaignMethod, CampaignTranscript,
+    ExpectedEpochSpec,
 };
 use super::super::live_peer::{CallBudget, LiveCallerCommand, LiveHostCommand, SettledRead};
 use super::super::sim_runner::step_delta;
-use super::super::{CampaignRunOutcome, CampaignSeed, LiveStep};
+use super::super::{CampaignSeed, LiveStep};
 use super::{CampaignLine, LiveCluster, PeerApps, next_line};
 
 /// The authority time of each relay cycle advances by this much, past every retry backoff.
@@ -89,7 +88,8 @@ impl LedgerRun {
         call
     }
 
-    /// One relay cycle, every apply that the host reports, then one read per confirmed call.
+    /// One relay cycle, every apply that the host reports, every acknowledgement that crossed
+    /// back, then one read per confirmed call.
     fn relay_and_read(&mut self, budget: CallBudget) {
         self.now_ms = self
             .now_ms
@@ -103,11 +103,17 @@ impl LedgerRun {
         };
         self.drains.push(drain.drained);
         for (call, open) in &mut self.open {
-            if open.progress == CallProgress::AwaitingRelay && !drain.pending.contains(call) {
+            if drain.published.contains(call) {
                 open.progress = CallProgress::AwaitingRead;
             }
         }
         self.cluster.sync_host();
+        self.cluster.schedule.extend(
+            drain
+                .published
+                .into_iter()
+                .map(LiveStep::DurableAcknowledged),
+        );
         let awaiting: Vec<CallId> = self
             .open
             .iter()
@@ -138,6 +144,7 @@ impl LedgerRun {
     fn republish(&mut self) {
         self.cluster
             .send_host_synced(LiveHostCommand::RepublishDiscovery);
+        self.cluster.schedule.push(LiveStep::DiscoveryRepublished);
     }
 
     /// Relay after the heal until no row and no read is open, advertising the outbox again
@@ -167,7 +174,7 @@ impl LedgerRun {
 }
 
 /// Run C-05 on caller and host children that keep their ledgers in two fresh directories.
-pub(super) fn run_c05(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcome {
+pub(super) fn run_c05(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
     let caller_dir = bombay_durable_drivers::tempdir().expect("create the caller ledger directory");
     let host_dir = bombay_durable_drivers::tempdir().expect("create the host ledger directory");
     let apps = PeerApps::Ledgers {
@@ -227,9 +234,11 @@ pub(super) fn run_c05(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcom
     let LedgerRun {
         cluster, drains, ..
     } = run;
-    let mut outcome = cluster.finish_transcript(live.sim_only, recovery_probe);
-    outcome.transcript.durable_after_recovery = durable_after_recovery;
-    outcome.scenario_check = verify_relay_backlog(&drains, &open_after_heal, &outcome.transcript)
-        .map_err(|broken| broken.bind(seed));
-    outcome
+    let evidence = DurableEvidence::Relay(RelayBacklog {
+        drains,
+        open_after_heal,
+    });
+    let mut transcript = cluster.finish_transcript(live.sim_only, recovery_probe, Some(evidence));
+    transcript.durable_after_recovery = durable_after_recovery;
+    transcript
 }

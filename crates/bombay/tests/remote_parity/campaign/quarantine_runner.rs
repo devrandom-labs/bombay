@@ -1,6 +1,6 @@
 //! C-06: the recipient holds persisted state that its codec cannot replay. A corrected release
 //! recovers one ledger and the reminder ticks that it missed; the other stays quarantined. This
-//! module runs the case on SIM and checks the evidence of both substrates.
+//! module runs the case on SIM.
 
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -11,7 +11,11 @@ use parking_lot::Mutex;
 use crate::sim::{PacketId, ScenarioEvent};
 
 use super::super::sim_runner::CALL_DEADLINE;
-use super::durable_ledger::{CodecRelease, Credit, Wake};
+use super::durable_evidence::{
+    Credit, DirectCredit, DrainedReminders, QuarantineEvidence, RECOVERY_CYCLES, RefusedCredit,
+    ReminderCycle, SUBJECTS,
+};
+use super::durable_ledger::{CodecRelease, Wake};
 use super::durable_sim::{
     DurableSimConfig, DurableSimHost, DurableSimInput, DurableSimObservation, DurableSimRole,
     LedgerReply, RecipientDedup, seed_sim_subjects,
@@ -25,91 +29,7 @@ use super::law::{
 };
 use super::sim_runner::step_delta;
 use super::sim_topology::{SimTopology, delivered_packets, host_id_peer};
-use super::wake_subjects::{
-    CommittedClaim, DirectCredit, DrainedReminders, QuarantineCause, ReminderSettlement,
-    StoppedCredit,
-};
 use super::{CampaignSeed, Substrate};
-
-pub(super) const SUBJECTS: [WakeSubject; 2] = [
-    WakeSubject::CorruptRecovered,
-    WakeSubject::FutureSchemaQuarantined,
-];
-/// Most reminder cycles of one subject after the heal; one cycle delivers one tick.
-pub(super) const RECOVERY_CYCLES: usize = 8;
-
-const fn seeded_cause(subject: WakeSubject) -> QuarantineCause {
-    match subject {
-        WakeSubject::CorruptRecovered => QuarantineCause::Decode,
-        WakeSubject::FutureSchemaQuarantined => QuarantineCause::FutureSchema,
-    }
-}
-
-/// The one cycle before the recovery claims the first tick and leaves the claim open.
-fn cycles_before_recovery(subject: WakeSubject) -> Vec<DrainedReminders> {
-    vec![DrainedReminders {
-        subject,
-        claim: Some(CommittedClaim::First),
-        settlement: Some(ReminderSettlement::Refused(seeded_cause(subject))),
-    }]
-}
-
-/// The new hosting epoch adopts the open claim. A recovered ledger consumes its two ticks and is
-/// then idle; a quarantined one refuses in each cycle.
-fn cycles_after_recovery(subject: WakeSubject) -> Vec<DrainedReminders> {
-    let cycle = |claim, settlement| DrainedReminders {
-        subject,
-        claim,
-        settlement,
-    };
-    match subject {
-        WakeSubject::CorruptRecovered => vec![
-            cycle(
-                Some(CommittedClaim::Adopted),
-                Some(ReminderSettlement::ConsumedBeforeReplay),
-            ),
-            cycle(
-                Some(CommittedClaim::First),
-                Some(ReminderSettlement::Consumed),
-            ),
-            cycle(None, None),
-        ],
-        WakeSubject::FutureSchemaQuarantined => {
-            let refused = Some(ReminderSettlement::Refused(seeded_cause(subject)));
-            let mut cycles = vec![cycle(None, refused); RECOVERY_CYCLES];
-            cycles[0].claim = Some(CommittedClaim::Adopted);
-            cycles
-        }
-    }
-}
-
-/// A call that the ledger itself refused.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RefusedCredit {
-    pub(super) barrier: Barrier,
-    pub(super) call: CallId,
-    pub(super) subject: WakeSubject,
-    pub(super) cause: QuarantineCause,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct ReminderCycle {
-    pub(super) barrier: Barrier,
-    pub(super) drained: DrainedReminders,
-}
-
-/// Quarantine evidence that the transcript does not carry.
-#[derive(Clone, Debug, Default)]
-pub(super) struct QuarantineEvidence {
-    pub(super) sent: BTreeMap<CallId, WakeSubject>,
-    pub(super) refused: Vec<RefusedCredit>,
-    pub(super) stopped: Vec<StoppedCredit>,
-    /// The cause that the caller read from each signed refusal.
-    denials: BTreeMap<CallId, QuarantineCause>,
-    pub(super) cycles: Vec<ReminderCycle>,
-    /// Barrier of the first restart, which deploys the corrected release.
-    pub(super) corrected_at: Option<Barrier>,
-}
 
 impl QuarantineEvidence {
     /// The outcome of a call that its ledger answered with `reply`.
@@ -452,143 +372,7 @@ pub(super) struct C06Report {
 
 impl C06Report {
     pub(super) fn verify(&self) -> Result<(), LawViolation> {
-        let Some(corrected_at) = self.evidence.corrected_at else {
-            return Err(self.violated(
-                CampaignLaw::FaultsExercised,
-                "C-06 never deployed the corrected release".to_owned(),
-            ));
-        };
-        self.verify_refusals(corrected_at)?;
-        self.verify_reminder_cycles(corrected_at)
-    }
-
-    const fn violated(&self, law: CampaignLaw, detail: String) -> LawViolation {
-        LawViolation {
-            law,
-            seed: self.transcript.seed,
-            detail,
-        }
-    }
-
-    /// Whether the caller received the refusal of `subject` that `refused` recorded.
-    fn denied(&self, subject: WakeSubject, during: impl Fn(Barrier) -> bool) -> bool {
-        self.evidence.refused.iter().any(|refused| {
-            refused.subject == subject
-                && during(refused.barrier)
-                && self.evidence.denials.get(&refused.call) == Some(&refused.cause)
-        })
-    }
-
-    fn applies_in_quarantine(&self, event: &TimelineEvent, corrected_at: Barrier) -> bool {
-        let TimelineEventKind::EffectApplied(effect) = &event.kind else {
-            return false;
-        };
-        match self.evidence.sent[&effect.call] {
-            WakeSubject::CorruptRecovered => event.barrier < corrected_at,
-            WakeSubject::FutureSchemaQuarantined => true,
-        }
-    }
-
-    fn verify_refusals(&self, corrected_at: Barrier) -> Result<(), LawViolation> {
-        let law = CampaignLaw::CaseRefusalsTyped;
-        if let Some(stopped) = self.evidence.stopped.first() {
-            return Err(self.violated(law, format!("C-06 credit stopped untyped: {stopped:?}")));
-        }
-        if let Some(refused) = self
-            .evidence
-            .refused
-            .iter()
-            .find(|refused| refused.cause != seeded_cause(refused.subject))
-        {
-            return Err(self.violated(law, format!("C-06 refused with a wrong cause: {refused:?}")));
-        }
-        if let Some(refused) = self.evidence.refused.iter().find(|refused| {
-            refused.subject == WakeSubject::CorruptRecovered && refused.barrier >= corrected_at
-        }) {
-            return Err(self.violated(
-                law,
-                format!("C-06 corrected release still refused {refused:?}"),
-            ));
-        }
-        if let Some(denial) = self
-            .evidence
-            .denials
-            .iter()
-            .find(|(call, cause)| **cause != seeded_cause(self.evidence.sent[call]))
-        {
-            return Err(self.violated(law, format!("C-06 caller read a wrong cause: {denial:?}")));
-        }
-        if let Some(attempt) = self
-            .transcript
-            .attempts
-            .iter()
-            .chain([&self.transcript.recovery_probe])
-            .find(|attempt| {
-                (attempt.outcome == CallerOutcome::Denied)
-                    != self.evidence.denials.contains_key(&attempt.call)
-            })
-        {
-            return Err(self.violated(
-                law,
-                format!("C-06 outcome disagrees with the signed reply: {attempt:?}"),
-            ));
-        }
-        if let Some(event) = self
-            .transcript
-            .timeline
-            .iter()
-            .find(|event| self.applies_in_quarantine(event, corrected_at))
-        {
-            return Err(self.violated(
-                law,
-                format!("C-06 quarantined ledger applied a call: {event:?}"),
-            ));
-        }
-        for subject in SUBJECTS {
-            if !self.denied(subject, |barrier| barrier < corrected_at) {
-                return Err(self.violated(
-                    law,
-                    format!("C-06 caller saw no refusal of {subject:?} before the recovery"),
-                ));
-            }
-        }
-        if !self.denied(WakeSubject::FutureSchemaQuarantined, |barrier| {
-            barrier >= corrected_at
-        }) {
-            return Err(self.violated(
-                law,
-                "C-06 caller saw no refusal of the future schema after the recovery".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn verify_reminder_cycles(&self, corrected_at: Barrier) -> Result<(), LawViolation> {
-        for subject in SUBJECTS {
-            let (before, after): (Vec<ReminderCycle>, Vec<ReminderCycle>) = self
-                .evidence
-                .cycles
-                .iter()
-                .filter(|cycle| cycle.drained.subject == subject)
-                .cloned()
-                .partition(|cycle| cycle.barrier < corrected_at);
-            for (cycles, expected) in [
-                (before, cycles_before_recovery(subject)),
-                (after, cycles_after_recovery(subject)),
-            ] {
-                if !cycles
-                    .iter()
-                    .map(|cycle| &cycle.drained)
-                    .eq(expected.iter())
-                {
-                    return Err(self.violated(
-                        CampaignLaw::WakeFollowsPolicy,
-                        format!("C-06 reminder cycles {cycles:?} differ from {expected:?}"),
-                    ));
-                }
-            }
-        }
-        Ok(())
+        self.evidence.verify(&self.transcript)
     }
 }
 
@@ -609,6 +393,9 @@ pub(super) fn run_c06_sim(
 #[cfg(test)]
 mod tests {
     use super::super::CampaignCase;
+    use super::super::durable_evidence::{
+        CommittedClaim, QuarantineCause, ReminderSettlement, StoppedCredit,
+    };
     use super::super::fault::plan_for;
     use super::super::law::{ExpectedSubstrate, judge};
     use super::*;
@@ -768,6 +555,105 @@ mod tests {
             .verify()
             .expect_err("a credit that stopped untyped must be rejected");
         assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
+    }
+
+    #[test]
+    fn sim_c06_rejects_an_apply_and_a_denial_of_a_call_that_was_never_sent() {
+        let unsent = CallId(u32::MAX);
+        let mut applied = healthy_report(seed(0x0486_0006));
+        applied.transcript.timeline.push(TimelineEvent {
+            barrier: applied.evidence.corrected_at.expect("a corrected release"),
+            kind: TimelineEventKind::EffectApplied(AppliedEffect {
+                call: unsent,
+                writer: Peer::Host,
+                session: 1,
+                epoch: 0,
+                value: 1,
+            }),
+        });
+        let mut denied = healthy_report(seed(0x0486_0006));
+        denied
+            .evidence
+            .denials
+            .insert(unsent, QuarantineCause::Decode);
+
+        for report in [applied, denied] {
+            let violation = report
+                .verify()
+                .expect_err("an answer to an unsent call must be rejected");
+            assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
+        }
+    }
+
+    /// One edit to healthy C-06 evidence and a part of the detail that must reject it.
+    struct RefusalEdit {
+        edit: fn(&mut C06Report),
+        detail: &'static str,
+    }
+
+    /// The remaining refusals still satisfy every other check, so only the comparison with the
+    /// transcript, the sent calls and the denials can see each edit.
+    #[test]
+    fn sim_c06_rejects_refusal_evidence_that_omits_repeats_or_misplaces_a_call() {
+        let edits = [
+            RefusalEdit {
+                edit: |report| {
+                    let _omitted = report.evidence.refused.pop();
+                },
+                detail: "but the evidence names",
+            },
+            RefusalEdit {
+                edit: |report| {
+                    let mut repeated = report.evidence.refused[0];
+                    repeated.barrier = report.evidence.corrected_at.expect("a corrected release");
+                    repeated.subject = WakeSubject::FutureSchemaQuarantined;
+                    repeated.cause = QuarantineCause::FutureSchema;
+                    report.evidence.refused.insert(0, repeated);
+                },
+                detail: "but the evidence names",
+            },
+            RefusalEdit {
+                edit: |report| {
+                    let call = report.transcript.recovery_probe.call;
+                    assert_eq!(
+                        report.evidence.sent.get(&call),
+                        Some(&WakeSubject::CorruptRecovered),
+                        "the probe reaches the recovered ledger"
+                    );
+                    report.transcript.refusals.push(Refusal {
+                        call,
+                        observer: Peer::Host,
+                        kind: HostRefusal::Quarantined,
+                    });
+                    report.evidence.refused.push(RefusedCredit {
+                        barrier: report.evidence.corrected_at.expect("a corrected release"),
+                        call,
+                        subject: WakeSubject::FutureSchemaQuarantined,
+                        cause: QuarantineCause::FutureSchema,
+                    });
+                },
+                detail: "was not sent to",
+            },
+            RefusalEdit {
+                edit: |report| {
+                    let omitted = report.evidence.refused.pop().expect("a refused call");
+                    report
+                        .transcript
+                        .refusals
+                        .retain(|refusal| refusal.call != omitted.call);
+                },
+                detail: "that no ledger recorded",
+            },
+        ];
+        for RefusalEdit { edit, detail } in edits {
+            let mut report = healthy_report(seed(0x0486_0006));
+            edit(&mut report);
+            let violation = report
+                .verify()
+                .expect_err("incomplete refusal evidence must be rejected");
+            assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
+            assert!(violation.detail.contains(detail), "{violation}");
+        }
     }
 
     #[test]
