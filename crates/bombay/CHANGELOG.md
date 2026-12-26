@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.24.0...bombay-rs-v0.24.1) - 2026-12-26
+
+### Added
+
+- feat!(application,macros): generic and async method actors, RemoteProtocol, PeriodicActor, and supervised-by-default pools ([#1052](https://github.com/devrandom-labs/bombay/pull/1052))
+
+### Fixed
+
+- *(remote)* port the C-06 ledger host to RemoteProtocol ([#486](https://github.com/devrandom-labs/bombay/pull/486)) ([#1054](https://github.com/devrandom-labs/bombay/pull/1054))
+- *(remote)* keep a full query budget from failing node startup ([#1036](https://github.com/devrandom-labs/bombay/pull/1036)) ([#1040](https://github.com/devrandom-labs/bombay/pull/1040))
+
+### Other
+
+- *(remote)* live C-06 quarantine and missed wake on Fjall (#486 Step 3f) ([#1053](https://github.com/devrandom-labs/bombay/pull/1053))
+- *(entity)* count only the test thread's allocations (#889 Step 2) ([#1050](https://github.com/devrandom-labs/bombay/pull/1050))
+- *(sim)* point the architecture and user guide at bombay::testing::sim (#965 Step 3) ([#1051](https://github.com/devrandom-labs/bombay/pull/1051))
+- *(remote)* live C-05 crash between commit and relay on Fjall (#486 Step 3e) ([#1049](https://github.com/devrandom-labs/bombay/pull/1049))
+- *(deps)* add allocation-counter dev-dependency (#889 Step 1) ([#1046](https://github.com/devrandom-labs/bombay/pull/1046))
+- *(remote)* SIM C-06 incompatible state and missed wake (#486 Step 3c) ([#1044](https://github.com/devrandom-labs/bombay/pull/1044))
+
 ## [0.24.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.23.0...bombay-rs-v0.24.0) - 2026-12-25
 
 ### Other
