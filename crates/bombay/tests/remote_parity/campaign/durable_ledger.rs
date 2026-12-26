@@ -26,7 +26,7 @@ pub(super) enum LedgerEvent {
 }
 
 /// The codec release that a host deploys.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum CodecRelease {
     /// Cannot decode [`SeedMark::Unreadable`].
     Defective,
@@ -169,7 +169,7 @@ impl Handle<Seed> for RecipientLedger {
 }
 
 /// One delivered reminder tick.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Wake {
     pub(super) reminder: u32,
     pub(super) due: u64,

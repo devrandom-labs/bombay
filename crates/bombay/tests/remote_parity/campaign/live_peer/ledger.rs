@@ -34,8 +34,8 @@ use crate::remote_adapter::{
 use crate::{ActorRef, App, LocalCallError, LocalClient, RegisteredActor};
 
 use super::super::super::peer::{
-    CALLER_AID, HOST_AID, HostPolicy, ParityCallerIdentity, ProofMode, endpoints_for,
-    host_identity, parity_deployment, parse_aid, roots_for, spawn_stdin_lines,
+    CALLER_AID, HOST_AID, HostPolicy, ParityCallerIdentity, ParityHostIdentity, ProofMode,
+    endpoints_for, host_identity, parity_deployment, parse_aid, roots_for, spawn_stdin_lines,
 };
 use super::super::durable_ledger::{Credit, OriginLedger, RecipientLedger};
 use super::super::durable_sim::{
@@ -204,7 +204,35 @@ pub(in super::super) fn ledger_host_routes() -> Vec<String> {
     ]
 }
 
-fn open_store(directory: &Path) -> Store<FjallStore> {
+/// The identity of a durable caller child.
+pub(super) fn caller_identity(addr: &str, certs: &Path) -> ParityCallerIdentity {
+    let network = Network::client(endpoints_for(certs, "caller", addr), roots_for(certs));
+    ParityCallerIdentity::new(
+        parse_aid(CALLER_AID),
+        network,
+        Arc::new(AtomicU8::new(ProofMode::Authentic as u8)),
+    )
+    .with_max_route_ttl(CAMPAIGN_ROUTE_TTL_MILLIS)
+}
+
+/// The identity of a durable host child, which records each refusal in `observed`.
+pub(super) fn recording_identity(
+    addr: &str,
+    certs: &Path,
+    generation: u8,
+    observed: &Arc<Mutex<Vec<CampaignLine>>>,
+) -> RecordingHostIdentity<ParityHostIdentity> {
+    RecordingHostIdentity {
+        inner: host_identity(addr, certs, HostPolicy::AllowAll),
+        observed: Arc::clone(observed),
+        generation: NonZeroU64::new(u64::from(generation))
+            .expect("durable host generations start at one"),
+        caller_grant: Arc::new(AtomicU8::new(CallerGrant::Authorized as u8)),
+        schema_version: Arc::new(AtomicU64::new(NonZeroU64::MIN.get())),
+    }
+}
+
+pub(in super::super) fn open_store(directory: &Path) -> Store<FjallStore> {
     FjallStore::builder(directory)
         .open()
         .expect("the ledger child opens its store")
@@ -215,14 +243,7 @@ pub(super) async fn run_host(addr: &str, certs: &Path, launch: &LedgerHostLaunch
     let observed = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(DeliveryGate::new(()));
     let host = parse_aid(HOST_AID);
-    let identity = RecordingHostIdentity::<_> {
-        inner: host_identity(addr, certs, HostPolicy::AllowAll),
-        observed: Arc::clone(&observed),
-        generation: NonZeroU64::new(u64::from(launch.generation))
-            .expect("ledger host generations start at one"),
-        caller_grant: Arc::new(AtomicU8::new(CallerGrant::Authorized as u8)),
-        schema_version: Arc::new(AtomicU64::new(NonZeroU64::MIN.get())),
-    };
+    let identity = recording_identity(addr, certs, launch.generation, &observed);
     let app = App::new()
         .store(open_store(&launch.store))
         .test_identity(identity)
@@ -274,19 +295,20 @@ pub(super) async fn run_host(addr: &str, certs: &Path, launch: &LedgerHostLaunch
                     .expect("the ledger host republishes discovery");
                 emit(&CampaignLine::Synced);
             }
-            counter @ (LiveHostCommand::Revoke
+            other @ (LiveHostCommand::Revoke
             | LiveHostCommand::RestoreGrant
             | LiveHostCommand::SaturateMailbox(_)
             | LiveHostCommand::ReleaseGate
             | LiveHostCommand::Shutdown
-            | LiveHostCommand::SetSchemaVersion(_)) => {
-                panic!("the ledger host has no counter for {counter:?}")
+            | LiveHostCommand::SetSchemaVersion(_)
+            | LiveHostCommand::DrainReminders { .. }) => {
+                panic!("the ledger host does not serve {other:?}")
             }
         }
     }
 }
 
-const fn read_timeout(budget: CallBudget) -> Duration {
+pub(super) const fn call_timeout(budget: CallBudget) -> Duration {
     match budget {
         CallBudget::Campaign => CAMPAIGN_CALL_TIMEOUT,
         CallBudget::Recovery => RECOVERY_CALL_TIMEOUT,
@@ -300,18 +322,20 @@ async fn read_settled(
 ) -> Result<Option<u64>, CallerOutcome> {
     reader
         .clone()
-        .with_timeout(read_timeout(budget))
+        .with_timeout(call_timeout(budget))
         .settled(call)
         .await
         .map_err(|error| classify_remote_call(Err(error)))
 }
 
-/// Read until the reader answers; nothing was sent while the route is unknown, and a read never
+/// Read until the route answers; nothing was sent while the route is unknown, and a read never
 /// mutates, so `Unreachable` and `Uncertain` retry within the phase bound.
-async fn warm_route(reader: &RemoteRef<LedgerReader, ParityCallerIdentity>) -> CampaignLine {
+pub(super) async fn warm_route<Value>(
+    read: impl AsyncFn() -> Result<Value, CallerOutcome>,
+) -> CampaignLine {
     let deadline = phase_deadline();
     loop {
-        match read_settled(reader, WARM_UP_CALL, CallBudget::Campaign).await {
+        match read().await {
             Ok(_) => return CampaignLine::RouteWarm,
             Err(
                 CallerOutcome::RefusedPreSend(PreSendRefusal::Unreachable)
@@ -325,13 +349,7 @@ async fn warm_route(reader: &RemoteRef<LedgerReader, ParityCallerIdentity>) -> C
 pub(super) async fn run_caller(addr: &str, certs: &Path, store: &Path) {
     let caller = parse_aid(CALLER_AID);
     let host = parse_aid(HOST_AID);
-    let network = Network::client(endpoints_for(certs, "caller", addr), roots_for(certs));
-    let identity = ParityCallerIdentity::new(
-        caller.clone(),
-        network,
-        Arc::new(AtomicU8::new(ProofMode::Authentic as u8)),
-    )
-    .with_max_route_ttl(CAMPAIGN_ROUTE_TTL_MILLIS);
+    let identity = caller_identity(addr, certs);
     let app = App::new()
         .store(open_store(store))
         .test_identity(identity)
@@ -374,9 +392,14 @@ pub(super) async fn run_caller(addr: &str, certs: &Path, store: &Path) {
                 let read = read_settled(&reader, call, budget).await;
                 emit(&CampaignLine::SettledRead(SettledRead { call, read }));
             }
-            LiveCallerCommand::WarmRoute { .. } => emit(&warm_route(&reader).await),
-            counter @ (LiveCallerCommand::Call(_) | LiveCallerCommand::CallBatch(_)) => {
-                panic!("the ledger caller has no counter for {counter:?}")
+            LiveCallerCommand::WarmRoute { .. } => {
+                let read = async || read_settled(&reader, WARM_UP_CALL, CallBudget::Campaign).await;
+                emit(&warm_route(read).await);
+            }
+            other @ (LiveCallerCommand::Call(_)
+            | LiveCallerCommand::CallBatch(_)
+            | LiveCallerCommand::CallDirect { .. }) => {
+                panic!("the ledger caller does not serve {other:?}")
             }
         }
     }

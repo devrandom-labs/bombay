@@ -1,5 +1,6 @@
-//! C-06 on SIM: the recipient holds persisted state that its codec cannot replay. A corrected
-//! release recovers one ledger and the reminder ticks that it missed; the other stays quarantined.
+//! C-06: the recipient holds persisted state that its codec cannot replay. A corrected release
+//! recovers one ledger and the reminder ticks that it missed; the other stays quarantined. This
+//! module runs the case on SIM and checks the evidence of both substrates.
 
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -10,11 +11,10 @@ use parking_lot::Mutex;
 use crate::sim::{PacketId, ScenarioEvent};
 
 use super::super::sim_runner::CALL_DEADLINE;
-use super::durable_ledger::{CodecRelease, Credit};
+use super::durable_ledger::{CodecRelease, Credit, Wake};
 use super::durable_sim::{
-    CommittedClaim, DirectCredit, DrainedReminders, DurableSimConfig, DurableSimHost,
-    DurableSimInput, DurableSimObservation, DurableSimRole, LedgerReply, QuarantineCause,
-    RecipientDedup, ReminderSettlement, seed_subjects,
+    DurableSimConfig, DurableSimHost, DurableSimInput, DurableSimObservation, DurableSimRole,
+    LedgerReply, RecipientDedup, seed_sim_subjects,
 };
 use super::fault::{Fault, FaultPlan, Peer, PlacedFault};
 use super::law::{
@@ -25,14 +25,18 @@ use super::law::{
 };
 use super::sim_runner::step_delta;
 use super::sim_topology::{SimTopology, delivered_packets, host_id_peer};
+use super::wake_subjects::{
+    CommittedClaim, DirectCredit, DrainedReminders, QuarantineCause, ReminderSettlement,
+    StoppedCredit,
+};
 use super::{CampaignSeed, Substrate};
 
-const SUBJECTS: [WakeSubject; 2] = [
+pub(super) const SUBJECTS: [WakeSubject; 2] = [
     WakeSubject::CorruptRecovered,
     WakeSubject::FutureSchemaQuarantined,
 ];
 /// Most reminder cycles of one subject after the heal; one cycle delivers one tick.
-const RECOVERY_CYCLES: usize = 8;
+pub(super) const RECOVERY_CYCLES: usize = 8;
 
 const fn seeded_cause(subject: WakeSubject) -> QuarantineCause {
     match subject {
@@ -81,29 +85,57 @@ fn cycles_after_recovery(subject: WakeSubject) -> Vec<DrainedReminders> {
 
 /// A call that the ledger itself refused.
 #[derive(Clone, Copy, Debug)]
-struct RefusedCredit {
-    barrier: Barrier,
-    call: CallId,
-    subject: WakeSubject,
-    cause: QuarantineCause,
+pub(super) struct RefusedCredit {
+    pub(super) barrier: Barrier,
+    pub(super) call: CallId,
+    pub(super) subject: WakeSubject,
+    pub(super) cause: QuarantineCause,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ReminderCycle {
-    barrier: Barrier,
-    drained: DrainedReminders,
+#[derive(Clone, Debug)]
+pub(super) struct ReminderCycle {
+    pub(super) barrier: Barrier,
+    pub(super) drained: DrainedReminders,
 }
 
 /// Quarantine evidence that the transcript does not carry.
 #[derive(Clone, Debug, Default)]
-struct QuarantineEvidence {
-    sent: BTreeMap<CallId, WakeSubject>,
-    refused: Vec<RefusedCredit>,
+pub(super) struct QuarantineEvidence {
+    pub(super) sent: BTreeMap<CallId, WakeSubject>,
+    pub(super) refused: Vec<RefusedCredit>,
+    pub(super) stopped: Vec<StoppedCredit>,
     /// The cause that the caller read from each signed refusal.
     denials: BTreeMap<CallId, QuarantineCause>,
-    cycles: Vec<ReminderCycle>,
+    pub(super) cycles: Vec<ReminderCycle>,
     /// Barrier of the first restart, which deploys the corrected release.
-    corrected_at: Option<Barrier>,
+    pub(super) corrected_at: Option<Barrier>,
+}
+
+impl QuarantineEvidence {
+    /// The outcome of a call that its ledger answered with `reply`.
+    pub(super) fn answered(&mut self, call: CallId, reply: LedgerReply) -> CallerOutcome {
+        match reply {
+            LedgerReply::Applied(value) => CallerOutcome::Completed(value),
+            LedgerReply::Quarantined(cause) => {
+                self.denials.insert(call, cause);
+                CallerOutcome::Denied
+            }
+            LedgerReply::Settled(_) => panic!("a direct credit does not read, got {reply:?}"),
+        }
+    }
+
+    pub(super) const fn fired(&self, subject: WakeSubject, wake: Wake) -> WakeFired {
+        WakeFired {
+            reminder: wake.reminder,
+            due: wake.due,
+            fired_at: C06_RECOVERED_AT_MS,
+            subject,
+            phase: match self.corrected_at {
+                None => WakePhase::WhileQuarantined,
+                Some(_) => WakePhase::AfterRecovery,
+            },
+        }
+    }
 }
 
 struct SentCredit {
@@ -138,7 +170,8 @@ impl QuarantineCluster {
         let store = recipient.store();
         let topology = SimTopology::boot(DurableSimConfig::new(DurableSimRole::Origin), recipient);
         // The host reads a ledger only when a call or a reminder cycle names it.
-        seed_subjects(store, topology.endpoint(Peer::Host)).expect("the seeding runtime starts");
+        seed_sim_subjects(store, topology.endpoint(Peer::Host))
+            .expect("the seeding runtime starts");
         Self {
             seed,
             topology,
@@ -172,8 +205,8 @@ impl QuarantineCluster {
     }
 
     fn record_observation(&mut self, observer: Peer, observation: &DurableSimObservation) {
-        match *observation {
-            DurableSimObservation::Applied { call, value } => self.timeline.push(TimelineEvent {
+        match observation {
+            &DurableSimObservation::Applied { call, value } => self.timeline.push(TimelineEvent {
                 barrier: self.barrier,
                 kind: TimelineEventKind::EffectApplied(AppliedEffect {
                     call,
@@ -183,7 +216,7 @@ impl QuarantineCluster {
                     value,
                 }),
             }),
-            DurableSimObservation::Quarantined {
+            &DurableSimObservation::Quarantined {
                 call,
                 subject,
                 cause,
@@ -200,24 +233,20 @@ impl QuarantineCluster {
                     cause,
                 });
             }
-            DurableSimObservation::Answered { call, reply } => {
+            DurableSimObservation::CreditStopped(stopped) => {
+                self.evidence.stopped.push(stopped.clone());
+            }
+            &DurableSimObservation::Answered { call, reply } => {
                 let earlier = self.answers.insert(call, reply);
                 assert_eq!(earlier, None, "one call has one answer");
             }
-            DurableSimObservation::Woke { subject, wake } => self.wakes.push(WakeFired {
-                reminder: wake.reminder,
-                due: wake.due,
-                fired_at: C06_RECOVERED_AT_MS,
-                subject,
-                phase: match self.evidence.corrected_at {
-                    None => WakePhase::WhileQuarantined,
-                    Some(_) => WakePhase::AfterRecovery,
-                },
-            }),
+            &DurableSimObservation::Woke { subject, wake } => {
+                self.wakes.push(self.evidence.fired(subject, wake));
+            }
             DurableSimObservation::RemindersDrained(drained) => {
                 self.evidence.cycles.push(ReminderCycle {
                     barrier: self.barrier,
-                    drained,
+                    drained: drained.clone(),
                 });
             }
             DurableSimObservation::ReplayRejected => {
@@ -280,19 +309,11 @@ impl QuarantineCluster {
     /// deadline.
     fn settle(&mut self, sent: &SentCredit) -> Vec<PacketId> {
         let delivered = self.deliver_all_due();
-        let outcome = match self.answers.remove(&sent.call) {
-            Some(LedgerReply::Applied(value)) => CallerOutcome::Completed(value),
-            Some(LedgerReply::Quarantined(cause)) => {
-                self.evidence.denials.insert(sent.call, cause);
-                CallerOutcome::Denied
-            }
-            Some(reply @ LedgerReply::Settled(_)) => {
-                panic!("a direct credit does not read, got {reply:?}")
-            }
-            None => {
-                self.advance_clock_by(CALL_DEADLINE + Duration::from_secs(1));
-                CallerOutcome::Uncertain
-            }
+        let outcome = if let Some(reply) = self.answers.remove(&sent.call) {
+            self.evidence.answered(sent.call, reply)
+        } else {
+            self.advance_clock_by(CALL_DEADLINE + Duration::from_secs(1));
+            CallerOutcome::Uncertain
         };
         self.attempts.push(Attempt {
             call: sent.call,
@@ -320,6 +341,7 @@ impl QuarantineCluster {
             .last()
             .expect("a reminder cycle reports its result")
             .drained
+            .clone()
     }
 
     /// Prove that both ledgers are quarantined before any fault. The cycle claims the ticks that
@@ -398,14 +420,14 @@ impl QuarantineCluster {
         }
     }
 
-    fn finish(mut self) -> C06SimReport {
+    fn finish(mut self) -> C06Report {
         for subject in SUBJECTS {
             self.recover_reminders(subject);
         }
         self.next_barrier();
         self.credit(WakeSubject::CorruptRecovered, 1 + (self.seed.value % 7));
         let recovery_probe = self.attempts.pop().expect("the recovery probe settles");
-        C06SimReport {
+        C06Report {
             evidence: self.evidence,
             transcript: CampaignTranscript {
                 seed: self.seed,
@@ -423,12 +445,12 @@ impl QuarantineCluster {
     }
 }
 
-pub(super) struct C06SimReport {
+pub(super) struct C06Report {
     pub(super) transcript: CampaignTranscript,
-    evidence: QuarantineEvidence,
+    pub(super) evidence: QuarantineEvidence,
 }
 
-impl C06SimReport {
+impl C06Report {
     pub(super) fn verify(&self) -> Result<(), LawViolation> {
         let Some(corrected_at) = self.evidence.corrected_at else {
             return Err(self.violated(
@@ -469,6 +491,9 @@ impl C06SimReport {
 
     fn verify_refusals(&self, corrected_at: Barrier) -> Result<(), LawViolation> {
         let law = CampaignLaw::CaseRefusalsTyped;
+        if let Some(stopped) = self.evidence.stopped.first() {
+            return Err(self.violated(law, format!("C-06 credit stopped untyped: {stopped:?}")));
+        }
         if let Some(refused) = self
             .evidence
             .refused
@@ -545,6 +570,7 @@ impl C06SimReport {
                 .cycles
                 .iter()
                 .filter(|cycle| cycle.drained.subject == subject)
+                .cloned()
                 .partition(|cycle| cycle.barrier < corrected_at);
             for (cycles, expected) in [
                 (before, cycles_before_recovery(subject)),
@@ -552,8 +578,8 @@ impl C06SimReport {
             ] {
                 if !cycles
                     .iter()
-                    .map(|cycle| cycle.drained)
-                    .eq(expected.iter().copied())
+                    .map(|cycle| &cycle.drained)
+                    .eq(expected.iter())
                 {
                     return Err(self.violated(
                         CampaignLaw::WakeFollowsPolicy,
@@ -571,7 +597,7 @@ pub(super) fn run_c06_sim(
     seed: CampaignSeed,
     plan: &FaultPlan,
     release: CodecRelease,
-) -> C06SimReport {
+) -> C06Report {
     let mut cluster = QuarantineCluster::boot(seed, release);
     cluster.refuse_both_subjects(step_delta(seed, 0));
     for placed in plan.faults() {
@@ -594,7 +620,7 @@ mod tests {
         }
     }
 
-    fn healthy_report(seed: CampaignSeed) -> C06SimReport {
+    fn healthy_report(seed: CampaignSeed) -> C06Report {
         let plan = plan_for(seed);
         let report = run_c06_sim(seed, &plan, CodecRelease::Defective);
         judge(&plan, ExpectedSubstrate::Sim, &report.transcript)
@@ -623,7 +649,7 @@ mod tests {
     #[test]
     fn sim_c06_scenario_checks_reject_inverted_reports() {
         let seed = seed(0x0486_0006);
-        let rejected = |invert: fn(&mut C06SimReport)| {
+        let rejected = |invert: fn(&mut C06Report)| {
             let mut report = healthy_report(seed);
             invert(&mut report);
             report
@@ -725,6 +751,26 @@ mod tests {
     }
 
     #[test]
+    fn sim_c06_rejects_a_credit_that_stopped_without_a_typed_cause() {
+        let mut report = healthy_report(seed(0x0486_0006));
+        report.evidence.stopped.push(StoppedCredit {
+            direct: DirectCredit {
+                credit: Credit {
+                    call: CallId(1),
+                    by: 1,
+                },
+                subject: WakeSubject::CorruptRecovered,
+            },
+            error: "a store failure".to_owned(),
+        });
+
+        let violation = report
+            .verify()
+            .expect_err("a credit that stopped untyped must be rejected");
+        assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
+    }
+
+    #[test]
     fn sim_c06_reminder_checks_reject_each_changed_cycle() {
         let seed = seed(0x0486_0006);
         let cycles = healthy_report(seed).evidence.cycles.len();
@@ -747,9 +793,12 @@ mod tests {
                 Some(ReminderSettlement::ConsumedBeforeReplay) | None => {
                     Some(ReminderSettlement::Consumed)
                 }
-                Some(ReminderSettlement::Consumed) => None,
+                Some(ReminderSettlement::Consumed | ReminderSettlement::Unexpected(_)) => None,
             };
-            for inverted in [missing, unclaimed, unsettled] {
+            let mut unexpected = healthy_report(seed);
+            unexpected.evidence.cycles[index].drained.settlement =
+                Some(ReminderSettlement::Unexpected("a store failure".to_owned()));
+            for inverted in [missing, unclaimed, unsettled, unexpected] {
                 let violation = inverted
                     .verify()
                     .expect_err("a changed reminder cycle must be rejected");

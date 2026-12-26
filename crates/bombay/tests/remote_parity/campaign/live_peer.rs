@@ -52,9 +52,13 @@ use crate::{
 
 #[cfg(feature = "durable")]
 mod ledger;
+#[cfg(feature = "durable")]
+mod quarantine;
 
 #[cfg(feature = "durable")]
-pub(super) use ledger::{LedgerHostLaunch, ledger_host_routes};
+pub(super) use ledger::{LedgerHostLaunch, ledger_host_routes, open_store};
+#[cfg(feature = "durable")]
+pub(super) use quarantine::{SubjectHostLaunch, subject_host_routes};
 
 use super::super::peer::{
     CALLER_AID, HOST_AID, HostPolicy, ParityCallerIdentity, ParityHostIdentity, ProofMode,
@@ -64,12 +68,16 @@ use super::super::peer::{
 #[cfg(feature = "durable")]
 use super::durable_ledger::Credit;
 #[cfg(feature = "durable")]
-use super::durable_sim::LedgerDrain;
+use super::durable_sim::{LedgerDrain, LedgerReply};
 use super::fault::{AclBlock, AclDirection, RestrictedAcl, RouterPolicy};
+#[cfg(feature = "durable")]
+use super::law::WakeSubject;
 use super::law::{
     AttemptOrigin, CallId, CallerOutcome, CampaignMethod, HostRefusal, PreSendRefusal,
     classify_remote_call,
 };
+#[cfg(feature = "durable")]
+use super::wake_subjects::{DirectCredit, QuarantineCause, ReminderDrain, StoppedCredit};
 use super::{HostRetirement, HostShutdown};
 
 pub(super) const ENV_ROLE: &str = "BOMBAY_CAMPAIGN_ROLE";
@@ -116,6 +124,11 @@ pub(super) enum CampaignRole {
     LedgerCaller(PathBuf),
     #[cfg(feature = "durable")]
     LedgerHost(LedgerHostLaunch),
+    /// C-06: a caller without a store of its own.
+    #[cfg(feature = "durable")]
+    SubjectCaller,
+    #[cfg(feature = "durable")]
+    SubjectHost(SubjectHostLaunch),
 }
 
 /// Emitted by every peer child right after `App::start()`; `runtime_id` is the mesh
@@ -219,6 +232,32 @@ pub(super) enum CampaignLine {
     /// The calls that the recipient ledger has settled.
     #[cfg(feature = "durable")]
     LedgerSettled(Vec<CallId>),
+    /// C-06: the ledger itself refused this credit.
+    #[cfg(feature = "durable")]
+    Quarantined(QuarantinedCredit),
+    #[cfg(feature = "durable")]
+    CreditStopped(StoppedCredit),
+    #[cfg(feature = "durable")]
+    DirectSettled(DirectSettlement),
+    #[cfg(feature = "durable")]
+    RemindersDrained(ReminderDrain),
+}
+
+/// One direct credit that a quarantined ledger refused on the host.
+#[cfg(feature = "durable")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct QuarantinedCredit {
+    pub(super) call: CallId,
+    pub(super) subject: WakeSubject,
+    pub(super) cause: QuarantineCause,
+}
+
+/// The signed reply that the caller read for one direct credit, or why it read none.
+#[cfg(feature = "durable")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct DirectSettlement {
+    pub(super) call: CallId,
+    pub(super) reply: Result<LedgerReply, CallerOutcome>,
 }
 
 /// What the caller learned when it asked the recipient ledger for the total after `call`.
@@ -254,6 +293,12 @@ pub(super) enum LiveCallerCommand {
         call: CallId,
         budget: CallBudget,
     },
+    /// C-06: credit one persisted ledger without the outbox.
+    #[cfg(feature = "durable")]
+    CallDirect {
+        direct: DirectCredit,
+        budget: CallBudget,
+    },
 }
 
 /// Restart is never a peer command: the orchestrator SIGKILLs and respawns the child.
@@ -270,6 +315,12 @@ pub(super) enum LiveHostCommand {
     ReportLedger,
     #[cfg(feature = "durable")]
     RepublishDiscovery,
+    /// C-06: run one reminder cycle at this authority time.
+    #[cfg(feature = "durable")]
+    DrainReminders {
+        subject: WakeSubject,
+        now_ms: u64,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -976,6 +1027,10 @@ pub(super) async fn run_from_env() {
         CampaignRole::LedgerCaller(store) => ledger::run_caller(&addr, &certs, &store).await,
         #[cfg(feature = "durable")]
         CampaignRole::LedgerHost(launch) => ledger::run_host(&addr, &certs, &launch).await,
+        #[cfg(feature = "durable")]
+        CampaignRole::SubjectCaller => quarantine::run_caller(&addr, &certs).await,
+        #[cfg(feature = "durable")]
+        CampaignRole::SubjectHost(launch) => quarantine::run_host(&addr, &certs, &launch).await,
     }
 }
 
@@ -1264,7 +1319,8 @@ async fn run_caller(addr: &str, certs: &Path) {
             #[cfg(feature = "durable")]
             ledger @ (LiveCallerCommand::CommitDurable(_)
             | LiveCallerCommand::DrainOutbox { .. }
-            | LiveCallerCommand::ReadSettled { .. }) => {
+            | LiveCallerCommand::ReadSettled { .. }
+            | LiveCallerCommand::CallDirect { .. }) => {
                 panic!("the counter caller has no ledger for {ledger:?}")
             }
         }
@@ -1556,7 +1612,9 @@ async fn run_host(addr: &str, certs: &Path, launch: HostLaunch) {
                 emit(&CampaignLine::Synced);
             }
             #[cfg(feature = "durable")]
-            LiveHostCommand::ReportLedger | LiveHostCommand::RepublishDiscovery => {
+            LiveHostCommand::ReportLedger
+            | LiveHostCommand::RepublishDiscovery
+            | LiveHostCommand::DrainReminders { .. } => {
                 panic!("the counter host has no ledger")
             }
         }

@@ -188,6 +188,7 @@ impl DurableSimCluster {
             DurableSimObservation::ReplayRejected => count(&mut self.evidence.replay_rejections),
             DurableSimObservation::OutboxDrained(drained) => self.evidence.drains.push(*drained),
             DurableSimObservation::Quarantined { .. }
+            | DurableSimObservation::CreditStopped(_)
             | DurableSimObservation::Answered { .. }
             | DurableSimObservation::Woke { .. }
             | DurableSimObservation::RemindersDrained(_) => {
