@@ -49,13 +49,15 @@ use super::super::sim_runner::{
     CALL_DEADLINE, PACKET_LIMIT, REPLAY_CAPACITY, SECRET, SimRoute, protocol_name, proves_reply,
     proves_request, request_binding, signed_datagram, sim_deployment, sim_network,
 };
+use super::durable_evidence::{
+    Credit, DirectCredit, DrainedOutbox, DrainedReminders, QuarantineCause, StoppedCredit,
+};
 use super::durable_ledger::{
-    CampaignCodec, CodecRelease, Credit, LedgerState, OriginLedger, RecipientLedger, Wake,
+    CampaignCodec, CodecRelease, LedgerState, OriginLedger, RecipientLedger, Wake,
 };
 use super::law::{C06_RECOVERED_AT_MS, CallId, WakeSubject};
 use super::wake_subjects::{
-    DirectCredit, DrainedReminders, QuarantineCause, StoppedCredit, SubjectEntity, credit_subject,
-    drain_subject, seed_subjects, subject_id,
+    SubjectEntity, credit_subject, drain_subject, seed_subjects, subject_id,
 };
 
 /// Scheduler passes of one host turn, as in the `durable_whitebox` simulation.
@@ -145,15 +147,6 @@ pub(super) enum LedgerReply {
     Applied(u64),
     Settled(Option<u64>),
     Quarantined(QuarantineCause),
-}
-
-/// What one completed relay cycle left behind.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct DrainedOutbox {
-    pub(super) remaining: usize,
-    pub(super) quarantined: usize,
-    pub(super) dead_lettered: usize,
-    pub(super) fenced: usize,
 }
 
 #[derive(Debug)]

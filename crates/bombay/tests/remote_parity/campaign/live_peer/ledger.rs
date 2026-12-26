@@ -37,7 +37,8 @@ use super::super::super::peer::{
     CALLER_AID, HOST_AID, HostPolicy, ParityCallerIdentity, ParityHostIdentity, ProofMode,
     endpoints_for, host_identity, parity_deployment, parse_aid, roots_for, spawn_stdin_lines,
 };
-use super::super::durable_ledger::{Credit, OriginLedger, RecipientLedger};
+use super::super::durable_evidence::Credit;
+use super::super::durable_ledger::{OriginLedger, RecipientLedger};
 use super::super::durable_sim::{
     LEDGER_ID, ORIGIN_FAMILY, RECIPIENT_FAMILY, commit_credit, drain_cycle, ledger_namespace,
     recipient_scope, relay_config,

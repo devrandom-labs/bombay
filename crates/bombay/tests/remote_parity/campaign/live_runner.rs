@@ -18,6 +18,9 @@ use std::path::PathBuf;
 use super::super::network_support::certificates::directory as certs_directory;
 use super::super::zenoh_runner::{ChildGuard, allocate_unique_localhost_addr};
 use super::artifact::DEFAULT_CAMPAIGN_SEED;
+use super::durable_evidence::DurableEvidence;
+#[cfg(feature = "durable")]
+use super::durable_evidence::{RefusedCredit, StoppedCredit};
 #[cfg(feature = "durable")]
 use super::durable_ledger::CodecRelease;
 use super::fault::{
@@ -40,14 +43,10 @@ use super::live_peer::{
 use super::live_peer::{
     LedgerHostLaunch, SubjectHostLaunch, ledger_host_routes, subject_host_routes,
 };
-#[cfg(feature = "durable")]
-use super::quarantine_runner::RefusedCredit;
 use super::sim_runner::step_delta;
-#[cfg(feature = "durable")]
-use super::wake_subjects::StoppedCredit;
 use super::{
-    CampaignCase, CampaignRunOutcome, CampaignRunner, CampaignSeed, LiveIdentity, LiveStep,
-    OsIsolation, PeerGeneration, RouteWarmth, SchemaProbe, Substrate,
+    CampaignCase, CampaignRunner, CampaignSeed, LiveIdentity, LiveStep, OsIsolation,
+    PeerGeneration, RouteWarmth, SchemaProbe, Substrate,
 };
 
 const CHILD_TEST_NAME: &str = "remote_adapter::parity::campaign::campaign_live_peer";
@@ -79,10 +78,10 @@ pub(super) const fn supports_case(case: CampaignCase) -> bool {
 /// Separate-OS-binary mTLS Zenoh implementation of [`CampaignRunner`].
 pub(super) struct CampaignLiveRunner;
 
-impl CampaignLiveRunner {
-    /// Run `plan` over separate OS binaries; every post-`HealAll` warm-up read is a schedule
-    /// step, so [`judge`](super::law::judge) reports a cold route from the stored transcript.
-    pub(super) fn run_checked(seed: CampaignSeed, plan: &FaultPlan) -> CampaignRunOutcome {
+impl CampaignRunner for CampaignLiveRunner {
+    /// Run `plan` over separate OS binaries. The transcript carries every step and all durable
+    /// evidence, so [`judge`](super::law::judge) reaches the same verdict on a stored artifact.
+    fn run(&self, seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
         assert!(
             supports_case(seed.case),
             "live campaign runner does not drive {:?} yet",
@@ -104,12 +103,6 @@ impl CampaignLiveRunner {
             CampaignCase::InvalidIdentityAndAbsentActorFlood => cluster.run_c10(plan),
             other => panic!("live campaign runner does not drive {other:?} yet"),
         }
-    }
-}
-
-impl CampaignRunner for CampaignLiveRunner {
-    fn run(&self, seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscript {
-        Self::run_checked(seed, plan).transcript
     }
 }
 
@@ -860,26 +853,25 @@ impl LiveCluster {
         self,
         sim_only_skipped: Vec<PlacedFault>,
         recovery_probe: Attempt,
-    ) -> CampaignRunOutcome {
-        CampaignRunOutcome {
-            transcript: CampaignTranscript {
-                seed: self.seed,
-                substrate: Substrate::SeparateOsBinaries(OsIsolation {
-                    orchestrator_pid: std::process::id(),
-                    generations: self.generations,
-                    identities: self.identities,
-                    schedule: self.schedule,
-                }),
-                attempts: self.attempts,
-                timeline: self.timeline,
-                refusals: self.refusals,
-                durable_after_recovery: Vec::new(),
-                wakes: Vec::new(),
-                exercised_plan: self.exercised_plan,
-                sim_only_skipped,
-                recovery_probe,
-            },
-            scenario_check: Ok(()),
+        durable: Option<DurableEvidence>,
+    ) -> CampaignTranscript {
+        CampaignTranscript {
+            seed: self.seed,
+            substrate: Substrate::SeparateOsBinaries(OsIsolation {
+                orchestrator_pid: std::process::id(),
+                generations: self.generations,
+                identities: self.identities,
+                schedule: self.schedule,
+                durable: durable.map(Box::new),
+            }),
+            attempts: self.attempts,
+            timeline: self.timeline,
+            refusals: self.refusals,
+            durable_after_recovery: Vec::new(),
+            wakes: Vec::new(),
+            exercised_plan: self.exercised_plan,
+            sim_only_skipped,
+            recovery_probe,
         }
     }
 
@@ -921,7 +913,7 @@ impl LiveCluster {
         self.schedule.push(LiveStep::WarmRoute(warmth));
     }
 
-    fn run_c03(mut self, plan: &FaultPlan) -> CampaignRunOutcome {
+    fn run_c03(mut self, plan: &FaultPlan) -> CampaignTranscript {
         let live = for_live(plan);
         let mut pending = live.faults.iter().copied().peekable();
 
@@ -973,10 +965,10 @@ impl LiveCluster {
         let recovery_probe =
             self.call(AttemptOrigin::Authorized, probe_delta, CallBudget::Recovery);
 
-        self.finish_transcript(live.sim_only, recovery_probe)
+        self.finish_transcript(live.sim_only, recovery_probe, None)
     }
 
-    fn run_c04(mut self, plan: &FaultPlan) -> CampaignRunOutcome {
+    fn run_c04(mut self, plan: &FaultPlan) -> CampaignTranscript {
         let live = for_live(plan);
         let mut pending = live.faults.iter().copied().peekable();
         let mut shutdown = SaturatedShutdown::Pending;
@@ -1011,10 +1003,10 @@ impl LiveCluster {
         let recovery_probe =
             self.call(AttemptOrigin::Authorized, probe_delta, CallBudget::Recovery);
 
-        self.finish_transcript(live.sim_only, recovery_probe)
+        self.finish_transcript(live.sim_only, recovery_probe, None)
     }
 
-    fn run_c08(mut self, plan: &FaultPlan) -> CampaignRunOutcome {
+    fn run_c08(mut self, plan: &FaultPlan) -> CampaignTranscript {
         let live = for_live(plan);
         let mut pending = live.faults.iter().copied().peekable();
         let roll_schema_step = u8::try_from(1 + (self.seed.value % 4)).expect("1..=4 fits in u8");
@@ -1062,10 +1054,10 @@ impl LiveCluster {
             CallBudget::Recovery,
         );
 
-        self.finish_transcript(live.sim_only, recovery_probe)
+        self.finish_transcript(live.sim_only, recovery_probe, None)
     }
 
-    fn run_c10(mut self, plan: &FaultPlan) -> CampaignRunOutcome {
+    fn run_c10(mut self, plan: &FaultPlan) -> CampaignTranscript {
         let live = for_live(plan);
         let mut pending = live.faults.iter().copied().peekable();
         for step in 0..HEAL_ALL_STEP.0 {
@@ -1088,7 +1080,7 @@ impl LiveCluster {
         let recovery_probe =
             self.call(AttemptOrigin::Authorized, probe_delta, CallBudget::Recovery);
 
-        self.finish_transcript(live.sim_only, recovery_probe)
+        self.finish_transcript(live.sim_only, recovery_probe, None)
     }
 }
 
