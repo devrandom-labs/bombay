@@ -27,7 +27,11 @@ pub struct RequestSequence {
 }
 
 impl RequestSequence {
-    /// Allocate a sequence. The first is zero and `u64::MAX` is reserved.
+    /// The first sequence a session allocates.
+    pub const FIRST: u64 = 0;
+
+    /// Allocate a sequence. The first is [`Self::FIRST`] and `u64::MAX` is
+    /// reserved.
     ///
     /// # Errors
     /// Returns `SequenceExhausted` without changing state at the reserved value.

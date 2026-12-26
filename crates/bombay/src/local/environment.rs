@@ -7,7 +7,10 @@ use crate::local::ingress::{
     Admission, AdmissionClosure, IngressMode, LocalInbox, StandardIngress, collect_retired_ingress,
 };
 use crate::local::observation::TerminationObservations;
-use crate::local::settlement::{ActionSettlementOf, CapabilityRetirement, CommitActions};
+use crate::local::settlement::{
+    ActionSettlementOf, CapabilityRetirement, CommitActions, EventSource, Publication,
+    PublicationNotice, SettlementSource, acquire_continuation, take_owner_cancellation,
+};
 use crate::local::timers::LocalTimers;
 use crate::observe::Observation;
 use crate::termination::{
@@ -17,7 +20,7 @@ use behavior::{
     Behavior, BehaviorAddr, BehaviorMessage, BehaviorSettlements, ClassifySettlement,
     Interpretation, InterpretationProgress, Never, Protocol, SourceCustody, SourceProgress,
 };
-use bombay_address::{AddressSpace, ClaimError, Lease, Reservation};
+use bombay_address::{AddressSpace, ClaimError, Reservation};
 use bombay_engine::{ActionsOf, ActiveEnvironment, Environment};
 use communication::{Config, Consumer, ControlSender, Drained, Received, mailbox_channel};
 use core::future::{pending, poll_fn};
@@ -29,7 +32,6 @@ use std::any::Any;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::sync::oneshot;
-use tokio::sync::oneshot::error::TryRecvError;
 use tokio::task::{JoinError, coop};
 
 impl<B, U, Descendants> LocalResidual<B, U, Descendants>
@@ -467,6 +469,13 @@ where
     }
 }
 
+/// The interpreter an active incarnation holds until it retires.
+fn installed<I>(interpreter: &mut Option<I>) -> &mut I {
+    interpreter
+        .as_mut()
+        .expect("the active incarnation owns its interpreter")
+}
+
 #[allow(
     refining_impl_trait,
     reason = "Bombay's concrete Tokio environment refines executor-neutral Engine futures"
@@ -503,17 +512,21 @@ where
             OwnerCancellation(Option<OwnerCancellation>),
         }
 
+        installed(&mut self.interpreter).release_settled();
         loop {
+            let interpreter = installed(&mut self.interpreter);
+            let continuation =
+                acquire_continuation::<B, I>(interpreter, &mut self.owner_cancellation).await;
+            if let Some(acquired) = continuation {
+                return acquired;
+            }
             let cancellation = async {
                 match self.owner_cancellation.as_mut() {
                     Some(receiver) => receiver.await.ok(),
                     None => pending().await,
                 }
             };
-            let interpreter = self
-                .interpreter
-                .as_mut()
-                .expect("the active incarnation owns its interpreter");
+            let interpreter = installed(&mut self.interpreter);
             let deadline = interpreter.next_deadline();
             let acquired = {
                 let mut cancellation = pin!(cancellation);
@@ -567,12 +580,7 @@ where
                     return ControlFlow::Break(LocalRetirementRequest::CapabilityFailed(failure));
                 }
                 Acquired::Deadline => {
-                    if let Some(event) = self
-                        .interpreter
-                        .as_mut()
-                        .expect("the active incarnation owns its interpreter")
-                        .pop_due(Instant::now())
-                    {
+                    if let Some(event) = installed(&mut self.interpreter).pop_due(Instant::now()) {
                         self.next_event_source = EventSource::Mailbox;
                         return ControlFlow::Continue(Some(event));
                     }
@@ -603,6 +611,12 @@ where
     // already in flight completes before this acquisition boundary is reached.
     async fn next_source(&mut self) -> ControlFlow<LocalRetirementRequest, Option<B::Event>> {
         loop {
+            let interpreter = installed(&mut self.interpreter);
+            let continuation =
+                acquire_continuation::<B, I>(interpreter, &mut self.owner_cancellation).await;
+            if let Some(acquired) = continuation {
+                return acquired;
+            }
             let cancellation = async {
                 match self.owner_cancellation.as_mut() {
                     Some(receiver) => receiver.await.ok(),
@@ -612,12 +626,7 @@ where
             let acquired = {
                 let mut cancellation = pin!(cancellation);
                 let mut mailbox = pin!(coop::cooperative(self.inbox.recv_source()));
-                let mut local = pin!(
-                    self.interpreter
-                        .as_mut()
-                        .expect("the active incarnation owns its interpreter")
-                        .next_local_event()
-                );
+                let mut local = pin!(installed(&mut self.interpreter).next_local_event());
                 poll_fn(|context| {
                     if let Poll::Ready(request) = cancellation.as_mut().poll(context) {
                         return Poll::Ready(Err(request));
@@ -721,15 +730,8 @@ where
     }
 
     fn publish(&mut self) -> ControlFlow<Self::RetirementRequest, ()> {
-        if let Some(receiver) = self.owner_cancellation.as_mut() {
-            match receiver.try_recv() {
-                Ok(request) => {
-                    self.owner_cancellation = None;
-                    return ControlFlow::Break(LocalRetirementRequest::OwnerCancellation(request));
-                }
-                Err(TryRecvError::Closed) => self.owner_cancellation = None,
-                Err(TryRecvError::Empty) => {}
-            }
+        if let Some(request) = take_owner_cancellation(&mut self.owner_cancellation) {
+            return ControlFlow::Break(request);
         }
         let publication = self.publication.take();
         match publication {
@@ -1087,54 +1089,6 @@ pub(crate) struct LocalEnvironment<
     retired_ingress: Option<Drained<B::Event, Mode::Retired>>,
     unread_owner_cancellation: Option<()>,
     residual: Option<LocalResidual<B, Mode::Retired, I::Retired>>,
-}
-
-enum PublicationNotice<P> {
-    Unobserved,
-    Notify(P),
-}
-
-enum Publication<P, A: Eq + Hash, Endpoint> {
-    Pending {
-        reservation: Reservation<A, Endpoint>,
-        publication_notice: PublicationNotice<P>,
-        endpoint: Endpoint,
-    },
-    Published(Lease<A, Endpoint>),
-}
-
-/// Next service entitlement; pending polls never advance it.
-#[derive(Clone, Copy)]
-enum EventSource {
-    Mailbox,
-    Local,
-    Timer,
-}
-
-impl EventSource {
-    fn order(self) -> [Self; 3] {
-        match self {
-            Self::Mailbox => [Self::Mailbox, Self::Local, Self::Timer],
-            Self::Local => [Self::Local, Self::Timer, Self::Mailbox],
-            Self::Timer => [Self::Timer, Self::Mailbox, Self::Local],
-        }
-    }
-}
-
-// Settlement has its own eligibility set and must not reset ordinary service.
-#[derive(Clone, Copy)]
-enum SettlementSource {
-    Control,
-    Local,
-}
-
-impl SettlementSource {
-    fn order(self) -> [Self; 2] {
-        match self {
-            Self::Control => [Self::Control, Self::Local],
-            Self::Local => [Self::Local, Self::Control],
-        }
-    }
 }
 
 /// The only local value with mailbox ingress and address ownership.

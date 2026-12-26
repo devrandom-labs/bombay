@@ -17,6 +17,7 @@ filter = """
 | (binary_id(=bombay-rs::aggregate) & test(=aggregates_need_a_store_and_a_registration))
 | (binary_id(=bombay-rs::aggregate) & test(=read_only_entities_have_no_write_or_lifecycle_methods))
 | (binary_id(=bombay-rs::app) & test(=looking_up_an_unregistered_actor_does_not_compile))
+| (binary_id(=bombay-rs::app_actor_answer) & test(=an_actor_answer_method_is_neither_async_nor_read_only))
 | (binary_id(=bombay-rs::application_client_authoring) & test(=application_shutdown_requires_its_original_event_capability))
 | (binary_id(=bombay-rs::application_client_authoring) & test(=root_clients_preserve_authority_and_protocol_denials))
 | (binary_id(=bombay-rs::application_shutdown) & test(=shutdown_requires_a_present_unambiguous_lane))

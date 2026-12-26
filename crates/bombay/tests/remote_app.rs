@@ -26,6 +26,7 @@ use network_support::silent_peer::SilentPeer;
 use network_support::startup::ExpectStarted;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 
 const HOST: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -600,6 +601,93 @@ async fn an_exposed_worker_pool_and_supervised_actor_answer_peers() {
     })
     .await
     .expect("both exposures finish in bound");
+}
+
+/// A remote actor whose one pool worker stays busy until its gate opens.
+#[derive(Clone, Debug)]
+struct Turnstile {
+    passed: u64,
+    entered: Arc<Semaphore>,
+    gate: Arc<Semaphore>,
+}
+
+#[bombay::actor(remote)]
+impl Turnstile {
+    fn pass(&mut self) -> ActorAnswer<Self> {
+        self.entered.add_permits(1);
+        let gate = Arc::clone(&self.gate);
+        Answer::then(
+            async move {
+                gate.acquire()
+                    .await
+                    .expect("the gate stays open for the test")
+                    .forget();
+            },
+            |turnstile: &mut Self, ()| {
+                turnstile.passed += 1;
+            },
+        )
+    }
+
+    const fn passed(&self) -> u64 {
+        self.passed
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shedding_pool_answers_a_peer_with_an_authenticated_overload() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let entered = Arc::new(Semaphore::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let turnstile = Turnstile {
+            passed: 0,
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+        };
+        let host = App::new()
+            .test_identity(SimulatedMeshIdentity::new(
+                aid(HOST),
+                deployment(),
+                host_network,
+                SECRET,
+            ))
+            .actor(turnstile.workers(1).backlog(0).shed_on_full().expose())
+            .start()
+            .await
+            .expect_started("the shedding pool starts");
+        let caller = caller(caller_network, SECRET).await;
+        let remote = caller.remote::<Turnstile>(aid(HOST));
+        // With no backlog, a call that arrives while the worker starts is shed.
+        while matches!(remote.passed().await, Err(RemoteCallError::Overloaded)) {
+            sleep(READY_POLL).await;
+        }
+
+        let held = remote.pass();
+        tokio::pin!(held);
+        // Probing only once the worker holds the call keeps the two calls
+        // from racing to the pool, where the probe could shed the held one.
+        tokio::select! {
+            biased;
+            early = &mut held => panic!("the gate is closed, got {early:?}"),
+            assigned = entered.acquire() => assigned.expect("the entry stays open").forget(),
+        }
+        let probe = remote.passed().await;
+        assert!(
+            matches!(probe, Err(RemoteCallError::Overloaded)),
+            "expected an authenticated overload, got {probe:?}"
+        );
+
+        gate.add_permits(1);
+        held.await.expect("the held call answers");
+        // The overloaded host stayed reachable: the same route answers again.
+        let passed = remote.passed().await.expect("the freed worker answers");
+        assert_eq!(passed, 1);
+        caller.shutdown().await.expect("the caller retires");
+        host.shutdown().await.expect("the host retires");
+    })
+    .await
+    .expect("the overload settles in bound");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

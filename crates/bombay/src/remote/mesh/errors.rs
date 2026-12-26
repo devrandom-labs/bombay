@@ -142,6 +142,11 @@ pub enum RemoteCallError<ProviderError: Error + 'static> {
     /// The target node authenticated a denial; the method never ran.
     #[error("the target node denied the request: {0}")]
     Denied(AuthorizationDenial),
+    /// The target node authenticated that it shed the call under load; the
+    /// method never ran. The node is reachable and its route stays cached, so
+    /// a later attempt can succeed.
+    #[error("the target node shed the request under load")]
+    Overloaded,
     /// The request was sent and its outcome is unknown.
     #[error("the request was sent and its outcome is unknown")]
     Uncertain(#[source] RemoteUncertainty<ProviderError>),

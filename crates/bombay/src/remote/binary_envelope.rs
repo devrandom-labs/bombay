@@ -229,7 +229,9 @@ pub(crate) fn decode_binary_committed_reply<Output: DeserializeOwned>(
     let decoded = decode_domain_reply_frame::<WireBinding, ()>(split.header_json)
         .map_err(map_reply_codec_error)?;
     match decoded {
-        DecodedReplyFrame::Accepted { .. } => Err(EnvelopeError::Binding),
+        DecodedReplyFrame::Accepted { .. } | DecodedReplyFrame::Overloaded { .. } => {
+            Err(EnvelopeError::Binding)
+        }
         DecodedReplyFrame::Committed {
             bombay, responder, ..
         } => {
@@ -255,7 +257,9 @@ pub(crate) fn peek_binary_reply_head(
     let decoded = decode_domain_reply_frame::<WireBinding, ()>(split.header_json)
         .map_err(map_reply_codec_error)?;
     match decoded {
-        DecodedReplyFrame::Accepted { .. } => Err(EnvelopeError::Binding),
+        DecodedReplyFrame::Accepted { .. } | DecodedReplyFrame::Overloaded { .. } => {
+            Err(EnvelopeError::Binding)
+        }
         DecodedReplyFrame::Committed {
             bombay, responder, ..
         } => {

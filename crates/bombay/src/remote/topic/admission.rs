@@ -27,12 +27,13 @@ use super::super::mesh::{
 };
 use super::super::{discovery, json};
 use super::bounded_deadline;
+use crate::domain::wire::topic::{TopicCodecError, WireTopicPublication};
 use crate::ports::identity::{
-    ActorHost, ActorName, DeploymentId, NodeAid, Operation, OperationName, OperationPermission,
-    PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RequestBinding, RequestScope,
-    RuntimeSessionId,
+    ActorHost, ActorName, DeploymentId, EvidenceClaims, NodeAid, Operation, OperationName,
+    OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    RequestScope, RuntimeSessionId,
 };
-use crate::ports::topic::TopicName;
+use crate::ports::topic::{TopicName, TopicPublicationBinding};
 
 const TOPIC_ADMISSION_OPERATION: &str = "subscribe";
 const TOPIC_ADMISSION_PREFIX: &str = "bombay/v1";
@@ -80,6 +81,66 @@ pub enum TopicReplayCompleteness {
     },
 }
 
+/// The publishing session whose buffered frames a topic admission reply
+/// carries (`B6`).
+///
+/// A replayed frame carries its sequence and payload only. The publisher
+/// node signs the whole reply, so a subscriber that verified the reply holds
+/// the metadata that session's live publications carry, and rebuilds each
+/// replayed frame's [`TopicPublicationBinding`] from it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TopicPublisherMeta {
+    session: WireTopicPublication,
+}
+
+impl TopicPublisherMeta {
+    /// Describe the session `publication` belongs to; its own sequence is
+    /// never read back.
+    pub(super) fn of(publication: &TopicPublicationBinding) -> Self {
+        Self {
+            session: WireTopicPublication::from(publication),
+        }
+    }
+
+    /// Whether `publication` is one of this session's:
+    /// [the same session](TopicPublicationBinding::same_session) in
+    /// deployment, tenant, topic, contract, schema version, publisher and
+    /// epoch.
+    ///
+    /// The authority a publication carries (grant issuer, revision and
+    /// expiry) is its own: this reply states the session's authority when it
+    /// was signed, which a publication sent earlier or later need not share.
+    #[must_use]
+    pub fn publishes(&self, publication: &TopicPublicationBinding) -> bool {
+        self.session()
+            .is_ok_and(|session| session.same_session(publication))
+    }
+
+    /// The validated metadata this session's publications carried when the
+    /// reply was signed. Its sequence names no publication.
+    pub(super) fn session(&self) -> Result<TopicPublicationBinding, TopicCodecError> {
+        self.session.clone().into_binding()
+    }
+
+    /// The validated metadata of `frame`: what this session's publications
+    /// carried when the reply was signed, under `frame`'s sequence.
+    ///
+    /// # Errors
+    /// Returns the first field the publisher sent that fails validation, or
+    /// [`TopicCodecError::ExhaustedSequence`] for a frame at `u64::MAX`.
+    pub fn binding(
+        &self,
+        frame: &TopicReplayedFrame,
+    ) -> Result<TopicPublicationBinding, TopicCodecError> {
+        if frame.sequence == u64::MAX {
+            return Err(TopicCodecError::ExhaustedSequence);
+        }
+        let mut binding = self.session()?;
+        binding.sequence = frame.sequence;
+        Ok(binding)
+    }
+}
+
 /// Verified response from a publisher/router topic admission & replay query (`B6`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TopicSubscriptionAdmission {
@@ -89,6 +150,17 @@ pub struct TopicSubscriptionAdmission {
     pub replayed: Vec<TopicReplayedFrame>,
     /// Whether `replayed` exhausts the publisher's current buffer or requires pagination.
     pub completeness: TopicReplayCompleteness,
+    /// The session that published `replayed`; `None` from a publisher that
+    /// predates this field.
+    #[serde(default)]
+    pub publisher: Option<TopicPublisherMeta>,
+}
+
+/// A verified admission reply beside the evidence its publisher node signed
+/// it under.
+pub(super) struct SignedTopicAdmission {
+    pub(super) admission: TopicSubscriptionAdmission,
+    pub(super) evidence: Arc<EvidenceClaims>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,11 +204,12 @@ pub(super) fn topic_admission_key(
 /// [`MeshIdentity::authorize_topic_subscribe`] verification to [`Mesh::admit_topic_subscription`].
 pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     mesh: &Mesh<Id>,
-    topic: &TopicName,
+    session: &TopicPublicationBinding,
     gate_protocol: &ProtocolName,
     replay_buffer: &VecDeque<TopicReplayedFrame>,
     retained: Charged<Query>,
 ) {
+    let topic = &session.topic;
     let query = &retained.original;
     let (Some(payload), Some(proof)) = (query.payload(), query.attachment()) else {
         return;
@@ -176,8 +249,9 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
                 .is_none_or(|after| frame.sequence > after)
         })
         .collect();
+    let publisher = TopicPublisherMeta::of(session);
     let Some(reply_bytes) =
-        fit_paginated_admission_reply(topic.as_str(), &binding, &candidates, limits)
+        fit_paginated_admission_reply(&publisher, &binding, &candidates, limits)
     else {
         return;
     };
@@ -196,7 +270,7 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
 }
 
 fn fit_paginated_admission_reply(
-    topic_name: &str,
+    publisher: &TopicPublisherMeta,
     binding: &RequestBinding,
     candidates: &[&TopicReplayedFrame],
     limits: &json::Limits,
@@ -235,9 +309,10 @@ fn fit_paginated_admission_reply(
             },
         };
         let reply = TopicSubscriptionAdmission {
-            topic: topic_name.to_owned(),
+            topic: publisher.session.topic().to_owned(),
             replayed,
             completeness,
+            publisher: Some(publisher.clone()),
         };
         if let Ok(encoded) = envelope::encode_reply(binding, &reply)
             && json::check(&encoded, &[], limits).is_ok()
@@ -427,6 +502,20 @@ impl<Id: MeshIdentity> Mesh<Id> {
         after_sequence: Option<u64>,
         timeout: Duration,
     ) -> Result<TopicSubscriptionAdmission, RemoteCallError<Id::Error>> {
+        self.request_signed_topic_admission(publisher, topic, after_sequence, timeout)
+            .await
+            .map(|signed| signed.admission)
+    }
+
+    /// [`Self::request_topic_subscription_admission`], keeping the evidence
+    /// `publisher` signed its reply under.
+    pub(super) async fn request_signed_topic_admission(
+        self: &Arc<Self>,
+        publisher: &NodeAid,
+        topic: &TopicName,
+        after_sequence: Option<u64>,
+        timeout: Duration,
+    ) -> Result<SignedTopicAdmission, RemoteCallError<Id::Error>> {
         if !self.assurance_matches() {
             return Err(RemoteCallError::Refused(RemoteRefusal::Assurance));
         }
@@ -490,13 +579,16 @@ impl<Id: MeshIdentity> Mesh<Id> {
                         return Err(RemoteCallError::Denied(denial));
                     }
                     VerifiedReplyKind::Reply => {
-                        let decoded: TopicSubscriptionAdmission =
+                        let admission: TopicSubscriptionAdmission =
                             envelope::decode_reply(&verified.protected, &binding).map_err(
                                 |cause| {
                                     RemoteCallError::Uncertain(RemoteUncertainty::Envelope(cause))
                                 },
                             )?;
-                        return Ok(decoded);
+                        return Ok(SignedTopicAdmission {
+                            admission,
+                            evidence: verified.claims,
+                        });
                     }
                 },
                 Err(uncertainty) => {
@@ -511,7 +603,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
 mod tests {
     use core::num::NonZeroUsize;
 
-    use super::super::tests::subscribe_binding;
+    use super::super::tests::{session, subscribe_binding};
     use super::*;
 
     const REPLY_BYTES: usize = 2_048;
@@ -534,7 +626,8 @@ mod tests {
     fn fit(frames: &[TopicReplayedFrame], limits: &json::Limits) -> TopicSubscriptionAdmission {
         let binding = subscribe_binding("subscriber-rt");
         let candidates: Vec<&TopicReplayedFrame> = frames.iter().collect();
-        let encoded = fit_paginated_admission_reply("events/orders", &binding, &candidates, limits)
+        let publisher = TopicPublisherMeta::of(&session());
+        let encoded = fit_paginated_admission_reply(&publisher, &binding, &candidates, limits)
             .expect("the reply envelope fits");
         json::check(&encoded, &[], limits).expect("the receiver accepts the reply");
         envelope::decode_reply(&encoded, &binding).expect("the reply decodes")
@@ -561,6 +654,7 @@ mod tests {
                     topic: "events/orders".to_owned(),
                     replayed: Vec::new(),
                     completeness: TopicReplayCompleteness::OversizedFrame { sequence: 7 },
+                    publisher: Some(TopicPublisherMeta::of(&session())),
                 }
             );
         }
@@ -615,12 +709,67 @@ mod tests {
         let oversized = frame(7, REPLY_BYTES);
         assert_eq!(
             fit_paginated_admission_reply(
-                "events/orders",
+                &TopicPublisherMeta::of(&session()),
                 &binding,
                 &[&oversized],
                 &limited(64, REPLY_BYTES)
             ),
             None
+        );
+    }
+
+    #[test]
+    fn a_reply_names_the_session_each_replayed_frame_belongs_to() {
+        let limits = limited(REPLY_BYTES, REPLY_BYTES);
+        let frames = [frame(5, 16), frame(6, 16)];
+        let publisher = fit(&frames, &limits)
+            .publisher
+            .expect("the reply carries its publishing session");
+
+        for replayed in &frames {
+            assert_eq!(
+                publisher.binding(replayed).expect("the session validates"),
+                TopicPublicationBinding {
+                    sequence: replayed.sequence,
+                    ..session()
+                }
+            );
+        }
+        assert!(matches!(
+            publisher.binding(&frame(u64::MAX, 16)),
+            Err(TopicCodecError::ExhaustedSequence)
+        ));
+    }
+
+    #[test]
+    fn a_reply_from_a_publisher_without_session_metadata_still_decodes() {
+        #[derive(Serialize)]
+        struct EarlierAdmission {
+            topic: String,
+            replayed: Vec<TopicReplayedFrame>,
+            completeness: TopicReplayCompleteness,
+        }
+
+        let binding = subscribe_binding("subscriber-rt");
+        let encoded = envelope::encode_reply(
+            &binding,
+            &EarlierAdmission {
+                topic: "events/orders".to_owned(),
+                replayed: vec![frame(4, 16)],
+                completeness: TopicReplayCompleteness::Complete,
+            },
+        )
+        .expect("the earlier reply encodes");
+        let decoded: TopicSubscriptionAdmission =
+            envelope::decode_reply(&encoded, &binding).expect("the earlier reply decodes");
+        assert_eq!(
+            decoded,
+            TopicSubscriptionAdmission {
+                topic: "events/orders".to_owned(),
+                replayed: vec![frame(4, 16)],
+                completeness: TopicReplayCompleteness::Complete,
+                publisher: None,
+            }
         );
     }
 }

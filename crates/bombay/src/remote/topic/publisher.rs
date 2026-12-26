@@ -137,6 +137,33 @@ pub(super) struct TopicPublisherInner {
 }
 
 impl TopicPublisherInner {
+    /// The signed metadata of what this publisher emits on `mesh` as `sequence`.
+    pub(super) fn binding<Id: MeshIdentity>(
+        &self,
+        mesh: &Mesh<Id>,
+        sequence: u64,
+    ) -> TopicPublicationBinding {
+        let identity = mesh.identity_ref();
+        TopicPublicationBinding {
+            deployment: identity.deployment().clone(),
+            tenant: identity.tenant().clone(),
+            topic: self.topic.clone(),
+            contract: self.contract,
+            schema_version: self.schema_version,
+            publisher: TopicPublisherId {
+                node: identity.node_aid().clone(),
+                principal: identity.principal(),
+                runtime: mesh.runtime_ref().clone(),
+                actor: self.actor.clone(),
+            },
+            epoch: identity.topic_publication_epoch(),
+            sequence,
+            grant_issuer: identity.topic_grant_issuer(&self.topic),
+            authority_revision: identity.topic_authority_revision(&self.topic),
+            expires_at: identity.topic_publication_expires_at(&self.topic),
+        }
+    }
+
     fn lifecycle(&self) -> TopicPublisherLifecycle {
         *self.lifecycle_tx.borrow()
     }
@@ -502,25 +529,8 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
             .issue_topic_sequence(&self.inner.topic, &self.inner.actor)
             .map_err(|SequenceExhausted| TopicPublishError::SequenceExhausted)?;
         let identity = self.mesh.identity_ref();
-        let epoch = identity.topic_publication_epoch();
-        let binding = TopicPublicationBinding {
-            deployment: identity.deployment().clone(),
-            tenant: identity.tenant().clone(),
-            topic: self.inner.topic.clone(),
-            contract: self.inner.contract,
-            schema_version: self.inner.schema_version,
-            publisher: TopicPublisherId {
-                node: identity.node_aid().clone(),
-                principal: identity.principal(),
-                runtime: self.mesh.runtime_ref().clone(),
-                actor: self.inner.actor.clone(),
-            },
-            epoch,
-            sequence,
-            grant_issuer: identity.topic_grant_issuer(&self.inner.topic),
-            authority_revision: identity.topic_authority_revision(&self.inner.topic),
-            expires_at: identity.topic_publication_expires_at(&self.inner.topic),
-        };
+        let binding = self.inner.binding(&self.mesh, sequence);
+        let epoch = binding.epoch;
         let protected = wire_topic::encode_topic_publication(&binding, payload)
             .map_err(TopicPublishError::Encode)?;
         let limits = self.mesh.limits_ref();
@@ -545,13 +555,9 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
             drop(guard);
             return Err(self.lifecycle_publish_error());
         };
-        publisher
-            .put(protected)
-            .attachment(proof.into_vec())
-            .await
-            .map_err(|cause| {
-                TopicPublishError::Uncertain(TopicPublishUncertainty::Transport(cause))
-            })?;
+        // Buffered before it is sent: a replay page answered once this
+        // publication went out always holds it. One whose transport handoff
+        // then fails stays buffered, as uncertain as its error says.
         if let Some(replay_tx) = &self.replay_tx
             && let Ok(payload_json) = serde_json::to_string(payload)
         {
@@ -560,6 +566,13 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
                 payload_json: payload_json.into_boxed_str(),
             });
         }
+        publisher
+            .put(protected)
+            .attachment(proof.into_vec())
+            .await
+            .map_err(|cause| {
+                TopicPublishError::Uncertain(TopicPublishUncertainty::Transport(cause))
+            })?;
         Ok(TopicPublishReceipt {
             topic: self.inner.topic.clone(),
             epoch,

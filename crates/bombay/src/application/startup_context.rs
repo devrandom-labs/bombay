@@ -24,10 +24,10 @@ use super::dynamic_supervisor::{
     DynamicSupervisorRef, HasDynamicSupervisor, SelectDynamicSupervisor,
 };
 use super::endpoint::EndpointRef;
-use super::identity::AppIdentity;
+use super::identity::{AppIdentity, ApplicationIdentity};
 use super::keyed_pool::{HasKeyedPool, KeyedPoolRef, SelectKeyedPool};
 use super::registration::{
-    HasActor, Registration, RegistrationSlot, SelectActor, StartEntry, StartFor,
+    AfterEarlier, HasActor, Registration, RegistrationSlot, SelectActor, StartEntry, StartFor,
     StartRegistrations, StartupRefusal,
 };
 #[cfg(feature = "remote")]
@@ -111,11 +111,14 @@ use crate::remote_adapter::{
 ///     sup: ctx.dynamic_supervisor::<Child, String, _>(),
 /// });
 /// ```
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-pub struct StartupContext<'a, Actors: StartRegistrations, Store, Identity: AppIdentity> {
+///
+/// Generic code names the context with the public bounds alone:
+/// `Actors: Registrations<Identity>` and `Identity: ApplicationIdentity`.
+pub struct StartupContext<'a, Actors, Store, Identity>
+where
+    Actors: Registrations<Identity>,
+    Identity: ApplicationIdentity,
+{
     pub(crate) actors: &'a <Actors as StartRegistrations>::Running,
     pub(crate) custody: &'a Custody,
     #[cfg_attr(
@@ -129,7 +132,7 @@ pub struct StartupContext<'a, Actors: StartRegistrations, Store, Identity: AppId
     pub(crate) store: PhantomData<fn() -> &'a Store>,
 }
 
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> fmt::Debug
+impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity> fmt::Debug
     for StartupContext<'_, Actors, Store, Identity>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -140,11 +143,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> fmt::Debug
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
+impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
     StartupContext<'_, Actors, Store, Identity>
 {
     /// Obtain the typed [`ActorRef`] of an earlier registered actor `Actor`.
@@ -290,15 +289,11 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
 }
 
 #[cfg(feature = "durable")]
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
 impl<Actors, Backend, Codec, Authority, Identity>
     StartupContext<'_, Actors, ConfiguredStore<Backend, Codec, Authority>, Identity>
 where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
+    Actors: Registrations<Identity>,
+    Identity: ApplicationIdentity,
 {
     /// Obtain the cloneable [`Entities`] family handle for an earlier
     /// registered aggregate `Aggregate`.
@@ -434,19 +429,20 @@ where
     Reg: Registration<Store, Identity, Kind> + 'static,
     Kind: 'static,
     Store: Send + 'static,
-    Identity: 'static,
+    Identity: ApplicationIdentity,
 {
-    type Key = <Reg::Entry as StartEntry>::Key;
-    type Started = <Reg::Entry as StartEntry>::Started;
+    type Key = <Reg::Entry as RegistrationSlot>::Key;
+    type Started = <Reg::Entry as RegistrationSlot>::Started;
+    type Start = AfterEarlier;
 
     #[cfg(feature = "remote")]
     fn exposed_protocol() -> Option<&'static str> {
-        <Reg::Entry as StartEntry>::exposed_protocol()
+        <Reg::Entry as RegistrationSlot>::exposed_protocol()
     }
 
     #[cfg(feature = "remote")]
     fn exposed_schema_version() -> NonZeroU64 {
-        <Reg::Entry as StartEntry>::exposed_schema_version()
+        <Reg::Entry as RegistrationSlot>::exposed_schema_version()
     }
 
     #[cfg(feature = "remote")]
@@ -454,7 +450,34 @@ where
         started: &Self::Started,
         mesh: &Arc<Mesh<Id>>,
     ) -> impl Future<Output = Result<Option<Exposure>, MeshStartupError>> + Send {
-        <Reg::Entry as StartEntry>::expose(started, mesh)
+        <Reg::Entry as RegistrationSlot>::expose(started, mesh)
+    }
+}
+
+/// What a [`DeferredRegistration`] runs once every earlier registration
+/// started: a closure given to [`App::actor_with`], or a named
+/// [`StartupBuilder`](super::StartupBuilder) given to
+/// [`App::actor_built`](super::App::actor_built).
+pub(crate) trait BuildRegistration<Older, Store, Identity>: Send + 'static
+where
+    Older: Registrations<Identity>,
+    Identity: ApplicationIdentity,
+{
+    type Built;
+
+    fn build(self, context: &StartupContext<'_, Older, Store, Identity>) -> Self::Built;
+}
+
+impl<Build, Reg, Older, Store, Identity> BuildRegistration<Older, Store, Identity> for Build
+where
+    Older: Registrations<Identity>,
+    Identity: ApplicationIdentity,
+    Build: FnOnce(&StartupContext<'_, Older, Store, Identity>) -> Reg + Send + 'static,
+{
+    type Built = Reg;
+
+    fn build(self, context: &StartupContext<'_, Older, Store, Identity>) -> Reg {
+        self(context)
     }
 }
 
@@ -469,7 +492,7 @@ where
     Store: Send + 'static,
     Kind: 'static,
     Reg: Registration<Store, Identity, Kind> + 'static,
-    Build: FnOnce(&StartupContext<'_, Older, Store, Identity>) -> Reg + Send + 'static,
+    Build: BuildRegistration<Older, Store, Identity, Built = Reg>,
 {
     fn check_entries(&self) -> Result<(), StartupRefusal> {
         let (_newest, older) = self;
@@ -502,7 +525,7 @@ where
             mesh,
             store: PhantomData,
         };
-        let entry = (newest.build)(&context).entry(&newest.store);
+        let entry = newest.build.build(&context).entry(&newest.store);
         entry.check()?;
         #[cfg(feature = "durable")]
         if entry.needs_fault_withdrawal() && custody.mesh_withdraw_tx.is_none() {
@@ -512,7 +535,7 @@ where
         if let Some(claimed) = entry.stream_scope() {
             custody.claim_stream_scope(claimed)?;
         }
-        let started = entry.start(custody).await?;
+        let started = entry.start(custody, mesh).await?;
         Ok((started, older_running))
     }
 }
@@ -527,15 +550,11 @@ pub type DeferredApp<Build, Reg, Kind, Actors, Store, Identity> = App<
     Identity,
 >;
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
 impl<Actors, Store, Identity> App<Actors, Store, Identity>
 where
     Actors: Registrations<Identity>,
     Store: Clone + Send + 'static,
-    Identity: AppIdentity,
+    Identity: ApplicationIdentity,
 {
     /// Register an actor, pool, supervised actor, exposed actor, or aggregate
     /// constructed from a [`StartupContext`] over all earlier registrations (`B1`).
@@ -554,6 +573,14 @@ where
         Reg: Registration<Store, Identity, Kind> + 'static,
         Kind: 'static,
     {
+        self.deferred(build)
+    }
+
+    /// Add one registration built once every earlier registration started.
+    pub(crate) fn deferred<Build, Reg, Kind>(
+        self,
+        build: Build,
+    ) -> DeferredApp<Build, Reg, Kind, Actors, Store, Identity> {
         let store_copy = self.store.clone();
         App {
             actors: (

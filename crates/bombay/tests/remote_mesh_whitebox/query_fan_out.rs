@@ -7,22 +7,23 @@
 
 use core::convert::Infallible;
 use core::future::{Future, ready};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use super::super::super::discovery;
 use super::super::super::envelope::SignedDiscovery;
-use super::super::super::query_execution::FanOutCaller;
+use super::super::super::query_execution::{FanOutCaller, FanOutReadOptions};
 use super::super::{
     CallOutput, InboundCall, Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty,
-    Responder, actor_key, node_key,
+    Responder, ResponderFailure, actor_key, node_key,
 };
 use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::{
     BOUND, CALLER, Double, NODE, OTHER, PROTOCOL, await_route_ready, bound_locator,
-    counter_operation_policy, counter_permission, deployment, listening, open,
+    counter_operation_policy, counter_permission, deployment, listening, open, protocol,
     publish_protocols_discovery,
 };
 use crate::domain::wire::query::{
@@ -31,8 +32,9 @@ use crate::domain::wire::query::{
 };
 use crate::ports::identity::{
     AdvertisementLimits, AdvertisementRouteInput, AdvertisementVersion, AuthorityTime,
-    DeploymentMode, DiscoveryEpoch, ForwardingSupport, NodeAdvertisement, NodeAdvertisementInput,
-    NodeAid, OperationPermission, ProofSubject, ProtectionInput, RuntimeSessionId, TenantId,
+    CompatibilityRequirement, DeploymentMode, DiscoveryEpoch, ForwardingSupport, NodeAdvertisement,
+    NodeAdvertisementInput, NodeAid, OperationPermission, ProofSubject, ProtectionInput,
+    RouteResolution, RuntimeSessionId, TenantId,
 };
 use crate::remote::Network;
 use crate::remote_adapter::envelope;
@@ -330,6 +332,205 @@ async fn fan_out_isolates_single_peer_forged_accepted_and_deduplicates_redirects
         exposure.withdraw().await.unwrap();
         caller.close().await.unwrap();
         rogue.close().await.unwrap();
+        host.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Answers `value` once the overloaded peer has shed its own call.
+struct AfterShedResponder {
+    value: u64,
+    shed: Arc<Semaphore>,
+}
+
+impl Responder for AfterShedResponder {
+    type Error = Infallible;
+
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        counter_permission(method)
+    }
+
+    fn mutability(&self, method: &str) -> Option<OperationMutability> {
+        counter_operation_policy(method).map(|policy| policy.mutability)
+    }
+
+    async fn respond(&self, _call: InboundCall) -> Result<CallOutput, Infallible> {
+        self.shed.acquire().await.unwrap().forget();
+        Ok(CallOutput::encode(&self.value).unwrap())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the responder shed the call")]
+struct Shed;
+
+/// Sheds every call, proving its method never ran.
+struct ShedResponder {
+    shed: Arc<Semaphore>,
+}
+
+impl Responder for ShedResponder {
+    type Error = Shed;
+
+    fn failure(&self, _error: &Shed) -> ResponderFailure {
+        ResponderFailure::Overloaded
+    }
+
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        counter_permission(method)
+    }
+
+    fn mutability(&self, method: &str) -> Option<OperationMutability> {
+        counter_operation_policy(method).map(|policy| policy.mutability)
+    }
+
+    fn respond(&self, _call: InboundCall) -> impl Future<Output = Result<CallOutput, Shed>> {
+        self.shed.add_permits(2);
+        ready(Err(Shed))
+    }
+}
+
+fn assert_only_the_shed_peer_failed(
+    failures: &[super::super::super::query_execution::PeerReadFailure<
+        <SimulatedMeshIdentity as MeshIdentity>::Error,
+    >],
+    shed_aid: &NodeAid,
+) {
+    for failure in failures {
+        assert_eq!(failure.peer, *shed_aid);
+        assert!(
+            matches!(failure.error, RemoteCallError::Overloaded),
+            "expected the authenticated overload, got {:?}",
+            failure.error
+        );
+    }
+}
+
+fn assert_route_still_cached(caller: &Mesh<SimulatedMeshIdentity>, peer: &NodeAid) {
+    let protocol = protocol();
+    let requirement = CompatibilityRequirement {
+        deployment: caller.identity.deployment(),
+        tenant: caller.identity.tenant(),
+        wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+        protocol: &protocol,
+        schema_version: NonZeroU64::MIN,
+    };
+    let cache = caller.route_cache.lock().unwrap();
+    assert!(
+        matches!(
+            cache.resolve(peer, &requirement, caller.route_time()),
+            RouteResolution::Ready { .. }
+        ),
+        "an overloaded peer answered: its route must stay cached"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fan_out_keeps_every_healthy_reply_and_the_route_of_an_overloaded_peer() {
+    timeout(BOUND, async {
+        let host = open(
+            NODE,
+            Network::router(
+                endpoints(&Holder::Router, vec!["localhost:0".to_owned()]),
+                None,
+                deployment_roots(),
+            ),
+            |d| d,
+        )
+        .await;
+        let address = bound_locator(&host).await;
+        let client = || {
+            Network::client(
+                endpoints(&Holder::Caller, vec![address.clone()]),
+                deployment_roots(),
+            )
+        };
+        let second = open(OTHER, client(), |d| d).await;
+        let shedding = open(ALIAS_ONE, client(), |d| d).await;
+        let caller = Arc::new(
+            Mesh::open(
+                SimulatedMeshIdentity::new(CALLER.parse().unwrap(), deployment(), client(), 7),
+                DeploymentMode::ExplicitTest,
+            )
+            .await
+            .unwrap(),
+        );
+        let node_aid: NodeAid = NODE.parse().unwrap();
+        let other_aid: NodeAid = OTHER.parse().unwrap();
+        let shed_aid: NodeAid = ALIAS_ONE.parse().unwrap();
+
+        let shed = Arc::new(Semaphore::new(0));
+        let healthy = |value| AfterShedResponder {
+            value,
+            shed: Arc::clone(&shed),
+        };
+        let first_exposure = host.expose(PROTOCOL, healthy(77)).await.unwrap();
+        let second_exposure = second.expose(PROTOCOL, healthy(78)).await.unwrap();
+        let shed_exposure = shedding
+            .expose(
+                PROTOCOL,
+                ShedResponder {
+                    shed: Arc::clone(&shed),
+                },
+            )
+            .await
+            .unwrap();
+        let _first_discovery =
+            publish_protocols_discovery(&host, &[PROTOCOL], ForwardingSupport::Disabled).await;
+        let _second_discovery =
+            publish_protocols_discovery(&second, &[PROTOCOL], ForwardingSupport::Disabled).await;
+        let _shed_discovery =
+            publish_protocols_discovery(&shedding, &[PROTOCOL], ForwardingSupport::Disabled).await;
+        for peer in [&node_aid, &other_aid, &shed_aid] {
+            let route = actor_key(&deployment(), peer, PROTOCOL).unwrap();
+            await_route_ready(caller.session.native(), route.as_str()).await;
+        }
+        let fan_out = |peers: Vec<NodeAid>| {
+            FanOutCaller::new(
+                Arc::clone(&caller),
+                peers,
+                PROTOCOL,
+                NonZeroU64::MIN,
+                counter_operation_policy,
+            )
+            .unwrap()
+            .with_options(
+                FanOutReadOptions::standard().with_max_responders(NonZeroUsize::new(2).unwrap()),
+            )
+        };
+
+        // Three peers, two responder slots: the overloaded peer settles
+        // first and must not hold a slot a healthy reply needs.
+        let bounded = fan_out(vec![shed_aid.clone(), node_aid.clone(), other_aid.clone()])
+            .read_fan_out::<_, u64>("value", ())
+            .await
+            .unwrap();
+        let mut outputs: Vec<u64> = bounded.replies.iter().map(|reply| reply.output).collect();
+        outputs.sort_unstable();
+        assert_eq!(outputs, [77, 78]);
+        assert_eq!(bounded.denials.len(), 0);
+        assert_only_the_shed_peer_failed(&bounded.failures, &shed_aid);
+        assert_route_still_cached(&caller, &shed_aid);
+
+        // Alone, the overloaded peer is one isolated failure, never a denial.
+        let alone = fan_out(vec![shed_aid.clone()])
+            .read_fan_out::<_, u64>("value", ())
+            .await
+            .unwrap();
+        assert_eq!(alone.replies.len(), 0);
+        assert_eq!(alone.denials.len(), 0);
+        assert_eq!(alone.failures.len(), 1);
+        assert_only_the_shed_peer_failed(&alone.failures, &shed_aid);
+        assert_eq!(alone.completeness, CollectionCompleteness::Complete);
+        assert_route_still_cached(&caller, &shed_aid);
+
+        shed_exposure.withdraw().await.unwrap();
+        second_exposure.withdraw().await.unwrap();
+        first_exposure.withdraw().await.unwrap();
+        caller.close().await.unwrap();
+        shedding.close().await.unwrap();
+        second.close().await.unwrap();
         host.close().await.unwrap();
     })
     .await

@@ -25,12 +25,15 @@ mod remote_fault;
 mod remote_refs;
 #[cfg(feature = "remote")]
 mod remote_topic;
+#[cfg(feature = "remote")]
+mod remote_topic_actor;
 mod root;
 pub(crate) mod runtime;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) mod signal;
 pub(crate) mod snapshot;
 mod startup_context;
+mod subsystem;
 mod supervision;
 pub mod time;
 mod virtual_actors;
@@ -42,11 +45,13 @@ pub use crate::interface::{
 pub use crate::local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use actor::{
     ActorRef, BehaviorOf, CastCalls, ForwardCalls, LocalCallError, LocalClient, LocalTrySendError,
-    MessageOf, MethodActor, MethodCalls, ProtocolOf, RegisteredActor, TryTellCalls,
+    MessageOf, MethodActor, MethodCalls, MethodEvent, ProtocolOf, RegisteredActor, TryTellCalls,
 };
 #[cfg(feature = "durable")]
 pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
-pub use answer::{Answer, CallReply, IntoMethodAnswer, ReplyHandle};
+pub use answer::{
+    ActorAnswer, ActorContinuation, Answer, CallReply, IntoMethodAnswer, ReplyHandle,
+};
 #[cfg(feature = "durable")]
 pub use durable_drivers::{
     ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,
@@ -60,12 +65,13 @@ pub use endpoint::EndpointRef;
 pub use http::SignalServeError;
 #[cfg(feature = "axum")]
 pub use http::{LocalHttp, NoExposedActors, ServeError};
+pub use identity::ApplicationIdentity;
 pub use keyed_pool::{
     HasKeyedPool, KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
 };
 pub use lifecycle::{AppLifecycle, PreparedApp, ShutdownSignal};
-pub use periodic::PeriodicActor;
-pub use pool::Pooled;
+pub use periodic::{InitialTick, PeriodicActor, TickAction};
+pub use pool::{OverloadPolicy, Pooled};
 pub use registration::{ActorRegistration, HasActor, Registration, Registrations, StartupError};
 #[cfg(feature = "remote")]
 pub use remote::{
@@ -78,8 +84,13 @@ pub use remote_refs::{RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, Rem
 pub use remote_topic::{
     HasTopicPublisher, TopicPublisherApp, TopicPublisherKey, TopicPublisherRegistration,
 };
+#[cfg(feature = "remote")]
+pub use remote_topic_actor::{
+    IgnoredNotices, TopicAction, TopicActor, TopicActorRegistration, TopicNotice,
+};
 pub use root::LaunchError;
-pub use startup_context::{DeferredRegistration, StartupContext};
+pub use startup_context::{DeferredApp, DeferredRegistration, StartupContext};
+pub use subsystem::{AppSubsystem, Built, BuiltApp, StartupBuilder};
 pub use supervision::Supervised;
 #[cfg(feature = "remote")]
 pub use virtual_actors::ExposedVirtualActors;
@@ -225,6 +236,7 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
     pub fn actor<R, Kind>(self, registration: R) -> App<(R::Entry, Actors), Store, Identity>
     where
         R: Registration<Store, Identity, Kind>,
+        Identity: ApplicationIdentity,
     {
         App {
             actors: (registration.entry(&self.store), self.actors),

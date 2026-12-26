@@ -706,6 +706,100 @@ mod tests {
     }
 
     #[test]
+    fn a_return_type_naming_actor_answer_at_any_depth_mutates_and_is_never_read_only() {
+        let remote = json_remote();
+        let expanded = expansion(
+            parse_quote! {
+                impl Ledger {
+                    pub fn optional(&self, reply: ReplyHandle<u64>) -> Option<ActorAnswer<Self>> { None }
+                    pub fn several(&self, reply: ReplyHandle<u64>) -> Vec<bombay::ActorAnswer<Self>> { Vec::new() }
+                    pub fn requests(&self, reply: ReplyHandle<u64>) -> InterpreterRequests<ActorAnswer<Self>> { todo!() }
+                    pub fn paired(&self, reply: ReplyHandle<u64>) -> (u8, [ActorAnswer<Self>; 1]) { todo!() }
+                    pub fn plain(&self, reply: ReplyHandle<u64>) -> Option<Answer> { None }
+                }
+            },
+            Some(&remote),
+        );
+        let mutability = expanded
+            .split("fn operation_mutability")
+            .nth(1)
+            .expect("mutability table emitted");
+        for wrapped in ["optional", "several", "requests", "paired"] {
+            assert!(
+                mutability.contains(&format!(
+                    "\"{wrapped}\" => :: core :: option :: Option :: Some (:: bombay :: remote :: OperationMutability :: Mutating)"
+                )),
+                "`{wrapped}` must mutate"
+            );
+        }
+        assert!(mutability.contains("\"plain\" => :: core :: option :: Option :: Some (:: bombay :: remote :: OperationMutability :: ReadOnly)"));
+
+        for output in [
+            quote!(Option<ActorAnswer<Self>>),
+            quote!(Vec<ActorAnswer<Self>>),
+            quote!(InterpreterRequests<bombay::ActorAnswer<Self>>),
+            quote!((u8, [ActorAnswer<Self>; 1])),
+        ] {
+            assert_eq!(
+                rejection(
+                    parse_quote! {
+                        impl Ledger {
+                            #[bombay(read_only)]
+                            pub fn bad(&self, reply: ReplyHandle<u64>) -> #output { todo!() }
+                        }
+                    },
+                    Some(&remote),
+                ),
+                "an actor method returning `ActorAnswer` folds continuations into `&mut self` and cannot be `read_only`",
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_only_reply_handle_method_stages_an_answer_of_no_actor() {
+        // The dispatch of each call, in declaration order.
+        fn dispatched(expanded: &str) -> Vec<&str> {
+            let answers = expanded
+                .split("fn answer")
+                .nth(1)
+                .and_then(|rest| rest.split("fn settle_unread").next())
+                .expect("the answer dispatch is emitted");
+            answers
+                .split("__BombayCall ::")
+                .skip(1)
+                .map(str::trim_start)
+                .collect()
+        }
+
+        let read_only = ":: bombay :: ActorAnswer :: into_actor (< _ as :: bombay :: IntoMethodAnswer < () >> :: into_method_answer (";
+        let implementation: ItemImpl = parse_quote! {
+            impl Ledger {
+                pub fn peek(&self, reply: ReplyHandle<u64>) -> Hidden { todo!() }
+                pub fn put(&mut self, reply: ReplyHandle<u64>) -> Hidden { todo!() }
+                pub fn staged(&self, reply: ReplyHandle<u64>) -> ActorAnswer<Self> { todo!() }
+            }
+        };
+        let remote = json_remote();
+        for target in [None, Some(&remote)] {
+            let expanded = expansion(implementation.clone(), target);
+            let [peek, put, staged] = dispatched(&expanded)[..] else {
+                panic!("three calls are dispatched");
+            };
+            assert!(
+                peek.starts_with("peek") && peek.contains(read_only),
+                "{peek}"
+            );
+            for mutating in [put, staged] {
+                assert!(!mutating.contains("into_actor"), "{mutating}");
+                assert!(
+                    mutating.contains(":: bombay :: IntoMethodAnswer :: into_method_answer ("),
+                    "{mutating}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn contradictory_or_unsound_mutability_attributes_are_rejected() {
         let remote = json_remote();
         for (implementation, message) in [

@@ -70,6 +70,8 @@ rejects:
 | --- | --- |
 | `async fn` method taking `&mut self` | `async actor methods require &self` |
 | `async fn` method taking `ReplyHandle<T>` | `async actor methods return their output directly` |
+| `async fn` method returning `ActorAnswer` | `an async actor method cannot return` |
+| `#[bombay(read_only)]` method whose return type names `ActorAnswer` | `an actor method returning` |
 | `unsafe fn` method | `an actor method is called from a message` |
 | generic method | `an actor method cannot be generic` |
 | argument that is not a plain identifier | `name each actor method argument` |
@@ -131,6 +133,66 @@ app.shutdown().await?;
 # }
 ```
 
+### Answers that fold back: `ActorAnswer` and `Answer::then`
+
+A method may return `ActorAnswer<Self>`, built by
+`Answer::then(future, on_ready)`: the runtime awaits `future` outside the turn
+and folds its output into the actor with `on_ready(&mut actor, output)` in the
+actor's next turn. No call, tick or delivery of that actor runs between the
+future ending and the fold.
+
+```rust
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct Cache {
+    loaded: Option<u64>,
+}
+
+#[bombay::actor]
+impl Cache {
+    fn load(&mut self, reply: ReplyHandle<u64>) -> ActorAnswer<Self> {
+        Answer::then(async { 42 }, |cache: &mut Self, value| {
+            cache.loaded = Some(value);
+            reply.stage(value)
+        })
+    }
+}
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().actor(Cache::default()).start().await?;
+let cache: ActorRef<Cache> = app.actor();
+let loaded = cache.load().await?;
+assert_eq!(loaded, 42);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+- `on_ready` returns `()`, an `Answer` or another `ActorAnswer<Self>`. What it
+  returns runs to its end before the steps staged after it with `.and(next)`
+  or `.then(future, on_ready)`.
+- Without a `ReplyHandle` the method is a `-> ()` call, answered once the
+  whole answer ended. With a trailing `reply: ReplyHandle<T>`, a step stages
+  the answer itself with `reply.stage(value)`.
+- Every step that awaits keeps the actor in that call until its future ends:
+  an `async fn` method, `reply.respond_async(future)`, `Answer::effect(future)`
+  and `Answer::then`. The actor reads no other call meanwhile, and a pool
+  worker stays busy.
+- A future or fold that panics fails the actor, drops the later steps unrun
+  and answers the call `Unanswered`.
+- A graceful shutdown lets the step in flight finish. An actor registered on
+  its own then runs the rest of the answer before it stops. A supervised actor
+  is retired by its stopping supervisor: the steps after the one in flight are
+  dropped unrun and the call ends `Unanswered`.
+- The method cannot be `async`. Under `remote` it is always `Mutating` when
+  its return type names `ActorAnswer`, directly or inside another type, and
+  `#[bombay(read_only)]` on it does not compile. A read-only `&self` method
+  that takes a `ReplyHandle` stages an answer that folds into no actor: one
+  returning an `ActorAnswer<Self>` hidden behind a type alias does not
+  compile.
+
 ## `App` and `RunningApp`
 
 | `App` call | Effect |
@@ -142,6 +204,8 @@ app.shutdown().await?;
 | `.test_identity(identity)` | With `remote`: join the mTLS mesh allowing simulated test proofs |
 | `.enable_forwarding()` / `.with_forwarding(config)` | With `remote` (after `.identity(..)` / `.test_identity(..)`): expose two-hop authenticated gateway forwarding routes |
 | `.actor(registration)` | Register an actor, pool, supervised actor, exposed remote actor (`.expose()`), or aggregate |
+| `.actor_built(builder)` | Register what a named `StartupBuilder` builds from the earlier registrations |
+| `.install(subsystem)` | Add every registration of an `AppSubsystem`, in the order it declares them |
 | `.external::<P>()` | Establish one external mailbox before startup |
 | `.start().await` | Start registrations in call order |
 | `.serve(address, router).await` | With `axum` (single-node, no `.identity(..)`): bind, start actors, serve HTTP until stop, and shut down |
@@ -152,6 +216,17 @@ Each `.actor` call extends the application's type, so
 binding, `let counter: ActorRef<Counter> = app.actor();`, and the compiler
 infers the rest. The `_` in the turbofish form `app.actor::<Counter, _>()` is
 the inferred position of `Counter` among the registrations.
+
+A library exports its registrations as named types, so the application they
+extend has a type another crate can write. A `StartupBuilder` builds one
+registration from a `StartupContext`, which hands out references to the
+earlier registrations. An `AppSubsystem` receives the `App` built so far and
+returns it extended by any number of registrations. Both are generic over the
+application (`Actors: Registrations<Identity>`, `Identity:
+ApplicationIdentity`) and require an earlier actor with a
+`HasActor<Actor, Index>` bound; the index parameters are always inferred where
+`.actor_built(..)` or `.install(..)` is called. Their rustdoc holds one
+complete example each.
 
 `start` must be awaited inside a Tokio runtime; otherwise it returns
 `StartupError::NoRuntime`. An actor type is registered at most once per
@@ -238,11 +313,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `#[bombay::main]` runs on `RuntimeConfig::standard()`, one worker thread per
-core; `#[bombay::test]` runs on `RuntimeConfig::current_thread()`. Both accept
-`current_thread`, `multi_thread` and `worker_threads = N`, where `N` is a
-constant; zero does not compile. For other settings, pass a `RuntimeConfig` to
-`bombay::run_with` from an ordinary `main`. A mesh application needs worker
-threads, so its tests use `#[bombay::test(worker_threads = 2)]`.
+core (with a 4 MiB stack per spawned thread, tunable via
+`RuntimeConfig::with_thread_stack_size`); `#[bombay::test]` runs on
+`RuntimeConfig::current_thread()`. Both accept `current_thread`, `multi_thread`
+and `worker_threads = N`, where `N` is a constant; zero does not compile. For
+other settings, pass a `RuntimeConfig` to `bombay::run_with` from an ordinary
+`main`. A mesh application needs worker threads, so its tests use
+`#[bombay::test(worker_threads = 2)]`.
 
 `run_until_shutdown_signal` returns `ShutdownTrigger::Signal` for `SIGINT`,
 Ctrl-C or `SIGTERM`, and `ShutdownTrigger::ApplicationStopped` when `stopped()`
@@ -303,6 +380,7 @@ A generated client method returns a `LocalCallError` when no value arrived:
 | --- | --- |
 | `Allocation` | No caller identity could be allocated; nothing was delivered |
 | `Closed` | The actor no longer admits messages; nothing was delivered |
+| `Full` | A pool that sheds on overload had no room in its mailbox; nothing was delivered |
 | `Refused(AdmissionRejection)` | A FIFO pool refused the call; no worker received it |
 | `Returned(QueuedReturnReason)` | A FIFO pool returned the queued call; no worker received it |
 | `KeyedRefused(KeyedAdmissionRejection)` | A keyed pool refused the call; no worker received it |
@@ -317,6 +395,10 @@ call as `Unanswered` and stops its actor; later calls return `Closed`,
 in the mailbox when its actor stops is answered `Unread`; a FIFO pool that
 shuts down returns its queued calls as `Returned(PoolShutdown)`, and a keyed
 pool returns its queued calls as `KeyedReturned(PoolShutdown)`.
+
+`LocalCallError::is_overloaded()` is true when the actor shed the call under
+load, so a later attempt can succeed: `Full`, `Refused(BacklogFull)`,
+`KeyedRefused(RoleBacklogFull)` and `KeyedRefused(BindingCapacityExhausted)`.
 
 A call has no deadline of its own. Wrap it in `bombay::time::timeout` when one
 is needed; expiry proves nothing about whether the method ran. Dropping a call
@@ -371,6 +453,15 @@ app.shutdown().await?;
 - `.backlog(calls)` bounds the waiting calls and defaults to the application's
   mailbox capacity. A call the queue cannot hold fails with
   `LocalCallError::Refused(AdmissionRejection::BacklogFull)`.
+- `.shed_on_full()` (`OverloadPolicy::Shed`, also on a keyed pool) fails a
+  call the pool has no room for at once, instead of making its caller wait
+  for the pool's mailbox. The call fails with `Refused(BacklogFull)` when
+  every worker is busy and the backlog is full, with
+  `KeyedRefused(RoleBacklogFull)` on a keyed pool, and with
+  `LocalCallError::Full` when the pool's mailbox has no room. Each proves the
+  method never ran. Unless `.backlog(calls)` says otherwise, one call may wait
+  per worker. A worker whose call awaits outside its turn is busy until that
+  call answers.
 - `workers(0)` fails startup with `StartupError::NoWorkers`.
 - Workers are supervised by default: a worker whose method panics answers that
   call as `Unanswered` (never replayed) and restarts from a clone of the
@@ -520,9 +611,10 @@ assert_eq!(failures, bombay::ActorFailureAssessment::FailuresFound);
 
 `actor.every(interval, tick)` registers a `Clone` method actor as a
 `PeriodicActor`: the runtime runs `tick` every `interval`, between the actor's
-calls and never concurrently with one. `tick` is a `fn(&mut Actor) -> Answer`;
-define it outside the `#[bombay::actor]` impl, where every `&mut self` method
-becomes a call.
+calls and never concurrently with one. `tick` is a function or closure over
+`&mut Actor` returning `()`, an `Answer` or an `ActorAnswer<Actor>`; define it
+outside the `#[bombay::actor]` impl, where every `&mut self` method becomes a
+call.
 
 ```rust
 use core::time::Duration;
@@ -563,6 +655,14 @@ app.shutdown().await?;
 - A tick returns `Answer::deferred()` when it has nothing to run, or
   `Answer::effect(future)` for async work; an effect longer than `interval`
   delays the next tick until it ends.
+- `.immediately()` (`InitialTick::Immediate`) folds the first tick while the
+  actor initializes, and again after every supervisor restart; the default
+  waits one `interval`. The tick's whole answer, every `Answer::then` step
+  included, runs before the actor reads its first call. An `.unsupervised()`
+  actor also holds `App::start` until that answer ended, and a first tick that
+  panics fails the start. A supervised one starts once its supervisor bound
+  it, and a first tick that panics there is restarted within the restart
+  limit.
 - Periodic actors are supervised by default: a method or tick that panics
   restarts the actor and its timer from a clone of the registered state, under
   `PeriodicActor::DEFAULT_RESTART_LIMIT` or `.restart_limit(maximum, window)`.
@@ -1005,6 +1105,10 @@ another route's cached runtime. Each method returns
 - `Protection`, `Refused` and `Denied` prove the method did not run (`Denied`
   is the target host's authenticated denial; pre-send forwarding provenance
   failures return `Refused(RemoteRefusal::Forwarding(_))`).
+- `Overloaded` also proves it did not run: the target node authenticated that
+  it shed the call under load, as an exposed pool with `.shed_on_full()`
+  does. The node is reachable and its route stays cached, so a later attempt
+  can succeed. A fan-out read counts it as a failed peer.
 - `Uncertain` means it may have run: the request left this node and no
   verified reply arrived within the reference's timeout (`with_timeout`).
 
@@ -1093,6 +1197,41 @@ deployment member answering for another node's AID can black-hole calls to it
 route, answering accepted calls, closes the session and then retires the
 actors. `bombay::testing::SimulatedMeshIdentity` proves with a keyed SHA-256
 digest for tests and examples.
+
+### Topic actors
+
+`actor.on_topic(topic, config, on_message)` registers a `Clone` method actor
+as a `TopicActor`: the runtime delivers each verified publication of `topic`
+to `on_message(&mut actor, TopicDelivery<Payload>)`, between the actor's calls
+and one at a time. `on_message` returns `()`, an `Answer` or an
+`ActorAnswer<Self>`, and the next publication is pulled only once that answer
+ended, so a slow actor never queues more than its subscription's bounded
+buffer.
+
+`actor.on_replayable_topic(topic, config, checkpoints, on_message)` also
+resumes from a `TopicCheckpointPort`:
+
+- Each publisher's checkpoint is stored after the whole answer of a delivery
+  ended, never before. A delivery or continuation that panics stores nothing,
+  and that publication is delivered again.
+- What the actor missed is fetched from its publisher's replay buffer and
+  delivered first, in sequence, within `TopicHealingLimits`
+  (`.healing(limits)`). A publisher with a stored checkpoint is asked as soon
+  as the subscription opens, whether or not it publishes again. A publication
+  that arrives after a gap waits for the ones before it. A publisher with no
+  stored checkpoint is first heard of through a publication, and the earlier
+  ones of that session are fetched from its first on.
+- Publications a publisher no longer buffers stay missing, and the delivery
+  after them reports the gap in `TopicDelivery::provenance()`.
+
+`.on_notice(on_notice)` folds each `TopicNotice` into the actor:
+`RejectedProvenance`, `CheckpointLoadFailed`, `CheckpointCommitFailed`,
+`SubscribeFailed` and `Ended`. Without it, notices are dropped. Topic actors
+are supervised by default, and a restart opens a fresh subscription;
+`.restart_limit(maximum, window)` and `.unsupervised()` work as on a periodic
+actor. A subscription that the application's identity refuses fails
+`App::start`. One that ends later, or does not open after a restart, reaches
+`on_notice` and leaves the actor serving its calls.
 
 ## Imports and sources
 

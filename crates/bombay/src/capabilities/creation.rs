@@ -938,13 +938,20 @@ where
             let settlement = {
                 let (receipt, starting) = request.start();
                 let control = self.control.clone();
-                self.activation_tasks
+                let tasks = self
+                    .activation_tasks
                     .as_mut()
-                    .expect("live activation tasks remain installed")
-                    .spawn(async move {
-                        let event = C::Event::inject_at(settle_worker_preparation(starting).await);
-                        control.send(event).map_err(|ControlClosed(event)| event)
-                    });
+                    .expect("live activation tasks remain installed");
+                let receipt_offered = tasks.settlement_offered();
+                tasks.spawn(async move {
+                    let prepared = settle_worker_preparation(starting).await;
+                    // The requester reads its receipt before this outcome: a
+                    // preparation that ends at once would otherwise race it
+                    // into the control lane.
+                    receipt_offered.await;
+                    let event = C::Event::inject_at(prepared);
+                    control.send(event).map_err(|ControlClosed(event)| event)
+                });
                 ItemSettlement::Accepted(receipt)
             };
             *received = Some(settlement);

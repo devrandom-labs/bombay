@@ -1,0 +1,5 @@
+error: an actor method returning `ActorAnswer` folds continuations into `&mut self` and cannot be `read_only`
+ --> tests/compile/fail/actor_answer_nested_read_only.rs:8:14
+  |
+8 |     #[bombay(read_only)]
+  |              ^^^^^^^^^

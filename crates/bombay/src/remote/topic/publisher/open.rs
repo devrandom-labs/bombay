@@ -45,6 +45,11 @@ async fn next_publisher_recheck(ticker: &mut Option<tokio::time::Interval>) {
     }
 }
 
+/// The sequence slot of the session metadata an admission reply carries: a
+/// reply describes the session, and each replayed frame names its own
+/// sequence.
+const SESSION_SEQUENCE: u64 = 0;
+
 enum PublisherGateRoute {
     Pending(mpsc::Receiver<Retaining>),
     Active(Retaining),
@@ -193,7 +198,7 @@ fn check_publisher_authority<Id: MeshIdentity>(
 
 async fn handle_publisher_gate_event<Id: MeshIdentity>(
     mesh: &Weak<Mesh<Id>>,
-    topic: &TopicName,
+    inner: &TopicPublisherInner,
     gate: &mut Option<PublisherAdmissionGate>,
     event: PublisherGateEvent,
 ) {
@@ -216,7 +221,7 @@ async fn handle_publisher_gate_event<Id: MeshIdentity>(
             if let Some(live_mesh) = mesh.upgrade() {
                 answer_topic_admission_query(
                     &live_mesh,
-                    topic,
+                    &inner.binding(&live_mesh, SESSION_SEQUENCE),
                     &active.gate_protocol,
                     &active.replay_buffer,
                     retained,
@@ -290,7 +295,7 @@ async fn run_publisher_monitor<Id: MeshIdentity>(
                 }
             }
             Some(event) = next_publisher_gate_event(&mut gate) => {
-                handle_publisher_gate_event(&mesh, &inner.topic, &mut gate, event).await;
+                handle_publisher_gate_event(&mesh, &inner, &mut gate, event).await;
             }
             () = next_publisher_recheck(&mut ticker) => {
                 if let Some(terminal) = check_publisher_authority(&mesh, &inner) {

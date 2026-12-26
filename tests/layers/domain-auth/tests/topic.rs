@@ -1,13 +1,14 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use bombay_domain_auth::{
-    ActorName, AuthorizationRefusal, BoundedTopicIngress, ConcreteSegmentError, DeploymentId,
-    DiscoveryEpoch, MAX_RETIRED_RUNTIMES_PER_NODE, MAX_TOPIC_NAME_BYTES, NodeAid,
-    OperationPermission, PrincipalAid, PublisherKey, RecycledIngressItem, RuntimeSessionId,
-    ScopedActorId, SequenceExhausted, SubscriberOverflowNotice, SubscriberOverflowPolicy,
-    TopicAuthorityRequest, TopicCheckpointRevisionState, TopicContract, TopicIngressPush,
-    TopicIngressState, TopicName, TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker,
-    TopicPublicationBinding, TopicPublisherId, TopicSequenceProvenance,
+    ActorName, AuthorityTime, AuthorizationRefusal, BoundedTopicIngress, ConcreteSegmentError,
+    DeploymentId, DiscoveryEpoch, MAX_RETIRED_RUNTIMES_PER_NODE, MAX_TOPIC_NAME_BYTES, NodeAid,
+    OperationPermission, PrincipalAid, PublisherKey, RecycledIngressItem, RequestSequence,
+    RuntimeSessionId, ScopedActorId, SequenceExhausted, SubscriberOverflowNotice,
+    SubscriberOverflowPolicy, TenantId, TopicAuthorityRequest, TopicCheckpointRevisionState,
+    TopicContract, TopicIngressPush, TopicIngressState, TopicName, TopicOperation,
+    TopicProvenanceConfig, TopicProvenanceTracker, TopicPublicationBinding, TopicPublisherId,
+    TopicSequenceProvenance,
 };
 use proptest::prelude::*;
 
@@ -284,8 +285,9 @@ fn provenance_tracker_rejects_u64_max_and_tracks_initial_state() {
     );
     assert!(tracker.is_empty());
 
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 10);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 10),
+        provenance,
         TopicSequenceProvenance::Initial { sequence: 10 }
     );
     assert!(tracker.contains_publisher(&key));
@@ -301,37 +303,269 @@ fn provenance_tracker_rejects_u64_max_and_tracks_initial_state() {
 fn provenance_tracker_classifies_same_session_sequences() {
     let mut tracker = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
     let pub1 = publisher(NODE_A, "orders", "rt-1");
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 10);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 10),
+        provenance,
         TopicSequenceProvenance::Initial { sequence: 10 }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 11);
+    assert_eq!(provenance, TopicSequenceProvenance::InOrder);
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 11);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 11),
-        TopicSequenceProvenance::InOrder
-    );
-    assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 11),
+        provenance,
         TopicSequenceProvenance::Duplicate { sequence: 11 }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 14);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 14),
+        provenance,
         TopicSequenceProvenance::Gap {
             expected: 12,
             observed: 14,
             missed: 2,
         }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 12);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 12),
+        provenance,
         TopicSequenceProvenance::OutOfOrder {
             sequence: 12,
             highest: 14,
         }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 12);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 12),
+        provenance,
         TopicSequenceProvenance::Duplicate { sequence: 12 }
     );
+}
+
+#[test]
+fn missing_before_names_exactly_the_gap_observe_reports_and_changes_nothing() {
+    let mut tracker = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
+    let pub1 = publisher(NODE_A, "orders", "rt-1");
+    let initial = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 4);
+    assert_eq!(initial, TopicSequenceProvenance::Initial { sequence: 4 });
+
+    for not_ahead in [0, 3, 4, 5] {
+        assert_eq!(
+            tracker.missing_before(&pub1, DiscoveryEpoch::Volatile, not_ahead),
+            None,
+            "sequence {not_ahead} skips nothing after 4"
+        );
+    }
+    assert_eq!(
+        tracker.missing_before(&pub1, DiscoveryEpoch::Volatile, 6),
+        Some(5..6)
+    );
+    assert_eq!(
+        tracker.missing_before(&pub1, DiscoveryEpoch::Volatile, u64::MAX),
+        Some(5..u64::MAX)
+    );
+
+    // The peeks above changed nothing: the gap is still reported in full.
+    assert_eq!(
+        tracker.missing_before(&pub1, DiscoveryEpoch::Volatile, 10),
+        Some(5..10)
+    );
+    let gap = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 10);
+    assert_eq!(
+        gap,
+        TopicSequenceProvenance::Gap {
+            expected: 5,
+            observed: 10,
+            missed: 5,
+        }
+    );
+    assert_eq!(
+        tracker.missing_before(&pub1, DiscoveryEpoch::Volatile, 11),
+        None
+    );
+}
+
+#[test]
+fn missing_before_an_untracked_publisher_is_everything_from_its_first_sequence() {
+    let mut tracker = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
+    let pub1 = publisher(NODE_A, "orders", "rt-1");
+    let issued = RequestSequence::default().issue();
+    assert_eq!(issued, Ok(RequestSequence::FIRST));
+
+    assert_eq!(
+        tracker.missing_before(&pub1, DiscoveryEpoch::Volatile, RequestSequence::FIRST),
+        None,
+        "nothing precedes a session's first sequence"
+    );
+    assert_eq!(
+        tracker.missing_before(&pub1, DiscoveryEpoch::Volatile, 3),
+        Some(RequestSequence::FIRST..3)
+    );
+    assert!(tracker.is_empty(), "the peeks tracked nobody");
+
+    // Observed in that order, the first is the initial one and the rest follow it.
+    let observed: Vec<_> = (RequestSequence::FIRST..=3)
+        .map(|sequence| observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, sequence))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            TopicSequenceProvenance::Initial {
+                sequence: RequestSequence::FIRST
+            },
+            TopicSequenceProvenance::InOrder,
+            TopicSequenceProvenance::InOrder,
+            TopicSequenceProvenance::InOrder,
+        ]
+    );
+}
+
+#[test]
+fn missing_before_a_session_observe_resets_to_starts_at_its_first_sequence() {
+    let mut tracker = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
+    let pub1 = publisher(NODE_A, "orders", "rt-1");
+    let restarted = publisher(NODE_A, "orders", "rt-2");
+    let initial = observe_ok(&mut tracker, &pub1, fenced(2), 7);
+    assert_eq!(initial, TopicSequenceProvenance::Initial { sequence: 7 });
+
+    // A higher epoch resets the track, whichever runtime carries it.
+    for accepted in [&pub1, &restarted] {
+        assert_eq!(
+            tracker.missing_before(accepted, fenced(3), 2),
+            Some(RequestSequence::FIRST..2)
+        );
+    }
+    // A lower epoch, and another runtime claiming the tracked fenced epoch,
+    // are rejected: nothing of theirs is missing.
+    assert_eq!(tracker.missing_before(&pub1, fenced(1), 9), None);
+    assert_eq!(tracker.missing_before(&restarted, fenced(2), 9), None);
+
+    let mut volatile = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
+    let initial = observe_ok(&mut volatile, &pub1, DiscoveryEpoch::Volatile, 7);
+    assert_eq!(initial, TopicSequenceProvenance::Initial { sequence: 7 });
+    assert_eq!(
+        volatile.missing_before(&restarted, DiscoveryEpoch::Volatile, 2),
+        Some(RequestSequence::FIRST..2),
+        "a fresh volatile runtime restarts the session"
+    );
+    assert_eq!(
+        volatile.missing_before(&restarted, DiscoveryEpoch::Volatile, RequestSequence::FIRST),
+        None
+    );
+    let reset = observe_ok(&mut volatile, &restarted, DiscoveryEpoch::Volatile, 2);
+    assert_eq!(
+        reset,
+        TopicSequenceProvenance::SessionReset {
+            previous_runtime: runtime("rt-1"),
+            current_runtime: runtime("rt-2"),
+            sequence: 2,
+        }
+    );
+    // The runtime the reset retired is rejected from then on.
+    assert_eq!(
+        volatile.missing_before(&pub1, DiscoveryEpoch::Volatile, 20),
+        None
+    );
+    // Another node's publisher of the same name is its own, untracked one.
+    assert_eq!(
+        volatile.missing_before(
+            &publisher(NODE_B, "orders", "rt-1"),
+            DiscoveryEpoch::Volatile,
+            10
+        ),
+        Some(RequestSequence::FIRST..10)
+    );
+}
+
+#[test]
+fn a_session_is_its_coordinates_and_not_the_authority_one_publication_carries() {
+    let session = TopicPublicationBinding {
+        deployment: DeploymentId::try_from(Box::from("prod")).expect("valid deployment"),
+        tenant: TenantId::try_from(Box::from("tenant-a")).expect("valid tenant"),
+        topic: TopicName::try_from("events/orders").expect("valid topic"),
+        contract: TopicContract::ReplayableHistory,
+        schema_version: NonZeroU64::MIN,
+        publisher: publisher(NODE_A, "orders", "rt-1"),
+        epoch: fenced(2),
+        sequence: 4,
+        grant_issuer: aid_principal(CONTROLLER_AID),
+        authority_revision: 3,
+        expires_at: AuthorityTime(900),
+    };
+    let renewed = TopicPublicationBinding {
+        sequence: 9,
+        grant_issuer: PrincipalAid::from(aid_node(NODE_B)),
+        authority_revision: 4,
+        expires_at: AuthorityTime(1_800),
+        ..session.clone()
+    };
+    assert!(session.same_session(&session));
+    assert!(session.same_session(&renewed));
+    assert!(renewed.same_session(&session));
+
+    let others = [
+        TopicPublicationBinding {
+            deployment: DeploymentId::try_from(Box::from("staging")).expect("valid deployment"),
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            tenant: TenantId::try_from(Box::from("tenant-b")).expect("valid tenant"),
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            topic: TopicName::try_from("events/refunds").expect("valid topic"),
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            contract: TopicContract::Ephemeral,
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            schema_version: NonZeroU64::new(2).expect("non-zero schema version"),
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            publisher: publisher(NODE_A, "orders", "rt-2"),
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            publisher: publisher(NODE_B, "orders", "rt-1"),
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            publisher: publisher(NODE_A, "refunds", "rt-1"),
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            publisher: TopicPublisherId {
+                principal: aid_principal(CONTROLLER_AID),
+                ..session.publisher.clone()
+            },
+            ..session.clone()
+        },
+        TopicPublicationBinding {
+            epoch: fenced(3),
+            ..session.clone()
+        },
+    ];
+    for other in &others {
+        assert!(!session.same_session(other), "{other:?} is another session");
+    }
+}
+
+#[test]
+fn frames_observed_in_the_order_missing_before_names_are_each_in_order() {
+    let mut tracker = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
+    let pub1 = publisher(NODE_A, "orders", "rt-1");
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 4);
+    assert_eq!(provenance, TopicSequenceProvenance::Initial { sequence: 4 });
+    let missing = tracker
+        .missing_before(&pub1, DiscoveryEpoch::Volatile, 10)
+        .expect("sequences 5..10 are missing before 10");
+    assert_eq!(missing, 5..10);
+
+    for sequence in missing.chain(core::iter::once(10)) {
+        let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, sequence);
+        assert_eq!(provenance, TopicSequenceProvenance::InOrder);
+        assert!(provenance.advances_high_water());
+    }
 }
 
 #[test]
@@ -339,48 +573,55 @@ fn provenance_tracker_enforces_64_bit_window_boundaries() {
     let mut tracker = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
     let pub1 = publisher(NODE_A, "orders", "rt-1");
 
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 14);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 14),
+        provenance,
         TopicSequenceProvenance::Initial { sequence: 14 }
     );
     // Exact 64-sequence window boundary (offset 63 inside, 64 outside).
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 77);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 77),
+        provenance,
         TopicSequenceProvenance::Gap {
             expected: 15,
             observed: 77,
             missed: 62,
         }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 14);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 14),
+        provenance,
         TopicSequenceProvenance::Duplicate { sequence: 14 }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 13);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 13),
+        provenance,
         TopicSequenceProvenance::StaleOrDuplicate {
             sequence: 13,
             highest: 77,
         }
     );
     // Shift >= 64 resets bitmap to only bit 0.
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 141);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 141),
+        provenance,
         TopicSequenceProvenance::Gap {
             expected: 78,
             observed: 141,
             missed: 63,
         }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 78);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 78),
+        provenance,
         TopicSequenceProvenance::OutOfOrder {
             sequence: 78,
             highest: 141,
         }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 77);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 77),
+        provenance,
         TopicSequenceProvenance::StaleOrDuplicate {
             sequence: 77,
             highest: 141,
@@ -395,20 +636,20 @@ fn provenance_tracker_classifies_sessions_epochs_and_fenced_conflicts() {
     let pub2 = publisher(NODE_A, "orders", "rt-2");
     let key = pub1.key();
 
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 1);
+    assert_eq!(provenance, TopicSequenceProvenance::Initial { sequence: 1 });
+    let provenance = observe_ok(&mut tracker, &pub2, DiscoveryEpoch::Volatile, 0);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 1),
-        TopicSequenceProvenance::Initial { sequence: 1 }
-    );
-    assert_eq!(
-        observe_ok(&mut tracker, &pub2, DiscoveryEpoch::Volatile, 0),
+        provenance,
         TopicSequenceProvenance::SessionReset {
             previous_runtime: runtime("rt-1"),
             current_runtime: runtime("rt-2"),
             sequence: 0,
         }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 999);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 999),
+        provenance,
         TopicSequenceProvenance::StaleSession {
             observed_runtime: runtime("rt-1"),
             current_runtime: runtime("rt-2"),
@@ -417,8 +658,9 @@ fn provenance_tracker_classifies_sessions_epochs_and_fenced_conflicts() {
 
     let rev = NonZeroU64::new(7).expect("non-zero");
     tracker.set_checkpoint_revision(&key, TopicCheckpointRevisionState::Known(rev));
+    let provenance = observe_ok(&mut tracker, &pub1, fenced(1), 5);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, fenced(1), 5),
+        provenance,
         TopicSequenceProvenance::EpochReset {
             previous: DiscoveryEpoch::Volatile,
             current: fenced(1),
@@ -429,15 +671,17 @@ fn provenance_tracker_classifies_sessions_epochs_and_fenced_conflicts() {
         tracker.checkpoint_revision(&key),
         Some(TopicCheckpointRevisionState::Known(rev))
     );
+    let provenance = observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 100);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, DiscoveryEpoch::Volatile, 100),
+        provenance,
         TopicSequenceProvenance::StaleEpoch {
             observed: DiscoveryEpoch::Volatile,
             current: fenced(1),
         }
     );
+    let provenance = observe_ok(&mut tracker, &pub2, fenced(1), 6);
     assert_eq!(
-        observe_ok(&mut tracker, &pub2, fenced(1), 6),
+        provenance,
         TopicSequenceProvenance::EpochConflict {
             epoch: fenced(1),
             tracked_runtime: runtime("rt-1"),
@@ -450,19 +694,19 @@ fn provenance_tracker_classifies_sessions_epochs_and_fenced_conflicts() {
 fn provenance_tracker_retired_runtimes_fifo_is_bounded() {
     let mut tracker = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
     let first = publisher(NODE_A, "orders", "rt-0");
-    assert_eq!(
-        observe_ok(&mut tracker, &first, DiscoveryEpoch::Volatile, 1),
-        TopicSequenceProvenance::Initial { sequence: 1 }
-    );
+    let provenance = observe_ok(&mut tracker, &first, DiscoveryEpoch::Volatile, 1);
+    assert_eq!(provenance, TopicSequenceProvenance::Initial { sequence: 1 });
     for idx in 1..=MAX_RETIRED_RUNTIMES_PER_NODE {
         let next = publisher(NODE_A, "orders", &format!("rt-{idx}"));
+        let provenance = observe_ok(&mut tracker, &next, DiscoveryEpoch::Volatile, 1);
         assert!(matches!(
-            observe_ok(&mut tracker, &next, DiscoveryEpoch::Volatile, 1),
+            provenance,
             TopicSequenceProvenance::SessionReset { .. }
         ));
     }
+    let provenance = observe_ok(&mut tracker, &first, DiscoveryEpoch::Volatile, 2);
     assert!(matches!(
-        observe_ok(&mut tracker, &first, DiscoveryEpoch::Volatile, 2),
+        provenance,
         TopicSequenceProvenance::StaleSession { .. }
     ));
     let overflow = publisher(
@@ -470,12 +714,14 @@ fn provenance_tracker_retired_runtimes_fifo_is_bounded() {
         "orders",
         &format!("rt-{}", MAX_RETIRED_RUNTIMES_PER_NODE + 1),
     );
+    let provenance = observe_ok(&mut tracker, &overflow, DiscoveryEpoch::Volatile, 1);
     assert!(matches!(
-        observe_ok(&mut tracker, &overflow, DiscoveryEpoch::Volatile, 1),
+        provenance,
         TopicSequenceProvenance::SessionReset { .. }
     ));
+    let provenance = observe_ok(&mut tracker, &first, DiscoveryEpoch::Volatile, 1);
     assert!(matches!(
-        observe_ok(&mut tracker, &first, DiscoveryEpoch::Volatile, 1),
+        provenance,
         TopicSequenceProvenance::SessionReset { .. }
     ));
 }
@@ -507,8 +753,9 @@ fn provenance_tracker_enforces_per_node_sybil_cap_and_no_replay_pinning() {
     assert_eq!(tracker.evicted_publishers(), 1);
 
     // Duplicate replay MUST NOT pin `honest` in LRU.
+    let provenance = observe_ok(&mut tracker, &honest, DiscoveryEpoch::Volatile, 10);
     assert_eq!(
-        observe_ok(&mut tracker, &honest, DiscoveryEpoch::Volatile, 10),
+        provenance,
         TopicSequenceProvenance::Duplicate { sequence: 10 }
     );
     let peer_c = publisher(NODE_C, "peer-c", "rt-c");
@@ -531,8 +778,9 @@ fn provenance_tracker_enforces_per_node_sybil_cap_and_no_replay_pinning() {
         DiscoveryEpoch::Volatile,
         2,
     ));
+    let provenance = observe_ok(&mut tracker, &atk2, DiscoveryEpoch::Volatile, 3);
     assert_eq!(
-        observe_ok(&mut tracker, &atk2, DiscoveryEpoch::Volatile, 3),
+        provenance,
         TopicSequenceProvenance::OutOfOrder {
             sequence: 3,
             highest: 5,
@@ -575,24 +823,28 @@ fn seed_checkpoint_initializes_seen_bitmap_for_duplicates_and_gaps() {
             TopicCheckpointRevisionState::Known(rev1),
         )
         .expect("seed succeeds");
+    let provenance = observe_ok(&mut tracker, &pub1, fenced(2), 10);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, fenced(2), 10),
+        provenance,
         TopicSequenceProvenance::Duplicate { sequence: 10 }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, fenced(2), 5);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, fenced(2), 5),
+        provenance,
         TopicSequenceProvenance::Duplicate { sequence: 5 }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, fenced(2), 13);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, fenced(2), 13),
+        provenance,
         TopicSequenceProvenance::Gap {
             expected: 11,
             observed: 13,
             missed: 2,
         }
     );
+    let provenance = observe_ok(&mut tracker, &pub1, fenced(2), 11);
     assert_eq!(
-        observe_ok(&mut tracker, &pub1, fenced(2), 11),
+        provenance,
         TopicSequenceProvenance::OutOfOrder {
             sequence: 11,
             highest: 13,
@@ -606,12 +858,14 @@ fn seed_checkpoint_equal_sequence_preserves_unseen_window_holes() {
     let rev1 = NonZeroU64::new(1).expect("non-zero");
     let gap_pub = publisher(NODE_C, "hole", "rt-h");
     let gap_key = gap_pub.key();
+    let provenance = observe_ok(&mut tracker, &gap_pub, fenced(1), 10);
     assert_eq!(
-        observe_ok(&mut tracker, &gap_pub, fenced(1), 10),
+        provenance,
         TopicSequenceProvenance::Initial { sequence: 10 }
     );
+    let provenance = observe_ok(&mut tracker, &gap_pub, fenced(1), 12);
     assert_eq!(
-        observe_ok(&mut tracker, &gap_pub, fenced(1), 12),
+        provenance,
         TopicSequenceProvenance::Gap {
             expected: 11,
             observed: 12,
@@ -627,8 +881,9 @@ fn seed_checkpoint_equal_sequence_preserves_unseen_window_holes() {
             TopicCheckpointRevisionState::Known(rev1),
         )
         .expect("equal-sequence seed preserves bitmap");
+    let provenance = observe_ok(&mut tracker, &gap_pub, fenced(1), 11);
     assert_eq!(
-        observe_ok(&mut tracker, &gap_pub, fenced(1), 11),
+        provenance,
         TopicSequenceProvenance::OutOfOrder {
             sequence: 11,
             highest: 12,
@@ -677,8 +932,9 @@ fn seed_checkpoint_guards_fenced_monotonicity_and_advances_higher_state() {
             TopicCheckpointRevisionState::UncertainReloadRequired,
         )
         .expect("fenced conflict seed");
+    let provenance = observe_ok(&mut tracker, &pub2, fenced(2), 51);
     assert_eq!(
-        observe_ok(&mut tracker, &pub2, fenced(2), 51),
+        provenance,
         TopicSequenceProvenance::EpochConflict {
             epoch: fenced(2),
             tracked_runtime: runtime("rt-1"),
@@ -694,10 +950,8 @@ fn seed_checkpoint_guards_fenced_monotonicity_and_advances_higher_state() {
             TopicCheckpointRevisionState::Known(rev3),
         )
         .expect("higher seq");
-    assert_eq!(
-        observe_ok(&mut tracker, &pub1, fenced(2), 21),
-        TopicSequenceProvenance::InOrder
-    );
+    let provenance = observe_ok(&mut tracker, &pub1, fenced(2), 21);
+    assert_eq!(provenance, TopicSequenceProvenance::InOrder);
     tracker
         .seed_checkpoint(
             key,
@@ -707,10 +961,8 @@ fn seed_checkpoint_guards_fenced_monotonicity_and_advances_higher_state() {
             TopicCheckpointRevisionState::Known(rev3),
         )
         .expect("higher epoch");
-    assert_eq!(
-        observe_ok(&mut tracker, &pub2, fenced(3), 1),
-        TopicSequenceProvenance::InOrder
-    );
+    let provenance = observe_ok(&mut tracker, &pub2, fenced(3), 1);
+    assert_eq!(provenance, TopicSequenceProvenance::InOrder);
 }
 
 #[test]
@@ -743,10 +995,8 @@ fn seed_checkpoint_respects_volatile_retired_runtimes() {
             TopicCheckpointRevisionState::Known(rev1),
         )
         .expect("retired vol seed");
-    assert_eq!(
-        observe_ok(&mut tracker, &vpub2, DiscoveryEpoch::Volatile, 2),
-        TopicSequenceProvenance::InOrder
-    );
+    let provenance = observe_ok(&mut tracker, &vpub2, DiscoveryEpoch::Volatile, 2);
+    assert_eq!(provenance, TopicSequenceProvenance::InOrder);
     tracker
         .seed_checkpoint(
             vkey,
@@ -756,8 +1006,9 @@ fn seed_checkpoint_respects_volatile_retired_runtimes() {
             TopicCheckpointRevisionState::Known(rev2),
         )
         .expect("fresh vol seed");
+    let provenance = observe_ok(&mut tracker, &vpub2, DiscoveryEpoch::Volatile, 3);
     assert_eq!(
-        observe_ok(&mut tracker, &vpub2, DiscoveryEpoch::Volatile, 3),
+        provenance,
         TopicSequenceProvenance::StaleSession {
             observed_runtime: runtime("vrt-2"),
             current_runtime: runtime("vrt-3"),

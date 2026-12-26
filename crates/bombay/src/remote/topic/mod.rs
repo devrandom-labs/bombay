@@ -30,16 +30,18 @@ use crate::ports::topic::{
 };
 use crate::termination::Termination;
 
-pub use admission::{TopicReplayCompleteness, TopicReplayedFrame, TopicSubscriptionAdmission};
+pub use admission::{
+    TopicPublisherMeta, TopicReplayCompleteness, TopicReplayedFrame, TopicSubscriptionAdmission,
+};
 pub use effects::TopicCapabilityService;
 use eviction::{RemoteTopicSubscribers, TopicSubscriberFloors};
 pub(crate) use publisher::DeferredTopicGate;
 use publisher::TopicPublisherInner;
 pub use publisher::{TopicMatchError, TopicPublishError, TopicPublisher, TopicSubscriberMatch};
-pub(crate) use subscriber::TopicSubscriberOpenRequest;
+pub(crate) use subscriber::{CheckpointCommit, TopicSubscriberOpenRequest, commit_advance};
 pub use subscriber::{
-    NoCheckpoint, TopicCheckpointCommitError, TopicDelivery, TopicRecv, TopicReplayError,
-    TopicSubscribeError, TopicSubscriber,
+    NoCheckpoint, TopicCheckpointCommitError, TopicDelivery, TopicHealingLimits, TopicPullSource,
+    TopicRecv, TopicReplayError, TopicSubscribeError, TopicSubscriber,
 };
 use subscriber_ingress::TopicIngressShared;
 
@@ -318,15 +320,42 @@ pub(super) async fn join_topic_entry(entry: TopicLifecycleEntry) -> Result<(), M
 mod tests {
     use core::convert::Infallible;
 
+    use core::num::NonZeroU64;
+
     use behavior::MessageProtocol;
 
     use super::*;
     use crate::ports::identity::{
-        ActorHost, ActorName, CallerSession, DeploymentId, NodeAid, Operation, OperationName,
-        OperationPermission, PrincipalAid, ProtocolName, RequestBinding, RequestScope,
-        RuntimeSessionId, TenantId,
+        ActorHost, ActorName, AuthorityTime, CallerSession, DeploymentId, DiscoveryEpoch, NodeAid,
+        Operation, OperationName, OperationPermission, PrincipalAid, ProtocolName, RequestBinding,
+        RequestScope, RuntimeSessionId, TenantId,
     };
-    use crate::ports::topic::{InMemoryTopicCheckpoints, TopicEffectEvent};
+    use crate::ports::topic::{
+        InMemoryTopicCheckpoints, TopicEffectEvent, TopicPublicationBinding, TopicPublisherId,
+    };
+
+    /// The session the publisher of [`subscribe_binding`] answers for.
+    pub(super) fn session() -> TopicPublicationBinding {
+        let request = subscribe_binding("subscriber-rt");
+        TopicPublicationBinding {
+            deployment: request.deployment,
+            tenant: request.scope.tenant,
+            topic: TopicName::try_from(Box::from("events/orders")).expect("valid topic"),
+            contract: TopicContract::ReplayableHistory,
+            schema_version: NonZeroU64::MIN,
+            publisher: TopicPublisherId {
+                principal: PrincipalAid::from(request.target.node.clone()),
+                node: request.target.node,
+                runtime: request.target.runtime,
+                actor: request.scope.actor,
+            },
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 0,
+            grant_issuer: request.grant_issuer,
+            authority_revision: 3,
+            expires_at: AuthorityTime(900),
+        }
+    }
 
     /// One remote subscriber's admission request, sent from `runtime`.
     pub(super) fn subscribe_binding(runtime: &str) -> RequestBinding {

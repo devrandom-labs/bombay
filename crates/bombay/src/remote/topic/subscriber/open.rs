@@ -145,20 +145,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         request: TopicSubscriberOpenRequest,
         checkpoints: Arc<C>,
     ) -> Result<TopicSubscriber<Payload, Id, C>, TopicSubscribeError<Id::Error, C::Error>> {
-        let _route_key =
-            self.validate_subscriber_open(&request, TopicContract::ReplayableHistory)?;
-        let identity = self.identity_ref();
-        let scope = TopicCheckpointScope {
-            deployment: identity.deployment(),
-            tenant: identity.tenant(),
-            subscriber: &request.actor,
-            topic: &request.topic,
-        };
-        let initial_checkpoints = checkpoints
-            .load_topic(scope, request.config.provenance().max_tracked_publishers)
-            .await
-            .map_err(TopicSubscribeError::CheckpointLoad)?;
-
+        let initial_checkpoints = self.load_topic_checkpoints(&request, &*checkpoints).await?;
         self.open_topic_subscriber_inner(
             request,
             TopicContract::ReplayableHistory,
@@ -168,7 +155,29 @@ impl<Id: MeshIdentity> Mesh<Id> {
         .await
     }
 
-    async fn open_topic_subscriber_inner<Payload, Checkpoints, CheckpointError>(
+    /// The stored checkpoints the replayable subscription `request`
+    /// describes resumes from, once the identity lets it subscribe.
+    pub(super) async fn load_topic_checkpoints<C: TopicCheckpointPort>(
+        &self,
+        request: &TopicSubscriberOpenRequest,
+        checkpoints: &C,
+    ) -> Result<Vec<TopicCheckpoint>, TopicSubscribeError<Id::Error, C::Error>> {
+        let _route_key =
+            self.validate_subscriber_open(request, TopicContract::ReplayableHistory)?;
+        let identity = self.identity_ref();
+        let scope = TopicCheckpointScope {
+            deployment: identity.deployment(),
+            tenant: identity.tenant(),
+            subscriber: &request.actor,
+            topic: &request.topic,
+        };
+        checkpoints
+            .load_topic(scope, request.config.provenance().max_tracked_publishers)
+            .await
+            .map_err(TopicSubscribeError::CheckpointLoad)
+    }
+
+    pub(super) async fn open_topic_subscriber_inner<Payload, Checkpoints, CheckpointError>(
         self: &Arc<Self>,
         request: TopicSubscriberOpenRequest,
         contract: TopicContract,
@@ -254,7 +263,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         })
     }
 
-    fn validate_subscriber_open<CheckpointError: Error + Send + Sync + 'static>(
+    /// Refuse what the identity does not let `request` subscribe to; the
+    /// route key the subscription declares otherwise.
+    pub(crate) fn validate_subscriber_open<CheckpointError: Error + Send + Sync + 'static>(
         &self,
         request: &TopicSubscriberOpenRequest,
         contract: TopicContract,

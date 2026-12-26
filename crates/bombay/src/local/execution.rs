@@ -1,3 +1,4 @@
+use core::convert::Infallible;
 use core::future::{Future, pending};
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinSet};
@@ -6,7 +7,27 @@ impl<E> ActivationTasks<E> {
     pub(crate) fn new() -> Self {
         Self {
             tasks: JoinSet::new(),
+            unsettled: Vec::new(),
         }
+    }
+
+    /// A future that ends once the actor offered the settlement of the
+    /// interpretation asking for it, or retires.
+    ///
+    /// A task that awaits it before sending its control event sends that
+    /// event after every source input the interpretation settled.
+    pub(crate) fn settlement_offered(&mut self) -> impl Future<Output = ()> + Send + use<E> {
+        let (held, released) = oneshot::channel::<Infallible>();
+        self.unsettled.push(held);
+        async move {
+            // Nothing is ever sent: the dropped sender is the release.
+            let _released: Result<Infallible, oneshot::error::RecvError> = released.await;
+        }
+    }
+
+    /// The actor offered every settlement it held.
+    pub(crate) fn release_settled(&mut self) {
+        self.unsettled.clear();
     }
 
     pub(crate) fn spawn(&mut self, task: impl Future<Output = Result<(), E>> + Send + 'static)
@@ -62,6 +83,7 @@ impl<E> ActivationTasks<E> {
     ) where
         E: 'static,
     {
+        self.release_settled();
         while let Some(completed) = self.tasks.join_next().await {
             match completed {
                 Ok(TaskCompletion::Settled) => {}
@@ -91,6 +113,8 @@ enum TaskCompletion<Event> {
 /// Actor-owned startup and external work with exact control-event custody.
 pub(crate) struct ActivationTasks<E> {
     tasks: JoinSet<TaskCompletion<E>>,
+    /// Held for each task that waits for its interpretation's settlement.
+    unsettled: Vec<oneshot::Sender<Infallible>>,
 }
 
 /// Affine fact that the actor's task owner requested forced retirement.
@@ -124,10 +148,14 @@ mod capability_failure_custody {
     use std::ptr;
     use std::task::{Context, Poll, Waker};
 
+    use std::time::Duration;
+
     use tokio::sync::oneshot;
-    use tokio::task;
+    use tokio::{task, time};
 
     use crate::local::execution::{ActivationTasks, OwnerCancellation, close_owner_cancellation};
+
+    const LIMIT: Duration = Duration::from_secs(10);
 
     #[tokio::test]
     async fn settlement_joins_every_task_after_failure_and_retains_events_and_errors() {
@@ -242,5 +270,53 @@ mod capability_failure_custody {
             .expect_err("cancelled activation work is retained");
         assert!(failure.is_cancelled());
         assert!(cancelled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_task_waiting_for_its_settlement_sends_only_after_the_release() {
+        let mut tasks = ActivationTasks::<u64>::new();
+        let offered = tasks.settlement_offered();
+        let (sent, mut received) = oneshot::channel();
+        tasks.spawn(async move {
+            offered.await;
+            sent.send(7_u64)
+                .expect("the test still reads the task's event");
+            Ok(())
+        });
+        // This runtime has one thread: each yield runs the task as far as it goes.
+        for _ in 0..8 {
+            task::yield_now().await;
+            assert!(matches!(
+                received.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+
+        tasks.release_settled();
+
+        let sent = time::timeout(LIMIT, received)
+            .await
+            .expect("the released task sends its event");
+        assert_eq!(sent.ok(), Some(7));
+        let (events, failures) = tasks.settle().await;
+        assert_eq!(events, Vec::<u64>::new());
+        assert_eq!(failures.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn retirement_releases_a_task_still_waiting_for_its_settlement() {
+        let mut tasks = ActivationTasks::<u64>::new();
+        let offered = tasks.settlement_offered();
+        tasks.spawn(async move {
+            offered.await;
+            Err(41_u64)
+        });
+
+        let (events, failures) = time::timeout(LIMIT, tasks.settle())
+            .await
+            .expect("retirement joins the waiting task");
+
+        assert_eq!(events, [41]);
+        assert_eq!(failures.len(), 0);
     }
 }

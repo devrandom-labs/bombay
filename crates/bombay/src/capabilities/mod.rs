@@ -15,6 +15,7 @@ use crate::local::observation::TerminationObservations;
 use crate::local::reports::LocalTerminalReports;
 use crate::local::settlement::{
     ActionSettlementOf, CapabilityRetirement, CommitActions, InterpretedActionSettlement,
+    admit_continuation,
 };
 use crate::local::timers::LocalTimers;
 use crate::termination::{
@@ -34,7 +35,7 @@ use interpreters::InterpreterStartup;
 use observation::ObservationRegistration;
 use reports::TerminalReportTransaction;
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -73,6 +74,7 @@ where
             control: inputs.control,
             timers: inputs.timers,
             observations: inputs.observations,
+            continuations: VecDeque::new(),
             next_local_source: LocalSource::Observation,
             next_child_route: 0,
             operation_failures: ActorFailureAssessment::NoFailuresFound,
@@ -110,6 +112,7 @@ where
             control: self.control,
             timers: self.timers,
             observations: self.observations,
+            continuations: self.continuations,
             next_local_source: self.next_local_source,
             next_child_route: self.next_child_route,
             operation_failures: self.operation_failures,
@@ -134,6 +137,7 @@ where
             control,
             timers,
             observations,
+            continuations,
             next_local_source,
             next_child_route,
             operation_failures,
@@ -146,6 +150,11 @@ where
         // Dispose actor-local services while their construction owner is still
         // retained. Independent user destructors must never unwind together.
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(services))) {
+            failures.push(payload);
+        }
+        // An unapplied continuation drops its later steps unrun; each declines
+        // the call it would have answered.
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(continuations))) {
             failures.push(payload);
         }
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
@@ -184,6 +193,12 @@ where
                 unreachable!("the actor control lane remains live while its effects commit")
             }
         }
+    }
+
+    /// Hold one continuation for the emitting actor's next turn, ahead of its
+    /// mailbox.
+    pub(crate) fn stage_continuation(&mut self, continuation: C::Event) {
+        self.continuations.push_back(continuation);
     }
 }
 
@@ -232,6 +247,14 @@ where
 
     fn pop_due(&mut self, now: Instant) -> Option<Self::Event> {
         self.timers.pop_due(now)
+    }
+
+    fn has_continuation(&self) -> bool {
+        !self.continuations.is_empty()
+    }
+
+    fn pop_continuation(&mut self) -> Option<Self::Event> {
+        self.continuations.pop_front()
     }
 
     async fn receive_retirement(
@@ -337,6 +360,16 @@ pub(crate) trait RetireCapabilities {
     fn next_deadline(&mut self) -> Option<Instant>;
 
     fn pop_due(&mut self, now: Instant) -> Option<Self::Event>;
+
+    /// Whether a continuation staged by this actor's own answer awaits its turn.
+    fn has_continuation(&self) -> bool {
+        false
+    }
+
+    /// Take the oldest staged continuation.
+    fn pop_continuation(&mut self) -> Option<Self::Event> {
+        None
+    }
 
     /// Original capabilities and every acquired retirement lane outlive this attempt.
     fn receive_retirement(
@@ -479,6 +512,29 @@ where
             ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
             B::Event,
         >>::finish_source(progress);
+        if RetireCapabilities::has_continuation(self.capabilities_mut()) {
+            admit_continuation(progress);
+        }
+    }
+
+    fn release_settled(&mut self) {
+        if let Some(tasks) = self
+            .capabilities
+            .as_mut()
+            .and_then(|capabilities| capabilities.activation_tasks.as_mut())
+        {
+            tasks.release_settled();
+        }
+    }
+
+    fn has_continuation(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(RetireCapabilities::has_continuation)
+    }
+
+    fn pop_continuation(&mut self) -> Option<B::Event> {
+        self.capabilities_mut().pop_continuation()
     }
 
     async fn next_local_event(&mut self) -> Result<B::Event, JoinError> {
@@ -557,6 +613,8 @@ pub(crate) struct ApplicationCapabilities<
     control: ControlSender<Actor::Event>,
     timers: LocalTimers<Actor::Event>,
     observations: TerminationObservations<MailAddr, Actor::Event>,
+    /// Continuations staged for this actor, oldest first.
+    continuations: VecDeque<Actor::Event>,
     next_local_source: LocalSource,
     next_child_route: u64,
     operation_failures: ActorFailureAssessment,

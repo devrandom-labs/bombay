@@ -193,18 +193,21 @@ where
 }
 
 /// Allocate, launch and publish one root behavior on `host`.
-pub(crate) async fn start_root_on<B, Host, Path>(
+///
+/// Returns the launch future directly so an outer `async fn` does not retain a
+/// second copy of `behavior` in every startup future.
+pub(crate) fn start_root_on<B, Host, Path>(
     actor: &'static str,
     behavior: B,
     host: Arc<Host>,
     settle: SettleUnread<B>,
     custody: &Custody,
-) -> Result<StartedRoot<B>, LaunchError>
+) -> impl Future<Output = Result<StartedRoot<B>, LaunchError>> + Send
 where
     B: LaunchOn<Host> + ShutdownLane<Path>,
     Host: Send + Sync + 'static,
 {
-    start_root_with_host::<B, Host, Path>(actor, behavior, host, settle, custody.host()).await
+    start_root_with_host::<B, Host, Path>(actor, behavior, host, settle, custody.host())
 }
 
 /// Allocate, launch and publish one root behavior on `host` using a cloned `RootHost`.

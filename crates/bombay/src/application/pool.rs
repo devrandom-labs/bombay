@@ -2,15 +2,15 @@
 
 use core::convert::Infallible;
 use core::fmt;
-use core::future::Future;
 use core::marker::PhantomData;
 use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedRecipient,
-    InterpreterRequests, MessageProtocol, Never, NoBirths, Protocol, ReportToParent, User,
+    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedRecipient, EventLayer,
+    InterpreterRequests, MessageProtocol, Never, NoBirths, Protocol, ReportToParent, SendLayer,
+    User,
 };
 use behavior_actors::StopOnShutdown;
 use behavior_actors::composition::replies::ExactReplies;
@@ -31,17 +31,78 @@ use super::actor::{
     LocalCallError, LocalClient, LocalTrySendError, MethodCalls, ProtocolOf, RegisteredActor,
     closed,
 };
-use super::answer::{Answer, SyncPublish};
+use super::answer::{ActorAnswer, ActorContinuation, Answer, Continuity, SyncPublish};
 use super::registration::{StartRegistration, Started, StartupRefusal};
-use super::root::start_root;
-use super::root::{LaunchOn, Outermost, ShutdownLane};
+use super::root::{LaunchOn, Outermost, RootHost, ShutdownLane, start_root_with_host};
 use super::supervision::Supervised;
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
 use crate::interface::{ExternalTarget, try_send_from};
+use crate::local::mailbox::MailboxCapacity;
 use crate::local::reply::Reply;
 use crate::topology::AppSpaces;
 use crate::worker_preparation::{WorkerPreparationSource, WorkerPreparationStart};
+
+/// What a pooled actor does with a call it has no room for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OverloadPolicy {
+    /// A caller waits for room in the pool's mailbox, the default. A call the
+    /// backlog cannot hold is still refused.
+    #[default]
+    WaitForMailbox,
+    /// No caller waits: a call the pool has no room for fails at once with an
+    /// error whose [`LocalCallError::is_overloaded`] is true.
+    Shed,
+}
+
+impl OverloadPolicy {
+    /// The largest mailbox a shedding pool sizes for itself.
+    const SHED_MAILBOX_CEILING: usize = 65_536;
+
+    /// Calls that may wait in one queue serving `workers` workers.
+    ///
+    /// A shedding pool lets one call wait per worker unless `configured`
+    /// says otherwise, so a call that arrives while a worker still starts
+    /// or restarts waits for it instead of being shed.
+    pub(crate) fn backlog(
+        self,
+        configured: Option<usize>,
+        workers: usize,
+        host: &RootHost,
+    ) -> usize {
+        configured.unwrap_or(match self {
+            Self::WaitForMailbox => host.mailbox_capacity.get(),
+            Self::Shed => workers,
+        })
+    }
+
+    /// The host a pool's queue and its outcome settler launch on.
+    ///
+    /// A shedding pool never waits for mailbox room, so both mailboxes hold
+    /// at least the `held` calls the pool itself can hold, up to
+    /// [`Self::SHED_MAILBOX_CEILING`]: the pool, not a mailbox, sheds first.
+    /// `held` is `None` when its count overflowed, which exceeds the ceiling.
+    pub(crate) fn host(self, host: &RootHost, held: Option<usize>) -> RootHost {
+        let mailbox_capacity = match self {
+            Self::WaitForMailbox => host.mailbox_capacity,
+            Self::Shed => {
+                let wanted = held.map_or(Self::SHED_MAILBOX_CEILING, |held| {
+                    held.min(Self::SHED_MAILBOX_CEILING)
+                });
+                // A size the mailbox cannot represent keeps the application's.
+                MailboxCapacity::new(wanted)
+                    .ok()
+                    .filter(|sized| sized.get() > host.mailbox_capacity.get())
+                    .unwrap_or(host.mailbox_capacity)
+            }
+        };
+        RootHost {
+            spaces: Arc::clone(&host.spaces),
+            allocations: host.allocations.clone(),
+            mailbox_capacity,
+        }
+    }
+}
 
 /// One method actor run as several workers behind one bounded FIFO queue.
 ///
@@ -65,6 +126,7 @@ pub struct Pooled<A> {
     workers: usize,
     backlog: Option<usize>,
     recovery: Option<RestartLimit>,
+    overload: OverloadPolicy,
 }
 
 impl<A> Pooled<A> {
@@ -78,15 +140,44 @@ impl<A> Pooled<A> {
             workers,
             backlog: None,
             recovery: Some(Self::DEFAULT_RESTART_LIMIT),
+            overload: OverloadPolicy::WaitForMailbox,
         }
     }
 
     /// Bound how many calls wait for a free worker.
     ///
-    /// Defaults to the application's mailbox capacity.
+    /// Defaults to the application's mailbox capacity, or to one call per
+    /// worker once the pool [sheds on overload](Self::shed_on_full). With no
+    /// backlog, a call that arrives while every worker is busy, still
+    /// starting or restarting is refused.
     #[must_use]
     pub const fn backlog(mut self, calls: usize) -> Self {
         self.backlog = Some(calls);
+        self
+    }
+
+    /// Fail a call at once when the pool has no room for it, instead of
+    /// making its caller wait.
+    ///
+    /// The call fails with an error whose
+    /// [`LocalCallError::is_overloaded`] is true, proving its method never
+    /// ran: [`LocalCallError::Refused`] when every worker is busy and the
+    /// backlog is full, [`LocalCallError::Full`] when the pool's mailbox has
+    /// no room. A peer calling this actor over the mesh receives the
+    /// authenticated `RemoteCallError::Overloaded`.
+    ///
+    /// The pool sizes its mailboxes to the calls it can hold, and unless
+    /// [`Self::backlog`] says otherwise one call may wait per worker.
+    #[must_use]
+    pub const fn shed_on_full(self) -> Self {
+        self.overload(OverloadPolicy::Shed)
+    }
+
+    /// Choose what the pool does with a call it has no room for; see
+    /// [`OverloadPolicy`].
+    #[must_use]
+    pub const fn overload(mut self, overload: OverloadPolicy) -> Self {
+        self.overload = overload;
         self
     }
 
@@ -228,16 +319,27 @@ impl<Call: Send + 'static> PoolJob<Call> {
 
 /// One pool worker: its own copy of the actor state.
 ///
-/// Each worker publishes its method's [`Answer`] on its own interpreter lane
-/// in the same turn that completes the assignment, so a call the worker ran
-/// during shutdown is always answered before the worker stops.
-pub(crate) struct PoolWorker<A> {
+/// Each worker publishes its method's [`ActorAnswer`] on its own interpreter
+/// lane, so a call the worker ran during shutdown is always answered before
+/// the worker stops.
+///
+/// The worker reports its assignment complete in the turn whose answer no
+/// longer returns to it, ahead of that answer's publications. While a step
+/// that awaits a future is pending (an `async fn` method, an
+/// [`Answer::effect`] or an [`Answer::then`]) the pool still counts the
+/// worker busy, and a caller woken by its answer never reaches the pool
+/// before the completion that frees the worker.
+pub(crate) struct PoolWorker<A: MethodCalls> {
     state: A,
+    in_flight: Option<Assignment<PoolJob<A::Call>>>,
 }
 
-impl<A> PoolWorker<A> {
+impl<A: MethodCalls> PoolWorker<A> {
     pub(crate) const fn new(state: A) -> Self {
-        Self { state }
+        Self {
+            state,
+            in_flight: None,
+        }
     }
 }
 
@@ -291,22 +393,13 @@ impl<A: MethodCalls + Clone> WorkerPreparationSource<usize, PoolWorker<A>, Immed
     }
 }
 
-/// Non-generic send-product declaration for [`PoolWorker`]: both `answer` and
-/// `completion` are interpreted in the same worker turn before the worker stops.
-#[expect(
-    dead_code,
-    reason = "nominal send-product schema shared by generic PoolWorker<A>"
-)]
-struct PoolWorkerChannels;
-
-#[bombay::actor(
-    message = Never,
-    sends = pub(crate) {
-        answer: InterpreterRequests<Answer>,
-        completion: InterpreterRequests<ReportToParent<Completion<()>>>,
-    }
-)]
-impl PoolWorkerChannels {}
+/// What a [`PoolWorker`] sends in one turn: its answer, in front of the
+/// completion report. The runtime interprets the inner lane first, so the
+/// completion reaches the pool before the answer publishes.
+type PoolWorkerSends<A> = SendLayer<
+    InterpreterRequests<ActorAnswer<A>>,
+    InterpreterRequests<ReportToParent<Completion<()>>>,
+>;
 
 impl<A: MethodCalls> BehaviorBase for PoolWorker<A> {
     type Base = Self;
@@ -318,23 +411,32 @@ impl<A: MethodCalls> BehaviorBase for PoolWorker<A> {
 
 impl<A: MethodCalls> Behavior for PoolWorker<A> {
     type Protocol = MessageProtocol<MailAddr, Assignment<PoolJob<A::Call>>>;
-    type Event = User<MailAddr, Assignment<PoolJob<A::Call>>>;
-    type Sends = PoolWorkerChannelsSends;
+    type Event = EventLayer<ActorContinuation<A>, User<MailAddr, Assignment<PoolJob<A::Call>>>>;
+    type Sends = PoolWorkerSends<A>;
     type Ph = Never;
     type Error = Never;
     type Birth = NoBirths;
 
     fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        let assignment = event.message;
-        let answer = assignment
-            .payload()
-            .take_call()
-            .map(|call| self.state.answer(call));
-        let mut actions = Actions::cont().with_send(assignment.complete(()));
-        if let Some(answer) = answer {
-            actions = actions.with_send(answer);
+        let answer = match event {
+            EventLayer::Owned(continuation) => continuation.apply(&mut self.state),
+            EventLayer::Inner(assigned) => {
+                let assignment = assigned.message;
+                let answer = assignment
+                    .payload()
+                    .take_call()
+                    .map_or_else(ActorAnswer::deferred, |call| self.state.answer(call));
+                self.in_flight = Some(assignment);
+                answer
+            }
+        };
+        let mut actions = Actions::cont();
+        if answer.continuity() == Continuity::Terminal
+            && let Some(assignment) = self.in_flight.take()
+        {
+            actions = actions.with_send(assignment.complete(()));
         }
-        Ok(actions)
+        Ok(actions.with_send(answer))
     }
 }
 
@@ -463,6 +565,7 @@ fn settle_unread_submissions<A: MethodCalls>(
 pub(crate) struct PoolRoute<Call> {
     pool: EstablishedRecipient<MessageProtocol<MailAddr, PoolCommand<Call>>>,
     outcomes: EstablishedRecipient<MessageProtocol<MailAddr, PoolOutcome<Call>>>,
+    overload: OverloadPolicy,
 }
 
 impl<Call> Clone for PoolRoute<Call> {
@@ -470,27 +573,35 @@ impl<Call> Clone for PoolRoute<Call> {
         Self {
             pool: self.pool.clone(),
             outcomes: self.outcomes.clone(),
+            overload: self.overload,
         }
     }
 }
 
 impl<Call: Send + 'static> PoolRoute<Call> {
-    /// Admit `call` into the pool's mailbox.
+    /// Admit `call` into the pool's mailbox, waiting for room unless the
+    /// pool sheds on overload.
     ///
     /// `refusal` is answered when the pool returns the call unrun.
-    pub(crate) fn submit(
+    pub(crate) async fn submit(
         &self,
         origin: MailAddr,
         call: Call,
         refusal: Reply<LocalCallError>,
-    ) -> impl Future<Output = Result<(), LocalCallError>> + Send + '_ {
-        let job = PoolJob::new(call, refusal);
-        let submission = FifoCommand::submit(SubmissionId::new(0), job, self.outcomes.clone());
-        async move {
-            self.pool
-                .send_from(origin, submission)
-                .await
-                .map_err(closed)
+    ) -> Result<(), LocalCallError> {
+        match self.overload {
+            OverloadPolicy::Shed => self
+                .try_submit(origin, call, refusal)
+                .map_err(LocalTrySendError::shed),
+            OverloadPolicy::WaitForMailbox => {
+                let job = PoolJob::new(call, refusal);
+                let submission =
+                    FifoCommand::submit(SubmissionId::new(0), job, self.outcomes.clone());
+                self.pool
+                    .send_from(origin, submission)
+                    .await
+                    .map_err(closed)
+            }
         }
     }
 
@@ -535,13 +646,15 @@ where
             workers,
             backlog,
             recovery,
+            overload,
         } = self;
         let startup =
             StartupLimit::new(workers).map_err(|_zero| StartupRefusal::NoWorkers { actor })?;
         let Ok(roles) = OrderedRoles::new(0, 1..workers) else {
             unreachable!("consecutive integers are distinct worker roles")
         };
-        let backlog = backlog.unwrap_or_else(|| custody.host().mailbox_capacity.get());
+        let backlog = overload.backlog(backlog, workers, custody.host());
+        let host = overload.host(custody.host(), workers.checked_add(backlog));
         let recovery = match recovery {
             Some(limit) => PoolRecovery::permanent(
                 RestartPoolWorker::new(state.clone()),
@@ -575,27 +688,30 @@ where
         };
         // The customer starts first so it retires after the pool and
         // settles the calls the stopping pool returns.
-        let outcomes = start_root(
+        let outcomes = start_root_with_host::<_, _, Outermost>(
             actor_name::<PoolOutcomes<A::Call>>(),
             StopOnShutdown::new(PoolOutcomes::new()),
+            Arc::clone(&host.spaces),
             Box::new(settle_unread_outcomes::<A::Call>),
-            custody,
+            &host,
         )
         .await
         .map_err(|refusal| refusal.of(actor))?;
         let route_outcomes = outcomes.endpoint.established_recipient();
         custody.track(outcomes.running);
-        let root = start_root(
+        let root = start_root_with_host::<_, _, Outermost>(
             actor,
             pool,
+            Arc::clone(&host.spaces),
             Box::new(settle_unread_submissions::<A>),
-            custody,
+            &host,
         )
         .await
         .map_err(|refusal| refusal.of(actor))?;
         let route = PoolRoute {
             pool: root.endpoint.established_recipient(),
             outcomes: route_outcomes,
+            overload,
         };
         let client = LocalClient::<A>::pooled(route, custody.host().allocations.clone());
         let termination = root.endpoint.termination_observation();

@@ -33,9 +33,10 @@ use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, LocalTrySendError, MessageOf, ProtocolOf,
     RegisteredActor,
 };
+use super::identity::ApplicationIdentity;
 use super::keyed_pool::KeyedSubmit;
 use super::registration::{
-    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal,
+    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
 use super::{App, AppIdentity, Custody, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -422,7 +423,8 @@ impl<Actor, Key, Factory> fmt::Debug for VirtualActorsSpec<Actor, Key, Factory> 
 impl<Actor, Key, Factory, Store, Identity> Registration<Store, Identity, VirtualActorsRegistration>
     for VirtualActorsSpec<Actor, Key, Factory>
 where
-    Self: StartEntry,
+    Self: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
+    Identity: ApplicationIdentity,
 {
     type Entry = Self;
 
@@ -442,7 +444,7 @@ where
     allocations: ApplicationAddresses,
 }
 
-impl<Actor, Key, Factory> StartEntry for VirtualActorsSpec<Actor, Key, Factory>
+impl<Actor, Key, Factory> RegistrationSlot for VirtualActorsSpec<Actor, Key, Factory>
 where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
@@ -452,15 +454,27 @@ where
 {
     type Key = VirtualActorsKey<Actor, Key>;
     type Started = StartedVirtualActors<Actor, Key>;
+    type Start = Standalone;
+}
 
+impl<Actor, Key, Factory, Identity> StartEntry<Identity> for VirtualActorsSpec<Actor, Key, Factory>
+where
+    Actor: RegisteredActor,
+    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
+    Key: Clone + Eq + Hash + Send + Sync + 'static,
+    Factory: VirtualActorFactory<Actor, Key>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    Identity: AppIdentity,
+{
     fn check(&self) -> Result<(), StartupRefusal> {
         Ok(())
     }
 
-    fn start(
+    fn start<'a>(
         self,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + '_ {
+        custody: &'a mut Custody,
+        _identity: &'a Identity::Running,
+    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + 'a {
         let residents = self.policy.entry_capacity();
         let max_hydrations = NonZeroUsize::new(64).expect("64 is non-zero");
         let capacity = EntityCapacity::new(residents.min(max_hydrations), residents)
@@ -479,7 +493,7 @@ where
         );
         let entities = installed.entities();
         let allocations = custody.host().allocations.clone();
-        let family_name = type_name::<Self::Key>();
+        let family_name = type_name::<<Self as RegistrationSlot>::Key>();
         custody.retire_family(Box::new(move || {
             Box::pin(async move {
                 RetiredFamily::new::<VirtualActorsKey<Actor, Key>, Key>(

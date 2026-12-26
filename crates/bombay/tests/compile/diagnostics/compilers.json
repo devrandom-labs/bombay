@@ -11,7 +11,7 @@
       "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)"
     }
   },
-  "patch_sha256": "15d4d9c91caaf5849258bfb6bd915d42d8421d0b6f627a68155cc1af5f5e5ce3",
+  "patch_sha256": "5f1d52d91edc1e3d4487d19e9464ad74045e130f34c6753064a9b4fadd0b4ca2",
   "snapshots": {
     "crates/bombay-engine/tests/compile/fail/no_lifecycle_controls.stderr": {
       "canonical_sha256": "5d145eae289ac35d7f1b4eeb9739cfcfc8b263ebdc13222ba8365ea59f591afc",
@@ -29,8 +29,8 @@
       "fixture_sha256": "d01e2a73da8f8ee2d86b6483aed12903e266e02a28a7709a094888fc18c2a689"
     },
     "crates/bombay/tests/compile/fail/expose_requires_identity.stderr": {
-      "canonical_sha256": "55639b7dae0a037905e4459e2129555c4042883fdabd5f41137c2d33f841aaf1",
-      "minimum_sha256": "606fabf53cbaa0c2109364917af8ee26b861443dfa0888a1555ad32504e6799c",
+      "canonical_sha256": "ee94b1d414a689abf138a83fe2998f8088c282e4847ba21d6e557eb6c529d0aa",
+      "minimum_sha256": "9718c155b639bf0fb8dc8c58a4b79f26d30938c26b09783c79f004979bffdde8",
       "fixture_sha256": "cdc18f6b3bde38d9d8c0ea1996d8cde5a924ea2bac171c1b53c76bc4bf76de40"
     },
     "crates/bombay/tests/compile/fail/interpreter_owner.stderr": {
@@ -137,7 +137,11 @@
     "tests/compile/pass/entrypoints.rs",
     "tests/compile/fail/entrypoint_zero_workers.rs",
     "tests/compile/fail/entrypoint_current_thread_workers.rs",
-    "tests/compile/fail/entrypoint_not_async.rs"
+    "tests/compile/fail/entrypoint_not_async.rs",
+    "tests/compile/fail/actor_answer_async.rs",
+    "tests/compile/fail/actor_answer_read_only.rs",
+    "tests/compile/fail/actor_answer_nested_read_only.rs",
+    "tests/compile/fail/actor_answer_alias_read_only.rs"
   ],
   "suites": [
     "active_behavior_cannot_be_initialized_twice",
@@ -162,11 +166,13 @@
     "driver_surface_conformance",
     "observe_authority_is_affine_at_the_public_compilation_boundary",
     "looking_up_an_unregistered_actor_does_not_compile",
-    "entrypoint_arguments_are_checked_at_compile_time"
+    "entrypoint_arguments_are_checked_at_compile_time",
+    "an_actor_answer_method_is_neither_async_nor_read_only"
   ],
   "targets": {
     "activation_authoring": 2,
     "app": 1,
+    "app_actor_answer": 4,
     "actor_interface": 4,
     "actor_ref_authoring": 1,
     "application_client_authoring": 7,

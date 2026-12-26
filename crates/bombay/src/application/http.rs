@@ -12,12 +12,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 #[cfg(feature = "durable")]
 use super::aggregate::HostedAggregate;
 use super::dynamic_supervisor::DynamicSupervisorEntry;
+use super::identity::ApplicationIdentity;
 use super::keyed_pool::KeyedPooled;
 use super::registration::{Registration, StartRegistration};
 #[cfg(feature = "remote")]
 use super::remote::Meshed;
 #[cfg(feature = "remote")]
 use super::remote_topic::TopicPublisherRegistration;
+#[cfg(feature = "remote")]
+use super::remote_topic_actor::TopicActor;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use super::signal::{OsSignalError, OsSignalListener, ShutdownTrigger};
 use super::startup_context::DeferredRegistration;
@@ -27,6 +30,8 @@ use crate::http::{
     BoundLocalIpcAddr, LocalIpcBindError, LocalIpcEndpoint, LocalIpcServer, Router, bind_listener,
     serve_until_shutdown,
 };
+#[cfg(feature = "remote")]
+use crate::ports::topic::TopicCheckpointPort;
 
 /// Why [`App::serve`], [`App::serve_local_ipc`], or `App::serve_client_ingress` ended with an error.
 #[derive(Debug, thiserror::Error)]
@@ -154,11 +159,17 @@ impl<Payload, Id: crate::remote_adapter::MeshIdentity> NonExposedSlot
     for TopicPublisherRegistration<Payload, Id>
 {
 }
+#[cfg(feature = "remote")]
+impl<A, Payload, OnMessage, Checkpoints: TopicCheckpointPort, OnNotice> NonExposedSlot
+    for TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
+{
+}
 impl<Build, Reg, Kind, Store, Identity> NonExposedSlot
     for DeferredRegistration<Build, Reg, Kind, Store, Identity>
 where
     Reg: Registration<Store, Identity, Kind>,
     Reg::Entry: NonExposedSlot,
+    Identity: ApplicationIdentity,
 {
 }
 

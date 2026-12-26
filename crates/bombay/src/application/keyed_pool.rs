@@ -39,11 +39,12 @@ use super::actor::{
     RegisteredActor, closed,
 };
 use super::answer::{Answer, SyncPublish};
-use super::pool::{PoolJob, PoolWorker, RestartPoolWorker};
+use super::identity::ApplicationIdentity;
+use super::pool::{OverloadPolicy, PoolJob, PoolWorker, RestartPoolWorker};
 use super::registration::{
-    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal,
+    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
-use super::root::{LaunchOn, Outermost, ShutdownLane, StartedRoot, start_root};
+use super::root::{LaunchOn, Outermost, RootHost, ShutdownLane, StartedRoot, start_root_with_host};
 use super::supervision::Supervised;
 use super::{AppIdentity, Custody, LaunchError, RunningApp, ShutdownRequest, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -83,6 +84,7 @@ pub struct KeyedPooled<Actor, Key> {
     bindings: NonZeroUsize,
     retention: KeyRetentionPolicy,
     recovery: Option<RestartLimit>,
+    overload: OverloadPolicy,
     keys: PhantomData<fn(Key) -> Key>,
 }
 
@@ -102,16 +104,45 @@ impl<Actor, Key> KeyedPooled<Actor, Key> {
             bindings: Self::DEFAULT_BINDING_CAPACITY,
             retention: KeyRetentionPolicy::RejectWhenFull,
             recovery: Some(Self::DEFAULT_RESTART_LIMIT),
+            overload: OverloadPolicy::WaitForMailbox,
             keys: PhantomData,
         }
     }
 
     /// Bound waiting calls in *each* worker role's queue.
     ///
-    /// Defaults to the application's mailbox capacity.
+    /// Defaults to the application's mailbox capacity, or to one call per
+    /// role once the pool [sheds on overload](Self::shed_on_full). With no
+    /// backlog, a call that arrives while its role's worker is busy, still
+    /// starting or restarting is refused.
     #[must_use]
     pub const fn backlog(mut self, calls: usize) -> Self {
         self.backlog = Some(calls);
+        self
+    }
+
+    /// Fail a call at once when the pool has no room for it, instead of
+    /// making its caller wait.
+    ///
+    /// The call fails with an error whose
+    /// [`LocalCallError::is_overloaded`] is true, proving its method never
+    /// ran: [`LocalCallError::KeyedRefused`] when its role's backlog or the
+    /// binding table is full, [`LocalCallError::Full`] when the pool's
+    /// mailbox has no room. A peer calling this actor over the mesh receives
+    /// the authenticated `RemoteCallError::Overloaded`.
+    ///
+    /// The pool sizes its mailboxes to the calls it can hold, and unless
+    /// [`Self::backlog`] says otherwise one call may wait per role.
+    #[must_use]
+    pub const fn shed_on_full(self) -> Self {
+        self.overload(OverloadPolicy::Shed)
+    }
+
+    /// Choose what the pool does with a call it has no room for; see
+    /// [`OverloadPolicy`].
+    #[must_use]
+    pub const fn overload(mut self, overload: OverloadPolicy) -> Self {
+        self.overload = overload;
         self
     }
 
@@ -168,6 +199,7 @@ impl<Actor: Clone, Key> Clone for KeyedPooled<Actor, Key> {
             bindings: self.bindings,
             retention: self.retention,
             recovery: self.recovery,
+            overload: self.overload,
             keys: PhantomData,
         }
     }
@@ -184,6 +216,7 @@ impl<Actor, Key> fmt::Debug for KeyedPooled<Actor, Key> {
             .field("bindings", &self.bindings)
             .field("retention", &self.retention)
             .field("recovery", &self.recovery)
+            .field("overload", &self.overload)
             .finish_non_exhaustive()
     }
 }
@@ -273,6 +306,7 @@ pub(crate) struct KeyedPoolRoute<Key, Call> {
     outcomes: EstablishedRecipient<MessageProtocol<MailAddr, KeyedPoolOutcome<Key, Call>>>,
     next_submission: Arc<AtomicU64>,
     pending_admission: PendingAdmissions<Call>,
+    overload: OverloadPolicy,
     #[cfg_attr(
         not(feature = "remote"),
         allow(dead_code, reason = "read by remote .expose_keyed() responders")
@@ -287,6 +321,7 @@ impl<Key, Call> Clone for KeyedPoolRoute<Key, Call> {
             outcomes: self.outcomes.clone(),
             next_submission: Arc::clone(&self.next_submission),
             pending_admission: Arc::clone(&self.pending_admission),
+            overload: self.overload,
             allocations: self.allocations.clone(),
         }
     }
@@ -313,6 +348,11 @@ where
         call: Call,
         refusal: Reply<LocalCallError>,
     ) -> Result<(), LocalCallError> {
+        if self.overload == OverloadPolicy::Shed {
+            return self
+                .try_submit(origin, key, call, refusal)
+                .map_err(LocalTrySendError::shed);
+        }
         let id = self.allocate_submission().ok_or(LocalCallError::Closed)?;
         let job = PoolJob::new(call, refusal);
         let mut guard =
@@ -540,7 +580,8 @@ impl<Actor: RegisteredActor, Key> StartedKeyedPool<Actor, Key> {
 impl<Actor, Key, Store, Identity> Registration<Store, Identity, KeyedPoolRegistration>
     for KeyedPooled<Actor, Key>
 where
-    Self: StartEntry,
+    Self: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
+    Identity: ApplicationIdentity,
 {
     type Entry = Self;
 
@@ -562,8 +603,8 @@ struct KeyedPoolLaunch<Actor> {
 fn start_keyed_pool<Actor, Key>(
     launch: KeyedPoolLaunch<Actor>,
     stop_outcomes: ShutdownRequest,
-    custody: &Custody,
-) -> impl Future<Output = Result<StartedRoot<KeyedPoolOf<Actor, Key>>, LaunchError>> + Send
+    host: &RootHost,
+) -> impl Future<Output = Result<StartedRoot<KeyedPoolOf<Actor, Key>>, LaunchError>> + Send + '_
 where
     Actor: MethodCalls + RegisteredActor + Clone,
     ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
@@ -603,20 +644,31 @@ where
         Ok(pool) => pool,
         Err(rejected) => match rejected.workers.reason {},
     };
-    start_root(
+    start_root_with_host::<_, _, Outermost>(
         actor_name::<Actor>(),
         pool,
+        Arc::clone(&host.spaces),
         Box::new(move |_unread| {
             // Trigger outcomes actor shutdown promptly if the keyed pool
             // retires early (for example after exhausting its restart limit).
             let stopped = catch_unwind(AssertUnwindSafe(|| (stop_outcomes)()));
             drop(stopped);
         }),
-        custody,
+        host,
     )
 }
 
-impl<Actor, Key> StartEntry for KeyedPooled<Actor, Key>
+impl<Actor, Key> RegistrationSlot for KeyedPooled<Actor, Key>
+where
+    Actor: MethodCalls + RegisteredActor + Clone,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+{
+    type Key = Actor;
+    type Started = StartedKeyedPool<Actor, Key>;
+    type Start = Standalone;
+}
+
+impl<Actor, Key, Identity> StartEntry<Identity> for KeyedPooled<Actor, Key>
 where
     Actor: MethodCalls + RegisteredActor + Clone,
     ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
@@ -626,10 +678,8 @@ where
         + Behavior<Protocol = MessageProtocol<MailAddr, KeyedPoolCommand<Key, Actor::Call>>>,
     MessageProtocol<MailAddr, KeyedPoolCommand<Key, Actor::Call>>:
         Protocol<Msg = KeyedPoolCommand<Key, Actor::Call>>,
+    Identity: AppIdentity,
 {
-    type Key = Actor;
-    type Started = StartedKeyedPool<Actor, Key>;
-
     fn check(&self) -> Result<(), StartupRefusal> {
         if self.workers == 0 {
             return Err(StartupRefusal::NoWorkers {
@@ -639,7 +689,11 @@ where
         Ok(())
     }
 
-    async fn start(self, custody: &mut Custody) -> Result<Self::Started, StartupRefusal> {
+    async fn start(
+        self,
+        custody: &mut Custody,
+        _identity: &Identity::Running,
+    ) -> Result<Self::Started, StartupRefusal> {
         let actor = actor_name::<Actor>();
         let Self {
             state,
@@ -648,6 +702,7 @@ where
             bindings: raw_bindings,
             retention,
             recovery,
+            overload,
             keys: _,
         } = self;
         let worker_count = NonZeroUsize::new(workers).ok_or(StartupRefusal::NoWorkers { actor })?;
@@ -660,7 +715,12 @@ where
             unreachable!("NonZeroUsize guarantees a positive binding capacity")
         };
         let bindings = bindings.with_retention(retention);
-        let backlog = backlog.unwrap_or_else(|| custody.host().mailbox_capacity.get());
+        // Each role is one worker with its own queue.
+        let backlog = overload.backlog(backlog, 1, custody.host());
+        let held = backlog
+            .checked_add(1)
+            .and_then(|role| role.checked_mul(worker_count.get()));
+        let host = overload.host(custody.host(), held);
         let recovery = match recovery {
             Some(limit) => PoolRecovery::permanent(
                 RestartPoolWorker::new(state.clone()),
@@ -680,13 +740,14 @@ where
         let settle_pending = Arc::clone(&pending_admission);
         // The customer starts first so it retires strictly after the keyed pool
         // joins and settles every returned or unadmitted submission.
-        let outcomes = start_root(
+        let outcomes = start_root_with_host::<_, _, Outermost>(
             actor_name::<KeyedPoolOutcomes<Key, Actor::Call>>(),
             StopOnShutdown::new(KeyedPoolOutcomes::new(outcomes_pending)),
+            Arc::clone(&host.spaces),
             Box::new(move |unread| {
                 settle_unread_keyed_outcomes(&settle_pending, unread);
             }),
-            custody,
+            &host,
         )
         .await
         .map_err(|refusal| refusal.of(actor))?;
@@ -702,7 +763,7 @@ where
             bindings,
             recovery,
         };
-        let root = start_keyed_pool::<Actor, Key>(launch, stop_outcomes, custody)
+        let root = start_keyed_pool::<Actor, Key>(launch, stop_outcomes, &host)
             .await
             .map_err(|refusal| refusal.of(actor))?;
         let route = KeyedPoolRoute {
@@ -710,6 +771,7 @@ where
             outcomes: route_outcomes,
             next_submission: Arc::new(AtomicU64::new(1)),
             pending_admission,
+            overload,
             allocations: custody.host().allocations.clone(),
         };
         custody.track(root.running);

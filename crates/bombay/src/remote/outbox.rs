@@ -308,9 +308,11 @@ impl<Id: MeshIdentity, Resolver: OutboxPeerResolver> ZenohOutboxTransport<Id, Re
             Err(RemoteCallError::Uncertain(cause)) => {
                 return Err(ZenohOutboxError::Uncertain(cause));
             }
-            Err(RemoteCallError::Refused(_) | RemoteCallError::Denied(_)) => {
-                return Ok(ATTEMPT_REFUSED);
-            }
+            Err(
+                RemoteCallError::Refused(_)
+                | RemoteCallError::Denied(_)
+                | RemoteCallError::Overloaded,
+            ) => return Ok(ATTEMPT_REFUSED),
         };
         let Ok(send_key) = outbox_key(identity.deployment(), &resolved.node, recipient.family())
         else {
