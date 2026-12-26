@@ -55,7 +55,7 @@ impl Counter {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[bombay::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new().actor(Counter::default()).start().await?;
     let counter: ActorRef<Counter> = app.actor();
@@ -200,7 +200,7 @@ down and reports both results.
 | Entity command | Pre-commit `EntityError` variants (`Allocation`, `Refused`, `Declined`, `Busy`, `Interrupted`, ...) and domain `Decision::Rejected` (commits nothing) | `EntityError::Uncertain { command, cause }` |
 | Remote call | `Protection`, `Refused`, `Denied` | `RemoteCallError::Uncertain` |
 
-A call has no deadline of its own; an expired `tokio::time::timeout` around
+A call has no deadline of its own; an expired `bombay::time::timeout` around
 it proves nothing about execution. `RunningApp::shutdown` returns `Ok(())`
 only when every actor's retirement is established and no failure was found;
 `shutdown_with_report` returns the `ShutdownReport` for the caller to judge.

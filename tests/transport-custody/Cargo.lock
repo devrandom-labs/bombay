@@ -251,6 +251,7 @@ dependencies = [
 name = "bombay-rs"
 version = "0.24.1"
 dependencies = [
+ "arc-swap",
  "bombay-address",
  "bombay-behavior",
  "bombay-behavior-actors",
@@ -554,9 +555,9 @@ dependencies = [
 
 [[package]]
 name = "cesr-rs"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6018de1a568134f7aa2c829add63b0c814a837ec9bc8fdcd16d671f9737f061f"
+checksum = "4a02e368a069ee88345368b1f161197a5bc22f7c519205c8ccae716cd2794a27"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1554,9 +1555,9 @@ dependencies = [
 
 [[package]]
 name = "keri-events"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "036b7f34b25f59bcfa3ba99177cb9323318f87ba24d60932d586beac607941df"
+checksum = "3fa8479a7d6f8a74521db9e9a1cccbe517b5000c2f8bd57f6e735515a7a9a33a"
 dependencies = [
  "cesr-rs",
  "thiserror",

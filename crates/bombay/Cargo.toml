@@ -30,6 +30,7 @@ behavior = { workspace = true }
 behavior-actors = { workspace = true }
 bombay-engine = { workspace = true }
 bombay-macros = { version = "0.8.1", path = "../bombay-macros" }
+arc-swap = { workspace = true }
 bombay-address = { workspace = true }
 bytes = { workspace = true }
 cesr = { workspace = true }
@@ -38,7 +39,7 @@ communication = { workspace = true }
 keri-events = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
 timers = { workspace = true }

@@ -116,7 +116,7 @@ struct Exchange<R> {
 #[bombay::actor]
 impl<R: Rates> Exchange<R> {
     async fn convert(&self, amount: u64, currency: String) -> u64 {
-        tokio::task::yield_now().await;
+        bombay::yield_now().await;
         amount * self.rates.rate(&currency)
     }
 }
@@ -145,6 +145,7 @@ app.shutdown().await?;
 | `.external::<P>()` | Establish one external mailbox before startup |
 | `.start().await` | Start registrations in call order |
 | `.serve(address, router).await` | With `axum` (single-node, no `.identity(..)`): bind, start actors, serve HTTP until stop, and shut down |
+| `.serve_until_shutdown_signal(address, router).await` | The same, and also drain and shut down on an operating-system signal |
 
 Each `.actor` call extends the application's type, so
 `RunningApp` knows every registration at compile time. Name the actor in the
@@ -176,6 +177,7 @@ evidence in its `started` field.
 | `stopped().await` | Resolves on a stop request or when any started actor terminates |
 | `shutdown().await` | Retire everything; `Ok(())` only when clean |
 | `shutdown_with_report().await` | Retire everything; return the `ShutdownReport` |
+| `run_until_shutdown_signal().await` | Wait for a signal or `stopped()`, retire everything, and return the `ShutdownTrigger`; also on `AppLifecycle` |
 
 `StopHandle::stop` only resolves `stopped`; it shuts no actor down. The
 request is latched: every `stopped` waiter, before or after it, resolves.
@@ -204,6 +206,95 @@ answers:
 `ShutdownError::Unjoined` when the runtime lost an actor's join before any
 retirement evidence existed. Both errors carry the complete report.
 
+## Hosting an application
+
+An application needs no direct `tokio` dependency: Bombay builds the runtime,
+listens for shutdown signals, and offers blocking work, deadlines and shared
+snapshots.
+
+```rust,no_run
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct Counter {
+    value: u64,
+}
+
+#[bombay::actor]
+impl Counter {
+    fn increment(&mut self, by: u64) -> u64 {
+        self.value += by;
+        self.value
+    }
+}
+
+#[bombay::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let app = App::new().actor(Counter::default()).start().await?;
+    let trigger = app.run_until_shutdown_signal().await?;
+    println!("stopped by {trigger:?}");
+    Ok(())
+}
+```
+
+`#[bombay::main]` runs on `RuntimeConfig::standard()`, one worker thread per
+core; `#[bombay::test]` runs on `RuntimeConfig::current_thread()`. Both accept
+`current_thread`, `multi_thread` and `worker_threads = N`, where `N` is a
+constant; zero does not compile. For other settings, pass a `RuntimeConfig` to
+`bombay::run_with` from an ordinary `main`. A mesh application needs worker
+threads, so its tests use `#[bombay::test(worker_threads = 2)]`.
+
+`run_until_shutdown_signal` returns `ShutdownTrigger::Signal` for `SIGINT`,
+Ctrl-C or `SIGTERM`, and `ShutdownTrigger::ApplicationStopped` when `stopped()`
+resolved first. When the process cannot listen for signals, the application is
+still shut down, and `SignalShutdownError::Signal` carries both the listener's
+error and the shutdown's own result. Once an application has listened, the
+signals no longer end the process by themselves: a second Ctrl-C during the
+drain is ignored. The signal items do not exist on iOS and Android.
+
+| Module | Use |
+| --- | --- |
+| `bombay::blocking` | `run(work)` moves synchronous I/O or a long computation to a blocking thread. `BlockingLimiter` bounds how many run at once; a caller that times out leaves the slot taken until the closure returns |
+| `bombay::time` | `sleep`, `sleep_until`, `timeout` and `timeout_at` over `Duration` and `std::time::Instant` |
+| `Snapshot` | `Snapshot::new(value)` splits into a `SnapshotWriter` for the owning actor and a cloneable, lock-free `SnapshotReader` |
+
+Use `blocking` and `time` in adapters, services and tests, never inside an
+actor's transition; an actor schedules its own time with `timing` or
+`PeriodicActor`. Inside a turn, publish a snapshot with
+`SnapshotWriter::stage`, which returns an `Answer` that the runtime publishes
+after the transition:
+
+```rust
+use bombay::prelude::*;
+
+struct Counter {
+    value: u64,
+    published: SnapshotWriter<u64>,
+}
+
+#[bombay::actor]
+impl Counter {
+    fn increment(&mut self, by: u64, reply: ReplyHandle<u64>) -> Vec<Answer> {
+        self.value += by;
+        vec![self.published.stage(self.value), reply.stage(self.value)]
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let Snapshot { writer, reader } = Snapshot::new(0);
+let app = App::new().actor(Counter { value: 0, published: writer }).start().await?;
+let counter: ActorRef<Counter> = app.actor();
+counter.increment(2).await?;
+assert_eq!(*reader.load(), 2);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+A restarted actor keeps the writer its registration held, and readers keep the
+last published value while it restarts.
+
 ## Call outcomes
 
 A generated client method returns a `LocalCallError` when no value arrived:
@@ -227,7 +318,7 @@ in the mailbox when its actor stops is answered `Unread`; a FIFO pool that
 shuts down returns its queued calls as `Returned(PoolShutdown)`, and a keyed
 pool returns its queued calls as `KeyedReturned(PoolShutdown)`.
 
-A call has no deadline of its own. Wrap it in `tokio::time::timeout` when one
+A call has no deadline of its own. Wrap it in `bombay::time::timeout` when one
 is needed; expiry proves nothing about whether the method ran. Dropping a call
 future after delivery gives up only the answer; the actor keeps running.
 
@@ -403,7 +494,7 @@ assert!(matches!(ledger.deposit(-1).await, Err(LocalCallError::Unanswered)));
 let total = loop {
     match ledger.total().await {
         Ok(total) => break total,
-        Err(_restarting) => tokio::task::yield_now().await,
+        Err(_restarting) => bombay::yield_now().await,
     }
 };
 assert_eq!(total, 0);
@@ -462,7 +553,7 @@ let periodic = Heartbeat::default().every(Duration::from_millis(1), Heartbeat::b
 let app = App::new().actor(periodic).start().await?;
 let heartbeat: ActorRef<Heartbeat> = app.actor();
 while heartbeat.beats().await? < 2 {
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    bombay::time::sleep(Duration::from_millis(1)).await;
 }
 app.shutdown().await?;
 # Ok(())
@@ -712,6 +803,18 @@ binds the listener before any actor starts, starts the application, builds the
 `stopped()` resolves. It then shuts the application down. `ServeError`
 distinguishes `Bind`, `Startup`, `Serve` and `Shutdown`; a serving failure
 still shuts the application down and carries that result.
+
+`serve_until_shutdown_signal`, `serve_local_ipc_until_shutdown_signal` and,
+with `remote`, `serve_client_ingress_until_shutdown_signal` serve the same way
+and also drain on `SIGINT`, Ctrl-C or `SIGTERM`. They listen before they bind,
+so a signal during startup ends serving as soon as it begins, and they return
+the `ShutdownTrigger`. Their `SignalServeError` keeps what had stopped the
+application: `Signal` means the process could not listen and nothing was
+started, `Unprompted` carries a `ServeError` that nothing prompted, and
+`Stopped` carries the trigger with the `ServeError` that followed it.
+
+Draining waits for every request in flight, and a further signal does not end
+it. Bound endless responses, such as event streams, with timeout middleware.
 
 ## Remote actors (`remote`)
 
@@ -1006,6 +1109,7 @@ Behavior authoring vocabulary (`Actions`,
 | Topic | Source | Executed by |
 | --- | --- | --- |
 | `App`, `RunningApp`, shutdown | [`application/mod.rs`](../crates/bombay/src/application/mod.rs) | [`tests/app.rs`](../crates/bombay/tests/app.rs) |
+| Hosting: runtime, signals, blocking, time, snapshots | [`application/runtime.rs`](../crates/bombay/src/application/runtime.rs), [`signal.rs`](../crates/bombay/src/application/signal.rs), [`blocking.rs`](../crates/bombay/src/application/blocking.rs), [`time.rs`](../crates/bombay/src/application/time.rs), [`snapshot.rs`](../crates/bombay/src/application/snapshot.rs) | [`tests/host_runtime.rs`](../crates/bombay/tests/host_runtime.rs), [`tests/host_signals.rs`](../crates/bombay/tests/host_signals.rs), [`renamed-downstream`](../tests/renamed-downstream/tests/renamed.rs) |
 | Method actors, calls | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs) |
 | Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs), [`application/keyed_pool.rs`](../crates/bombay/src/application/keyed_pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs), [keyed-pool](../examples/keyed-pool/src/main.rs), [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Supervision | [`application/supervision.rs`](../crates/bombay/src/application/supervision.rs) | [supervision](../examples/supervision/src/main.rs) |

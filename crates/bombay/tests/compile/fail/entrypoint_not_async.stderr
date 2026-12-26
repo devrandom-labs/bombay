@@ -1,0 +1,5 @@
+error: this attribute runs an `async fn`; add `async`
+ --> tests/compile/fail/entrypoint_not_async.rs:2:1
+  |
+2 | fn entry() {}
+  | ^^

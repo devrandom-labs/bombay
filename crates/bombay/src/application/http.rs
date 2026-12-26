@@ -1,6 +1,10 @@
 //! Serve one Axum router beside a running application (`App::serve`, `B9` `serve_local_ipc`,
 //! and `B13` `serve_client_ingress`).
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use core::future::Future;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use core::pin::pin;
 use std::io;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -14,6 +18,8 @@ use super::registration::{Registration, StartRegistration};
 use super::remote::Meshed;
 #[cfg(feature = "remote")]
 use super::remote_topic::TopicPublisherRegistration;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use super::signal::{OsSignalError, OsSignalListener, ShutdownTrigger};
 use super::startup_context::DeferredRegistration;
 use super::virtual_actors::VirtualActorsSpec;
 use super::{App, AppIdentity, Registrations, RunningApp, ShutdownError, StartupError};
@@ -55,6 +61,28 @@ pub enum ServeError {
     /// Serving ended normally but the application did not retire cleanly.
     #[error("the application did not shut down cleanly after serving")]
     Shutdown(#[from] ShutdownError),
+}
+
+/// Why serving until a shutdown signal, such as with
+/// [`App::serve_until_shutdown_signal`], ended with an error.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[derive(Debug, thiserror::Error)]
+pub enum SignalServeError {
+    /// The process cannot listen for shutdown signals; nothing was bound or started.
+    #[error("the application cannot listen for shutdown signals")]
+    Signal(#[from] OsSignalError),
+    /// Binding, starting or serving failed before anything stopped the application.
+    #[error("the application ended before anything stopped it")]
+    Unprompted(#[from] ServeError),
+    /// `trigger` stopped the application, which then did not drain and retire cleanly.
+    #[error("the application did not end cleanly after {trigger:?}")]
+    Stopped {
+        /// What ended serving.
+        trigger: ShutdownTrigger,
+        /// The serving or shutdown failure that followed.
+        #[source]
+        error: ServeError,
+    },
 }
 
 /// An application identity allowed to serve local HTTP with [`App::serve`]:
@@ -178,21 +206,13 @@ where
         Identity: LocalHttp,
     {
         let listener = bind_listener(address).await.map_err(ServeError::Bind)?;
-        let app = self.start().await?;
-        let router = match catch_unwind(AssertUnwindSafe(|| router(&app))) {
-            Ok(router) => router,
-            Err(panic) => {
-                // Join every actor before the router's panic continues.
-                drop(app.shutdown().await);
-                resume_unwind(panic);
-            }
-        };
+        let RoutedApp {
+            app,
+            listener,
+            router,
+        } = RoutedApp::start(self, listener, |app, _| router(app)).await?;
         let served = serve_until_shutdown(listener, router, app.stopped()).await;
-        let shutdown = app.shutdown().await;
-        match served {
-            Ok(()) => Ok(shutdown?),
-            Err(error) => Err(ServeError::Serve { error, shutdown }),
-        }
+        retire_after_serving(app, served).await
     }
 
     /// Bind a strictly local IPC endpoint (`0600` Unix Domain Socket or `127.0.0.1`
@@ -216,22 +236,16 @@ where
         let ipc_server = LocalIpcServer::bind(endpoint)
             .await
             .map_err(ServeError::LocalIpcBind)?;
-        let bound_addr = ipc_server.local_addr();
-        let app = self.start().await?;
-        let router = match catch_unwind(AssertUnwindSafe(|| router(&app, &bound_addr))) {
-            Ok(router) => router,
-            Err(panic) => {
-                drop(ipc_server);
-                drop(app.shutdown().await);
-                resume_unwind(panic);
-            }
-        };
-        let served = ipc_server.serve_until_shutdown(router, app.stopped()).await;
-        let shutdown = app.shutdown().await;
-        match served {
-            Ok(()) => Ok(shutdown?),
-            Err(error) => Err(ServeError::Serve { error, shutdown }),
-        }
+        let RoutedApp {
+            app,
+            listener,
+            router,
+        } = RoutedApp::start(self, ipc_server, |app, ipc_server| {
+            router(app, &ipc_server.local_addr())
+        })
+        .await?;
+        let served = listener.serve_until_shutdown(router, app.stopped()).await;
+        retire_after_serving(app, served).await
     }
 
     /// Bind an HTTP ingress listener on an outbound-only `NetworkLayout::Client`
@@ -260,27 +274,269 @@ where
         Actors: NoExposedActors,
         Identity: Meshed,
     {
-        let layout_kind = self.identity.configured_layout_kind();
-        if layout_kind != crate::remote::NetworkLayoutKind::Client {
-            return Err(ServeError::RequiresClientLayout {
-                observed: layout_kind,
-                shutdown: Ok(()),
-            });
-        }
+        self.require_client_layout()?;
         let listener = bind_listener(address).await.map_err(ServeError::Bind)?;
-        let app = self.start().await?;
-        let router = match catch_unwind(AssertUnwindSafe(|| router(&app))) {
-            Ok(router) => router,
+        let RoutedApp {
+            app,
+            listener,
+            router,
+        } = RoutedApp::start(self, listener, |app, _| router(app)).await?;
+        let served = serve_until_shutdown(listener, router, app.stopped()).await;
+        retire_after_serving(app, served).await
+    }
+
+    #[cfg(feature = "remote")]
+    fn require_client_layout(&self) -> Result<(), ServeError>
+    where
+        Identity: Meshed,
+    {
+        let observed = self.identity.configured_layout_kind();
+        if observed == crate::remote::NetworkLayoutKind::Client {
+            Ok(())
+        } else {
+            Err(ServeError::RequiresClientLayout {
+                observed,
+                shutdown: Ok(()),
+            })
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+impl<Actors, Store, Identity> App<Actors, Store, Identity>
+where
+    Actors: Registrations<Identity>,
+    Store: 'static,
+    Identity: AppIdentity,
+{
+    /// Serve like [`Self::serve`], and also drain and shut down when the
+    /// operating system signals the process.
+    ///
+    /// The signal listener is bound first, so a signal during startup is not
+    /// lost: it ends serving as soon as serving begins.
+    ///
+    /// Draining waits for every request in flight, for as long as each takes. A
+    /// further signal does not end it, so a response that never ends, such as an
+    /// event stream, keeps the application running unless the router's own
+    /// middleware bounds it with a timeout.
+    ///
+    /// # Errors
+    /// Returns [`SignalServeError`]: the process cannot listen for signals, or a
+    /// failure of [`Self::serve`] with what had stopped the application, if anything.
+    ///
+    /// # Panics
+    /// Resumes a panic of `router` after shutting the application down.
+    pub async fn serve_until_shutdown_signal(
+        self,
+        address: SocketAddr,
+        router: impl FnOnce(&RunningApp<Actors, Store, Identity>) -> Router,
+    ) -> Result<ShutdownTrigger, SignalServeError>
+    where
+        Identity: LocalHttp,
+    {
+        let signals = OsSignalListener::bind()?;
+        let listener = bind_listener(address).await.map_err(ServeError::Bind)?;
+        let RoutedApp {
+            app,
+            listener,
+            router,
+        } = RoutedApp::start(self, listener, |app, _| router(app)).await?;
+        let serving = serve_until_shutdown(listener, router, app.stopped());
+        retire_after_signal(app, serving, signals).await
+    }
+
+    /// Serve like [`Self::serve_local_ipc`], and also drain and shut down when
+    /// the operating system signals the process.
+    ///
+    /// Draining waits for every request in flight, for as long as each takes. A
+    /// further signal does not end it, so a response that never ends, such as an
+    /// event stream, keeps the application running unless the router's own
+    /// middleware bounds it with a timeout.
+    ///
+    /// # Errors
+    /// Returns [`SignalServeError`]: the process cannot listen for signals, or a
+    /// failure of [`Self::serve_local_ipc`] with what had stopped the application, if anything.
+    ///
+    /// # Panics
+    /// Resumes a panic of `router` after shutting the application down.
+    pub async fn serve_local_ipc_until_shutdown_signal(
+        self,
+        endpoint: LocalIpcEndpoint,
+        router: impl FnOnce(&RunningApp<Actors, Store, Identity>, &BoundLocalIpcAddr) -> Router,
+    ) -> Result<ShutdownTrigger, SignalServeError> {
+        let signals = OsSignalListener::bind()?;
+        let ipc_server = LocalIpcServer::bind(endpoint)
+            .await
+            .map_err(ServeError::LocalIpcBind)?;
+        let RoutedApp {
+            app,
+            listener,
+            router,
+        } = RoutedApp::start(self, ipc_server, |app, ipc_server| {
+            router(app, &ipc_server.local_addr())
+        })
+        .await?;
+        let serving = listener.serve_until_shutdown(router, app.stopped());
+        retire_after_signal(app, serving, signals).await
+    }
+
+    /// Serve like [`Self::serve_client_ingress`], and also drain and shut down
+    /// when the operating system signals the process.
+    ///
+    /// Draining waits for every request in flight, for as long as each takes. A
+    /// further signal does not end it, so a response that never ends, such as an
+    /// event stream, keeps the application running unless the router's own
+    /// middleware bounds it with a timeout.
+    ///
+    /// # Errors
+    /// Returns [`SignalServeError`]: the process cannot listen for signals, or a
+    /// failure of [`Self::serve_client_ingress`] with what had stopped the application, if anything.
+    ///
+    /// # Panics
+    /// Resumes a panic of `router` after shutting the application down.
+    #[cfg(feature = "remote")]
+    pub async fn serve_client_ingress_until_shutdown_signal(
+        self,
+        address: SocketAddr,
+        router: impl FnOnce(&RunningApp<Actors, Store, Identity>) -> Router,
+    ) -> Result<ShutdownTrigger, SignalServeError>
+    where
+        Actors: NoExposedActors,
+        Identity: Meshed,
+    {
+        self.require_client_layout()?;
+        let signals = OsSignalListener::bind()?;
+        let listener = bind_listener(address).await.map_err(ServeError::Bind)?;
+        let RoutedApp {
+            app,
+            listener,
+            router,
+        } = RoutedApp::start(self, listener, |app, _| router(app)).await?;
+        let serving = serve_until_shutdown(listener, router, app.stopped());
+        retire_after_signal(app, serving, signals).await
+    }
+}
+
+/// A started application with the router built from it and its bound listener.
+struct RoutedApp<Actors: Registrations<Identity>, Store, Identity: AppIdentity, Listener> {
+    app: RunningApp<Actors, Store, Identity>,
+    listener: Listener,
+    router: Router,
+}
+
+impl<Actors, Store, Identity, Listener> RoutedApp<Actors, Store, Identity, Listener>
+where
+    Actors: Registrations<Identity>,
+    Store: 'static,
+    Identity: AppIdentity,
+{
+    /// Start `app` and build its router, shutting the application down before
+    /// a panic of `router` continues.
+    async fn start(
+        app: App<Actors, Store, Identity>,
+        listener: Listener,
+        router: impl FnOnce(&RunningApp<Actors, Store, Identity>, &Listener) -> Router,
+    ) -> Result<Self, ServeError> {
+        // Startup state is large and used once; keep it out of the serving future.
+        let app = Box::pin(app.start()).await?;
+        match catch_unwind(AssertUnwindSafe(|| router(&app, &listener))) {
+            Ok(router) => Ok(Self {
+                app,
+                listener,
+                router,
+            }),
             Err(panic) => {
+                drop(listener);
                 drop(app.shutdown().await);
                 resume_unwind(panic);
             }
-        };
-        let served = serve_until_shutdown(listener, router, app.stopped()).await;
-        let shutdown = app.shutdown().await;
-        match served {
-            Ok(()) => Ok(shutdown?),
-            Err(error) => Err(ServeError::Serve { error, shutdown }),
         }
+    }
+}
+
+/// Shut `app` down once serving ended, keeping both outcomes.
+async fn retire_after_serving<Actors: Registrations<Identity>, Store, Identity: AppIdentity>(
+    app: RunningApp<Actors, Store, Identity>,
+    served: io::Result<()>,
+) -> Result<(), ServeError> {
+    let shutdown = app.shutdown().await;
+    match served {
+        Ok(()) => Ok(shutdown?),
+        Err(error) => Err(ServeError::Serve { error, shutdown }),
+    }
+}
+
+/// Serve until the application stops or the operating system signals the
+/// process, then shut `app` down.
+///
+/// `serving` must drain when [`RunningApp::stopped`] resolves; a signal
+/// requests exactly that stop.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn retire_after_signal<Actors: Registrations<Identity>, Store, Identity: AppIdentity>(
+    app: RunningApp<Actors, Store, Identity>,
+    serving: impl Future<Output = io::Result<()>>,
+    mut signals: OsSignalListener,
+) -> Result<ShutdownTrigger, SignalServeError> {
+    let mut serving = pin!(serving);
+    let (served, trigger) = tokio::select! {
+        biased;
+        trigger = signals.trigger(app.stopped()) => {
+            app.stop_handle().stop();
+            (serving.await, trigger)
+        }
+        served = &mut serving => {
+            if let Err(error) = served {
+                let shutdown = app.shutdown().await;
+                return Err(ServeError::Serve { error, shutdown }.into());
+            }
+            // Serving ends in order only once the application stopped.
+            (Ok(()), ShutdownTrigger::ApplicationStopped)
+        }
+    };
+    match retire_after_serving(app, served).await {
+        Ok(()) => Ok(trigger),
+        Err(error) => Err(SignalServeError::Stopped { trigger, error }),
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+mod tests {
+    use core::future::ready;
+
+    use super::*;
+
+    fn broken_pipe() -> io::Result<()> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    #[bombay::test]
+    async fn a_server_failure_is_told_apart_from_one_after_a_stop() {
+        let signals = OsSignalListener::bind().expect("the process listens for signals");
+        let app = App::new().start().await.expect("start");
+        let ended = retire_after_signal(app, ready(broken_pipe()), signals).await;
+        let Err(SignalServeError::Unprompted(ServeError::Serve { error, shutdown })) = ended else {
+            panic!("nothing stopped the application, got {ended:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(shutdown.is_ok(), "{shutdown:?}");
+
+        let signals = OsSignalListener::bind().expect("the process listens for signals");
+        let app = App::new().start().await.expect("start");
+        app.stop_handle().stop();
+        let ended = retire_after_signal(app, ready(broken_pipe()), signals).await;
+        let Err(SignalServeError::Stopped {
+            trigger,
+            error: ServeError::Serve { error, shutdown },
+        }) = ended
+        else {
+            panic!("the stop came before the failure, got {ended:?}");
+        };
+        assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(shutdown.is_ok(), "{shutdown:?}");
     }
 }
