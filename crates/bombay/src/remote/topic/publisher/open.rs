@@ -160,16 +160,38 @@ async fn next_publisher_gate_event(
     }
 }
 
+/// Retain `frame` in the bounded replay ring, ordered by sequence.
+///
+/// Concurrent `publish(&self)` calls finish protecting their payloads in any
+/// order, so frames arrive out of sequence. A replay answer carries a prefix
+/// of this ring, and a subscriber resumes after the last sequence it read: a
+/// ring in arrival order would let that prefix skip an earlier sequence for
+/// good. A full ring keeps its highest sequences.
 fn push_replay_frame(
     replay_buffer: &mut VecDeque<TopicReplayedFrame>,
     replay_capacity: usize,
     frame: TopicReplayedFrame,
 ) {
-    if replay_capacity > 0 {
-        if replay_buffer.len() >= replay_capacity {
-            let _evicted = replay_buffer.pop_front();
+    if replay_capacity == 0 {
+        return;
+    }
+    if replay_buffer.len() >= replay_capacity {
+        let older_than_all_retained = replay_buffer
+            .front()
+            .is_some_and(|oldest| frame.sequence < oldest.sequence);
+        if older_than_all_retained {
+            return;
         }
+        let _evicted = replay_buffer.pop_front();
+    }
+    let in_arrival_order = replay_buffer
+        .back()
+        .is_none_or(|newest| newest.sequence < frame.sequence);
+    if in_arrival_order {
         replay_buffer.push_back(frame);
+    } else {
+        let position = replay_buffer.partition_point(|held| held.sequence < frame.sequence);
+        replay_buffer.insert(position, frame);
     }
 }
 
@@ -523,5 +545,55 @@ impl<Id: MeshIdentity> Mesh<Id> {
             },
             gate: deferred,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::{TopicReplayedFrame, push_replay_frame};
+
+    fn frame(sequence: u64) -> TopicReplayedFrame {
+        TopicReplayedFrame {
+            sequence,
+            payload_json: Box::from("null"),
+        }
+    }
+
+    fn retained(capacity: usize, arrivals: &[u64]) -> Vec<u64> {
+        let mut ring = VecDeque::new();
+        for sequence in arrivals {
+            push_replay_frame(&mut ring, capacity, frame(*sequence));
+        }
+        ring.iter().map(|held| held.sequence).collect()
+    }
+
+    #[test]
+    fn frames_completing_out_of_order_are_retained_in_sequence_order() {
+        assert_eq!(retained(8, &[6, 5]), [5, 6]);
+        assert_eq!(retained(8, &[3, 1, 2]), [1, 2, 3]);
+        assert_eq!(retained(8, &[1, 4, 2, 5, 3]), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn frames_arriving_in_order_keep_their_order() {
+        assert_eq!(retained(8, &[1, 2, 3]), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_full_ring_keeps_its_highest_sequences_in_order() {
+        assert_eq!(retained(2, &[5, 7, 6]), [6, 7]);
+        assert_eq!(retained(3, &[1, 2, 3, 4]), [2, 3, 4]);
+    }
+
+    #[test]
+    fn a_frame_older_than_a_full_ring_is_not_retained() {
+        assert_eq!(retained(2, &[6, 7, 5]), [6, 7]);
+    }
+
+    #[test]
+    fn a_ring_without_capacity_retains_nothing() {
+        assert_eq!(retained(0, &[1, 2]), Vec::<u64>::new());
     }
 }

@@ -392,7 +392,7 @@ impl EntityMetricState {
         self.residents.fetch_sub(1, Ordering::Relaxed);
     }
 
-    fn snapshot(&self) -> EntityMetrics {
+    pub(crate) fn snapshot(&self) -> EntityMetrics {
         EntityMetrics {
             activations: self.activations.load(Ordering::Relaxed),
             hydration_failures: self.hydration_failures.load(Ordering::Relaxed),
@@ -478,6 +478,12 @@ where
     #[must_use]
     pub(crate) fn active_residents(&self) -> usize {
         self.metrics.snapshot().residents
+    }
+
+    /// The live counters this family records every activation into.
+    #[must_use]
+    pub(crate) fn metric_state(&self) -> Arc<EntityMetricState> {
+        Arc::clone(&self.metrics)
     }
 
     /// Bind one domain identity into a stable family-specific reference.

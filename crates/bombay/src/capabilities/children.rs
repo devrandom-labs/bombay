@@ -11,7 +11,7 @@ use crate::{
     ActorFailureAssessment, ActorNotificationReceipts, ActorRetirementReport, RetirementAssessment,
 };
 use behavior::{
-    Behavior, BehaviorBase, BehaviorSettlements, BirthMode, ChildHead, ChildOccurrenceMember,
+    Behavior, BehaviorSettlements, BirthMode, ChildHead, ChildOccurrenceMember,
     ChildOccurrenceShape, ChildOccurrences, ChildTail, CreationId, CreationKind, Never, Protocol,
 };
 use bombay_engine::DriverError;
@@ -30,7 +30,7 @@ impl ChildOccurrenceShape for RuntimeChildBindings {
 }
 impl<Position, Child, Tail> ChildOccurrenceMember<Position, Child, Tail> for RuntimeChildBindings
 where
-    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     type Member = ChildBinding<Position, Child, Tail>;
 }
@@ -49,7 +49,7 @@ impl<Creator, Scope, Position, Child, Tail> ChildBindingsIn<Creator, Scope>
     for ChildBinding<Position, Child, Tail>
 where
     Creator: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     Scope: NativeChild<Creator, Position, Child>,
     Tail: ChildBindingsIn<Creator, Scope>,
 {
@@ -101,7 +101,7 @@ pub(crate) trait ChildBindingAtCursor<Target, Cursor> {
 impl<Target, Child, Tail> ChildBindingAtCursor<Target, ChildHead>
     for ChildBinding<Target, Child, Tail>
 where
-    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     type Child = Child;
     fn creation_at(&self, id: CreationId) -> Option<ChildAuthority<'_, Child>> {
@@ -129,7 +129,7 @@ where
 impl<Target, Cursor, Position, Head, Tail> ChildBindingAtCursor<Target, ChildTail<Cursor>>
     for ChildBinding<Position, Head, Tail>
 where
-    Head: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Head: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     Tail: ChildBindingAtCursor<Target, Cursor>,
 {
     type Child = Tail::Child;
@@ -197,7 +197,7 @@ where
 
 /// Exclusive startup custody of one structural child occurrence.
 pub(crate) trait ChildCreationAt<Position> {
-    type Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase;
+    type Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>;
 
     fn creation_namespace(&mut self) -> CreationNamespace<'_, Self::Child>;
 }
@@ -214,7 +214,7 @@ where
 }
 
 pub(crate) trait ChildCreationAtCursor<Target, Cursor> {
-    type Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase;
+    type Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>;
 
     fn creation_namespace_at(&mut self) -> CreationNamespace<'_, Self::Child>;
 }
@@ -222,7 +222,7 @@ pub(crate) trait ChildCreationAtCursor<Target, Cursor> {
 impl<Target, Child, Tail> ChildCreationAtCursor<Target, ChildHead>
     for ChildBinding<Target, Child, Tail>
 where
-    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     type Child = Child;
 
@@ -238,7 +238,7 @@ where
 impl<Target, Cursor, Position, Head, Tail> ChildCreationAtCursor<Target, ChildTail<Cursor>>
     for ChildBinding<Position, Head, Tail>
 where
-    Head: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Head: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     Tail: ChildCreationAtCursor<Target, Cursor>,
 {
     type Child = Tail::Child;
@@ -296,7 +296,7 @@ impl RetireChildTasks for NoChildBindings {
 
 impl<Position, Child, Tail> RetireChildTasks for ChildBinding<Position, Child, Tail>
 where
-    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     Child::InterpretationCustody: Send + 'static,
     Child::SourceCustody: Send + 'static,
     Child::Sends: Send + 'static,
@@ -425,7 +425,7 @@ where
 
 impl<Position, Child, Tail> ChildBinding<Position, Child, Tail>
 where
-    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     Child::InterpretationCustody: Send + 'static,
     Child::SourceCustody: Send + 'static,
     Child::Sends: Send + 'static,
@@ -562,7 +562,7 @@ pub(crate) struct NoChildBindings;
 /// Creation outcomes, hosting, and ordered task custody for one occurrence.
 pub(crate) struct ChildBinding<Position, Child, Tail>
 where
-    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     creations: HashMap<CreationId, CreationBinding<Child>>,
     creation_order: Vec<CreationId>,

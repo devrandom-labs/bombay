@@ -6,49 +6,13 @@
       "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)"
     },
     "msrv": {
-      "release": "1.96.0",
-      "commit": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
-      "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)"
+      "release": "1.99.0",
+      "commit": "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4",
+      "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)"
     }
   },
-  "patch_sha256": "5f1d52d91edc1e3d4487d19e9464ad74045e130f34c6753064a9b4fadd0b4ca2",
-  "snapshots": {
-    "crates/bombay-engine/tests/compile/fail/no_lifecycle_controls.stderr": {
-      "canonical_sha256": "5d145eae289ac35d7f1b4eeb9739cfcfc8b263ebdc13222ba8365ea59f591afc",
-      "minimum_sha256": "8f09ad15065e5066995faec3764afb17679ea24e9e67672b680b74503e05244f",
-      "fixture_sha256": "793af39ec966dad4c60aad946abf656ba02158f343f76ac62a56325d5bd6895b"
-    },
-    "crates/bombay/tests/compile/fail/application_shutdown_ambiguous.stderr": {
-      "canonical_sha256": "3a6bbf385512f2443f441e1439b83c8591529fef5dff65344e2868915c85f9c4",
-      "minimum_sha256": "8a0b669701af9eb1944cbc36d9e081d2feba84fe109e18cc79d9adfd5b8e8f08",
-      "fixture_sha256": "b56f521ff17d57afa2c08d1013f3c05bc5caf089e41d99a01ca781ff57636eba"
-    },
-    "crates/bombay/tests/compile/fail/entity_lifecycle_representation_is_private.stderr": {
-      "canonical_sha256": "5bbcf40359567a7f76fd41dd62cab12ef55de853a905efd3c0035a3e8e63f2b6",
-      "minimum_sha256": "fe1a489d3a19b4f1c51a811bf02c82c8a2c45e5b60213278d37981f258e0651a",
-      "fixture_sha256": "d01e2a73da8f8ee2d86b6483aed12903e266e02a28a7709a094888fc18c2a689"
-    },
-    "crates/bombay/tests/compile/fail/expose_requires_identity.stderr": {
-      "canonical_sha256": "ee94b1d414a689abf138a83fe2998f8088c282e4847ba21d6e557eb6c529d0aa",
-      "minimum_sha256": "9718c155b639bf0fb8dc8c58a4b79f26d30938c26b09783c79f004979bffdde8",
-      "fixture_sha256": "cdc18f6b3bde38d9d8c0ea1996d8cde5a924ea2bac171c1b53c76bc4bf76de40"
-    },
-    "crates/bombay/tests/compile/fail/interpreter_owner.stderr": {
-      "canonical_sha256": "c56b0bc265877321a4034ce4656fd042c7dc7a80f2b0770069b1394825a14039",
-      "minimum_sha256": "09bb4304cf7e82a87e516f288bd2f764b3ee496ea025094f1ae880719398eed2",
-      "fixture_sha256": "d1e591b230d1937bf190a7dd598388e98ce8527c18843f4a098766a85c72e563"
-    },
-    "crates/bombay/tests/compile/fail/worker_factory_not_callable.stderr": {
-      "canonical_sha256": "df0f015bb3e2c67168334356bab6488d7cdc9f0a6daddbf4f112c62d4f7b0109",
-      "minimum_sha256": "0b389cfd3432ce8749361acf8f2dd56928a9be86713db6efd1bcc674b5d03fc6",
-      "fixture_sha256": "1cca36456928fcebe254528aae7b4c769401ef18447c22207f809cc05574c8e8"
-    },
-    "tests/observe-tests/tests/compile/fail/publisher_cannot_complete_twice.stderr": {
-      "canonical_sha256": "5e04623926f6da0ae39a03d0bf417991ecf29046b0082547bf26fc654ef57c06",
-      "minimum_sha256": "a4deb102ea043460488e995345dea0d07b1364b05273345fd610d2a747dc7c42",
-      "fixture_sha256": "c24a16578db568fbc7be86dbba069d83fa479b6f044db4ac42c423142c8c8cc8"
-    }
-  },
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "snapshots": {},
   "cases": [
     "tests/compile/fail/active_cannot_initialize_again.rs",
     "tests/compile/pass/external_actor_error.rs",

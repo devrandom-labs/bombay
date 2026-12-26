@@ -18,7 +18,7 @@ use behavior_actors::proxy::{
     StableProxy, WorkerStartResult,
 };
 use behavior_actors::supervisor::roster::{
-    self, FailureReaction, FixedSupervisor, Recovery, RecoveryPolicy, Strategy,
+    self, EstablishedRoster, FailureReaction, FixedSupervisor, Recovery, RecoveryPolicy, Strategy,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, PrepareWorkers, RestartLimit, RestartRelease, StartupLimit,
@@ -27,6 +27,15 @@ use behavior_actors::worker::{
 use behavior_actors::{Activate as _, ChildStopped, Exit};
 
 use crate::worker_preparation::{WorkerPreparationSource, WorkerPreparationStart};
+
+/// The recovery request a fixed supervisor issues, which names its live proxies.
+pub(super) type GroupedPreparation = PrepareWorkers<
+    PreparationSource,
+    WorkerRole,
+    ReplacementWorker,
+    ImmediateStartup,
+    EstablishedRoster<WorkerRole, <ReplacementWorker as Behavior>::Protocol>,
+>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PoolMailAddr(u64);
 
@@ -251,7 +260,7 @@ pub(super) fn assert_proxy_actions(
 pub(super) async fn admitted_group(
     source: PreparationSource,
     roles: OrderedRoles<WorkerRole>,
-) -> PrepareWorkers<PreparationSource, WorkerRole, ReplacementWorker, ImmediateStartup> {
+) -> GroupedPreparation {
     let activation = StartupLimit::new(3).expect("three positive activation slots");
     let built = roster::new(
         |role: &WorkerRole| {

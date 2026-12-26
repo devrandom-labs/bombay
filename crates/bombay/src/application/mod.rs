@@ -5,6 +5,7 @@ mod actor;
 mod aggregate;
 mod answer;
 pub mod blocking;
+mod custody;
 #[cfg(feature = "durable")]
 mod durable_drivers;
 mod dynamic_supervisor;
@@ -12,10 +13,12 @@ mod endpoint;
 #[cfg(feature = "axum")]
 mod http;
 mod identity;
+mod inspect;
 mod keyed_pool;
 mod lifecycle;
 mod periodic;
 mod pool;
+mod pool_lifecycle;
 mod registration;
 #[cfg(feature = "remote")]
 mod remote;
@@ -28,6 +31,7 @@ mod remote_topic;
 #[cfg(feature = "remote")]
 mod remote_topic_actor;
 mod root;
+mod routed;
 pub(crate) mod runtime;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) mod signal;
@@ -35,8 +39,10 @@ pub(crate) mod snapshot;
 mod startup_context;
 mod subsystem;
 mod supervision;
+mod supervisor_group;
 pub mod time;
 mod virtual_actors;
+mod vital_signs;
 
 pub use crate::interface::{
     ActorInterface, ApplicationClient, ApplicationSender, ClientTargetError, ExternalActor,
@@ -66,6 +72,10 @@ pub use http::SignalServeError;
 #[cfg(feature = "axum")]
 pub use http::{LocalHttp, NoExposedActors, ServeError};
 pub use identity::ApplicationIdentity;
+pub use inspect::{
+    ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState, EntityFamilyKind,
+    EntityFamilySnapshot, GroupMemberSnapshot, MailboxSnapshot, SupervisionTreeSnapshot,
+};
 pub use keyed_pool::{
     HasKeyedPool, KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
 };
@@ -90,8 +100,13 @@ pub use remote_topic_actor::{
 };
 pub use root::LaunchError;
 pub use startup_context::{DeferredApp, DeferredRegistration, StartupContext};
-pub use subsystem::{AppSubsystem, Built, BuiltApp, StartupBuilder};
+pub use subsystem::{AppSubsystem, BuiltApp, StartupBuilder};
 pub use supervision::Supervised;
+pub use supervisor_group::{
+    Declared, EmptySupervisorGroup, FirstMember, FromFactory, FromGroup, GroupContext, GroupMember,
+    GroupRoster, HasPeer, InGroup, MorePeers, NextMember, NoMembers, OnePeer, SupervisionStrategy,
+    SupervisorGroup, SupervisorGroupRegistration,
+};
 #[cfg(feature = "remote")]
 pub use virtual_actors::ExposedVirtualActors;
 pub use virtual_actors::{
@@ -104,14 +119,9 @@ use core::any::type_name;
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
-use core::pin::Pin;
-#[cfg(feature = "durable")]
-use core::sync::atomic::AtomicBool;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use behavior::Protocol;
-use behavior_actors::ShutdownRejection;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinError;
@@ -121,22 +131,13 @@ use crate::address::{ApplicationAddresses, MailAddr};
 use crate::durable::{IntoEventStore, StoreOf};
 use crate::entity::EntityHost;
 use crate::interface::call_target;
-use crate::launch::ReportedJoin;
 use crate::local::endpoint::ActorRef as Endpoint;
 use crate::local::reply::{ApplicationCallResult, Reply};
-use crate::observe::Observation;
-use crate::terminal::RetiredFamily;
-use crate::terminal::{
-    ActorNotificationReceipts, RetiredActor, RetirementNotificationError, ShutdownReport,
-    UnreadMail,
-};
-use crate::termination::{
-    ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, Termination,
-};
+use crate::terminal::ShutdownReport;
 use crate::topology::AppSpaces;
+pub(crate) use custody::{Custody, JoinAfter, Retired, RunningActor, ShutdownRequest};
+use custody::{NodeVitalSigns, Unjoined};
 use identity::{AppIdentity, CloseFailure, exposure_refused};
-#[cfg(feature = "durable")]
-use registration::RegisteredStreamScope;
 use registration::{Launch, SelectActor, StartRegistrations};
 use root::{RootBehavior, RootHost};
 
@@ -246,6 +247,27 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
             mailbox_capacity: self.mailbox_capacity,
         }
     }
+
+    /// Register several actors restarted together under one strategy.
+    ///
+    /// Every member is looked up by its own type, like any registered actor:
+    /// `app.actor::<Member, _>()`. The application starts once every member
+    /// has a ready worker.
+    pub fn supervisor<Members>(
+        self,
+        group: SupervisorGroup<Members>,
+    ) -> App<(SupervisorGroup<Members>, Actors), Store, Identity>
+    where
+        SupervisorGroup<Members>: Registration<
+                Store,
+                Identity,
+                SupervisorGroupRegistration,
+                Entry = SupervisorGroup<Members>,
+            >,
+        Identity: ApplicationIdentity,
+    {
+        self.actor(group)
+    }
 }
 
 #[allow(
@@ -272,34 +294,20 @@ where
         if matches!(exposure, StartupExposure::Defer) {
             Identity::set_exposure_deferred(&mesh, true);
         }
-        let (stop, _unobserved) = watch::channel(false);
-        let (terminations, _unobserved) = watch::channel(Vec::new());
-        let mut custody = Custody {
-            entities: EntityHost {
+        let mut custody = Custody::new(
+            RootHost {
+                spaces: Arc::new(AppSpaces::default()),
                 allocations: allocations.clone(),
+                mailbox_capacity,
+            },
+            EntityHost {
+                allocations,
                 executor,
                 mailbox_capacity,
                 #[cfg(feature = "durable")]
                 identity: Identity::host_identity(&mesh),
             },
-            host: RootHost {
-                spaces: Arc::new(AppSpaces::default()),
-                allocations,
-                mailbox_capacity,
-            },
-            actors: Vec::new(),
-            internal_pre_family: Vec::new(),
-            internal_post_family: Vec::new(),
-            families: Vec::new(),
-            #[cfg(feature = "durable")]
-            claimed_stream_scopes: Vec::new(),
-            #[cfg(feature = "durable")]
-            store_faulted: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "durable")]
-            mesh_withdraw_tx: None,
-            stop,
-            terminations,
-        };
+        );
         #[cfg(feature = "durable")]
         if actors.needs_fault_withdrawal() {
             match Identity::fault_withdraw_hook(&mesh, &mut custody).await {
@@ -431,224 +439,6 @@ impl<Actors, Store, Identity> fmt::Debug for App<Actors, Store, Identity> {
     }
 }
 
-pub(crate) type ShutdownRequest = Arc<dyn Fn() -> Result<(), ShutdownRejection> + Send + Sync>;
-pub(crate) type FamilyRetiring =
-    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = RetiredFamily> + Send>> + Send + Sync>;
-type ActorJoin =
-    Box<dyn FnOnce(JoinAfter) -> Pin<Box<dyn Future<Output = ReportedJoin> + Send>> + Send + Sync>;
-
-/// How the actor being joined was asked to stop.
-pub(crate) enum JoinAfter {
-    /// Its shutdown request was submitted or found it already stopping.
-    ShutdownRequest,
-    /// Its shutdown request unwound, which proves no submission; the join
-    /// requests owner cancellation so it cannot wait forever.
-    Unwound,
-}
-
-/// One started registration's lifecycle custody.
-pub(crate) struct RunningActor {
-    pub(crate) actor: &'static str,
-    pub(crate) address: MailAddr,
-    pub(crate) request_shutdown: ShutdownRequest,
-    pub(crate) termination: Observation<Termination<MailAddr>>,
-    pub(crate) retirement: Observation<ActorRetirementReport>,
-    pub(crate) join: ActorJoin,
-}
-
-/// The runtime resources and lifecycle custody of one application, whatever
-/// it registered.
-pub(crate) struct Custody {
-    host: RootHost,
-    /// What every hosted entity or aggregate family runs on.
-    entities: EntityHost,
-    /// Every started root in start order; retirement walks it backwards.
-    actors: Vec<RunningActor>,
-    /// Supervised runtime custodians that retire after user actors and before aggregate families.
-    internal_pre_family: Vec<RunningActor>,
-    /// Supervised runtime custodians that retire after aggregate families.
-    internal_post_family: Vec<RunningActor>,
-    /// Every hosted entity or aggregate family in start order; retires after every actor.
-    families: Vec<FamilyRetiring>,
-    /// Claimed aggregate stream scopes across eager and `actor_with` registrations.
-    #[cfg(feature = "durable")]
-    claimed_stream_scopes: Vec<RegisteredStreamScope>,
-    /// Latched when a hosted store escalates under `StoreFaultEscalation::FailClosedShutdown` (`B5`).
-    #[cfg(feature = "durable")]
-    store_faulted: Arc<AtomicBool>,
-    /// Optional mesh discovery withdrawal trigger for `FailClosedShutdown` (`B5`).
-    #[cfg(feature = "durable")]
-    mesh_withdraw_tx: Option<tokio::sync::mpsc::Sender<()>>,
-    /// Latched once any `StopHandle` requests the stop.
-    pub(crate) stop: watch::Sender<bool>,
-    /// The termination of every tracked actor, for signals taken before it started.
-    terminations: watch::Sender<Vec<Observation<Termination<MailAddr>>>>,
-}
-
-impl Custody {
-    pub(crate) fn shutdown_signal(&self) -> ShutdownSignal {
-        ShutdownSignal::observing(&self.stop, &self.terminations)
-    }
-
-    pub(crate) const fn host(&self) -> &RootHost {
-        &self.host
-    }
-
-    pub(crate) const fn entities(&self) -> &EntityHost {
-        &self.entities
-    }
-
-    /// Own one started root's lifecycle.
-    pub(crate) fn track(&mut self, actor: RunningActor) {
-        self.terminations
-            .send_modify(|terminations| terminations.push(actor.termination.clone()));
-        self.actors.push(actor);
-    }
-
-    /// Own one internal runtime custodian retiring before aggregate families.
-    #[cfg(feature = "durable")]
-    pub(crate) fn track_internal_pre_family(&mut self, actor: RunningActor) {
-        self.internal_pre_family.push(actor);
-    }
-
-    /// Own one internal runtime custodian retiring after aggregate families.
-    #[cfg(all(feature = "durable", feature = "remote"))]
-    pub(crate) fn track_internal_post_family(&mut self, actor: RunningActor) {
-        self.internal_post_family.push(actor);
-    }
-
-    #[cfg(feature = "durable")]
-    pub(crate) fn attach_store_fault_monitor(
-        &self,
-        monitor: &crate::durable::fault_escalation::StoreFaultMonitor,
-    ) {
-        monitor.attach_app_custody(
-            &self.stop,
-            &self.store_faulted,
-            self.mesh_withdraw_tx.as_ref(),
-        );
-    }
-
-    /// Own one hosted entity or aggregate family's retirement.
-    pub(crate) fn retire_family(&mut self, retire: FamilyRetiring) {
-        self.families.push(retire);
-    }
-
-    #[cfg(feature = "durable")]
-    pub(crate) fn claim_stream_scope(
-        &mut self,
-        claimed: RegisteredStreamScope,
-    ) -> Result<(), registration::StartupRefusal> {
-        if let Some(existing) = self
-            .claimed_stream_scopes
-            .iter()
-            .find(|prior| prior.scope == claimed.scope)
-        {
-            return Err(registration::StartupRefusal::SharedStreamSpace {
-                first: existing.aggregate,
-                second: claimed.aggregate,
-            });
-        }
-        self.claimed_stream_scopes.push(claimed);
-        Ok(())
-    }
-
-    async fn retire(self) -> Retired {
-        let mut rows = Vec::with_capacity(self.actors.len());
-        let mut unjoined = None;
-        let mut internal_failures = ActorFailureAssessment::NoFailuresFound;
-        for running in self.actors.into_iter().rev() {
-            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
-            rows.push(retired_row);
-        }
-        rows.reverse();
-        for running in self.internal_pre_family.into_iter().rev() {
-            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
-            internal_failures = internal_failures.combine(retired_row.retirement().failures());
-        }
-        let report = ShutdownReport::new(rows);
-        // Families retire after every actor that could still address them.
-        let report = {
-            let mut families = Vec::with_capacity(self.families.len());
-            for retire in self.families.into_iter().rev() {
-                families.push(retire().await);
-            }
-            families.reverse();
-            report.with_families(families)
-        };
-        for running in self.internal_post_family.into_iter().rev() {
-            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
-            internal_failures = internal_failures.combine(retired_row.retirement().failures());
-        }
-        Retired {
-            report,
-            unjoined,
-            internal_failures,
-        }
-    }
-
-    async fn retire_one_actor(
-        running: RunningActor,
-        unjoined: &mut Option<Unjoined>,
-    ) -> RetiredActor {
-        // A registered mailbox waker can unwind the request; the actor is
-        // still joined and every earlier actor still retires.
-        let (request, after) = match catch_unwind(AssertUnwindSafe(|| (running.request_shutdown)()))
-        {
-            // Already stopping or stopped is the state this request asks for.
-            Ok(
-                Ok(())
-                | Err(ShutdownRejection::AlreadyStopping | ShutdownRejection::AlreadyStopped),
-            ) => (
-                ActorFailureAssessment::NoFailuresFound,
-                JoinAfter::ShutdownRequest,
-            ),
-            Err(_waker_panic) => (ActorFailureAssessment::FailuresFound, JoinAfter::Unwound),
-        };
-        let ReportedJoin {
-            joined,
-            notifications,
-            unread,
-        } = (running.join)(after).await;
-        let published = running.retirement.try_get();
-        let (disposal, join_error) = match joined {
-            Ok(Ok(())) => (ActorFailureAssessment::NoFailuresFound, None),
-            Ok(Err(actor_task)) => (ActorFailureAssessment::FailuresFound, Some(actor_task)),
-            Err(error) if published.is_none() && unjoined.is_none() => {
-                *unjoined = Some(Unjoined {
-                    actor: running.actor,
-                    address: running.address,
-                    error,
-                });
-                (ActorFailureAssessment::FailuresFound, None)
-            }
-            Err(error) => (ActorFailureAssessment::FailuresFound, Some(error)),
-        };
-        let retirement = published
-            .unwrap_or_else(|| {
-                ActorRetirementReport::new(
-                    RetirementAssessment::NotEstablished,
-                    ActorFailureAssessment::Incomplete,
-                )
-            })
-            .with_failures(disposal.combine(request));
-        let notifications = notifications.unwrap_or_else(|error| ActorNotificationReceipts {
-            termination: Err(RetirementNotificationError::ReceiptClosed {
-                error: error.clone(),
-            }),
-            retirement: Err(RetirementNotificationError::ReceiptClosed { error }),
-        });
-        RetiredActor::new(
-            running.actor,
-            running.address,
-            retirement,
-            notifications,
-            unread.unwrap_or_else(|_lost| UnreadMail::lost()),
-            join_error,
-        )
-    }
-}
-
 /// A started application: typed access to its actors and its shutdown.
 ///
 /// Dropping this value without [`shutdown`](Self::shutdown) cancels every
@@ -755,7 +545,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         Value: Send,
         Build: FnOnce(Reply<Value>) -> Target::Message + Send,
     {
-        call_target(&self.custody.host.allocations, target, build)
+        call_target(&self.custody.host().allocations, target, build)
     }
 
     /// A cloneable handle that requests this application's stop.
@@ -796,6 +586,18 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         self.custody.shutdown_signal()
     }
 
+    /// Read every started actor and entity family as one point-in-time
+    /// [`SupervisionTreeSnapshot`].
+    ///
+    /// Each node carries its live mailbox depth and processed count, its
+    /// supervision counters and, for a [`SupervisorGroup`], one entry per
+    /// member. Reading takes no application lock and stops no actor, so two
+    /// nodes of one snapshot may be read a few turns apart.
+    #[must_use]
+    pub fn inspect(&self) -> SupervisionTreeSnapshot {
+        self.custody.inspect()
+    }
+
     /// Establish one external mailbox that receives protocol `P`.
     ///
     /// Use it as the reply or customer address of a raw message protocol.
@@ -808,8 +610,8 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         P::Msg: Send,
     {
         ExternalActor::establish(
-            &self.custody.host.allocations,
-            self.custody.host.mailbox_capacity,
+            &self.custody.host().allocations,
+            self.custody.host().mailbox_capacity,
         )
     }
 
@@ -840,7 +642,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
 
     #[cfg(all(test, feature = "durable"))]
     pub(crate) const fn host(&self) -> &RootHost {
-        &self.custody.host
+        self.custody.host()
     }
 
     /// Start one more behavior on the running application.
@@ -867,8 +669,13 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         Launched: Launch<B, Path>,
         B: RootBehavior,
     {
-        let root = behavior.start(&self.custody).await?;
-        self.custody.track(root.running);
+        // The behavior launches from the heap: inline, every layer of the
+        // launch would hold it once more in the caller's future.
+        let root = Box::pin(behavior.start(&self.custody)).await?;
+        self.custody.track(
+            root.running
+                .reported_as(NodeVitalSigns::Plain(ActorNodeKind::Launched)),
+        );
         Ok(root.endpoint)
     }
 }
@@ -879,45 +686,8 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> fmt::Debug
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_list()
-            .entries(self.custody.actors.iter().map(|running| running.actor))
+            .entries(self.custody.actor_names())
             .finish()
-    }
-}
-
-struct Unjoined {
-    actor: &'static str,
-    address: MailAddr,
-    error: JoinError,
-}
-
-/// Every started actor's joined evidence after one retirement pass.
-pub(crate) struct Retired {
-    report: ShutdownReport,
-    unjoined: Option<Unjoined>,
-    internal_failures: ActorFailureAssessment,
-}
-
-impl Retired {
-    /// Nothing started, so nothing retired.
-    pub(crate) fn empty() -> Self {
-        Self {
-            report: ShutdownReport::new(Vec::new()),
-            unjoined: None,
-            internal_failures: ActorFailureAssessment::NoFailuresFound,
-        }
-    }
-
-    /// The report with every join failure on its actor's row.
-    pub(crate) fn into_report(self) -> ShutdownReport {
-        let Self {
-            mut report,
-            unjoined,
-            internal_failures: _,
-        } = self;
-        if let Some(Unjoined { address, error, .. }) = unjoined {
-            report.restore_join_error(address, error);
-        }
-        report
     }
 }
 

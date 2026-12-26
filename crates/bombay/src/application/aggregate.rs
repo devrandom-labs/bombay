@@ -12,12 +12,14 @@ use behavior::{Here, Inside};
 use mnesis_store::JsonCodec;
 use mnesis_store::inbox::PolicyInbox;
 
+#[cfg(feature = "durable")]
+use super::custody::FamilyNode;
 use super::durable_drivers::{
     ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,
     StartOutboxDriver, StartReminderDriver,
 };
-#[cfg(feature = "durable")]
 use super::identity::ApplicationIdentity;
+use super::inspect::EntityFamilyKind;
 use super::registration::RegisteredStreamScope;
 use super::registration::{
     Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
@@ -438,11 +440,19 @@ where
             custody.entities(),
         );
         let entities = installed.entities();
-        custody.retire_family(Box::new(move || {
-            Box::pin(async move {
-                RetiredFamily::new::<A, IdOf<A>>(type_name::<A>(), installed.retire().await)
-            })
-        }));
+        let family = FamilyNode {
+            name: type_name::<A>(),
+            kind: EntityFamilyKind::DurableAggregate,
+            metrics: entities.metric_state(),
+        };
+        custody.retire_family(
+            family,
+            Box::new(move || {
+                Box::pin(async move {
+                    RetiredFamily::new::<A, IdOf<A>>(type_name::<A>(), installed.retire().await)
+                })
+            }),
+        );
 
         self.outbox_driver
             .start_outbox_driver(

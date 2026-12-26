@@ -10,9 +10,9 @@ checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
 name = "bombay-behavior"
-version = "0.35.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bf3f7ad167204c723f6e9ce12075ac0cd9d1591967ac11b76595746afe5c298"
+checksum = "6337cd29420b475a98eb8a69fc79c96536e545b8fdd66ece9bf81f82233af146"
 dependencies = [
  "bombay-behavior-macros",
  "thiserror",
@@ -20,9 +20,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior-macros"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8093bea7c9af1e5a2ed639da32aa3f8ec7f694ff2a0ddb4838d33a0a6d3b1a0"
+checksum = "6ed9474173e1fe8f81cba57d6c62f209b664aad7bf54a30974998d5e6363ccdc"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

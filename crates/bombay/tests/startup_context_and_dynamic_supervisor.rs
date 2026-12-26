@@ -294,3 +294,72 @@ async fn defect_inversion_actor_with_activation_failure_rolls_back_earlier_regis
         "earlier aggregate family must be retired during startup rollback"
     );
 }
+
+#[derive(Clone, Default)]
+struct RootStage;
+
+#[bombay::actor]
+impl RootStage {
+    fn base(&self) -> u64 {
+        1
+    }
+}
+
+#[derive(Clone)]
+struct Stage<const N: usize> {
+    root: ActorRef<RootStage>,
+    previous_sum: u64,
+}
+
+#[bombay::actor]
+impl<const N: usize> Stage<N> {
+    async fn total(&self) -> u64 {
+        let base = self.root.base().await.unwrap_or(0);
+        base + self.previous_sum + (N as u64)
+    }
+}
+
+/// Regression proof that chaining 28 `.actor_with(|ctx| ...)` stages compiles
+/// without exponential `O(2^N)` closure-type nesting (`2^28 = 268,435,456`
+/// nested closure nodes previously hung `rustc`).
+#[bombay::test]
+async fn twenty_eight_chained_actor_with_stages_compile_linearly_and_resolve_handles() {
+    macro_rules! chain_stages {
+        ($app:expr; 0 => 1, $($prev:literal => $curr:literal),+ $(,)?) => {{
+            let app = $app.actor_with(|ctx| Stage::<1> {
+                root: ctx.actor::<RootStage, _>(),
+                previous_sum: 0,
+            });
+            $(
+                let app = app.actor_with(|ctx| {
+                    let root = ctx.actor::<RootStage, _>();
+                    let _prev = ctx.actor::<Stage<$prev>, _>();
+                    Stage::<$curr> {
+                        root,
+                        previous_sum: $prev,
+                    }
+                });
+            )+
+            app
+        }};
+    }
+
+    let app = App::new().actor(RootStage);
+    let app = chain_stages!(
+        app;
+        0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7,
+        7 => 8, 8 => 9, 9 => 10, 10 => 11, 11 => 12, 12 => 13, 13 => 14,
+        14 => 15, 15 => 16, 16 => 17, 17 => 18, 18 => 19, 19 => 20, 20 => 21,
+        21 => 22, 22 => 23, 23 => 24, 24 => 25, 25 => 26, 26 => 27, 27 => 28,
+    );
+    let running = Box::pin(app.start())
+        .await
+        .expect("28-stage application starts");
+    let final_stage = running.actor::<Stage<28>, _>();
+    let total = final_stage.total().await.expect("stage 28 answers");
+    assert_eq!(total, 1 + 27 + 28);
+    running
+        .shutdown()
+        .await
+        .expect("28-stage application retires");
+}

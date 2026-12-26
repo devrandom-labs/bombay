@@ -331,9 +331,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior"
-version = "0.35.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bf3f7ad167204c723f6e9ce12075ac0cd9d1591967ac11b76595746afe5c298"
+checksum = "6337cd29420b475a98eb8a69fc79c96536e545b8fdd66ece9bf81f82233af146"
 dependencies = [
  "bombay-behavior-macros",
  "thiserror",
@@ -341,20 +341,21 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior-actors"
-version = "0.35.0"
+version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82d5e53ef942fcf0649b6f3e75bdbe530117411d2f33cd4ce027aec28b496150"
+checksum = "2da66855e0d5a86610cc56ab702b398c16b96f66bc2f966a2feae2490b27668d"
 dependencies = [
  "bombay-behavior",
  "bombay-behavior-macros",
+ "serde",
  "thiserror",
 ]
 
 [[package]]
 name = "bombay-behavior-macros"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8093bea7c9af1e5a2ed639da32aa3f8ec7f694ff2a0ddb4838d33a0a6d3b1a0"
+checksum = "6ed9474173e1fe8f81cba57d6c62f209b664aad7bf54a30974998d5e6363ccdc"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -364,11 +365,12 @@ dependencies = [
 
 [[package]]
 name = "bombay-communication"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e876b25eaaf115a651212666690e6a284da635d3169d09c414a4fa70d84bdc7d"
+checksum = "c961c5450636395f6b377b952b51913f2e72be0df5afbd2ed67299cb9775436c"
 dependencies = [
  "loom",
+ "portable-atomic",
  "thiserror",
  "tokio",
 ]

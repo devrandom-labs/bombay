@@ -35,7 +35,7 @@ pub use directory::{
 pub(crate) use family::EntityRef;
 #[cfg(feature = "durable")]
 pub(crate) use family::HydrationTiming;
-pub(crate) use family::{Entities, EntityDefinition, InstalledEntityFamily};
+pub(crate) use family::{Entities, EntityDefinition, EntityMetricState, InstalledEntityFamily};
 pub use family::{
     EntityActivationError, EntityCapacity, EntityCapacityError, EntityMetrics,
     EntityRetirementFailure,

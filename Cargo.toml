@@ -33,7 +33,7 @@ exclude = [
 ]
 [workspace.package]
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.99"
 license = "AGPL-3.0-only"
 repository = "https://github.com/devrandom-labs/bombay"
 
@@ -43,14 +43,14 @@ tokio-util = { version = "0.7.19", default-features = false, features = ["codec"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 # The pure Behavior algebra (Actions/Envelope/Create/the capability stack) —
 # depended on, never copied.
-behavior = { package = "bombay-behavior", version = "0.35.0" }
-behavior-actors = { package = "bombay-behavior-actors", version = "0.35.0" }
-behavior-macros = { package = "bombay-behavior-macros", version = "=0.16.1" }
+behavior = { package = "bombay-behavior", version = "0.36.0" }
+behavior-actors = { package = "bombay-behavior-actors", version = "0.36.0" }
+behavior-macros = { package = "bombay-behavior-macros", version = "=0.17.0" }
 bombay-engine = { version = "0.5.1", path = "crates/bombay-engine" }
 bombay-address = "0.3.0"
 bytes = { version = "1.12", default-features = false, features = ["std"] }
 ciborium = "0.2"
-communication = { package = "bombay-communication", version = "0.1.7" }
+communication = { package = "bombay-communication", version = "0.1.8" }
 timers = { package = "bombay-timers", version = "0.2.0" }
 arc-swap = { version = "1.9.2", default-features = false }
 parking_lot = "0.12"

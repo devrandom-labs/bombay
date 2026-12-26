@@ -42,7 +42,7 @@ pub use crate::application::snapshot::{Snapshot, SnapshotReader, SnapshotWriter}
 pub use crate::application::{
     ActorAnswer, ActorContinuation, ActorInterface, ActorRef, ActorRegistration, Answer, App,
     AppLifecycle, AppSubsystem, ApplicationClient, ApplicationIdentity, ApplicationSender,
-    BehaviorOf, Built, BuiltApp, CallReply, CastCalls, ClientTargetError, DefaultVirtualFactory,
+    BehaviorOf, BuiltApp, CallReply, CastCalls, ClientTargetError, DefaultVirtualFactory,
     DeferredApp, DeferredRegistration, DynamicStopError, DynamicSupervisorEntry,
     DynamicSupervisorError, DynamicSupervisorKey, DynamicSupervisorPolicy, DynamicSupervisorRef,
     EndpointRef, ExternalActor, ExternalActorError, ExternalTarget, ForwardCalls, HasActor,
@@ -55,6 +55,13 @@ pub use crate::application::{
     StopHandle, Supervised, TickAction, TryTellCalls, VirtualActorFactory, VirtualActorPolicy,
     VirtualActorRecovery, VirtualActors, VirtualActorsKey, VirtualActorsRegistration,
     VirtualActorsSpec,
+};
+pub use crate::application::{
+    ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState, Declared,
+    EmptySupervisorGroup, EntityFamilyKind, EntityFamilySnapshot, FirstMember, FromFactory,
+    FromGroup, GroupContext, GroupMember, GroupMemberSnapshot, GroupRoster, HasPeer, InGroup,
+    MailboxSnapshot, MorePeers, NextMember, NoMembers, OnePeer, SupervisionStrategy,
+    SupervisionTreeSnapshot, SupervisorGroup, SupervisorGroupRegistration,
 };
 #[cfg(feature = "durable")]
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
@@ -237,6 +244,12 @@ pub mod prelude {
         SnapshotWriter, StartedChild, StartupContext, StartupError, StopHandle, StreamSubscription,
         StreamSubscriptionFactory, Supervised, TryTellCalls, VirtualActorPolicy,
         VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
+    };
+    pub use crate::{
+        ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState,
+        EmptySupervisorGroup, EntityFamilyKind, EntityFamilySnapshot, GroupContext,
+        GroupMemberSnapshot, MailboxSnapshot, SupervisionStrategy, SupervisionTreeSnapshot,
+        SupervisorGroup,
     };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub use crate::{FramedProcessPort, FramedProcessPortFactory};

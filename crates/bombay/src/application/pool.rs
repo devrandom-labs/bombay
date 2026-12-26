@@ -32,9 +32,13 @@ use super::actor::{
     closed,
 };
 use super::answer::{ActorAnswer, ActorContinuation, Answer, Continuity, SyncPublish};
+use super::custody::NodeVitalSigns;
+use super::inspect::ActorNodeKind;
+use super::pool_lifecycle::{RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle};
 use super::registration::{StartRegistration, Started, StartupRefusal};
 use super::root::{LaunchOn, Outermost, RootHost, ShutdownLane, start_root_with_host};
-use super::supervision::Supervised;
+use super::supervision::{SettledSupervisor, Supervised};
+use super::vital_signs::PoolVitalSigns;
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
 use crate::interface::{ExternalTarget, try_send_from};
@@ -442,15 +446,18 @@ impl<A: MethodCalls> Behavior for PoolWorker<A> {
 
 type PoolOutcome<Call> = FifoOutcome<usize, PoolJob<Call>, ()>;
 type PoolCommand<Call> = FifoCommand<MailAddr, usize, PoolJob<Call>, (), ExactReplies>;
-type PoolOf<A> = FifoPool<
-    usize,
-    PoolWorker<A>,
-    ImmediateStartup,
-    RestartPoolWorker<A>,
-    Infallible,
-    PoolJob<<A as MethodCalls>::Call>,
-    (),
-    ExactReplies,
+type PoolOf<A> = RecordedPool<
+    FifoPool<
+        usize,
+        PoolWorker<A>,
+        ImmediateStartup,
+        RestartPoolWorker<A>,
+        Infallible,
+        PoolJob<<A as MethodCalls>::Call>,
+        (),
+        ExactReplies,
+        WorkerLifecycleRoute,
+    >,
 >;
 
 /// The pool's one customer: settles the call each outcome names.
@@ -458,12 +465,16 @@ type PoolOf<A> = FifoPool<
 /// One long-lived customer outlives every caller, so a caller that leaves
 /// mid-call never leaves the pool an outcome it cannot deliver.
 pub(crate) struct PoolOutcomes<Call> {
+    signs: Arc<PoolVitalSigns>,
     calls: PhantomData<fn(Call)>,
 }
 
 impl<Call> PoolOutcomes<Call> {
-    const fn new() -> Self {
-        Self { calls: PhantomData }
+    const fn new(signs: Arc<PoolVitalSigns>) -> Self {
+        Self {
+            signs,
+            calls: PhantomData,
+        }
     }
 }
 
@@ -488,6 +499,7 @@ impl<Call: Send + 'static> Behavior for PoolOutcomes<Call> {
         Ok(Actions::send(InterpreterRequests::one(Answer::publishing(
             Settlement {
                 outcome: event.message,
+                signs: Arc::clone(&self.signs),
             },
         ))))
     }
@@ -496,31 +508,35 @@ impl<Call: Send + 'static> Behavior for PoolOutcomes<Call> {
 /// One outcome whose call the interpreter settles outside the transition.
 struct Settlement<Call> {
     outcome: PoolOutcome<Call>,
+    signs: Arc<PoolVitalSigns>,
 }
 
 impl<Call: Send + 'static> SyncPublish for Settlement<Call> {
     fn publish(self) {
-        settle(self.outcome);
+        settle(self.outcome, &self.signs);
     }
 }
 
-/// Publish the refusal or unread release one outcome names.
-fn settle<Call: Send + 'static>(outcome: PoolOutcome<Call>) {
+/// Publish the refusal or unread release one outcome names, and count it.
+fn settle<Call: Send + 'static>(outcome: PoolOutcome<Call>, signs: &PoolVitalSigns) {
     match outcome.kind() {
         // Queued: nothing to settle yet. Completed: the worker already
         // published the method's answer on its own interpreter lane.
         FifoOutcomeKind::Accepted | FifoOutcomeKind::Completed => {}
         FifoOutcomeKind::Rejected => {
+            signs.rejected.record();
             if let Ok((_submission, job, reason)) = outcome.into_rejected() {
                 job.refuse(LocalCallError::Refused(reason));
             }
         }
         FifoOutcomeKind::ReturnedQueued => {
+            signs.returned.record();
             if let Ok((_id, job, reason)) = outcome.into_returned_queued() {
                 job.refuse(LocalCallError::Returned(reason));
             }
         }
         FifoOutcomeKind::ReturnedAssigned => {
+            signs.returned.record();
             if let Ok((_id, job, _reason)) = outcome.into_returned_assigned() {
                 job.settle_returned_assignment();
             }
@@ -532,10 +548,11 @@ fn settle<Call: Send + 'static>(outcome: PoolOutcome<Call>) {
 /// stopping pool returned still reports why.
 fn settle_unread_outcomes<Call: Send + 'static>(
     unread: &mut Vec<User<MailAddr, PoolOutcome<Call>>>,
+    signs: &PoolVitalSigns,
 ) {
     let mut first_panic = None;
     for outcome in unread.drain(..) {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| settle(outcome.message)))
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| settle(outcome.message, signs)))
             && first_panic.is_none()
         {
             first_panic = Some(panic);
@@ -566,6 +583,7 @@ pub(crate) struct PoolRoute<Call> {
     pool: EstablishedRecipient<MessageProtocol<MailAddr, PoolCommand<Call>>>,
     outcomes: EstablishedRecipient<MessageProtocol<MailAddr, PoolOutcome<Call>>>,
     overload: OverloadPolicy,
+    signs: Arc<PoolVitalSigns>,
 }
 
 impl<Call> Clone for PoolRoute<Call> {
@@ -574,6 +592,7 @@ impl<Call> Clone for PoolRoute<Call> {
             pool: self.pool.clone(),
             outcomes: self.outcomes.clone(),
             overload: self.overload,
+            signs: Arc::clone(&self.signs),
         }
     }
 }
@@ -615,7 +634,9 @@ impl<Call: Send + 'static> PoolRoute<Call> {
         let job = PoolJob::new(call, refusal);
         let submission =
             FifoCommand::submit(SubmissionId::new(0), job.clone(), self.outcomes.clone());
-        try_send_from(&self.pool, origin, submission).map_err(|refused| job.recover(&refused))
+        try_send_from(&self.pool, origin, submission)
+            .map_err(|refused| job.recover(&refused))
+            .inspect_err(|refused| self.signs.count_full(refused))
     }
 }
 
@@ -681,24 +702,31 @@ where
                 diagnostics: DiagnosticDisposition::terminate(),
             },
         )
+        .publish_lifecycle(unrouted_worker_lifecycle())
         .build();
+        let signs = Arc::new(PoolVitalSigns::default());
         let pool: PoolOf<A> = match built {
-            Ok(pool) => pool,
+            Ok(pool) => SettledSupervisor::new(pool, Arc::clone(&signs)),
             Err(rejected) => match rejected.workers.reason {},
         };
+        let unread_signs = Arc::clone(&signs);
         // The customer starts first so it retires after the pool and
         // settles the calls the stopping pool returns.
         let outcomes = start_root_with_host::<_, _, Outermost>(
             actor_name::<PoolOutcomes<A::Call>>(),
-            StopOnShutdown::new(PoolOutcomes::new()),
+            StopOnShutdown::new(PoolOutcomes::new(Arc::clone(&signs))),
             Arc::clone(&host.spaces),
-            Box::new(settle_unread_outcomes::<A::Call>),
+            Box::new(move |unread| settle_unread_outcomes::<A::Call>(unread, &unread_signs)),
             &host,
         )
         .await
         .map_err(|refusal| refusal.of(actor))?;
         let route_outcomes = outcomes.endpoint.established_recipient();
-        custody.track(outcomes.running);
+        custody.track(
+            outcomes
+                .running
+                .reported_as(NodeVitalSigns::Plain(ActorNodeKind::OutcomeSettler)),
+        );
         let root = start_root_with_host::<_, _, Outermost>(
             actor,
             pool,
@@ -712,10 +740,14 @@ where
             pool: root.endpoint.established_recipient(),
             outcomes: route_outcomes,
             overload,
+            signs: Arc::clone(&signs),
         };
         let client = LocalClient::<A>::pooled(route, custody.host().allocations.clone());
         let termination = root.endpoint.termination_observation();
-        custody.track(root.running);
+        custody.track(root.running.reported_as(NodeVitalSigns::Pool {
+            kind: ActorNodeKind::Pool { workers, backlog },
+            signs,
+        }));
         Ok(Started {
             client: client.into(),
             termination,

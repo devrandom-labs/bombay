@@ -1,4 +1,4 @@
-use behavior::{Here, InjectEvent, Inside};
+use behavior::{EventPath, EventPathStep, InjectEvent};
 use behavior_actors::{
     OwnedScheduleAfter, OwnedScheduleAt, OwnedTimerElapsed, ScheduleAfter, ScheduleAt,
     TimerElapsed, TimerId,
@@ -7,23 +7,20 @@ use std::time::Instant;
 use timers::{ScheduleError, TimerQueue};
 
 /// One actor has disjoint named and occurrence-owned replacement namespaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TimerKey {
     Named(TimerId),
-    Owned(usize),
+    /// The owning lane's structural position, outermost step first. Depth
+    /// alone would give the two branches of a sum the same key.
+    Owned(Vec<EventPathStep>),
 }
 
-pub(crate) trait TimerOccurrence {
-    const POSITION: usize;
-}
-
-impl TimerOccurrence for Here {
-    const POSITION: usize = 0;
-}
-
-impl<Path: TimerOccurrence> TimerOccurrence for Inside<Path> {
-    // Constant evaluation rejects overflow on every supported pointer width.
-    const POSITION: usize = Path::POSITION + 1;
+impl TimerKey {
+    fn owned<Path: EventPath>() -> Self {
+        let mut steps = Vec::new();
+        Path::push_steps(&mut steps);
+        Self::Owned(steps)
+    }
 }
 
 impl<Event> Default for LocalTimers<Event> {
@@ -71,12 +68,12 @@ impl<Event> LocalTimers<Event> {
         schedule: OwnedScheduleAt,
     ) -> Result<(), TimerError>
     where
-        Path: TimerOccurrence,
+        Path: EventPath,
         Event: InjectEvent<OwnedTimerElapsed, Path>,
     {
         self.queue
             .schedule(
-                TimerKey::Owned(Path::POSITION),
+                TimerKey::owned::<Path>(),
                 schedule.at,
                 Event::inject_at(OwnedTimerElapsed::new(schedule.generation)),
             )
@@ -92,7 +89,7 @@ impl<Event> LocalTimers<Event> {
         schedule: OwnedScheduleAfter,
     ) -> Result<(), TimerError>
     where
-        Path: TimerOccurrence,
+        Path: EventPath,
         Event: InjectEvent<OwnedTimerElapsed, Path>,
     {
         let deadline = Instant::now()
@@ -123,4 +120,86 @@ pub(crate) enum TimerError {
 /// The exact timer queue owned by one actor's capability interpreter.
 pub(crate) struct LocalTimers<Event> {
     queue: TimerQueue<Instant, TimerKey, Event>,
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+    use std::time::Instant;
+
+    use behavior::{Here, InLeft, InRight, InjectEvent, Inside};
+    use behavior_actors::{OwnedScheduleAt, OwnedTimerElapsed, TimerGeneration};
+
+    use super::LocalTimers;
+
+    /// Which lane of one actor's event a fired timer was injected into.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Fired {
+        Left,
+        Right,
+        Layered,
+    }
+
+    impl InjectEvent<OwnedTimerElapsed, InLeft<Here>> for Fired {
+        fn inject_at(_elapsed: OwnedTimerElapsed) -> Self {
+            Self::Left
+        }
+    }
+
+    impl InjectEvent<OwnedTimerElapsed, InRight<Here>> for Fired {
+        fn inject_at(_elapsed: OwnedTimerElapsed) -> Self {
+            Self::Right
+        }
+    }
+
+    impl InjectEvent<OwnedTimerElapsed, Inside<Here>> for Fired {
+        fn inject_at(_elapsed: OwnedTimerElapsed) -> Self {
+            Self::Layered
+        }
+    }
+
+    fn due(timers: &mut LocalTimers<Fired>, now: Instant) -> Vec<Fired> {
+        core::iter::from_fn(|| timers.pop_due(now)).collect()
+    }
+
+    #[test]
+    fn the_branches_of_a_sum_at_equal_depth_keep_their_own_timers() {
+        let mut timers = LocalTimers::<Fired>::default();
+        let now = Instant::now();
+        let scheduled =
+            timers.schedule_owned_at::<InLeft<Here>>(OwnedScheduleAt::new(TimerGeneration(1), now));
+        assert_eq!(scheduled, Ok(()));
+        let scheduled = timers
+            .schedule_owned_at::<InRight<Here>>(OwnedScheduleAt::new(TimerGeneration(1), now));
+        assert_eq!(scheduled, Ok(()));
+        // A layer is as deep as either branch and is a third owner.
+        let scheduled =
+            timers.schedule_owned_at::<Inside<Here>>(OwnedScheduleAt::new(TimerGeneration(1), now));
+        assert_eq!(scheduled, Ok(()));
+
+        assert_eq!(
+            due(&mut timers, now),
+            [Fired::Left, Fired::Right, Fired::Layered]
+        );
+    }
+
+    #[test]
+    fn one_lane_rescheduling_replaces_only_its_own_timer() {
+        let mut timers = LocalTimers::<Fired>::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        let scheduled =
+            timers.schedule_owned_at::<InLeft<Here>>(OwnedScheduleAt::new(TimerGeneration(1), now));
+        assert_eq!(scheduled, Ok(()));
+        let scheduled = timers
+            .schedule_owned_at::<InRight<Here>>(OwnedScheduleAt::new(TimerGeneration(1), now));
+        assert_eq!(scheduled, Ok(()));
+        // The left lane moves its timer out; the right lane's still fires.
+        let scheduled = timers
+            .schedule_owned_at::<InLeft<Here>>(OwnedScheduleAt::new(TimerGeneration(2), later));
+        assert_eq!(scheduled, Ok(()));
+
+        assert_eq!(due(&mut timers, now), [Fired::Right]);
+        assert_eq!(due(&mut timers, later), [Fired::Left]);
+    }
 }

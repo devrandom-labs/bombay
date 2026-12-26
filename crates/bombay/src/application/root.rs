@@ -5,12 +5,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 
 use behavior::{
-    AllocationRejection, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
-    ChildOccurrenceProduct, ClassifySettlement, Here, Ingress, InjectEvent, Never, Protocol,
+    AllocationRejection, BehaviorMessage, BehaviorSettlements, BirthMode, ChildOccurrenceProduct,
+    ClassifySettlement, Here, Ingress, InjectEvent, Never, Protocol,
 };
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
 use communication::{Config, ControlSender};
 
+use super::custody::{NodeVitalSigns, mailbox_probe};
+use super::inspect::ActorNodeKind;
 use super::registration::StartupRefusal;
 use super::{Custody, JoinAfter, RunningActor};
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -62,7 +64,6 @@ pub(crate) trait RootBehavior:
 impl<B> RootBehavior for B
 where
     B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr, Msg: Send + 'static>, Ph = Never>
-        + BehaviorBase
         + Send
         + 'static,
     B::Event: Send + 'static,
@@ -194,8 +195,8 @@ where
 
 /// Allocate, launch and publish one root behavior on `host`.
 ///
-/// Returns the launch future directly so an outer `async fn` does not retain a
-/// second copy of `behavior` in every startup future.
+/// It returns the launch future itself: one more `async fn` around it would
+/// hold `behavior` once more in every start future.
 pub(crate) fn start_root_on<B, Host, Path>(
     actor: &'static str,
     behavior: B,
@@ -241,6 +242,8 @@ where
         actor,
         address,
         termination: endpoint.termination_observation(),
+        mailbox: mailbox_probe(endpoint.clone()),
+        node: NodeVitalSigns::Plain(ActorNodeKind::Singleton),
         request_shutdown: Arc::new(move || {
             <B as ShutdownLane<Path>>::request_shutdown(&root, &shutdown_control)
         }),

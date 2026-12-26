@@ -25,5 +25,5 @@ help: `(Slot, Older)` implements trait `bombay::application::aggregate::SelectAg
 ...  |
    | |     Slot: RegistrationSlot,
    | |     Older: SelectAggregate<A, Backend, Codec, Authority, Index>,
-   | |________________________________________________________________^ `bombay::application::aggregate::SelectAggregate<A, Backend, Codec, Authority, Inside<Index>>`
+   | |________________________________________________________________^ `bombay::application::aggregate::SelectAggregate<A, Backend, Codec, Authority, bombay::behavior::Inside<Index>>`
    = note: required for `(HostedAggregate<Counter, Backend>, ())` to implement `HasAggregate<Unregistered, Backend, SerdeCodec<mnesis_store::Json>, Infallible, _>`

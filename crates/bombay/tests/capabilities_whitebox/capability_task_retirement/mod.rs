@@ -72,27 +72,27 @@ impl WorkerCapabilityFailure {
 }
 
 /// Only source phases whose concrete values remain owned by the runtime.
-enum WorkerPreparationPhase<Source, Role, Worker, Plan>
+enum WorkerPreparationPhase<Source, Role, Worker, Plan, Context>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Worker: Behavior + Send,
     Plan: StartupPlan,
 {
-    Starting(StartingWorkerPreparation<Source, Role, Worker, Plan>),
-    Pending(PendingWorkerPreparation<Source, Role, Worker, Plan>),
+    Starting(StartingWorkerPreparation<Source, Role, Worker, Plan, Context>),
+    Pending(PendingWorkerPreparation<Source, Role, Worker, Plan, Context>),
     /// The completed report was actually moved into `Event::inject_at`.
     ReportTransferred,
 }
 
 /// Outside-task source phase, acquired Event and additional original failures.
-struct WorkerPreparationCustody<Source, Role, Worker, Plan, Event>
+struct WorkerPreparationCustody<Source, Role, Worker, Plan, Context, Event>
 where
     Source: WorkerSource<Role, Worker, Plan>,
     Worker: Behavior + Send,
     Plan: StartupPlan,
 {
     task: WorkerCapabilityTask,
-    phase: Option<WorkerPreparationPhase<Source, Role, Worker, Plan>>,
+    phase: Option<WorkerPreparationPhase<Source, Role, Worker, Plan, Context>>,
     event: Option<Event>,
     failures: Vec<WorkerCapabilityFailure>,
     resumed_failure_origin: Option<WorkerCapabilityOperation>,
@@ -162,14 +162,17 @@ where
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-async fn prepare_workers<Source, Role, Worker, Plan, Event, Path>(
-    custody: &Arc<TaskCustody<WorkerPreparationCustody<Source, Role, Worker, Plan, Event>>>,
+async fn prepare_workers<Source, Role, Worker, Plan, Context, Event, Path>(
+    custody: &Arc<
+        TaskCustody<WorkerPreparationCustody<Source, Role, Worker, Plan, Context, Event>>,
+    >,
     control: &ControlSender<Event>,
 ) where
     Source: WorkerPreparationSource<Role, Worker, Plan>,
     Role: Send + Sync,
     Worker: Behavior + Send,
     Plan: StartupPlan,
+    Context: Send + Sync,
     Event: InjectEvent<WorkerPreparation<Source, Role, Worker, Plan>, Path>,
 {
     loop {
@@ -675,14 +678,14 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Source, Role, W, P, Activation, Path>
-    InterpretItem<PrepareWorkers<Source, Role, W, P>, C::Event, Path>
+impl<C, N, Parent, Bindings, Source, Role, W, P, Context, Activation, Path>
+    InterpretItem<PrepareWorkers<Source, Role, W, P, Context>, C::Event, Path>
     for ActionInterpreter<(
         Option<ApplicationCapabilities<C, N, Parent, Bindings>>,
         Activation,
         Arc<
             Mutex<
-                Vec<Arc<TaskCustody<WorkerPreparationCustody<Source, Role, W, P, C::Event>>>>,
+                Vec<Arc<TaskCustody<WorkerPreparationCustody<Source, Role, W, P, Context, C::Event>>>>,
             >,
         >,
         Option<CapabilityRetirement<
@@ -697,6 +700,7 @@ where
     Role: Send + Sync + 'static,
     W: Behavior + Send + 'static,
     P: StartupPlan + 'static,
+    Context: Send + Sync + 'static,
     Activation: Send,
     ApplicationCapabilities<C, N, Parent, Bindings>: RetireCapabilities,
     Self: Send,
@@ -707,11 +711,11 @@ where
     )]
     fn interpret_item<'a>(
         &'a mut self,
-        input: <PrepareWorkers<Source, Role, W, P> as ActionItem>::Input<'a>,
-        received: &'a mut Option<<PrepareWorkers<Source, Role, W, P> as ActionItem>::Reply>,
+        input: <PrepareWorkers<Source, Role, W, P, Context> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<PrepareWorkers<Source, Role, W, P, Context> as ActionItem>::Reply>,
     ) -> impl Future<Output = ()> + Send + 'a
     where
-        PrepareWorkers<Source, Role, W, P>: 'a,
+        PrepareWorkers<Source, Role, W, P, Context>: 'a,
     {
         async move {
             if received.is_some() {
@@ -741,7 +745,7 @@ where
             .activation_tasks
             .as_mut().expect("live original capability tasks remain")
             .spawn(async move {
-                prepare_workers::<Source, Role, W, P, C::Event, Path>(&custody, &control).await;
+                prepare_workers::<Source, Role, W, P, Context, C::Event, Path>(&custody, &control).await;
                 Ok(())
             });
         ItemSettlement::Accepted(receipt)
@@ -869,7 +873,9 @@ use activation_declaration::{
     ActivationEndpoint, ActivationWork, ActivationWorker, initialize_activation,
 };
 use behavior::{ChildChoice, CreationKind, CreationSettlement, SettledItem};
-use grouped_preparation::{PreparationSource, ReplacementWorker, WorkerRole, admitted_group};
+use grouped_preparation::{
+    GroupedPreparation, PreparationSource, ReplacementWorker, WorkerRole, admitted_group,
+};
 
 struct CapabilityChild {
     #[expect(
@@ -905,11 +911,7 @@ enum CapabilityEvent {
         WorkerPreparation<PreparationSource, WorkerRole, ReplacementWorker, ImmediateStartup>,
     ),
     ActivationSource(ActionItemResult<StartWorker<ActivationWorker, ActivationWork>>),
-    PreparationSource(
-        ActionItemResult<
-            PrepareWorkers<PreparationSource, WorkerRole, ReplacementWorker, ImmediateStartup>,
-        >,
-    ),
+    PreparationSource(ActionItemResult<GroupedPreparation>),
     Shutdown(ShutdownRequested),
 }
 impl UserEvent for CapabilityEvent {
@@ -960,19 +962,8 @@ impl
         Self::ActivationSource(event)
     }
 }
-impl
-    EventIngress<
-        PrepareWorkers<PreparationSource, WorkerRole, ReplacementWorker, ImmediateStartup>,
-        ActionItemResult<
-            PrepareWorkers<PreparationSource, WorkerRole, ReplacementWorker, ImmediateStartup>,
-        >,
-    > for CapabilityEvent
-{
-    fn ingress(
-        event: ActionItemResult<
-            PrepareWorkers<PreparationSource, WorkerRole, ReplacementWorker, ImmediateStartup>,
-        >,
-    ) -> Self {
+impl EventIngress<GroupedPreparation, ActionItemResult<GroupedPreparation>> for CapabilityEvent {
+    fn ingress(event: ActionItemResult<GroupedPreparation>) -> Self {
         Self::PreparationSource(event)
     }
 }
@@ -987,8 +978,7 @@ struct CapabilityParent {
     child: Option<CapabilityChild>,
     creation: CreationId,
     activation: Option<StartWorker<ActivationWorker, ActivationWork>>,
-    preparation:
-        Option<PrepareWorkers<PreparationSource, WorkerRole, ReplacementWorker, ImmediateStartup>>,
+    preparation: Option<GroupedPreparation>,
     received: Vec<CapabilityEvent>,
 }
 impl BehaviorBase for CapabilityParent {
@@ -1002,9 +992,7 @@ impl Behavior for CapabilityParent {
     type Event = CapabilityEvent;
     type Sends = SendLayer<
         InterpreterRequests<StartWorker<ActivationWorker, ActivationWork>>,
-        SourceActions<
-            PrepareWorkers<PreparationSource, WorkerRole, ReplacementWorker, ImmediateStartup>,
-        >,
+        SourceActions<GroupedPreparation>,
     >;
     type Birth = RetirementBirths<
         <ChildCons<MailAddr, CapabilityChild, NoChildren> as ChildProduct<MailAddr>>::Choice,

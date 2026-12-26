@@ -7,14 +7,14 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
    |                                required by a bound introduced by this call
    |
    = help: the following other types implement trait `InjectEvent<Input, Path>`:
-             `EventLayer<Owned, Inner>` implements `InjectEvent<Input, Inside<Path>>`
+             `EventLayer<Owned, Inner>` implements `InjectEvent<Input, behavior::Inside<Path>>`
              `EventLayer<Owned, Inner>` implements `InjectEvent<Owned, Here>`
-             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<Input, Inside<Path>>`
+             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<Input, behavior::Inside<Path>>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<InstallShutdownPlan<P>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildShutdownRejected, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildStopped<<E as UserEvent>::Addr>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ShutdownRequested, Here>`
-             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as behavior::Protocol>::Addr, StopOnShutdown<W>>, Here>`
+             `SumEvent<L, R>` implements `InjectEvent<Input, behavior::InLeft<Path>>`
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`
@@ -34,14 +34,14 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
    |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `InjectEvent<behavior_actors::protocol::ShutdownRequested, _>` is not implemented for `behavior::User<bombay::MailAddr, u64>`
    |
    = help: the following other types implement trait `InjectEvent<Input, Path>`:
-             `EventLayer<Owned, Inner>` implements `InjectEvent<Input, Inside<Path>>`
+             `EventLayer<Owned, Inner>` implements `InjectEvent<Input, behavior::Inside<Path>>`
              `EventLayer<Owned, Inner>` implements `InjectEvent<Owned, Here>`
-             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<Input, Inside<Path>>`
+             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<Input, behavior::Inside<Path>>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<InstallShutdownPlan<P>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildShutdownRejected, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildStopped<<E as UserEvent>::Addr>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ShutdownRequested, Here>`
-             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as behavior::Protocol>::Addr, StopOnShutdown<W>>, Here>`
+             `SumEvent<L, R>` implements `InjectEvent<Input, behavior::InLeft<Path>>`
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`
@@ -61,14 +61,14 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
    |                                                ^^^^^ the trait `InjectEvent<behavior_actors::protocol::ShutdownRequested, _>` is not implemented for `behavior::User<bombay::MailAddr, u64>`
    |
    = help: the following other types implement trait `InjectEvent<Input, Path>`:
-             `EventLayer<Owned, Inner>` implements `InjectEvent<Input, Inside<Path>>`
+             `EventLayer<Owned, Inner>` implements `InjectEvent<Input, behavior::Inside<Path>>`
              `EventLayer<Owned, Inner>` implements `InjectEvent<Owned, Here>`
-             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<Input, Inside<Path>>`
+             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<Input, behavior::Inside<Path>>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<InstallShutdownPlan<P>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildShutdownRejected, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildStopped<<E as UserEvent>::Addr>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ShutdownRequested, Here>`
-             `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as behavior::Behavior>::Protocol as behavior::Protocol>::Addr, StopOnShutdown<W>>, Here>`
+             `SumEvent<L, R>` implements `InjectEvent<Input, behavior::InLeft<Path>>`
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`

@@ -9,7 +9,6 @@ use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem;
 use core::num::NonZeroUsize;
-use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
@@ -39,13 +38,18 @@ use super::actor::{
     RegisteredActor, closed,
 };
 use super::answer::{Answer, SyncPublish};
+use super::custody::NodeVitalSigns;
 use super::identity::ApplicationIdentity;
+use super::inspect::ActorNodeKind;
 use super::pool::{OverloadPolicy, PoolJob, PoolWorker, RestartPoolWorker};
+use super::pool_lifecycle::{RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle};
 use super::registration::{
     Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
 use super::root::{LaunchOn, Outermost, RootHost, ShutdownLane, StartedRoot, start_root_with_host};
-use super::supervision::Supervised;
+use super::routed::{RoutedSubmission, RoutedTarget};
+use super::supervision::{SettledSupervisor, Supervised};
+use super::vital_signs::PoolVitalSigns;
 use super::{AppIdentity, Custody, LaunchError, RunningApp, ShutdownRequest, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::{ExternalTarget, try_send_from};
@@ -224,16 +228,19 @@ impl<Actor, Key> fmt::Debug for KeyedPooled<Actor, Key> {
 type KeyedPoolOutcome<Key, Call> = KeyedOutcome<Key, usize, PoolJob<Call>, ()>;
 type KeyedPoolCommand<Key, Call> = KeyedCommand<MailAddr, Key, usize, PoolJob<Call>, ()>;
 type KeyedSelector<Key> = Box<dyn Fn(&Key) -> usize + Send + Sync + 'static>;
-type KeyedPoolOf<Actor, Key> = KeyedPool<
-    usize,
-    PoolWorker<Actor>,
-    ImmediateStartup,
-    RestartPoolWorker<Actor>,
-    KeyedSelector<Key>,
-    Infallible,
-    Key,
-    PoolJob<<Actor as MethodCalls>::Call>,
-    (),
+type KeyedPoolOf<Actor, Key> = RecordedPool<
+    KeyedPool<
+        usize,
+        PoolWorker<Actor>,
+        ImmediateStartup,
+        RestartPoolWorker<Actor>,
+        KeyedSelector<Key>,
+        Infallible,
+        Key,
+        PoolJob<<Actor as MethodCalls>::Call>,
+        (),
+        WorkerLifecycleRoute,
+    >,
 >;
 type PendingAdmissions<Call> = Arc<ParkingMutex<HashMap<u64, PoolJob<Call>>>>;
 
@@ -243,25 +250,6 @@ fn select_role<Key: Hash>(key: &Key, workers: NonZeroUsize) -> usize {
     key.hash(&mut hasher);
     let workers_u64 = u64::try_from(workers.get()).unwrap_or(u64::MAX);
     usize::try_from(hasher.finish() % workers_u64).unwrap_or(0)
-}
-
-/// Dyn-compatible keyed submission target used by [`LocalClient`] so
-/// `#[bombay::actor]` generated clients work unchanged for keyed pools.
-pub(crate) trait KeyedSubmit<Call: Send + 'static>: Send + Sync + 'static {
-    fn submit(
-        &self,
-        origin: MailAddr,
-        call: Call,
-        refusal: Reply<LocalCallError>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), LocalCallError>> + Send + '_>>;
-
-    /// Admit `call` only if its target has room now, or return it.
-    fn try_submit(
-        &self,
-        origin: MailAddr,
-        call: Call,
-        refusal: Reply<LocalCallError>,
-    ) -> Result<(), LocalTrySendError<Call>>;
 }
 
 /// Removes an uncommitted submission from `pending_admission` if mailbox send
@@ -307,6 +295,7 @@ pub(crate) struct KeyedPoolRoute<Key, Call> {
     next_submission: Arc<AtomicU64>,
     pending_admission: PendingAdmissions<Call>,
     overload: OverloadPolicy,
+    signs: Arc<PoolVitalSigns>,
     #[cfg_attr(
         not(feature = "remote"),
         allow(dead_code, reason = "read by remote .expose_keyed() responders")
@@ -322,6 +311,7 @@ impl<Key, Call> Clone for KeyedPoolRoute<Key, Call> {
             next_submission: Arc::clone(&self.next_submission),
             pending_admission: Arc::clone(&self.pending_admission),
             overload: self.overload,
+            signs: Arc::clone(&self.signs),
             allocations: self.allocations.clone(),
         }
     }
@@ -398,7 +388,9 @@ where
             }
             admission
         };
-        admission.map_err(|refused| job.recover(&refused))
+        admission
+            .map_err(|refused| job.recover(&refused))
+            .inspect_err(|refused| self.signs.count_full(refused))
     }
 }
 
@@ -408,7 +400,7 @@ struct KeyedBinding<Key, Call> {
     key: Key,
 }
 
-impl<Key, Call> KeyedSubmit<Call> for KeyedBinding<Key, Call>
+impl<Key, Call> RoutedTarget<Call> for KeyedBinding<Key, Call>
 where
     Key: Clone + Send + Sync + 'static,
     Call: Send + 'static,
@@ -418,7 +410,7 @@ where
         origin: MailAddr,
         call: Call,
         refusal: Reply<LocalCallError>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), LocalCallError>> + Send + '_>> {
+    ) -> RoutedSubmission<'_> {
         Box::pin(async move {
             self.route
                 .submit(origin, self.key.clone(), call, refusal)
@@ -441,13 +433,15 @@ where
 /// retires tracked admissions once observed.
 pub(crate) struct KeyedPoolOutcomes<Key, Call> {
     pending_admission: PendingAdmissions<Call>,
+    signs: Arc<PoolVitalSigns>,
     keys: PhantomData<fn(Key)>,
 }
 
 impl<Key, Call> KeyedPoolOutcomes<Key, Call> {
-    const fn new(pending_admission: PendingAdmissions<Call>) -> Self {
+    const fn new(pending_admission: PendingAdmissions<Call>, signs: Arc<PoolVitalSigns>) -> Self {
         Self {
             pending_admission,
+            signs,
             keys: PhantomData,
         }
     }
@@ -474,6 +468,7 @@ impl<Key: Send + 'static, Call: Send + 'static> Behavior for KeyedPoolOutcomes<K
             KeyedSettlement {
                 outcome: event.message,
                 pending_admission: Arc::clone(&self.pending_admission),
+                signs: Arc::clone(&self.signs),
             },
         ))))
     }
@@ -483,11 +478,12 @@ impl<Key: Send + 'static, Call: Send + 'static> Behavior for KeyedPoolOutcomes<K
 struct KeyedSettlement<Key, Call> {
     outcome: KeyedPoolOutcome<Key, Call>,
     pending_admission: PendingAdmissions<Call>,
+    signs: Arc<PoolVitalSigns>,
 }
 
 impl<Key: Send + 'static, Call: Send + 'static> SyncPublish for KeyedSettlement<Key, Call> {
     fn publish(self) {
-        settle_keyed_outcome(self.outcome, &self.pending_admission);
+        settle_keyed_outcome(self.outcome, &self.pending_admission, &self.signs);
     }
 }
 
@@ -502,11 +498,12 @@ fn remove_pending<Call>(
     drop(removed);
 }
 
-/// Publish the refusal or unread release one keyed outcome names, and remove
-/// admitted/rejected submissions from `pending_admission`.
+/// Publish the refusal or unread release one keyed outcome names, count it,
+/// and remove admitted/rejected submissions from `pending_admission`.
 fn settle_keyed_outcome<Key: Send + 'static, Call: Send + 'static>(
     outcome: KeyedPoolOutcome<Key, Call>,
     pending_admission: &ParkingMutex<HashMap<u64, PoolJob<Call>>>,
+    signs: &PoolVitalSigns,
 ) {
     match outcome {
         KeyedOutcome::Accepted { submission, .. } => {
@@ -519,15 +516,18 @@ fn settle_keyed_outcome<Key: Send + 'static, Call: Send + 'static>(
             reason,
             ..
         } => {
+            signs.rejected.record();
             remove_pending(pending_admission, submission);
             payload.refuse(LocalCallError::KeyedRefused(reason));
         }
         KeyedOutcome::ReturnedQueued {
             payload, reason, ..
         } => {
+            signs.returned.record();
             payload.refuse(LocalCallError::KeyedReturned(reason));
         }
         KeyedOutcome::ReturnedAssigned { payload, .. } => {
+            signs.returned.record();
             payload.settle_returned_assignment();
         }
     }
@@ -537,12 +537,13 @@ fn settle_keyed_outcome<Key: Send + 'static, Call: Send + 'static>(
 /// once the outcomes actor retires after `KeyedPool`.
 fn settle_unread_keyed_outcomes<Key: Send + 'static, Call: Send + 'static>(
     pending_admission: &ParkingMutex<HashMap<u64, PoolJob<Call>>>,
+    signs: &PoolVitalSigns,
     unread: &mut Vec<User<MailAddr, KeyedPoolOutcome<Key, Call>>>,
 ) {
     let mut first_panic = None;
     for outcome in unread.drain(..) {
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
-            settle_keyed_outcome(outcome.message, pending_admission);
+            settle_keyed_outcome(outcome.message, pending_admission, signs);
         })) && first_panic.is_none()
         {
             first_panic = Some(panic);
@@ -598,6 +599,7 @@ struct KeyedPoolLaunch<Actor> {
     backlog: BacklogCapacity,
     bindings: BindingCapacity,
     recovery: PoolRecovery<RestartPoolWorker<Actor>>,
+    signs: Arc<PoolVitalSigns>,
 }
 
 fn start_keyed_pool<Actor, Key>(
@@ -623,6 +625,7 @@ where
         backlog,
         bindings,
         recovery,
+        signs,
     } = launch;
     let selector: KeyedSelector<Key> = Box::new(move |key: &Key| select_role(key, worker_count));
     let built = router::new(
@@ -641,7 +644,9 @@ where
         },
     );
     let pool: KeyedPoolOf<Actor, Key> = match built {
-        Ok(pool) => pool,
+        Ok(pool) => {
+            SettledSupervisor::new(pool.publish_lifecycle(unrouted_worker_lifecycle()), signs)
+        }
         Err(rejected) => match rejected.workers.reason {},
     };
     start_root_with_host::<_, _, Outermost>(
@@ -738,14 +743,16 @@ where
             Arc::new(ParkingMutex::new(HashMap::new()));
         let outcomes_pending = Arc::clone(&pending_admission);
         let settle_pending = Arc::clone(&pending_admission);
+        let signs = Arc::new(PoolVitalSigns::default());
+        let unread_signs = Arc::clone(&signs);
         // The customer starts first so it retires strictly after the keyed pool
         // joins and settles every returned or unadmitted submission.
         let outcomes = start_root_with_host::<_, _, Outermost>(
             actor_name::<KeyedPoolOutcomes<Key, Actor::Call>>(),
-            StopOnShutdown::new(KeyedPoolOutcomes::new(outcomes_pending)),
+            StopOnShutdown::new(KeyedPoolOutcomes::new(outcomes_pending, Arc::clone(&signs))),
             Arc::clone(&host.spaces),
             Box::new(move |unread| {
-                settle_unread_keyed_outcomes(&settle_pending, unread);
+                settle_unread_keyed_outcomes(&settle_pending, &unread_signs, unread);
             }),
             &host,
         )
@@ -753,7 +760,11 @@ where
         .map_err(|refusal| refusal.of(actor))?;
         let route_outcomes = outcomes.endpoint.established_recipient();
         let stop_outcomes = Arc::clone(&outcomes.running.request_shutdown);
-        custody.track(outcomes.running);
+        custody.track(
+            outcomes
+                .running
+                .reported_as(NodeVitalSigns::Plain(ActorNodeKind::OutcomeSettler)),
+        );
         let launch = KeyedPoolLaunch {
             state,
             worker_count,
@@ -762,6 +773,7 @@ where
             backlog: BacklogCapacity::new(backlog),
             bindings,
             recovery,
+            signs: Arc::clone(&signs),
         };
         let root = start_keyed_pool::<Actor, Key>(launch, stop_outcomes, &host)
             .await
@@ -772,9 +784,17 @@ where
             next_submission: Arc::new(AtomicU64::new(1)),
             pending_admission,
             overload,
+            signs: Arc::clone(&signs),
             allocations: custody.host().allocations.clone(),
         };
-        custody.track(root.running);
+        custody.track(root.running.reported_as(NodeVitalSigns::Pool {
+            kind: ActorNodeKind::KeyedPool {
+                workers,
+                role_backlog: backlog,
+                binding_capacity: raw_bindings.get(),
+            },
+            signs,
+        }));
         Ok(StartedKeyedPool {
             route,
             actor: PhantomData,
@@ -905,7 +925,7 @@ where
             route: self.route.clone(),
             key: key.into(),
         };
-        let client = LocalClient::<Actor>::keyed(binding, self.allocations.clone());
+        let client = LocalClient::<Actor>::routed(binding, self.allocations.clone());
         ActorRef::new(client.into())
     }
 }

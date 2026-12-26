@@ -23,6 +23,7 @@ use super::aggregate::{
 };
 use super::dynamic_supervisor::{DynamicSupervisorRef, HasDynamicSupervisor};
 use super::identity::{AppIdentity, exposure_refused};
+use super::inspect::SupervisionTreeSnapshot;
 use super::keyed_pool::{HasKeyedPool, KeyedPoolRef};
 use super::registration::{HasActor, StartRegistrations, StartupError};
 #[cfg(feature = "remote")]
@@ -85,6 +86,13 @@ impl<Identity: AppIdentity> AppLifecycle<Identity> {
         self.custody.shutdown_signal().resolved()
     }
 
+    /// Read every started actor and entity family as one point-in-time
+    /// [`SupervisionTreeSnapshot`], like [`RunningApp::inspect`].
+    #[must_use]
+    pub fn inspect(&self) -> SupervisionTreeSnapshot {
+        self.custody.inspect()
+    }
+
     /// A cloneable [`ShutdownSignal`] that resolves like [`Self::stopped`].
     #[must_use]
     pub fn shutdown_signal(&self) -> ShutdownSignal {
@@ -129,7 +137,7 @@ impl<Identity: AppIdentity> fmt::Debug for AppLifecycle<Identity> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_list()
-            .entries(self.custody.actors.iter().map(|running| running.actor))
+            .entries(self.custody.actor_names())
             .finish()
     }
 }
@@ -180,14 +188,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
                 started: custody.retire().await.into_report(),
             });
         }
-        if let Some(terminated) = self
-            .inner
-            .custody
-            .actors
-            .iter()
-            .find(|running| running.termination.try_get().is_some())
-            .map(|running| running.actor)
-        {
+        if let Some(terminated) = self.inner.custody.first_terminated() {
             let RunningApp { custody, mesh, .. } = self.inner;
             let _closed = Identity::close(mesh).await;
             return Err(StartupError::Stopped {
@@ -209,6 +210,13 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     /// terminates while this application is still unexposed.
     pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Actors, Store, Identity> {
         self.inner.stopped()
+    }
+
+    /// Read every started actor and entity family as one point-in-time
+    /// [`SupervisionTreeSnapshot`] while this application is still unexposed.
+    #[must_use]
+    pub fn inspect(&self) -> SupervisionTreeSnapshot {
+        self.inner.inspect()
     }
 
     /// A cloneable [`ShutdownSignal`] that resolves like [`Self::stopped`] and stays
@@ -448,13 +456,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> fmt::Debug
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_list()
-            .entries(
-                self.inner
-                    .custody
-                    .actors
-                    .iter()
-                    .map(|running| running.actor),
-            )
+            .entries(self.inner.custody.actor_names())
             .finish()
     }
 }

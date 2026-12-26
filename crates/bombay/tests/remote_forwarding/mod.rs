@@ -1,7 +1,7 @@
 //! Live 3-node mTLS two-hop authenticated gateway forwarding tests (`R07`, `AUTH-06`, `AUTH-07`, `NET-13`).
 //!
 //! Mounted from `remote_app.rs` so `bombay-remote-debug`, `bombay-remote-release`, and
-//! `bombay-minimum-remote` (MSRV 1.96) execute these scenarios automatically.
+//! `bombay-minimum-remote` (MSRV 1.99) execute these scenarios automatically.
 
 use core::convert::Infallible;
 use core::future::Future;
