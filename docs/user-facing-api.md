@@ -68,19 +68,68 @@ rejects:
 
 | Input | Error text begins |
 | --- | --- |
-| `async fn` method | `an actor method is a synchronous state transition` |
+| `async fn` method taking `&mut self` | `async actor methods require &self` |
+| `async fn` method taking `ReplyHandle<T>` | `async actor methods return their output directly` |
 | `unsafe fn` method | `an actor method is called from a message` |
 | generic method | `an actor method cannot be generic` |
 | argument that is not a plain identifier | `name each actor method argument` |
 | borrowed (`&T`, non-`'static` lifetime) or `impl Trait` argument or output | `actor call arguments and return values must be owned` |
 | method named `clone`, `clone_from`, `clone_into`, `to_owned`, `into` or `try_into` | `` `ActorRef` implements `` |
-| generic `impl` | `a method-call actor cannot be generic` |
+| `impl` with a lifetime parameter | `a method-call actor must be 'static` |
+| `remote` argument, route key or output naming a generic parameter | `remote actor wire arguments and outputs must be concrete types` |
 | no `&self` or `&mut self` method and no `receive` | `#[actor] requires a` |
 
 `ActorRef` answers those trait methods itself before its `Deref` reaches the
-client, so an actor method of the same name would be unreachable. Its only
-inherent function is the associated `ActorRef::local(&actor)`, which returns
-the message-level `LocalClient`.
+client, so an actor method of the same name would be unreachable. Its inherent
+functions are associated, so they hide no actor method: `ActorRef::local`,
+`forward`, `cast` and `try_tell`, each taking `&actor`.
+
+### Generic actors and `async fn` methods
+
+The `impl` may declare type and const parameters with bounds and a `where`
+clause. An `async fn(&self, ..)` method needs `Self: Clone + Sync`: its body
+runs after the turn's fold on a clone of the actor, and the actor reads its
+next call only when that future ends. Keep state it must change behind a
+synchronous `&mut self` method, and run concurrent I/O on `.workers(n)`. An
+actor that awaits a call to itself never answers.
+
+```rust
+use bombay::prelude::*;
+
+trait Rates: Clone + Send + Sync + 'static {
+    fn rate(&self, currency: &str) -> u64;
+}
+
+#[derive(Clone)]
+struct Flat(u64);
+impl Rates for Flat {
+    fn rate(&self, _currency: &str) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone)]
+struct Exchange<R> {
+    rates: R,
+}
+
+#[bombay::actor]
+impl<R: Rates> Exchange<R> {
+    async fn convert(&self, amount: u64, currency: String) -> u64 {
+        tokio::task::yield_now().await;
+        amount * self.rates.rate(&currency)
+    }
+}
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().actor(Exchange { rates: Flat(3) }.workers(2)).start().await?;
+let exchange: ActorRef<Exchange<Flat>> = app.actor();
+assert_eq!(exchange.convert(5, "EUR".to_owned()).await?, 15);
+app.shutdown().await?;
+# Ok(())
+# }
+```
 
 ## `App` and `RunningApp`
 
@@ -189,7 +238,7 @@ instead (a `Service`, an Axum route, an orchestrator), attempt the mailbox:
 
 | Attempt | Takes | On refusal returns |
 | --- | --- | --- |
-| `ActorRef::try_tell(&actor).method(..)` | a `-> ()` method's arguments | `LocalTrySendError<()>` |
+| `ActorRef::try_tell(&actor).method(..)` | a synchronous `-> ()` method's arguments | `LocalTrySendError<()>` |
 | `ActorRef::local(&actor).try_send(message)` | the actor's message | `LocalTrySendError<Message>` |
 | `EndpointRef::try_send(message)` | the protocol's message | `LocalTrySendError<Message>` |
 
@@ -232,14 +281,14 @@ app.shutdown().await?;
   mailbox capacity. A call the queue cannot hold fails with
   `LocalCallError::Refused(AdmissionRejection::BacklogFull)`.
 - `workers(0)` fails startup with `StartupError::NoWorkers`.
-- By default, a worker whose method panics answers that call as `Unanswered`
-  and retires; the remaining workers keep serving. Call `.supervise()` (default
-  limit `Pooled::DEFAULT_RESTART_LIMIT`, matching
-  `Supervised::DEFAULT_RESTART_LIMIT`) or `.restart_limit(maximum, window)` to
-  restart failed workers from a clone of the registered state. The panicked
-  call still ends as `Unanswered` (never replayed); when a worker exhausts its
-  restart limit, the pool stops (`PoolFailureReaction::StopPool`) and
-  `stopped()` resolves.
+- Workers are supervised by default: a worker whose method panics answers that
+  call as `Unanswered` (never replayed) and restarts from a clone of the
+  registered state. `.restart_limit(maximum, window)` replaces the default
+  `Pooled::DEFAULT_RESTART_LIMIT` (equal to
+  `Supervised::DEFAULT_RESTART_LIMIT`). When a worker exhausts its limit, the
+  pool stops (`PoolFailureReaction::StopPool`) and `stopped()` resolves.
+- `.unsupervised()` opts out: a worker whose method panics retires and the
+  remaining workers keep serving.
 - A pool runs as two actors, its queue and the actor that settles call
   outcomes, so a shutdown report lists two rows for it.
 - `ActorRef::local(&pool).recipient()` is `None` for a pooled actor: its
@@ -276,8 +325,7 @@ let app = App::new()
     .actor(
         Shard::default()
             .keyed_workers::<String>(2)
-            .bindings(NonZeroUsize::new(16).expect("non-zero"))
-            .supervise(),
+            .bindings(NonZeroUsize::new(16).expect("non-zero")),
     )
     .start()
     .await?;
@@ -301,18 +349,20 @@ app.shutdown().await?;
 - `.backlog(calls)` bounds waiting calls in *each* worker role's queue
   (defaulting to the application's mailbox capacity; overflow fails with
   `LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleBacklogFull)`).
-- Without `.supervise()` or `.restart_limit(maximum, window)`, a worker whose
-  method panics retires and subsequent calls for keys routed to that shard fail
-  with `LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleUnavailable)`
-  (or `NoRecoverableWorkers` if no worker remains). With `.supervise()` or
-  `.restart_limit(...)`, failed shards restart from a clone of the registered
-  state without replaying the panicked call, and exhausting the restart budget
-  stops the pool (`PoolFailureReaction::StopPool`) so `stopped()` resolves.
+- Shards are supervised by default: a failed shard restarts from a clone of the
+  registered state without replaying the panicked call, and exhausting the
+  restart budget (`KeyedPooled::DEFAULT_RESTART_LIMIT`, or
+  `.restart_limit(maximum, window)`) stops the pool
+  (`PoolFailureReaction::StopPool`) so `stopped()` resolves. With
+  `.unsupervised()`, a worker whose method panics retires and subsequent calls
+  for keys routed to that shard fail with
+  `LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleUnavailable)`
+  (or `NoRecoverableWorkers` if no worker remains).
 - `app.keyed_pool::<Actor, Key, _>()` returns a cloneable
   `KeyedPoolRef<Actor, Key>`, and `for_key(key)` projects a standard
   `ActorRef<Actor>` whose `ActorRef::local(&actor).recipient()` is `None`.
-  Keyed pools omit `.expose()` under `remote` because remote dispatch carries
-  no routing key.
+  Under `remote`, `.expose_keyed()` replaces `.expose()` and routes each call by
+  its `#[bombay(route_key)]` parameter.
 
 ## Supervision
 
@@ -374,6 +424,58 @@ assert_eq!(failures, bombay::ActorFailureAssessment::FailuresFound);
   returns `Unclean` after one; `shutdown_with_report()` returns the report.
 - `StartupError::Stopped` reports a supervisor that stopped before its actor
   was ready.
+
+## Periodic actors
+
+`actor.every(interval, tick)` registers a `Clone` method actor as a
+`PeriodicActor`: the runtime runs `tick` every `interval`, between the actor's
+calls and never concurrently with one. `tick` is a `fn(&mut Actor) -> Answer`;
+define it outside the `#[bombay::actor]` impl, where every `&mut self` method
+becomes a call.
+
+```rust
+use core::time::Duration;
+use bombay::prelude::*;
+
+#[derive(Clone, Default)]
+struct Heartbeat {
+    beats: u64,
+}
+
+#[bombay::actor]
+impl Heartbeat {
+    const fn beats(&self) -> u64 {
+        self.beats
+    }
+}
+
+impl Heartbeat {
+    fn beat(&mut self) -> Answer {
+        self.beats += 1;
+        Answer::deferred()
+    }
+}
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let periodic = Heartbeat::default().every(Duration::from_millis(1), Heartbeat::beat);
+let app = App::new().actor(periodic).start().await?;
+let heartbeat: ActorRef<Heartbeat> = app.actor();
+while heartbeat.beats().await? < 2 {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+- A tick returns `Answer::deferred()` when it has nothing to run, or
+  `Answer::effect(future)` for async work; an effect longer than `interval`
+  delays the next tick until it ends.
+- Periodic actors are supervised by default: a method or tick that panics
+  restarts the actor and its timer from a clone of the registered state, under
+  `PeriodicActor::DEFAULT_RESTART_LIMIT` or `.restart_limit(maximum, window)`.
+  `.unsupervised()` lets it stop instead.
 
 ## Raw behaviors
 
@@ -748,8 +850,14 @@ never chooses its own mode. Tests and examples opt in to simulated proofs with
 `App` starts with `.start().await` and cannot call `App::serve`.
 
 `#[bombay::actor(remote)]` (or `remote = "name"`) on a method actor also
-implements `RemoteActor`. Arguments and outputs travel as JSON, so each must
-implement `serde::Serialize` and `serde::Deserialize`. Every `&self` /
+implements two traits. `RemoteProtocol` is the caller side: the protocol name,
+schema version, typed client and each method's permission and mutability.
+`RemoteActor` is the host side: dispatch and `.expose()`. A generic actor
+implements `RemoteProtocol` for every type argument without the `impl`'s
+bounds, so a caller-only node names `struct Directory<S = ()>` as
+`app.remote::<Directory>(peer)`; put bounds on the `impl`, not on the struct.
+Arguments and outputs travel as JSON, so each must be a concrete type
+implementing `serde::Serialize` and `serde::Deserialize`. Every `&self` /
 `&mut self` method of that impl is callable by every verified peer, so an impl
 mixing `pub` and private methods does not compile: keep private helpers in a
 separate `impl` block. Methods default to `OperationPermission::Send`
@@ -757,12 +865,23 @@ separate `impl` block. Methods default to `OperationPermission::Send`
 `#[bombay(permission = "stop")]` (`OperationPermission::Stop`) or
 `#[bombay(permission = "administer")]` (`OperationPermission::Administer`) so
 caller requests (`RemoteCaller::call_with_permission`) and host route checks
-(`RemoteActor::operation_permission`) both bind that permission.
+(`RemoteProtocol::operation_permission`) both bind that permission.
+
+Each method is also `ReadOnly` or `Mutating`
+(`RemoteProtocol::operation_mutability`), and only `ReadOnly` methods exist on
+a `RemoteFanOutRef`. A synchronous `&self` method with the `send` permission
+defaults to `ReadOnly`; `&mut self`, `stop`, `administer` and `async fn(&self)`
+methods default to `Mutating`. Mark an `async fn(&self)` that changes nothing
+`#[bombay(read_only)]`, and a `&self` method with side effects
+`#[bombay(mutating)]`. `read_only` does not compile on a `&mut self`, `stop` or
+`administer` method.
+
 `#[bombay(permission = ...)]` is rejected on non-remote actors and on items
 other than `&self` / `&mut self` methods, and remote method names cannot shadow
 `RemoteRef`'s `with_timeout` or `via`.
-`.actor(actor.expose())`, `.actor(actor.workers(n).expose())` or
-`.actor(actor.supervise().expose())` declares the actor's route once the
+`.actor(actor.expose())`, `.actor(actor.workers(n).expose())`,
+`.actor(actor.supervise().expose())` or
+`.actor(actor.every(interval, tick).expose())` declares the actor's route once the
 application starts; without an identity it does not compile, and two exposed
 actors sharing one protocol name are refused at start
 (`StartupError::DuplicateProtocol`). The exposed actor stays reachable locally
@@ -878,7 +997,8 @@ digest for tests and examples.
 `App`, `ActorRef`, `ActorExt`, `KeyedPoolRef`, `LocalCallError`, `Reply`,
 `StopOnShutdown`, with
 `durable` `Decision`, `EntityRef`, `Hosted` and `StoreConfig`, with `remote`
-`MeshIdentity`, `RemoteActor`, `RemoteCallError` and `RemoteRef`, and the
+`MeshIdentity`, `RemoteActor`, `RemoteProtocol`, `RemoteCallError` and
+`RemoteRef`, and the
 Behavior authoring vocabulary (`Actions`,
 `BehaviorActed`, ...). Other names come from the crate root or
 `bombay::behavior`.

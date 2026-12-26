@@ -35,7 +35,7 @@ use crate::ports::identity::{
 use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 use crate::remote::{
     CallOutput, ConfiguredIdentity, DispatchError, InboundCall, OperationMutability, RemoteActor,
-    RemoteRef,
+    RemoteProtocol, RemoteRef,
 };
 use crate::remote_adapter::envelope::decode_request;
 use crate::remote_adapter::mesh::node_key;
@@ -562,19 +562,21 @@ async fn dispatch_hosted_increment(
     CallOutput::encode(&reply.value).map_err(DispatchError::Output)
 }
 
-impl RemoteActor for HostedCampaignCounter {
-    const PROTOCOL: &'static str = <CampaignCounter as RemoteActor>::PROTOCOL;
-    const SCHEMA_VERSION: NonZeroU64 = <CampaignCounter as RemoteActor>::SCHEMA_VERSION;
-    type RemoteClient<Id: MeshIdentity> = <CampaignCounter as RemoteActor>::RemoteClient<Id>;
+impl RemoteProtocol for HostedCampaignCounter {
+    const PROTOCOL: &'static str = <CampaignCounter as RemoteProtocol>::PROTOCOL;
+    const SCHEMA_VERSION: NonZeroU64 = <CampaignCounter as RemoteProtocol>::SCHEMA_VERSION;
+    type RemoteClient<Id: MeshIdentity> = <CampaignCounter as RemoteProtocol>::RemoteClient<Id>;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
-        <CampaignCounter as RemoteActor>::operation_permission(method)
+        <CampaignCounter as RemoteProtocol>::operation_permission(method)
     }
 
     fn operation_mutability(method: &str) -> Option<OperationMutability> {
-        <CampaignCounter as RemoteActor>::operation_mutability(method)
+        <CampaignCounter as RemoteProtocol>::operation_mutability(method)
     }
+}
 
+impl RemoteActor for HostedCampaignCounter {
     async fn dispatch(
         actor: &ActorRef<Self>,
         call: InboundCall,
@@ -657,7 +659,7 @@ const fn verification_refusal<Cause>(failure: &VerificationFailure<Cause>) -> Ho
 /// The campaign `CallId` carried in a decoded `CampaignCounter::increment` request, if any.
 fn campaign_call_id(protected: &[u8]) -> Option<CallId> {
     let decoded = decode_request(protected).ok()?;
-    if decoded.binding.scope.protocol.as_str() != <CampaignCounter as RemoteActor>::PROTOCOL {
+    if decoded.binding.scope.protocol.as_str() != <CampaignCounter as RemoteProtocol>::PROTOCOL {
         return None;
     }
     let (call, _by): (CallId, u64) = serde_json::from_value(decoded.arguments.into_json()?).ok()?;
@@ -860,7 +862,7 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
         let version = NonZeroU64::new(self.schema_version.load(Ordering::Acquire))
             .expect("campaign schema version is nonzero");
         for advertised in &mut protocols {
-            if advertised.protocol.as_str() == <CampaignCounter as RemoteActor>::PROTOCOL {
+            if advertised.protocol.as_str() == <CampaignCounter as RemoteProtocol>::PROTOCOL {
                 advertised.schema_version = version;
             }
         }
@@ -879,7 +881,7 @@ pub(super) fn host_routes() -> Vec<String> {
             actor_key(
                 &deployment,
                 &host,
-                <CampaignCounter as RemoteActor>::PROTOCOL,
+                <CampaignCounter as RemoteProtocol>::PROTOCOL,
             )
             .expect("valid campaign host counter route"),
         ),

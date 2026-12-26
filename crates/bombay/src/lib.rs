@@ -36,9 +36,9 @@ pub use crate::application::{
     HasDynamicSupervisor, HasKeyedPool, HasVirtualActors, IntoMethodAnswer, KeyRetentionPolicy,
     KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError, LocalCallError, LocalClient,
     LocalTrySendError, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor, MethodCalls,
-    Pooled, PreparedApp, ProtocolOf, RegisteredActor, Registration, Registrations, ReplyHandle,
-    RunningApp, ShutdownError, ShutdownSignal, StartedChild, StartupContext, StartupError,
-    StopHandle, Supervised, TryTellCalls, VirtualActorFactory, VirtualActorPolicy,
+    PeriodicActor, Pooled, PreparedApp, ProtocolOf, RegisteredActor, Registration, Registrations,
+    ReplyHandle, RunningApp, ShutdownError, ShutdownSignal, StartedChild, StartupContext,
+    StartupError, StopHandle, Supervised, TryTellCalls, VirtualActorFactory, VirtualActorPolicy,
     VirtualActorRecovery, VirtualActors, VirtualActorsKey, VirtualActorsRegistration,
     VirtualActorsSpec,
 };
@@ -89,8 +89,8 @@ pub mod remote {
     pub use crate::application::{
         ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
         ExposedVirtualActors, HasTopicPublisher, KeyedActorTarget, KeyedRemoteActor, Meshed,
-        RemoteActor, RemoteFanOutActor, RemoteFanOutRef, RemoteRef, TopicPublisherApp,
-        TopicPublisherKey, TopicPublisherRegistration,
+        RemoteActor, RemoteFanOutActor, RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol,
+        RemoteRef, TopicPublisherApp, TopicPublisherKey, TopicPublisherRegistration,
     };
     pub use crate::ports::identity::{
         DelegationChain, DelegationDepth, DelegationGrant, DelegationLimits, DelegationRoot,
@@ -201,9 +201,9 @@ pub mod prelude {
     pub use crate::remote::{
         AuthorityFloor, AuthorityRevision, ConnectEndpoints, EndpointSelectionReport,
         EvictionReport, HIGH_ASSURANCE_MESH_WIRE_LIMITS, HasTopicPublisher, MeshControl,
-        MeshControlError, MeshIdentity, MeshWireLimits, RemoteActor, RemoteCallError, RemoteRef,
-        RevocationFloorState, TopicReplayCapacity, TopicReplayCompleteness,
-        TopicSubscriberEvictionReport, WireEncoding,
+        MeshControlError, MeshIdentity, MeshWireLimits, RemoteActor, RemoteCallError,
+        RemoteFanOutProtocol, RemoteProtocol, RemoteRef, RevocationFloorState, TopicReplayCapacity,
+        TopicReplayCompleteness, TopicSubscriberEvictionReport, WireEncoding,
     };
     pub use crate::{
         ActorEndpoint, ActorInterface, ActorRef, Answer, App, AppLifecycle, ApplicationCallRefusal,
@@ -212,11 +212,11 @@ pub mod prelude {
         DynamicSupervisorRef, EndpointRef, ExternalActor, ExternalActorError, ExternalTarget,
         ForwardCalls, HasActor, HasDynamicSupervisor, HasKeyedPool, IntoMethodAnswer,
         KeyRetentionPolicy, KeyedPoolRef, LocalCallError, LocalTrySendError, MailAddr, MethodCalls,
-        PreparedApp, RegisteredActor, Registrations, Reply, ReplyHandle, ReplyToCaller, RunningApp,
-        SettlementFailure, ShutdownError, ShutdownReport, ShutdownSignal, StartedChild,
-        StartupContext, StartupError, StopHandle, StreamSubscription, StreamSubscriptionFactory,
-        Supervised, TryTellCalls, VirtualActorPolicy, VirtualActorRecovery, VirtualActors,
-        VirtualActorsSpec,
+        PeriodicActor, PreparedApp, RegisteredActor, Registrations, Reply, ReplyHandle,
+        ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport,
+        ShutdownSignal, StartedChild, StartupContext, StartupError, StopHandle, StreamSubscription,
+        StreamSubscriptionFactory, Supervised, TryTellCalls, VirtualActorPolicy,
+        VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
     };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub use crate::{FramedProcessPort, FramedProcessPortFactory};

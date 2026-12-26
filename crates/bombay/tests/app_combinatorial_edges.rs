@@ -829,9 +829,13 @@ async fn pool_worker_panic_isolates_concurrent_healthy_workers_and_exhaustion_se
         mut entered,
         release,
     } = gate_fixture(16);
-    let app = within(App::new().actor(gate.workers(3).backlog(4)).start())
-        .await
-        .expect("3-worker pool starts");
+    let app = within(
+        App::new()
+            .actor(gate.workers(3).backlog(4).unsupervised())
+            .start(),
+    )
+    .await
+    .expect("3-worker pool starts");
     let pool = app.actor::<SelectiveGate, _>();
 
     // Hold 2 of the 3 workers in concurrent healthy calls.

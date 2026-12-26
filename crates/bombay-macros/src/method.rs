@@ -1,4 +1,4 @@
-//! Method-actor call extraction, parameter attribute validation, and local client codegen (`B2`, `B3`, `B4`).
+//! Method-actor call extraction, method and parameter attribute validation, and the call enum (`B2`, `B3`, `B4`).
 
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
@@ -6,6 +6,8 @@ use syn::{
     Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, Pat, PathArguments,
     ReceiverKind, Result, ReturnType, Safety, Type, parse_quote,
 };
+
+use crate::generics::{ActorGenerics, never_binding};
 
 /// Native operation permission declared for one remote actor method.
 #[derive(Clone, Copy)]
@@ -62,12 +64,23 @@ pub(crate) struct CallMethod<'a> {
     pub(crate) conditions: Vec<&'a Attribute>,
     /// Parameters passed on local calls (`WireArgument`, `RouteKey`, and `Context`).
     pub(crate) params: Vec<MethodParam<'a>>,
-    /// Whether the authored method takes a trailing `ReplyHandle<Output>` (`B2`).
-    pub(crate) deferred_reply: bool,
+    /// How the authored method answers its caller.
+    pub(crate) shape: AnswerShape,
     /// Caller-visible output type (`T` for both `-> T` and `(..., ReplyHandle<T>)`).
     pub(crate) output: Type,
     pub(crate) permission: MethodPermission,
     pub(crate) mutability: MethodMutability,
+}
+
+/// How one actor method answers its caller.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum AnswerShape {
+    /// `fn(...) -> T`: the turn stages `T` itself.
+    Immediate,
+    /// `fn(..., reply: ReplyHandle<T>)`: the method decides when to answer (`B2`).
+    Deferred,
+    /// `async fn(&self, ...) -> T`: an effect computes `T` after the turn.
+    Effect,
 }
 
 impl<'a> CallMethod<'a> {
@@ -171,6 +184,21 @@ pub(crate) fn without_self(ty: &Type, actor: &Type) -> Type {
             *array.elem = without_self(&array.elem, actor);
             Type::Array(array)
         }
+        Type::Reference(reference) => {
+            let mut reference = reference.clone();
+            *reference.elem = without_self(&reference.elem, actor);
+            Type::Reference(reference)
+        }
+        Type::Slice(slice) => {
+            let mut slice = slice.clone();
+            *slice.elem = without_self(&slice.elem, actor);
+            Type::Slice(slice)
+        }
+        Type::Ptr(pointer) => {
+            let mut pointer = pointer.clone();
+            *pointer.elem = without_self(&pointer.elem, actor);
+            Type::Ptr(pointer)
+        }
         Type::Group(group) => without_self(&group.elem, actor),
         Type::Paren(paren) => without_self(&paren.elem, actor),
         Type::Tuple(tuple) => {
@@ -217,39 +245,80 @@ pub(crate) fn reject_bombay_attrs(items: &[ImplItem], message: &str) -> Result<(
     Ok(())
 }
 
-fn parse_method_permission_attr(attr: &Attribute) -> Result<MethodPermission> {
-    let mut parsed = None;
+const METHOD_ATTR_EXPECTED: &str =
+    "expected `permission = \"send\" | \"stop\" | \"administer\"`, `read_only`, or `mutating`";
+
+/// The method-level `#[bombay(...)]` entries of one remote actor method.
+#[derive(Default)]
+pub(crate) struct MethodAttrs {
+    permission: Option<MethodPermission>,
+    mutability: Option<DeclaredMutability>,
+}
+
+/// A `read_only` or `mutating` entry and where it was written.
+#[derive(Clone, Copy)]
+pub(crate) struct DeclaredMutability {
+    mutability: MethodMutability,
+    span: Span,
+}
+
+fn parse_method_attr(attr: &Attribute, parsed: &mut MethodAttrs) -> Result<()> {
+    let mut entries = 0_usize;
     attr.parse_nested_meta(|meta| {
-        if !meta.path.is_ident("permission") {
-            return Err(meta.error(
-                "unknown `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`",
-            ));
-        }
-        if parsed.is_some() {
-            return Err(meta.error("duplicate `permission` entry in `#[bombay(...)]`"));
-        }
-        let value = meta.value()?;
-        let literal: syn::LitStr = value.parse()?;
-        let permission = match literal.value().as_str() {
-            "send" => MethodPermission::Send,
-            "stop" => MethodPermission::Stop,
-            "administer" => MethodPermission::Administer,
-            _ => {
+        entries += 1;
+        let span = syn::spanned::Spanned::span(&meta.path);
+        let declared = if meta.path.is_ident("read_only") {
+            MethodMutability::ReadOnly
+        } else if meta.path.is_ident("mutating") {
+            MethodMutability::Mutating
+        } else if meta.path.is_ident("permission") {
+            if parsed.permission.is_some() {
                 return Err(Error::new_spanned(
-                    literal,
-                    "unknown operation permission; expected `\"send\"`, `\"stop\"`, or `\"administer\"`",
+                    attr,
+                    "duplicate `#[bombay(permission = ...)]` attribute on this method",
                 ));
             }
+            let literal: syn::LitStr = meta.value()?.parse()?;
+            parsed.permission = Some(match literal.value().as_str() {
+                "send" => MethodPermission::Send,
+                "stop" => MethodPermission::Stop,
+                "administer" => MethodPermission::Administer,
+                _ => {
+                    return Err(Error::new_spanned(
+                        literal,
+                        "unknown operation permission; expected `\"send\"`, `\"stop\"`, or `\"administer\"`",
+                    ));
+                }
+            });
+            return Ok(());
+        } else {
+            return Err(meta.error(format!(
+                "unknown `#[bombay(...)]` attribute; {METHOD_ATTR_EXPECTED}"
+            )));
         };
-        parsed = Some(permission);
-        Ok(())
+        match parsed.mutability {
+            Some(existing) if existing.mutability == declared => Err(meta.error(
+                "duplicate `read_only` or `mutating` entry in `#[bombay(...)]`",
+            )),
+            Some(_) => Err(meta.error(
+                "a remote actor method is either `read_only` or `mutating`, not both",
+            )),
+            None => {
+                parsed.mutability = Some(DeclaredMutability {
+                    mutability: declared,
+                    span,
+                });
+                Ok(())
+            }
+        }
     })?;
-    parsed.ok_or_else(|| {
-        Error::new_spanned(
+    if entries == 0 {
+        return Err(Error::new_spanned(
             attr,
-            "empty `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`",
-        )
-    })
+            format!("empty `#[bombay(...)]` attribute; {METHOD_ATTR_EXPECTED}"),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -299,7 +368,7 @@ fn is_shared_receiver(method: &ImplItemFn) -> bool {
 }
 
 pub(crate) struct ExtractedMethodMeta {
-    pub(crate) permission: MethodPermission,
+    pub(crate) attrs: MethodAttrs,
     pub(crate) param_attrs: Vec<Option<ParsedParamAttr>>,
 }
 
@@ -400,26 +469,17 @@ pub(crate) fn extract_method_meta(
                 "`#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`",
             ));
         }
-        let mut declared_perm = None;
-        for attr in &method.attrs {
-            if !attr.path().is_ident("bombay") {
-                continue;
-            }
-            let permission = parse_method_permission_attr(attr)?;
-            if declared_perm.is_some() {
-                return Err(Error::new_spanned(
-                    attr,
-                    "duplicate `#[bombay(permission = ...)]` attribute on this method",
-                ));
-            }
-            declared_perm = Some(permission);
+        let mut attrs = MethodAttrs::default();
+        for attr in method
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("bombay"))
+        {
+            parse_method_attr(attr, &mut attrs)?;
         }
         method.attrs.retain(|attr| !attr.path().is_ident("bombay"));
         let param_attrs = extract_param_attrs(method, is_remote)?;
-        metas.push(Some(ExtractedMethodMeta {
-            permission: declared_perm.unwrap_or(MethodPermission::Send),
-            param_attrs,
-        }));
+        metas.push(Some(ExtractedMethodMeta { attrs, param_attrs }));
     }
     Ok(metas)
 }
@@ -460,12 +520,6 @@ struct ParsedMethodParams<'a> {
 }
 
 fn validate_call_signature(signature: &syn::Signature) -> Result<()> {
-    if let Some(asyncness) = &signature.asyncness {
-        return Err(Error::new_spanned(
-            asyncness,
-            "an actor method is a synchronous state transition; remove `async`",
-        ));
-    }
     if let Safety::Unsafe(unsafety) = &signature.safety {
         return Err(Error::new_spanned(
             unsafety,
@@ -617,12 +671,27 @@ pub(crate) fn call_method<'a>(
         Some(reply_out) => (true, reply_out),
         None => (false, authored_output),
     };
-    let mutability =
-        if is_shared_receiver(method) && matches!(meta.permission, MethodPermission::Send) {
-            MethodMutability::ReadOnly
-        } else {
-            MethodMutability::Mutating
-        };
+    let shape = match (&method.sig.asyncness, deferred_reply) {
+        (Some(_), _) => AnswerShape::Effect,
+        (None, true) => AnswerShape::Deferred,
+        (None, false) => AnswerShape::Immediate,
+    };
+    if let Some(asyncness) = &method.sig.asyncness {
+        if !is_shared_receiver(method) {
+            return Err(Error::new_spanned(
+                asyncness,
+                "async actor methods require &self (with Self: Clone + Sync) so the synchronous actor fold never borrows &mut self across .await; take a trailing ReplyHandle<T> and return reply.respond_async(...) to mutate &mut self first",
+            ));
+        }
+        if deferred_reply {
+            return Err(Error::new_spanned(
+                asyncness,
+                "async actor methods return their output directly; remove ReplyHandle<T> or remove async",
+            ));
+        }
+    }
+    let permission = meta.attrs.permission.unwrap_or(MethodPermission::Send);
+    let mutability = method_mutability(method, permission, meta.attrs.mutability)?;
     Ok(Some(CallMethod {
         method,
         conditions: method
@@ -631,11 +700,41 @@ pub(crate) fn call_method<'a>(
             .filter(|attribute| attribute.path().is_ident("cfg"))
             .collect(),
         params,
-        deferred_reply,
+        shape,
         output,
-        permission: meta.permission,
+        permission,
         mutability,
     }))
+}
+
+/// `&mut self` and lifecycle permissions mutate; a synchronous `&self` send
+/// reads unless declared `mutating`; an `async fn(&self, ...)` send mutates
+/// (fail-closed) unless declared `read_only`.
+fn method_mutability(
+    method: &ImplItemFn,
+    permission: MethodPermission,
+    declared: Option<DeclaredMutability>,
+) -> Result<MethodMutability> {
+    let shared_send = is_shared_receiver(method) && matches!(permission, MethodPermission::Send);
+    match declared {
+        Some(DeclaredMutability {
+            mutability: MethodMutability::ReadOnly,
+            span,
+        }) if !is_shared_receiver(method) => Err(Error::new(
+            span,
+            "a `&mut self` actor method cannot be `read_only`",
+        )),
+        Some(DeclaredMutability {
+            mutability: MethodMutability::ReadOnly,
+            span,
+        }) if !shared_send => Err(Error::new(
+            span,
+            "a `stop` or `administer` actor method mutates and cannot be `read_only`",
+        )),
+        Some(declared) => Ok(declared.mutability),
+        None if shared_send && method.sig.asyncness.is_none() => Ok(MethodMutability::ReadOnly),
+        None => Ok(MethodMutability::Mutating),
+    }
 }
 
 pub(crate) fn documentation(attributes: &[Attribute]) -> impl Iterator<Item = &Attribute> {
@@ -656,7 +755,10 @@ pub(crate) fn call_type(
     actor: &Type,
     bombay: &TokenStream2,
     reply: &Ident,
+    generics: &ActorGenerics,
 ) -> TokenStream2 {
+    let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
+    let this = Ident::new("__bombay_this", Span::mixed_site());
     let variants = calls.iter().map(|call| {
         let name = &call.method.sig.ident;
         let conditions = &call.conditions;
@@ -671,22 +773,25 @@ pub(crate) fn call_type(
         let name = &call.method.sig.ident;
         let conditions = &call.conditions;
         let positions = local_positions(call);
-        if call.deferred_reply {
-            quote! {
-                #(#conditions)*
-                Call::#name(#(#positions,)* #reply) => {
-                    #bombay::IntoMethodAnswer::into_method_answer(
-                        <#actor>::#name(self #(, #positions)*, #bombay::ReplyHandle::from(#reply))
-                    )
-                }
+        let body = match call.shape {
+            AnswerShape::Deferred => quote! {
+                #bombay::IntoMethodAnswer::into_method_answer(
+                    <#actor>::#name(self #(, #positions)*, #bombay::ReplyHandle::from(#reply))
+                )
+            },
+            AnswerShape::Effect => quote! {
+                let #this = <#actor as ::core::clone::Clone>::clone(self);
+                #bombay::ReplyHandle::from(#reply).respond_async(async move {
+                    <#actor>::#name(&#this #(, #positions)*).await
+                })
+            },
+            AnswerShape::Immediate => {
+                quote!(#reply.respond(<#actor>::#name(self #(, #positions)*)))
             }
-        } else {
-            quote! {
-                #(#conditions)*
-                Call::#name(#(#positions,)* #reply) => {
-                    #reply.respond(<#actor>::#name(self #(, #positions)*))
-                }
-            }
+        };
+        quote! {
+            #(#conditions)*
+            __BombayCall::#name(#(#positions,)* #reply) => { #body }
         }
     });
     let unread = calls.iter().map(|call| {
@@ -694,9 +799,20 @@ pub(crate) fn call_type(
         let conditions = &call.conditions;
         quote! {
             #(#conditions)*
-            Call::#name(.., #reply) => #reply.settle_unread(),
+            __BombayCall::#name(.., #reply) => #reply.settle_unread(),
         }
     });
+    let phantom = generics.phantom_variant();
+    let never = never_binding();
+    let (phantom_answer, phantom_unread) = phantom
+        .as_ref()
+        .map(|_| {
+            (
+                quote!(__BombayCall::__BombayPhantom(#never, _) => match #never {}),
+                quote!(__BombayCall::__BombayPhantom(#never, _) => match *#never {}),
+            )
+        })
+        .unzip();
     quote! {
         #[doc(hidden)]
         #[allow(
@@ -704,255 +820,27 @@ pub(crate) fn call_type(
             non_camel_case_types,
             reason = "one generated call per actor method, named after it"
         )]
-        pub enum Call {
+        pub enum __BombayCall #impl_generics #where_clause {
             #(#variants,)*
+            #phantom
         }
 
-        impl #bombay::MethodCalls for #actor {
-            type Call = Call;
+        impl #impl_generics #bombay::MethodCalls for #actor #where_clause {
+            type Call = __BombayCall #ty_generics;
 
-            fn answer(&mut self, call: Call) -> #bombay::Answer {
+            fn answer(&mut self, call: __BombayCall #ty_generics) -> #bombay::Answer {
                 match call {
                     #(#answers)*
+                    #phantom_answer
                 }
             }
 
-            fn settle_unread(call: &mut Call) {
+            fn settle_unread(call: &mut __BombayCall #ty_generics) {
                 match call {
                     #(#unread)*
+                    #phantom_unread
                 }
             }
-        }
-    }
-}
-
-fn client_method_tokens(
-    call: &CallMethod<'_>,
-    bombay: &TokenStream2,
-    reply: &Ident,
-) -> TokenStream2 {
-    let name = &call.method.sig.ident;
-    let visibility = &call.method.vis;
-    let conditions = &call.conditions;
-    let docs = documentation(&call.method.attrs);
-    let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
-    let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
-    let output = &call.output;
-    quote! {
-        #(#conditions)*
-        #(#docs)*
-        ///
-        /// # Errors
-        /// Returns the `LocalCallError` when the call was not delivered,
-        /// was left unread, or the actor ended it without answering.
-        #[allow(dead_code, reason = "the client mirrors every actor method")]
-        #visibility async fn #name(
-            &self
-            #(, #arguments: #argument_types)*
-        ) -> ::core::result::Result<#output, #bombay::LocalCallError> {
-            self.local
-                .call_method(move |#reply| Call::#name(#(#arguments,)* #reply))
-                .await
-        }
-    }
-}
-
-fn forward_method_tokens(
-    call: &CallMethod<'_>,
-    bombay: &TokenStream2,
-    reply: &Ident,
-    forwarded_reply: &Ident,
-) -> TokenStream2 {
-    let name = &call.method.sig.ident;
-    let visibility = &call.method.vis;
-    let conditions = &call.conditions;
-    let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
-    let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
-    let output = &call.output;
-    quote! {
-        #(#conditions)*
-        #[allow(dead_code, reason = "the forward client mirrors every actor method")]
-        #visibility fn #name(
-            &self
-            #(, #arguments: #argument_types)*,
-            #forwarded_reply: #bombay::ReplyHandle<#output>,
-        ) -> #bombay::Answer {
-            self.local
-                .deliver_with_reply(#forwarded_reply, move |#reply| {
-                    Call::#name(#(#arguments,)* #reply)
-                })
-        }
-    }
-}
-
-fn cast_method_tokens(call: &CallMethod<'_>, bombay: &TokenStream2) -> TokenStream2 {
-    let name = &call.method.sig.ident;
-    let visibility = &call.method.vis;
-    let conditions = &call.conditions;
-    let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
-    let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
-    quote! {
-        #(#conditions)*
-        #[allow(dead_code, reason = "the cast client mirrors every unit-output actor method")]
-        #visibility fn #name(
-            &self
-            #(, #arguments: #argument_types)*
-        ) -> #bombay::Answer {
-            self.local
-                .deliver(Call::#name(#(#arguments,)* #bombay::CallReply::detached()))
-        }
-    }
-}
-
-fn try_tell_method_tokens(call: &CallMethod<'_>, bombay: &TokenStream2) -> TokenStream2 {
-    let name = &call.method.sig.ident;
-    let visibility = &call.method.vis;
-    let conditions = &call.conditions;
-    let docs = documentation(&call.method.attrs);
-    let arguments: Vec<&Ident> = call.params.iter().map(|p| p.ident).collect();
-    let argument_types: Vec<&Type> = call.params.iter().map(|p| &p.ty).collect();
-    quote! {
-        #(#conditions)*
-        #(#docs)*
-        ///
-        /// Attempts the mailbox at once, without waiting for capacity. For
-        /// external boundaries only, never inside a pure actor transition.
-        ///
-        /// # Errors
-        /// Returns the `LocalTrySendError` when the call was not delivered.
-        #[allow(dead_code, reason = "the try-tell client mirrors every unit-returning actor method")]
-        #visibility fn #name(
-            &self
-            #(, #arguments: #argument_types)*
-        ) -> ::core::result::Result<(), #bombay::LocalTrySendError<()>> {
-            self.local
-                .try_send(Call::#name(#(#arguments,)* #bombay::CallReply::detached()))
-                .map_err(|refused| refused.map_message(|_| ()))
-        }
-    }
-}
-
-/// The local async client (`Client`), non-blocking reply-delegation client (`ForwardClient`),
-/// fire-and-forget unit-method client (`CastClient`), and synchronous unit-method attempt
-/// client (`TryTellClient`).
-pub(crate) fn client(
-    calls: &[CallMethod<'_>],
-    actor: &Type,
-    bombay: &TokenStream2,
-    reply: &Ident,
-) -> TokenStream2 {
-    let forwarded_reply = Ident::new("__bombay_forwarded_reply", Span::mixed_site());
-    let methods = calls
-        .iter()
-        .map(|call| client_method_tokens(call, bombay, reply));
-    let forward_methods = calls
-        .iter()
-        .map(|call| forward_method_tokens(call, bombay, reply, &forwarded_reply));
-    let cast_methods = calls
-        .iter()
-        .filter(|call| call.is_unit_output())
-        .map(|call| cast_method_tokens(call, bombay));
-    let try_tell_methods = calls
-        .iter()
-        .filter(|call| call.is_unit_output() && !call.deferred_reply)
-        .map(|call| try_tell_method_tokens(call, bombay));
-    quote! {
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated client reached through `ActorRef`")]
-        pub struct Client {
-            local: #bombay::LocalClient<#actor>,
-        }
-
-        impl ::core::clone::Clone for Client {
-            fn clone(&self) -> Self {
-                Self {
-                    local: ::core::clone::Clone::clone(&self.local),
-                }
-            }
-        }
-
-        impl ::core::convert::From<#bombay::LocalClient<#actor>> for Client {
-            fn from(local: #bombay::LocalClient<#actor>) -> Self {
-                Self { local }
-            }
-        }
-
-        impl ::core::convert::AsRef<#bombay::LocalClient<#actor>> for Client {
-            fn as_ref(&self) -> &#bombay::LocalClient<#actor> {
-                &self.local
-            }
-        }
-
-        impl Client {
-            #(#methods)*
-        }
-
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated forward client reached through `ActorRef::forward`")]
-        pub struct ForwardClient {
-            local: #bombay::LocalClient<#actor>,
-        }
-
-        impl ::core::convert::From<#bombay::LocalClient<#actor>> for ForwardClient {
-            fn from(local: #bombay::LocalClient<#actor>) -> Self {
-                Self { local }
-            }
-        }
-
-        impl ForwardClient {
-            #(#forward_methods)*
-        }
-
-        impl #bombay::ForwardCalls for #actor {
-            type ForwardClient = ForwardClient;
-        }
-
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated cast client reached through `ActorRef::cast`")]
-        pub struct CastClient {
-            #[allow(
-                dead_code,
-                reason = "value-returning actors project a zero-method cast client"
-            )]
-            local: #bombay::LocalClient<#actor>,
-        }
-
-        impl ::core::convert::From<#bombay::LocalClient<#actor>> for CastClient {
-            fn from(local: #bombay::LocalClient<#actor>) -> Self {
-                Self { local }
-            }
-        }
-
-        impl CastClient {
-            #(#cast_methods)*
-        }
-
-        impl #bombay::CastCalls for #actor {
-            type CastClient = CastClient;
-        }
-
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated try-tell client reached through `ActorRef::try_tell`")]
-        pub struct TryTellClient {
-            #[allow(
-                dead_code,
-                reason = "value-returning actors project a zero-method try-tell client"
-            )]
-            local: #bombay::LocalClient<#actor>,
-        }
-
-        impl ::core::convert::From<#bombay::LocalClient<#actor>> for TryTellClient {
-            fn from(local: #bombay::LocalClient<#actor>) -> Self {
-                Self { local }
-            }
-        }
-
-        impl TryTellClient {
-            #(#try_tell_methods)*
-        }
-
-        impl #bombay::TryTellCalls for #actor {
-            type TryTellClient = TryTellClient;
         }
     }
 }

@@ -28,8 +28,9 @@ use behavior_actors::worker::{
 };
 
 use super::actor::{BehaviorOf, LocalClient, ProtocolOf, RegisteredActor};
-use super::registration::{StartRegistration, Started, StartupRefusal, start_root};
-use super::root::{LaunchOn, Outermost, ShutdownLane};
+use super::registration::{StartRegistration, Started, StartupRefusal};
+use super::root::start_root;
+use super::root::{LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
@@ -76,28 +77,51 @@ impl<A> Supervised<A> {
     }
 }
 
-type Submission<A> = WorkerSubmission<BehaviorOf<A>, ImmediateStartup>;
+/// Builds one fresh supervised member from a registration's initial state.
+pub(crate) trait MemberSource: Clone + Send + 'static {
+    /// The behavior one member runs.
+    type Member: RootBehavior;
 
-/// Rebuilds the supervised actor from its registered initial state.
-pub(crate) struct Restart<A> {
+    /// A fresh member from the initial state.
+    fn member(&self) -> Self::Member;
+}
+
+/// A method actor's own behavior, rebuilt from a clone of its initial state.
+#[derive(Clone)]
+pub(crate) struct Fresh<A> {
     state: A,
 }
 
-impl<A: RegisteredActor + Clone> Restart<A> {
-    fn member(&self) -> Submission<A> {
-        WorkerSubmission::immediate(self.state.clone().into_behavior())
+impl<A: RegisteredActor + Clone> MemberSource for Fresh<A> {
+    type Member = BehaviorOf<A>;
+
+    fn member(&self) -> BehaviorOf<A> {
+        self.state.clone().into_behavior()
     }
 }
 
-impl<A: RegisteredActor + Clone> WorkerSource<usize, BehaviorOf<A>, ImmediateStartup>
-    for Restart<A>
+type Submission<Source> = WorkerSubmission<<Source as MemberSource>::Member, ImmediateStartup>;
+
+/// Rebuilds the supervised member from its registered initial state.
+pub(crate) struct Restart<Source> {
+    source: Source,
+}
+
+impl<Source: MemberSource> Restart<Source> {
+    fn member(&self) -> Submission<Source> {
+        WorkerSubmission::immediate(self.source.member())
+    }
+}
+
+impl<Source: MemberSource> WorkerSource<usize, Source::Member, ImmediateStartup>
+    for Restart<Source>
 {
     type WorkerRejection = Never;
     type SourceRejection = Never;
 }
 
-impl<A: RegisteredActor + Clone> WorkerPreparationSource<usize, BehaviorOf<A>, ImmediateStartup>
-    for Restart<A>
+impl<Source: MemberSource> WorkerPreparationSource<usize, Source::Member, ImmediateStartup>
+    for Restart<Source>
 {
     #[expect(
         clippy::unused_async_trait_impl,
@@ -106,7 +130,7 @@ impl<A: RegisteredActor + Clone> WorkerPreparationSource<usize, BehaviorOf<A>, I
     async fn prepare_first(
         &mut self,
         _role: &usize,
-    ) -> WorkerPreparationStart<BehaviorOf<A>, ImmediateStartup, Never, Never> {
+    ) -> WorkerPreparationStart<Source::Member, ImmediateStartup, Never, Never> {
         WorkerPreparationStart::Submitted(self.member())
     }
 
@@ -114,21 +138,21 @@ impl<A: RegisteredActor + Clone> WorkerPreparationSource<usize, BehaviorOf<A>, I
         clippy::unused_async_trait_impl,
         reason = "Clone the registered state only when the preparation future is polled."
     )]
-    async fn prepare_next(&mut self, _role: &usize) -> Result<Submission<A>, Never> {
+    async fn prepare_next(&mut self, _role: &usize) -> Result<Submission<Source>, Never> {
         Ok(self.member())
     }
 }
 
-type LifecycleOf<A> = FixedLifecycle<usize, BehaviorOf<A>, ImmediateStartup>;
-type LifecycleProtocol<A> = MessageProtocol<MailAddr, LifecycleOf<A>>;
-type LifecycleRecipient<A> = Recipient<LifecycleProtocol<A>>;
-type RawSupervisor<A> = FixedSupervisor<
+type LifecycleOf<Member> = FixedLifecycle<usize, Member, ImmediateStartup>;
+type LifecycleProtocol<Member> = MessageProtocol<MailAddr, LifecycleOf<Member>>;
+type LifecycleRecipient<Member> = Recipient<LifecycleProtocol<Member>>;
+type RawSupervisor<Member, Source> = FixedSupervisor<
     usize,
-    BehaviorOf<A>,
+    Member,
     ImmediateStartup,
-    Restart<A>,
+    Restart<Source>,
     Infallible,
-    LifecycleRecipient<A>,
+    LifecycleRecipient<Member>,
     ExactReplies,
     ExactReplies,
 >;
@@ -333,9 +357,11 @@ where
     }
 }
 
-type SupervisorOf<A> = StopOnShutdown<SettledSupervisor<RawSupervisor<A>>>;
+/// The settled supervisor of one member built by `Source`.
+pub(crate) type SupervisorOf<Member, Source> =
+    StopOnShutdown<SettledSupervisor<RawSupervisor<Member, Source>>>;
 type Capability<A> = CapabilityResult<usize, ProtocolOf<A>>;
-type SupervisorCommand<A> =
+pub(crate) type SupervisorCommand<A> =
     FixedCommand<MailAddr, usize, ProtocolOf<A>, ExactReplies, ExactReplies>;
 
 const MEMBER: usize = 0;
@@ -351,23 +377,58 @@ where
             Ph: Send,
             Birth: BirthMode<Child: Send>,
         >,
-    SupervisorOf<A>: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
-    <SupervisorOf<A> as Behavior>::Protocol: Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
+    SupervisorOf<BehaviorOf<A>, Fresh<A>>: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    <SupervisorOf<BehaviorOf<A>, Fresh<A>> as Behavior>::Protocol:
+        Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
     type Actor = A;
 
-    async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
-        let actor = actor_name::<A>();
+    fn start(
+        self,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<Started<A>, StartupRefusal>> + Send + '_ {
         let Self { state, limit } = self;
-        let initial = state.clone();
+        start_supervised::<A, Fresh<A>>(Fresh { state }, limit, custody)
+    }
+}
+
+/// Start one supervisor restarting the members `source` builds under
+/// `limit`, and reach its member through `A`'s client.
+#[expect(
+    clippy::manual_async_fn,
+    reason = "the declared Send bound spares generic callers from proving the future Send through auto-trait leakage"
+)]
+pub(crate) fn start_supervised<A, Source>(
+    source: Source,
+    limit: RestartLimit,
+    custody: &mut Custody,
+) -> impl Future<Output = Result<Started<A>, StartupRefusal>> + Send + '_
+where
+    A: RegisteredActor,
+    Source: MemberSource<Member: Behavior<Protocol = ProtocolOf<A>>>,
+    StableProxy<Source::Member, ImmediateStartup>: Behavior<
+            Protocol = ProtocolOf<A>,
+            Event: Send,
+            Sends: Send,
+            Error: Send,
+            Ph: Send,
+            Birth: BirthMode<Child: Send>,
+        >,
+    SupervisorOf<Source::Member, Source>: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    <SupervisorOf<Source::Member, Source> as Behavior>::Protocol:
+        Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
+{
+    async move {
+        let actor = actor_name::<A>();
+        let initial = source.clone();
         let built = roster::new(
-            move |_role: &usize| WorkerSubmission::immediate(initial.clone().into_behavior()),
+            move |_role: &usize| WorkerSubmission::immediate(initial.member()),
             OrderedRoles::single(MEMBER),
             roster::Config {
                 startup: StartupLimit::new(1)
                     .map_err(|_zero| StartupRefusal::NoWorkers { actor })?,
                 recovery: Recovery::permanent(
-                    Restart { state },
+                    Restart { source },
                     RecoveryPolicy {
                         strategy: Strategy::OneForOne,
                         limit,
@@ -384,7 +445,7 @@ where
         // before any delivery to `MailAddr::APPLICATION_ROOT` occurs.
         .publish_lifecycle(Recipient::global(MailAddr::APPLICATION_ROOT))
         .build();
-        let supervisor: SupervisorOf<A> = match built {
+        let supervisor: SupervisorOf<Source::Member, Source> = match built {
             Ok(inner) => StopOnShutdown::new(SettledSupervisor { inner }),
             Err(rejected) => match rejected.workers.reason {},
         };

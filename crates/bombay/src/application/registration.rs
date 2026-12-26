@@ -4,24 +4,24 @@ use core::any::TypeId;
 use core::future::{Future, ready};
 #[cfg(feature = "remote")]
 use core::num::NonZeroU64;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use behavior::{AllocationRejection, Here, Inside};
+use behavior::{AllocationRejection, Behavior, Here, Inside};
 use tokio::runtime::TryCurrentError;
 
-use super::actor::{LocalClient, RegisteredActor};
+use super::actor::{LocalClient, ProtocolOf, RegisteredActor};
 use super::identity::AppIdentity;
-use super::root::{InterpretedHost, LaunchOn, Outermost, RootBehavior, ShutdownLane};
-use super::{Custody, JoinAfter, Retired, RunningActor, actor_name};
+use super::root::{
+    InterpretedHost, LaunchError, LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot,
+    start_root_on,
+};
+use super::{Custody, Retired, actor_name};
 use crate::address::MailAddr;
 use crate::capabilities::interpreters::{Interpreted, InterpreterFactory, Runtime};
 #[cfg(feature = "durable")]
 use crate::durable::mnesis_port::StreamScope;
-use crate::launch::{
-    LaunchPhase, LaunchRefusal, ReportedTask, RootActor, SettleUnread, SpawnError, keep_unread,
-};
-use crate::observe::{self, Observation};
+use crate::launch::{LaunchPhase, SettleUnread, keep_unread};
+use crate::observe::Observation;
 #[cfg(feature = "remote")]
 use crate::ports::identity::{AdvertisedProtocol, ProtocolName};
 #[cfg(feature = "remote")]
@@ -29,7 +29,7 @@ use crate::ports::topic::TopicName;
 #[cfg(feature = "remote")]
 use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
 use crate::terminal::ShutdownReport;
-use crate::termination::{ActorFailureAssessment, ActorRetirementReport, Termination};
+use crate::termination::{ActorRetirementReport, Termination};
 use crate::topology::AppSpaces;
 
 /// A value [`App::actor`](crate::App::actor) registers on an application
@@ -592,16 +592,32 @@ where
     A::Behavior: LaunchOn<Host> + ShutdownLane<Outermost>,
     Host: Send + Sync + 'static,
 {
-    let actor = actor_name::<A>();
-    let root = start_root_on::<_, _, Outermost>(
-        actor,
+    register_behavior::<A, _, _>(
         registered.into_behavior(),
-        host,
         Box::new(A::settle_unread),
+        host,
         custody,
     )
     .await
-    .map_err(|refusal| refusal.of(actor))?;
+}
+
+/// Start `behavior` as the one root of actor `A` on `host`, settling its unread
+/// mailbox with `settle`, and keep its client and export root.
+pub(crate) async fn register_behavior<A, B, Host>(
+    behavior: B,
+    settle: SettleUnread<B>,
+    host: Arc<Host>,
+    custody: &mut Custody,
+) -> Result<Started<A>, StartupRefusal>
+where
+    A: RegisteredActor,
+    B: LaunchOn<Host> + ShutdownLane<Outermost> + Behavior<Protocol = ProtocolOf<A>>,
+    Host: Send + Sync + 'static,
+{
+    let actor = actor_name::<A>();
+    let root = start_root_on::<_, _, Outermost>(actor, behavior, host, settle, custody)
+        .await
+        .map_err(|refusal| refusal.of(actor))?;
     let client = LocalClient::<A>::new(
         root.endpoint.established_recipient(),
         custody.host().allocations.clone(),
@@ -660,139 +676,6 @@ where
             Box::new(keep_unread),
             custody,
         )
-    }
-}
-
-/// One started root: its low-level endpoint and its lifecycle custody.
-pub(crate) struct StartedRoot<B: RootBehavior> {
-    pub(crate) endpoint: crate::local::endpoint::ActorRef<B::Protocol>,
-    pub(crate) running: RunningActor,
-}
-
-/// Start one root behavior, whose outermost wrapper accepts shutdown, on the
-/// application's own namespaces; `settle` settles its unread mailbox.
-pub(crate) fn start_root<B>(
-    actor: &'static str,
-    behavior: B,
-    settle: SettleUnread<B>,
-    custody: &Custody,
-) -> impl Future<Output = Result<StartedRoot<B>, LaunchError>> + Send
-where
-    B: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
-{
-    let host = Arc::clone(&custody.host().spaces);
-    start_root_on::<_, _, Outermost>(actor, behavior, host, settle, custody)
-}
-
-/// Allocate, launch and publish one root behavior on `host`.
-pub(crate) async fn start_root_on<B, Host, Path>(
-    actor: &'static str,
-    behavior: B,
-    host: Arc<Host>,
-    settle: SettleUnread<B>,
-    custody: &Custody,
-) -> Result<StartedRoot<B>, LaunchError>
-where
-    B: LaunchOn<Host> + ShutdownLane<Path>,
-    Host: Send + Sync + 'static,
-{
-    start_root_with_host::<B, Host, Path>(actor, behavior, host, settle, custody.host()).await
-}
-
-/// Allocate, launch and publish one root behavior on `host` using a cloned `RootHost`.
-pub(crate) async fn start_root_with_host<B, Host, Path>(
-    actor: &'static str,
-    behavior: B,
-    host: Arc<Host>,
-    settle: SettleUnread<B>,
-    root_host: &super::root::RootHost,
-) -> Result<StartedRoot<B>, LaunchError>
-where
-    B: LaunchOn<Host> + ShutdownLane<Path>,
-    Host: Send + Sync + 'static,
-{
-    let address = root_host
-        .allocations
-        .allocate()
-        .map_err(LaunchError::Allocation)?;
-    let RootActor {
-        actor: endpoint,
-        shutdown_control,
-        task,
-    } = behavior
-        .launch(address, root_host, host)
-        .await
-        .map_err(launch_error)?;
-    let (publication, retirement) = observe::pair();
-    let reported = ReportedTask::report(task, publication, settle);
-    let root = endpoint.clone();
-    let running = RunningActor {
-        actor,
-        address,
-        termination: endpoint.termination_observation(),
-        request_shutdown: Arc::new(move || {
-            <B as ShutdownLane<Path>>::request_shutdown(&root, &shutdown_control)
-        }),
-        retirement,
-        join: Box::new(move |after| {
-            let mut reported = reported;
-            if let JoinAfter::Unwound = after {
-                reported.request_retirement();
-            }
-            Box::pin(reported.join())
-        }),
-    };
-    Ok(StartedRoot { endpoint, running })
-}
-
-fn launch_error<B: RootBehavior>(failure: SpawnError<B, ()>) -> LaunchError {
-    match failure.into_refusal() {
-        LaunchRefusal::Unallocated { behavior, reason } => {
-            // A user destructor must not unwind application startup.
-            let disposal = catch_unwind(AssertUnwindSafe(|| drop(behavior)));
-            drop(disposal);
-            LaunchError::Allocation(reason)
-        }
-        LaunchRefusal::Retired {
-            phase,
-            retirement_report,
-            termination_notification,
-        } => LaunchError::Actor {
-            phase,
-            retirement: retirement_report.with_failures(match termination_notification {
-                Ok(()) => ActorFailureAssessment::NoFailuresFound,
-                Err(_notification) => ActorFailureAssessment::FailuresFound,
-            }),
-        },
-    }
-}
-
-/// Why one behavior did not start on the application runtime.
-#[derive(Debug, thiserror::Error)]
-pub enum LaunchError {
-    /// The application's local address space is exhausted; nothing started.
-    #[error("no local address could be allocated for the actor")]
-    Allocation(#[source] AllocationRejection),
-    /// The actor did not reach its running state.
-    #[error("the actor failed to start: {phase:?}")]
-    Actor {
-        /// The startup phase that failed.
-        phase: LaunchPhase,
-        /// The runtime's joined assessment of the failed actor.
-        retirement: ActorRetirementReport,
-    },
-}
-
-impl LaunchError {
-    pub(crate) fn of(self, actor: &'static str) -> StartupRefusal {
-        match self {
-            Self::Allocation(rejection) => StartupRefusal::Allocation { actor, rejection },
-            Self::Actor { phase, retirement } => StartupRefusal::Actor {
-                actor,
-                phase,
-                retirement,
-            },
-        }
     }
 }
 

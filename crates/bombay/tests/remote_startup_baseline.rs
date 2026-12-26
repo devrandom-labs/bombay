@@ -8,8 +8,8 @@ mod network_support;
 use baseline::{QUIESCENCE_POLL, Residue, Schedule, batches, isolated_baseline, quiesce};
 use bombay::remote::{
     CallOutput, DeploymentId, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
-    NetworkLayout, NodeAid, OperationPermission, RemoteActor, RemoteCaller, TransportStartupError,
-    key,
+    NetworkLayout, NodeAid, OperationPermission, RemoteActor, RemoteCaller, RemoteProtocol,
+    TransportStartupError, key,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{ActorFailureAssessment, ActorRef, App, RetirementAssessment, StartupError};
@@ -113,14 +113,16 @@ impl<Id: MeshIdentity> From<RemoteCaller<Id>> for InvalidRouteClient {
     }
 }
 
-impl RemoteActor for InvalidRouteActor {
+impl RemoteProtocol for InvalidRouteActor {
     const PROTOCOL: &'static str = "bad//route";
     type RemoteClient<Id: MeshIdentity> = InvalidRouteClient;
 
     fn operation_permission(_method: &str) -> Option<OperationPermission> {
         None
     }
+}
 
+impl RemoteActor for InvalidRouteActor {
     fn dispatch(
         _actor: &ActorRef<Self>,
         call: InboundCall,

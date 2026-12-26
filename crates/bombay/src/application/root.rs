@@ -1,15 +1,18 @@
 //! Launch of one application-registered actor on the shared local runtime.
 
 use core::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 
 use behavior::{
-    BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode, ChildOccurrenceProduct,
-    ClassifySettlement, Here, Ingress, InjectEvent, Never, Protocol,
+    AllocationRejection, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
+    ChildOccurrenceProduct, ClassifySettlement, Here, Ingress, InjectEvent, Never, Protocol,
 };
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
 use communication::{Config, ControlSender};
 
+use super::registration::StartupRefusal;
+use super::{Custody, JoinAfter, RunningActor};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
@@ -18,10 +21,15 @@ use crate::capabilities::interpreters::{
     NativeCapabilities, NativeConstruction, NativeHost, Runtime,
 };
 use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs, NoParent};
-use crate::launch::{RootActor, SpawnError, spawn_registered_with};
+use crate::launch::{
+    LaunchPhase, LaunchRefusal, ReportedTask, RootActor, SettleUnread, SpawnError,
+    spawn_registered_with,
+};
 use crate::local::endpoint::{ActorRef as Endpoint, request_actor_shutdown};
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::settlement::{ActionSettlementOf, CommitActions};
+use crate::observe;
+use crate::termination::{ActorFailureAssessment, ActorRetirementReport};
 use crate::topology::{AppSpaces, Hosts};
 
 /// The shared runtime resources every registered actor launches on.
@@ -160,5 +168,138 @@ where
                 )
             },
         )
+    }
+}
+
+/// One started root: its low-level endpoint and its lifecycle custody.
+pub(crate) struct StartedRoot<B: RootBehavior> {
+    pub(crate) endpoint: Endpoint<B::Protocol>,
+    pub(crate) running: RunningActor,
+}
+
+/// Start one root behavior, whose outermost wrapper accepts shutdown, on the
+/// application's own namespaces; `settle` settles its unread mailbox.
+pub(crate) fn start_root<B>(
+    actor: &'static str,
+    behavior: B,
+    settle: SettleUnread<B>,
+    custody: &Custody,
+) -> impl Future<Output = Result<StartedRoot<B>, LaunchError>> + Send
+where
+    B: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+{
+    let host = Arc::clone(&custody.host().spaces);
+    start_root_on::<_, _, Outermost>(actor, behavior, host, settle, custody)
+}
+
+/// Allocate, launch and publish one root behavior on `host`.
+pub(crate) async fn start_root_on<B, Host, Path>(
+    actor: &'static str,
+    behavior: B,
+    host: Arc<Host>,
+    settle: SettleUnread<B>,
+    custody: &Custody,
+) -> Result<StartedRoot<B>, LaunchError>
+where
+    B: LaunchOn<Host> + ShutdownLane<Path>,
+    Host: Send + Sync + 'static,
+{
+    start_root_with_host::<B, Host, Path>(actor, behavior, host, settle, custody.host()).await
+}
+
+/// Allocate, launch and publish one root behavior on `host` using a cloned `RootHost`.
+pub(crate) async fn start_root_with_host<B, Host, Path>(
+    actor: &'static str,
+    behavior: B,
+    host: Arc<Host>,
+    settle: SettleUnread<B>,
+    root_host: &RootHost,
+) -> Result<StartedRoot<B>, LaunchError>
+where
+    B: LaunchOn<Host> + ShutdownLane<Path>,
+    Host: Send + Sync + 'static,
+{
+    let address = root_host
+        .allocations
+        .allocate()
+        .map_err(LaunchError::Allocation)?;
+    let RootActor {
+        actor: endpoint,
+        shutdown_control,
+        task,
+    } = behavior
+        .launch(address, root_host, host)
+        .await
+        .map_err(launch_error)?;
+    let (publication, retirement) = observe::pair();
+    let reported = ReportedTask::report(task, publication, settle);
+    let root = endpoint.clone();
+    let running = RunningActor {
+        actor,
+        address,
+        termination: endpoint.termination_observation(),
+        request_shutdown: Arc::new(move || {
+            <B as ShutdownLane<Path>>::request_shutdown(&root, &shutdown_control)
+        }),
+        retirement,
+        join: Box::new(move |after| {
+            let mut reported = reported;
+            if let JoinAfter::Unwound = after {
+                reported.request_retirement();
+            }
+            Box::pin(reported.join())
+        }),
+    };
+    Ok(StartedRoot { endpoint, running })
+}
+
+fn launch_error<B: RootBehavior>(failure: SpawnError<B, ()>) -> LaunchError {
+    match failure.into_refusal() {
+        LaunchRefusal::Unallocated { behavior, reason } => {
+            // A user destructor must not unwind application startup.
+            let disposal = catch_unwind(AssertUnwindSafe(|| drop(behavior)));
+            drop(disposal);
+            LaunchError::Allocation(reason)
+        }
+        LaunchRefusal::Retired {
+            phase,
+            retirement_report,
+            termination_notification,
+        } => LaunchError::Actor {
+            phase,
+            retirement: retirement_report.with_failures(match termination_notification {
+                Ok(()) => ActorFailureAssessment::NoFailuresFound,
+                Err(_notification) => ActorFailureAssessment::FailuresFound,
+            }),
+        },
+    }
+}
+
+/// Why one behavior did not start on the application runtime.
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    /// The application's local address space is exhausted; nothing started.
+    #[error("no local address could be allocated for the actor")]
+    Allocation(#[source] AllocationRejection),
+    /// The actor did not reach its running state.
+    #[error("the actor failed to start: {phase:?}")]
+    Actor {
+        /// The startup phase that failed.
+        phase: LaunchPhase,
+        /// The runtime's joined assessment of the failed actor.
+        retirement: ActorRetirementReport,
+    },
+}
+
+impl LaunchError {
+    pub(crate) fn of(self, actor: &'static str) -> StartupRefusal {
+        match self {
+            Self::Allocation(rejection) => StartupRefusal::Allocation { actor, rejection },
+            Self::Actor { phase, retirement } => StartupRefusal::Actor {
+                actor,
+                phase,
+                retirement,
+            },
+        }
     }
 }

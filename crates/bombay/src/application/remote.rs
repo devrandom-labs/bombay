@@ -1,11 +1,8 @@
 //! Exposed actors and typed references to actors on peer nodes, with `remote`.
 
-use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
 use core::num::NonZeroU64;
-use core::ops::Deref;
-use core::time::Duration;
 use std::sync::Arc;
 
 use behavior::Protocol;
@@ -19,7 +16,10 @@ use super::registration::{
     Registration, StartEntry, StartRegistration, StartRegistrations, Started, StartupError,
     StartupRefusal,
 };
-use super::{App, Custody, Pooled, RunningApp, Supervised};
+use super::remote_refs::{
+    RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef, actor_operation_policy,
+};
+use super::{App, Custody, PeriodicActor, Pooled, RunningApp, Supervised};
 #[cfg(feature = "durable")]
 use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
@@ -31,10 +31,9 @@ use crate::ports::identity::{
     OperationPermission, ScopedActorId,
 };
 use crate::remote_adapter::{
-    CallOutput, DuplicateResponderPolicy, ExpectedEpoch, Exposure, FanOutCaller, FanOutReadOptions,
-    ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError, MeshControl, MeshIdentity,
-    MeshStartupError, MilestoneMode, OperationMutability, OperationPolicy, PlacedSessionEnd,
-    ReadConsolidation, RemoteCaller, RemoteRefusal, Responder, actor_key,
+    CallOutput, Exposure, FanOutCaller, ForwardingConfig, ForwardingMode, InboundCall, Mesh,
+    MeshCloseError, MeshControl, MeshIdentity, MeshStartupError, OperationMutability,
+    PlacedSessionEnd, RemoteCaller, RemoteRefusal, Responder, actor_key,
 };
 use crate::terminal::ShutdownReport;
 
@@ -369,31 +368,8 @@ pub enum DispatchError {
 /// Every `&self` / `&mut self` method of the `#[bombay::actor(remote)]` impl
 /// is callable by every verified peer, whatever its Rust visibility; keep
 /// private helpers in a separate `impl` block. Two exposed actors of one
-/// application cannot share a [`PROTOCOL`](Self::PROTOCOL).
-pub trait RemoteActor: RegisteredActor {
-    /// The protocol name peers address this actor by on a node.
-    const PROTOCOL: &'static str;
-
-    /// The non-zero wire schema version advertised for this actor protocol (`DISC-03`).
-    const SCHEMA_VERSION: NonZeroU64 = NonZeroU64::MIN;
-
-    /// The typed client projected by [`RemoteRef`].
-    type RemoteClient<Id: MeshIdentity>: From<RemoteCaller<Id>> + Clone + Send + Sync + 'static;
-
-    /// The native operation permission required by `method`, or `None` when
-    /// `method` is not exposed by this actor.
-    fn operation_permission(method: &str) -> Option<OperationPermission>;
-
-    /// Whether `method` is strictly read-only or mutating (`QUERY-01`).
-    ///
-    /// Defaults fail-closed to [`OperationMutability::Mutating`] for every declared
-    /// operation so manual [`RemoteActor`] implementations never accidentally expose
-    /// mutating operations as read-only.
-    #[must_use]
-    fn operation_mutability(method: &str) -> Option<OperationMutability> {
-        Self::operation_permission(method).map(|_permission| OperationMutability::Mutating)
-    }
-
+/// application cannot share a [`PROTOCOL`](RemoteProtocol::PROTOCOL).
+pub trait RemoteActor: RemoteProtocol + RegisteredActor {
     /// Run one verified call on the local actor and encode its output.
     fn dispatch(
         actor: &ActorRef<Self>,
@@ -409,14 +385,7 @@ pub trait RemoteActor: RegisteredActor {
 /// A [`RemoteActor`] projecting a compile-time read-only fan-out client (`QUERY-01`).
 ///
 /// Implemented automatically by `#[bombay::actor(remote)]`.
-pub trait RemoteFanOutActor: RemoteActor {
-    /// Typed fan-out client containing only `ReadOnly` (`&self` + `Send`) methods.
-    type RemoteFanOutClient<Id: MeshIdentity>: From<FanOutCaller<Id>>
-        + Clone
-        + Send
-        + Sync
-        + 'static;
-}
+pub trait RemoteFanOutActor: RemoteActor + RemoteFanOutProtocol {}
 
 /// A registration whose actor peers can call; see [`RemoteActor::expose`].
 #[derive(Debug)]
@@ -437,6 +406,16 @@ impl<A> Pooled<A> {
 
 impl<A> Supervised<A> {
     /// Make this supervised actor callable by peers once registered.
+    pub fn expose(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed { registration: self }
+    }
+}
+
+impl<A> PeriodicActor<A> {
+    /// Make this periodic actor callable by peers once registered.
     pub fn expose(self) -> Exposed<Self>
     where
         A: RemoteActor,
@@ -557,11 +536,11 @@ where
     }
 
     fn exposed_protocol() -> Option<&'static str> {
-        Some(<Actor as RemoteActor>::PROTOCOL)
+        Some(<Actor as RemoteProtocol>::PROTOCOL)
     }
 
     fn exposed_schema_version() -> NonZeroU64 {
-        <Actor as RemoteActor>::SCHEMA_VERSION
+        <Actor as RemoteProtocol>::SCHEMA_VERSION
     }
 
     fn start(
@@ -580,7 +559,7 @@ where
             target: KeyedPoolRef::from_started(started, started.allocations().clone()),
             actor: core::marker::PhantomData,
         };
-        mesh.expose(<Actor as RemoteActor>::PROTOCOL, responder)
+        mesh.expose(<Actor as RemoteProtocol>::PROTOCOL, responder)
             .await
             .map(Some)
     }
@@ -638,11 +617,11 @@ where
     }
 
     fn exposed_protocol() -> Option<&'static str> {
-        Some(<R::Actor as RemoteActor>::PROTOCOL)
+        Some(<R::Actor as RemoteProtocol>::PROTOCOL)
     }
 
     fn exposed_schema_version() -> NonZeroU64 {
-        <R::Actor as RemoteActor>::SCHEMA_VERSION
+        <R::Actor as RemoteProtocol>::SCHEMA_VERSION
     }
 
     fn start(
@@ -659,234 +638,10 @@ where
         let responder = Dispatcher {
             actor: ActorRef::<R::Actor>::new(started.client.clone()),
         };
-        mesh.expose(<R::Actor as RemoteActor>::PROTOCOL, responder)
+        mesh.expose(<R::Actor as RemoteProtocol>::PROTOCOL, responder)
             .await
             .map(Some)
     }
-}
-
-/// Live typed authority over one actor protocol on one peer node.
-///
-/// Dereferences to the actor's generated remote client, whose methods mirror
-/// the actor's own and return `Result<Output, RemoteCallError<_>>`. Clones
-/// share the node's mesh and the target's discovered runtime.
-pub struct RemoteRef<A: RemoteActor, Id: MeshIdentity> {
-    caller: RemoteCaller<Id>,
-    client: A::RemoteClient<Id>,
-}
-
-impl<A: RemoteActor, Id: MeshIdentity> RemoteRef<A, Id> {
-    fn new(caller: RemoteCaller<Id>) -> Self {
-        Self {
-            client: caller.clone().into(),
-            caller,
-        }
-    }
-
-    pub(crate) fn from_caller(caller: RemoteCaller<Id>) -> Self {
-        Self::new(caller)
-    }
-
-    /// This reference with every call waiting at most `timeout` for its reply.
-    ///
-    /// An expired wait leaves the call uncertain, never refused.
-    #[must_use]
-    pub fn with_timeout(self, timeout: Duration) -> Self {
-        Self::new(self.caller.with_timeout(timeout))
-    }
-
-    /// Require `schema_version` when validating the peer's discovery advertisement (`DISC-03`).
-    #[must_use]
-    pub fn with_schema_version(self, schema_version: NonZeroU64) -> Self {
-        Self::new(self.caller.with_schema_version(schema_version))
-    }
-
-    /// Route every call on this reference through the authenticated forwarding
-    /// gateway `gateway` (`C -> G -> T`).
-    #[must_use]
-    pub fn via(self, gateway: NodeAid) -> Self {
-        Self::new(self.caller.via(gateway))
-    }
-
-    /// Require the responder's authoritative ownership epoch to satisfy `epoch` (`QUERY-06`).
-    #[must_use]
-    pub fn with_expected_epoch(self, epoch: ExpectedEpoch) -> Self {
-        Self::new(self.caller.with_expected_epoch(epoch))
-    }
-
-    /// Configure duplicate responder handling for single-target commands (`QUERY-02`).
-    #[must_use]
-    pub fn with_duplicate_responder_policy(self, policy: DuplicateResponderPolicy) -> Self {
-        Self::new(self.caller.with_duplicate_responder_policy(policy))
-    }
-
-    /// Configure `Accepted -> Committed` milestone streaming for single-target commands (`QUERY-03`).
-    #[must_use]
-    pub fn with_milestones(self, mode: MilestoneMode) -> Self {
-        Self::new(self.caller.with_milestones(mode))
-    }
-
-    /// Configure Bombay-owned post-verification consolidation for `&self` reads (`QUERY-03`).
-    #[must_use]
-    pub fn with_read_consolidation(self, consolidation: ReadConsolidation) -> Self {
-        Self::new(self.caller.with_read_consolidation(consolidation))
-    }
-
-    /// Borrow the underlying [`RemoteCaller`] for explicit milestone commands
-    /// (`call_command_with_milestones`) or full read collection (`query_read`).
-    #[must_use]
-    pub const fn remote_caller(&self) -> &RemoteCaller<Id> {
-        &self.caller
-    }
-}
-
-impl<A: RemoteActor, Id: MeshIdentity> Deref for RemoteRef<A, Id> {
-    type Target = A::RemoteClient<Id>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.client
-    }
-}
-
-impl<A: RemoteActor, Id: MeshIdentity> Clone for RemoteRef<A, Id> {
-    fn clone(&self) -> Self {
-        Self {
-            caller: self.caller.clone(),
-            client: self.client.clone(),
-        }
-    }
-}
-
-impl<A: RemoteActor, Id: MeshIdentity> fmt::Debug for RemoteRef<A, Id> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteRef")
-            .field("actor", &core::any::type_name::<A>())
-            .field("caller", &self.caller)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Live typed fan-out read handle across a validated bounded set of peer nodes (`QUERY-01..04`).
-///
-/// Dereferences to `A::RemoteFanOutClient<Id>`, which projects only `ReadOnly`
-/// (`&self` with `OperationPermission::Send`) methods. Mutating (`&mut self`) and
-/// lifecycle (`stop` / `administer`) methods do not exist on the fan-out client:
-///
-/// ```compile_fail,E0599
-/// use bombay::prelude::*;
-/// use bombay::remote::{NodeAid, RemoteFanOutRef};
-///
-/// #[derive(Default)]
-/// struct Counter { value: u64 }
-///
-/// #[bombay::actor(remote)]
-/// impl Counter {
-///     fn increment(&mut self, by: u64) -> u64 {
-///         self.value += by;
-///         self.value
-///     }
-///     const fn value(&self) -> u64 { self.value }
-/// }
-///
-/// async fn cannot_fan_out_mutating<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Counter, Id>) {
-///     let _ = fan_out.increment(1).await;
-/// }
-/// ```
-///
-/// ```compile_fail,E0599
-/// use bombay::prelude::*;
-/// use bombay::remote::RemoteFanOutRef;
-///
-/// #[derive(Default)]
-/// struct Guarded { value: u64 }
-///
-/// #[bombay::actor(remote)]
-/// impl Guarded {
-///     #[bombay(permission = "stop")]
-///     const fn halt(&self) -> u64 { self.value }
-///     const fn value(&self) -> u64 { self.value }
-/// }
-///
-/// async fn cannot_fan_out_stop<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Guarded, Id>) {
-///     let _ = fan_out.halt().await;
-/// }
-/// ```
-///
-/// ```compile_fail,E0599
-/// use bombay::prelude::*;
-/// use bombay::remote::RemoteFanOutRef;
-///
-/// #[derive(Default)]
-/// struct Admin { value: u64 }
-///
-/// #[bombay::actor(remote)]
-/// impl Admin {
-///     #[bombay(permission = "administer")]
-///     const fn inspect_admin(&self) -> u64 { self.value }
-///     const fn value(&self) -> u64 { self.value }
-/// }
-///
-/// async fn cannot_fan_out_administer<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Admin, Id>) {
-///     let _ = fan_out.inspect_admin().await;
-/// }
-/// ```
-pub struct RemoteFanOutRef<A: RemoteFanOutActor, Id: MeshIdentity> {
-    caller: FanOutCaller<Id>,
-    client: A::RemoteFanOutClient<Id>,
-}
-
-impl<A: RemoteFanOutActor, Id: MeshIdentity> RemoteFanOutRef<A, Id> {
-    fn new(caller: FanOutCaller<Id>) -> Self {
-        Self {
-            client: caller.clone().into(),
-            caller,
-        }
-    }
-
-    pub(crate) fn from_caller(caller: FanOutCaller<Id>) -> Self {
-        Self::new(caller)
-    }
-
-    /// Apply explicit fan-out target, consolidation, responder bound, epoch, and timeout options.
-    #[must_use]
-    pub fn with_options(self, options: FanOutReadOptions) -> Self {
-        Self::new(self.caller.with_options(options))
-    }
-}
-
-impl<A: RemoteFanOutActor, Id: MeshIdentity> Deref for RemoteFanOutRef<A, Id> {
-    type Target = A::RemoteFanOutClient<Id>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.client
-    }
-}
-
-impl<A: RemoteFanOutActor, Id: MeshIdentity> Clone for RemoteFanOutRef<A, Id> {
-    fn clone(&self) -> Self {
-        Self {
-            caller: self.caller.clone(),
-            client: self.client.clone(),
-        }
-    }
-}
-
-impl<A: RemoteFanOutActor, Id: MeshIdentity> fmt::Debug for RemoteFanOutRef<A, Id> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteFanOutRef")
-            .field("actor", &core::any::type_name::<A>())
-            .field("caller", &self.caller)
-            .finish_non_exhaustive()
-    }
-}
-
-pub(crate) fn actor_operation_policy<A: RemoteActor>(method: &str) -> Option<OperationPolicy> {
-    Some(OperationPolicy {
-        permission: A::operation_permission(method)?,
-        mutability: A::operation_mutability(method)?,
-    })
 }
 
 pub(crate) fn resolve_topic_actor<A: RegisteredActor, Id: MeshIdentity>(
@@ -933,11 +688,11 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// Nothing is sent until a method is called. Calling this on an `App`
     /// without an identity does not compile.
     #[must_use]
-    pub fn remote<A: RemoteActor>(&self, peer: NodeAid) -> RemoteRef<A, <Identity as Meshed>::Id>
+    pub fn remote<A: RemoteProtocol>(&self, peer: NodeAid) -> RemoteRef<A, <Identity as Meshed>::Id>
     where
         Identity: Meshed,
     {
-        RemoteRef::new(
+        RemoteRef::from_caller(
             RemoteCaller::new(Arc::clone(Identity::mesh(&self.mesh)), peer, A::PROTOCOL)
                 .with_schema_version(A::SCHEMA_VERSION),
         )
@@ -948,7 +703,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// # Errors
     /// Returns [`RemoteRefusal::Query`] if `peers` is empty, contains duplicates, or exceeds
     /// the local mesh's configured `QueryLimits::max_fan_out_responders`.
-    pub fn remote_fan_out<A: RemoteFanOutActor>(
+    pub fn remote_fan_out<A: RemoteFanOutProtocol>(
         &self,
         peers: Vec<NodeAid>,
     ) -> Result<RemoteFanOutRef<A, <Identity as Meshed>::Id>, RemoteRefusal>
@@ -962,7 +717,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
             A::SCHEMA_VERSION,
             actor_operation_policy::<A>,
         )?;
-        Ok(RemoteFanOutRef::new(caller))
+        Ok(RemoteFanOutRef::from_caller(caller))
     }
 }
 

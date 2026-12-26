@@ -13,12 +13,15 @@ mod http;
 mod identity;
 mod keyed_pool;
 mod lifecycle;
+mod periodic;
 mod pool;
 mod registration;
 #[cfg(feature = "remote")]
 mod remote;
 #[cfg(all(feature = "remote", feature = "durable"))]
 mod remote_fault;
+#[cfg(feature = "remote")]
+mod remote_refs;
 #[cfg(feature = "remote")]
 mod remote_topic;
 mod root;
@@ -53,20 +56,21 @@ pub use keyed_pool::{
     HasKeyedPool, KeyRetentionPolicy, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled,
 };
 pub use lifecycle::{AppLifecycle, PreparedApp, ShutdownSignal};
+pub use periodic::PeriodicActor;
 pub use pool::Pooled;
-pub use registration::{
-    ActorRegistration, HasActor, LaunchError, Registration, Registrations, StartupError,
-};
+pub use registration::{ActorRegistration, HasActor, Registration, Registrations, StartupError};
 #[cfg(feature = "remote")]
 pub use remote::{
     ConfiguredIdentity, DispatchError, Exposed, ExposedKeyed, ExposedRegistration,
-    KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor, RemoteFanOutRef,
-    RemoteRef,
+    KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor,
 };
+#[cfg(feature = "remote")]
+pub use remote_refs::{RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef};
 #[cfg(feature = "remote")]
 pub use remote_topic::{
     HasTopicPublisher, TopicPublisherApp, TopicPublisherKey, TopicPublisherRegistration,
 };
+pub use root::LaunchError;
 pub use startup_context::{DeferredRegistration, StartupContext};
 pub use supervision::Supervised;
 #[cfg(feature = "remote")]

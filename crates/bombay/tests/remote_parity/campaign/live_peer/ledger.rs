@@ -23,7 +23,8 @@ use crate::ports::identity::{NodeAid, OperationPermission};
 use crate::ports::outbox::{OutboxRelay, OutboxTime, OwnedStreamScope};
 use crate::prelude::Hosted;
 use crate::remote::{
-    CallOutput, DispatchError, InboundCall, OperationMutability, RemoteActor, RemoteRef,
+    CallOutput, DispatchError, InboundCall, OperationMutability, RemoteActor, RemoteProtocol,
+    RemoteRef,
 };
 use crate::remote_adapter::mesh::node_key;
 use crate::remote_adapter::{
@@ -89,19 +90,21 @@ impl RegisteredActor for HostedLedgerReader {
     }
 }
 
-impl RemoteActor for HostedLedgerReader {
-    const PROTOCOL: &'static str = <LedgerReader as RemoteActor>::PROTOCOL;
-    const SCHEMA_VERSION: NonZeroU64 = <LedgerReader as RemoteActor>::SCHEMA_VERSION;
-    type RemoteClient<Id: MeshIdentity> = <LedgerReader as RemoteActor>::RemoteClient<Id>;
+impl RemoteProtocol for HostedLedgerReader {
+    const PROTOCOL: &'static str = <LedgerReader as RemoteProtocol>::PROTOCOL;
+    const SCHEMA_VERSION: NonZeroU64 = <LedgerReader as RemoteProtocol>::SCHEMA_VERSION;
+    type RemoteClient<Id: MeshIdentity> = <LedgerReader as RemoteProtocol>::RemoteClient<Id>;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
-        <LedgerReader as RemoteActor>::operation_permission(method)
+        <LedgerReader as RemoteProtocol>::operation_permission(method)
     }
 
     fn operation_mutability(method: &str) -> Option<OperationMutability> {
-        <LedgerReader as RemoteActor>::operation_mutability(method)
+        <LedgerReader as RemoteProtocol>::operation_mutability(method)
     }
+}
 
+impl RemoteActor for HostedLedgerReader {
     async fn dispatch(
         _actor: &ActorRef<Self>,
         call: InboundCall,
@@ -187,8 +190,12 @@ pub(in super::super) fn ledger_host_routes() -> Vec<String> {
     let host = parse_aid(HOST_AID);
     vec![
         String::from(
-            actor_key(&deployment, &host, <LedgerReader as RemoteActor>::PROTOCOL)
-                .expect("valid ledger reader route"),
+            actor_key(
+                &deployment,
+                &host,
+                <LedgerReader as RemoteProtocol>::PROTOCOL,
+            )
+            .expect("valid ledger reader route"),
         ),
         String::from(
             outbox_key(&deployment, &host, RECIPIENT_FAMILY).expect("valid ledger outbox route"),

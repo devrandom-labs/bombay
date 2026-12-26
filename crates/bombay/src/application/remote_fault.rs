@@ -11,7 +11,8 @@ use communication::ControlSender;
 use tokio::sync::{mpsc, watch};
 
 use super::Custody;
-use super::registration::{StartupRefusal, start_root};
+use super::registration::StartupRefusal;
+use super::root::start_root;
 use crate::address::MailAddr;
 use crate::capabilities::interpreters::{CustodyRunnable, CustodyTask};
 use crate::launch::keep_unread;

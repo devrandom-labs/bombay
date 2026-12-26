@@ -82,7 +82,8 @@ fn actor_facade_compile_contract() {
     cases.compile_fail("tests/compile/fail/actor_method_async.rs");
     cases.compile_fail("tests/compile/fail/actor_method_generic.rs");
     cases.compile_fail("tests/compile/fail/actor_method_pattern_argument.rs");
-    cases.compile_fail("tests/compile/fail/actor_method_generic_impl.rs");
+    cases.pass("tests/compile/pass/actor_method_generic_impl.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_lifetime_impl.rs");
     cases.compile_fail("tests/compile/fail/actor_method_clone.rs");
     cases.compile_fail("tests/compile/fail/actor_method_borrowed_argument.rs");
     cases.compile_fail("tests/compile/fail/actor_method_unsafe.rs");

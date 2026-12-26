@@ -191,6 +191,33 @@ impl Ledger {
     }
 }
 
+trait Rates: Clone + Send + Sync + 'static {
+    fn rate(&self) -> u64;
+}
+
+#[derive(Clone)]
+struct Flat(u64);
+
+impl Rates for Flat {
+    fn rate(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Its parameter carries a name the generated items once used.
+#[derive(Clone)]
+struct Exchange<Client> {
+    rates: Client,
+}
+
+#[actor_runtime::actor]
+impl<Client: Rates> Exchange<Client> {
+    async fn convert(&self, amount: u64) -> u64 {
+        tokio::task::yield_now().await;
+        amount * self.rates.rate()
+    }
+}
+
 #[test]
 fn renamed_macros_keep_their_owner_paths_and_typed_products() {
     let observed = Arc::new(Observed::default());
@@ -338,6 +365,23 @@ async fn renamed_method_actor_answers_through_its_generated_client() {
         .await
         .expect("the ledger answers its total");
     assert_eq!(total, 13);
+
+    within(app.shutdown())
+        .await
+        .expect("the renamed application retires clean");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn renamed_generic_actor_answers_an_async_method_through_its_generated_client() {
+    let app = within(App::new().actor(Exchange { rates: Flat(3) }).start())
+        .await
+        .expect("the renamed application starts");
+    let exchange = app.actor::<Exchange<Flat>, _>();
+
+    let converted = within(exchange.convert(5))
+        .await
+        .expect("the exchange answers after its await");
+    assert_eq!(converted, 15);
 
     within(app.shutdown())
         .await

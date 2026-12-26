@@ -41,10 +41,9 @@ use super::actor::{
 use super::answer::{Answer, SyncPublish};
 use super::pool::{PoolJob, PoolWorker, RestartPoolWorker};
 use super::registration::{
-    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartedRoot, StartupRefusal,
-    start_root,
+    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal,
 };
-use super::root::{LaunchOn, Outermost, ShutdownLane};
+use super::root::{LaunchOn, Outermost, ShutdownLane, StartedRoot, start_root};
 use super::supervision::Supervised;
 use super::{AppIdentity, Custody, LaunchError, RunningApp, ShutdownRequest, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -64,11 +63,16 @@ pub enum KeyedPoolRegistration {}
 /// [`Self::bindings`] distinct keys, defaulting to [`KeyRetentionPolicy::RejectWhenFull`]
 /// and optionally reclaiming quiescent idle keys under [`KeyRetentionPolicy::EvictIdleLru`].
 ///
-/// By default, a worker whose method panics retires and future calls for keys
-/// routed to that shard fail with
+/// Workers are supervised by default: a worker whose method panics is
+/// replaced from a clone of the registered state behind the same
+/// [`KeyedPoolRef`], allowing [`Self::DEFAULT_RESTART_LIMIT`] restarts. When a
+/// worker exceeds its limit the pool stops
+/// (`PoolFailureReaction::StopPool`) and
+/// [`RunningApp::stopped`](crate::RunningApp::stopped) wakes. Tune the budget
+/// with [`Self::restart_limit`], or call [`Self::unsupervised`] so a failed
+/// worker retires and future calls for keys routed to that shard fail with
 /// [`LocalCallError::KeyedRefused`](crate::LocalCallError::KeyedRefused)
-/// (`RoleUnavailable`). Call [`Self::supervise`] or [`Self::restart_limit`] to
-/// replace failed workers automatically from a clone of the registered state.
+/// (`RoleUnavailable`).
 ///
 /// The pool runs as two actors: its keyed router, and the actor that settles
 /// each call's outcome. A shutdown report lists both.
@@ -86,8 +90,8 @@ impl<Actor, Key> KeyedPooled<Actor, Key> {
     /// Default maximum retained key-to-worker bindings (1024).
     pub const DEFAULT_BINDING_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
 
-    /// Default worker restart budget when [`Self::supervise`] is enabled:
-    /// identical to [`Supervised::DEFAULT_RESTART_LIMIT`].
+    /// Default worker restart budget: identical to
+    /// [`Supervised::DEFAULT_RESTART_LIMIT`].
     pub const DEFAULT_RESTART_LIMIT: RestartLimit = Supervised::<Actor>::DEFAULT_RESTART_LIMIT;
 
     pub(crate) const fn new(state: Actor, workers: usize) -> Self {
@@ -97,7 +101,7 @@ impl<Actor, Key> KeyedPooled<Actor, Key> {
             backlog: None,
             bindings: Self::DEFAULT_BINDING_CAPACITY,
             retention: KeyRetentionPolicy::RejectWhenFull,
-            recovery: None,
+            recovery: Some(Self::DEFAULT_RESTART_LIMIT),
             keys: PhantomData,
         }
     }
@@ -128,10 +132,20 @@ impl<Actor, Key> KeyedPooled<Actor, Key> {
     }
 
     /// Restart failed workers from a clone of the registered state using
-    /// [`Self::DEFAULT_RESTART_LIMIT`] (`PoolFailureReaction::StopPool`).
+    /// [`Self::DEFAULT_RESTART_LIMIT`], the default
+    /// (`PoolFailureReaction::StopPool`).
     #[must_use]
     pub const fn supervise(mut self) -> Self {
         self.recovery = Some(Self::DEFAULT_RESTART_LIMIT);
+        self
+    }
+
+    /// Never restart failed workers: a failed worker retires and future
+    /// calls for keys routed to its shard fail with
+    /// [`LocalCallError::KeyedRefused`](crate::LocalCallError::KeyedRefused).
+    #[must_use]
+    pub const fn unsupervised(mut self) -> Self {
+        self.recovery = None;
         self
     }
 

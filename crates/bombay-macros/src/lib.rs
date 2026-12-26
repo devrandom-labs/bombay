@@ -1,5 +1,7 @@
 //! The `#[bombay::actor]` projection from an ordinary `impl` to a Bombay actor.
 
+mod client;
+mod generics;
 mod method;
 mod remote;
 
@@ -13,7 +15,9 @@ use syn::{
     parse_macro_input, parse_quote,
 };
 
-use method::{call_method, call_type, client, extract_method_meta, reject_bombay_attrs};
+use client::client;
+use generics::ActorGenerics;
+use method::{call_method, call_type, extract_method_meta, reject_bombay_attrs};
 use remote::{RemoteWireMode, remote_actor};
 
 fn crate_path(found: FoundCrate) -> TokenStream2 {
@@ -203,6 +207,22 @@ fn typed_argument(argument: &FnArg, message: &str) -> Result<Type> {
 }
 
 /// Turn an ordinary `impl` into a Bombay actor.
+///
+/// Every `&self` and `&mut self` method becomes one call. One actor runs one
+/// turn at a time, in mailbox order: an `async fn(&self, ...)` method runs
+/// after its turn's fold, on a clone of the actor (`Self: Clone + Sync`), and
+/// the actor reads its next call only once that future ends. An actor that
+/// awaits a call to itself, or to an actor awaiting it, therefore never
+/// answers; run concurrent I/O on `.workers(n)`. Under `remote`, an
+/// `async fn` is `Mutating` unless marked `#[bombay(read_only)]`, and a
+/// synchronous `&self` method is `ReadOnly` unless marked
+/// `#[bombay(mutating)]`.
+///
+/// The `impl` may declare type and const parameters, never lifetimes. A
+/// `remote` actor keeps its wire arguments, route keys and outputs concrete
+/// and implements its protocol for every type argument, so a caller-only node
+/// names `struct Directory<S = ()>` as `Directory`: put the bounds its methods
+/// need on the `impl`, not on the struct.
 #[proc_macro_attribute]
 pub fn actor(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let arguments = parse_macro_input!(arguments as ActorArgs);
@@ -357,12 +377,7 @@ fn expand_method_calls(
     remote: Option<&RemoteArg>,
     bombay: &TokenStream2,
 ) -> Result<TokenStream2> {
-    if !implementation.generics.params.is_empty() {
-        return Err(Error::new_spanned(
-            &implementation.generics,
-            "a method-call actor cannot be generic; write `receive` for a generic actor",
-        ));
-    }
+    let mut generics = ActorGenerics::new(&implementation.generics)?;
     let is_remote = remote.is_some();
     let metas = extract_method_meta(&mut implementation.items, is_remote)?;
     let actor = &implementation.self_ty;
@@ -383,11 +398,13 @@ fn expand_method_calls(
             "#[actor] requires a `&self` or `&mut self` method, a `receive` fold, or an explicit uninhabited `message`",
         ));
     }
+    generics.bind(actor, &calls);
+    let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
     let reply = Ident::new("__bombay_reply_token", Span::mixed_site());
-    let call_type = call_type(&calls, actor, bombay, &reply);
-    let client = client(&calls, actor, bombay, &reply);
+    let call_type = call_type(&calls, actor, bombay, &reply, &generics);
+    let client = client(&calls, actor, bombay, &reply, &generics);
     let remote = remote
-        .map(|remote| remote_actor(&calls, actor, remote, bombay))
+        .map(|remote| remote_actor(&calls, actor, remote, bombay, &generics))
         .transpose()?;
 
     Ok(quote! {
@@ -403,9 +420,9 @@ fn expand_method_calls(
             #client
             #remote
 
-            impl #bombay::RegisteredActor for #actor {
+            impl #impl_generics #bombay::RegisteredActor for #actor #where_clause {
                 type Behavior = #bombay::prelude::StopOnShutdown<#bombay::MethodActor<#actor>>;
-                type Client = Client;
+                type Client = __BombayClient #ty_generics;
 
                 fn into_behavior(self) -> Self::Behavior {
                     #bombay::prelude::StopOnShutdown::new(#bombay::MethodActor::new(self))
@@ -427,7 +444,254 @@ fn expand_method_calls(
 
 #[cfg(test)]
 mod tests {
+    use quote::ToTokens;
+
+    use super::method::without_self;
     use super::*;
+
+    fn json_remote() -> RemoteArg {
+        RemoteArg {
+            key: Ident::new("remote", Span::call_site()),
+            protocol: None,
+            wire: RemoteWireMode::Json,
+        }
+    }
+
+    fn rejection(mut implementation: ItemImpl, remote: Option<&RemoteArg>) -> String {
+        let bombay = crate_path(FoundCrate::Name("bombay_rs".to_owned()));
+        expand_method_calls(&mut implementation, remote, &bombay)
+            .expect_err("the method actor must be rejected")
+            .to_string()
+    }
+
+    fn expansion(mut implementation: ItemImpl, remote: Option<&RemoteArg>) -> String {
+        let bombay = crate_path(FoundCrate::Name("bombay_rs".to_owned()));
+        expand_method_calls(&mut implementation, remote, &bombay)
+            .expect("the method actor expands")
+            .to_string()
+    }
+
+    #[test]
+    fn lifetime_parameters_are_rejected_and_type_and_const_parameters_expand() {
+        assert_eq!(
+            rejection(
+                parse_quote! { impl<'a> Named<'a> { fn len(&self) -> usize { 0 } } },
+                None
+            ),
+            "a method-call actor must be 'static; remove lifetime parameters"
+        );
+        let expanded = expansion(
+            parse_quote! {
+                impl<S: Store, const N: usize> Directory<S, N> {
+                    fn get(&self, key: S::Key) -> u64 { 0 }
+                }
+            },
+            None,
+        );
+        assert!(expanded.contains("pub enum __BombayCall < S : Store , const N : usize >"));
+        assert!(expanded.contains("__BombayPhantom (:: core :: convert :: Infallible , :: core :: marker :: PhantomData < fn () -> (:: core :: marker :: PhantomData < S > ,) > ,)"));
+        assert!(expanded.contains("S : 'static"));
+        assert!(expanded.contains("S :: Key : :: core :: marker :: Send + 'static"));
+        assert!(expanded.contains("Directory < S , N > : :: core :: marker :: Send + 'static"));
+    }
+
+    #[test]
+    fn async_methods_require_shared_receivers_and_direct_outputs() {
+        assert_eq!(
+            rejection(
+                parse_quote! { impl Store { async fn put(&mut self) -> u64 { 0 } } },
+                None
+            ),
+            "async actor methods require &self (with Self: Clone + Sync) so the synchronous actor fold never borrows &mut self across .await; take a trailing ReplyHandle<T> and return reply.respond_async(...) to mutate &mut self first"
+        );
+        assert_eq!(
+            rejection(
+                parse_quote! { impl Store { async fn get(&self, reply: ReplyHandle<u64>) {} } },
+                None,
+            ),
+            "async actor methods return their output directly; remove ReplyHandle<T> or remove async"
+        );
+        let expanded = expansion(
+            parse_quote! { impl<S: Store> Lookup<S> { async fn get(&self) -> u64 { 0 } } },
+            None,
+        );
+        assert!(expanded.contains("respond_async"));
+        assert!(
+            expanded
+                .contains("Lookup < S > : :: core :: clone :: Clone + :: core :: marker :: Sync")
+        );
+        let try_tell = expanded
+            .split("impl < S : Store > __BombayTryTellClient < S >")
+            .nth(1)
+            .expect("__BombayTryTellClient methods emitted");
+        assert!(
+            !try_tell
+                .split("TryTellCalls")
+                .next()
+                .unwrap_or_default()
+                .contains("fn get")
+        );
+    }
+
+    #[test]
+    fn remote_wire_types_must_be_concrete_while_state_stays_generic() {
+        let remote = json_remote();
+        for implementation in [
+            parse_quote! { impl<S: Store> Directory<S> { pub fn put(&mut self, value: S) {} } },
+            parse_quote! { impl<S: Store> Directory<S> { pub fn get(&self) -> Vec<S> { Vec::new() } } },
+            parse_quote! { impl<const N: usize> Directory<N> { pub fn get(&self) -> [u8; N] { [0; N] } } },
+        ] {
+            assert_eq!(
+                rejection(implementation, Some(&remote)),
+                "remote actor wire arguments and outputs must be concrete types so peers agree on one wire schema for this protocol; keep generic parameters for actor state and dependencies"
+            );
+        }
+        let expanded = expansion(
+            parse_quote! {
+                impl<S: Store> Directory<S> where S: Clone {
+                    pub fn get(&self, key: String) -> Option<u64> { None }
+                }
+            },
+            Some(&remote),
+        );
+        assert!(
+            expanded
+                .contains("impl < S > :: bombay :: remote :: RemoteProtocol for Directory < S > {")
+        );
+        assert!(expanded.contains(
+            "impl < S > :: bombay :: remote :: RemoteFanOutProtocol for Directory < S > {"
+        ));
+        assert!(expanded.contains("impl < S : Store > :: bombay :: remote :: RemoteActor for Directory < S > where S : Clone"));
+        assert!(expanded.contains("< __BombayClient < S > > :: get"));
+    }
+
+    #[test]
+    fn relaxed_sized_bounds_reach_the_unbounded_protocol_impls() {
+        let remote = json_remote();
+        for implementation in [
+            parse_quote! {
+                impl<S: ?Sized + Store> Shared<S> { pub fn len(&self) -> u64 { 0 } }
+            },
+            parse_quote! {
+                impl<S> Shared<S> where S: Store + ?Sized { pub fn len(&self) -> u64 { 0 } }
+            },
+        ] {
+            let expanded = expansion(implementation, Some(&remote));
+            assert!(expanded.contains(
+                "impl < S : ? Sized > :: bombay :: remote :: RemoteProtocol for Shared < S > {"
+            ));
+            assert!(expanded.contains(
+                "impl < S : ? Sized > :: bombay :: remote :: RemoteFanOutProtocol for Shared < S > {"
+            ));
+        }
+    }
+
+    #[test]
+    fn only_a_leading_path_segment_or_const_expression_names_a_parameter() {
+        let generics = ActorGenerics::new(&parse_quote!(<State, const N: usize>))
+            .expect("type and const parameters are accepted");
+        let mentioning: [Type; 14] = [
+            parse_quote!(State),
+            parse_quote!(State::Key),
+            parse_quote!(<State as Store>::Key),
+            parse_quote!(<u8 as Into<State>>::Output),
+            parse_quote!(api::Page<State>),
+            parse_quote!(Page<N>),
+            parse_quote!(Page<{ N + 1 }>),
+            parse_quote!([u8; N]),
+            parse_quote!(&'static [State]),
+            parse_quote!(*const State),
+            parse_quote!((u8, State)),
+            parse_quote!(fn(u8) -> State),
+            parse_quote!(Box<dyn Fn(State) -> u8>),
+            parse_quote!(Box<dyn Iterator<Item = State>>),
+        ];
+        for ty in &mentioning {
+            assert!(generics.mentions(ty), "{}", quote!(#ty));
+        }
+        let concrete: [Type; 6] = [
+            parse_quote!(api::State),
+            parse_quote!(::State),
+            parse_quote!(<u8 as api::State>::N),
+            parse_quote!(Box<dyn Iterator<State = u8>>),
+            parse_quote!(Vec<api::State>),
+            parse_quote!([api::State; 4]),
+        ];
+        for ty in &concrete {
+            assert!(!generics.mentions(ty), "{}", quote!(#ty));
+        }
+    }
+
+    #[test]
+    fn self_names_the_actor_behind_references_slices_and_pointers() {
+        let actor: Type = parse_quote!(Node<S>);
+        for (written, named) in [
+            (parse_quote!(&'static Self), parse_quote!(&'static Node<S>)),
+            (parse_quote!(Box<[Self]>), parse_quote!(Box<[Node<S>]>)),
+            (parse_quote!(*const Self), parse_quote!(*const Node<S>)),
+        ] {
+            let (written, named): (Type, Type) = (written, named);
+            assert_eq!(
+                without_self(&written, &actor).to_token_stream().to_string(),
+                named.to_token_stream().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_and_mutating_select_remote_mutability_fail_closed_for_async() {
+        let remote = json_remote();
+        let expanded = expansion(
+            parse_quote! {
+                impl Ledger {
+                    pub async fn audit(&self) -> u64 { 0 }
+                    #[bombay(read_only)]
+                    pub async fn balance(&self) -> u64 { 0 }
+                    #[bombay(mutating, permission = "send")]
+                    pub fn touch(&self) -> u64 { 0 }
+                    pub fn peek(&self) -> u64 { 0 }
+                }
+            },
+            Some(&remote),
+        );
+        let mutability = expanded
+            .split("fn operation_mutability")
+            .nth(1)
+            .expect("mutability table emitted");
+        assert!(mutability.contains("\"audit\" => :: core :: option :: Option :: Some (:: bombay :: remote :: OperationMutability :: Mutating)"));
+        assert!(mutability.contains("\"balance\" => :: core :: option :: Option :: Some (:: bombay :: remote :: OperationMutability :: ReadOnly)"));
+        assert!(mutability.contains("\"touch\" => :: core :: option :: Option :: Some (:: bombay :: remote :: OperationMutability :: Mutating)"));
+        assert!(mutability.contains("\"peek\" => :: core :: option :: Option :: Some (:: bombay :: remote :: OperationMutability :: ReadOnly)"));
+    }
+
+    #[test]
+    fn contradictory_or_unsound_mutability_attributes_are_rejected() {
+        let remote = json_remote();
+        for (implementation, message) in [
+            (
+                parse_quote! { impl L { #[bombay(read_only)] pub fn set(&mut self) {} } },
+                "a `&mut self` actor method cannot be `read_only`",
+            ),
+            (
+                parse_quote! { impl L { #[bombay(read_only, permission = "stop")] pub fn halt(&self) {} } },
+                "a `stop` or `administer` actor method mutates and cannot be `read_only`",
+            ),
+            (
+                parse_quote! { impl L { #[bombay(read_only)] #[bombay(mutating)] pub fn get(&self) {} } },
+                "a remote actor method is either `read_only` or `mutating`, not both",
+            ),
+            (
+                parse_quote! { impl L { #[bombay(read_only, read_only)] pub fn get(&self) {} } },
+                "duplicate `read_only` or `mutating` entry in `#[bombay(...)]`",
+            ),
+            (
+                parse_quote! { impl L { #[bombay()] pub fn get(&self) {} } },
+                "empty `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`, `read_only`, or `mutating`",
+            ),
+        ] {
+            assert_eq!(rejection(implementation, Some(&remote)), message);
+        }
+    }
 
     #[test]
     fn default_facade_library_name_and_explicit_rename_are_distinct() {
@@ -489,12 +753,12 @@ mod tests {
         assert!(expanded.contains("call_with_permission"));
         assert!(expanded.contains("read_fan_out"));
         let fan_out_section = expanded
-            .split("pub struct RemoteFanOutClient")
+            .split("pub struct __BombayRemoteFanOutClient")
             .nth(1)
-            .expect("RemoteFanOutClient emitted")
+            .expect("__BombayRemoteFanOutClient emitted")
             .split("impl :: actor_runtime :: remote :: RemoteActor")
             .next()
-            .expect("RemoteActor follows RemoteFanOutClient");
+            .expect("RemoteActor follows __BombayRemoteFanOutClient");
         assert!(fan_out_section.contains("async fn balance"));
         assert!(!fan_out_section.contains("async fn deposit"));
         assert!(!fan_out_section.contains("async fn halt"));
