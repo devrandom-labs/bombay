@@ -2,7 +2,10 @@
 //! overflow handling, provenance tracking, and optional durable checkpoints
 //! (`TOPIC-01..05`).
 
+mod commit;
+mod healing;
 mod open;
+mod pull_source;
 
 use core::convert::Infallible;
 use core::error::Error;
@@ -10,6 +13,7 @@ use core::fmt;
 use core::future::{Future, IntoFuture as _, ready};
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
+use core::ops::ControlFlow;
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -19,7 +23,7 @@ use zenoh::sample::Sample;
 use super::super::ingress::Charged;
 use super::super::mesh::RemoteCallError;
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
-use super::admission::TopicSubscriptionAdmission;
+use super::admission::{SignedTopicAdmission, TopicSubscriptionAdmission};
 use super::subscriber_ingress::{TopicIngressShared, ingress_state_to_end};
 use super::{build_topic_authority_request, join_topic_entry};
 use crate::address::MailAddr;
@@ -27,18 +31,21 @@ use crate::domain::wire::json;
 use crate::domain::wire::topic as wire_topic;
 use crate::observe::Observation;
 use crate::ports::identity::{
-    NodeAid, PrincipalAid, ProofEvidence, VerificationContext, VerificationInput,
+    AuthorityTime, NodeAid, PrincipalAid, ProofEvidence, VerificationContext, VerificationInput,
 };
 use crate::ports::topic::{
     AuthorizationRefusal, PublisherKey, ScopedActorId, SequenceExhausted, SubscriberOverflowNotice,
-    TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation,
-    TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointRevisionState, TopicContract,
-    TopicIngressState, TopicName, TopicOperation, TopicProvenanceTracker, TopicPublicationBinding,
-    TopicSequenceProvenance, TopicSubscriptionEnd,
+    TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointKey,
+    TopicCheckpointPort, TopicCheckpointRevisionState, TopicContract, TopicIngressState, TopicName,
+    TopicOperation, TopicProvenanceTracker, TopicPublicationBinding, TopicSequenceProvenance,
+    TopicSubscriptionEnd,
 };
 use crate::termination::Termination;
 
+pub(crate) use commit::{CheckpointCommit, commit_advance};
+pub use healing::TopicHealingLimits;
 pub(crate) use open::TopicSubscriberOpenRequest;
+pub use pull_source::TopicPullSource;
 
 /// Compile-time marker selecting [`TopicContract::Ephemeral`] (no durable
 /// checkpoint port) on [`TopicSubscriber`].
@@ -204,6 +211,14 @@ pub struct TopicSubscriber<Payload, Id: MeshIdentity, Checkpoints = NoCheckpoint
     _payload: PhantomData<fn() -> Payload>,
 }
 
+/// One verified publication the provenance tracker has not observed yet.
+struct VerifiedFrame<Payload> {
+    binding: TopicPublicationBinding,
+    payload: Payload,
+    /// When the authority this publication was verified under expires.
+    trusted_until: AuthorityTime,
+}
+
 impl<Payload, Id: MeshIdentity, Checkpoints> fmt::Debug
     for TopicSubscriber<Payload, Id, Checkpoints>
 {
@@ -260,14 +275,27 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         after_sequence: Option<u64>,
         timeout: Duration,
     ) -> Result<TopicSubscriptionAdmission, TopicReplayError<Id::Error>> {
+        self.request_signed_replay(publisher, after_sequence, timeout)
+            .await
+            .map(|signed| signed.admission)
+    }
+
+    /// [`Self::request_replay`], keeping the evidence `publisher` signed its
+    /// reply under.
+    async fn request_signed_replay(
+        &self,
+        publisher: &NodeAid,
+        after_sequence: Option<u64>,
+        timeout: Duration,
+    ) -> Result<SignedTopicAdmission, TopicReplayError<Id::Error>> {
         self.recheck_authority_now()
             .map_err(TopicReplayError::Ended)?;
         let publisher_principal = PrincipalAid::from(publisher.clone());
         if self.mesh.is_principal_evicted(&publisher_principal) {
             return Err(TopicReplayError::PublisherRevoked);
         }
-        let admission = Arc::clone(&self.mesh)
-            .request_topic_subscription_admission(publisher, &self.topic, after_sequence, timeout)
+        let signed = Arc::clone(&self.mesh)
+            .request_signed_topic_admission(publisher, &self.topic, after_sequence, timeout)
             .await
             .map_err(TopicReplayError::Remote)?;
         self.recheck_authority_now()
@@ -275,7 +303,7 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         if self.mesh.is_principal_evicted(&publisher_principal) {
             return Err(TopicReplayError::PublisherRevoked);
         }
-        Ok(admission)
+        Ok(signed)
     }
 
     /// Re-verify live local subscribe authority immediately; revocation latches
@@ -357,26 +385,30 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         }
     }
 
+    /// The next buffered sample, when one waits, without waiting for one.
+    fn try_pop_charged(&self) -> Result<Option<Charged<Sample>>, TopicSubscriptionEnd> {
+        if self.owner_termination.try_get().is_some() {
+            return Err(self.shared.latch_terminal(TopicIngressState::OwnerRetired));
+        }
+        let mut ingress = self.shared.ingress.lock();
+        match ingress_state_to_end(ingress.state()) {
+            Some(ended) => Err(ended),
+            None => Ok(ingress.pop()),
+        }
+    }
+
     async fn pop_next_charged(&mut self) -> Result<Charged<Sample>, TopicSubscriptionEnd> {
         let owner_retired = self.owner_termination.clone().into_future();
         tokio::pin!(owner_retired);
         loop {
-            if self.owner_termination.try_get().is_some() {
-                return Err(self.shared.latch_terminal(TopicIngressState::OwnerRetired));
-            }
             let notified = self.shared.data_notify.notified();
             tokio::pin!(notified);
             // Register waiter BEFORE inspecting the ingress ring so a wake fired
             // between unlock and await can never be lost.
             notified.as_mut().enable();
-            {
-                let mut ingress = self.shared.ingress.lock();
-                if let Some(ended) = ingress_state_to_end(ingress.state()) {
-                    return Err(ended);
-                }
-                if let Some(charged) = ingress.pop() {
-                    return Ok(charged);
-                }
+            let buffered = self.try_pop_charged()?;
+            if let Some(charged) = buffered {
+                return Ok(charged);
             }
             tokio::select! {
                 () = &mut notified => {}
@@ -390,7 +422,7 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
     async fn verify_and_decode_sample(
         &self,
         sample: &Sample,
-    ) -> Option<wire_topic::DecodedTopicPublication> {
+    ) -> Option<VerifiedFrame<serde_json::Value>> {
         let attachment = sample.attachment()?;
         let limits = self.mesh.limits_ref();
         if sample.payload().len() > limits.input_bytes.get()
@@ -431,9 +463,8 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         ) {
             return None;
         }
-        let now = identity.authority_time();
-        let effective_expiry = decoded.binding.expires_at.0.min(claims.expires_at.0);
-        if now.0 >= effective_expiry {
+        let trusted_until = decoded.binding.expires_at.min(claims.expires_at);
+        if identity.authority_time() >= trusted_until {
             return None;
         }
         if self
@@ -449,7 +480,163 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         {
             return None;
         }
-        Some(decoded)
+        Some(VerifiedFrame {
+            binding: decoded.binding,
+            payload: decoded.payload,
+            trusted_until,
+        })
+    }
+
+    /// Whether the authority `frame` was verified under still holds.
+    fn trusts<Held>(&self, frame: &VerifiedFrame<Held>) -> bool {
+        self.mesh.identity_ref().authority_time() < frame.trusted_until
+            && self
+                .mesh
+                .check_topic_publication_revision(&frame.binding)
+                .is_ok()
+    }
+
+    /// Receive the next publication that passed every check short of the
+    /// provenance tracker, which has not observed it yet. `Break` carries
+    /// what the receive ends with instead.
+    async fn next_verified<CheckpointError, Loader, LoadFut>(
+        &mut self,
+        load_checkpoint: &mut Loader,
+    ) -> ControlFlow<TopicRecv<Payload, CheckpointError>, VerifiedFrame<Payload>>
+    where
+        Payload: DeserializeOwned,
+        CheckpointError: Error + Send + Sync + 'static,
+        Loader: FnMut(TopicCheckpointKey) -> LoadFut,
+        LoadFut:
+            Future<Output = Result<Option<TopicCheckpoint>, TopicCheckpointError<CheckpointError>>>,
+    {
+        loop {
+            let charged = match self.pop_next_charged().await {
+                Ok(charged) => charged,
+                Err(ended) => return ControlFlow::Break(TopicRecv::Ended(ended)),
+            };
+            if let Some(verified) = self.verify_charged(charged, load_checkpoint).await? {
+                return ControlFlow::Continue(verified);
+            }
+        }
+    }
+
+    /// Check the buffered sample `charged` like [`Self::next_verified`]
+    /// checks each one: `Continue(None)` for a sample that is dropped.
+    async fn verify_charged<CheckpointError, Loader, LoadFut>(
+        &mut self,
+        charged: Charged<Sample>,
+        load_checkpoint: &mut Loader,
+    ) -> ControlFlow<TopicRecv<Payload, CheckpointError>, Option<VerifiedFrame<Payload>>>
+    where
+        Payload: DeserializeOwned,
+        CheckpointError: Error + Send + Sync + 'static,
+        Loader: FnMut(TopicCheckpointKey) -> LoadFut,
+        LoadFut:
+            Future<Output = Result<Option<TopicCheckpoint>, TopicCheckpointError<CheckpointError>>>,
+    {
+        if let Err(ended) = self.recheck_authority().await {
+            drop(charged);
+            return ControlFlow::Break(TopicRecv::Ended(ended));
+        }
+        let Some(verified) = self.verify_and_decode_sample(&charged.original).await else {
+            drop(charged);
+            return ControlFlow::Continue(None);
+        };
+        // Re-check live authority, retirement, assurance, and terminal
+        // ingress state after async verification before mutating provenance
+        // or delivering (TOCTOU fence).
+        if let Err(ended) = self.recheck_authority_now() {
+            drop(charged);
+            return ControlFlow::Break(TopicRecv::Ended(ended));
+        }
+        let publisher_key = verified.binding.publisher.key();
+        if self.contract == TopicContract::ReplayableHistory
+            && !self.tracker.contains_publisher(&publisher_key)
+        {
+            let cp_key = self.checkpoint_key_for(publisher_key.clone());
+            let loaded = load_checkpoint(cp_key.clone()).await;
+            if let Err(ended) = self.recheck_authority_now() {
+                drop(charged);
+                return ControlFlow::Break(TopicRecv::Ended(ended));
+            }
+            match loaded {
+                Ok(Some(checkpoint)) => {
+                    if checkpoint.key != cp_key
+                        || self
+                            .tracker
+                            .seed_checkpoint(
+                                publisher_key.clone(),
+                                checkpoint.epoch,
+                                checkpoint.publisher_runtime,
+                                checkpoint.last_sequence,
+                                TopicCheckpointRevisionState::Known(checkpoint.revision),
+                            )
+                            .is_err()
+                    {
+                        drop(charged);
+                        return ControlFlow::Break(TopicRecv::CheckpointLoadFailed {
+                            publisher: publisher_key,
+                            error: TopicCheckpointError::Regression,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    drop(charged);
+                    return ControlFlow::Break(TopicRecv::CheckpointLoadFailed {
+                        publisher: publisher_key,
+                        error,
+                    });
+                }
+            }
+        }
+        // Deserialize payload BEFORE mutating provenance so undecodable
+        // frames never advance sequence watermarks and mask real gaps.
+        let decoded_payload = Payload::deserialize(&verified.payload);
+        drop(charged);
+        ControlFlow::Continue(decoded_payload.ok().map(|payload| VerifiedFrame {
+            binding: verified.binding,
+            payload,
+            trusted_until: verified.trusted_until,
+        }))
+    }
+
+    /// Advance the provenance tracker over `frame` and classify it; `None`
+    /// for a frame the tracker cannot count.
+    fn observe(&mut self, frame: &VerifiedFrame<Payload>) -> Option<TopicSequenceProvenance> {
+        let binding = &frame.binding;
+        self.tracker
+            .observe(&binding.publisher, binding.epoch, binding.sequence)
+            .ok()
+    }
+
+    /// What receiving `frame` returns once the tracker observed it as
+    /// `provenance`.
+    fn received<CheckpointError>(
+        &self,
+        frame: VerifiedFrame<Payload>,
+        provenance: TopicSequenceProvenance,
+    ) -> TopicRecv<Payload, CheckpointError>
+    where
+        CheckpointError: Error + Send + Sync + 'static,
+    {
+        let VerifiedFrame {
+            binding, payload, ..
+        } = frame;
+        if provenance.is_rejected() {
+            return TopicRecv::RejectedProvenance {
+                binding,
+                provenance,
+            };
+        }
+        let overflow = self.shared.ingress.lock().take_overflow_notice();
+        TopicRecv::Delivered(TopicDelivery {
+            binding,
+            provenance,
+            overflow,
+            payload,
+        })
     }
 
     async fn recv_with_loader<CheckpointError, Loader, LoadFut>(
@@ -464,98 +651,13 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
             Future<Output = Result<Option<TopicCheckpoint>, TopicCheckpointError<CheckpointError>>>,
     {
         loop {
-            let charged = match self.pop_next_charged().await {
-                Ok(charged) => charged,
-                Err(ended) => return TopicRecv::Ended(ended),
+            let frame = match self.next_verified(&mut load_checkpoint).await {
+                ControlFlow::Continue(frame) => frame,
+                ControlFlow::Break(ended) => return ended,
             };
-            if let Err(ended) = self.recheck_authority().await {
-                drop(charged);
-                return TopicRecv::Ended(ended);
+            if let Some(provenance) = self.observe(&frame) {
+                return self.received(frame, provenance);
             }
-            let Some(decoded) = self.verify_and_decode_sample(&charged.original).await else {
-                drop(charged);
-                continue;
-            };
-            // Re-check live authority, retirement, assurance, and terminal
-            // ingress state after async verification before mutating provenance
-            // or delivering (TOCTOU fence).
-            if let Err(ended) = self.recheck_authority_now() {
-                drop(charged);
-                return TopicRecv::Ended(ended);
-            }
-            let publisher_key = decoded.binding.publisher.key();
-            if self.contract == TopicContract::ReplayableHistory
-                && !self.tracker.contains_publisher(&publisher_key)
-            {
-                let cp_key = self.checkpoint_key_for(publisher_key.clone());
-                let loaded = load_checkpoint(cp_key.clone()).await;
-                if let Err(ended) = self.recheck_authority_now() {
-                    drop(charged);
-                    return TopicRecv::Ended(ended);
-                }
-                match loaded {
-                    Ok(Some(checkpoint)) => {
-                        if checkpoint.key != cp_key
-                            || self
-                                .tracker
-                                .seed_checkpoint(
-                                    publisher_key.clone(),
-                                    checkpoint.epoch,
-                                    checkpoint.publisher_runtime,
-                                    checkpoint.last_sequence,
-                                    TopicCheckpointRevisionState::Known(checkpoint.revision),
-                                )
-                                .is_err()
-                        {
-                            drop(charged);
-                            return TopicRecv::CheckpointLoadFailed {
-                                publisher: publisher_key,
-                                error: TopicCheckpointError::Regression,
-                            };
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        drop(charged);
-                        return TopicRecv::CheckpointLoadFailed {
-                            publisher: publisher_key,
-                            error,
-                        };
-                    }
-                }
-            }
-            // Deserialize payload BEFORE mutating provenance so undecodable
-            // frames never advance sequence watermarks and mask real gaps.
-            let Ok(payload) = Payload::deserialize(&decoded.payload) else {
-                drop(charged);
-                continue;
-            };
-            let Ok(provenance) = self.tracker.observe(
-                &decoded.binding.publisher,
-                decoded.binding.epoch,
-                decoded.binding.sequence,
-            ) else {
-                drop(charged);
-                continue;
-            };
-            if provenance.is_rejected() {
-                drop(charged);
-                return TopicRecv::RejectedProvenance {
-                    binding: decoded.binding,
-                    provenance,
-                };
-            }
-            let overflow = {
-                let mut ingress = self.shared.ingress.lock();
-                ingress.take_overflow_notice()
-            };
-            drop(charged);
-            return TopicRecv::Delivered(TopicDelivery {
-                binding: decoded.binding,
-                provenance,
-                overflow,
-                payload,
-            });
         }
     }
 }
@@ -576,16 +678,19 @@ impl<Payload: DeserializeOwned, Id: MeshIdentity, C: TopicCheckpointPort>
     /// (`TOPIC-01..05`).
     pub async fn recv(&mut self) -> TopicRecv<Payload, C::Error> {
         let checkpoints = self.checkpoints.clone();
-        self.recv_with_loader(move |key| {
-            let checkpoints = checkpoints.clone();
-            async move {
-                match checkpoints {
-                    Some(store) => store.load(&key).await,
-                    None => Ok(None),
-                }
-            }
-        })
-        .await
+        self.recv_with_loader(move |key| load_checkpoint(checkpoints.clone(), key))
+            .await
+    }
+}
+
+/// Load one publisher's checkpoint, when the subscription keeps any.
+async fn load_checkpoint<C: TopicCheckpointPort>(
+    checkpoints: Option<Arc<C>>,
+    key: TopicCheckpointKey,
+) -> Result<Option<TopicCheckpoint>, TopicCheckpointError<C::Error>> {
+    match checkpoints {
+        Some(store) => store.load(&key).await,
+        None => Ok(None),
     }
 }
 
@@ -623,82 +728,21 @@ impl<Payload, Id: MeshIdentity, C: TopicCheckpointPort> TopicSubscriber<Payload,
             return Err(TopicCheckpointCommitError::WrongSubscriber);
         };
         let publisher_key = binding.publisher.key();
-        let cp_key = self.checkpoint_key_for(publisher_key.clone());
         let advance = TopicCheckpointAdvance::new(
-            cp_key.clone(),
+            self.checkpoint_key_for(publisher_key.clone()),
             binding.epoch,
             binding.publisher.runtime.clone(),
             binding.sequence,
         )
         .map_err(|SequenceExhausted| TopicCheckpointCommitError::SequenceExhausted)?;
 
-        let expected = match self.tracker.checkpoint_revision(&publisher_key) {
-            Some(TopicCheckpointRevisionState::Initial) => TopicCheckpointExpectation::Initial,
-            Some(TopicCheckpointRevisionState::Known(revision)) => {
-                TopicCheckpointExpectation::Revision(revision)
-            }
-            None | Some(TopicCheckpointRevisionState::UncertainReloadRequired) => {
-                if let Some(loaded) = store
-                    .load(&cp_key)
-                    .await
-                    .map_err(TopicCheckpointCommitError::Store)?
-                {
-                    if loaded.key != cp_key {
-                        return Err(TopicCheckpointCommitError::Store(
-                            TopicCheckpointError::Regression,
-                        ));
-                    }
-                    self.tracker.set_checkpoint_revision(
-                        &publisher_key,
-                        TopicCheckpointRevisionState::Known(loaded.revision),
-                    );
-                    if loaded.epoch == binding.epoch
-                        && loaded.publisher_runtime == binding.publisher.runtime
-                        && loaded.last_sequence == binding.sequence
-                    {
-                        return Ok(loaded);
-                    }
-                    TopicCheckpointExpectation::Revision(loaded.revision)
-                } else {
-                    self.tracker.set_checkpoint_revision(
-                        &publisher_key,
-                        TopicCheckpointRevisionState::Initial,
-                    );
-                    TopicCheckpointExpectation::Initial
-                }
-            }
-        };
-
-        match store.commit(expected, advance).await {
-            Ok(committed) => {
-                self.tracker.set_checkpoint_revision(
-                    &publisher_key,
-                    TopicCheckpointRevisionState::Known(committed.revision),
-                );
-                Ok(committed)
-            }
-            Err(TopicCheckpointError::Conflict { expected, stored }) => {
-                let next_state = stored.map_or(
-                    TopicCheckpointRevisionState::Initial,
-                    TopicCheckpointRevisionState::Known,
-                );
-                self.tracker
-                    .set_checkpoint_revision(&publisher_key, next_state);
-                Err(TopicCheckpointCommitError::Store(
-                    TopicCheckpointError::Conflict { expected, stored },
-                ))
-            }
-            Err(TopicCheckpointError::Uncertain(cause)) => {
-                self.tracker.set_checkpoint_revision(
-                    &publisher_key,
-                    TopicCheckpointRevisionState::UncertainReloadRequired,
-                );
-                Err(TopicCheckpointCommitError::Store(
-                    TopicCheckpointError::Uncertain(cause),
-                ))
-            }
-            Err(other) => Err(TopicCheckpointCommitError::Store(other)),
+        let known = self.tracker.checkpoint_revision(&publisher_key);
+        let CheckpointCommit { outcome, revision } = commit_advance(&*store, known, advance).await;
+        if let Some(revision) = revision {
+            self.tracker
+                .set_checkpoint_revision(&publisher_key, revision);
         }
+        outcome.map_err(TopicCheckpointCommitError::Store)
     }
 }
 

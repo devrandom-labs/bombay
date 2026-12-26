@@ -10,24 +10,33 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use behavior::{
-    Actions, AllocationRejection, Behavior, BehaviorActed, EstablishedRecipient,
-    InterpreterRequests, Never, Protocol, User,
+    Actions, ActiveTurn, AllocationRejection, Behavior, BehaviorActed, BehaviorBase,
+    EstablishedRecipient, EventLayer, InitializationTurn, InterpreterRequests, Never, NoBirths,
+    Protocol, User,
 };
 use behavior_actors::pool::queue::{AdmissionRejection, QueuedReturnReason};
 use behavior_actors::pool::router::{KeyedAdmissionRejection, KeyedQueuedReturnReason};
 use behavior_actors::{FinalizeOnShutdown, StopOnShutdown};
 use communication::TrySendError;
 
-use super::answer::{Answer, CallReply, ReplyHandle};
+use super::answer::{
+    ActorAnswer, ActorContinuation, Answer, CallReply, IntoMethodAnswer, ReplyHandle,
+};
 use super::keyed_pool::{KeyedPooled, KeyedSubmit};
 use super::periodic::PeriodicActor;
 use super::pool::{PoolRoute, Pooled};
+#[cfg(feature = "remote")]
+use super::remote_topic_actor::TopicActor;
 use super::root::RootBehavior;
 use super::supervision::Supervised;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::{ExternalActorError, ExternalTarget, try_send_from};
 use crate::local::endpoint::SendError;
 use crate::local::reply::{AwaitedReply, CallError, Reply, correlate};
+#[cfg(feature = "remote")]
+use crate::ports::topic::{TopicCheckpointPort, TopicName, TopicSubscriberConfig};
+#[cfg(feature = "remote")]
+use crate::remote_adapter::TopicDelivery;
 
 /// The behavior the runtime executes for registered actor `A`.
 pub type BehaviorOf<A> = <A as RegisteredActor>::Behavior;
@@ -212,7 +221,7 @@ pub trait MethodCalls: Sized + Send + 'static {
     type Call: Send + 'static;
 
     /// Run the called method and stage its answer for publication.
-    fn answer(&mut self, call: Self::Call) -> Answer;
+    fn answer(&mut self, call: Self::Call) -> ActorAnswer<Self>;
 
     /// Answer a call the actor retired without reading as
     /// [`LocalCallError::Unread`].
@@ -249,11 +258,80 @@ pub trait MethodCalls: Sized + Send + 'static {
 
     /// Run `tick` on this actor every `interval`, between its calls,
     /// supervised by default; see [`PeriodicActor`].
-    fn every(self, interval: Duration, tick: fn(&mut Self) -> Answer) -> PeriodicActor<Self>
+    ///
+    /// `tick` is a function or closure returning `()`, an [`Answer`] or an
+    /// [`ActorAnswer<Self>`], so a tick may fold an awaited value back into
+    /// the actor with [`Answer::then`].
+    fn every<Tick, Out>(self, interval: Duration, tick: Tick) -> PeriodicActor<Self, Tick>
     where
         Self: Clone,
+        Tick: FnMut(&mut Self) -> Out + Clone + Send + 'static,
+        Out: IntoMethodAnswer<Self>,
     {
         PeriodicActor::new(self, interval, tick)
+    }
+
+    /// Deliver each verified publication of `topic` to this actor through
+    /// `on_message`, between its calls, supervised by default; see
+    /// [`TopicActor`].
+    ///
+    /// `on_message` is a function or closure returning `()`, an [`Answer`]
+    /// or an [`ActorAnswer<Self>`]. The next publication is pulled only once
+    /// that answer ran to its end.
+    #[cfg(feature = "remote")]
+    fn on_topic<Payload, OnMessage, Out>(
+        self,
+        topic: TopicName,
+        config: TopicSubscriberConfig,
+        on_message: OnMessage,
+    ) -> TopicActor<Self, Payload, OnMessage>
+    where
+        Self: Clone,
+        OnMessage: FnMut(&mut Self, TopicDelivery<Payload>) -> Out + Clone + Send + 'static,
+        Out: IntoMethodAnswer<Self>,
+    {
+        TopicActor::new(self, topic, config, None, on_message)
+    }
+
+    /// Deliver each verified publication of the replayable `topic` to this
+    /// actor through `on_message`, resuming from `checkpoints`; see
+    /// [`TopicActor`].
+    ///
+    /// Each publisher's checkpoint is stored only after the answer
+    /// `on_message` returned ran to its end, every [`Answer::then`] step
+    /// included. A restarted actor first asks each checkpointed publisher
+    /// for what it published since, without waiting for it to publish again.
+    #[cfg(feature = "remote")]
+    fn on_replayable_topic<Payload, Checkpoints, OnMessage, Out>(
+        self,
+        topic: TopicName,
+        config: TopicSubscriberConfig,
+        checkpoints: Arc<Checkpoints>,
+        on_message: OnMessage,
+    ) -> TopicActor<Self, Payload, OnMessage, Checkpoints>
+    where
+        Self: Clone,
+        Checkpoints: TopicCheckpointPort,
+        OnMessage: FnMut(&mut Self, TopicDelivery<Payload>) -> Out + Clone + Send + 'static,
+        Out: IntoMethodAnswer<Self>,
+    {
+        TopicActor::new(self, topic, config, Some(checkpoints), on_message)
+    }
+}
+
+/// What a method actor's behavior receives: a continuation one of its own
+/// answers staged, or the next call.
+pub type MethodEvent<A> =
+    EventLayer<ActorContinuation<A>, User<MailAddr, <A as MethodCalls>::Call>>;
+
+/// Run one event of a method actor: fold a continuation, or run a call.
+pub(crate) fn fold_method_event<A: MethodCalls>(
+    state: &mut A,
+    event: MethodEvent<A>,
+) -> ActorAnswer<A> {
+    match event {
+        EventLayer::Owned(continuation) => continuation.apply(state),
+        EventLayer::Inner(call) => state.answer(call.message),
     }
 }
 
@@ -276,12 +354,36 @@ impl<A> MethodActor<A> {
     }
 }
 
-#[bombay::actor(sends = InterpreterRequests<Answer>)]
-impl<A: MethodCalls> MethodActor<A> {
-    fn receive(&mut self, call: A::Call) -> BehaviorActed<Self> {
-        Ok(Actions::send(InterpreterRequests::one(
-            self.state.answer(call),
-        )))
+impl<A: MethodCalls> Protocol for MethodActor<A> {
+    type Addr = MailAddr;
+    type Msg = A::Call;
+}
+
+impl<A: MethodCalls> BehaviorBase for MethodActor<A> {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl<A: MethodCalls> Behavior for MethodActor<A> {
+    type Protocol = Self;
+    type Event = MethodEvent<A>;
+    type Sends = InterpreterRequests<ActorAnswer<A>>;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = NoBirths;
+
+    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
+        Ok(Actions::cont())
+    }
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        Ok(Actions::send(InterpreterRequests::one(fold_method_event(
+            &mut self.state,
+            event,
+        ))))
     }
 }
 
@@ -391,8 +493,9 @@ where
     /// reported.
     ///
     /// # Errors
-    /// Returns [`LocalCallError::Allocation`] or [`LocalCallError::Closed`].
-    /// Both prove the actor did not receive the message.
+    /// Returns [`LocalCallError::Allocation`], [`LocalCallError::Closed`], or
+    /// [`LocalCallError::Full`] from a pool that sheds on overload. Each
+    /// proves the actor did not receive the message.
     pub async fn send(&self, message: MessageOf<A>) -> Result<(), LocalCallError> {
         let origin = self.origin()?;
         match &self.target {
@@ -450,7 +553,7 @@ where
     ///
     /// # Errors
     /// Returns [`LocalCallError::Allocation`], [`LocalCallError::Closed`],
-    /// [`LocalCallError::Refused`], [`LocalCallError::Returned`],
+    /// [`LocalCallError::Full`], [`LocalCallError::Refused`], [`LocalCallError::Returned`],
     /// [`LocalCallError::KeyedRefused`], [`LocalCallError::KeyedReturned`] or
     /// [`LocalCallError::Unread`] when the actor did not receive the message,
     /// or [`LocalCallError::Unanswered`] when the actor ended the call without
@@ -625,7 +728,7 @@ impl<A: RegisteredActor> fmt::Debug for LocalClient<A> {
 
 /// Why a local call or send produced no value.
 ///
-/// `Allocation`, `Closed`, `Refused`, `Returned`, `KeyedRefused`,
+/// `Allocation`, `Closed`, `Full`, `Refused`, `Returned`, `KeyedRefused`,
 /// `KeyedReturned` and `Unread` prove the method never ran. `Unanswered` means
 /// the actor received the call and ended without answering it: it failed while
 /// handling the call, or dropped the call's reply.
@@ -637,6 +740,10 @@ pub enum LocalCallError {
     /// The actor no longer admits messages; nothing was delivered.
     #[error("the actor no longer admits messages")]
     Closed,
+    /// A pool that sheds on overload had no room in its mailbox; nothing was
+    /// delivered.
+    #[error("the shedding pool's mailbox is full")]
+    Full,
     /// The pool refused the call at admission; no worker received it.
     #[error("the pool refused the call at admission: {0:?}")]
     Refused(AdmissionRejection),
@@ -655,6 +762,27 @@ pub enum LocalCallError {
     /// The actor retired before reading the call; the method never ran.
     #[error("the actor retired with the call unread in its mailbox")]
     Unread,
+}
+
+impl LocalCallError {
+    /// Whether the actor shed this call under load: the method never ran and
+    /// a later attempt can succeed.
+    ///
+    /// True only for [`Self::Full`], a full pool backlog, a full keyed-pool
+    /// role backlog and an exhausted keyed-pool binding table. A pool that is
+    /// shutting down or has no recoverable worker is not overloaded.
+    #[must_use]
+    pub const fn is_overloaded(&self) -> bool {
+        matches!(
+            self,
+            Self::Full
+                | Self::Refused(AdmissionRejection::BacklogFull)
+                | Self::KeyedRefused(
+                    KeyedAdmissionRejection::RoleBacklogFull
+                        | KeyedAdmissionRejection::BindingCapacityExhausted
+                )
+        )
+    }
 }
 
 /// Why a non-waiting local attempt delivered nothing.
@@ -687,6 +815,16 @@ impl<Message> LocalTrySendError<Message> {
         Self::Allocation {
             message,
             cause: ExternalActorError::Allocation(rejection),
+        }
+    }
+
+    /// Report a shedding pool's refused submission and dispose its call: a
+    /// non-generic error cannot carry the typed call back.
+    pub(crate) fn shed(self) -> LocalCallError {
+        match self {
+            Self::Allocation { cause, .. } => LocalCallError::Allocation(cause),
+            Self::Full(_) => LocalCallError::Full,
+            Self::Closed(_) => LocalCallError::Closed,
         }
     }
 

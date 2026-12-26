@@ -210,23 +210,28 @@ struct WireKindPeek {
     kind: Box<str>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum WireEpoch {
     Volatile {},
     Fenced { value: u64 },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum WireTopicContract {
     Ephemeral,
     ReplayableHistory,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+/// The pinned JSON form of a [`TopicPublicationBinding`], without a payload.
+///
+/// A publication envelope carries one beside its payload. A reply that
+/// describes a publishing session rather than one publication carries one by
+/// itself; [`Self::into_binding`] validates it like an envelope's.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireTopicPublication {
+pub struct WireTopicPublication {
     kind: Box<str>,
     version: u64,
     deployment: Box<str>,
@@ -336,6 +341,22 @@ where
 {
     text.parse()
         .map_err(|cause| TopicCodecError::Identifier { field, cause })
+}
+
+impl WireTopicPublication {
+    /// The topic name as it travels, before validation.
+    #[must_use]
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    /// Validate every metadata field, identifier and bound.
+    ///
+    /// # Errors
+    /// Returns the first schema, version, identifier, name or sequence refusal.
+    pub fn into_binding(self) -> Result<TopicPublicationBinding, TopicCodecError> {
+        decode_wire_binding(self)
+    }
 }
 
 fn decode_wire_binding(

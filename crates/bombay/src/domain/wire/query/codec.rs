@@ -280,6 +280,8 @@ impl TryFrom<WireQueryDirective> for QueryWireDirective {
 pub enum ReplyMilestoneKind {
     Accepted,
     Committed,
+    /// The responder shed the call before any method ran.
+    Overloaded,
 }
 
 /// Wire JSON representation of a signed responder identity and optional ownership epoch (`QUERY-06`).
@@ -350,6 +352,12 @@ enum CommittedMilestoneTag {
     Committed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OverloadedMilestoneTag {
+    Overloaded,
+}
+
 /// Whether a decoded `Committed` reply carried an explicit `"milestone": "committed"` tag (`QUERY-03`).
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -377,6 +385,29 @@ impl<Binding> AcceptedReplyFrame<Binding> {
         Self {
             bombay,
             milestone: AcceptedMilestoneTag::Accepted,
+            responder: WireResponderGrant::from(responder),
+        }
+    }
+}
+
+/// Validated `Serialize`-only wire envelope for an `Overloaded` terminal reply (`QUERY-03`, `QUERY-06`).
+///
+/// Structurally carries no `output` field and pins `"milestone": "overloaded"`: the responder
+/// proves it shed the call before any method ran.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct OverloadedReplyFrame<Binding> {
+    bombay: Binding,
+    milestone: OverloadedMilestoneTag,
+    responder: WireResponderGrant,
+}
+
+impl<Binding> OverloadedReplyFrame<Binding> {
+    /// Construct an `Overloaded` terminal reply frame for `bombay` and `responder`.
+    #[must_use]
+    pub fn new(bombay: Binding, responder: &ResponderIdentity) -> Self {
+        Self {
+            bombay,
+            milestone: OverloadedMilestoneTag::Overloaded,
             responder: WireResponderGrant::from(responder),
         }
     }
@@ -433,6 +464,10 @@ pub enum DecodedReplyFrame<Binding, Output> {
         responder: Option<ResponderIdentity>,
         output: Output,
     },
+    Overloaded {
+        bombay: Binding,
+        responder: ResponderIdentity,
+    },
 }
 
 fn deserialize_required<'de, De, Value>(deserializer: De) -> Result<Value, De::Error>
@@ -455,6 +490,15 @@ struct WireAcceptedReplyFrame<Binding> {
     bombay: Binding,
     #[serde(rename = "milestone")]
     _milestone: AcceptedMilestoneTag,
+    responder: WireResponderGrant,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireOverloadedReplyFrame<Binding> {
+    bombay: Binding,
+    #[serde(rename = "milestone")]
+    _milestone: OverloadedMilestoneTag,
     responder: WireResponderGrant,
 }
 
@@ -513,8 +557,8 @@ pub fn decode_responder_grant(protected: &[u8]) -> Result<ResponderIdentity, Que
     ResponderIdentity::try_from(wire)
 }
 
-/// Decode a reply envelope in two steps so `Accepted` forbids `output` while `Committed`
-/// preserves `Option<T>::None` and `()` (`QUERY-03`, `QUERY-06`).
+/// Decode a reply envelope in two steps so `Accepted` and `Overloaded` forbid `output` while
+/// `Committed` preserves `Option<T>::None` and `()` (`QUERY-03`, `QUERY-06`).
 ///
 /// Callers receiving untrusted wire bytes must run [`super::super::json::check`] first.
 ///
@@ -536,6 +580,15 @@ where
                 serde_json::from_slice(protected).map_err(QueryCodecError::Malformed)?;
             let responder = ResponderIdentity::try_from(frame.responder)?;
             Ok(DecodedReplyFrame::Accepted {
+                bombay: frame.bombay,
+                responder,
+            })
+        }
+        Some(ReplyMilestoneKind::Overloaded) => {
+            let frame: WireOverloadedReplyFrame<Binding> =
+                serde_json::from_slice(protected).map_err(QueryCodecError::Malformed)?;
+            let responder = ResponderIdentity::try_from(frame.responder)?;
+            Ok(DecodedReplyFrame::Overloaded {
                 bombay: frame.bombay,
                 responder,
             })

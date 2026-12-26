@@ -248,6 +248,11 @@ pub trait MeshIdentity: Send + Sync + 'static {
     /// Inbound remote-publisher authorization evaluated after cryptographic
     /// verification of one [`TopicPublicationBinding`] (`TOPIC-02`).
     ///
+    /// A live publication is evaluated under the claims of its own proof.
+    /// Publications a publisher replays carry no proof of their own: the
+    /// session metadata of the signed replay reply is evaluated once, under
+    /// that reply's claims, for every publication the reply carries.
+    ///
     /// # Errors
     /// Returns the denial causing the subscriber to drop the publication without
     /// advancing provenance or delivering it.
@@ -406,9 +411,25 @@ impl CallOutput {
     }
 }
 
+/// What a responder's failure proves about the call it did not answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResponderFailure {
+    /// The local actor shed the call under load before any method ran.
+    Overloaded,
+    /// Nothing is proven: the caller stays uncertain.
+    Unproven,
+}
+
 /// The local actor one exposed route calls.
 pub(crate) trait Responder: Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
+
+    /// Classify a failed [`Self::respond`]. Only a failure that proves the
+    /// method never ran may be [`ResponderFailure::Overloaded`]: the route
+    /// then answers its caller with an authenticated overload reply.
+    fn failure(&self, _error: &Self::Error) -> ResponderFailure {
+        ResponderFailure::Unproven
+    }
 
     fn required_permission(&self, method: &str) -> Option<OperationPermission>;
 

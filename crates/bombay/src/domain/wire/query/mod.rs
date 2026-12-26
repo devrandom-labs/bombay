@@ -8,6 +8,7 @@
 
 mod codec;
 mod collector;
+mod fan_out_collector;
 
 use core::fmt;
 use core::num::NonZeroUsize;
@@ -21,17 +22,17 @@ use crate::domain::auth::{
 pub use crate::domain::durable::HostingEpoch as OwnershipEpoch;
 
 pub use codec::{
-    AcceptedReplyFrame, CommittedFraming, CommittedReplyFrame, DecodedReplyFrame, QueryCodecError,
-    QueryWireDirective, ReplyMilestoneKind, WireExpectedEpoch, WireQueryDirective,
-    WireResponderGrant, decode_query_directive, decode_reply_frame, decode_responder_grant,
-    encode_query_directive, encode_responder_grant,
+    AcceptedReplyFrame, CommittedFraming, CommittedReplyFrame, DecodedReplyFrame,
+    OverloadedReplyFrame, QueryCodecError, QueryWireDirective, ReplyMilestoneKind,
+    WireExpectedEpoch, WireQueryDirective, WireResponderGrant, decode_query_directive,
+    decode_reply_frame, decode_responder_grant, encode_query_directive, encode_responder_grant,
 };
 pub use collector::{
-    AcceptedMilestone, CollectedCommand, CollectedFanOut, CollectedQuery, CollectedRead,
-    CollectionCompleteness, CollectorDecision, FanOutCollector, FanOutDecision, PeerFanOutOutcome,
-    QueryCollectionError, QueryFinishError, ReplyCollector, ReplyObservation, ResponderDenial,
-    ResponderReply, StreamTermination, VerifiedReplyFrame,
+    AcceptedMilestone, CollectedCommand, CollectedQuery, CollectedRead, CollectionCompleteness,
+    CollectorDecision, QueryCollectionError, QueryFinishError, ReplyCollector, ReplyObservation,
+    ResponderDenial, ResponderReply, StreamTermination, VerifiedReplyFrame,
 };
+pub use fan_out_collector::{CollectedFanOut, FanOutCollector, FanOutDecision, PeerFanOutOutcome};
 
 /// Whether an actor operation may mutate state or is strictly read-only (`QUERY-01`).
 #[must_use]

@@ -13,8 +13,10 @@ use behavior_actors::worker::{ImmediateStartup, RestartLimit};
 use behavior_actors::{Periodic, StopOnShutdown};
 
 use super::Custody;
-use super::actor::{MethodActor, MethodCalls, ProtocolOf, RegisteredActor};
-use super::answer::Answer;
+use super::actor::{
+    MethodActor, MethodCalls, MethodEvent, ProtocolOf, RegisteredActor, fold_method_event,
+};
+use super::answer::{ActorAnswer, Answer, IntoMethodAnswer};
 use super::registration::{StartRegistration, Started, StartupRefusal, register_behavior};
 use super::root::{LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::supervision::{
@@ -42,25 +44,78 @@ use crate::topology::AppSpaces;
 /// Define `tick` outside the `#[bombay::actor]` impl, where every `&mut self`
 /// method becomes a call.
 #[derive(Clone, Debug)]
-pub struct PeriodicActor<A> {
-    source: Ticking<A>,
+pub struct PeriodicActor<A, Tick = fn(&mut A) -> Answer> {
+    source: Ticking<A, Tick>,
     recovery: Option<RestartLimit>,
 }
 
-impl<A> PeriodicActor<A> {
+/// When a [`PeriodicActor`] folds its first tick.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InitialTick {
+    /// One `interval` after the actor starts, the default.
+    #[default]
+    AfterInterval,
+    /// While the actor initializes, before it serves its first call.
+    Immediate,
+}
+
+/// The tick a [`PeriodicActor`] folds: a function or closure over the actor
+/// returning `()`, an [`Answer`](crate::Answer) or an [`ActorAnswer`].
+pub trait TickAction<Actor>: Clone + Send + 'static {
+    /// Fold one tick into `actor` and stage what it publishes.
+    fn tick(&mut self, actor: &mut Actor) -> ActorAnswer<Actor>;
+}
+
+impl<Actor, Tick, Out> TickAction<Actor> for Tick
+where
+    Tick: FnMut(&mut Actor) -> Out + Clone + Send + 'static,
+    Out: IntoMethodAnswer<Actor>,
+{
+    fn tick(&mut self, actor: &mut Actor) -> ActorAnswer<Actor> {
+        self(actor).into_method_answer()
+    }
+}
+
+impl<A, Tick> PeriodicActor<A, Tick> {
     /// Restarts allowed before the supervisor gives up: identical to
     /// [`Supervised::DEFAULT_RESTART_LIMIT`].
     pub const DEFAULT_RESTART_LIMIT: RestartLimit = Supervised::<A>::DEFAULT_RESTART_LIMIT;
 
-    pub(crate) const fn new(state: A, interval: Duration, tick: fn(&mut A) -> Answer) -> Self {
+    pub(crate) const fn new(state: A, interval: Duration, tick: Tick) -> Self {
         Self {
             source: Ticking {
                 state,
                 interval,
                 tick,
+                initial_tick: InitialTick::AfterInterval,
             },
             recovery: Some(Self::DEFAULT_RESTART_LIMIT),
         }
+    }
+
+    /// Fold the first tick while the actor initializes, then every `interval`.
+    ///
+    /// The tick's answer runs to its end, every
+    /// [`Answer::then`](crate::Answer::then) step included, before the actor
+    /// reads its first call: no call ever observes the actor before its first
+    /// tick, and a supervisor restart folds the tick again before the
+    /// replacement serves a call.
+    ///
+    /// An [`unsupervised`](Self::unsupervised) actor also holds
+    /// [`App::start`](crate::App::start) until that answer ended, and a first
+    /// tick that panics fails the start. A supervised actor, the default,
+    /// starts once its supervisor bound it: a first tick that panics there is
+    /// restarted within the restart limit like any later failure.
+    #[must_use]
+    pub const fn immediately(self) -> Self {
+        self.initial_tick(InitialTick::Immediate)
+    }
+
+    /// Choose when the first tick folds; see [`InitialTick`].
+    #[must_use]
+    pub const fn initial_tick(mut self, initial_tick: InitialTick) -> Self {
+        self.source.initial_tick = initial_tick;
+        self
     }
 
     /// Restart the actor and its timer using [`Self::DEFAULT_RESTART_LIMIT`],
@@ -90,12 +145,13 @@ impl<A> PeriodicActor<A> {
 
 /// The method-actor behavior of a [`PeriodicActor`]: each call runs its
 /// method, and each tick runs `tick`.
-pub(crate) struct TickingMethodActor<A> {
+pub(crate) struct TickingMethodActor<A, Tick> {
     state: A,
-    tick: fn(&mut A) -> Answer,
+    tick: Tick,
+    initial_tick: InitialTick,
 }
 
-impl<A> BehaviorBase for TickingMethodActor<A> {
+impl<A, Tick> BehaviorBase for TickingMethodActor<A, Tick> {
     type Base = Self;
 
     fn base(&self) -> &Self {
@@ -104,49 +160,55 @@ impl<A> BehaviorBase for TickingMethodActor<A> {
 }
 
 /// Speaks [`MethodActor`]'s own protocol, so the actor's client reaches it.
-impl<A: MethodCalls> Behavior for TickingMethodActor<A> {
+impl<A: MethodCalls, Tick: TickAction<A>> Behavior for TickingMethodActor<A, Tick> {
     type Protocol = MethodActor<A>;
-    type Event = User<MailAddr, A::Call>;
-    type Sends = InterpreterRequests<Answer>;
+    type Event = MethodEvent<A>;
+    type Sends = InterpreterRequests<ActorAnswer<A>>;
     type Ph = Never;
     type Error = Never;
     type Birth = NoBirths;
 
     fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        Ok(Actions::cont())
+        Ok(match self.initial_tick {
+            InitialTick::AfterInterval => Actions::cont(),
+            InitialTick::Immediate => Self::on_tick(self),
+        })
     }
 
     fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        Ok(Actions::send(InterpreterRequests::one(
-            self.state.answer(event.message),
-        )))
+        Ok(Actions::send(InterpreterRequests::one(fold_method_event(
+            &mut self.state,
+            event,
+        ))))
     }
 }
 
-impl<A: MethodCalls> TickingMethodActor<A> {
+impl<A: MethodCalls, Tick: TickAction<A>> TickingMethodActor<A, Tick> {
     fn on_tick(
         actor: &mut Self,
-    ) -> Actions<MailAddr, Never, InterpreterRequests<Answer>, NoBirths> {
-        Actions::send(InterpreterRequests::one((actor.tick)(&mut actor.state)))
+    ) -> Actions<MailAddr, Never, InterpreterRequests<ActorAnswer<A>>, NoBirths> {
+        Actions::send(InterpreterRequests::one(actor.tick.tick(&mut actor.state)))
     }
 }
 
 /// One member of a [`PeriodicActor`]: the ticking actor under its timer.
-pub(crate) type PeriodicMember<A> = StopOnShutdown<Periodic<TickingMethodActor<A>>>;
+pub(crate) type PeriodicMember<A, Tick> = StopOnShutdown<Periodic<TickingMethodActor<A, Tick>>>;
 
 /// The registered state, interval and tick each member starts from.
 #[derive(Clone, Debug)]
-pub(crate) struct Ticking<A> {
+pub(crate) struct Ticking<A, Tick> {
     state: A,
     interval: Duration,
-    tick: fn(&mut A) -> Answer,
+    tick: Tick,
+    initial_tick: InitialTick,
 }
 
-impl<A: MethodCalls> Ticking<A> {
-    fn into_member(self) -> PeriodicMember<A> {
+impl<A: MethodCalls, Tick: TickAction<A>> Ticking<A, Tick> {
+    fn into_member(self) -> PeriodicMember<A, Tick> {
         let actor = TickingMethodActor {
             state: self.state,
             tick: self.tick,
+            initial_tick: self.initial_tick,
         };
         StopOnShutdown::new(Periodic::new(
             actor,
@@ -156,27 +218,29 @@ impl<A: MethodCalls> Ticking<A> {
     }
 }
 
-impl<A> MemberSource for Ticking<A>
+impl<A, Tick> MemberSource for Ticking<A, Tick>
 where
     A: MethodCalls + Clone,
-    PeriodicMember<A>: RootBehavior,
+    Tick: TickAction<A>,
+    PeriodicMember<A, Tick>: RootBehavior,
 {
-    type Member = PeriodicMember<A>;
+    type Member = PeriodicMember<A, Tick>;
 
-    fn member(&self) -> PeriodicMember<A> {
+    fn member(&self) -> PeriodicMember<A, Tick> {
         self.clone().into_member()
     }
 }
 
-impl<A> StartRegistration for PeriodicActor<A>
+impl<A, Tick> StartRegistration for PeriodicActor<A, Tick>
 where
     A: MethodCalls + RegisteredActor + Clone,
+    Tick: TickAction<A>,
     ProtocolOf<A>: Protocol<Msg = A::Call>,
-    PeriodicMember<A>: RootBehavior
+    PeriodicMember<A, Tick>: RootBehavior
         + Behavior<Protocol = ProtocolOf<A>>
         + LaunchOn<AppSpaces>
         + ShutdownLane<Outermost>,
-    StableProxy<PeriodicMember<A>, ImmediateStartup>: Behavior<
+    StableProxy<PeriodicMember<A, Tick>, ImmediateStartup>: Behavior<
             Protocol = ProtocolOf<A>,
             Event: Send,
             Sends: Send,
@@ -184,8 +248,9 @@ where
             Ph: Send,
             Birth: BirthMode<Child: Send>,
         >,
-    SupervisorOf<PeriodicMember<A>, Ticking<A>>: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
-    <SupervisorOf<PeriodicMember<A>, Ticking<A>> as Behavior>::Protocol:
+    SupervisorOf<PeriodicMember<A, Tick>, Ticking<A, Tick>>:
+        LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    <SupervisorOf<PeriodicMember<A, Tick>, Ticking<A, Tick>> as Behavior>::Protocol:
         Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
     type Actor = A;
@@ -193,20 +258,24 @@ where
     async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
         let Self { source, recovery } = self;
         match recovery {
-            Some(limit) => start_supervised::<A, Ticking<A>>(source, limit, custody).await,
+            Some(limit) => {
+                let host = Arc::clone(&custody.host().spaces);
+                start_supervised::<A, Ticking<A, Tick>, _>(source, limit, host, custody).await
+            }
             None => start_unsupervised(source, custody).await,
         }
     }
 }
 
-fn start_unsupervised<A>(
-    source: Ticking<A>,
+fn start_unsupervised<A, Tick>(
+    source: Ticking<A, Tick>,
     custody: &mut Custody,
 ) -> impl Future<Output = Result<Started<A>, StartupRefusal>> + Send + '_
 where
     A: MethodCalls + RegisteredActor,
+    Tick: TickAction<A>,
     ProtocolOf<A>: Protocol<Msg = A::Call>,
-    PeriodicMember<A>: RootBehavior
+    PeriodicMember<A, Tick>: RootBehavior
         + Behavior<Protocol = ProtocolOf<A>>
         + LaunchOn<AppSpaces>
         + ShutdownLane<Outermost>,

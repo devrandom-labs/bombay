@@ -26,7 +26,7 @@ use bombay::behavior::{
 use bombay::pool::queue::AdmissionRejection;
 use bombay::prelude::*;
 use bombay::{
-    ActorFailureAssessment, Answer, LaunchPhase, LocalClient, MailboxCapacity, RetirementAssessment,
+    ActorFailureAssessment, LaunchPhase, LocalClient, MailboxCapacity, RetirementAssessment,
 };
 use tokio::sync::Barrier;
 use tokio::sync::mpsc::{Receiver as AsyncReceiver, Sender as AsyncSender, channel};
@@ -436,7 +436,7 @@ impl RegisteredActor for UnstartableSupervised {
 impl MethodCalls for UnstartableSupervised {
     type Call = Never;
 
-    fn answer(&mut self, call: Never) -> Answer {
+    fn answer(&mut self, call: Never) -> ActorAnswer<Self> {
         match call {}
     }
 }

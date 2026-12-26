@@ -13,12 +13,13 @@ use super::actor::{ActorRef, LocalCallError, MethodCalls, ProtocolOf, Registered
 use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
 use super::keyed_pool::{KeyedPoolRef, KeyedPooled, StartedKeyedPool};
 use super::registration::{
-    Registration, StartEntry, StartRegistration, StartRegistrations, Started, StartupError,
-    StartupRefusal,
+    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, Started,
+    StartupError, StartupRefusal,
 };
 use super::remote_refs::{
     RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef, actor_operation_policy,
 };
+use super::remote_topic_actor::TopicActor;
 use super::{App, Custody, PeriodicActor, Pooled, RunningApp, Supervised};
 #[cfg(feature = "durable")]
 use crate::domain::placement::Holder;
@@ -30,10 +31,11 @@ use crate::ports::identity::{
     ActorName, AdvertisedProtocol, DeploymentMode, ForwardingSupport, IdentityNameError, NodeAid,
     OperationPermission, ScopedActorId,
 };
+use crate::ports::topic::TopicCheckpointPort;
 use crate::remote_adapter::{
     CallOutput, Exposure, FanOutCaller, ForwardingConfig, ForwardingMode, InboundCall, Mesh,
     MeshCloseError, MeshControl, MeshIdentity, MeshStartupError, OperationMutability,
-    PlacedSessionEnd, RemoteCaller, RemoteRefusal, Responder, actor_key,
+    PlacedSessionEnd, RemoteCaller, RemoteRefusal, Responder, ResponderFailure, actor_key,
 };
 use crate::terminal::ShutdownReport;
 
@@ -358,6 +360,21 @@ pub enum DispatchError {
     Local(#[from] LocalCallError),
 }
 
+impl DispatchError {
+    /// Only a pool that shed the call proves the method never ran here.
+    const fn failure(&self) -> ResponderFailure {
+        match self {
+            Self::Local(local) if local.is_overloaded() => ResponderFailure::Overloaded,
+            Self::UnknownMethod(_)
+            | Self::Arguments(_)
+            | Self::BinaryArguments(_)
+            | Self::Output(_)
+            | Self::BinaryOutput(_)
+            | Self::Local(_) => ResponderFailure::Unproven,
+        }
+    }
+}
+
 /// An actor whose methods peers on the mesh can call.
 ///
 /// `#[bombay::actor(remote)]` implements this trait: arguments and outputs
@@ -414,8 +431,20 @@ impl<A> Supervised<A> {
     }
 }
 
-impl<A> PeriodicActor<A> {
+impl<A, Tick> PeriodicActor<A, Tick> {
     /// Make this periodic actor callable by peers once registered.
+    pub fn expose(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed { registration: self }
+    }
+}
+
+impl<A, Payload, OnMessage, Checkpoints: TopicCheckpointPort, OnNotice>
+    TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
+{
+    /// Make this topic actor callable by peers once registered.
     pub fn expose(self) -> Exposed<Self>
     where
         A: RemoteActor,
@@ -481,7 +510,8 @@ impl<Actor, Key, Store, Identity> Registration<Store, Identity, ExposedRegistrat
 where
     Actor: KeyedRemoteActor<RouteKey = Key>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    KeyedPooled<Actor, Key>: StartEntry<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
+    KeyedPooled<Actor, Key>: StartEntry<Identity>
+        + RegistrationSlot<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
     ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
     Identity: Meshed,
 {
@@ -505,6 +535,10 @@ where
 {
     type Error = DispatchError;
 
+    fn failure(&self, error: &DispatchError) -> ResponderFailure {
+        error.failure()
+    }
+
     fn required_permission(&self, method: &str) -> Option<OperationPermission> {
         Actor::operation_permission(method)
     }
@@ -521,19 +555,38 @@ where
     }
 }
 
-impl<Actor, Key> StartEntry for ExposedKeyed<Actor, Key>
+impl<Actor, Key, Identity> StartEntry<Identity> for ExposedKeyed<Actor, Key>
 where
     Actor: KeyedRemoteActor<RouteKey = Key>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    KeyedPooled<Actor, Key>: StartEntry<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
+    KeyedPooled<Actor, Key>: StartEntry<Identity>
+        + RegistrationSlot<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+    Identity: AppIdentity,
+{
+    fn check(&self) -> Result<(), StartupRefusal> {
+        StartEntry::<Identity>::check(&self.registration)
+    }
+
+    fn start<'a>(
+        self,
+        custody: &'a mut Custody,
+        identity: &'a Identity::Running,
+    ) -> impl Future<Output = Result<StartedKeyedPool<Actor, Key>, StartupRefusal>> + Send + 'a
+    {
+        StartEntry::<Identity>::start(self.registration, custody, identity)
+    }
+}
+
+impl<Actor, Key> RegistrationSlot for ExposedKeyed<Actor, Key>
+where
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
     ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
 {
     type Key = Actor;
     type Started = StartedKeyedPool<Actor, Key>;
-
-    fn check(&self) -> Result<(), StartupRefusal> {
-        StartEntry::check(&self.registration)
-    }
+    type Start = Standalone;
 
     fn exposed_protocol() -> Option<&'static str> {
         Some(<Actor as RemoteProtocol>::PROTOCOL)
@@ -541,14 +594,6 @@ where
 
     fn exposed_schema_version() -> NonZeroU64 {
         <Actor as RemoteProtocol>::SCHEMA_VERSION
-    }
-
-    fn start(
-        self,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<StartedKeyedPool<Actor, Key>, StartupRefusal>> + Send + '_
-    {
-        StartEntry::start(self.registration, custody)
     }
 
     async fn expose<Id: MeshIdentity>(
@@ -570,8 +615,8 @@ pub enum ExposedRegistration {}
 
 impl<R, Store, Identity> Registration<Store, Identity, ExposedRegistration> for Exposed<R>
 where
-    R: StartRegistration,
-    R::Actor: RemoteActor,
+    R: StartEntry<Identity> + RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
+    R::Key: RemoteActor,
     Identity: Meshed,
 {
     type Entry = Self;
@@ -587,6 +632,10 @@ struct Dispatcher<A: RegisteredActor> {
 
 impl<A: RemoteActor> Responder for Dispatcher<A> {
     type Error = DispatchError;
+
+    fn failure(&self, error: &DispatchError) -> ResponderFailure {
+        error.failure()
+    }
 
     fn required_permission(&self, method: &str) -> Option<OperationPermission> {
         A::operation_permission(method)
@@ -604,41 +653,50 @@ impl<A: RemoteActor> Responder for Dispatcher<A> {
     }
 }
 
-impl<R> StartEntry for Exposed<R>
+impl<R, Identity> StartEntry<Identity> for Exposed<R>
 where
-    R: StartRegistration,
-    R::Actor: RemoteActor,
+    R: StartEntry<Identity> + RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
+    R::Key: RemoteActor,
+    Identity: AppIdentity,
 {
-    type Key = R::Actor;
-    type Started = Started<R::Actor>;
-
     fn check(&self) -> Result<(), StartupRefusal> {
-        StartRegistration::check(&self.registration)
+        StartEntry::<Identity>::check(&self.registration)
     }
 
+    fn start<'a>(
+        self,
+        custody: &'a mut Custody,
+        identity: &'a Identity::Running,
+    ) -> impl Future<Output = Result<Started<R::Key>, StartupRefusal>> + Send + 'a {
+        StartEntry::<Identity>::start(self.registration, custody, identity)
+    }
+}
+
+impl<R> RegistrationSlot for Exposed<R>
+where
+    R: RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
+    R::Key: RemoteActor,
+{
+    type Key = R::Key;
+    type Started = Started<R::Key>;
+    type Start = Standalone;
+
     fn exposed_protocol() -> Option<&'static str> {
-        Some(<R::Actor as RemoteProtocol>::PROTOCOL)
+        Some(<R::Key as RemoteProtocol>::PROTOCOL)
     }
 
     fn exposed_schema_version() -> NonZeroU64 {
-        <R::Actor as RemoteProtocol>::SCHEMA_VERSION
-    }
-
-    fn start(
-        self,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<Started<R::Actor>, StartupRefusal>> + Send + '_ {
-        StartRegistration::start(self.registration, custody)
+        <R::Key as RemoteProtocol>::SCHEMA_VERSION
     }
 
     async fn expose<Id: MeshIdentity>(
-        started: &Started<R::Actor>,
+        started: &Started<R::Key>,
         mesh: &Arc<Mesh<Id>>,
     ) -> Result<Option<Exposure>, MeshStartupError> {
         let responder = Dispatcher {
-            actor: ActorRef::<R::Actor>::new(started.client.clone()),
+            actor: ActorRef::<R::Key>::new(started.client.clone()),
         };
-        mesh.expose(<R::Actor as RemoteProtocol>::PROTOCOL, responder)
+        mesh.expose(<R::Key as RemoteProtocol>::PROTOCOL, responder)
             .await
             .map(Some)
     }

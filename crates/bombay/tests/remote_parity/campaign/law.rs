@@ -86,12 +86,14 @@ impl CampaignMethod {
 /// - `Err(RemoteCallError::Refused(r))` -> `RefusedPreSend(PreSendRefusal::from(r))`
 /// - `Err(RemoteCallError::Denied(_))` -> `Denied`
 /// - `Err(RemoteCallError::Uncertain(_))` -> `Uncertain`
+/// - `Err(RemoteCallError::Overloaded)` -> `Overloaded`
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) enum CallerOutcome {
     Completed(u64),
     Denied,
     RefusedPreSend(PreSendRefusal),
     Uncertain,
+    Overloaded,
 }
 
 /// Total projection of `RemoteCallError::Protection` + all 17 [`RemoteRefusal`] variants.
@@ -149,6 +151,7 @@ pub(super) fn classify_remote_call<ProviderError: Error + 'static>(
         }
         Err(RemoteCallError::Denied(_)) => CallerOutcome::Denied,
         Err(RemoteCallError::Uncertain(_)) => CallerOutcome::Uncertain,
+        Err(RemoteCallError::Overloaded) => CallerOutcome::Overloaded,
     }
 }
 

@@ -12,7 +12,8 @@ use super::envelope;
 use super::ingress::Charged;
 use super::json;
 use super::mesh::{
-    Admission, CallOutput, EncodedOutput, Mesh, MeshCloseError, MeshIdentity, Responder, Sealed,
+    Admission, CallOutput, EncodedOutput, Mesh, MeshCloseError, MeshIdentity, Responder,
+    ResponderFailure, Sealed,
 };
 use crate::domain::wire::query::{
     CommittedFraming, ExpectedEpoch, MilestoneMode, OwnershipEpoch, QueryWireDirective,
@@ -139,6 +140,48 @@ async fn send_accepted_milestone<Id: MeshIdentity>(
     Some(())
 }
 
+/// Check that this node still hosts `binding` under the epoch it admitted.
+///
+/// A node that lost the actor while the call ran or waited proves nothing
+/// about the call, so it answers nothing.
+fn recheck_hosting<Id: MeshIdentity>(
+    mesh: &Mesh<Id>,
+    binding: &RequestBinding,
+    directive: QueryWireDirective,
+    hosting_epoch: Option<OwnershipEpoch>,
+) -> Option<()> {
+    let post_expected = hosting_epoch.map_or(directive.expected_epoch(), ExpectedEpoch::Exact);
+    matches!(
+        mesh.identity_ref().authorize_hosting(binding, post_expected),
+        Ok(current) if current == hosting_epoch
+    )
+    .then_some(())
+}
+
+/// Seal the proof that this node shed `binding` before any method ran.
+///
+/// Unlike a committed reply, an oversized overload reply is dropped here: it
+/// carries no output the caller could be owed an exact wire-limit refusal for.
+async fn seal_overloaded_reply<Id: MeshIdentity>(
+    mesh: &Mesh<Id>,
+    binding: &RequestBinding,
+    directive: QueryWireDirective,
+    hosting_epoch: Option<OwnershipEpoch>,
+    responder: &ResponderIdentity,
+) -> Option<Sealed> {
+    recheck_hosting(mesh, binding, directive, hosting_epoch)?;
+    let overloaded = envelope::encode_overloaded_reply(binding, responder).ok()?;
+    if overloaded.len() > mesh.limits_ref().input_bytes.get() {
+        return None;
+    }
+    let sealed = mesh
+        .seal(overloaded, ProofSubject::Reply(binding))
+        .await
+        .ok()?;
+    json::check(&sealed.protected, &sealed.proof, mesh.limits_ref()).ok()?;
+    Some(sealed)
+}
+
 async fn seal_committed_reply<Id: MeshIdentity>(
     mesh: &Mesh<Id>,
     binding: &RequestBinding,
@@ -147,13 +190,7 @@ async fn seal_committed_reply<Id: MeshIdentity>(
     responder: &ResponderIdentity,
     output: &CallOutput,
 ) -> Option<Sealed> {
-    let post_expected = hosting_epoch.map_or(directive.expected_epoch(), ExpectedEpoch::Exact);
-    if !matches!(
-        mesh.identity_ref().authorize_hosting(binding, post_expected),
-        Ok(current) if current == hosting_epoch
-    ) {
-        return None;
-    }
+    recheck_hosting(mesh, binding, directive, hosting_epoch)?;
     let framing = if matches!(
         directive,
         QueryWireDirective::Command {
@@ -248,19 +285,28 @@ async fn answer<Id: MeshIdentity, R: Responder>(
             {
                 return;
             }
-            let Ok(output) = route.responder.respond(call).await else {
-                return;
+            let sealed = match route.responder.respond(call).await {
+                Ok(output) => {
+                    seal_committed_reply(
+                        &mesh,
+                        &binding,
+                        directive,
+                        hosting_epoch,
+                        &responder,
+                        &output,
+                    )
+                    .await
+                }
+                Err(error) => match route.responder.failure(&error) {
+                    ResponderFailure::Overloaded => {
+                        seal_overloaded_reply(&mesh, &binding, directive, hosting_epoch, &responder)
+                            .await
+                    }
+                    // An unanswered call leaves its caller uncertain.
+                    ResponderFailure::Unproven => None,
+                },
             };
-            let Some(sealed) = seal_committed_reply(
-                &mesh,
-                &binding,
-                directive,
-                hosting_epoch,
-                &responder,
-                &output,
-            )
-            .await
-            else {
+            let Some(sealed) = sealed else {
                 return;
             };
             sealed

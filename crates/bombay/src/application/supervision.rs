@@ -6,6 +6,7 @@ use core::future::{Future, IntoFuture};
 use core::pin::pin;
 use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use behavior::{
     ActionItem, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BirthMode, Delivery,
@@ -29,8 +30,7 @@ use behavior_actors::worker::{
 
 use super::actor::{BehaviorOf, LocalClient, ProtocolOf, RegisteredActor};
 use super::registration::{StartRegistration, Started, StartupRefusal};
-use super::root::start_root;
-use super::root::{LaunchOn, Outermost, RootBehavior, ShutdownLane};
+use super::root::{LaunchOn, Outermost, RootBehavior, ShutdownLane, start_root_on};
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
@@ -388,7 +388,8 @@ where
         custody: &mut Custody,
     ) -> impl Future<Output = Result<Started<A>, StartupRefusal>> + Send + '_ {
         let Self { state, limit } = self;
-        start_supervised::<A, Fresh<A>>(Fresh { state }, limit, custody)
+        let host = Arc::clone(&custody.host().spaces);
+        start_supervised::<A, Fresh<A>, _>(Fresh { state }, limit, host, custody)
     }
 }
 
@@ -398,13 +399,15 @@ where
     clippy::manual_async_fn,
     reason = "the declared Send bound spares generic callers from proving the future Send through auto-trait leakage"
 )]
-pub(crate) fn start_supervised<A, Source>(
+pub(crate) fn start_supervised<A, Source, Host>(
     source: Source,
     limit: RestartLimit,
+    host: Arc<Host>,
     custody: &mut Custody,
 ) -> impl Future<Output = Result<Started<A>, StartupRefusal>> + Send + '_
 where
     A: RegisteredActor,
+    Host: Send + Sync + 'static,
     Source: MemberSource<Member: Behavior<Protocol = ProtocolOf<A>>>,
     StableProxy<Source::Member, ImmediateStartup>: Behavior<
             Protocol = ProtocolOf<A>,
@@ -414,7 +417,7 @@ where
             Ph: Send,
             Birth: BirthMode<Child: Send>,
         >,
-    SupervisorOf<Source::Member, Source>: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    SupervisorOf<Source::Member, Source>: LaunchOn<Host> + ShutdownLane<Outermost>,
     <SupervisorOf<Source::Member, Source> as Behavior>::Protocol:
         Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
@@ -449,9 +452,15 @@ where
             Ok(inner) => StopOnShutdown::new(SettledSupervisor { inner }),
             Err(rejected) => match rejected.workers.reason {},
         };
-        let root = start_root(actor, supervisor, Box::new(keep_unread), custody)
-            .await
-            .map_err(|refusal| refusal.of(actor))?;
+        let root = Box::pin(start_root_on::<_, _, Outermost>(
+            actor,
+            supervisor,
+            host,
+            Box::new(keep_unread),
+            custody,
+        ))
+        .await
+        .map_err(|refusal| refusal.of(actor))?;
         let supervisor = root.endpoint.established_recipient();
         let termination = root.endpoint.termination_observation();
         // From here the supervisor runs: the application retires it with

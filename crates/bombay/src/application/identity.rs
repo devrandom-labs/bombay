@@ -60,6 +60,20 @@ pub(crate) trait AppIdentity: Send + 'static {
     fn close(running: Self::Running) -> impl Future<Output = Result<(), CloseFailure>> + Send;
 }
 
+/// The identity of an [`App`](super::App) as generic code names it: `()`, or
+/// with `remote` the identity `App::identity` set.
+///
+/// Sealed: every identity an application accepts implements it, and no other
+/// type can. Bound a generic [`StartupBuilder`](super::StartupBuilder) or
+/// [`AppSubsystem`](super::AppSubsystem) on it.
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+pub trait ApplicationIdentity: AppIdentity {}
+
+impl<Identity: AppIdentity> ApplicationIdentity for Identity {}
+
 impl AppIdentity for () {
     type Running = ();
 

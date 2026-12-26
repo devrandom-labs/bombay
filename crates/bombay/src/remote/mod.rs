@@ -30,7 +30,7 @@ pub use mesh::{
     MeshControlError, MeshIdentity, MeshStartupError, MeshWireLimits, RemoteCallError,
     RemoteRefusal, RemoteUncertainty, TopicSubscriberEvictionReport,
 };
-pub(crate) use mesh::{Exposure, Mesh, Responder, actor_key};
+pub(crate) use mesh::{Exposure, Mesh, Responder, ResponderFailure, actor_key};
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 pub use network::{
@@ -57,12 +57,14 @@ pub use query_execution::{
 };
 pub(crate) use session::TransportSession;
 pub use startup::TransportStartupError;
-pub(crate) use topic::{DeferredTopicGate, TopicSubscriberOpenRequest};
+pub(crate) use topic::{
+    CheckpointCommit, DeferredTopicGate, TopicSubscriberOpenRequest, commit_advance,
+};
 pub use topic::{
     NoCheckpoint, TopicCapabilityService, TopicCheckpointCommitError, TopicDelivery,
-    TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicReplayCompleteness,
-    TopicReplayError, TopicReplayedFrame, TopicSubscribeError, TopicSubscriber,
-    TopicSubscriberMatch, TopicSubscriptionAdmission,
+    TopicHealingLimits, TopicMatchError, TopicPublishError, TopicPublisher, TopicPublisherMeta,
+    TopicPullSource, TopicRecv, TopicReplayCompleteness, TopicReplayError, TopicReplayedFrame,
+    TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch, TopicSubscriptionAdmission,
 };
 
 pub use crate::domain::wire::query::{
@@ -70,15 +72,15 @@ pub use crate::domain::wire::query::{
     CollectedRead, CollectionCompleteness, CollectorDecision, CommandExpectedEpoch,
     CommittedFraming, CommittedReplyFrame, DecodedReplyFrame, DuplicateResponderPolicy,
     ExpectedEpoch, FanOutCollector, FanOutDecision, FanOutTargetPolicy, MilestoneMode,
-    OperationMutability, OwnedResponderAuthority, OwnershipEpoch, PeerFanOutOutcome,
-    QueryCodecError, QueryCollectionError, QueryFinishError, QueryKind, QueryLimits, QueryRefusal,
-    QueryTargetPolicy, QueryWireDirective, QueryWireKind, ReadConsolidation, ReplyCollector,
-    ReplyConsolidationPolicy, ReplyMilestoneKind, ReplyObservation, ResponderDenial,
-    ResponderGrantAuthority, ResponderGrantRefusal, ResponderIdentity, ResponderKey,
-    ResponderReply, StreamTermination, VerifiedReplyFrame, WireExpectedEpoch, WireQueryDirective,
-    WireResponderGrant, decode_query_directive, decode_reply_frame, decode_responder_grant,
-    encode_query_directive, encode_responder_grant, verify_denial_responder_grant,
-    verify_responder_grant,
+    OperationMutability, OverloadedReplyFrame, OwnedResponderAuthority, OwnershipEpoch,
+    PeerFanOutOutcome, QueryCodecError, QueryCollectionError, QueryFinishError, QueryKind,
+    QueryLimits, QueryRefusal, QueryTargetPolicy, QueryWireDirective, QueryWireKind,
+    ReadConsolidation, ReplyCollector, ReplyConsolidationPolicy, ReplyMilestoneKind,
+    ReplyObservation, ResponderDenial, ResponderGrantAuthority, ResponderGrantRefusal,
+    ResponderIdentity, ResponderKey, ResponderReply, StreamTermination, VerifiedReplyFrame,
+    WireExpectedEpoch, WireQueryDirective, WireResponderGrant, decode_query_directive,
+    decode_reply_frame, decode_responder_grant, encode_query_directive, encode_responder_grant,
+    verify_denial_responder_grant, verify_responder_grant,
 };
 pub use crate::domain::wire::{discovery, json, key, query, topic as topic_wire};
 pub use crate::ports::identity::{

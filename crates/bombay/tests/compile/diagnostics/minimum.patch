@@ -44,8 +44,8 @@
     |
     | / impl<R, Store, Identity> Registration<Store, Identity, ExposedRegistration> for Exposed<R>
 @@ -17,9 +17,7 @@
-    | |     R: StartRegistration,
-    | |     R::Actor: RemoteActor,
+    | |     R: StartEntry<Identity> + RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
+    | |     R::Key: RemoteActor,
     | |     Identity: Meshed,
 -   | |_______________------^
 -   |                 |

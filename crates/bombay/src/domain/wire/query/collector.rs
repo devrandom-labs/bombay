@@ -1,6 +1,5 @@
 use core::fmt;
 use core::mem;
-use core::num::NonZeroUsize;
 use std::collections::BTreeMap;
 
 use crate::domain::auth::AuthorizationDenial;
@@ -105,6 +104,10 @@ pub enum VerifiedReplyFrame<Output> {
         responder: ResponderIdentity,
         denial: AuthorizationDenial,
     },
+    /// The responder shed the call before any method ran.
+    Overloaded {
+        responder: ResponderIdentity,
+    },
 }
 
 impl<Output> VerifiedReplyFrame<Output> {
@@ -112,7 +115,8 @@ impl<Output> VerifiedReplyFrame<Output> {
         match self {
             Self::Accepted { responder }
             | Self::Committed { responder, .. }
-            | Self::Denied { responder, .. } => responder,
+            | Self::Denied { responder, .. }
+            | Self::Overloaded { responder } => responder,
         }
     }
 }
@@ -170,6 +174,12 @@ pub enum CollectedQuery<Output> {
         responder: ResponderIdentity,
         denial: AuthorizationDenial,
     },
+    /// The verified responder shed the query before any method ran.
+    Overloaded {
+        /// The `Accepted` milestone the responder streamed before it shed the command.
+        accepted: Option<AcceptedMilestone>,
+        responder: ResponderIdentity,
+    },
 }
 
 /// Failure outcome returned by [`ReplyCollector::finish`].
@@ -206,6 +216,10 @@ enum CommandCollectorState<Output> {
         responder: ResponderIdentity,
         denial: AuthorizationDenial,
     },
+    Overloaded {
+        accepted: Option<AcceptedMilestone>,
+        responder: ResponderIdentity,
+    },
 }
 
 #[derive(Debug)]
@@ -216,6 +230,9 @@ enum ReadCollectorState<Output> {
     Denied {
         responder: ResponderIdentity,
         denial: AuthorizationDenial,
+    },
+    Overloaded {
+        responder: ResponderIdentity,
     },
 }
 
@@ -238,7 +255,7 @@ enum CollectorState<Output> {
 /// Per-query pure `sans-IO` reply-stream state machine (`Command` and single-peer `Read`).
 ///
 /// Type-safe constructors ([`Self::command`] and [`Self::read`]) make passing `FanOutRead`
-/// unrepresentable here; cross-peer fan-out aggregation lives in [`FanOutCollector`].
+/// unrepresentable here; cross-peer fan-out aggregation lives in [`super::FanOutCollector`].
 #[derive(Debug)]
 pub struct ReplyCollector<Output, Cause> {
     limits: QueryLimits,
@@ -308,6 +325,9 @@ fn observe_active_conflict<Output, Cause>(
             }
             | CommandCollectorState::Denied {
                 responder: first, ..
+            }
+            | CommandCollectorState::Overloaded {
+                responder: first, ..
             } => same_or_duplicate(
                 &responder,
                 first,
@@ -318,6 +338,50 @@ fn observe_active_conflict<Output, Cause>(
             *unverified_count = unverified_count.saturating_add(1);
             first_refusal.get_or_insert(cause);
             CollectorDecision::Continue
+        }
+    }
+}
+
+/// Fold `frame` into a collector that holds `accepted` and no terminal reply.
+fn observe_after_acceptance<Output>(
+    duplicates: DuplicateResponderPolicy,
+    progress: &mut CommandCollectorState<Output>,
+    accepted: AcceptedMilestone,
+    frame: VerifiedReplyFrame<Output>,
+) -> CollectorDecision {
+    match frame {
+        VerifiedReplyFrame::Accepted { responder } => same_or_duplicate(
+            &responder,
+            &accepted.responder,
+            QueryCollectionError::DuplicateMilestone,
+        ),
+        VerifiedReplyFrame::Committed { responder, output } => {
+            if responder == accepted.responder {
+                *progress = CommandCollectorState::Committed {
+                    accepted: Some(accepted),
+                    responder,
+                    output,
+                };
+                settle_or_continue(duplicates)
+            } else {
+                CollectorDecision::Abort(QueryCollectionError::DuplicateResponder)
+            }
+        }
+        VerifiedReplyFrame::Denied { responder, .. } => same_or_duplicate(
+            &responder,
+            &accepted.responder,
+            QueryCollectionError::MilestoneOutOfOrder,
+        ),
+        VerifiedReplyFrame::Overloaded { responder } => {
+            if responder == accepted.responder {
+                *progress = CommandCollectorState::Overloaded {
+                    accepted: Some(accepted),
+                    responder,
+                };
+                settle_or_continue(duplicates)
+            } else {
+                CollectorDecision::Abort(QueryCollectionError::DuplicateResponder)
+            }
         }
     }
 }
@@ -348,19 +412,17 @@ fn observe_command_verified<Output>(
             };
             CollectorDecision::Continue
         }
-        (
-            CommandCollectorState::Accepted { accepted },
-            VerifiedReplyFrame::Accepted { responder },
-        ) => same_or_duplicate(
-            &responder,
-            &accepted.responder,
-            QueryCollectionError::DuplicateMilestone,
-        ),
+        (CommandCollectorState::Accepted { accepted }, frame) => {
+            observe_after_acceptance(duplicates, progress, accepted, frame)
+        }
         (
             CommandCollectorState::Committed {
                 responder: first, ..
             }
             | CommandCollectorState::Denied {
+                responder: first, ..
+            }
+            | CommandCollectorState::Overloaded {
                 responder: first, ..
             },
             VerifiedReplyFrame::Accepted { responder },
@@ -377,42 +439,30 @@ fn observe_command_verified<Output>(
             };
             settle_or_continue(duplicates)
         }
-        (
-            CommandCollectorState::Accepted { accepted },
-            VerifiedReplyFrame::Committed { responder, output },
-        ) => {
-            if responder == accepted.responder {
-                *progress = CommandCollectorState::Committed {
-                    accepted: Some(accepted),
-                    responder,
-                    output,
-                };
-                settle_or_continue(duplicates)
-            } else {
-                CollectorDecision::Abort(QueryCollectionError::DuplicateResponder)
-            }
-        }
         (CommandCollectorState::Waiting, VerifiedReplyFrame::Denied { responder, denial }) => {
             *progress = CommandCollectorState::Denied { responder, denial };
             settle_or_continue(duplicates)
         }
-        (
-            CommandCollectorState::Accepted { accepted },
-            VerifiedReplyFrame::Denied { responder, .. },
-        ) => same_or_duplicate(
-            &responder,
-            &accepted.responder,
-            QueryCollectionError::MilestoneOutOfOrder,
-        ),
+        (CommandCollectorState::Waiting, VerifiedReplyFrame::Overloaded { responder }) => {
+            *progress = CommandCollectorState::Overloaded {
+                accepted: None,
+                responder,
+            };
+            settle_or_continue(duplicates)
+        }
         (
             CommandCollectorState::Committed {
                 responder: first, ..
             }
             | CommandCollectorState::Denied {
                 responder: first, ..
+            }
+            | CommandCollectorState::Overloaded {
+                responder: first, ..
             },
             VerifiedReplyFrame::Committed { responder, .. }
-            | VerifiedReplyFrame::Denied { responder, .. },
+            | VerifiedReplyFrame::Denied { responder, .. }
+            | VerifiedReplyFrame::Overloaded { responder },
         ) => same_or_duplicate(
             &responder,
             &first,
@@ -446,7 +496,7 @@ fn observe_read_verified<Output>(
                     replies.push(reply);
                     CollectorDecision::Continue
                 }
-                ReadCollectorState::Denied { .. } => {
+                ReadCollectorState::Denied { .. } | ReadCollectorState::Overloaded { .. } => {
                     CollectorDecision::Abort(QueryCollectionError::DuplicateTerminalReply)
                 }
             }
@@ -466,7 +516,35 @@ fn observe_read_verified<Output>(
             }
             ReadCollectorState::Denied {
                 responder: first, ..
-            } => same_or_duplicate(
+            }
+            | ReadCollectorState::Overloaded { responder: first } => same_or_duplicate(
+                &responder,
+                first,
+                QueryCollectionError::DuplicateTerminalReply,
+            ),
+            ReadCollectorState::First(Some(_))
+            | ReadCollectorState::Latest(_)
+            | ReadCollectorState::All(_) => {
+                CollectorDecision::Abort(QueryCollectionError::DuplicateTerminalReply)
+            }
+        },
+        VerifiedReplyFrame::Overloaded { responder } => match progress {
+            ReadCollectorState::First(None) => {
+                *progress = ReadCollectorState::Overloaded { responder };
+                CollectorDecision::SettleNow
+            }
+            ReadCollectorState::Latest(map) if map.is_empty() => {
+                *progress = ReadCollectorState::Overloaded { responder };
+                CollectorDecision::Continue
+            }
+            ReadCollectorState::All(replies) if replies.is_empty() => {
+                *progress = ReadCollectorState::Overloaded { responder };
+                CollectorDecision::Continue
+            }
+            ReadCollectorState::Denied {
+                responder: first, ..
+            }
+            | ReadCollectorState::Overloaded { responder: first } => same_or_duplicate(
                 &responder,
                 first,
                 QueryCollectionError::DuplicateTerminalReply,
@@ -615,6 +693,13 @@ impl<Output, Cause> ReplyCollector<Output, Cause> {
                 CommandCollectorState::Denied { responder, denial } => {
                     Ok(CollectedQuery::Denied { responder, denial })
                 }
+                CommandCollectorState::Overloaded {
+                    accepted,
+                    responder,
+                } => Ok(CollectedQuery::Overloaded {
+                    accepted,
+                    responder,
+                }),
             },
             CollectorState::Active(ActiveCollector::Read(progress)) => {
                 let completeness = match termination {
@@ -624,6 +709,12 @@ impl<Output, Cause> ReplyCollector<Output, Cause> {
                 let replies = match progress {
                     ReadCollectorState::Denied { responder, denial } => {
                         return Ok(CollectedQuery::Denied { responder, denial });
+                    }
+                    ReadCollectorState::Overloaded { responder } => {
+                        return Ok(CollectedQuery::Overloaded {
+                            accepted: None,
+                            responder,
+                        });
                     }
                     ReadCollectorState::First(slot) => slot.into_iter().collect(),
                     ReadCollectorState::Latest(map) => map.into_values().collect(),
@@ -643,298 +734,5 @@ impl<Output, Cause> ReplyCollector<Output, Cause> {
                 }
             }
         }
-    }
-}
-
-/// Settled per-peer verified outcome fed into cross-peer [`FanOutCollector`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PeerFanOutOutcome<Output> {
-    Replied(Vec<ResponderReply<Output>>),
-    Denied(ResponderDenial),
-}
-
-/// Step directive returned by [`FanOutCollector::ingest`].
-#[must_use]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FanOutDecision {
-    /// Keep collecting from remaining peer tasks.
-    Continue,
-    /// Cross-peer bound or `FirstVerified` satisfied; abort remaining peer tasks without recording
-    /// cancelled peers as failures.
-    SettleNow,
-}
-
-/// Aggregated pure `sans-IO` fan-out outcome produced by [`FanOutCollector::finish`].
-#[must_use]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CollectedFanOut<Output> {
-    pub replies: Vec<ResponderReply<Output>>,
-    pub denials: Vec<ResponderDenial>,
-    pub completeness: CollectionCompleteness,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FanOutProgress {
-    Collecting,
-    BoundReached,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BoundedReadMode {
-    PreserveAll,
-    LatestByResponder,
-}
-
-#[derive(Debug)]
-enum RepliedSlot<Output> {
-    PreserveAll(Vec<ResponderReply<Output>>),
-    Latest(ResponderReply<Output>),
-}
-
-#[derive(Debug)]
-enum FanOutSlot<Output> {
-    Replied(RepliedSlot<Output>),
-    Denied(ResponderDenial),
-}
-
-#[derive(Debug)]
-enum FanOutState<Output> {
-    FirstVerified {
-        first_reply: Option<ResponderReply<Output>>,
-        denials: BTreeMap<ResponderKey, ResponderDenial>,
-    },
-    Bounded {
-        mode: BoundedReadMode,
-        slots: BTreeMap<ResponderKey, FanOutSlot<Output>>,
-    },
-}
-
-/// Cross-peer pure `sans-IO` fan-out aggregator isolating per-peer faults and enforcing
-/// `max_responders` and [`ReadConsolidation`] across peers (`QUERY-01..05`).
-#[derive(Debug)]
-pub struct FanOutCollector<Output> {
-    effective_cap: usize,
-    limits: QueryLimits,
-    progress: FanOutProgress,
-    state: FanOutState<Output>,
-}
-
-impl<Output> FanOutCollector<Output> {
-    /// Construct a new cross-peer fan-out collector bounded by `min(max_responders, limits.max_fan_out_responders)`.
-    #[must_use]
-    pub fn new(
-        consolidation: ReadConsolidation,
-        max_responders: NonZeroUsize,
-        limits: QueryLimits,
-    ) -> Self {
-        let state = match consolidation {
-            ReadConsolidation::FirstVerified => FanOutState::FirstVerified {
-                first_reply: None,
-                denials: BTreeMap::new(),
-            },
-            ReadConsolidation::None => FanOutState::Bounded {
-                mode: BoundedReadMode::PreserveAll,
-                slots: BTreeMap::new(),
-            },
-            ReadConsolidation::LatestByResponder => FanOutState::Bounded {
-                mode: BoundedReadMode::LatestByResponder,
-                slots: BTreeMap::new(),
-            },
-        };
-        Self {
-            effective_cap: max_responders
-                .get()
-                .min(limits.max_fan_out_responders.get()),
-            limits,
-            progress: FanOutProgress::Collecting,
-            state,
-        }
-    }
-
-    /// Ingest one settled peer's verified outcome; `remaining_peers` is the count of peer tasks
-    /// still in flight so [`CollectionCompleteness::ResponderBoundReached`] vs
-    /// [`CollectionCompleteness::Complete`] is classified accurately.
-    pub fn ingest(
-        &mut self,
-        outcome: PeerFanOutOutcome<Output>,
-        remaining_peers: usize,
-    ) -> FanOutDecision {
-        let bounds = FanOutBounds {
-            effective_cap: self.effective_cap,
-            max_fan_out: self.limits.max_fan_out_responders.get(),
-            max_replies: self.limits.max_replies_per_query.get(),
-            remaining_peers,
-        };
-        match &mut self.state {
-            FanOutState::FirstVerified {
-                first_reply,
-                denials,
-            } => ingest_first_verified(first_reply, denials, &mut self.progress, bounds, outcome),
-            FanOutState::Bounded { mode, slots } => {
-                ingest_bounded(*mode, slots, &mut self.progress, bounds, outcome)
-            }
-        }
-    }
-
-    /// Finalize the fan-out aggregation into replies, denials, and completeness status.
-    pub fn finish(self, termination: StreamTermination) -> CollectedFanOut<Output> {
-        let completeness = match (self.progress, termination) {
-            (FanOutProgress::BoundReached, _) => CollectionCompleteness::ResponderBoundReached,
-            (FanOutProgress::Collecting, StreamTermination::DeadlineExpired) => {
-                CollectionCompleteness::DeadlineExpired
-            }
-            (FanOutProgress::Collecting, StreamTermination::Closed) => {
-                CollectionCompleteness::Complete
-            }
-        };
-        match self.state {
-            FanOutState::FirstVerified {
-                first_reply,
-                denials,
-            } => CollectedFanOut {
-                replies: first_reply.into_iter().collect(),
-                denials: denials.into_values().collect(),
-                completeness,
-            },
-            FanOutState::Bounded { slots, .. } => {
-                let mut replies = Vec::new();
-                let mut denials = Vec::new();
-                for slot in slots.into_values() {
-                    match slot {
-                        FanOutSlot::Replied(RepliedSlot::PreserveAll(mut items)) => {
-                            replies.append(&mut items);
-                        }
-                        FanOutSlot::Replied(RepliedSlot::Latest(item)) => {
-                            replies.push(item);
-                        }
-                        FanOutSlot::Denied(denial) => denials.push(denial),
-                    }
-                }
-                CollectedFanOut {
-                    replies,
-                    denials,
-                    completeness,
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct FanOutBounds {
-    effective_cap: usize,
-    max_fan_out: usize,
-    max_replies: usize,
-    remaining_peers: usize,
-}
-
-fn ingest_first_verified<Output>(
-    first_reply: &mut Option<ResponderReply<Output>>,
-    denials: &mut BTreeMap<ResponderKey, ResponderDenial>,
-    progress: &mut FanOutProgress,
-    bounds: FanOutBounds,
-    outcome: PeerFanOutOutcome<Output>,
-) -> FanOutDecision {
-    if first_reply.is_some() {
-        *progress = FanOutProgress::BoundReached;
-        return FanOutDecision::SettleNow;
-    }
-    match outcome {
-        PeerFanOutOutcome::Replied(replies) => {
-            let mut iter = replies.into_iter();
-            if let Some(first) = iter.next() {
-                denials.remove(&first.responder.key());
-                *first_reply = Some(first);
-                if bounds.remaining_peers > 0 || iter.next().is_some() {
-                    *progress = FanOutProgress::BoundReached;
-                }
-                FanOutDecision::SettleNow
-            } else {
-                FanOutDecision::Continue
-            }
-        }
-        PeerFanOutOutcome::Denied(denial) => {
-            let key = denial.responder.key();
-            if !denials.contains_key(&key) {
-                if denials.len() == bounds.max_fan_out {
-                    *progress = FanOutProgress::BoundReached;
-                } else {
-                    denials.insert(key, denial);
-                }
-            }
-            FanOutDecision::Continue
-        }
-    }
-}
-
-fn ingest_bounded<Output>(
-    mode: BoundedReadMode,
-    slots: &mut BTreeMap<ResponderKey, FanOutSlot<Output>>,
-    progress: &mut FanOutProgress,
-    bounds: FanOutBounds,
-    outcome: PeerFanOutOutcome<Output>,
-) -> FanOutDecision {
-    if *progress == FanOutProgress::BoundReached {
-        return FanOutDecision::SettleNow;
-    }
-    match outcome {
-        PeerFanOutOutcome::Replied(incoming) => {
-            for reply in incoming {
-                let key = reply.responder.key();
-                if let Some(slot) = slots.get_mut(&key) {
-                    update_bounded_slot(slot, reply, bounds.max_replies);
-                } else {
-                    if slots.len() == bounds.effective_cap {
-                        *progress = FanOutProgress::BoundReached;
-                        return FanOutDecision::SettleNow;
-                    }
-                    let new_slot = match mode {
-                        BoundedReadMode::PreserveAll => {
-                            FanOutSlot::Replied(RepliedSlot::PreserveAll(vec![reply]))
-                        }
-                        BoundedReadMode::LatestByResponder => {
-                            FanOutSlot::Replied(RepliedSlot::Latest(reply))
-                        }
-                    };
-                    slots.insert(key, new_slot);
-                }
-            }
-        }
-        PeerFanOutOutcome::Denied(denial) => {
-            let key = denial.responder.key();
-            if !slots.contains_key(&key) {
-                if slots.len() == bounds.effective_cap {
-                    *progress = FanOutProgress::BoundReached;
-                    return FanOutDecision::SettleNow;
-                }
-                slots.insert(key, FanOutSlot::Denied(denial));
-            }
-        }
-    }
-    if slots.len() == bounds.effective_cap && bounds.remaining_peers > 0 {
-        *progress = FanOutProgress::BoundReached;
-        FanOutDecision::SettleNow
-    } else {
-        FanOutDecision::Continue
-    }
-}
-
-fn update_bounded_slot<Output>(
-    slot: &mut FanOutSlot<Output>,
-    reply: ResponderReply<Output>,
-    max_replies: usize,
-) {
-    match slot {
-        FanOutSlot::Replied(RepliedSlot::PreserveAll(existing)) => {
-            if existing.len() < max_replies {
-                existing.push(reply);
-            }
-        }
-        FanOutSlot::Replied(RepliedSlot::Latest(existing)) => {
-            if reply.responder.epoch >= existing.responder.epoch {
-                *existing = reply;
-            }
-        }
-        FanOutSlot::Denied(_) => {}
     }
 }

@@ -27,7 +27,9 @@ use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, ProtocolOf, RegisteredActor, closed,
 };
 use super::endpoint::EndpointRef;
-use super::registration::{RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal};
+use super::registration::{
+    RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
+};
 use super::root::{LaunchOn, Outermost, ShutdownLane, start_root};
 use super::supervision::{LifecycleDisposal, SettleLifecycle, SettledSupervisor};
 use super::{App, AppIdentity, Custody, RunningApp, actor_name};
@@ -247,10 +249,21 @@ pub(crate) struct StartedDynamicSupervisor<Child: RegisteredActor, Key> {
     allocations: ApplicationAddresses,
 }
 
-impl<Child, Key> StartEntry for DynamicSupervisorEntry<Child, Key>
+impl<Child, Key> RegistrationSlot for DynamicSupervisorEntry<Child, Key>
 where
     Child: RegisteredActor,
     Key: Clone + Ord + Send + Sync + 'static,
+{
+    type Key = DynamicSupervisorKey<Child, Key>;
+    type Started = StartedDynamicSupervisor<Child, Key>;
+    type Start = Standalone;
+}
+
+impl<Child, Key, Identity> StartEntry<Identity> for DynamicSupervisorEntry<Child, Key>
+where
+    Child: RegisteredActor,
+    Key: Clone + Ord + Send + Sync + 'static,
+    Identity: AppIdentity,
     StableProxy<BehaviorOf<Child>, ImmediateStartup>: Behavior<
             Protocol = ProtocolOf<Child>,
             Event: Send,
@@ -265,15 +278,16 @@ where
     DynamicManagementProtocol<Child, Key>:
         Protocol<Addr = MailAddr, Msg = DynamicCommandOf<Child, Key>>,
 {
-    type Key = DynamicSupervisorKey<Child, Key>;
-    type Started = StartedDynamicSupervisor<Child, Key>;
-
     fn check(&self) -> Result<(), StartupRefusal> {
         Ok(())
     }
 
-    async fn start(self, custody: &mut Custody) -> Result<Self::Started, StartupRefusal> {
-        let name = actor_name::<Self::Key>();
+    async fn start(
+        self,
+        custody: &mut Custody,
+        _identity: &Identity::Running,
+    ) -> Result<Self::Started, StartupRefusal> {
+        let name = actor_name::<<Self as RegistrationSlot>::Key>();
         let inner = directory::new(directory::Config {
             entries: self.policy.entries,
             startup: self.policy.startup,

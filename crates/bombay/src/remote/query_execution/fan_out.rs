@@ -665,6 +665,13 @@ fn map_peer_collection_result<Id: MeshIdentity, Output>(
             timing: FanOutTiming::WithinDeadline,
             outcome: PeerFanOutOutcome::Denied(ResponderDenial { responder, denial }),
         },
+        // An overloaded peer answered: it fails alone, holds no responder slot and keeps its
+        // cached route.
+        Ok(CollectedQuery::Overloaded { .. }) => PeerTaskResult::Failed {
+            peer,
+            error: RemoteCallError::Overloaded,
+            timing: FanOutTiming::WithinDeadline,
+        },
         Ok(CollectedQuery::Command(_)) => PeerTaskResult::Failed {
             peer,
             error: RemoteCallError::Uncertain(RemoteUncertainty::NoReply),

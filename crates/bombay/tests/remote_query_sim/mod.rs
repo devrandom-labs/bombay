@@ -340,10 +340,7 @@ impl SimQueryHost {
         };
         let observation = match envelope::decode_reply_frame::<u64>(protected, &active.binding) {
             Ok(decoded) => {
-                let responder = match &decoded {
-                    DecodedReply::Accepted { responder }
-                    | DecodedReply::Committed { responder, .. } => responder.clone(),
-                };
+                let responder = decoded.responder().clone();
                 let authority = ResponderGrantAuthority {
                     hosting: &active.grant,
                     controller: active.controller,
@@ -362,6 +359,9 @@ impl SimQueryHost {
                                 responder,
                                 output,
                             })
+                        }
+                        DecodedReply::Overloaded { responder } => {
+                            ReplyObservation::Verified(VerifiedReplyFrame::Overloaded { responder })
                         }
                     },
                     Err(refusal) => match refusal {

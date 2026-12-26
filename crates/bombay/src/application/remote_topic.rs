@@ -11,15 +11,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::actor::RegisteredActor;
-use super::identity::AppIdentity;
+use super::identity::{AppIdentity, ApplicationIdentity};
 use super::registration::{
-    HasActor, RegistrationSlot, Registrations, StartFor, StartRegistrations, StartupRefusal,
+    HasActor, RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations,
+    StartupRefusal,
 };
 use super::remote::{Meshed, resolve_topic_actor};
 use super::{App, Custody, RunningApp, StartupContext};
 use crate::address::MailAddr;
-#[cfg(feature = "durable")]
-use crate::durable::mnesis_port::StreamScope;
 use crate::observe;
 use crate::ports::identity::{ActorName, IdentityNameError, NodeAid, ScopedActorId};
 use crate::ports::topic::{
@@ -74,6 +73,7 @@ where
 {
     type Key = TopicPublisherKey<Payload>;
     type Started = StartedTopicPublisher<Payload, Id>;
+    type Start = Standalone;
 
     fn has_deferred_topic_gate(started: &Self::Started) -> bool {
         started.deferred_gate.is_some()
@@ -90,47 +90,27 @@ where
     }
 }
 
-impl<Payload, Older, Identity> StartFor<Identity>
-    for (
-        TopicPublisherRegistration<Payload, <Identity as Meshed>::Id>,
-        Older,
-    )
+impl<Payload, Identity> StartEntry<Identity>
+    for TopicPublisherRegistration<Payload, <Identity as Meshed>::Id>
 where
     Payload: Serialize + Send + Sync + 'static,
-    Older: Registrations<Identity>,
     Identity: Meshed,
 {
-    fn check_entries(&self) -> Result<(), StartupRefusal> {
-        let (_newest, older) = self;
-        older.check_entries()?;
-        Self::check_slot_static()
+    fn check(&self) -> Result<(), StartupRefusal> {
+        Ok(())
     }
 
-    #[cfg(feature = "durable")]
-    fn conflicting_eager_stream_scope(&self, scope: &StreamScope) -> Option<&'static str> {
-        let (_newest, older) = self;
-        older.conflicting_eager_stream_scope(scope)
-    }
-
-    #[cfg(feature = "durable")]
-    fn needs_fault_withdrawal(&self) -> bool {
-        let (_newest, older) = self;
-        older.needs_fault_withdrawal()
-    }
-
-    async fn start_with_identity(
+    async fn start(
         self,
-        custody: &mut Custody,
-        mesh: &Identity::Running,
-    ) -> Result<Self::Running, StartupRefusal> {
-        let (newest, older) = self;
-        let older_running = Box::pin(older.start_with_identity(custody, mesh)).await?;
-        let live_mesh = Arc::clone(Identity::mesh(mesh));
-        let actor_name = match newest.config.actor_name().cloned() {
+        _custody: &mut Custody,
+        identity: &Identity::Running,
+    ) -> Result<Self::Started, StartupRefusal> {
+        let live_mesh = Arc::clone(Identity::mesh(identity));
+        let actor_name = match self.config.actor_name().cloned() {
             Some(name) => name,
             None => ActorName::try_from(Box::<str>::from(core::any::type_name::<Payload>()))
                 .map_err(|cause| StartupRefusal::TopicPublisher {
-                    topic: newest.topic.clone(),
+                    topic: self.topic.clone(),
                     error: Box::new(TopicPublishError::<
                         <<Identity as Meshed>::Id as MeshIdentity>::Error,
                     >::InvalidActorName(cause)),
@@ -143,23 +123,20 @@ where
         let (_never_published, termination) = observe::pair::<Termination<MailAddr>>();
         let opened = live_mesh
             .open_topic_publisher_deferred::<Payload>(
-                newest.topic.clone(),
-                newest.config,
+                self.topic.clone(),
+                self.config,
                 scoped_actor,
                 termination,
             )
             .await
             .map_err(|error| StartupRefusal::TopicPublisher {
-                topic: newest.topic,
+                topic: self.topic,
                 error: Box::new(error),
             })?;
-        Ok((
-            StartedTopicPublisher {
-                publisher: Arc::new(opened.publisher),
-                deferred_gate: opened.gate,
-            },
-            older_running,
-        ))
+        Ok(StartedTopicPublisher {
+            publisher: Arc::new(opened.publisher),
+            deferred_gate: opened.gate,
+        })
     }
 }
 
@@ -528,11 +505,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
+impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
     StartupContext<'_, Actors, Store, Identity>
 {
     /// Obtain a declaratively registered [`TopicPublisher`] opened before this

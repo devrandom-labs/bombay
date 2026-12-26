@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use actor_runtime::actors::ActorExt;
 use actor_runtime::behavior::{
     Actions, BehaviorActed, CreateChild, CreationSequence, Creations, EstablishedDelivery,
-    EstablishedRecipient, Never, NoBirths, NoSends, Step, Stopped, User, delegate_transition,
-    initialize,
+    EstablishedRecipient, Here, Inside, Never, NoBirths, NoSends, Step, Stopped, User,
+    delegate_transition, initialize,
 };
 use actor_runtime::blocking::{self, BlockingLimiter};
 use actor_runtime::ports::identity::{
@@ -23,8 +23,9 @@ use actor_runtime::ports::identity::{
 };
 use actor_runtime::prelude::{Protocol, StopOnShutdown};
 use actor_runtime::{
-    ActorFailureAssessment, ActorNotificationReceipts, Answer, App, LaunchError, LaunchPhase,
-    ReplyHandle, RetirementAssessment, Snapshot, SnapshotWriter,
+    ActorFailureAssessment, ActorNotificationReceipts, ActorRef, ActorRegistration, Answer, App,
+    AppSubsystem, ApplicationIdentity, BuiltApp, HasActor, LaunchError, LaunchPhase, Registrations,
+    ReplyHandle, RetirementAssessment, Snapshot, SnapshotWriter, StartupBuilder, StartupContext,
 };
 
 // These caller-owned names must not capture paths emitted by the macros.
@@ -384,6 +385,172 @@ async fn renamed_generic_actor_answers_an_async_method_through_its_generated_cli
         .expect("the exchange answers after its await");
     assert_eq!(converted, 15);
 
+    within(app.shutdown())
+        .await
+        .expect("the renamed application retires clean");
+}
+
+/// Converts an amount through the exchange and records it in the ledger, both
+/// handed to it when the application starts.
+#[derive(Clone)]
+struct Teller {
+    ledger: ActorRef<Ledger>,
+    exchange: ActorRef<Exchange<Flat>>,
+}
+
+#[actor_runtime::actor]
+impl Teller {
+    async fn deposit(&self, amount: u8) -> Option<u64> {
+        let converted = self.exchange.convert(u64::from(amount)).await.ok()?;
+        let recorded = u8::try_from(converted).ok()?;
+        self.ledger.record(recorded).await.ok()
+    }
+}
+
+/// A builder a library exports: it names the registrations it reads, never
+/// the application that holds them.
+struct TellerBuilder;
+
+impl<Actors, Store, Identity, LedgerIndex, ExchangeIndex>
+    StartupBuilder<Actors, Store, Identity, (LedgerIndex, ExchangeIndex)> for TellerBuilder
+where
+    Actors: Registrations<Identity>
+        + HasActor<Ledger, LedgerIndex>
+        + HasActor<Exchange<Flat>, ExchangeIndex>,
+    Identity: ApplicationIdentity,
+{
+    type Registration = Teller;
+
+    fn build(self, context: &StartupContext<'_, Actors, Store, Identity>) -> Teller {
+        Teller {
+            ledger: context.actor::<Ledger, LedgerIndex>(),
+            exchange: context.actor::<Exchange<Flat>, ExchangeIndex>(),
+        }
+    }
+}
+
+/// Registers a teller on whichever application it is given, as a function
+/// another crate exports would: its return type is written out in full.
+fn with_teller<Actors, Store, Identity, Indices>(
+    app: App<Actors, Store, Identity>,
+) -> BuiltApp<TellerBuilder, Indices, ActorRegistration, Actors, Store, Identity>
+where
+    Actors: Registrations<Identity>,
+    Store: Clone + Send + 'static,
+    Identity: ApplicationIdentity,
+    TellerBuilder: StartupBuilder<Actors, Store, Identity, Indices, Registration = Teller>,
+    Indices: 'static,
+{
+    app.actor_built(TellerBuilder)
+}
+
+/// A group of registrations a library exports for any application that
+/// already holds a `Ledger`: an exchange at its rate, then a teller over both.
+struct Banking {
+    rate: u64,
+}
+
+impl<Actors, Store, Identity, LedgerIndex> AppSubsystem<Actors, Store, Identity, LedgerIndex>
+    for Banking
+where
+    Actors: Registrations<Identity> + HasActor<Ledger, LedgerIndex>,
+    Store: Clone + Send + 'static,
+    Identity: ApplicationIdentity,
+    LedgerIndex: 'static,
+{
+    type Installed = BuiltApp<
+        TellerBuilder,
+        (Inside<LedgerIndex>, Here),
+        ActorRegistration,
+        (Exchange<Flat>, Actors),
+        Store,
+        Identity,
+    >;
+
+    fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
+        app.actor(Exchange {
+            rates: Flat(self.rate),
+        })
+        .actor_built(TellerBuilder)
+    }
+}
+
+#[actor_runtime::test]
+async fn renamed_generic_startup_builder_resolves_dependencies_at_any_position() {
+    let ledger_first = App::new()
+        .actor(Ledger { total: 1 })
+        .actor(Exchange { rates: Flat(3) });
+    let app = within(with_teller(ledger_first).start())
+        .await
+        .expect("the application with the ledger registered first starts");
+    let deposited = within(app.actor::<Teller, _>().deposit(4))
+        .await
+        .expect("the teller answers");
+    assert_eq!(deposited, Some(13));
+    let total = within(app.actor::<Ledger, _>().total())
+        .await
+        .expect("the ledger answers its total");
+    assert_eq!(total, 13);
+    within(app.shutdown())
+        .await
+        .expect("the renamed application retires clean");
+
+    let exchange_first = App::new()
+        .actor(Exchange { rates: Flat(2) })
+        .actor(Ledger { total: 10 });
+    let app = within(with_teller(exchange_first).start())
+        .await
+        .expect("the application with the exchange registered first starts");
+    let deposited = within(app.actor::<Teller, _>().deposit(6))
+        .await
+        .expect("the teller answers");
+    assert_eq!(deposited, Some(22));
+    within(app.shutdown())
+        .await
+        .expect("the renamed application retires clean");
+}
+
+#[actor_runtime::test]
+async fn renamed_generic_subsystem_installs_on_any_application_holding_its_dependency() {
+    let app = within(
+        App::new()
+            .actor(Ledger { total: 2 })
+            .install(Banking { rate: 5 })
+            .start(),
+    )
+    .await
+    .expect("the application with the ledger registered last starts");
+    let deposited = within(app.actor::<Teller, _>().deposit(3))
+        .await
+        .expect("the installed teller answers");
+    assert_eq!(deposited, Some(17));
+    let converted = within(app.actor::<Exchange<Flat>, _>().convert(7))
+        .await
+        .expect("the installed exchange answers");
+    assert_eq!(converted, 35);
+    within(app.shutdown())
+        .await
+        .expect("the renamed application retires clean");
+
+    let Snapshot { writer, reader } = Snapshot::new(0);
+    let app = within(
+        App::new()
+            .actor(Ledger { total: 40 })
+            .actor(Quotes { published: writer })
+            .install(Banking { rate: 4 })
+            .start(),
+    )
+    .await
+    .expect("the application with the ledger registered deeper starts");
+    let deposited = within(app.actor::<Teller, _>().deposit(9))
+        .await
+        .expect("the installed teller answers");
+    assert_eq!(deposited, Some(76));
+    let quoted = within(app.actor::<Quotes, _>().quote(8))
+        .await
+        .expect("the earlier registration still answers");
+    assert_eq!(quoted, 8);
+    assert_eq!(*reader.load(), 8);
     within(app.shutdown())
         .await
         .expect("the renamed application retires clean");

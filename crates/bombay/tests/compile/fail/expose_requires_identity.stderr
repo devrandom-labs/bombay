@@ -14,8 +14,8 @@ help: the trait `Registration<Store, Identity, ExposedRegistration>` is conditio
    |
    | / impl<R, Store, Identity> Registration<Store, Identity, ExposedRegistration> for Exposed<R>
    | | where
-   | |     R: StartRegistration,
-   | |     R::Actor: RemoteActor,
+   | |     R: StartEntry<Identity> + RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
+   | |     R::Key: RemoteActor,
    | |     Identity: Meshed,
    | |_______________------^
    |                 |

@@ -10,13 +10,16 @@ use behavior::Protocol;
 use behavior_actors::StopOnShutdown;
 
 use super::{
-    DefaultVirtualFactory, StartedVirtualActors, VirtualActors, VirtualActorsKey,
-    VirtualActorsSpec, VirtualEntityBehavior,
+    DefaultVirtualFactory, StartedVirtualActors, VirtualActorFactory, VirtualActors,
+    VirtualActorsKey, VirtualActorsSpec, VirtualEntityBehavior,
 };
 use crate::address::MailAddr;
 use crate::application::Custody;
 use crate::application::actor::{ActorRef, BehaviorOf, ProtocolOf, RegisteredActor};
-use crate::application::registration::{Registration, StartEntry, StartupRefusal};
+use crate::application::identity::AppIdentity;
+use crate::application::registration::{
+    Registration, RegistrationSlot, Standalone, StartEntry, StartupRefusal,
+};
 use crate::application::remote::{
     ExposedRegistration, KeyedActorTarget, KeyedDispatcher, KeyedRemoteActor, Meshed,
 };
@@ -59,10 +62,14 @@ impl<Actor, Key, Factory, Store, Identity> Registration<Store, Identity, Exposed
 where
     Actor: KeyedRemoteActor<RouteKey = Key>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
+    Factory: VirtualActorFactory<Actor, Key>,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
     StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
-    VirtualActorsSpec<Actor, Key, Factory>:
-        StartEntry<Key = VirtualActorsKey<Actor, Key>, Started = StartedVirtualActors<Actor, Key>>,
+    VirtualActorsSpec<Actor, Key, Factory>: StartEntry<Identity>
+        + RegistrationSlot<
+            Key = VirtualActorsKey<Actor, Key>,
+            Started = StartedVirtualActors<Actor, Key>,
+        >,
     Identity: Meshed,
 {
     type Entry = Self;
@@ -72,21 +79,46 @@ where
     }
 }
 
-impl<Actor, Key, Factory> StartEntry for ExposedVirtualActors<Actor, Key, Factory>
+impl<Actor, Key, Factory, Identity> StartEntry<Identity>
+    for ExposedVirtualActors<Actor, Key, Factory>
 where
     Actor: KeyedRemoteActor<RouteKey = Key>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
+    Factory: VirtualActorFactory<Actor, Key>,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
     StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
-    VirtualActorsSpec<Actor, Key, Factory>:
-        StartEntry<Key = VirtualActorsKey<Actor, Key>, Started = StartedVirtualActors<Actor, Key>>,
+    VirtualActorsSpec<Actor, Key, Factory>: StartEntry<Identity>
+        + RegistrationSlot<
+            Key = VirtualActorsKey<Actor, Key>,
+            Started = StartedVirtualActors<Actor, Key>,
+        >,
+    Identity: AppIdentity,
+{
+    fn check(&self) -> Result<(), StartupRefusal> {
+        StartEntry::<Identity>::check(&self.registration)
+    }
+
+    fn start<'a>(
+        self,
+        custody: &'a mut Custody,
+        identity: &'a Identity::Running,
+    ) -> impl Future<Output = Result<StartedVirtualActors<Actor, Key>, StartupRefusal>> + Send + 'a
+    {
+        StartEntry::<Identity>::start(self.registration, custody, identity)
+    }
+}
+
+impl<Actor, Key, Factory> RegistrationSlot for ExposedVirtualActors<Actor, Key, Factory>
+where
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    Factory: VirtualActorFactory<Actor, Key>,
+    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
+    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
 {
     type Key = VirtualActorsKey<Actor, Key>;
     type Started = StartedVirtualActors<Actor, Key>;
-
-    fn check(&self) -> Result<(), StartupRefusal> {
-        StartEntry::check(&self.registration)
-    }
+    type Start = Standalone;
 
     fn exposed_protocol() -> Option<&'static str> {
         Some(<Actor as RemoteProtocol>::PROTOCOL)
@@ -94,14 +126,6 @@ where
 
     fn exposed_schema_version() -> NonZeroU64 {
         <Actor as RemoteProtocol>::SCHEMA_VERSION
-    }
-
-    fn start(
-        self,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<StartedVirtualActors<Actor, Key>, StartupRefusal>> + Send + '_
-    {
-        StartEntry::start(self.registration, custody)
     }
 
     async fn expose<Id: MeshIdentity>(

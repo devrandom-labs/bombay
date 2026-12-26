@@ -656,7 +656,7 @@ async fn relay_verified_reply(
                             }
                             ForwardRelayAction::Continue
                         }
-                        (_, ReplyMilestoneKind::Committed) => {
+                        (_, ReplyMilestoneKind::Committed | ReplyMilestoneKind::Overloaded) => {
                             send_relayed_reply(query, verified).await;
                             ForwardRelayAction::Stop
                         }

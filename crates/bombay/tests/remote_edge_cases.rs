@@ -727,6 +727,7 @@ enum CycleOutcome {
     UnexpectedProtection,
     UnexpectedRefusal,
     UnexpectedDenied,
+    UnexpectedOverload,
     UnexpectedOtherUncertainty,
 }
 
@@ -835,6 +836,7 @@ impl Beta {
                     Err(RemoteCallError::Protection(_)) => CycleOutcome::UnexpectedProtection,
                     Err(RemoteCallError::Refused(_)) => CycleOutcome::UnexpectedRefusal,
                     Err(RemoteCallError::Denied(_)) => CycleOutcome::UnexpectedDenied,
+                    Err(RemoteCallError::Overloaded) => CycleOutcome::UnexpectedOverload,
                     Err(RemoteCallError::Uncertain(_)) => CycleOutcome::UnexpectedOtherUncertainty,
                 }
             })

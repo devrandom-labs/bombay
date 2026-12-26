@@ -22,8 +22,8 @@ use bombay::remote::Network;
 #[cfg(feature = "remote")]
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{
-    ActorFailureAssessment, Answer, KeyedPooled, LaunchPhase, LocalClient, MailboxCapacity,
-    MessageOf, MethodActor, Pooled, RetiredActor, RetirementAssessment, Supervised,
+    ActorFailureAssessment, KeyedPooled, LaunchPhase, LocalClient, MailboxCapacity, MessageOf,
+    MethodActor, Pooled, RetiredActor, RetirementAssessment, Supervised,
 };
 use core::any::type_name;
 use core::cmp::Ordering;
@@ -741,7 +741,7 @@ impl RegisteredActor for Unstartable {
 impl MethodCalls for Unstartable {
     type Call = Never;
 
-    fn answer(&mut self, call: Never) -> Answer {
+    fn answer(&mut self, call: Never) -> ActorAnswer<Self> {
         match call {}
     }
 }
@@ -1208,10 +1208,10 @@ impl RegisteredActor for RetiringGate {
 impl MethodCalls for RetiringGate {
     type Call = RetiringGateCall;
 
-    fn answer(&mut self, call: Self::Call) -> Answer {
+    fn answer(&mut self, call: Self::Call) -> ActorAnswer<Self> {
         match call {
-            RetiringGateCall::Pass(value, reply) => reply.respond(self.gate.pass(value)),
-            RetiringGateCall::Fail(reply) => reply.respond(self.gate.fail()),
+            RetiringGateCall::Pass(value, reply) => reply.respond(self.gate.pass(value)).into(),
+            RetiringGateCall::Fail(reply) => reply.respond(self.gate.fail()).into(),
             RetiringGateCall::RetiringProbe => {
                 panic!("RetiringProbe is only sent after KeyedPool entered Retiring")
             }

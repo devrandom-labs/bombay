@@ -17,9 +17,10 @@ use super::durable_drivers::{
     StartOutboxDriver, StartReminderDriver,
 };
 #[cfg(feature = "durable")]
+use super::identity::ApplicationIdentity;
 use super::registration::RegisteredStreamScope;
 use super::registration::{
-    Registration, RegistrationSlot, StartEntry, StartRegistrations, StartupRefusal,
+    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
 use super::{AppIdentity, Custody, RunningApp};
 use crate::domain::auth::ProtocolName;
@@ -299,6 +300,7 @@ where
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Identity: ApplicationIdentity,
 {
     type Entry = HostedAggregate<A, Backend, Codec, Authority>;
 
@@ -329,6 +331,7 @@ where
     Snap: SnapshotPolicy<Backend, A, Codec>,
     OutboxDrv: StartOutboxDriver<Backend>,
     ReminderDrv: StartReminderDriver<Backend>,
+    Identity: ApplicationIdentity,
 {
     type Entry = HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>;
 
@@ -361,7 +364,7 @@ where
     pub(crate) port: Mnesis<Backend, A, Codec, Authority, Snap>,
 }
 
-impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv> StartEntry
+impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv> RegistrationSlot
     for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>
 where
     A: Hosted,
@@ -374,7 +377,21 @@ where
 {
     type Key = A;
     type Started = AggregateFamily<A, Backend, Codec, Authority, Snap>;
+    type Start = Standalone;
+}
 
+impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Identity> StartEntry<Identity>
+    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>
+where
+    A: Hosted,
+    Backend: PolicyInbox + 'static,
+    Codec: EventCodec<A>,
+    Authority: Assignments<IdOf<A>>,
+    Snap: SnapshotPolicy<Backend, A, Codec>,
+    OutboxDrv: StartOutboxDriver<Backend>,
+    ReminderDrv: StartReminderDriver<Backend>,
+    Identity: AppIdentity,
+{
     fn check(&self) -> Result<(), StartupRefusal> {
         Ok(())
     }
@@ -400,7 +417,11 @@ where
         })
     }
 
-    async fn start(self, custody: &mut Custody) -> Result<Self::Started, StartupRefusal> {
+    async fn start(
+        self,
+        custody: &mut Custody,
+        _identity: &Identity::Running,
+    ) -> Result<Self::Started, StartupRefusal> {
         custody.attach_store_fault_monitor(&self.store_family.fault_monitor);
         let port = Mnesis::hosted_with(
             self.store_family,

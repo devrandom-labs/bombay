@@ -1,0 +1,19 @@
+error[E0277]: the trait bound `ActorAnswer<Cache>: IntoMethodAnswer` is not satisfied
+ --> tests/compile/fail/actor_answer_alias_read_only.rs:8:1
+  |
+8 | #[bombay::actor(remote)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^
+  | |
+  | `ActorAnswer<Cache>` doesn't satisfy the trait bound
+  | the trait `IntoMethodAnswer` is not implemented for `ActorAnswer<Cache>`
+  |
+  = note: a method that stages its own answer returns `()`, an `Answer` or an `ActorAnswer<Self>`
+  = note: `#[bombay::actor]` takes a `&self` method for a read-only one unless its signature names `ActorAnswer`: a type alias hides it
+help: the trait `IntoMethodAnswer<()>` is not implemented for `ActorAnswer<Cache>`
+      but trait `IntoMethodAnswer<Cache>` is implemented for it
+ --> src/application/answer.rs
+  |
+  | impl<Actor> IntoMethodAnswer<Actor> for ActorAnswer<Actor> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `Cache`, found `()`
+  = note: this error originates in the attribute macro `bombay::actor` (in Nightly builds, run with -Z macro-backtrace for more info)

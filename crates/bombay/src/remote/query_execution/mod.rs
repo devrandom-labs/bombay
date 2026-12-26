@@ -405,6 +405,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         match outcome {
             CollectedQuery::Read(read) => Ok(read),
             CollectedQuery::Denied { denial, .. } => Err(RemoteCallError::Denied(denial)),
+            CollectedQuery::Overloaded { .. } => Err(RemoteCallError::Overloaded),
             CollectedQuery::Command(_) => {
                 Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
             }
@@ -471,6 +472,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         match outcome {
             CollectedQuery::Command(command) => Ok(command),
             CollectedQuery::Denied { denial, .. } => Err(RemoteCallError::Denied(denial)),
+            CollectedQuery::Overloaded { .. } => Err(RemoteCallError::Overloaded),
             CollectedQuery::Read(_) => Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply)),
         }
     }

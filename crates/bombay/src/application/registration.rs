@@ -10,7 +10,7 @@ use behavior::{AllocationRejection, Behavior, Here, Inside};
 use tokio::runtime::TryCurrentError;
 
 use super::actor::{LocalClient, ProtocolOf, RegisteredActor};
-use super::identity::AppIdentity;
+use super::identity::{AppIdentity, ApplicationIdentity};
 use super::root::{
     InterpretedHost, LaunchError, LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot,
     start_root_on,
@@ -51,9 +51,9 @@ use crate::topology::AppSpaces;
     private_bounds,
     reason = "only the runtime starts registrations; applications choose among the provided registration kinds"
 )]
-pub trait Registration<Store, Identity, Kind> {
+pub trait Registration<Store, Identity: ApplicationIdentity, Kind> {
     /// What the application keeps until it starts.
-    type Entry: StartEntry;
+    type Entry: StartEntry<Identity> + RegistrationSlot<Start = Standalone>;
 
     /// Bind this registration to the application's store.
     fn entry(self, store: &Store) -> Self::Entry;
@@ -62,7 +62,11 @@ pub trait Registration<Store, Identity, Kind> {
 /// [`Registration`] kind of an actor, pool or supervised actor.
 pub enum ActorRegistration {}
 
-impl<R: StartRegistration, Store, Identity> Registration<Store, Identity, ActorRegistration> for R {
+impl<R, Store, Identity> Registration<Store, Identity, ActorRegistration> for R
+where
+    R: StartRegistration,
+    Identity: ApplicationIdentity,
+{
     type Entry = Self;
 
     fn entry(self, _store: &Store) -> Self {
@@ -77,9 +81,9 @@ impl<R: StartRegistration, Store, Identity> Registration<Store, Identity, ActorR
     private_bounds,
     reason = "only the runtime starts registrations; applications build the list through `App::actor`"
 )]
-pub trait Registrations<Identity: AppIdentity = ()>: StartFor<Identity> {}
+pub trait Registrations<Identity: ApplicationIdentity = ()>: StartFor<Identity> {}
 
-impl<Identity: AppIdentity, R: StartFor<Identity>> Registrations<Identity> for R {}
+impl<Identity: ApplicationIdentity, R: StartFor<Identity>> Registrations<Identity> for R {}
 
 /// One registered actor's started client and termination observation.
 pub(crate) struct Started<A: RegisteredActor> {
@@ -116,14 +120,10 @@ pub(crate) struct RegisteredStreamScope {
     pub(crate) scope: StreamScope,
 }
 
-/// One element of the registration list: an actor registration or a hosted
-/// aggregate.
-pub(crate) trait StartEntry: Send + 'static {
-    /// The type this entry is looked up and deduplicated by.
-    type Key: 'static;
-    /// What the started entry keeps for lookups.
-    type Started: Send + Sync + 'static;
-
+/// One element of the registration list an application whose identity is
+/// `Identity` starts: an actor registration, a hosted aggregate, or an entry
+/// that needs the opened identity.
+pub(crate) trait StartEntry<Identity: AppIdentity = ()>: RegistrationSlot {
     /// Refuse an entry that cannot start, before anything starts.
     fn check(&self) -> Result<(), StartupRefusal>;
 
@@ -137,48 +137,40 @@ pub(crate) trait StartEntry: Send + 'static {
         false
     }
 
-    fn start(
+    /// Start this entry; `identity` is the application's opened identity.
+    fn start<'a>(
         self,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + '_;
-
-    /// The protocol this entry's actor is exposed under on the mesh, if any.
-    #[cfg(feature = "remote")]
-    fn exposed_protocol() -> Option<&'static str> {
-        None
-    }
-
-    /// The wire schema version advertised for this exposed protocol.
-    #[cfg(feature = "remote")]
-    fn exposed_schema_version() -> NonZeroU64 {
-        NonZeroU64::MIN
-    }
-
-    /// Declare this entry's mesh route, when it is exposed.
-    #[cfg(feature = "remote")]
-    fn expose<Id: MeshIdentity>(
-        _started: &Self::Started,
-        _mesh: &Arc<Mesh<Id>>,
-    ) -> impl Future<Output = Result<Option<Exposure>, MeshStartupError>> + Send {
-        ready(Ok(None))
-    }
+        custody: &'a mut Custody,
+        identity: &'a Identity::Running,
+    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + 'a;
 }
 
-impl<R: StartRegistration> StartEntry for R {
+impl<R: StartRegistration> RegistrationSlot for R {
     type Key = R::Actor;
     type Started = Started<R::Actor>;
+    type Start = Standalone;
+}
 
+impl<R: StartRegistration, Identity: AppIdentity> StartEntry<Identity> for R {
     fn check(&self) -> Result<(), StartupRefusal> {
         StartRegistration::check(self)
     }
 
-    fn start(
+    fn start<'a>(
         self,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + '_ {
+        custody: &'a mut Custody,
+        _identity: &'a Identity::Running,
+    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + 'a {
         StartRegistration::start(self, custody)
     }
 }
+
+/// A slot that starts by itself: every [`StartEntry`].
+pub(crate) enum Standalone {}
+
+/// A slot built from the registrations before it: an `actor_with` or
+/// `actor_built` registration.
+pub(crate) enum AfterEarlier {}
 
 /// Static metadata and started output of one registration slot (direct or `actor_with`).
 pub(crate) trait RegistrationSlot: Send + 'static {
@@ -186,6 +178,9 @@ pub(crate) trait RegistrationSlot: Send + 'static {
     type Key: 'static;
     /// What the started entry keeps for lookups.
     type Started: Send + Sync + 'static;
+    /// [`Standalone`] or [`AfterEarlier`]: which [`StartFor`] starts this
+    /// slot. `StartEntry` is generic, so the two cannot be told apart by it.
+    type Start;
 
     /// The protocol this entry's actor is exposed under on the mesh, if any.
     #[cfg(feature = "remote")]
@@ -213,29 +208,6 @@ pub(crate) trait RegistrationSlot: Send + 'static {
         _mesh: &Arc<Mesh<Id>>,
     ) -> impl Future<Output = Result<Option<Exposure>, MeshStartupError>> + Send {
         ready(Ok(None))
-    }
-}
-
-impl<R: StartEntry> RegistrationSlot for R {
-    type Key = R::Key;
-    type Started = R::Started;
-
-    #[cfg(feature = "remote")]
-    fn exposed_protocol() -> Option<&'static str> {
-        R::exposed_protocol()
-    }
-
-    #[cfg(feature = "remote")]
-    fn exposed_schema_version() -> NonZeroU64 {
-        R::exposed_schema_version()
-    }
-
-    #[cfg(feature = "remote")]
-    fn expose<Id: MeshIdentity>(
-        started: &Self::Started,
-        mesh: &Arc<Mesh<Id>>,
-    ) -> impl Future<Output = Result<Option<Exposure>, MeshStartupError>> + Send {
-        R::expose(started, mesh)
     }
 }
 
@@ -426,7 +398,7 @@ where
 
 impl<R, Older, Identity> StartFor<Identity> for (R, Older)
 where
-    R: StartEntry,
+    R: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
     Older: StartFor<Identity>,
     Identity: AppIdentity,
 {
@@ -474,7 +446,7 @@ where
         if let Some(claimed) = newest.stream_scope() {
             custody.claim_stream_scope(claimed)?;
         }
-        let newest = newest.start(custody).await?;
+        let newest = newest.start(custody, mesh).await?;
         Ok((newest, older))
     }
 }
@@ -715,6 +687,11 @@ pub(crate) enum StartupRefusal {
         topic: TopicName,
         error: Box<dyn core::error::Error + Send + Sync>,
     },
+    #[cfg(feature = "remote")]
+    TopicSubscriber {
+        topic: TopicName,
+        error: Box<dyn core::error::Error + Send + Sync>,
+    },
 }
 
 impl StartupRefusal {
@@ -758,6 +735,12 @@ impl StartupRefusal {
             Self::Stopped { actor } => StartupError::Stopped { actor, started },
             #[cfg(feature = "remote")]
             Self::TopicPublisher { topic, error } => StartupError::TopicPublisher {
+                topic,
+                error,
+                started,
+            },
+            #[cfg(feature = "remote")]
+            Self::TopicSubscriber { topic, error } => StartupError::TopicSubscriber {
                 topic,
                 error,
                 started,
@@ -874,6 +857,19 @@ pub enum StartupError {
         /// The topic name that failed to open.
         topic: TopicName,
         /// The underlying topic publication refusal.
+        #[source]
+        error: Box<dyn core::error::Error + Send + Sync>,
+        /// Joined evidence of every started registration before this failure.
+        started: ShutdownReport,
+    },
+    /// The subscription of a [`TopicActor`](crate::remote::TopicActor) was
+    /// refused during startup.
+    #[cfg(feature = "remote")]
+    #[error("topic subscriber `{topic}` did not start")]
+    TopicSubscriber {
+        /// The topic name whose subscription was refused.
+        topic: TopicName,
+        /// The underlying topic subscription refusal.
         #[source]
         error: Box<dyn core::error::Error + Send + Sync>,
         /// Joined evidence of every started registration before this failure.

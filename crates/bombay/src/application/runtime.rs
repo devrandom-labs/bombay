@@ -37,10 +37,18 @@ pub enum RuntimeMode {
 pub struct RuntimeConfig {
     mode: RuntimeMode,
     max_blocking_threads: Option<NonZeroUsize>,
+    thread_stack_size: Option<NonZeroUsize>,
     thread_name: Option<String>,
 }
 
 impl RuntimeConfig {
+    /// Default stack size (`4 MiB`) for threads spawned by a multi-thread
+    /// runtime (both worker threads and [`blocking`](crate::blocking) pool
+    /// threads), giving supervised actor and mTLS topic graphs headroom in
+    /// unoptimized and coverage-instrumented builds.
+    pub const DEFAULT_WORKER_STACK_BYTES: NonZeroUsize =
+        const { NonZeroUsize::new(4 * 1024 * 1024).expect("4 MiB is non-zero") };
+
     /// The production preset: one worker thread per available core.
     pub const fn standard() -> Self {
         Self::multi_thread()
@@ -65,11 +73,14 @@ impl RuntimeConfig {
         Self::from_mode(RuntimeMode::CurrentThread)
     }
 
-    /// The given mode with the runtime's own thread limits and names.
+    /// The given mode with Bombay's default thread limits (including
+    /// [`Self::DEFAULT_WORKER_STACK_BYTES`] on multi-thread runtimes) and
+    /// default thread names.
     pub const fn from_mode(mode: RuntimeMode) -> Self {
         Self {
             mode,
             max_blocking_threads: None,
+            thread_stack_size: None,
             thread_name: None,
         }
     }
@@ -77,6 +88,14 @@ impl RuntimeConfig {
     /// Bound the threads that run [`blocking`](crate::blocking) work.
     pub const fn with_max_blocking_threads(mut self, limit: NonZeroUsize) -> Self {
         self.max_blocking_threads = Some(limit);
+        self
+    }
+
+    /// Set the stack size in bytes of each thread the runtime spawns (worker
+    /// threads and [`blocking`](crate::blocking) pool threads). The calling
+    /// thread that enters [`run_with`] is unaffected.
+    pub const fn with_thread_stack_size(mut self, bytes: NonZeroUsize) -> Self {
+        self.thread_stack_size = Some(bytes);
         self
     }
 
@@ -93,9 +112,19 @@ impl RuntimeConfig {
                 if let Some(count) = worker_threads {
                     builder.worker_threads(count.get());
                 }
+                let stack_bytes = self
+                    .thread_stack_size
+                    .unwrap_or(Self::DEFAULT_WORKER_STACK_BYTES);
+                builder.thread_stack_size(stack_bytes.get());
                 builder
             }
-            RuntimeMode::CurrentThread => Builder::new_current_thread(),
+            RuntimeMode::CurrentThread => {
+                let mut builder = Builder::new_current_thread();
+                if let Some(stack_bytes) = self.thread_stack_size {
+                    builder.thread_stack_size(stack_bytes.get());
+                }
+                builder
+            }
         };
         builder.enable_all();
         if let Some(limit) = self.max_blocking_threads {

@@ -19,9 +19,9 @@ use super::binary_envelope::{
 
 use crate::domain::wire::json;
 use crate::domain::wire::query::{
-    AcceptedReplyFrame, CommittedFraming, CommittedReplyFrame, DecodedReplyFrame, QueryCodecError,
-    QueryWireDirective, ReplyMilestoneKind, ResponderIdentity, WireQueryDirective,
-    decode_reply_frame as decode_domain_reply_frame,
+    AcceptedReplyFrame, CommittedFraming, CommittedReplyFrame, DecodedReplyFrame,
+    OverloadedReplyFrame, QueryCodecError, QueryWireDirective, ReplyMilestoneKind,
+    ResponderIdentity, WireQueryDirective, decode_reply_frame as decode_domain_reply_frame,
 };
 use crate::ports::identity::{
     ActorHost, ActorName, AuthorityRevision, CallerSession, DeploymentId, DiscoveryEpoch,
@@ -218,6 +218,28 @@ pub(crate) enum DecodedReply<Output> {
         responder: ResponderIdentity,
         output: Output,
     },
+    /// The responder shed the call before any method ran.
+    Overloaded {
+        responder: ResponderIdentity,
+    },
+}
+
+impl<Output> DecodedReply<Output> {
+    pub(crate) const fn responder(&self) -> &ResponderIdentity {
+        match self {
+            Self::Accepted { responder }
+            | Self::Committed { responder, .. }
+            | Self::Overloaded { responder } => responder,
+        }
+    }
+
+    pub(crate) fn into_responder(self) -> ResponderIdentity {
+        match self {
+            Self::Accepted { responder }
+            | Self::Committed { responder, .. }
+            | Self::Overloaded { responder } => responder,
+        }
+    }
 }
 
 /// Header-only decoded reply metadata without allocating a `serde_json::Value` for `output`.
@@ -482,6 +504,17 @@ pub(crate) fn encode_accepted_reply(
     ))?)
 }
 
+/// Encode an authenticated `Overloaded` terminal reply frame (carrying no `output` field).
+pub(crate) fn encode_overloaded_reply(
+    binding: &RequestBinding,
+    responder: &ResponderIdentity,
+) -> Result<Vec<u8>, EnvelopeError> {
+    Ok(serde_json::to_vec(&OverloadedReplyFrame::new(
+        WireBinding::try_from(binding)?,
+        responder,
+    ))?)
+}
+
 /// Encode a `Committed` (or unframed legacy) terminal reply bound to `responder`.
 pub(crate) fn encode_committed_reply(
     binding: &RequestBinding,
@@ -508,7 +541,7 @@ pub(crate) fn encode_reply<Output: Serialize + ?Sized>(
     ))?)
 }
 
-/// Decode a verified `Accepted` or `Committed` reply frame bound to `expected`.
+/// Decode a verified `Accepted`, `Committed` or `Overloaded` reply frame bound to `expected`.
 pub(crate) fn decode_reply_frame<Output: DeserializeOwned>(
     protected: &[u8],
     expected: &RequestBinding,
@@ -524,6 +557,12 @@ pub(crate) fn decode_reply_frame<Output: DeserializeOwned>(
                 return Err(EnvelopeError::Binding);
             }
             Ok(DecodedReply::Accepted { responder })
+        }
+        DecodedReplyFrame::Overloaded { bombay, responder } => {
+            if &RequestBinding::try_from(bombay)? != expected {
+                return Err(EnvelopeError::Binding);
+            }
+            Ok(DecodedReply::Overloaded { responder })
         }
         DecodedReplyFrame::Committed {
             bombay,
@@ -565,6 +604,10 @@ pub(crate) fn peek_reply_head(
             milestone: ReplyMilestoneKind::Committed,
             responder,
         }),
+        DecodedReply::Overloaded { responder } => Ok(ReplyHead {
+            milestone: ReplyMilestoneKind::Overloaded,
+            responder,
+        }),
     }
 }
 
@@ -575,7 +618,9 @@ pub(crate) fn decode_reply<Output: DeserializeOwned>(
 ) -> Result<Output, EnvelopeError> {
     match decode_reply_frame::<Output>(protected, expected)? {
         DecodedReply::Committed { output, .. } => Ok(output),
-        DecodedReply::Accepted { .. } => Err(EnvelopeError::Binding),
+        DecodedReply::Accepted { .. } | DecodedReply::Overloaded { .. } => {
+            Err(EnvelopeError::Binding)
+        }
     }
 }
 

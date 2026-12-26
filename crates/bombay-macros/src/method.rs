@@ -1,7 +1,7 @@
 //! Method-actor call extraction, method and parameter attribute validation, and the call enum (`B2`, `B3`, `B4`).
 
-use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::quote;
+use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
+use quote::{ToTokens, quote};
 use syn::{
     Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, Pat, PathArguments,
     ReceiverKind, Result, ReturnType, Safety, Type, parse_quote,
@@ -79,6 +79,9 @@ pub(crate) enum AnswerShape {
     Immediate,
     /// `fn(..., reply: ReplyHandle<T>)`: the method decides when to answer (`B2`).
     Deferred,
+    /// `fn(...) -> ActorAnswer<Self>`: the call answers `()` once the staged
+    /// answer, its continuations included, ran to its end.
+    Staged,
     /// `async fn(&self, ...) -> T`: an effect computes `T` after the turn.
     Effect,
 }
@@ -504,6 +507,40 @@ fn reply_handle_inner(ty: &Type) -> Option<&Type> {
     }
 }
 
+fn is_actor_answer(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    path.path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "ActorAnswer")
+}
+
+fn returns_actor_answer(method: &ImplItemFn) -> bool {
+    matches!(&method.sig.output, ReturnType::Type(_, output) if is_actor_answer(output))
+}
+
+/// Whether `tokens` name `ActorAnswer` anywhere: the type itself, a generic
+/// argument such as `Option<ActorAnswer<Self>>`, or a tuple or array member.
+fn names_actor_answer(tokens: TokenStream2) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Ident(ident) => ident == "ActorAnswer",
+        TokenTree::Group(group) => names_actor_answer(group.stream()),
+        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+    })
+}
+
+/// Whether the method's return type names `ActorAnswer` at any depth. An
+/// alias hides the name from the macro; the generated dispatch of a
+/// read-only method refuses that one by type.
+fn mentions_actor_answer(method: &ImplItemFn) -> bool {
+    matches!(
+        &method.sig.output,
+        ReturnType::Type(_, output) if names_actor_answer(output.to_token_stream())
+    )
+}
+
 fn is_call_context_type(ty: &Type) -> bool {
     let Type::Path(path) = ty else {
         return false;
@@ -667,16 +704,25 @@ pub(crate) fn call_method<'a>(
             without_self(output, actor)
         }
     };
+    let staged = returns_actor_answer(method);
     let (deferred_reply, output) = match deferred_reply_output {
         Some(reply_out) => (true, reply_out),
+        None if staged => (false, parse_quote!(())),
         None => (false, authored_output),
     };
     let shape = match (&method.sig.asyncness, deferred_reply) {
         (Some(_), _) => AnswerShape::Effect,
         (None, true) => AnswerShape::Deferred,
+        (None, false) if staged => AnswerShape::Staged,
         (None, false) => AnswerShape::Immediate,
     };
     if let Some(asyncness) = &method.sig.asyncness {
+        if staged {
+            return Err(Error::new_spanned(
+                asyncness,
+                "an async actor method cannot return `ActorAnswer`; remove async and stage the awaited work with `Answer::then`",
+            ));
+        }
         if !is_shared_receiver(method) {
             return Err(Error::new_spanned(
                 asyncness,
@@ -709,14 +755,23 @@ pub(crate) fn call_method<'a>(
 
 /// `&mut self` and lifecycle permissions mutate; a synchronous `&self` send
 /// reads unless declared `mutating`; an `async fn(&self, ...)` send mutates
-/// (fail-closed) unless declared `read_only`.
+/// (fail-closed) unless declared `read_only`; a method whose return type
+/// names `ActorAnswer` at any depth always mutates.
 fn method_mutability(
     method: &ImplItemFn,
     permission: MethodPermission,
     declared: Option<DeclaredMutability>,
 ) -> Result<MethodMutability> {
     let shared_send = is_shared_receiver(method) && matches!(permission, MethodPermission::Send);
+    let staged = mentions_actor_answer(method);
     match declared {
+        Some(DeclaredMutability {
+            mutability: MethodMutability::ReadOnly,
+            span,
+        }) if staged => Err(Error::new(
+            span,
+            "an actor method returning `ActorAnswer` folds continuations into `&mut self` and cannot be `read_only`",
+        )),
         Some(DeclaredMutability {
             mutability: MethodMutability::ReadOnly,
             span,
@@ -732,7 +787,9 @@ fn method_mutability(
             "a `stop` or `administer` actor method mutates and cannot be `read_only`",
         )),
         Some(declared) => Ok(declared.mutability),
-        None if shared_send && method.sig.asyncness.is_none() => Ok(MethodMutability::ReadOnly),
+        None if shared_send && method.sig.asyncness.is_none() && !staged => {
+            Ok(MethodMutability::ReadOnly)
+        }
         None => Ok(MethodMutability::Mutating),
     }
 }
@@ -749,6 +806,71 @@ pub(crate) fn local_positions(call: &CallMethod<'_>) -> Vec<Ident> {
         .collect()
 }
 
+/// The answer `staged`, the call of a method that takes a `ReplyHandle`,
+/// converts into.
+fn deferred_answer(
+    staged: &TokenStream2,
+    mutability: MethodMutability,
+    bombay: &TokenStream2,
+) -> TokenStream2 {
+    match mutability {
+        // A read-only method stages an answer of no actor (`QUERY-01`): one
+        // that folds into `Self` does not convert.
+        MethodMutability::ReadOnly => quote! {
+            #bombay::ActorAnswer::into_actor(
+                <_ as #bombay::IntoMethodAnswer<()>>::into_method_answer(#staged)
+            )
+        },
+        MethodMutability::Mutating => quote! {
+            #bombay::IntoMethodAnswer::into_method_answer(#staged)
+        },
+    }
+}
+
+/// The `MethodCalls::answer` arm that runs `call` and stages its answer.
+fn answer_arm(
+    call: &CallMethod<'_>,
+    actor: &Type,
+    bombay: &TokenStream2,
+    reply: &Ident,
+) -> TokenStream2 {
+    let name = &call.method.sig.ident;
+    let conditions = &call.conditions;
+    let positions = local_positions(call);
+    let this = Ident::new("__bombay_this", Span::mixed_site());
+    let body = match call.shape {
+        AnswerShape::Deferred => {
+            let staged = quote! {
+                <#actor>::#name(self #(, #positions)*, #bombay::ReplyHandle::from(#reply))
+            };
+            deferred_answer(&staged, call.mutability, bombay)
+        }
+        AnswerShape::Staged => quote! {
+            #bombay::ActorAnswer::finish_unit(
+                <#actor>::#name(self #(, #positions)*),
+                #reply,
+            )
+        },
+        AnswerShape::Effect => quote! {
+            let #this = <#actor as ::core::clone::Clone>::clone(self);
+            #bombay::ActorAnswer::from(
+                #bombay::ReplyHandle::from(#reply).respond_async(async move {
+                    <#actor>::#name(&#this #(, #positions)*).await
+                })
+            )
+        },
+        AnswerShape::Immediate => quote! {
+            #bombay::ActorAnswer::from(
+                #reply.respond(<#actor>::#name(self #(, #positions)*))
+            )
+        },
+    };
+    quote! {
+        #(#conditions)*
+        __BombayCall::#name(#(#positions,)* #reply) => { #body }
+    }
+}
+
 /// The call enum and the `MethodCalls` dispatch that runs each method.
 pub(crate) fn call_type(
     calls: &[CallMethod<'_>],
@@ -758,7 +880,6 @@ pub(crate) fn call_type(
     generics: &ActorGenerics,
 ) -> TokenStream2 {
     let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
-    let this = Ident::new("__bombay_this", Span::mixed_site());
     let variants = calls.iter().map(|call| {
         let name = &call.method.sig.ident;
         let conditions = &call.conditions;
@@ -769,31 +890,9 @@ pub(crate) fn call_type(
             #name(#(#argument_types,)* #bombay::CallReply<#output>)
         }
     });
-    let answers = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let conditions = &call.conditions;
-        let positions = local_positions(call);
-        let body = match call.shape {
-            AnswerShape::Deferred => quote! {
-                #bombay::IntoMethodAnswer::into_method_answer(
-                    <#actor>::#name(self #(, #positions)*, #bombay::ReplyHandle::from(#reply))
-                )
-            },
-            AnswerShape::Effect => quote! {
-                let #this = <#actor as ::core::clone::Clone>::clone(self);
-                #bombay::ReplyHandle::from(#reply).respond_async(async move {
-                    <#actor>::#name(&#this #(, #positions)*).await
-                })
-            },
-            AnswerShape::Immediate => {
-                quote!(#reply.respond(<#actor>::#name(self #(, #positions)*)))
-            }
-        };
-        quote! {
-            #(#conditions)*
-            __BombayCall::#name(#(#positions,)* #reply) => { #body }
-        }
-    });
+    let answers = calls
+        .iter()
+        .map(|call| answer_arm(call, actor, bombay, reply));
     let unread = calls.iter().map(|call| {
         let name = &call.method.sig.ident;
         let conditions = &call.conditions;
@@ -828,7 +927,10 @@ pub(crate) fn call_type(
         impl #impl_generics #bombay::MethodCalls for #actor #where_clause {
             type Call = __BombayCall #ty_generics;
 
-            fn answer(&mut self, call: __BombayCall #ty_generics) -> #bombay::Answer {
+            fn answer(
+                &mut self,
+                call: __BombayCall #ty_generics,
+            ) -> #bombay::ActorAnswer<Self> {
                 match call {
                     #(#answers)*
                     #phantom_answer

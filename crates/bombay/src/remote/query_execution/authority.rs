@@ -305,10 +305,7 @@ pub(super) fn classify_verified_reply<Id: MeshIdentity, Output: DeserializeOwned
                     return ReplyObservation::Refused(RemoteUncertainty::Envelope(cause));
                 }
             };
-            let responder = match &decoded {
-                DecodedReply::Accepted { responder }
-                | DecodedReply::Committed { responder, .. } => responder,
-            };
+            let responder = decoded.responder();
             if let Err(refusal) =
                 verify_responder_grant(context.binding, responder, &grant_authority)
             {
@@ -318,13 +315,9 @@ pub(super) fn classify_verified_reply<Id: MeshIdentity, Output: DeserializeOwned
                     context.effective_expected,
                     authority.authoritative_epoch,
                 );
-                let responder_owned = match decoded {
-                    DecodedReply::Accepted { responder }
-                    | DecodedReply::Committed { responder, .. } => responder,
-                };
                 if conflicting {
                     return ReplyObservation::ConflictingVerifiedResponder {
-                        responder: responder_owned,
+                        responder: decoded.into_responder(),
                         cause: RemoteUncertainty::ResponderGrant(refusal),
                     };
                 }
@@ -336,6 +329,9 @@ pub(super) fn classify_verified_reply<Id: MeshIdentity, Output: DeserializeOwned
                 }
                 DecodedReply::Committed { responder, output } => {
                     ReplyObservation::Verified(VerifiedReplyFrame::Committed { responder, output })
+                }
+                DecodedReply::Overloaded { responder } => {
+                    ReplyObservation::Verified(VerifiedReplyFrame::Overloaded { responder })
                 }
             }
         }

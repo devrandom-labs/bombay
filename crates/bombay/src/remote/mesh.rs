@@ -27,7 +27,7 @@ pub use identity::{
     CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, HIGH_ASSURANCE_MESH_WIRE_LIMITS,
     InboundCall, MeshIdentity, MeshWireLimits,
 };
-pub(crate) use identity::{EncodedOutput, Responder};
+pub(crate) use identity::{EncodedOutput, Responder, ResponderFailure};
 
 use core::fmt;
 use core::num::NonZeroUsize;

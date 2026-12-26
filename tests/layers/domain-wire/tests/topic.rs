@@ -9,7 +9,8 @@ use bombay_domain_auth::{
 use bombay_domain_wire::json::{self, Limits};
 use bombay_domain_wire::topic::{
     DecodedTopicPublication, TOPIC_ENVELOPE_VERSION, TOPIC_ROUTE_PREFIX, TopicCodecError,
-    TopicKeyError, decode_topic_publication, encode_topic_publication, topic_key,
+    TopicKeyError, WireTopicPublication, decode_topic_publication, encode_topic_publication,
+    topic_key,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -56,6 +57,18 @@ fn sample_binding(contract: TopicContract, epoch: DiscoveryEpoch) -> TopicPublic
         authority_revision: 9,
         expires_at: AuthorityTime(1_000),
     }
+}
+
+#[test]
+fn a_session_description_names_its_topic_and_validates_like_an_envelope() {
+    let binding = sample_binding(TopicContract::ReplayableHistory, DiscoveryEpoch::Volatile);
+    let session = WireTopicPublication::from(&binding);
+
+    assert_eq!(session.topic(), "orders/v1/created");
+    let validated = session
+        .into_binding()
+        .expect("the wire form of a binding is valid");
+    assert_eq!(validated, binding);
 }
 
 fn base_wire_value() -> Value {

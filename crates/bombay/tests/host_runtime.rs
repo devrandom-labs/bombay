@@ -172,6 +172,43 @@ fn configured_thread_name_reaches_blocking_threads() {
     );
 }
 
+#[inline(never)]
+fn consume_stack_frames(frames_of_16_kib: usize, seed: u8) -> u8 {
+    let mut page = [seed; 16 * 1024];
+    page[0] = page[0].wrapping_add(1);
+    let touched = core::hint::black_box(&mut page);
+    if frames_of_16_kib <= 1 {
+        return touched[0];
+    }
+    let first = touched[0];
+    let last = touched[touched.len() - 1];
+    let deeper = consume_stack_frames(frames_of_16_kib - 1, first);
+    core::hint::black_box(deeper.wrapping_add(last))
+}
+
+#[test]
+fn multi_thread_default_and_configured_stack_sizes_reach_spawned_threads() {
+    // 160 * ~16 KiB (~2.5 MiB) exceeds Tokio's 2 MiB default and proves the
+    // 4 MiB `DEFAULT_WORKER_STACK_BYTES` reaches spawned threads.
+    let multi = RuntimeConfig::worker_threads(ONE);
+    let default_probe = bombay::run_with(multi, async {
+        blocking::run(|| consume_stack_frames(160, 1)).await
+    });
+    assert!(default_probe.is_ok(), "4 MiB default stack holds ~2.5 MiB");
+
+    // 320 * ~16 KiB (~5.0 MiB) exceeds 4 MiB and proves `with_thread_stack_size`
+    // reaches spawned threads on `current_thread` as well.
+    let eight_mib = NonZeroUsize::new(8 * 1024 * 1024).expect("8 MiB is non-zero");
+    let custom = RuntimeConfig::current_thread().with_thread_stack_size(eight_mib);
+    let custom_probe = bombay::run_with(custom, async {
+        blocking::run(|| consume_stack_frames(320, 2)).await
+    });
+    assert!(
+        custom_probe.is_ok(),
+        "8 MiB configured stack holds ~5.0 MiB"
+    );
+}
+
 #[test]
 fn a_thread_name_no_thread_can_carry_is_refused_before_the_future_runs() {
     let polled = AtomicUsize::new(0);

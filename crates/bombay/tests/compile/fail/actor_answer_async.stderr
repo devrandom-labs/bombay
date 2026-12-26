@@ -1,0 +1,5 @@
+error: an async actor method cannot return `ActorAnswer`; remove async and stage the awaited work with `Answer::then`
+ --> tests/compile/fail/actor_answer_async.rs:8:5
+  |
+8 |     async fn load(&self) -> bombay::ActorAnswer<Self> {
+  |     ^^^^^
