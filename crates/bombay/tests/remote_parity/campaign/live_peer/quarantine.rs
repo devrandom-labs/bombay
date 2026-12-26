@@ -16,7 +16,8 @@ use crate::ports::identity::OperationPermission;
 use crate::ports::reminder::PersistentTimestamp;
 use crate::prelude::Hosted;
 use crate::remote::{
-    CallOutput, DispatchError, InboundCall, OperationMutability, RemoteActor, RemoteRef,
+    CallOutput, DispatchError, InboundCall, OperationMutability, RemoteActor, RemoteProtocol,
+    RemoteRef,
 };
 use crate::remote_adapter::mesh::node_key;
 use crate::remote_adapter::{MeshIdentity, actor_key};
@@ -135,19 +136,21 @@ impl RegisteredActor for HostedDirectLedger {
     }
 }
 
-impl RemoteActor for HostedDirectLedger {
-    const PROTOCOL: &'static str = <DirectLedger as RemoteActor>::PROTOCOL;
-    const SCHEMA_VERSION: NonZeroU64 = <DirectLedger as RemoteActor>::SCHEMA_VERSION;
-    type RemoteClient<Id: MeshIdentity> = <DirectLedger as RemoteActor>::RemoteClient<Id>;
+impl RemoteProtocol for HostedDirectLedger {
+    const PROTOCOL: &'static str = <DirectLedger as RemoteProtocol>::PROTOCOL;
+    const SCHEMA_VERSION: NonZeroU64 = <DirectLedger as RemoteProtocol>::SCHEMA_VERSION;
+    type RemoteClient<Id: MeshIdentity> = <DirectLedger as RemoteProtocol>::RemoteClient<Id>;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
-        <DirectLedger as RemoteActor>::operation_permission(method)
+        <DirectLedger as RemoteProtocol>::operation_permission(method)
     }
 
     fn operation_mutability(method: &str) -> Option<OperationMutability> {
-        <DirectLedger as RemoteActor>::operation_mutability(method)
+        <DirectLedger as RemoteProtocol>::operation_mutability(method)
     }
+}
 
+impl RemoteActor for HostedDirectLedger {
     async fn dispatch(
         _actor: &ActorRef<Self>,
         call: InboundCall,
@@ -172,8 +175,12 @@ pub(in super::super) fn subject_host_routes() -> Vec<String> {
     let host = parse_aid(HOST_AID);
     vec![
         String::from(
-            actor_key(&deployment, &host, <DirectLedger as RemoteActor>::PROTOCOL)
-                .expect("valid direct ledger route"),
+            actor_key(
+                &deployment,
+                &host,
+                <DirectLedger as RemoteProtocol>::PROTOCOL,
+            )
+            .expect("valid direct ledger route"),
         ),
         String::from(node_key(&deployment, &host).expect("valid C-06 host discovery route")),
     ]
