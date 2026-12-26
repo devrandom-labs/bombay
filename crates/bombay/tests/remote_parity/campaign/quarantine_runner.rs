@@ -594,7 +594,7 @@ mod tests {
     /// The remaining refusals still satisfy every other check, so only the comparison with the
     /// transcript, the sent calls and the denials can see each edit.
     #[test]
-    fn sim_c06_rejects_refusal_evidence_that_omits_or_misplaces_a_call() {
+    fn sim_c06_rejects_refusal_evidence_that_omits_repeats_or_misplaces_a_call() {
         let edits = [
             RefusalEdit {
                 edit: |report| {
@@ -604,13 +604,33 @@ mod tests {
             },
             RefusalEdit {
                 edit: |report| {
-                    let first = &mut report.evidence.refused[0];
-                    first.subject = WakeSubject::FutureSchemaQuarantined;
-                    first.cause = QuarantineCause::FutureSchema;
-                    let mut early = report.evidence.refused[0];
-                    early.subject = WakeSubject::CorruptRecovered;
-                    early.cause = QuarantineCause::Decode;
-                    report.evidence.refused.insert(0, early);
+                    let mut repeated = report.evidence.refused[0];
+                    repeated.barrier = report.evidence.corrected_at.expect("a corrected release");
+                    repeated.subject = WakeSubject::FutureSchemaQuarantined;
+                    repeated.cause = QuarantineCause::FutureSchema;
+                    report.evidence.refused.insert(0, repeated);
+                },
+                detail: "but the evidence names",
+            },
+            RefusalEdit {
+                edit: |report| {
+                    let call = report.transcript.recovery_probe.call;
+                    assert_eq!(
+                        report.evidence.sent.get(&call),
+                        Some(&WakeSubject::CorruptRecovered),
+                        "the probe reaches the recovered ledger"
+                    );
+                    report.transcript.refusals.push(Refusal {
+                        call,
+                        observer: Peer::Host,
+                        kind: HostRefusal::Quarantined,
+                    });
+                    report.evidence.refused.push(RefusedCredit {
+                        barrier: report.evidence.corrected_at.expect("a corrected release"),
+                        call,
+                        subject: WakeSubject::FutureSchemaQuarantined,
+                        cause: QuarantineCause::FutureSchema,
+                    });
                 },
                 detail: "was not sent to",
             },

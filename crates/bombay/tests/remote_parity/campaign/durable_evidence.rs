@@ -421,8 +421,8 @@ impl QuarantineCheck<'_> {
         Ok(())
     }
 
-    /// The refusal evidence omits nothing: it names each call that the host refused as quarantined and
-    /// each denial that the caller read, with the ledger that the call was sent to.
+    /// The refusal evidence is complete: it names each call that the host refused as quarantined
+    /// exactly once, with the ledger that the call was sent to, and each denial that the caller read.
     fn verify_refusals_complete(&self) -> Result<(), LawViolation> {
         let law = CampaignLaw::CaseRefusalsTyped;
         let evidence = self.evidence;
@@ -438,10 +438,14 @@ impl QuarantineCheck<'_> {
             .iter()
             .map(|refused| (refused.call, refused))
             .collect();
-        if !recorded.iter().eq(refused.keys()) {
+        // The map keeps one entry of a call, so a repeated call would hide the others.
+        if refused.len() != evidence.refused.len() || !recorded.iter().eq(refused.keys()) {
             return Err(self.violated(
                 law,
-                format!("C-06 host refused {recorded:?}, but the evidence names {refused:?}"),
+                format!(
+                    "C-06 host refused {recorded:?}, but the evidence names {:?}",
+                    evidence.refused
+                ),
             ));
         }
         if let Some(refused) = refused
