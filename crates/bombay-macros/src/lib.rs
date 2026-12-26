@@ -1,6 +1,8 @@
-//! The `#[bombay::actor]` projection from an ordinary `impl` to a Bombay actor.
+//! The `#[bombay::actor]` projection from an ordinary `impl` to a Bombay actor,
+//! and the `#[bombay::main]` and `#[bombay::test]` entrypoints.
 
 mod client;
+mod entrypoint;
 mod generics;
 mod method;
 mod remote;
@@ -11,11 +13,12 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{
-    Error, FnArg, Ident, ImplItem, ItemImpl, LitStr, Result, Token, Type, Visibility, braced,
-    parse_macro_input, parse_quote,
+    Error, FnArg, Ident, ImplItem, ItemFn, ItemImpl, LitStr, Result, Token, Type, Visibility,
+    braced, parse_macro_input, parse_quote,
 };
 
 use client::client;
+use entrypoint::{Entrypoint, EntrypointRuntime, expand_entrypoint};
 use generics::ActorGenerics;
 use method::{call_method, call_type, extract_method_meta, reject_bombay_attrs};
 use remote::{RemoteWireMode, remote_actor};
@@ -232,6 +235,41 @@ pub fn actor(arguments: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Run an `async fn main` on Bombay's host runtime.
+///
+/// Without arguments it uses `RuntimeConfig::standard()`, one worker thread per
+/// core. `worker_threads = N` sets a constant count, which must not be zero;
+/// `current_thread` polls everything on the main thread. For other settings
+/// call `bombay::run_with` from an ordinary `main`.
+#[proc_macro_attribute]
+pub fn main(arguments: TokenStream, item: TokenStream) -> TokenStream {
+    let runtime = parse_macro_input!(arguments as EntrypointRuntime);
+    let function = parse_macro_input!(item as ItemFn);
+    entrypoint(Entrypoint::Main, &runtime, function)
+}
+
+/// Run an `async fn` test on Bombay's host runtime.
+///
+/// Without arguments it uses `RuntimeConfig::current_thread()`. It takes the
+/// arguments of [`macro@main`]. Do not add `#[test]`; this attribute does.
+#[proc_macro_attribute]
+pub fn test(arguments: TokenStream, item: TokenStream) -> TokenStream {
+    let runtime = parse_macro_input!(arguments as EntrypointRuntime);
+    let function = parse_macro_input!(item as ItemFn);
+    entrypoint(Entrypoint::Test, &runtime, function)
+}
+
+fn entrypoint(
+    entrypoint: Entrypoint,
+    runtime: &EntrypointRuntime,
+    function: ItemFn,
+) -> TokenStream {
+    bombay_crate()
+        .and_then(|bombay| expand_entrypoint(entrypoint, runtime, function, &bombay))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
 fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<TokenStream2> {
     if implementation.trait_.is_some() {
         return Err(Error::new_spanned(
@@ -444,10 +482,13 @@ fn expand_method_calls(
 
 #[cfg(test)]
 mod tests {
-    use quote::ToTokens;
+    use quote::{ToTokens, quote};
 
     use super::method::without_self;
-    use super::*;
+    use super::{
+        ActorGenerics, FoundCrate, Ident, ItemImpl, RemoteArg, RemoteWireMode, Span, Type,
+        crate_path, expand_method_calls, parse_quote,
+    };
 
     fn json_remote() -> RemoteArg {
         RemoteArg {

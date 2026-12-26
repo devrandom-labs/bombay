@@ -27,6 +27,18 @@ pub use ::behavior_actors::{
     supervisor, time as timing, worker, workflow,
 };
 pub mod actors;
+#[cfg(all(feature = "axum", not(any(target_os = "ios", target_os = "android"))))]
+pub use crate::application::SignalServeError;
+pub use crate::application::runtime::{
+    RuntimeBuildError, RuntimeConfig, RuntimeMode, RuntimeUnavailable, run, run_test,
+    run_test_with, run_with, try_run, try_run_with, yield_now,
+};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub use crate::application::signal::{
+    OsSignal, OsSignalError, OsSignalListener, ShutdownTrigger, SignalShutdown,
+    SignalShutdownError, wait_for_shutdown_signal,
+};
+pub use crate::application::snapshot::{Snapshot, SnapshotReader, SnapshotWriter};
 pub use crate::application::{
     ActorInterface, ActorRef, ActorRegistration, Answer, App, AppLifecycle, ApplicationClient,
     ApplicationSender, BehaviorOf, CallReply, CastCalls, ClientTargetError, DefaultVirtualFactory,
@@ -46,10 +58,11 @@ pub use crate::application::{
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
 #[cfg(feature = "axum")]
 pub use crate::application::{LocalHttp, NoExposedActors, ServeError};
+pub use crate::application::{blocking, time};
 pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
 pub use crate::ports::identity::CallContext;
 pub use bombay_engine::{Completion, SettlementFailure};
-pub use bombay_macros::actor;
+pub use bombay_macros::{actor, main, test};
 pub use communication::TrySendError;
 mod actor_execution;
 mod actor_outcome;
@@ -214,9 +227,9 @@ pub mod prelude {
         KeyRetentionPolicy, KeyedPoolRef, LocalCallError, LocalTrySendError, MailAddr, MethodCalls,
         PeriodicActor, PreparedApp, RegisteredActor, Registrations, Reply, ReplyHandle,
         ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport,
-        ShutdownSignal, StartedChild, StartupContext, StartupError, StopHandle, StreamSubscription,
-        StreamSubscriptionFactory, Supervised, TryTellCalls, VirtualActorPolicy,
-        VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
+        ShutdownSignal, Snapshot, SnapshotReader, SnapshotWriter, StartedChild, StartupContext,
+        StartupError, StopHandle, StreamSubscription, StreamSubscriptionFactory, Supervised,
+        TryTellCalls, VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
     };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub use crate::{FramedProcessPort, FramedProcessPortFactory};

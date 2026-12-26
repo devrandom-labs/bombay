@@ -1,0 +1,13 @@
+error[E0080]: evaluation panicked: `worker_threads` must be at least 1
+ --> tests/compile/fail/entrypoint_zero_workers.rs:1:1
+  |
+1 | #[bombay::main(worker_threads = 0)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `entry::{constant#0}` failed here
+
+note: erroneous constant encountered
+ --> tests/compile/fail/entrypoint_zero_workers.rs:1:1
+  |
+1 | #[bombay::main(worker_threads = 0)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this note originates in the attribute macro `bombay::main` (in Nightly builds, run with -Z macro-backtrace for more info)

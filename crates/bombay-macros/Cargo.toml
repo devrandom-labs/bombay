@@ -1,6 +1,6 @@
 [package]
 name = "bombay-macros"
-description = "The #[bombay::actor] attribute macro for Bombay actors."
+description = "The #[bombay::actor], #[bombay::main], and #[bombay::test] attribute macros for Bombay."
 version = "0.8.1"
 edition.workspace = true
 rust-version.workspace = true

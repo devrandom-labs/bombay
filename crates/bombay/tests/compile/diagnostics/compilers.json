@@ -133,7 +133,11 @@
     "tests/compile/fail/not_a_behavior.rs",
     "tests/compile/fail/publisher_cannot_clone.rs",
     "tests/compile/fail/publisher_cannot_complete_twice.rs",
-    "tests/compile/fail/affine_observation_cannot_clone.rs"
+    "tests/compile/fail/affine_observation_cannot_clone.rs",
+    "tests/compile/pass/entrypoints.rs",
+    "tests/compile/fail/entrypoint_zero_workers.rs",
+    "tests/compile/fail/entrypoint_current_thread_workers.rs",
+    "tests/compile/fail/entrypoint_not_async.rs"
   ],
   "suites": [
     "active_behavior_cannot_be_initialized_twice",
@@ -157,7 +161,8 @@
     "finite_stashes_preserve_static_capabilities",
     "driver_surface_conformance",
     "observe_authority_is_affine_at_the_public_compilation_boundary",
-    "looking_up_an_unregistered_actor_does_not_compile"
+    "looking_up_an_unregistered_actor_does_not_compile",
+    "entrypoint_arguments_are_checked_at_compile_time"
   ],
   "targets": {
     "activation_authoring": 2,
@@ -170,6 +175,7 @@
     "entity_configuration": 4,
     "entity_machine_boundary": 1,
     "entity_public_surface": 7,
+    "host_runtime": 4,
     "infallible_testing": 1,
     "interpreter_selection": 2,
     "macro_last_authoring": 5,

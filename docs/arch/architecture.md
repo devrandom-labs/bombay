@@ -9,7 +9,7 @@ bombay/
 ├── crates/                  # Publishable production crates ONLY
 │   ├── bombay/              # bombay-rs (Layers 1–4 packaged as one lean crate)
 │   ├── bombay-engine/       # Universal direct-Behavior causal-turn Driver
-│   └── bombay-macros/       # The #[bombay::actor] attribute macro
+│   └── bombay-macros/       # The #[bombay::actor], #[bombay::main] and #[bombay::test] macros
 ├── examples/                # Runnable standalone and multi-process examples
 ├── tests/                   # Non-published verification, fuzz, perf & layer checks
 │   ├── durable-drivers/     # mnesis-inmemory / mnesis-fjall stores for durable tests and doctests

@@ -4,6 +4,7 @@ mod actor;
 #[cfg(feature = "durable")]
 mod aggregate;
 mod answer;
+pub mod blocking;
 #[cfg(feature = "durable")]
 mod durable_drivers;
 mod dynamic_supervisor;
@@ -25,8 +26,13 @@ mod remote_refs;
 #[cfg(feature = "remote")]
 mod remote_topic;
 mod root;
+pub(crate) mod runtime;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) mod signal;
+pub(crate) mod snapshot;
 mod startup_context;
 mod supervision;
+pub mod time;
 mod virtual_actors;
 
 pub use crate::interface::{
@@ -50,6 +56,8 @@ pub use dynamic_supervisor::{
     DynamicSupervisorPolicy, DynamicSupervisorRef, HasDynamicSupervisor, StartedChild,
 };
 pub use endpoint::EndpointRef;
+#[cfg(all(feature = "axum", not(any(target_os = "ios", target_os = "android"))))]
+pub use http::SignalServeError;
 #[cfg(feature = "axum")]
 pub use http::{LocalHttp, NoExposedActors, ServeError};
 pub use keyed_pool::{
@@ -716,7 +724,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     ///
     /// Polling allocates one fresh caller identity before `build` receives the
     /// attempt's [`Reply`]. The call stays pending while the responder retains
-    /// the token; select a deadline with `tokio::time::timeout`, whose expiry
+    /// the token; select a deadline with `bombay::time::timeout`, whose expiry
     /// proves nothing about execution.
     ///
     /// # Errors

@@ -9,8 +9,5 @@ publish = false
 [dependencies]
 actor_runtime = { package = "bombay-rs", path = "../../crates/bombay" }
 
-[dev-dependencies]
-tokio.workspace = true
-
 [lints]
 workspace = true

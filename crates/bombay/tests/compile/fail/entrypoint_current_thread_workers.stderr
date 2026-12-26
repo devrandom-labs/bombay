@@ -1,0 +1,5 @@
+error: `current_thread` has no worker threads; remove one of the two arguments
+ --> tests/compile/fail/entrypoint_current_thread_workers.rs:1:32
+  |
+1 | #[bombay::main(current_thread, worker_threads = 2)]
+  |                                ^^^^^^^^^^^^^^

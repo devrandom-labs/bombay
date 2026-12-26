@@ -25,6 +25,7 @@ filter = """
 | (binary_id(=bombay-rs::entity_machine_boundary) & test(=entity_has_no_second_machine_dependency))
 | (binary_id(=bombay-rs::entity_public_surface) & test(=lifecycle_representation_is_private_to_the_entity_owner))
 | (binary_id(=bombay-rs::entity_public_surface) & test(=ordinary_and_advanced_entity_exports_remain_addressable))
+| (binary_id(=bombay-rs::host_runtime) & test(=entrypoint_arguments_are_checked_at_compile_time))
 | (binary_id(=bombay-rs::infallible_testing) & test(=infallible_test_extraction_is_statically_bounded))
 | (binary_id(=bombay-rs::interpreter_selection) & test(=native_interpreter_rejects_absence_and_wrong_owner))
 | (binary_id(=bombay-rs::macro_last_authoring) & test(=owning_macro_receiver_mismatch_is_rejected_at_the_authored_method))

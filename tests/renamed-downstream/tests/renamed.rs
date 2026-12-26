@@ -14,6 +14,7 @@ use actor_runtime::behavior::{
     EstablishedRecipient, Never, NoBirths, NoSends, Step, Stopped, User, delegate_transition,
     initialize,
 };
+use actor_runtime::blocking::{self, BlockingLimiter};
 use actor_runtime::ports::identity::{
     ActorHost, ActorName, AuthorityTime, CallerSession, DelegationChain, DelegationDepth,
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, GrantAuthority, GrantParent,
@@ -22,8 +23,8 @@ use actor_runtime::ports::identity::{
 };
 use actor_runtime::prelude::{Protocol, StopOnShutdown};
 use actor_runtime::{
-    ActorFailureAssessment, ActorNotificationReceipts, App, LaunchError, LaunchPhase,
-    RetirementAssessment,
+    ActorFailureAssessment, ActorNotificationReceipts, Answer, App, LaunchError, LaunchPhase,
+    ReplyHandle, RetirementAssessment, Snapshot, SnapshotWriter,
 };
 
 // These caller-owned names must not capture paths emitted by the macros.
@@ -34,7 +35,7 @@ mod bombay {
 const STEP_LIMIT: Duration = Duration::from_secs(5);
 
 async fn within<Step: Future>(step: Step) -> Step::Output {
-    tokio::time::timeout(STEP_LIMIT, step)
+    actor_runtime::time::timeout(STEP_LIMIT, step)
         .await
         .expect("the awaited step finishes within its limit")
 }
@@ -213,7 +214,7 @@ struct Exchange<Client> {
 #[actor_runtime::actor]
 impl<Client: Rates> Exchange<Client> {
     async fn convert(&self, amount: u64) -> u64 {
-        tokio::task::yield_now().await;
+        actor_runtime::yield_now().await;
         amount * self.rates.rate()
     }
 }
@@ -243,7 +244,7 @@ fn renamed_macros_keep_their_owner_paths_and_typed_products() {
     assert_eq!(ledger.total(), 13);
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[actor_runtime::test]
 async fn renamed_births_preserve_native_child_custody() {
     let observed = Arc::new(Observed::default());
     let mut app = within(App::new().start())
@@ -278,7 +279,7 @@ async fn renamed_births_preserve_native_child_custody() {
     assert_eq!(report.actors().len(), 0);
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[actor_runtime::test]
 async fn renamed_external_actors_keep_inferred_replies_and_truthful_origins() {
     let observed = Arc::new(Observed::default());
     let app = within(
@@ -350,7 +351,7 @@ async fn renamed_external_actors_keep_inferred_replies_and_truthful_origins() {
     assert_eq!(observed.destroyed(), [13]);
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[actor_runtime::test]
 async fn renamed_method_actor_answers_through_its_generated_client() {
     let app = within(App::new().actor(Ledger { total: 5 }).start())
         .await
@@ -371,7 +372,7 @@ async fn renamed_method_actor_answers_through_its_generated_client() {
         .expect("the renamed application retires clean");
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[actor_runtime::test]
 async fn renamed_generic_actor_answers_an_async_method_through_its_generated_client() {
     let app = within(App::new().actor(Exchange { rates: Flat(3) }).start())
         .await
@@ -386,6 +387,45 @@ async fn renamed_generic_actor_answers_an_async_method_through_its_generated_cli
     within(app.shutdown())
         .await
         .expect("the renamed application retires clean");
+}
+
+/// Publishes each accepted price before it answers.
+struct Quotes {
+    published: SnapshotWriter<u64>,
+}
+
+#[actor_runtime::actor]
+impl Quotes {
+    fn quote(&mut self, price: u64, reply: ReplyHandle<u64>) -> Vec<Answer> {
+        vec![self.published.stage(price), reply.stage(price)]
+    }
+}
+
+#[actor_runtime::main(worker_threads = 2)]
+async fn serve_one_quote(price: u64) -> Result<u64, blocking::BlockingError> {
+    let Snapshot { writer, reader } = Snapshot::new(0);
+    let app = within(App::new().actor(Quotes { published: writer }).start())
+        .await
+        .expect("the renamed application starts");
+    let answered = within(app.actor::<Quotes, _>().quote(price))
+        .await
+        .expect("the quotes answer");
+    assert_eq!(answered, price);
+    assert_eq!(*reader.load(), price);
+    within(app.shutdown())
+        .await
+        .expect("the renamed application retires clean");
+
+    let published = reader.load();
+    let doubled = blocking::run(move || *published * 2).await?;
+    BlockingLimiter::new(NonZeroUsize::MIN)
+        .run(move || doubled + 1)
+        .await
+}
+
+#[test]
+fn renamed_application_hosts_itself_without_an_async_runtime_dependency() {
+    assert_eq!(serve_one_quote(4).expect("the blocking work returns"), 9);
 }
 
 #[test]

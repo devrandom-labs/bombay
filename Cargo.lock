@@ -553,7 +553,6 @@ name = "bombay-renamed-downstream"
 version = "0.0.0"
 dependencies = [
  "bombay-rs",
- "tokio",
 ]
 
 [[package]]
@@ -561,6 +560,7 @@ name = "bombay-rs"
 version = "0.24.1"
 dependencies = [
  "allocation-counter",
+ "arc-swap",
  "axum",
  "bombay-address",
  "bombay-behavior",
@@ -916,9 +916,9 @@ dependencies = [
 
 [[package]]
 name = "cesr-rs"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6018de1a568134f7aa2c829add63b0c814a837ec9bc8fdcd16d671f9737f061f"
+checksum = "4a02e368a069ee88345368b1f161197a5bc22f7c519205c8ccae716cd2794a27"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -2213,9 +2213,9 @@ dependencies = [
 
 [[package]]
 name = "keri-events"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "036b7f34b25f59bcfa3ba99177cb9323318f87ba24d60932d586beac607941df"
+checksum = "3fa8479a7d6f8a74521db9e9a1cccbe517b5000c2f8bd57f6e735515a7a9a33a"
 dependencies = [
  "cesr-rs",
  "thiserror",
@@ -2410,9 +2410,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9874683874a06ae44620ee790a0f930bfc5736d070fcda35efab02badb38e6d1"
+checksum = "219a0febfc11f4ae09a507812d26de10e0d0abea619dd2b7ed77c76b7875a263"
 dependencies = [
  "arrayvec",
  "mnesis-macros",
@@ -2421,9 +2421,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-fjall"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a42afae9ba00e076132a94d3574a0d1f4cce888d426033d1a0c896da967d6a36"
+checksum = "88f2eba1eab3aca88d24fd347d970422eb5f84c0106c2567ee9549eaa9b93b7c"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2439,9 +2439,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-inmemory"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbf887041443174cb0825944d9579bb42469966f68a20994cbf0c2d428235426"
+checksum = "1d3a4ad51250552085f524004cfa09f9bb6b582833dbd63323ad032d38c64f74"
 dependencies = [
  "bytes",
  "futures",
@@ -2454,9 +2454,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-macros"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e18be97272ae1e8d69cfb50ee10caf734202fc8189188674e6fe0672058b851e"
+checksum = "49337abf7dd2fca430f4e47ff8b8d6de7691600487357e51ed7117ef8545f9c8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2465,9 +2465,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-store"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39bd0ede5efbddd87f3a7dbcbfaa3dcad5e45399b5bde0158c8dfe5daec359ee"
+checksum = "12754a2e55453761d57518682b4a434a9ab6906f0d77b0900c724f777e4aa82d"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2483,9 +2483,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-wake"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "defc2dfcb39a2bd2eb8da8c96ebdd7e137f61310247f76814f368e65709adb43"
+checksum = "5bc86e0b157d9a853163f3a68f1c281138a98f1ae16e57560ab1d9a61462343f"
 dependencies = [
  "foldhash 0.2.0",
  "mnesis-store",
