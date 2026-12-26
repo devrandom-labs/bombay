@@ -10,10 +10,11 @@ use crate::domain::placement::{LeaseLossRestriction, PeerHealth};
 use crate::entity::{EntityId, HostIdentity};
 
 use super::command::record::{self, RecordedLookup};
+use super::error_cause::SharedError;
 use super::ledger::{self, Point, Window};
 use super::mnesis_port::{
-    AssignedKeys, ClaimResult, Fresh, FreshResult, HorizonBounds, IdOf, Mnesis, Offer, PointResult,
-    ProgressOf, ResolutionOf, Run, RunOf, SelectedScope, Streams, WriterTarget,
+    AssignedKeys, Fresh, HorizonBounds, IdOf, Mnesis, Offer, Run, RunOf, SelectedScope, Streams,
+    WriterTarget,
 };
 use super::mnesis_types::{
     AssignedClaim, AuthorityError, Claim, Evidence, RecordError, Resolution,
@@ -24,18 +25,19 @@ use super::{
     DeduplicationStop, DurabilityMode, EventCodec, Hosted, HostingEpoch, RecordedEvidence,
 };
 
-impl<Backend, A, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: super::replay::SnapshotPolicy<Backend, A, Codec>,
+    Mig: 'static,
 {
     pub(super) fn select_scope(
         &self,
         id: &EntityId<IdOf<A>>,
-    ) -> Result<SelectedScope, ScopeError<Authority::Error>> {
+    ) -> Result<SelectedScope, ScopeError<SharedError>> {
         let Some(namespace) = &self.namespace else {
             return Err(ScopeError::Unscoped);
         };
@@ -52,7 +54,7 @@ where
                 match assigned
                     .authority
                     .placement(id.get())
-                    .map_err(ScopeError::PlacementMap)?
+                    .map_err(|cause| ScopeError::PlacementMap(SharedError::new(cause)))?
                 {
                     Some(actor) => namespace.mapped(actor)?,
                     None if assigned.keys == AssignedKeys::Shared => {
@@ -69,7 +71,7 @@ where
     pub(super) fn placement_scope(
         &self,
         id: &EntityId<IdOf<A>>,
-    ) -> Result<PlacementScope, ScopeError<Authority::Error>> {
+    ) -> Result<PlacementScope, ScopeError<SharedError>> {
         self.select_scope(id).map(|selected| selected.placement)
     }
 
@@ -77,7 +79,7 @@ where
         &self,
         id: &EntityId<IdOf<A>>,
         host: Option<&HostIdentity>,
-    ) -> Result<Option<PlacementScope>, AuthorityError<Backend::Error, Authority::Error>> {
+    ) -> Result<Option<PlacementScope>, AuthorityError> {
         let assigned = matches!(
             self.family.streams,
             Streams::Shared {
@@ -108,10 +110,10 @@ where
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> PointResult<Backend, A, Codec, Authority> {
+    ) -> Result<Point<Backend::AllPosition>, Resolution<A>> {
         let read = ledger::read_policy(self.family.store.raw(), stream, Some(key))
             .await
-            .map_err(Resolution::Read)?;
+            .map_err(|cause| Resolution::Read(SharedError::new(cause)))?;
         Point::keyed(read).map_err(Resolution::Inbox)
     }
 
@@ -119,8 +121,7 @@ where
         stream: &StreamKey,
         offer: &Offer<'_>,
         point: Point<Backend::AllPosition>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> FreshResult<Backend, A, Codec, Authority> {
+    ) -> Result<Fresh, Resolution<A>> {
         let Point {
             epoch,
             head,
@@ -147,10 +148,7 @@ where
         let window = match Window::read(stream.as_bytes(), policy) {
             Ok(window) => window,
             Err(cause) => {
-                return Err(Resolution::Policy {
-                    cause,
-                    observed: evidence.map(Box::new),
-                });
+                return Err(Resolution::policy(cause, evidence));
             }
         };
         let horizon = Some(HorizonBounds {
@@ -166,15 +164,18 @@ where
                     horizon,
                 }),
                 Some(DeduplicationStop::DuplicateRecorded(Evidence::Matching(record))) => {
-                    Err(Self::decode_record(record, progress))
+                    Err(Self::decode_record(record))
                 }
-                Some(DeduplicationStop::Unreadable(Evidence::Unreadable(record))) => {
-                    Err(Resolution::Unreadable(RecordError::Format(record)))
-                }
+                Some(DeduplicationStop::Unreadable(Evidence::Unreadable(record))) => Err(
+                    Resolution::Unreadable(RecordError::Format(record.diagnostic())),
+                ),
                 Some(DeduplicationStop::Unreadable(Evidence::Head { head, record })) => {
-                    Err(Resolution::Unreadable(RecordError::Head { head, record }))
+                    Err(Resolution::Unreadable(RecordError::Head {
+                        head,
+                        record: record::diagnostic(record),
+                    }))
                 }
-                Some(stop) => Err(Resolution::Retention(stop)),
+                Some(stop) => Err(Resolution::retained(stop)),
             }
         } else {
             match evidence {
@@ -189,12 +190,15 @@ where
                 }
                 Some(RecordedEvidence::Matching(inner) | RecordedEvidence::Unreadable(inner)) => {
                     match inner {
-                        Evidence::Matching(record) => Err(Self::decode_record(record, progress)),
-                        Evidence::Unreadable(record) => {
-                            Err(Resolution::Unreadable(RecordError::Format(record)))
-                        }
+                        Evidence::Matching(record) => Err(Self::decode_record(record)),
+                        Evidence::Unreadable(record) => Err(Resolution::Unreadable(
+                            RecordError::Format(record.diagnostic()),
+                        )),
                         Evidence::Head { head, record } => {
-                            Err(Resolution::Unreadable(RecordError::Head { head, record }))
+                            Err(Resolution::Unreadable(RecordError::Head {
+                                head,
+                                record: record::diagnostic(record),
+                            }))
                         }
                     }
                 }
@@ -204,14 +208,13 @@ where
 
     pub(super) fn decode_record(
         record: record::MatchingRecord<Backend::AllPosition>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> ResolutionOf<Backend, A, Codec, Authority> {
-        progress.settle(Resolution::Unreadable(RecordError::Interrupted(
-            record.recorded().clone(),
-        )));
+    ) -> Resolution<A> {
         match record.decode() {
-            Ok(answer) => Resolution::Recovered(answer),
-            Err(cause) => Resolution::Unreadable(RecordError::Result(cause)),
+            Ok(answer) => Resolution::Recovered {
+                accepted: answer.accepted,
+                version: answer.receipt.version,
+            },
+            Err(cause) => Resolution::Unreadable(RecordError::Result(cause.diagnostic())),
         }
     }
 
@@ -221,7 +224,7 @@ where
         stream: &StreamKey,
         prior: Option<HostingEpoch>,
         target: Option<WriterTarget<'_>>,
-    ) -> ClaimResult<Backend, A, Authority> {
+    ) -> Result<Claim, AuthorityError> {
         let store = self.family.store.raw();
         let (
             Some(namespace),
@@ -250,7 +253,7 @@ where
                 family: namespace.family(),
             })
             .await
-            .map_err(AuthorityError::Reserve)?;
+            .map_err(|cause| AuthorityError::Reserve(SharedError::new(cause)))?;
         if &reservation.target().scope != scope {
             return Err(AuthorityError::WrongScope {
                 expected: scope.clone(),
@@ -292,7 +295,7 @@ where
                 return Err(AuthorityError::Confirm {
                     epoch,
                     reservation: Box::new(reservation),
-                    cause,
+                    cause: SharedError::new(cause),
                 });
             }
         };
@@ -312,10 +315,7 @@ where
         })))
     }
 
-    pub(super) async fn admit(
-        &self,
-        claim: &mut Claim,
-    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
+    pub(super) async fn admit(&self, claim: &mut Claim) -> Result<(), RunOf<A>> {
         let (
             Streams::Shared {
                 mode: DurabilityMode::Assigned(assigned),
@@ -330,7 +330,11 @@ where
             .authority
             .observe(&claim.exact)
             .await
-            .map_err(|cause| Run::Done(Resolution::Authority(AuthorityError::Observe(cause))))?;
+            .map_err(|cause| {
+                Run::Done(Resolution::Authority(AuthorityError::Observe(
+                    SharedError::new(cause),
+                )))
+            })?;
         let observation = read.check(
             claim
                 .continuity

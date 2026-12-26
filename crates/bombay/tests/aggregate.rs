@@ -291,7 +291,7 @@ impl Bank {
         }
     }
 
-    fn wallet(&self, id: &str) -> EntityRef<Wallet, FaultyStore> {
+    fn wallet(&self, id: &str) -> EntityRef<Wallet> {
         self.app.entity::<Wallet, _>(id)
     }
 
@@ -421,11 +421,18 @@ async fn a_commit_whose_reply_is_lost_is_uncertain_not_failed() {
 
     let Err(EntityError::Uncertain {
         command,
-        cause: Uncertainty::Store(AppendError::Store(InMemoryStoreError::GlobalSeqOverflow)),
+        cause: Uncertainty::Store(ref append_err),
     }) = lost
     else {
         panic!("expected uncertain store error carrying command identity, got {lost:?}");
     };
+    let AppendError::Store(ref cause) = **append_err else {
+        panic!("expected AppendError::Store cause, got {append_err:?}");
+    };
+    assert!(matches!(
+        cause.downcast_ref(),
+        Some(InMemoryStoreError::GlobalSeqOverflow)
+    ));
     assert_eq!(
         within(carol.recover(command, &[])).await.expect("recover"),
         Some(Recorded {

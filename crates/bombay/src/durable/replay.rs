@@ -21,6 +21,7 @@ use mnesis_store::{
 use crate::entity::Scans;
 
 use super::Hosted;
+use super::error_cause::SharedError;
 
 const SNAPSHOT_SCHEMA_V1: NonZeroU32 = NonZeroU32::MIN;
 
@@ -184,9 +185,7 @@ where
     }
 }
 
-pub(super) type EventError<A, Codec> = IncompatibleEvent<<Codec as Decode<EventOf<A>>>::Error>;
-type ReplayResult<Backend, A, Codec> =
-    Result<AggregateRoot<A>, ReplayError<<Backend as RawEventStore>::Error, EventError<A, Codec>>>;
+type ReplayResult<A> = Result<AggregateRoot<A>, ReplayError>;
 
 /// A failed event and its original persisted envelope.
 pub struct Quarantine<Cause> {
@@ -217,12 +216,12 @@ pub enum IncompatibleEvent<DecodeError> {
     Replay(KernelError),
 }
 
-pub(super) enum ReplayError<StoreError, Cause> {
+pub(super) enum ReplayError {
     Read {
         stream: StreamKey,
-        cause: StoreError,
+        cause: SharedError,
     },
-    Quarantined(Quarantine<Cause>),
+    Quarantined(Quarantine<IncompatibleEvent<SharedError>>),
 }
 
 /// A raw index observation. Its eligibility still needs the coherent window read.
@@ -244,7 +243,7 @@ pub(super) async fn replay_with_snapshot<Backend, A, Codec, Snap>(
     expected_head: Option<Version>,
     snapshots: &Snap,
     scans: &Scans,
-) -> ReplayResult<Backend, A, Codec>
+) -> ReplayResult<A>
 where
     Backend: RawEventStore,
     A: Hosted,
@@ -267,7 +266,7 @@ pub(super) async fn replay<Backend, A, Codec>(
     id: A::Id,
     stream: &StreamKey,
     scans: &Scans,
-) -> ReplayResult<Backend, A, Codec>
+) -> ReplayResult<A>
 where
     Backend: RawEventStore,
     A: Aggregate,
@@ -288,7 +287,7 @@ async fn read_with_snapshot<Backend, A, Codec, Snap>(
     stream: &StreamKey,
     expected_head: Option<Version>,
     snapshots: &Snap,
-) -> ReplayResult<Backend, A, Codec>
+) -> ReplayResult<A>
 where
     Backend: RawEventStore,
     A: Hosted,
@@ -307,7 +306,7 @@ where
         };
         let read_error = |cause| ReplayError::Read {
             stream: stream.clone(),
-            cause,
+            cause: SharedError::new(cause),
         };
         let history = store
             .raw()
@@ -330,7 +329,7 @@ pub(super) async fn read<Backend, A, Codec>(
     codec: &Codec,
     id: A::Id,
     stream: &StreamKey,
-) -> ReplayResult<Backend, A, Codec>
+) -> ReplayResult<A>
 where
     Backend: RawEventStore,
     A: Aggregate,
@@ -338,7 +337,7 @@ where
 {
     let read_error = |cause| ReplayError::Read {
         stream: stream.clone(),
-        cause,
+        cause: SharedError::new(cause),
     };
     let history = store
         .raw()
@@ -359,7 +358,7 @@ fn apply<A, Codec>(
     codec: &Codec,
     root: &mut AggregateRoot<A>,
     original: &PersistedEnvelope,
-) -> Result<(), EventError<A, Codec>>
+) -> Result<(), IncompatibleEvent<SharedError>>
 where
     A: Aggregate,
     Codec: for<'event> Decode<EventOf<A>, Output<'event>: Borrow<EventOf<A>>>,
@@ -367,7 +366,9 @@ where
     if original.schema_version() > SchemaVersion::INITIAL.get() {
         return Err(IncompatibleEvent::FutureSchema);
     }
-    let decoded = codec.decode(original).map_err(IncompatibleEvent::Decode)?;
+    let decoded = codec
+        .decode(original)
+        .map_err(|cause| IncompatibleEvent::Decode(SharedError::new(cause)))?;
     root.replay(original.version(), decoded.borrow())
         .map_err(IncompatibleEvent::Replay)
 }

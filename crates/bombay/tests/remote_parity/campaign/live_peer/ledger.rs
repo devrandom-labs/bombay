@@ -74,7 +74,7 @@ impl LedgerReader {
     }
 }
 
-type RecipientEntity = EntityRef<RecipientLedger, FjallStore>;
+type RecipientEntity = EntityRef<RecipientLedger>;
 
 /// Set once before the host reports ready: a remote dispatch cannot reach the store any other way.
 static RECIPIENT: OnceLock<RecipientEntity> = OnceLock::new();

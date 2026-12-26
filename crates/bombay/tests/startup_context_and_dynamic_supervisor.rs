@@ -107,7 +107,7 @@ impl WrappedRawActor {
 }
 
 struct Coordinator {
-    ledgers: Entities<Ledger, InMemoryStore>,
+    ledgers: Entities<Ledger>,
     workers: ActorRef<MultiplierWorker>,
     quotas: KeyedPoolRef<QuotaShard, String>,
     supervisor: DynamicSupervisorRef<DynamicStep, String>,
@@ -136,7 +136,7 @@ impl Coordinator {
 
 #[derive(Clone)]
 struct CoordinatorHandles {
-    ledgers: Entities<Ledger, InMemoryStore>,
+    ledgers: Entities<Ledger>,
     workers: ActorRef<MultiplierWorker>,
     quotas: KeyedPoolRef<QuotaShard, String>,
     supervisor: DynamicSupervisorRef<DynamicStep, String>,
@@ -229,7 +229,7 @@ async fn startup_context_wires_entities_pools_dynamic_supervisor_and_flat_endpoi
         .await
         .expect("dynamic child stops cleanly");
 
-    // Mutate and passivate/retire aggregate via cloneable `Entities<Ledger, _>` handle.
+    // Mutate and passivate/retire aggregate via cloneable `Entities<Ledger>` handle.
     let decision = within(handles.ledgers.get("acct-1").handle(Credit(40)))
         .await
         .expect("entity handle");

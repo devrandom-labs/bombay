@@ -22,11 +22,12 @@ use tokio::sync::mpsc;
 
 use crate::address::ApplicationAddresses;
 use crate::application::MailboxCapacity;
+use crate::durable::family_port::{FamilyHandle, HostedFamily};
 use crate::durable::mnesis_port::Mnesis;
 use crate::durable::placement::Holder;
 use crate::durable::{
-    Accepted, AssignedKeys, AuthorityError, CommandOffer, Decision, EntityError, EntityRef,
-    Handled, HostingEpoch, OrdinaryCommandId, Recorded, Resolution, StoreConfig, ledger,
+    Accepted, AssignedKeys, AuthorityError, CommandOffer, Decision, Entities, EntityError,
+    EntityRef, Handled, HostingEpoch, OrdinaryCommandId, Recorded, Resolution, StoreConfig, ledger,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{
@@ -43,15 +44,15 @@ use super::laws_core::{
     read_stream_envelopes, version_two,
 };
 use super::model::{
-    AccountState, CommitFaultController, CommitFaultMode, CommitFaultStore,
-    ConformancePlacementAuthority, Credit, FailingSnapshotStore, LedgerAccount, NoOpCommand,
-    SnapshotFault, conformance_holder, conformance_namespace,
+    AccountState, CommitFaultController, CommitFaultMode, ConformancePlacementAuthority, Credit,
+    FailingSnapshotStore, LedgerAccount, NoOpCommand, SnapshotFault, conformance_holder,
+    conformance_namespace,
 };
 use super::{
-    DurableConformanceFailure, DurableInstance, FaultEntityResult, GuardedCommitResult, LawResult,
-    check_invariant, check_outcome_eq, extract_entity_error, extract_fault_entity_error,
-    invariant_violated, map_repository_error, setup_failure, store_failure, unexpected_outcome,
-    with_app, with_commit_fault_apps, with_two_apps,
+    DurableConformanceFailure, DurableInstance, GuardedCommitResult, LawResult, check_invariant,
+    check_outcome_eq, extract_entity_error, extract_fault_entity_error, invariant_violated,
+    map_repository_error, setup_failure, store_failure, unexpected_outcome, with_app,
+    with_commit_fault_apps, with_two_apps,
 };
 
 // =============================================================================
@@ -88,8 +89,8 @@ pub(super) async fn verify_dur13<Instance: DurableInstance>(
 }
 
 async fn dur13_fence_mutating_writer<Instance: DurableInstance>(
-    entity_a: &EntityRef<LedgerAccount, Instance::Backend>,
-    entity_b: &EntityRef<LedgerAccount, Instance::Backend>,
+    entity_a: &EntityRef<LedgerAccount>,
+    entity_b: &EntityRef<LedgerAccount>,
     write_id: &str,
 ) -> LawResult<Instance, Dur13FencedContext> {
     let _ = entity_a
@@ -133,8 +134,8 @@ async fn dur13_fence_mutating_writer<Instance: DurableInstance>(
 }
 
 async fn dur13_fence_noop_writer<Instance: DurableInstance>(
-    noop_writer_a: &EntityRef<LedgerAccount, Instance::Backend>,
-    noop_writer_b: &EntityRef<LedgerAccount, Instance::Backend>,
+    noop_writer_a: &EntityRef<LedgerAccount>,
+    noop_writer_b: &EntityRef<LedgerAccount>,
 ) -> LawResult<Instance> {
     let _ = noop_writer_a
         .handle(Credit(10))
@@ -163,7 +164,7 @@ async fn dur13_fence_noop_writer<Instance: DurableInstance>(
 
 async fn dur13_verify_storage_probes<Instance: DurableInstance>(
     store: &Store<Instance::Backend>,
-    entity_b: &EntityRef<LedgerAccount, Instance::Backend>,
+    entity_b: &EntityRef<LedgerAccount>,
     fenced: &Dur13FencedContext,
 ) -> LawResult<Instance> {
     let expected_mismatch = AuthorityChange::Mismatch {
@@ -225,15 +226,13 @@ async fn dur13_verify_storage_probes<Instance: DurableInstance>(
     })
 }
 
-fn assert_stale_authority<SetupError, StoreError, Output, Backend, Authority>(
-    result: Result<Output, EntityError<Backend, LedgerAccount, JsonCodec, Authority>>,
+fn assert_stale_authority<SetupError, StoreError, Output>(
+    result: Result<Output, EntityError<LedgerAccount>>,
     expected_offered: HostingEpoch,
     expected_current: HostingEpoch,
 ) -> Result<(), DurableConformanceFailure<SetupError, StoreError>>
 where
     Output: core::fmt::Debug,
-    Backend: RawEventStore<Error = StoreError>,
-    Authority: crate::durable::placement::Assignments<String>,
 {
     match result {
         Err(EntityError::Store(resolution))
@@ -379,9 +378,6 @@ fn assert_stale_guarded_commit<Instance: DurableInstance>(
 // PLACE-07: Placement-Authority Supersession & Assigned-Mode Epoch Fencing
 // =============================================================================
 
-type AssignedEntityRef<Backend> =
-    EntityRef<LedgerAccount, Backend, JsonCodec, ConformancePlacementAuthority>;
-
 pub(super) async fn verify_place07<Instance: DurableInstance>(
     instance: &Instance,
 ) -> LawResult<Instance> {
@@ -431,18 +427,18 @@ pub(super) async fn verify_place07<Instance: DurableInstance>(
         &executor,
     );
 
-    let ref_a = EntityRef::new(
+    let ref_a = Entities::<LedgerAccount>::new(FamilyHandle::new(HostedFamily::new(
         family_a.entities(),
         port_a,
-        EntityId::new(entity_id.clone()),
         allocations_a,
-    );
-    let ref_b = EntityRef::new(
+    )))
+    .get(entity_id.clone());
+    let ref_b = Entities::<LedgerAccount>::new(FamilyHandle::new(HostedFamily::new(
         family_b.entities(),
         port_b,
-        EntityId::new(entity_id),
         allocations_b,
-    );
+    )))
+    .get(entity_id);
 
     let outcome = place07_exercise_fencing::<Instance>(
         &store,
@@ -518,8 +514,8 @@ async fn place07_exercise_fencing<Instance: DurableInstance>(
     store: &Store<Instance::Backend>,
     assigned_stream: &StreamKey,
     authority: &ConformancePlacementAuthority,
-    ref_a: &AssignedEntityRef<Instance::Backend>,
-    ref_b: &AssignedEntityRef<Instance::Backend>,
+    ref_a: &EntityRef<LedgerAccount>,
+    ref_b: &EntityRef<LedgerAccount>,
     holder_a: &Holder,
     holder_b: &Holder,
 ) -> LawResult<Instance> {
@@ -610,7 +606,7 @@ async fn place07_exercise_fencing<Instance: DurableInstance>(
 
 async fn place07_verify_frozen_admission<Instance: DurableInstance>(
     authority: &ConformancePlacementAuthority,
-    ref_a: &AssignedEntityRef<Instance::Backend>,
+    ref_a: &EntityRef<LedgerAccount>,
     holder_b: &Holder,
     epoch_a: HostingEpoch,
 ) -> LawResult<Instance> {
@@ -828,9 +824,9 @@ pub(super) async fn verify_dur18<Instance: DurableInstance>(
 }
 
 async fn dur18_verify_ryw<Instance: DurableInstance>(
-    primary: &EntityRef<LedgerAccount, CommitFaultStore<Instance::Backend>>,
-    cold: &EntityRef<LedgerAccount, Instance::Backend>,
-    follow: &EntityRef<LedgerAccount, Instance::Backend>,
+    primary: &EntityRef<LedgerAccount>,
+    cold: &EntityRef<LedgerAccount>,
+    follow: &EntityRef<LedgerAccount>,
     raw_store: &Store<Instance::Backend>,
     primary_stream: &StreamKey,
     v2: Version,
@@ -887,7 +883,7 @@ async fn dur18_verify_ryw<Instance: DurableInstance>(
 }
 
 async fn dur18_verify_all_stream_ryw<Instance: DurableInstance>(
-    follow: &EntityRef<LedgerAccount, Instance::Backend>,
+    follow: &EntityRef<LedgerAccount>,
     raw_store: &Store<Instance::Backend>,
     primary_stream: &StreamKey,
     offer2: &CommandOffer,
@@ -959,7 +955,7 @@ async fn dur18_verify_all_stream_ryw<Instance: DurableInstance>(
 }
 
 async fn dur18_verify_regression_probes<Instance: DurableInstance>(
-    primary: &EntityRef<LedgerAccount, CommitFaultStore<Instance::Backend>>,
+    primary: &EntityRef<LedgerAccount>,
     controller: &CommitFaultController,
     v2: Version,
 ) -> LawResult<Instance> {
@@ -985,7 +981,7 @@ async fn dur18_verify_regression_probes<Instance: DurableInstance>(
 }
 
 fn assert_regressed<Instance: DurableInstance, Output: core::fmt::Debug>(
-    result: FaultEntityResult<Instance, Output>,
+    result: Result<Output, EntityError<LedgerAccount>>,
     expected_floor: Version,
     expected_actual: Version,
 ) -> LawResult<Instance> {

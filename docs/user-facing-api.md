@@ -1009,7 +1009,10 @@ a shared namespace, or assigned authority. Registering an aggregate without
 
 Each ID is one actor that rehydrates from the store on its first command.
 Commands to one ID run one at a time, in arrival order; different IDs run
-concurrently. `EntityRef` (in the prelude):
+concurrently. `Entities<A>`, `EntityRef<A>` and
+`EntityError<A>` name only the aggregate, never its backend, codec, authority or
+snapshot policy, so an actor or a library crate can hold one without naming the
+store. `EntityRef` (in the prelude):
 
 - `handle(command)` runs any `Handle<Cmd>` of the aggregate under a fresh
   command identity and returns `Decision::Changed(state)`, `NoOp(state)` or
@@ -1030,6 +1033,11 @@ concurrently. `EntityRef` (in the prelude):
   recorded answer instead of running again.
 - `passivate()` and `retire()` retire the ID's actor; its next command
   rehydrates a fresh one.
+- A store, codec or authority cause inside `EntityError<A>` is a `SharedError`,
+  which keeps the original value: `cause.downcast_ref::<FjallError>()` returns it.
+- `quiesce` needs `StoreConfig::with_migration()`, which compiles only when the
+  assigned authority implements `MigrationAuthorityPort`. Without it `quiesce`
+  returns `QuiesceError::MigrationUnsupported`.
 
 Aggregates that share one store with dedicated streams share one key space, so
 their IDs must not collide. `Hosted` (in the prelude) gives one aggregate its

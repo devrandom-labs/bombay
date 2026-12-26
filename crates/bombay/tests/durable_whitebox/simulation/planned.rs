@@ -5,7 +5,6 @@
 //! runs in its own task, so a command queues behind an in-flight turn. HOST's guarded writes
 //! reach the store only when the test serves them.
 
-use core::convert::Infallible;
 use core::num::NonZeroU64;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
@@ -25,12 +24,13 @@ use crate::address::ApplicationAddresses;
 use crate::application::MailboxCapacity;
 use crate::domain::durable::StreamVersion;
 use crate::domain::placement::{MigrationGateRefusal, MigrationStartRefusal, QuiescenceRefusal};
+use crate::durable::family_port::{FamilyHandle, HostedFamily};
 use crate::durable::placement::{
     AdmissionRefusal, FenceRefusal, Holder, InMemoryAssignmentError, PlacementClaim, PlacementScope,
 };
 use crate::durable::{
-    AssignedKeys, AuthorityError, BarrierPending, Decision, EntityError, EntityRef, HostingEpoch,
-    QuiesceError, Resolution,
+    AssignedKeys, AuthorityError, BarrierPending, Decision, Entities, EntityError, EntityRef,
+    HostingEpoch, QuiesceError, Resolution, WithMigration,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{
@@ -47,17 +47,17 @@ use crate::topology::AppSpaces;
 
 use super::super::native::inbox::{Counts, Fault, Observed, Pending, StoredWrite};
 use super::super::native::{
-    CHANGE, Command, Observations, Rejection, Wallet, WalletPort, assigned, entity, namespace,
+    CHANGE, Command, Observations, Rejection, Wallet, WalletPort, entity, migratable, namespace,
 };
-use super::super::{Codec, Counter, DEADLINE};
+use super::super::{Counter, DEADLINE};
 
 mod late;
 
-type PlannedPort = WalletPort<Observed, String, InMemoryPlacementAuthority>;
-type Wallets = EntityRef<Wallet<String>, Observed, Codec, InMemoryPlacementAuthority>;
-type Failure = EntityError<Observed, Wallet<String>, Codec, InMemoryPlacementAuthority>;
+type PlannedPort = WalletPort<Observed, String, InMemoryPlacementAuthority, WithMigration>;
+type Wallets = EntityRef<Wallet<String>>;
+type Failure = EntityError<Wallet<String>>;
 type Handled = Result<Decision<Counter, Rejection>, Failure>;
-type Quiesced = Result<QuiescedImage, QuiesceError<Fault, InMemoryAssignmentError, Infallible>>;
+type Quiesced = Result<QuiescedImage, QuiesceError>;
 
 const HOST_NODE: &str = "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const REPLACEMENT_NODE: &str = "EC5vZGViAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -135,7 +135,7 @@ impl PlannedHost {
             deployment: namespace.deployment().clone(),
             holder: holder.clone(),
         };
-        let port = assigned(
+        let port = migratable(
             Store::new(store),
             namespace,
             authority.clone(),
@@ -168,12 +168,12 @@ impl PlannedHost {
     }
 
     fn wallet(&self, id: &str) -> Arc<Wallets> {
-        Arc::new(EntityRef::new(
+        let family = HostedFamily::new(
             self.family.entities(),
             self.port.clone(),
-            entity(id),
             self.allocations.clone(),
-        ))
+        );
+        Arc::new(Entities::new(FamilyHandle::new(family)).get(id))
     }
 
     async fn stop(self) {
@@ -390,6 +390,8 @@ fn reserve_refusal(failure: &Failure) -> &InMemoryAssignmentError {
         panic!("the claim must be refused at reserve: {failure:?}");
     };
     refusal
+        .downcast_ref()
+        .expect("the placement authority's own refusal")
 }
 
 fn assert_regressed(failure: &Failure, floor: Option<Version>, actual: Option<Version>) {

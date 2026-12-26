@@ -1,9 +1,6 @@
 //! Commands, recovery and lifecycle of a writable aggregate Entity reference.
 
-use core::num::NonZeroU64;
-
 use mnesis::{Handle, Version};
-use mnesis_store::inbox::PolicyInbox;
 
 use crate::entity::{EntityRetirementError, Passivation, RetirementMode};
 use crate::ports::outbox::{OutboxDraft, OwnedDeliveryToken, OwnedStreamScope};
@@ -11,17 +8,12 @@ use crate::ports::reminder::{
     OwnedReminderToken, ReminderDispatch, ReminderDraft, ReminderRefusal,
 };
 
-use super::super::mnesis_port::IdOf;
-use super::super::placement::Assignments;
-use super::super::replay::SnapshotPolicy;
+use super::super::family_port::{ErasedCommand, FreshOfferKind};
 use super::super::{
-    Accepted, CommandGeneration, CommandOffer, Decision, DurableRequest, EventCodec, Hosted,
-    HostingEpoch, IssueError, OrdinaryCommandId, PolicyError, Resolution, Typed,
+    Accepted, CommandGeneration, CommandOffer, Decision, DurableRequest, Hosted, HostingEpoch,
+    OrdinaryCommandId, Resolution, Typed,
 };
-use super::{EntityError, EntityRef, Failed, ReadWrite, SubmittedIdentity};
-
-/// The first command generation a pristine stream opens.
-const FIRST: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
+use super::{EntityError, EntityRef, ReadWrite, SubmittedIdentity};
 
 /// Borrowed inbound outbox delivery envelope for recipient transactional deduplication (`OUT-05`).
 #[must_use]
@@ -51,18 +43,7 @@ pub struct Recorded {
     pub version: Option<Version>,
 }
 
-#[allow(
-    private_bounds,
-    reason = "snapshot policy implementations are sealed inside bombay::durable"
-)]
-impl<A, Backend, Codec, Authority, Snap> EntityRef<A, Backend, Codec, Authority, Snap, ReadWrite>
-where
-    A: Hosted,
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-    Snap: SnapshotPolicy<Backend, A, Codec>,
-{
+impl<A: Hosted> EntityRef<A, ReadWrite> {
     /// Run one command and return the state it leaves behind.
     ///
     /// A fresh command identity is issued with an empty canonical payload
@@ -77,16 +58,19 @@ where
     pub async fn handle<Cmd, const EXTRA: usize>(
         &self,
         command: Cmd,
-    ) -> Result<Decision<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    ) -> Result<Decision<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
     {
-        let id = self.issue_command_id().await?;
-        match self.handle_with_id::<Cmd, EXTRA>(id, &[], command).await? {
-            Handled::Decided(decision) => Ok(decision),
-            Handled::Recorded(recorded) => Err(EntityError::Duplicate(recorded)),
-        }
+        self.family
+            .dispatch()
+            .execute_fresh(
+                &self.id,
+                ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
+                FreshOfferKind::Empty,
+            )
+            .await
     }
 
     /// Run one command and atomically persist `drafts` as outbox intents on the same stream
@@ -103,19 +87,19 @@ where
         &self,
         command: Cmd,
         drafts: &[OutboxDraft],
-    ) -> Result<Decision<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    ) -> Result<Decision<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
     {
-        let id = self.issue_command_id().await?;
-        match self
-            .handle_with_id_and_outbox::<Cmd, EXTRA>(id, &[], command, drafts)
-            .await?
-        {
-            Handled::Decided(decision) => Ok(decision),
-            Handled::Recorded(recorded) => Err(EntityError::Duplicate(recorded)),
-        }
+        self.family
+            .dispatch()
+            .execute_fresh(
+                &self.id,
+                ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
+                FreshOfferKind::Outbox(drafts),
+            )
+            .await
     }
 
     /// Run one command under a caller-chosen identity.
@@ -131,7 +115,7 @@ where
         command_id: OrdinaryCommandId,
         payload: &[u8],
         command: Cmd,
-    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
@@ -156,7 +140,7 @@ where
         payload: &[u8],
         command: Cmd,
         drafts: &[OutboxDraft],
-    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
@@ -164,31 +148,10 @@ where
         let offer = CommandOffer::with_outbox(command_id, payload, drafts);
         let request = DurableRequest::Execute {
             offer,
-            command: Box::new(Typed::<Cmd, EXTRA>(command)),
+            command: ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
         };
         let submitted = SubmittedIdentity::Ordinary(command_id);
-        match self.request(request, Some(submitted)).await? {
-            Resolution::Committed {
-                answer,
-                receipt_check: Ok(()),
-            } => Ok(Handled::Decided(answer.accepted.into_decision())),
-            Resolution::Committed {
-                answer,
-                receipt_check: Err(mismatch),
-            } => Err(EntityError::ReceiptMismatch {
-                accepted: answer.accepted,
-                mismatch,
-            }),
-            Resolution::Rejected(rejection) => Ok(Handled::Decided(Decision::Rejected(rejection))),
-            Resolution::Recovered(answer) => Ok(Handled::Recorded(Recorded {
-                accepted: answer.accepted,
-                version: answer.receipt.version,
-            })),
-            other => Err(Self::stopped(
-                other,
-                Some(SubmittedIdentity::Ordinary(command_id)),
-            )),
-        }
+        self.submit(request, submitted).await
     }
 
     /// Read back the recorded answer of an earlier command, without running it.
@@ -202,7 +165,7 @@ where
         &self,
         command_id: OrdinaryCommandId,
         payload: &[u8],
-    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
+    ) -> Result<Option<Recorded>, EntityError<A>> {
         self.recover_with_outbox(command_id, payload, &[]).await
     }
 
@@ -216,16 +179,9 @@ where
         command_id: OrdinaryCommandId,
         payload: &[u8],
         drafts: &[OutboxDraft],
-    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
+    ) -> Result<Option<Recorded>, EntityError<A>> {
         let offer = CommandOffer::with_outbox(command_id, payload, drafts);
-        match self.request(DurableRequest::Recover(offer), None).await? {
-            Resolution::Recovered(answer) => Ok(Some(Recorded {
-                accepted: answer.accepted,
-                version: answer.receipt.version,
-            })),
-            Resolution::Missing => Ok(None),
-            other => Err(Self::stopped(other, None)),
-        }
+        self.recorded(offer).await
     }
 
     /// Execute an inbound outbox delivery inside this Entity's single-writer actor,
@@ -238,7 +194,7 @@ where
         &self,
         delivery: OutboxDelivery<'_>,
         command: Cmd,
-    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
@@ -247,31 +203,10 @@ where
         let offer = CommandOffer::outbox_delivery(token.clone(), delivery.payload);
         let request = DurableRequest::Execute {
             offer,
-            command: Box::new(Typed::<Cmd, EXTRA>(command)),
+            command: ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
         };
-        let submitted = SubmittedIdentity::OutboxDelivery(Box::new(token.clone()));
-        match self.request(request, Some(submitted)).await? {
-            Resolution::Committed {
-                answer,
-                receipt_check: Ok(()),
-            } => Ok(Handled::Decided(answer.accepted.into_decision())),
-            Resolution::Committed {
-                answer,
-                receipt_check: Err(mismatch),
-            } => Err(EntityError::ReceiptMismatch {
-                accepted: answer.accepted,
-                mismatch,
-            }),
-            Resolution::Rejected(rejection) => Ok(Handled::Decided(Decision::Rejected(rejection))),
-            Resolution::Recovered(answer) => Ok(Handled::Recorded(Recorded {
-                accepted: answer.accepted,
-                version: answer.receipt.version,
-            })),
-            other => Err(Self::stopped(
-                other,
-                Some(SubmittedIdentity::OutboxDelivery(Box::new(token))),
-            )),
-        }
+        let submitted = SubmittedIdentity::OutboxDelivery(Box::new(token));
+        self.submit(request, submitted).await
     }
 
     /// Read back the recorded answer of an earlier inbound outbox delivery without running it (`OUT-05`).
@@ -283,22 +218,18 @@ where
     pub async fn recover_outbox_delivery(
         &self,
         delivery: OutboxDelivery<'_>,
-    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
+    ) -> Result<Option<Recorded>, EntityError<A>> {
         let offer = CommandOffer::outbox_delivery(delivery.token.clone(), delivery.payload);
-        match self.request(DurableRequest::Recover(offer), None).await? {
-            Resolution::Recovered(answer) => Ok(Some(Recorded {
-                accepted: answer.accepted,
-                version: answer.receipt.version,
-            })),
-            Resolution::Missing => Ok(None),
-            other => Err(Self::stopped(other, None)),
-        }
+        self.recorded(offer).await
     }
 
     /// Derive the exact [`OwnedStreamScope`] matching this Entity's native `StreamKey`
     /// for use with [`MnesisOutbox`](crate::durable::MnesisOutbox) and `OutboxRelay`.
     pub fn outbox_scope(&self) -> OwnedStreamScope {
-        self.port.outbox_scope(&self.id)
+        self.family
+            .dispatch()
+            .addressing()
+            .scope_for_entity_id(self.id.get().as_ref())
     }
 
     /// Run one command and atomically persist `drafts` as durable reminder mutations on the same
@@ -316,19 +247,19 @@ where
         &self,
         command: Cmd,
         drafts: &[ReminderDraft],
-    ) -> Result<Decision<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    ) -> Result<Decision<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
     {
-        let id = self.issue_command_id().await?;
-        match self
-            .handle_with_id_and_reminders::<Cmd, EXTRA>(id, &[], command, drafts)
-            .await?
-        {
-            Handled::Decided(decision) => Ok(decision),
-            Handled::Recorded(recorded) => Err(EntityError::Duplicate(recorded)),
-        }
+        self.family
+            .dispatch()
+            .execute_fresh(
+                &self.id,
+                ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
+                FreshOfferKind::Reminders(drafts),
+            )
+            .await
     }
 
     /// Run one command under a caller-chosen identity and atomically persist `drafts` as
@@ -347,7 +278,7 @@ where
         payload: &[u8],
         command: Cmd,
         drafts: &[ReminderDraft],
-    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
@@ -355,31 +286,10 @@ where
         let offer = CommandOffer::with_reminders(command_id, payload, drafts);
         let request = DurableRequest::Execute {
             offer,
-            command: Box::new(Typed::<Cmd, EXTRA>(command)),
+            command: ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
         };
         let submitted = SubmittedIdentity::Ordinary(command_id);
-        match self.request(request, Some(submitted)).await? {
-            Resolution::Committed {
-                answer,
-                receipt_check: Ok(()),
-            } => Ok(Handled::Decided(answer.accepted.into_decision())),
-            Resolution::Committed {
-                answer,
-                receipt_check: Err(mismatch),
-            } => Err(EntityError::ReceiptMismatch {
-                accepted: answer.accepted,
-                mismatch,
-            }),
-            Resolution::Rejected(rejection) => Ok(Handled::Decided(Decision::Rejected(rejection))),
-            Resolution::Recovered(answer) => Ok(Handled::Recorded(Recorded {
-                accepted: answer.accepted,
-                version: answer.receipt.version,
-            })),
-            other => Err(Self::stopped(
-                other,
-                Some(SubmittedIdentity::Ordinary(command_id)),
-            )),
-        }
+        self.submit(request, submitted).await
     }
 
     /// Read back the recorded answer of an earlier command submitted with reminder `drafts`,
@@ -392,16 +302,9 @@ where
         command_id: OrdinaryCommandId,
         payload: &[u8],
         drafts: &[ReminderDraft],
-    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
+    ) -> Result<Option<Recorded>, EntityError<A>> {
         let offer = CommandOffer::with_reminders(command_id, payload, drafts);
-        match self.request(DurableRequest::Recover(offer), None).await? {
-            Resolution::Recovered(answer) => Ok(Some(Recorded {
-                accepted: answer.accepted,
-                version: answer.receipt.version,
-            })),
-            Resolution::Missing => Ok(None),
-            other => Err(Self::stopped(other, None)),
-        }
+        self.recorded(offer).await
     }
 
     /// Ensure this Entity holds an active writer claim and hydrated aggregate root, returning its
@@ -413,10 +316,10 @@ where
     ///
     /// # Errors
     /// Returns the exact authority, policy, or replay refusal.
-    pub async fn activate(&self) -> Result<HostingEpoch, Failed<Backend, A, Codec, Authority>> {
-        match self.request(DurableRequest::Activate, None).await? {
+    pub async fn activate(&self) -> Result<HostingEpoch, EntityError<A>> {
+        match self.request(DurableRequest::Activate).await? {
             Resolution::Activated(epoch) => Ok(epoch),
-            other => Err(Self::stopped(other, None)),
+            other => Err(EntityError::stopped(other, None)),
         }
     }
 
@@ -433,12 +336,12 @@ where
         &self,
         dispatch: &ReminderDispatch,
         command: Cmd,
-    ) -> Result<Handled<A::State, A::Error>, Failed<Backend, A, Codec, Authority>>
+    ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
     {
-        if dispatch.scope() != &self.port.outbox_scope(&self.id) {
+        if dispatch.scope() != &self.reminder_scope() {
             return Err(EntityError::ReminderRefused(
                 ReminderRefusal::WrongAuthorityScope,
             ));
@@ -446,31 +349,10 @@ where
         let token = dispatch.token().clone();
         let request = DurableRequest::DeliverReminder {
             dispatch: Box::new(dispatch.clone()),
-            command: Box::new(Typed::<Cmd, EXTRA>(command)),
+            command: ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
         };
-        let submitted = SubmittedIdentity::ReminderDelivery(Box::new(token.clone()));
-        match self.request(request, Some(submitted)).await? {
-            Resolution::Committed {
-                answer,
-                receipt_check: Ok(()),
-            } => Ok(Handled::Decided(answer.accepted.into_decision())),
-            Resolution::Committed {
-                answer,
-                receipt_check: Err(mismatch),
-            } => Err(EntityError::ReceiptMismatch {
-                accepted: answer.accepted,
-                mismatch,
-            }),
-            Resolution::Rejected(rejection) => Ok(Handled::Decided(Decision::Rejected(rejection))),
-            Resolution::Recovered(answer) => Ok(Handled::Recorded(Recorded {
-                accepted: answer.accepted,
-                version: answer.receipt.version,
-            })),
-            other => Err(Self::stopped(
-                other,
-                Some(SubmittedIdentity::ReminderDelivery(Box::new(token))),
-            )),
-        }
+        let submitted = SubmittedIdentity::ReminderDelivery(Box::new(token));
+        self.submit(request, submitted).await
     }
 
     /// Read back the recorded answer of an earlier reminder delivery without running it (`REM-05`).
@@ -483,27 +365,23 @@ where
         &self,
         token: &OwnedReminderToken,
         original: &[u8],
-    ) -> Result<Option<Recorded>, Failed<Backend, A, Codec, Authority>> {
-        if token.key().scope() != &self.port.outbox_scope(&self.id) {
+    ) -> Result<Option<Recorded>, EntityError<A>> {
+        if token.key().scope() != &self.reminder_scope() {
             return Err(EntityError::ReminderRefused(
                 ReminderRefusal::WrongAuthorityScope,
             ));
         }
         let offer = CommandOffer::reminder_delivery(token.clone(), original);
-        match self.request(DurableRequest::Recover(offer), None).await? {
-            Resolution::Recovered(answer) => Ok(Some(Recorded {
-                accepted: answer.accepted,
-                version: answer.receipt.version,
-            })),
-            Resolution::Missing => Ok(None),
-            other => Err(Self::stopped(other, None)),
-        }
+        self.recorded(offer).await
     }
 
     /// Derive the exact [`OwnedStreamScope`] matching this Entity's native `StreamKey`
     /// for use with [`MnesisReminders`](crate::durable::MnesisReminders) and `ReminderDispatcher`.
     pub fn reminder_scope(&self) -> OwnedStreamScope {
-        self.port.outbox_scope(&self.id)
+        self.family
+            .dispatch()
+            .addressing()
+            .scope_for_entity_id(self.id.get().as_ref())
     }
 
     /// Issue a fresh command identity, opening the first command window of a
@@ -511,21 +389,8 @@ where
     ///
     /// # Errors
     /// Returns the issuance or window failure.
-    pub async fn issue_command_id(
-        &self,
-    ) -> Result<OrdinaryCommandId, Failed<Backend, A, Codec, Authority>> {
-        if self.port.is_poisoned() {
-            return Err(EntityError::StorePoisoned);
-        }
-        match self.port.issue(&self.id).await {
-            Err(IssueError::Policy(PolicyError::Missing)) => {}
-            issued => return issued.map_err(EntityError::Issue),
-        }
-        self.port
-            .open_initial(&self.id, FIRST)
-            .await
-            .map_err(EntityError::Advance)?;
-        self.port.issue(&self.id).await.map_err(EntityError::Issue)
+    pub async fn issue_command_id(&self) -> Result<OrdinaryCommandId, EntityError<A>> {
+        self.family.dispatch().issue_command_id(&self.id).await
     }
 
     /// Advance the command window: issue from `issued`, and expire every
@@ -537,22 +402,18 @@ where
         &self,
         issued: CommandGeneration,
         expired: Option<CommandGeneration>,
-    ) -> Result<(), Failed<Backend, A, Codec, Authority>> {
-        if self.port.is_poisoned() {
-            return Err(EntityError::StorePoisoned);
-        }
-        self.port
-            .advance(&self.id, issued, expired)
+    ) -> Result<(), EntityError<A>> {
+        self.family
+            .dispatch()
+            .advance_window(&self.id, issued, expired)
             .await
-            .map(drop)
-            .map_err(EntityError::Advance)
     }
 
     /// Retire this Entity's actor once it is idle; its next call activates a
     /// fresh actor that rehydrates from the store.
     #[must_use]
     pub fn passivate(&self) -> Passivation {
-        self.family.passivate(self.id.get())
+        self.family.dispatch().passivate(self.id.get())
     }
 
     /// Retire this Entity's actor now and wait until it has retired.
@@ -560,6 +421,27 @@ where
     /// # Errors
     /// Returns the directory's retirement refusal.
     pub async fn retire(&self) -> Result<RetirementMode, EntityRetirementError> {
-        self.family.retire_entity(self.id.get()).await
+        self.family.dispatch().retire(self.id.get()).await
+    }
+
+    /// Submit one write and translate its resolution into the caller's answer.
+    async fn submit(
+        &self,
+        request: DurableRequest<A>,
+        submitted: SubmittedIdentity,
+    ) -> Result<Handled<A::State, A::Error>, EntityError<A>> {
+        self.family
+            .dispatch()
+            .submit(&self.id, request, submitted)
+            .await
+    }
+
+    /// Read back the record of `offer` without running or writing anything.
+    async fn recorded(&self, offer: CommandOffer) -> Result<Option<Recorded>, EntityError<A>> {
+        match self.request(DurableRequest::Recover(offer)).await? {
+            Resolution::Recovered { accepted, version } => Ok(Some(Recorded { accepted, version })),
+            Resolution::Missing => Ok(None),
+            other => Err(EntityError::stopped(other, None)),
+        }
     }
 }

@@ -1674,7 +1674,7 @@ mod durable_cohosting {
     use bombay::{ActorFailureAssessment, RetirementAssessment};
     use bombay_durable_drivers::memory::InMemoryStore;
     use mnesis::{AggregateState, DomainEvent, Events, Handle};
-    use mnesis_store::{JsonCodec, Store};
+    use mnesis_store::Store;
     use serde::{Deserialize, Serialize};
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::{sleep, timeout};
@@ -2137,10 +2137,7 @@ mod durable_cohosting {
     }
 
     async fn run_vault_bridge(
-        entities: BTreeMap<
-            String,
-            EntityRef<DurableVault, InMemoryStore, JsonCodec, RecordingAuthority>,
-        >,
+        entities: BTreeMap<String, EntityRef<DurableVault>>,
         audit: ActorRef<LocalAuditLedger>,
         mut commands: mpsc::Receiver<VaultCommand>,
         mut stop: oneshot::Receiver<()>,

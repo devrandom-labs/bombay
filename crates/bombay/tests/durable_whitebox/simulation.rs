@@ -13,7 +13,6 @@ use mnesis_store::{AppendError, RawEventStore, Store, StreamKey};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 
-use crate::durable::mnesis_port::ResolutionOf;
 use crate::durable::placement::{
     AdmissionRefusal, AssignmentRequest, Assignments, FenceRefusal, Holder, Ownership,
 };
@@ -33,12 +32,12 @@ use super::native::inbox::{Cursor, Fault, Observed, Pending};
 use super::native::{
     CHANGE, FIRST, Wallet, assigned, command, entity, execute, namespace, offer, scoped_local,
 };
-use super::{CallEntity, Codec, Gate, Live};
+use super::{CallEntity, Gate, Live};
 
 mod planned;
 
 type Request = DurableRequest<Wallet<String>>;
-type Outcome = ResolutionOf<Observed, Wallet<String>, Codec, Authority>;
+type Outcome = Resolution<Wallet<String>>;
 type Response = Answer<Request, Outcome>;
 
 enum Command {
@@ -355,7 +354,8 @@ impl Scenario {
         let uncertain = self.pump(HOST);
         assert!(matches!(
             uncertain,
-            Resolution::Uncertain(AppendError::Store(Fault::Lost(_)))
+            Resolution::Uncertain(AppendError::Store(cause))
+                if matches!(cause.downcast_ref(), Some(Fault::Lost(_)))
         ));
         receipt
     }
@@ -413,14 +413,14 @@ fn successor_epoch() -> HostingEpoch {
     HostingEpoch::new(NonZeroU64::new(2).expect("positive"))
 }
 
-fn original(recovered: Outcome, receipt: CommandReceipt<Cursor>) {
-    let Resolution::Recovered(answer) = recovered else {
+fn original(recovered: &Outcome, receipt: CommandReceipt<Cursor>) {
+    let Resolution::Recovered { accepted, version } = recovered else {
         panic!("recovered original receipt")
     };
-    assert_eq!(answer.receipt, receipt);
+    assert_eq!(*version, receipt.version);
     assert_eq!(receipt.version, Some(Version::INITIAL));
     assert_eq!(receipt.position, Some(Cursor::at(InMemoryAllPos::INITIAL)));
-    assert_eq!(answer.accepted, Accepted::Changed(()));
+    assert_eq!(*accepted, Accepted::Changed(()));
 }
 
 #[test]
@@ -456,7 +456,7 @@ fn an_accepted_write_crosses_the_crash_and_can_win_before_transfer() {
     assert!(ack.send(committed).is_err(), "the old caller is gone");
     let _epoch = scenario.transfer();
     scenario.start();
-    original(scenario.recover(), receipt);
+    original(&scenario.recover(), receipt);
     assert_eq!(scenario.event_count(), 1);
 }
 
@@ -495,11 +495,12 @@ fn a_lost_acknowledgement_preserves_the_original_receipt() {
     };
     assert!(matches!(
         answer,
-        Resolution::Uncertain(AppendError::Store(Fault::Lost(_)))
+        Resolution::Uncertain(AppendError::Store(cause))
+            if matches!(cause.downcast_ref(), Some(Fault::Lost(_)))
     ));
     scenario.crash();
     scenario.start();
-    original(scenario.recover(), receipt);
+    original(&scenario.recover(), receipt);
     assert_eq!(scenario.event_count(), 1);
 }
 
@@ -513,7 +514,7 @@ fn a_cold_replacement_retry_recovers_the_original_before_any_claim() {
         REPLACEMENT,
         execute(offer(FIRST, 8, CHANGE), &Arc::default()),
     );
-    original(retried, receipt);
+    original(&retried, receipt);
     assert_eq!(scenario.event_count(), 1);
     assert_eq!(scenario.stream_epoch(), Some(1));
     assert!(
@@ -521,10 +522,10 @@ fn a_cold_replacement_retry_recovers_the_original_before_any_claim() {
         "the retry reserved nothing"
     );
     scenario.assert_installed(HOST);
-    let Resolution::Committed { answer, .. } = scenario.commit_fresh(REPLACEMENT) else {
+    let Resolution::Committed { version, .. } = scenario.commit_fresh(REPLACEMENT) else {
         panic!("the replacement commits its first fresh command");
     };
-    assert_eq!(answer.receipt.version, Version::INITIAL.next());
+    assert_eq!(version, Version::INITIAL.next());
     scenario.assert_installed(REPLACEMENT);
     assert_eq!(scenario.stream_epoch(), Some(2));
     assert_eq!(scenario.event_count(), 2);
@@ -545,7 +546,7 @@ fn a_warm_replacement_retry_recovers_the_original_under_its_own_epoch() {
         REPLACEMENT,
         execute(offer(FIRST, 8, CHANGE), &Arc::default()),
     );
-    original(retried, receipt);
+    original(&retried, receipt);
     assert_eq!(scenario.event_count(), 1);
     assert_eq!(scenario.stream_epoch(), Some(2));
 }
@@ -565,10 +566,10 @@ fn a_paused_superseded_submit_is_refused_by_the_store_and_drains_its_writer() {
         panic!("the replacement activates its writer");
     };
     assert_eq!(successor.get().get(), 2);
-    let Resolution::Committed { answer, .. } = scenario.commit_fresh(REPLACEMENT) else {
+    let Resolution::Committed { version, .. } = scenario.commit_fresh(REPLACEMENT) else {
         panic!("the replacement commits while the old host is paused");
     };
-    assert_eq!(answer.receipt.version, Some(Version::INITIAL));
+    assert_eq!(version, Some(Version::INITIAL));
     assert_eq!(scenario.event_count(), 1);
     scenario.before.release.add_permits(1);
     let resumed = scenario.turn(Command::Pump);

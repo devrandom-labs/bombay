@@ -189,7 +189,7 @@ type LedgerApp<Ledger, Codec> = RunningApp<
     (HostedAggregate<Ledger, InMemoryStore, Codec>, ()),
     ConfiguredStore<InMemoryStore, Codec>,
 >;
-type RecipientEntity = SubjectEntity<InMemoryStore>;
+type RecipientEntity = SubjectEntity;
 
 /// Run `future` to its end in one host turn. It never waits for a packet or for the clock.
 fn settle<Output>(runtime: &Runtime, future: impl Future<Output = Output>) -> Output {
@@ -252,8 +252,8 @@ pub(super) fn recipient_scope(deployment: &DeploymentId) -> OwnedStreamScope {
 ///
 /// The relay pages rows in token order, so the call chooses the command identity: a random one
 /// would reorder a backlog between two runs of one seed. Bit 0 is reserved for reminders.
-pub(super) async fn commit_credit<Backend: PolicyInbox + 'static>(
-    entity: &EntityRef<OriginLedger, Backend>,
+pub(super) async fn commit_credit(
+    entity: &EntityRef<OriginLedger>,
     credit: Credit,
     recipient: OwnedStreamScope,
 ) {
@@ -467,7 +467,7 @@ struct OpenRequest {
 
 struct OriginHost {
     _app: LedgerApp<OriginLedger, JsonCodec>,
-    entity: EntityRef<OriginLedger, InMemoryStore>,
+    entity: EntityRef<OriginLedger>,
     epoch: HostingEpoch,
     outbox: Arc<MnesisOutbox<InMemoryStore>>,
     relay: OutboxRelay<MnesisOutbox<InMemoryStore>, SimOutboxTransport>,

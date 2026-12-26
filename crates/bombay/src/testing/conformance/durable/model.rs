@@ -2,6 +2,7 @@
 //! deterministic placement authority, and internal commit-fault wrapper.
 
 use core::convert::Infallible;
+use core::error::Error;
 use core::future::{Future, ready};
 use core::num::{NonZeroU32, NonZeroU64};
 use core::pin::Pin;
@@ -27,13 +28,13 @@ use mnesis_store::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::durable::HostingEpoch;
 use crate::durable::placement::{
     Affinity, Assignment, AssignmentRequest, Assignments, AuthorityTime, AuthorityView, Candidacy,
     Candidate, Durability, FamilyPolicy, Holder, Ownership, PlacementClaim, PlacementMode,
     PlacementPolicy, PlacementRead, PlacementReadError, PlacementRequest, PlacementRow,
     PlacementScope, ReplicationMode, Resources, SourceFreeze,
 };
+use crate::durable::{HostingEpoch, SharedError};
 use crate::ports::identity::{
     DeploymentId, PrincipalAid, ProtocolName, RuntimeSessionId, ScopedActorId, TenantId,
 };
@@ -617,9 +618,9 @@ pub(super) fn conformance_holder(runtime_label: &str) -> Result<Holder, String> 
 // =============================================================================
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum CommitFaultError<StoreError> {
+pub(super) enum CommitFaultError {
     #[error("inner store failed: {0}")]
-    Inner(#[source] Box<StoreError>),
+    Inner(#[source] SharedError),
     #[error("injected uncertain store failure")]
     InjectedUncertainty,
     #[error("fault store failed to encode external event")]
@@ -633,22 +634,31 @@ pub(super) enum CommitFaultError<StoreError> {
 }
 
 pub(super) fn extract_commit_fault_error<SetupError, StoreError>(
-    cause: CommitFaultError<StoreError>,
+    cause: SharedError,
 ) -> DurableConformanceFailure<SetupError, StoreError> {
-    match cause {
-        CommitFaultError::Inner(inner) => DurableConformanceFailure::Store(inner),
-        CommitFaultError::InjectedUncertainty => DurableConformanceFailure::InvariantViolated {
-            detail: String::from("unexpected injected uncertainty surfaced outside fault probe"),
-        },
-        CommitFaultError::Encode(err) => DurableConformanceFailure::InvariantViolated {
+    match cause.downcast_ref::<CommitFaultError>() {
+        Some(CommitFaultError::InjectedUncertainty) => {
+            DurableConformanceFailure::InvariantViolated {
+                detail: String::from(
+                    "unexpected injected uncertainty surfaced outside fault probe",
+                ),
+            }
+        }
+        Some(CommitFaultError::Encode(err)) => DurableConformanceFailure::InvariantViolated {
             detail: format!("internal commit fault event encoding failed: {err}"),
         },
-        CommitFaultError::Envelope(err) => DurableConformanceFailure::InvariantViolated {
+        Some(CommitFaultError::Envelope(err)) => DurableConformanceFailure::InvariantViolated {
             detail: format!("internal commit fault envelope encoding failed: {err}"),
         },
-        CommitFaultError::Internal(detail) | CommitFaultError::OtherAppend(detail) => {
-            DurableConformanceFailure::InvariantViolated { detail }
+        Some(CommitFaultError::Internal(detail) | CommitFaultError::OtherAppend(detail)) => {
+            DurableConformanceFailure::InvariantViolated {
+                detail: detail.clone(),
+            }
         }
+        Some(CommitFaultError::Inner(inner)) => {
+            DurableConformanceFailure::EntityStore(inner.clone())
+        }
+        None => DurableConformanceFailure::EntityStore(cause),
     }
 }
 
@@ -688,14 +698,14 @@ pub(super) struct CommitFaultEventStream<Inner> {
 impl<Inner, StoreError> Stream for CommitFaultEventStream<Inner>
 where
     Inner: Stream<Item = Result<PersistedEnvelope, StoreError>> + Send + 'static,
+    StoreError: Error + Send + Sync + 'static,
 {
-    type Item = Result<PersistedEnvelope, CommitFaultError<StoreError>>;
+    type Item = Result<PersistedEnvelope, CommitFaultError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner
-            .as_mut()
-            .poll_next(cx)
-            .map(|opt| opt.map(|res| res.map_err(|err| CommitFaultError::Inner(Box::new(err)))))
+        self.inner.as_mut().poll_next(cx).map(|opt| {
+            opt.map(|res| res.map_err(|err| CommitFaultError::Inner(SharedError::new(err))))
+        })
     }
 }
 
@@ -708,14 +718,14 @@ where
     Inner: Stream<Item = Result<(Position, StreamKey, PersistedEnvelope), StoreError>>
         + Send
         + 'static,
+    StoreError: Error + Send + Sync + 'static,
 {
-    type Item = Result<(Position, StreamKey, PersistedEnvelope), CommitFaultError<StoreError>>;
+    type Item = Result<(Position, StreamKey, PersistedEnvelope), CommitFaultError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner
-            .as_mut()
-            .poll_next(cx)
-            .map(|opt| opt.map(|res| res.map_err(|err| CommitFaultError::Inner(Box::new(err)))))
+        self.inner.as_mut().poll_next(cx).map(|opt| {
+            opt.map(|res| res.map_err(|err| CommitFaultError::Inner(SharedError::new(err))))
+        })
     }
 }
 
@@ -737,11 +747,9 @@ impl<Backend> CommitFaultStore<Backend> {
     }
 }
 
-fn map_append_error<StoreError>(
-    err: AppendError<StoreError>,
-) -> AppendError<CommitFaultError<StoreError>>
+fn map_append_error<StoreError>(err: AppendError<StoreError>) -> AppendError<CommitFaultError>
 where
-    StoreError: core::fmt::Display,
+    StoreError: Error + Send + Sync + 'static,
 {
     match err {
         AppendError::Conflict {
@@ -753,13 +761,15 @@ where
             expected,
             actual,
         },
-        AppendError::Store(cause) => AppendError::Store(CommitFaultError::Inner(Box::new(cause))),
+        AppendError::Store(cause) => {
+            AppendError::Store(CommitFaultError::Inner(SharedError::new(cause)))
+        }
         other => AppendError::Store(CommitFaultError::OtherAppend(format!("{other}"))),
     }
 }
 
 impl<Backend: RawEventStore + 'static> RawEventStore for CommitFaultStore<Backend> {
-    type Error = CommitFaultError<Backend::Error>;
+    type Error = CommitFaultError;
     type Stream = CommitFaultEventStream<Backend::Stream>;
     type AllPosition = Backend::AllPosition;
     type AllStream = CommitFaultAllStream<Backend::AllStream>;
@@ -787,7 +797,7 @@ impl<Backend: RawEventStore + 'static> RawEventStore for CommitFaultStore<Backen
             .raw()
             .read_stream(id, from)
             .await
-            .map_err(|err| CommitFaultError::Inner(Box::new(err)))?;
+            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))?;
         Ok(CommitFaultEventStream {
             inner: Box::pin(stream),
         })
@@ -802,7 +812,7 @@ impl<Backend: RawEventStore + 'static> RawEventStore for CommitFaultStore<Backen
             .raw()
             .read_all(from)
             .await
-            .map_err(|err| CommitFaultError::Inner(Box::new(err)))?;
+            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))?;
         Ok(CommitFaultAllStream {
             inner: Box::pin(stream),
         })
@@ -819,7 +829,7 @@ impl<Backend: CommandInbox + 'static> CommandInbox for CommitFaultStore<Backend>
             .raw()
             .transfer_authority(stream, expected)
             .await
-            .map_err(|err| CommitFaultError::Inner(Box::new(err)))
+            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))
     }
 
     async fn lookup_command(
@@ -831,7 +841,7 @@ impl<Backend: CommandInbox + 'static> CommandInbox for CommitFaultStore<Backend>
             .raw()
             .lookup_command(stream, key)
             .await
-            .map_err(|err| CommitFaultError::Inner(Box::new(err)))
+            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))
     }
 
     async fn commit_command(
@@ -858,7 +868,7 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for CommitFaultStore<Backend> {
             .raw()
             .read_policy(stream, key)
             .await
-            .map_err(|err| CommitFaultError::Inner(Box::new(err)))?;
+            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))?;
         if let CommitFaultMode::LagPolicyHead { lagged_head } = self.controller.current() {
             read.head = lagged_head;
         }
@@ -875,7 +885,7 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for CommitFaultStore<Backend> {
             .raw()
             .compare_policy(stream, expected, value)
             .await
-            .map_err(|err| CommitFaultError::Inner(Box::new(err)))
+            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))
     }
 
     async fn commit_guarded(

@@ -1,6 +1,7 @@
 //! Deployment namespace and stream-key partitioning for hosted Mnesis aggregates.
 
 use core::convert::Infallible;
+use core::marker::PhantomData;
 use core::str;
 
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use crate::ports::identity::{
 
 use super::DurabilityMode;
 use super::fault_escalation::{StoreFaultEscalation, StoreFaultMonitor};
+use super::migration::NoMigration;
 use super::placement::PlacementScope;
 
 /// Trusted deployment configuration shared by issuance, receipt lookup and the writer.
@@ -201,14 +203,15 @@ impl<Authority> Assigned<Authority> {
 }
 
 /// One configured event store, shared by every aggregate hosted on it.
-pub(crate) struct FamilyPort<Backend, Codec, Authority> {
+pub(crate) struct FamilyPort<Backend, Codec, Authority, Mig = NoMigration> {
     pub(crate) store: Store<Backend>,
     pub(crate) codec: Arc<Codec>,
     pub(crate) streams: Streams<Authority>,
     pub(crate) fault_monitor: Arc<StoreFaultMonitor>,
+    pub(crate) migration: PhantomData<fn() -> Mig>,
 }
 
-impl<Backend, Codec, Authority> FamilyPort<Backend, Codec, Authority> {
+impl<Backend, Codec, Authority, Mig> FamilyPort<Backend, Codec, Authority, Mig> {
     pub(crate) fn new(
         store: Store<Backend>,
         codec: Codec,
@@ -220,6 +223,7 @@ impl<Backend, Codec, Authority> FamilyPort<Backend, Codec, Authority> {
             codec: Arc::new(codec),
             streams,
             fault_monitor: Arc::new(StoreFaultMonitor::new(escalation)),
+            migration: PhantomData,
         }
     }
 }

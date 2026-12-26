@@ -1860,7 +1860,7 @@ mod durable_matrix {
     async fn assert_post_shutdown_refusals(
         sink: &ActorRef<ResilientSink>,
         pool: &ActorRef<SelectiveGate>,
-        entity_three: &bombay::durable::EntityRef<Vault, InMemoryStore>,
+        entity_three: &bombay::durable::EntityRef<Vault>,
     ) {
         assert!(matches!(
             within(sink.total()).await,
@@ -1887,7 +1887,7 @@ mod durable_matrix {
     }
 
     fn spawn_entity_churn(
-        refs: [bombay::durable::EntityRef<Vault, InMemoryStore>; 3],
+        refs: [bombay::durable::EntityRef<Vault>; 3],
         churn_stop: Arc<AtomicBool>,
         churn_commits: Arc<AtomicU64>,
     ) -> tokio::task::JoinHandle<()> {
@@ -1931,8 +1931,8 @@ mod durable_matrix {
     }
 
     async fn verify_resident_capacity_one(
-        entity_one: &bombay::durable::EntityRef<Vault, InMemoryStore>,
-        entity_two: &bombay::durable::EntityRef<Vault, InMemoryStore>,
+        entity_one: &bombay::durable::EntityRef<Vault>,
+        entity_two: &bombay::durable::EntityRef<Vault>,
     ) {
         assert_eq!(
             within(entity_one.handle(Credit(1)))

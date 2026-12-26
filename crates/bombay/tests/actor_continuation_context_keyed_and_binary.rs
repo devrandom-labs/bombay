@@ -112,7 +112,7 @@ enum FaultInjection {
 
 #[derive(Clone)]
 struct Stage2Shard {
-    entities: Entities<PipelineAggregate, InMemoryStore>,
+    entities: Entities<PipelineAggregate>,
     entered_gate: Arc<Notify>,
     release_gate: Arc<Notify>,
 }

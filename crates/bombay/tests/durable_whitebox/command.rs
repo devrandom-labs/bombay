@@ -19,10 +19,11 @@ use mnesis_store::{
     Decode, Encode, Payload, PersistedEnvelope, RawEventStore, SchemaVersion, StreamKey,
 };
 
+use crate::durable::family_port::ErasedCommand;
 use crate::durable::ledger;
 use crate::durable::replay::lookup;
 use crate::durable::{
-    Accepted, CommandGeneration, CommandId, CommandOffer, Decide, HostingEpoch, OrdinaryCommandId,
+    Accepted, CommandGeneration, CommandId, CommandOffer, HostingEpoch, OrdinaryCommandId,
     Receipts, Typed,
 };
 use crate::ports::outbox::OwnedStreamScope;
@@ -33,17 +34,17 @@ use crate::ports::reminder::{
 
 use super::record::{self, MalformedRecord, RecordedLookup};
 use super::{
-    Failure, OutboxPrepareContext, Preparation, PrepareError, PrepareInput, Prepared,
-    PreparedWrite, ReceiptMismatch, prepare as prepare_input,
+    OutboxPrepareContext, Preparation, PrepareError, PrepareInput, Prepared, PreparedWrite,
+    ReceiptMismatch, prepare as prepare_input,
 };
 
 fn prepare<'attempt, Codec: Encode<Credit>>(
     root: &'attempt mut AggregateRoot<Wallet>,
     codec: &'attempt Codec,
     offer: &'attempt CommandOffer,
-    command: Box<dyn Decide<Wallet>>,
+    command: ErasedCommand<Wallet>,
     receipts: Receipts,
-) -> Result<Preparation<'attempt, Wallet>, Failure<Codec, Wallet>> {
+) -> Result<Preparation<'attempt, Wallet>, PrepareError> {
     prepare_input(PrepareInput {
         root,
         codec,
@@ -156,23 +157,21 @@ impl Decode<Credit> for CreditCodec {
 
 const RESULT_SCHEMA: SchemaVersion = SchemaVersion::new(NonZeroU32::new(3).expect("result schema"));
 
-fn credit(first: u8, second: u8) -> Box<dyn Decide<Wallet>> {
-    Box::new(Typed::<AccountCommand, 1>(AccountCommand::Credit(
+fn credit(first: u8, second: u8) -> ErasedCommand<Wallet> {
+    ErasedCommand::new(Typed::<AccountCommand, 1>(AccountCommand::Credit(
         Box::new([first, second]),
     )))
 }
 
-fn read() -> Box<dyn Decide<Wallet>> {
-    Box::new(Typed::<AccountCommand, 1>(AccountCommand::Read))
+fn read() -> ErasedCommand<Wallet> {
+    ErasedCommand::new(Typed::<AccountCommand, 1>(AccountCommand::Read))
 }
 
-fn decline(code: u8) -> Box<dyn Decide<Wallet>> {
-    Box::new(Typed::<AccountCommand, 1>(AccountCommand::Decline(code)))
+fn decline(code: u8) -> ErasedCommand<Wallet> {
+    ErasedCommand::new(Typed::<AccountCommand, 1>(AccountCommand::Decline(code)))
 }
 
-fn written(
-    prepared: Result<Preparation<'_, Wallet>, Failure<CreditCodec, Wallet>>,
-) -> Prepared<'_, Wallet> {
+fn written(prepared: Result<Preparation<'_, Wallet>, PrepareError>) -> Prepared<'_, Wallet> {
     match prepared {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(cause)) => panic!("the fixture command was refused: {cause}"),
@@ -726,7 +725,7 @@ fn preparation_keeps_codec_and_kernel_errors_distinct() {
         credit(2, 0),
         Receipts::Omit,
     );
-    assert!(matches!(encode, Err(PrepareError::Event(InvalidEvent))));
+    assert!(matches!(&encode, Err(PrepareError::Event(cause)) if cause.is::<InvalidEvent>()));
     drop(encode);
     assert_eq!(root.version(), None);
     assert_eq!(

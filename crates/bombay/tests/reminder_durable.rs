@@ -220,21 +220,15 @@ fn batch_limit(n: usize) -> NonZeroUsize {
 struct BridgeError(String);
 
 /// Delivery bridge routing `ReminderDispatch` directly into `EntityRef::deliver_reminder`.
-struct EntityReminderBridge<Backend>
-where
-    Backend: PolicyInbox + 'static,
-{
-    entity: Arc<bombay::durable::EntityRef<BillingAccount, Backend>>,
+struct EntityReminderBridge {
+    entity: Arc<bombay::durable::EntityRef<BillingAccount>>,
     delivered_tokens: Arc<Mutex<Vec<OwnedReminderToken>>>,
     captured_dispatches: Arc<Mutex<Vec<ReminderDispatch>>>,
     reject_delivery: bool,
 }
 
-impl<Backend> EntityReminderBridge<Backend>
-where
-    Backend: PolicyInbox + 'static,
-{
-    fn new(entity: bombay::durable::EntityRef<BillingAccount, Backend>) -> Self {
+impl EntityReminderBridge {
+    fn new(entity: bombay::durable::EntityRef<BillingAccount>) -> Self {
         Self {
             entity: Arc::new(entity),
             delivered_tokens: Arc::new(Mutex::new(Vec::new())),
@@ -257,10 +251,7 @@ where
     }
 }
 
-impl<Backend> ReminderDeliveryPort for EntityReminderBridge<Backend>
-where
-    Backend: PolicyInbox + 'static,
-{
+impl ReminderDeliveryPort for EntityReminderBridge {
     type Error = BridgeError;
 
     async fn deliver(
@@ -638,7 +629,7 @@ async fn rem02_atomic_upsert_and_cancel_commit_inmemory_and_fjall() {
 }
 
 async fn verify_atomic_upsert_and_cancel<Backend: PolicyInbox + 'static>(
-    entity: &bombay::durable::EntityRef<BillingAccount, Backend>,
+    entity: &bombay::durable::EntityRef<BillingAccount>,
     reminders: &MnesisReminders<Backend>,
 ) {
     let scope = entity.reminder_scope();
@@ -1256,7 +1247,7 @@ async fn build_first_claim_at<Backend: PolicyInbox + 'static>(
 async fn verify_pristine_claim_fenced(
     store: &Store<InMemoryStore>,
     reminders: &MnesisReminders<InMemoryStore>,
-    pristine_entity: &bombay::durable::EntityRef<BillingAccount, InMemoryStore>,
+    pristine_entity: &bombay::durable::EntityRef<BillingAccount>,
 ) {
     let pristine_stream = StreamKey::from_slice(b"acct-pristine");
     let pristine_key = OwnedReminderKey::new(pristine_entity.reminder_scope(), b"r".as_slice());

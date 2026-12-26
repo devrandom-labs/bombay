@@ -1,6 +1,5 @@
 //! Transaction evidence observed through native Entity calls.
 
-use core::convert::Infallible;
 use core::fmt::Write as _;
 use core::num::NonZeroU64;
 use core::sync::atomic::Ordering;
@@ -28,12 +27,12 @@ use crate::entity::{DirectoryConfig, DrainStage, EntityCapacity, EntityId, Retir
 
 use super::super::super::command::record;
 use super::super::super::ledger;
-use super::super::super::mnesis_port::ResolutionOf;
 use super::super::super::{
     Accepted, AdvanceError, AuthorityError, CommandGeneration, CommandOffer, DeduplicationStop,
-    DurableRequest, Evidence, IssueError, Receipts, RecordError, RecordedEvidence, Resolution,
+    DurableRequest, Evidence, IssueError, Receipts, RecordError, RecordedEvidence,
+    RecordedPosition, Resolution,
 };
-use super::super::{CallEntity, Codec, Counter, DEADLINE, Live};
+use super::super::{CallEntity, Counter, DEADLINE, Live};
 use super::inbox::{Acknowledgement, Commit, Counts, Cursor, Fault, Observed, Pending};
 use super::{
     CHANGE, FIRST, NO_OP, Observations, REJECT, Wallet, WalletPort, command, entity, execute,
@@ -42,7 +41,7 @@ use super::{
 
 type Port = WalletPort<Observed>;
 type Request = DurableRequest<Wallet<String>>;
-type ResultKind = ResolutionOf<Observed, Wallet<String>, Codec, Infallible>;
+type ResultKind = Resolution<Wallet<String>>;
 
 fn settle(answer: Answer<Request, ResultKind>) -> ResultKind {
     match answer {
@@ -169,12 +168,21 @@ fn committed(result: &Commit) -> CommandReceipt<Cursor> {
     }
 }
 
+/// A receipt as retained diagnostic evidence keeps it.
+fn diagnostic(receipt: CommandReceipt<Cursor>) -> CommandReceipt<RecordedPosition> {
+    CommandReceipt {
+        version: receipt.version,
+        position: receipt.position.as_ref().map(RecordedPosition::new),
+    }
+}
+
 /// Require the original accepted decision of `bytes`, decided from counter
-/// value `prior`, and its exact receipt.
+/// value `prior`, and its receipt's version.
 fn original(result: ResultKind, bytes: &[u8], prior: u32, receipt: CommandReceipt<Cursor>) {
     match result {
         Resolution::Committed {
-            answer,
+            accepted,
+            version,
             receipt_check: Ok(()),
         } => {
             let decided = match bytes {
@@ -182,17 +190,17 @@ fn original(result: ResultKind, bytes: &[u8], prior: u32, receipt: CommandReceip
                 NO_OP => Accepted::NoOp(Counter(prior)),
                 _ => panic!("only an accepted command commits"),
             };
-            assert_eq!(answer.accepted, decided);
-            assert_eq!(answer.receipt, receipt);
+            assert_eq!(accepted, decided);
+            assert_eq!(version, receipt.version);
         }
-        Resolution::Recovered(answer) => {
+        Resolution::Recovered { accepted, version } => {
             let recorded = match bytes {
                 CHANGE => Accepted::Changed(()),
                 NO_OP => Accepted::NoOp(()),
                 _ => panic!("only an accepted command is recorded"),
             };
-            assert_eq!(answer.accepted, recorded);
-            assert_eq!(answer.receipt, receipt);
+            assert_eq!(accepted, recorded);
+            assert_eq!(version, receipt.version);
         }
         _ => panic!("expected the original accepted decision and receipt"),
     }
@@ -326,12 +334,15 @@ async fn assert_cutoff(
     .await;
     let Resolution::Retention(DeduplicationStop::RetentionExpired {
         through: FIRST,
-        recorded: Some(RecordedEvidence::Matching(Evidence::Matching(record))),
+        recorded: Some(RecordedEvidence::Matching(evidence)),
     }) = recovered
     else {
         panic!("expired recovery retains the recorded evidence")
     };
-    assert_eq!(record.into_recorded().receipt, receipt);
+    let Evidence::Matching(record) = *evidence else {
+        panic!("expired recovery retains the recorded evidence")
+    };
+    assert_eq!(record.into_recorded().receipt, diagnostic(receipt));
     assert_eq!(service.events().await.len(), usize::from(bytes == CHANGE));
     assert_eq!(service.counts.scans.load(Ordering::Relaxed), 1);
     assert_eq!(service.counts.transfers.load(Ordering::Relaxed), 1);
@@ -503,7 +514,8 @@ async fn a_late_original_beats_the_last_attempt_even_after_head_advance() {
             );
             assert!(matches!(
                 first,
-                Resolution::Uncertain(AppendError::Store(Fault::Lost(_)))
+                Resolution::Uncertain(AppendError::Store(cause))
+                    if matches!(cause.downcast_ref(), Some(Fault::Lost(_)))
             ));
             let answer = settle(
                 wallet
@@ -530,7 +542,7 @@ async fn a_late_original_beats_the_last_attempt_even_after_head_advance() {
             assert!(ack.send(result).is_ok());
             receipt
         });
-        assert!(matches!(&reply, Resolution::Recovered(_)));
+        assert!(matches!(&reply, Resolution::Recovered { .. }));
         original(reply, bytes, 0, receipt);
         assert_eq!(
             receipt.position,
@@ -687,7 +699,7 @@ async fn original_bytes_win_over_a_matching_digest_and_unreadable_decisions_keep
                 panic!("an unknown recorded decision preserves the original outcome");
             };
             assert!(matches!(unreadable.cause, MalformedRecord::Decision));
-            assert_eq!(unreadable.record.receipt, evidence);
+            assert_eq!(unreadable.record.receipt, diagnostic(evidence));
             assert!(
                 record::inspect(&unreadable.record.outcome, CHANGE)
                     .expect("valid frame")
@@ -933,7 +945,7 @@ mod fjall {
     use super::*;
 
     type DiskPort = WalletPort<FjallStore, StreamKey>;
-    type DiskResponse = ResolutionOf<FjallStore, Wallet<StreamKey>, Codec, Infallible>;
+    type DiskResponse = Resolution<Wallet<StreamKey>>;
     type DiskReceipt = CommandReceipt<<FjallStore as RawEventStore>::AllPosition>;
 
     async fn call(
@@ -974,11 +986,12 @@ mod fjall {
             DurableRequest::Recover(original.clone()),
         )
         .await;
-        let Resolution::Recovered(answer) = original_answer else {
+        let Resolution::Recovered { accepted, version } = original_answer else {
             panic!("recover the pre-existing native record")
         };
-        assert_eq!(answer.receipt, saved);
-        assert_eq!(answer.accepted, Accepted::Changed(()));
+        assert_eq!(version, saved.version);
+        assert_eq!(saved_receipt(&store, &stream, &original).await, saved);
+        assert_eq!(accepted, Accepted::Changed(()));
         let issue = port.issue(&id).await.expect("issued id");
         let offered = CommandOffer::new(issue, Bytes::from_static(CHANGE));
         let result = call(
@@ -988,14 +1001,16 @@ mod fjall {
         )
         .await;
         let Resolution::Committed {
-            answer,
+            accepted,
+            version,
             receipt_check: Ok(()),
         } = result
         else {
             panic!("the application committed through Fjall");
         };
-        let receipt = answer.receipt;
-        assert_eq!(answer.accepted, Accepted::Changed(Counter(2)));
+        let receipt = saved_receipt(&store, &stream, &offered).await;
+        assert_eq!(version, receipt.version);
+        assert_eq!(accepted, Accepted::Changed(Counter(2)));
         disk_history(&store, &stream, &saved, &receipt).await;
         drop(store);
 
@@ -1025,25 +1040,42 @@ mod fjall {
         )
         .await;
         assert!(
-            matches!(previous, Resolution::Recovered(answer) if answer.receipt == saved
-                && answer.accepted == Accepted::Changed(()))
+            matches!(previous, Resolution::Recovered { accepted, version } if version == saved.version
+                && accepted == Accepted::Changed(()))
         );
+        assert_eq!(saved_receipt(&store, &stream, &original).await, saved);
         let point = store
             .raw()
             .read_policy(&stream, None)
             .await
             .expect("reopened native head");
         assert_eq!(point.head, Version::new(2));
-        let Resolution::Recovered(answer) = recovered else {
+        let Resolution::Recovered { accepted, version } = recovered else {
             panic!("cold point recovery")
         };
-        assert_eq!(answer.receipt, receipt);
-        assert_eq!(answer.accepted, Accepted::Changed(()));
+        assert_eq!(version, receipt.version);
+        assert_eq!(accepted, Accepted::Changed(()));
         assert!(
             matches!(store.raw().lookup_command(&stream, ledger::key(&stream, &offered)).await.expect("saved receipt"),
             CommandLookup::Recorded(saved) if saved.receipt == receipt)
         );
         disk_history(&store, &stream, &saved, &receipt).await;
+    }
+
+    async fn saved_receipt(
+        store: &Store<FjallStore>,
+        stream: &StreamKey,
+        offer: &CommandOffer,
+    ) -> DiskReceipt {
+        let CommandLookup::Recorded(saved) = store
+            .raw()
+            .lookup_command(stream, ledger::key(stream, offer))
+            .await
+            .expect("saved receipt")
+        else {
+            panic!("the store records the command");
+        };
+        saved.receipt
     }
 
     async fn disk_history(
@@ -1236,13 +1268,16 @@ async fn recovery_distinguishes_a_future_record_from_an_unissued_miss() {
     let Resolution::Retention(DeduplicationStop::InconsistentHorizon {
         issued_through: FIRST,
         observed,
-        recorded: RecordedEvidence::Matching(Evidence::Matching(saved)),
+        recorded: RecordedEvidence::Matching(evidence),
     }) = recovered
     else {
         panic!("current policy disagrees with the retained record")
     };
+    let Evidence::Matching(saved) = *evidence else {
+        panic!("current policy disagrees with the retained record")
+    };
     assert_eq!(observed, second);
-    assert_eq!(saved.recorded().receipt, receipt);
+    assert_eq!(saved.recorded().receipt, diagnostic(receipt));
     let missing = visit(
         service.port.clone(),
         service.id.clone(),
@@ -1340,7 +1375,7 @@ async fn native_recovery_bypasses_two_held_writer_scans() {
             .await
             .expect("initialized stream policy");
     }
-    let seed = scoped_local(Store::new(Observed::new(raw)), namespace());
+    let seed = scoped_local(Store::new(Observed::new(raw.clone())), namespace());
     let initial = visit(
         seed,
         entity("recovered"),
@@ -1348,13 +1383,24 @@ async fn native_recovery_bypasses_two_held_writer_scans() {
     )
     .await;
     let Resolution::Committed {
-        answer,
+        version,
         receipt_check: Ok(()),
+        ..
     } = initial
     else {
         panic!("the public Entity records the original reply");
     };
-    let receipt = answer.receipt;
+    let stream = namespace().stream(&entity("recovered"));
+    let CommandLookup::Recorded(saved) = raw
+        .raw()
+        .lookup_command(&stream, ledger::key(&stream, &command(CHANGE)))
+        .await
+        .expect("read the original receipt")
+    else {
+        panic!("the store records the original reply");
+    };
+    let receipt = super::inbox::receipt(saved.receipt);
+    assert_eq!(version, receipt.version);
 
     let definition = DurableEntity::new(port);
     let family = timeout(DEADLINE, async move {
@@ -1449,7 +1495,8 @@ async fn administration_preserves_compare_mismatch_and_uncertain_advancement() {
     let observed = port.advance(&id, third, Some(second)).await;
     assert!(matches!(
         observed,
-        Err(AdvanceError::Uncertain(Fault::LostPolicy))
+        Err(AdvanceError::Uncertain(cause))
+            if matches!(cause.downcast_ref(), Some(Fault::LostPolicy))
     ));
     let issue = baseline
         .issue(&id)
@@ -1552,8 +1599,18 @@ async fn independent_stores_can_host_the_same_native_key() {
     .await;
     assert!(matches!(missing, Resolution::Missing));
     let answer = visit(two, id, execute(command(NO_OP), &Arc::default())).await;
-    assert!(matches!(answer, Resolution::Committed { answer, .. }
-        if answer.accepted == Accepted::NoOp(Counter(0)) && answer.receipt.position.is_none()));
+    assert!(
+        matches!(answer, Resolution::Committed { accepted, version: None, .. }
+        if accepted == Accepted::NoOp(Counter(0)))
+    );
+    assert!(matches!(
+        second
+            .raw()
+            .lookup_command(&key, ledger::key(&key, &command(NO_OP)))
+            .await
+            .expect("second receipt"),
+        CommandLookup::Recorded(saved) if saved.receipt.position.is_none()
+    ));
     let first = first
         .raw()
         .read_policy(&key, None)

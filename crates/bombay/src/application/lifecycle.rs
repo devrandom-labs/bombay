@@ -17,10 +17,7 @@ use serde::Serialize;
 
 use super::actor::{ActorRef, BehaviorOf, MethodCalls, ProtocolOf, RegisteredActor};
 #[cfg(feature = "durable")]
-use super::aggregate::{
-    HasAggregate, RegisteredEntities, RegisteredEntityRef, RegisteredReadOnlyEntities,
-    RegisteredReadOnlyEntityRef,
-};
+use super::aggregate::HasAggregate;
 use super::dynamic_supervisor::{DynamicSupervisorRef, HasDynamicSupervisor};
 use super::identity::{AppIdentity, exposure_refused};
 use super::inspect::SupervisionTreeSnapshot;
@@ -36,11 +33,10 @@ use super::virtual_actors::{HasVirtualActors, VirtualActors, VirtualEntityBehavi
 use super::{Custody, Retired, RunningApp, ShutdownError, StopHandle, Unjoined};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
-use crate::durable::mnesis_port::IdOf;
-#[cfg(feature = "durable")]
-use crate::durable::placement::Assignments;
-#[cfg(feature = "durable")]
-use crate::durable::{ConfiguredStore, EventCodec, Hosted, MnesisOutbox, MnesisReminders};
+use crate::durable::{
+    ConfiguredStore, Entities, EntityRef, Hosted, MnesisOutbox, MnesisReminders, ReadOnlyEntities,
+    ReadOnlyEntityRef,
+};
 use crate::observe::Observation;
 #[cfg(feature = "remote")]
 use crate::ports::identity::NodeAid;
@@ -355,83 +351,70 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Actors, Backend, Codec, Authority, Identity>
-    PreparedApp<Actors, ConfiguredStore<Backend, Codec, Authority>, Identity>
+impl<Actors, Store, Identity> PreparedApp<Actors, Store, Identity>
 where
     Actors: StartRegistrations,
     Identity: AppIdentity,
 {
-    /// Obtain the writable [`Entities`](crate::durable::Entities) family handle for aggregate `A`.
+    /// Obtain the writable [`Entities`] family handle for aggregate `A`.
     #[must_use]
-    pub fn entities<A, Index>(
-        &self,
-    ) -> RegisteredEntities<Actors, A, Backend, Codec, Authority, Index>
+    pub fn entities<A, Index>(&self) -> Entities<A>
     where
         A: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<A>,
-        Authority: Assignments<IdOf<A>>,
-        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+        Actors: HasAggregate<A, Index>,
     {
         self.inner.entities::<A, Index>()
     }
 
-    /// Obtain the [`ReadOnlyEntities`](crate::durable::ReadOnlyEntities) family handle for `Aggregate`.
+    /// Obtain the [`ReadOnlyEntities`] family handle for aggregate `A`.
     #[must_use]
-    pub fn entities_read_only<Aggregate, Index>(
-        &self,
-    ) -> RegisteredReadOnlyEntities<Actors, Aggregate, Backend, Codec, Authority, Index>
-    where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
-    {
-        self.inner.entities_read_only::<Aggregate, Index>()
-    }
-
-    /// Obtain the writable [`EntityRef`](crate::durable::EntityRef) for `id`.
-    #[must_use]
-    pub fn entity<A, Index>(
-        &self,
-        id: impl Into<A::Id>,
-    ) -> RegisteredEntityRef<Actors, A, Backend, Codec, Authority, Index>
+    pub fn entities_read_only<A, Index>(&self) -> ReadOnlyEntities<A>
     where
         A: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<A>,
-        Authority: Assignments<IdOf<A>>,
-        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+        Actors: HasAggregate<A, Index>,
+    {
+        self.inner.entities_read_only::<A, Index>()
+    }
+
+    /// Obtain the writable [`EntityRef`] for `id`.
+    #[must_use]
+    pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A>
+    where
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
         self.inner.entity::<A, Index>(id)
     }
 
-    /// Obtain the [`ReadOnlyEntityRef`](crate::durable::ReadOnlyEntityRef) for `id`.
+    /// Obtain the [`ReadOnlyEntityRef`] for `id`.
     #[must_use]
-    pub fn entity_read_only<Aggregate, Index>(
-        &self,
-        id: impl Into<Aggregate::Id>,
-    ) -> RegisteredReadOnlyEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index>
+    pub fn entity_read_only<A, Index>(&self, id: impl Into<A::Id>) -> ReadOnlyEntityRef<A>
     where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
-        self.inner.entity_read_only::<Aggregate, Index>(id)
+        self.inner.entity_read_only::<A, Index>(id)
     }
+}
 
+#[cfg(feature = "durable")]
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+impl<Actors, Backend, Codec, Authority, Mig, Identity>
+    PreparedApp<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
+where
+    Actors: StartRegistrations,
+    Backend: PolicyInbox + 'static,
+    Identity: AppIdentity,
+{
     /// Obtain a [`MnesisOutbox`] bound to aggregate `A`.
     #[must_use]
     pub fn outbox_for<A, Index>(&self) -> MnesisOutbox<Backend>
     where
         A: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<A>,
-        Authority: Assignments<IdOf<A>>,
-        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+        Actors: HasAggregate<A, Index>,
     {
         self.inner.outbox_for::<A, Index>()
     }
@@ -441,10 +424,7 @@ where
     pub fn reminders_for<A, Index>(&self) -> MnesisReminders<Backend>
     where
         A: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<A>,
-        Authority: Assignments<IdOf<A>>,
-        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+        Actors: HasAggregate<A, Index>,
     {
         self.inner.reminders_for::<A, Index>()
     }

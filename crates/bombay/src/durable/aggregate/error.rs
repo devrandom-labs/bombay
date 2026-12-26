@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use mnesis_store::{AppendError, RawEventStore};
+use mnesis_store::AppendError;
 
 use crate::entity::Refusal;
 use crate::entity::durable::InterruptedBy;
@@ -10,33 +10,26 @@ use crate::interface::ExternalActorError;
 use crate::ports::outbox::OwnedDeliveryToken;
 use crate::ports::reminder::{OwnedReminderToken, ReminderRefusal};
 
-use super::super::mnesis_port::{IdOf, ResolutionOf};
-use super::super::placement::Assignments;
+use super::super::error_cause::SharedError;
 use super::super::{
-    Accepted, AdvanceError, EventCodec, Hosted, HostingEpoch, IssueError, OrdinaryCommandId,
-    ReceiptMismatch, Resolution,
+    Accepted, AdvanceError, Hosted, HostingEpoch, IssueError, OrdinaryCommandId, ReceiptMismatch,
+    Resolution,
 };
-use super::Recorded;
+use super::{Recorded, SubmittedIdentity};
 
 /// A commit whose outcome Bombay could not establish (Law 2: never reported
 /// as proven non-execution).
 #[derive(Debug)]
-pub enum Uncertainty<StoreError> {
+pub enum Uncertainty {
     /// The store returned an error after the write was submitted.
-    Store(AppendError<StoreError>),
+    Store(Box<AppendError<SharedError>>),
     /// The job that submitted the write panicked or was lost.
     Interrupted(InterruptedBy),
 }
 
 /// Why an [`EntityRef`](super::EntityRef) call did not return a decision.
 #[derive(thiserror::Error)]
-pub enum EntityError<Backend, A, Codec, Authority>
-where
-    Backend: RawEventStore,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-{
+pub enum EntityError<A: Hosted> {
     /// No caller identity could be allocated; nothing was sent.
     #[error("no caller identity could be allocated")]
     Allocation(#[source] ExternalActorError),
@@ -82,7 +75,7 @@ where
         /// The identity under which the write was submitted.
         command: OrdinaryCommandId,
         /// Why the outcome could not be observed.
-        cause: Uncertainty<Backend::Error>,
+        cause: Uncertainty,
     },
     /// An inbound outbox delivery write was submitted and its outcome is unknown.
     ///
@@ -92,7 +85,7 @@ where
         /// The delivery token under which the recipient write was submitted.
         token: Box<OwnedDeliveryToken>,
         /// Why the outcome could not be observed.
-        cause: Uncertainty<Backend::Error>,
+        cause: Uncertainty,
     },
     /// A claimed reminder arrived on a cold or passivated Entity whose stream still holds `observed`.
     ///
@@ -113,13 +106,14 @@ where
         /// The reminder occurrence token under which the delivery write was submitted.
         token: Box<OwnedReminderToken>,
         /// Why the outcome could not be observed.
-        cause: Uncertainty<Backend::Error>,
+        cause: Uncertainty,
     },
     /// The store committed the command with a receipt that did not match the prepared write.
     #[error("the store committed the command with a mismatched receipt: {mismatch:?}")]
     ReceiptMismatch {
-        /// The committed decision.
-        accepted: Accepted<A::State>,
+        /// The committed decision (boxed so `size_of::<EntityError<A>>()` stays bounded
+        /// independent of `size_of::<A::State>()`).
+        accepted: Box<Accepted<A::State>>,
         /// How the receipt differed from the prepared write.
         mismatch: ReceiptMismatch,
     },
@@ -128,25 +122,57 @@ where
     Duplicate(Recorded),
     /// The command identity could not be issued.
     #[error("the command identity could not be issued: {0:?}")]
-    Issue(IssueError<Backend::Error>),
+    Issue(IssueError),
     /// The command window could not be advanced.
     #[error("the command window could not be advanced: {0:?}")]
-    Advance(AdvanceError<Backend::Error>),
+    Advance(AdvanceError),
     /// The guarded inbox stopped the command with typed evidence.
     #[error("the store stopped the command with typed evidence")]
-    Store(Box<ResolutionOf<Backend, A, Codec, Authority>>),
+    Store(Box<Resolution<A>>),
     /// The store family was fail-closed poisoned by a fatal durability fault (`B5`).
     #[error("the store family was fail-closed poisoned by a fatal durability fault")]
     StorePoisoned,
 }
 
-impl<Backend, A, Codec, Authority> fmt::Debug for EntityError<Backend, A, Codec, Authority>
-where
-    Backend: RawEventStore,
-    A: Hosted,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-{
+impl<A: Hosted> EntityError<A> {
+    /// Why a call that expected another resolution stopped with this one.
+    pub(in crate::durable) fn stopped(
+        resolution: Resolution<A>,
+        submitted: Option<SubmittedIdentity>,
+    ) -> Self {
+        match (resolution, submitted) {
+            (Resolution::Uncertain(cause), Some(submitted)) => {
+                Self::uncertain(submitted, Uncertainty::Store(Box::new(cause)))
+            }
+            (Resolution::WriterNotActive { observed }, _) => Self::WriterNotActive { observed },
+            (Resolution::ReminderRefused(refusal), _) => Self::ReminderRefused(refusal),
+            (Resolution::Advance(cause), _) => Self::Advance(cause),
+            (Resolution::StorePoisoned, _) => Self::StorePoisoned,
+            (other, _) => Self::Store(Box::new(other)),
+        }
+    }
+
+    /// The job was lost after it may have submitted the write named by `submitted`.
+    pub(in crate::durable) fn lost(
+        cause: InterruptedBy,
+        submitted: Option<SubmittedIdentity>,
+    ) -> Self {
+        match submitted {
+            Some(submitted) => Self::uncertain(submitted, Uncertainty::Interrupted(cause)),
+            None => Self::Interrupted(cause),
+        }
+    }
+
+    fn uncertain(submitted: SubmittedIdentity, cause: Uncertainty) -> Self {
+        match submitted {
+            SubmittedIdentity::Ordinary(command) => Self::Uncertain { command, cause },
+            SubmittedIdentity::OutboxDelivery(token) => Self::UncertainDelivery { token, cause },
+            SubmittedIdentity::ReminderDelivery(token) => Self::UncertainReminder { token, cause },
+        }
+    }
+}
+
+impl<A: Hosted> fmt::Debug for EntityError<A> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Allocation(cause) => formatter.debug_tuple("Allocation").field(cause).finish(),
@@ -200,7 +226,7 @@ where
                     Resolution::WriterNotActive { .. } => "WriterNotActive",
                     Resolution::ReminderRefused(_) => "ReminderRefused",
                     Resolution::ReminderStore(_) => "ReminderStore",
-                    Resolution::Recovered(_) => "Recovered",
+                    Resolution::Recovered { .. } => "Recovered",
                     Resolution::Missing => "Missing",
                     Resolution::Advance(_) => "Advance",
                     Resolution::Retention(_) => "Retention",
