@@ -360,10 +360,17 @@ async fn a_pool_refuses_a_call_its_backlog_cannot_hold() {
     };
     assert_eq!(reason, AdmissionRejection::BacklogFull);
 
+    // Drain `entered` and release the queued call before awaiting `held`:
+    // `Gate::pass` blocks one Tokio worker OS thread synchronously on `mpsc::recv`,
+    // so if the worker immediately starts `queued_call` in the same poll quantum
+    // while `held` sits in its non-stealable `lifo_slot`, awaiting `held` first
+    // would deadlock against the second `release.send(())`.
     release.send(()).expect("the first call is held");
-    assert_eq!(held.await.expect("caller").expect("held call"), 1);
-    assert_eq!(entered.recv().await, Some(queued_call));
+    let entered_queued = entered.recv().await;
+    assert_eq!(entered_queued, Some(queued_call));
     release.send(()).expect("the queued call is held");
+    let held_done = held.await.expect("caller").expect("held call");
+    assert_eq!(held_done, 1);
     assert_eq!(
         queued.await.expect("queued caller").expect("queued call"),
         queued_call

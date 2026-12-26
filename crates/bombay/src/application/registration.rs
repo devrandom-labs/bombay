@@ -4,6 +4,7 @@ use core::any::TypeId;
 use core::future::{Future, ready};
 #[cfg(feature = "remote")]
 use core::num::NonZeroU64;
+use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use behavior::{AllocationRejection, Behavior, Here, Inside};
@@ -81,9 +82,27 @@ where
     private_bounds,
     reason = "only the runtime starts registrations; applications build the list through `App::actor`"
 )]
-pub trait Registrations<Identity: ApplicationIdentity = ()>: StartFor<Identity> {}
+pub trait Registrations<Identity: ApplicationIdentity = ()>: StartFor<Identity> {
+    /// Closure-free list of public registration entries for [`StartupContext`](crate::StartupContext).
+    #[allow(
+        private_bounds,
+        reason = "the runtime enforces identical started storage via `StartRegistrations::Running`"
+    )]
+    type Entries: Registrations<Identity, Running = Self::Running>;
+}
 
-impl<Identity: ApplicationIdentity, R: StartFor<Identity>> Registrations<Identity> for R {}
+impl<Identity: ApplicationIdentity> Registrations<Identity> for () {
+    type Entries = ();
+}
+
+impl<R, Older, Identity> Registrations<Identity> for (R, Older)
+where
+    R: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
+    Older: Registrations<Identity>,
+    Identity: ApplicationIdentity,
+{
+    type Entries = (R, Older::Entries);
+}
 
 /// One registered actor's started client and termination observation.
 pub(crate) struct Started<A: RegisteredActor> {
@@ -181,6 +200,18 @@ pub(crate) trait RegistrationSlot: Send + 'static {
     /// [`Standalone`] or [`AfterEarlier`]: which [`StartFor`] starts this
     /// slot. `StartEntry` is generic, so the two cannot be told apart by it.
     type Start;
+
+    /// Whether this slot is looked up by `actor`. A supervisor group is
+    /// looked up by each of its members.
+    fn holds(actor: TypeId) -> bool {
+        actor == TypeId::of::<Self::Key>()
+    }
+
+    /// The first type this slot is looked up by that `earlier` slots already
+    /// hold, or that this slot itself holds twice.
+    fn repeated(earlier: fn(TypeId) -> bool) -> Option<&'static str> {
+        earlier(TypeId::of::<Self::Key>()).then(actor_name::<Self::Key>)
+    }
 
     /// The protocol this entry's actor is exposed under on the mesh, if any.
     #[cfg(feature = "remote")]
@@ -328,7 +359,7 @@ where
     type Running = (Slot::Started, Older::Running);
 
     fn contains(actor: TypeId) -> bool {
-        actor == TypeId::of::<Slot::Key>() || Older::contains(actor)
+        Slot::holds(actor) || Older::contains(actor)
     }
 
     #[cfg(feature = "remote")]
@@ -341,10 +372,8 @@ where
     }
 
     fn check_slot_static() -> Result<(), StartupRefusal> {
-        if Older::contains(TypeId::of::<Slot::Key>()) {
-            return Err(StartupRefusal::Duplicate {
-                actor: actor_name::<Slot::Key>(),
-            });
+        if let Some(actor) = Slot::repeated(Older::contains) {
+            return Err(StartupRefusal::Duplicate { actor });
         }
         #[cfg(feature = "remote")]
         if let Some(protocol) = Slot::exposed_protocol()
@@ -679,6 +708,10 @@ pub(crate) enum StartupRefusal {
     NoWorkers {
         actor: &'static str,
     },
+    UncountableRestarts {
+        actor: &'static str,
+        max_restarts: NonZeroUsize,
+    },
     Stopped {
         actor: &'static str,
     },
@@ -732,6 +765,14 @@ impl StartupRefusal {
                 started,
             },
             Self::NoWorkers { actor } => StartupError::NoWorkers { actor, started },
+            Self::UncountableRestarts {
+                actor,
+                max_restarts,
+            } => StartupError::UncountableRestarts {
+                actor,
+                max_restarts,
+                started,
+            },
             Self::Stopped { actor } => StartupError::Stopped { actor, started },
             #[cfg(feature = "remote")]
             Self::TopicPublisher { topic, error } => StartupError::TopicPublisher {
@@ -827,6 +868,20 @@ pub enum StartupError {
         /// The registered actor's type name.
         actor: &'static str,
         /// Empty: the registrations are checked before anything starts.
+        started: ShutdownReport,
+    },
+    /// A supervisor group's declared or group-scaled replacement limit exceeds
+    /// what a supervisor counts ([`u32::MAX`]).
+    #[error(
+        "supervisor group `{actor}` restart limit ({max_restarts}) exceeds the replacements a supervisor counts"
+    )]
+    UncountableRestarts {
+        /// The type name of the group's member list.
+        actor: &'static str,
+        /// The declared restart limit.
+        max_restarts: NonZeroUsize,
+        /// Empty for an eager registration (checked before anything starts);
+        /// joined evidence of earlier registrations when built inside [`App::actor_with`](crate::App::actor_with).
         started: ShutdownReport,
     },
     /// A supervisor stopped before its actor became ready.

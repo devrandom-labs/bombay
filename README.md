@@ -313,7 +313,7 @@ impl lists `rustc` prints:
 
 - **Workspace feature set (without `durable`):** authoritative for every
   non-durable compile-fail suite (`cargo test --workspace`, which unifies
-  `remote` and `axum`, as well as default features and the Rust 1.96 MSRV
+  `remote` and `axum`, as well as default features and the Rust 1.99 MSRV
   checks in `flake.nix`). `examples/durable-entity` stays in its own workspace
   so `durable` does not unify into the root graph. Five targets
   (`application_client_authoring`, `application_shutdown`,

@@ -22,13 +22,13 @@ use crate::local::mailbox::MailboxCapacity;
 use crate::local::settlement::CommitActions;
 use crate::observe;
 use crate::terminal::ActorRetirementReport;
-use crate::worker_preparation::{WorkerPreparationSource, settle_worker_preparation};
+use crate::worker_preparation::{PrepareInContext, settle_worker_preparation};
 use behavior::{
-    ActionItem, Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
-    ChildCreationOutcome, ChildNamespaceExhausted, ChildOccurrenceProduct, ClassifySettlement,
-    CommittedChild, CreateChild, CreationId, CreationKind, CreationRejection, Creations,
-    EstablishChild, EstablishedActor, EventIngress, InjectEvent, InterpretItem,
-    InterpretationProgress, ItemSettlement, Never, Protocol, RoutedCreation, SourceAdmission,
+    ActionItem, Behavior, BehaviorMessage, BehaviorSettlements, BirthMode, ChildCreationOutcome,
+    ChildNamespaceExhausted, ChildOccurrenceProduct, ClassifySettlement, CommittedChild,
+    CreateChild, CreationId, CreationKind, CreationRejection, Creations, EstablishChild,
+    EstablishedActor, EventIngress, InjectEvent, InterpretItem, InterpretationProgress,
+    ItemSettlement, Never, Protocol, RoutedCreation, SourceAdmission,
 };
 use behavior_actors::worker::{
     PrepareWorkers, StartWorker, StartupPlan, WorkerPreparation, WorkerSource, WorkerStartup,
@@ -281,16 +281,13 @@ where
 #[allow(private_bounds)]
 impl<C, N, Child> NativeChildStartup<C, Child> for N
 where
-    C: BehaviorBase + Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: Send + 'static,
     BehaviorMessage<C>: Send,
     N: NativeHost + Send + Sync + 'static,
     N::Runtime: NativeConstruction,
     <Child::Birth as BirthMode>::Child: ChildOccurrenceProduct<RuntimeChildBindings>,
-    Child: BehaviorBase
-        + BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>
-        + Send
-        + 'static,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
     Child::Settlements: ClassifySettlement + Send + 'static,
     Child::Event: Send + 'static,
     BehaviorMessage<Child>: Send + 'static,
@@ -813,9 +810,8 @@ fn require_unbound_child<Control, Message>(
 impl<C, N, P, Bindings, Position, Child, Services> EstablishChild<Position, Child>
     for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
-    C: Behavior<Protocol: Protocol<Addr = MailAddr>> + BehaviorBase,
-    Child:
-        BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase + Send,
+    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send,
     Bindings: ChildCreationAt<Position, Child = Child> + RetireChildTasks + Send,
     N: NativeChild<C, Position, Child>,
     Self: Send,
@@ -903,17 +899,18 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Source, Role, Worker, Plan, RootEvent, Path, Services>
-    InterpretItem<PrepareWorkers<Source, Role, Worker, Plan>, RootEvent, Path>
+impl<C, N, P, Bindings, Source, Role, Worker, Plan, Context, RootEvent, Path, Services>
+    InterpretItem<PrepareWorkers<Source, Role, Worker, Plan, Context>, RootEvent, Path>
     for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: InjectEvent<WorkerPreparation<Source, Role, Worker, Plan>, Path> + Send + 'static,
     Source:
-        WorkerSource<Role, Worker, Plan> + WorkerPreparationSource<Role, Worker, Plan> + 'static,
+        WorkerSource<Role, Worker, Plan> + PrepareInContext<Role, Worker, Plan, Context> + 'static,
     Role: Send + Sync + 'static,
     Worker: Behavior + Send + 'static,
     Plan: StartupPlan + 'static,
+    Context: Send + Sync + 'static,
     Self: Send,
 {
     #[expect(
@@ -922,11 +919,13 @@ where
     )]
     fn interpret_item<'a>(
         &'a mut self,
-        input: <PrepareWorkers<Source, Role, Worker, Plan> as ActionItem>::Input<'a>,
-        received: &'a mut Option<<PrepareWorkers<Source, Role, Worker, Plan> as ActionItem>::Reply>,
+        input: <PrepareWorkers<Source, Role, Worker, Plan, Context> as ActionItem>::Input<'a>,
+        received: &'a mut Option<
+            <PrepareWorkers<Source, Role, Worker, Plan, Context> as ActionItem>::Reply,
+        >,
     ) -> impl Future<Output = ()> + Send + 'a
     where
-        PrepareWorkers<Source, Role, Worker, Plan>: 'a,
+        PrepareWorkers<Source, Role, Worker, Plan, Context>: 'a,
     {
         async move {
             if received.is_some() {

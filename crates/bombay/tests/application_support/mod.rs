@@ -6,10 +6,12 @@
 )]
 
 use bombay::{
-    ActorFailureAssessment, Registrations, RetirementAssessment, RunningApp, ShutdownError,
-    ShutdownReport,
+    ActorFailureAssessment, LocalCallError, Registrations, RetirementAssessment, RunningApp,
+    ShutdownError, ShutdownReport,
 };
-use core::future::Future;
+use core::future::{Future, poll_fn};
+use core::pin::Pin;
+use core::task::Poll;
 use core::time::Duration;
 
 /// How long one awaited step may take before the test fails instead of hanging.
@@ -20,6 +22,46 @@ pub(crate) async fn within<Step: Future>(step: Step) -> Step::Output {
     tokio::time::timeout(STEP_LIMIT, step)
         .await
         .expect("the awaited step finishes within its limit")
+}
+
+/// Poll `future` once and return what it reported.
+pub(crate) async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+    poll_fn(|context| Poll::Ready(Pin::new(&mut *future).poll(context))).await
+}
+
+/// How long one call to a restarting actor may take before it is retried.
+///
+/// A call its stable proxy forwards while the failed worker is closing is
+/// neither answered nor refused before shutdown, so a retry never waits on
+/// one attempt.
+pub(crate) const ATTEMPT: Duration = Duration::from_millis(250);
+
+/// Retry `call` until a restarted actor answers, failing after the step limit.
+pub(crate) async fn answered<T, F, Call>(mut call: Call) -> T
+where
+    F: Future<Output = Result<T, LocalCallError>>,
+    Call: FnMut() -> F,
+{
+    within(async {
+        loop {
+            if let Ok(Ok(value)) = tokio::time::timeout(ATTEMPT, call()).await {
+                break value;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+}
+
+/// Retire an application whose supervision recovered a failure: every actor
+/// retires established, and the recovered failure stays reported.
+pub(crate) async fn retired_after_recovery<Actors: Registrations, Store>(
+    app: RunningApp<Actors, Store>,
+) {
+    let report = retired(app).await;
+    let assessment = report.assessment();
+    assert_eq!(assessment.retirement(), RetirementAssessment::Established);
+    assert_eq!(assessment.failures(), ActorFailureAssessment::FailuresFound);
 }
 
 /// Shut the application down and return every actor's joined evidence.

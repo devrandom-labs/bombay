@@ -12,7 +12,9 @@ use behavior::{
 };
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
 use bombay_address::AddressSpace;
-use communication::{ControlClosed, ControlSender, MailboxRef, TrySendError, UserClosed};
+use communication::{
+    ControlClosed, ControlSender, MailboxRef, TrySendError, UserClosed, UserOccupancy,
+};
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -240,6 +242,15 @@ impl<P: Protocol> ActorRef<P> {
     #[must_use]
     pub const fn address(&self) -> P::Addr {
         self.address
+    }
+
+    /// Point-in-time occupancy of this endpoint's mailbox, read from the
+    /// mailbox's own ticket counters. `None` once it stopped admitting.
+    pub(crate) fn occupancy(&self) -> Option<UserOccupancy> {
+        match &self.endpoint {
+            EndpointMailbox::Standard { mailbox, .. } => mailbox.occupancy(),
+            EndpointMailbox::Entity { mailbox, .. } => mailbox.occupancy(),
+        }
     }
 
     pub(crate) fn with_entity_activity(

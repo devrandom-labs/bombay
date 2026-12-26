@@ -1,5 +1,6 @@
 //! Downstream expansion evidence for Bombay's renamed public dependency.
 
+use core::any::type_name;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -23,9 +24,11 @@ use actor_runtime::ports::identity::{
 };
 use actor_runtime::prelude::{Protocol, StopOnShutdown};
 use actor_runtime::{
-    ActorFailureAssessment, ActorNotificationReceipts, ActorRef, ActorRegistration, Answer, App,
-    AppSubsystem, ApplicationIdentity, BuiltApp, HasActor, LaunchError, LaunchPhase, Registrations,
-    ReplyHandle, RetirementAssessment, Snapshot, SnapshotWriter, StartupBuilder, StartupContext,
+    ActorFailureAssessment, ActorNodeKind, ActorNodeStatus, ActorNotificationReceipts, ActorRef,
+    ActorRegistration, Answer, App, AppSubsystem, ApplicationIdentity, ApplicationStopState,
+    BuiltApp, HasActor, LaunchError, LaunchPhase, LocalCallError, Registrations, ReplyHandle,
+    RetirementAssessment, Snapshot, SnapshotWriter, StartupBuilder, StartupContext,
+    SupervisionStrategy, SupervisorGroup,
 };
 
 // These caller-owned names must not capture paths emitted by the macros.
@@ -34,6 +37,9 @@ mod bombay {
 }
 
 const STEP_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long one call to a restarting member may take before it is retried.
+const ATTEMPT: Duration = Duration::from_millis(250);
 
 async fn within<Step: Future>(step: Step) -> Step::Output {
     actor_runtime::time::timeout(STEP_LIMIT, step)
@@ -691,4 +697,125 @@ fn downstream_crate_calls_delegation_chain_authorize_with_exported_grant_authori
         ),
         Err(GrantRefusal::Expired)
     );
+}
+
+/// Keeps a count; the member its group declares first.
+#[derive(Clone)]
+struct Stock {
+    held: u64,
+}
+
+#[actor_runtime::actor]
+impl Stock {
+    fn add(&mut self, amount: u64) -> u64 {
+        self.held += amount;
+        self.held
+    }
+
+    fn held(&self) -> u64 {
+        self.held
+    }
+}
+
+/// Reads the sibling declared before it and fails on request.
+#[derive(Clone)]
+struct Picker {
+    stock: ActorRef<Stock>,
+}
+
+#[actor_runtime::actor]
+impl Picker {
+    /// The sibling's answer, or `None` while it has no ready worker.
+    async fn stocked(&self) -> Option<u64> {
+        self.stock.held().await.ok()
+    }
+
+    fn fail(&mut self) -> u64 {
+        panic!("the picker fails on request");
+    }
+}
+
+#[actor_runtime::test]
+async fn renamed_supervisor_group_restarts_its_later_member_and_is_inspected() {
+    let app = within(
+        App::new()
+            .supervisor(
+                SupervisorGroup::rest_for_one()
+                    .actor(Stock { held: 5 })
+                    .actor_with(|group| Picker {
+                        stock: group.actor::<Stock, _>(),
+                    }),
+            )
+            .start(),
+    )
+    .await
+    .expect("the renamed application starts");
+    let stock = app.actor::<Stock, _>();
+    let picker = app.actor::<Picker, _>();
+    let added = within(stock.add(3)).await.expect("the stock answers");
+    assert_eq!(added, 8);
+    let stocked = within(picker.stocked())
+        .await
+        .expect("the picker answers through its sibling");
+    assert_eq!(stocked, Some(8));
+
+    let failed = within(picker.fail()).await;
+    assert!(matches!(failed, Err(LocalCallError::Unanswered)));
+
+    // The same reference reaches the replacement, whose own reference reaches
+    // the earlier sibling that was never replaced and kept its state.
+    let stocked = within(async {
+        loop {
+            let attempt = actor_runtime::time::timeout(ATTEMPT, picker.stocked()).await;
+            if let Ok(Ok(Some(held))) = attempt {
+                break held;
+            }
+            actor_runtime::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(stocked, 8);
+
+    let tree = within(async {
+        loop {
+            let tree = app.inspect();
+            if tree.nodes.iter().any(|node| node.restarts == 1) {
+                break tree;
+            }
+            actor_runtime::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(tree.stop_state, ApplicationStopState::Active);
+    let [group] = tree.nodes.as_slice() else {
+        panic!("a group is one node: {tree:?}");
+    };
+    assert!(matches!(
+        group.kind,
+        ActorNodeKind::SupervisorGroup {
+            strategy: SupervisionStrategy::RestForOne,
+            ..
+        }
+    ));
+    assert_eq!(group.status, ActorNodeStatus::Running);
+    assert_eq!(group.restarts, 1);
+    assert_eq!(group.failures, 1);
+    let [stock_member, picker_member] = group.members.as_slice() else {
+        panic!("the group reports both members: {group:?}");
+    };
+    assert_eq!(stock_member.role_index, 0);
+    assert_eq!(stock_member.name, type_name::<Stock>());
+    assert_eq!(stock_member.restarts, 0);
+    assert_eq!(stock_member.failures, 0);
+    assert_eq!(picker_member.role_index, 1);
+    assert_eq!(picker_member.name, type_name::<Picker>());
+    assert_eq!(picker_member.restarts, 1);
+    assert_eq!(picker_member.failures, 1);
+
+    let report = within(app.shutdown_with_report())
+        .await
+        .expect("the renamed application joins every actor");
+    let assessment = report.assessment();
+    assert_eq!(assessment.retirement(), RetirementAssessment::Established);
+    assert_eq!(assessment.failures(), ActorFailureAssessment::FailuresFound);
 }

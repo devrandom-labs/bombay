@@ -22,12 +22,13 @@ use communication::TrySendError;
 use super::answer::{
     ActorAnswer, ActorContinuation, Answer, CallReply, IntoMethodAnswer, ReplyHandle,
 };
-use super::keyed_pool::{KeyedPooled, KeyedSubmit};
+use super::keyed_pool::KeyedPooled;
 use super::periodic::PeriodicActor;
 use super::pool::{PoolRoute, Pooled};
 #[cfg(feature = "remote")]
 use super::remote_topic_actor::TopicActor;
 use super::root::RootBehavior;
+use super::routed::RoutedTarget;
 use super::supervision::Supervised;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::{ExternalActorError, ExternalTarget, try_send_from};
@@ -424,7 +425,7 @@ pub struct LocalClient<A: RegisteredActor> {
 enum Target<A: RegisteredActor> {
     Actor(EstablishedRecipient<ProtocolOf<A>>),
     Pool(PoolRoute<MessageOf<A>>),
-    Keyed(Arc<dyn KeyedSubmit<MessageOf<A>>>),
+    Routed(Arc<dyn RoutedTarget<MessageOf<A>>>),
 }
 
 impl<A: RegisteredActor> LocalClient<A> {
@@ -448,12 +449,12 @@ impl<A: RegisteredActor> LocalClient<A> {
         }
     }
 
-    pub(crate) fn keyed(
-        target: impl KeyedSubmit<MessageOf<A>>,
+    pub(crate) fn routed(
+        target: impl RoutedTarget<MessageOf<A>>,
         allocations: ApplicationAddresses,
     ) -> Self {
         Self {
-            target: Target::Keyed(Arc::new(target)),
+            target: Target::Routed(Arc::new(target)),
             allocations,
         }
     }
@@ -461,12 +462,13 @@ impl<A: RegisteredActor> LocalClient<A> {
     /// The exact recipient capability of a single or supervised actor.
     ///
     /// `None` for a pooled or keyed-pool actor: its workers are reached only
-    /// through the pool.
+    /// through the pool. `None` for a member of a supervisor group: the
+    /// address it is reached at receives the protocol its whole group shares.
     #[must_use]
     pub fn recipient(&self) -> Option<EstablishedRecipient<ProtocolOf<A>>> {
         match &self.target {
             Target::Actor(actor) => Some(actor.clone()),
-            Target::Pool(_) | Target::Keyed(_) => None,
+            Target::Pool(_) | Target::Routed(_) => None,
         }
     }
 
@@ -504,9 +506,9 @@ where
                 let (refusal, _unobserved) = correlate();
                 pool.submit(origin, message, refusal).await
             }
-            Target::Keyed(keyed) => {
+            Target::Routed(routed) => {
                 let (refusal, _unobserved) = correlate();
-                keyed.submit(origin, message, refusal).await
+                routed.submit(origin, message, refusal).await
             }
         }
     }
@@ -538,9 +540,9 @@ where
                 let (refusal, _unobserved) = correlate();
                 pool.try_submit(origin, message, refusal)
             }
-            Target::Keyed(keyed) => {
+            Target::Routed(routed) => {
                 let (refusal, _unobserved) = correlate();
-                keyed.try_submit(origin, message, refusal)
+                routed.try_submit(origin, message, refusal)
             }
         }
     }
@@ -578,9 +580,9 @@ where
                 pool.submit(origin, build(reply), refusal).await?;
                 await_pooled(refused, awaited, || ()).await
             }
-            Target::Keyed(keyed) => {
+            Target::Routed(routed) => {
                 let (refusal, refused) = correlate();
-                keyed.submit(origin, build(reply), refusal).await?;
+                routed.submit(origin, build(reply), refusal).await?;
                 await_pooled(refused, awaited, || ()).await
             }
         }
@@ -643,9 +645,9 @@ where
                     let (refusal, _unobserved) = correlate();
                     drop(pool.submit(origin, build(call_reply), refusal).await);
                 }
-                Target::Keyed(keyed) => {
+                Target::Routed(routed) => {
                     let (refusal, _unobserved) = correlate();
-                    drop(keyed.submit(origin, build(call_reply), refusal).await);
+                    drop(routed.submit(origin, build(call_reply), refusal).await);
                 }
             }
         })
@@ -710,7 +712,7 @@ impl<A: RegisteredActor> Clone for LocalClient<A> {
             target: match &self.target {
                 Target::Actor(actor) => Target::Actor(actor.clone()),
                 Target::Pool(pool) => Target::Pool(pool.clone()),
-                Target::Keyed(keyed) => Target::Keyed(Arc::clone(keyed)),
+                Target::Routed(routed) => Target::Routed(Arc::clone(routed)),
             },
             allocations: self.allocations.clone(),
         }

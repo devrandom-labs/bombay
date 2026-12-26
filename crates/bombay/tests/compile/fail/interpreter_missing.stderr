@@ -1,4 +1,4 @@
-error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>: InterpretItem<OpenFile, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, Inside<Here>>` is not satisfied
+error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>: InterpretItem<OpenFile, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, behavior::Inside<Here>>` is not satisfied
   --> tests/compile/fail/interpreter_missing.rs:69:21
    |
 69 |     drop(app.launch(document().stop_on_shutdown()).await);
@@ -6,7 +6,7 @@ error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Sto
    |              |
    |              required by a bound introduced by this call
    |
-   = help: the trait `InterpretItem<OpenFile, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, Inside<Here>>` is not implemented for `bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>`
+   = help: the trait `InterpretItem<OpenFile, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, behavior::Inside<Here>>` is not implemented for `bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>`
    = help: the following other types implement trait `InterpretItem<Item, RootEvent, Path>`:
              `bombay::capabilities::ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Option<FramedProcessPort<Id>>>` implements `InterpretItem<ProcessPortCommand<Id>, <Actor as behavior::Behavior>::Event, Path>`
              `bombay::capabilities::ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Option<Services>>` implements `InterpretItem<AsyncRequest<Operation, Uncertainty>, <Actor as behavior::Behavior>::Event, Path>`
@@ -17,7 +17,7 @@ error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Sto
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Services>` implements `InterpretItem<ChildInput<Child, Source, Input, Occurrence>, RootEvent, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Services>` implements `InterpretItem<Creations<CreateChild<bombay::MailAddr, New>>, RootEvent, Path>`
            and $N others
-   = note: required for `InterpreterRequests<OpenFile>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, Inside<Here>>`
+   = note: required for `InterpreterRequests<OpenFile>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, behavior::Inside<Here>>`
    = note: 2 redundant requirements hidden
    = note: required for `SendLayer<NoSends, DocumentSends>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, Here>`
    = note: required for `bombay::capabilities::ActionInterpreter<bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>>` to implement `bombay::local::settlement::CommitActions<StopOnShutdown<Document>>`

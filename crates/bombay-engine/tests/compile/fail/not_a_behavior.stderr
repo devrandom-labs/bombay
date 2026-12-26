@@ -6,6 +6,15 @@ error[E0277]: the trait bound `u8: behavior::transition::Behavior` is not satisf
   |             |
   |             required by a bound introduced by this call
   |
+help: the trait `behavior::transition::Behavior` is implemented for `behavior::sum::SumBehavior<L, R>`
+ --> $CARGO/bombay-behavior-$VERSION/src/sum.rs
+  |
+  | / impl<L, R> Behavior for SumBehavior<L, R>
+  | | where
+  | |     L: Behavior<Ph = Never, Birth = NoBirths>,
+  | |     R: Behavior<Ph = Never, Birth = NoBirths>,
+  | |     R::Protocol: Protocol<Addr = BehaviorAddr<L>>,
+  | |__________________________________________________^
 note: required by a bound in `Driver::<B, E>::new`
  --> src/driver.rs
   |
@@ -38,6 +47,15 @@ error[E0277]: the trait bound `u8: behavior::transition::Behavior` is not satisf
 4 |     let _ = Driver::new(7_u8, ());
   |             ^^^^^^^^^^^^^^^^^^^^^ the trait `behavior::transition::Behavior` is not implemented for `u8`
   |
+help: the trait `behavior::transition::Behavior` is implemented for `behavior::sum::SumBehavior<L, R>`
+ --> $CARGO/bombay-behavior-$VERSION/src/sum.rs
+  |
+  | / impl<L, R> Behavior for SumBehavior<L, R>
+  | | where
+  | |     L: Behavior<Ph = Never, Birth = NoBirths>,
+  | |     R: Behavior<Ph = Never, Birth = NoBirths>,
+  | |     R::Protocol: Protocol<Addr = BehaviorAddr<L>>,
+  | |__________________________________________________^
 note: required by a bound in `Driver`
  --> src/driver.rs
   |

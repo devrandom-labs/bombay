@@ -1,7 +1,9 @@
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
-use crate::local::timers::{LocalTimers, TimerError, TimerOccurrence};
-use behavior::{ActionItem, Behavior, Here, InjectEvent, InterpretItem, ItemSettlement, Protocol};
+use crate::local::timers::{LocalTimers, TimerError};
+use behavior::{
+    ActionItem, Behavior, EventPath, Here, InjectEvent, InterpretItem, ItemSettlement, Protocol,
+};
 use behavior_actors::{
     OwnedScheduleAfter, OwnedScheduleAt, OwnedTimerElapsed, ScheduleAfter, ScheduleAfterRejection,
     ScheduleAt, ScheduleAtRejection, TimerElapsed, TimerId, timer,
@@ -166,7 +168,7 @@ impl<Path> TimerDestination<Path> for TimerId {
     }
 }
 
-impl<Path: TimerOccurrence> TimerDestination<Path> for Here {
+impl<Path: EventPath> TimerDestination<Path> for Here {
     fn schedule_at<Event>(
         timers: &mut LocalTimers<Event>,
         request: OwnedScheduleAt,

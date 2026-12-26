@@ -29,9 +29,11 @@
           builtins.readFile ./crates/bombay/tests/compile/diagnostics/compilers.json
         );
         diagnosticCargoArgs = "-p bombay-rs -p bombay-engine -p observe-tests --features axum";
-        # Mnesis (`durable`) targets Rust 1.99+; the 1.96 MSRV gate checks every 1.96-compatible feature.
         minimumRemoteCargoArgs = "-p bombay-rs --features remote,axum,conformance";
         minimumRust = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.rust-version;
+        minimumPatches = pkgs.lib.optional (
+          builtins.readFile ./crates/bombay/tests/compile/diagnostics/minimum.patch != ""
+        ) ./crates/bombay/tests/compile/diagnostics/minimum.patch;
 
         # Nix and rustup resolve the same pinned toolchain declaration.
         toolchain =
@@ -49,7 +51,7 @@
           (
             (fenix.packages.${system}.toolchainOf {
               channel = diagnostics.compilers.msrv.release;
-              sha256 = "sha256-mvUGEOHYJpn3ikC5hckneuGixaC+yGrkMM/liDIDgoU=";
+              sha256 = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
             }).withComponents
             [
               "cargo"
@@ -300,8 +302,8 @@
         miriToolchain =
           (fenix.packages.${system}.toolchainOf {
             channel = "nightly";
-            date = "2026-06-15";
-            sha256 = "sha256-oXipquOa/9M0uuo8wGuRaY2+ZqLGywZOOnRK05Mm0a0=";
+            date = "2026-10-02";
+            sha256 = "sha256-UKv9+N9X3oT/ezGItsrSqWgaQWVRhxLJ5QSUi/iW4rM=";
           }).withComponents
             [
               "cargo"
@@ -416,7 +418,7 @@
             commonArgs
             // {
               cargoArtifacts = minimumCargoArtifacts;
-              patches = [ ./crates/bombay/tests/compile/diagnostics/minimum.patch ];
+              patches = minimumPatches;
               cargoTestExtraArgs =
                 "${diagnosticCargoArgs} "
                 + pkgs.lib.concatMapStringsSep " " (target: "--test ${pkgs.lib.escapeShellArg target}") (
@@ -432,7 +434,7 @@
             commonArgs
             // {
               cargoArtifacts = minimumRemoteCargoArtifacts;
-              patches = [ ./crates/bombay/tests/compile/diagnostics/minimum.patch ];
+              patches = minimumPatches;
               cargoTestExtraArgs = "${minimumRemoteCargoArgs} --test remote_app";
               preCheck = ''
                 rustc --version --verbose

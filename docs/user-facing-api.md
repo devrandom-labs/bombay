@@ -204,6 +204,7 @@ app.shutdown().await?;
 | `.test_identity(identity)` | With `remote`: join the mTLS mesh allowing simulated test proofs |
 | `.enable_forwarding()` / `.with_forwarding(config)` | With `remote` (after `.identity(..)` / `.test_identity(..)`): expose two-hop authenticated gateway forwarding routes |
 | `.actor(registration)` | Register an actor, pool, supervised actor, exposed remote actor (`.expose()`), or aggregate |
+| `.supervisor(group)` | Register a `SupervisorGroup`: several actors restarted together under one strategy |
 | `.actor_built(builder)` | Register what a named `StartupBuilder` builds from the earlier registrations |
 | `.install(subsystem)` | Add every registration of an `AppSubsystem`, in the order it declares them |
 | `.external::<P>()` | Establish one external mailbox before startup |
@@ -230,10 +231,13 @@ complete example each.
 
 `start` must be awaited inside a Tokio runtime; otherwise it returns
 `StartupError::NoRuntime`. An actor type is registered at most once per
-application, in any of its forms; a second registration fails with
+application, in any of its forms, a member of a supervisor group included; a
+second registration fails with
 `StartupError::DuplicateActor`, a second registration of one aggregate type
-likewise, and a pool of zero workers with
-`StartupError::NoWorkers`. These are checked before anything starts. When a
+likewise, a pool of zero workers with
+`StartupError::NoWorkers`, and a supervisor group whose scaled replacement
+limit exceeds `u32::MAX` with `StartupError::UncountableRestarts`. Eager
+registrations are checked before anything starts; when a deferred or runtime
 declaration fails to start, everything already started is shut down and
 joined, newest first, before `start` returns, and the error carries that
 evidence in its `started` field.
@@ -247,6 +251,7 @@ evidence in its `started` field.
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
 | `call_to(&target, build).await` | One correlated call to a recipient |
+| `inspect()` | A `SupervisionTreeSnapshot` of every started root actor and entity family; also on `PreparedApp` and `AppLifecycle` |
 | `stop_handle()` | A cloneable `StopHandle` |
 | `shutdown_signal()` | A cloneable `ShutdownSignal`: `is_triggered()`, or `wait().await` for what `stopped()` waits for; also on `PreparedApp`, `AppLifecycle` and `StartupContext` |
 | `stopped().await` | Resolves on a stop request or when any started actor terminates |
@@ -667,6 +672,194 @@ app.shutdown().await?;
   restarts the actor and its timer from a clone of the registered state, under
   `PeriodicActor::DEFAULT_RESTART_LIMIT` or `.restart_limit(maximum, window)`.
   `.unsupervised()` lets it stop instead.
+
+## Supervisor groups
+
+`App::supervisor(group)` registers several actors under one supervisor that
+restarts them together. `SupervisorGroup::one_for_one()`, `::one_for_all()`
+and `::rest_for_one()` begin a group under that `SupervisionStrategy`; a group
+is registered once it has at least one member.
+
+| Member call | How the member is built, on the first start and on every restart |
+| --- | --- |
+| `.actor(member)` | From a clone of `member` |
+| `.actor_factory(factory)` | By `factory()` |
+| `.actor_with(build)` | By `build(&group)`, where `group.actor::<Peer, _>()` is the `ActorRef` of a member of the same group |
+
+A member is a method actor or a periodic actor (`actor.every(interval, tick)`).
+Each member is looked up by its own type, `app.actor::<Member, _>()`, and that
+`ActorRef` stays valid across restarts. `group.actor::<Peer, _>()` names any
+member of the finished group: one declared earlier, one declared later, or one
+that refers back to the member being built.
+
+```rust
+use bombay::prelude::*;
+
+#[derive(Clone, Default)]
+struct Inventory {
+    held: u64,
+}
+
+#[bombay::actor]
+impl Inventory {
+    fn add(&mut self, amount: u64) -> u64 {
+        self.held += amount;
+        self.held
+    }
+
+    const fn held(&self) -> u64 {
+        self.held
+    }
+}
+
+#[derive(Clone)]
+struct Orders {
+    inventory: ActorRef<Inventory>,
+}
+
+#[bombay::actor]
+impl Orders {
+    /// `None` while the inventory has no ready worker.
+    async fn available(&self) -> Option<u64> {
+        self.inventory.held().await.ok()
+    }
+
+    fn reject(&mut self, order: u64) -> u64 {
+        panic!("order {order} is malformed");
+    }
+}
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let group = SupervisorGroup::rest_for_one()
+    .actor(Inventory::default())
+    .actor_with(|group| Orders {
+        inventory: group.actor::<Inventory, _>(),
+    });
+let app = App::new().supervisor(group).start().await?;
+let inventory: ActorRef<Inventory> = app.actor();
+let orders: ActorRef<Orders> = app.actor();
+assert_eq!(inventory.add(4).await?, 4);
+assert!(matches!(orders.reject(9).await, Err(LocalCallError::Unanswered)));
+// `Orders` is replaced. `Inventory`, declared before it, kept its state.
+let available = loop {
+    match orders.available().await {
+        Ok(Some(held)) => break held,
+        Ok(None) | Err(_) => bombay::yield_now().await,
+    }
+};
+assert_eq!(available, 4);
+let report = app.shutdown_with_report().await?;
+assert_eq!(report.actors().len(), 1);
+# Ok(())
+# }
+```
+
+- Members start and recover one at a time in declaration order, so an earlier
+  member is ready before the next member begins starting. `one_for_one`
+  replaces only the member that stopped, `one_for_all` every member, and
+  `rest_for_one` the member that stopped and every member declared after it.
+  Members declared before it keep running, with their state.
+- `App::start` returns once every member has a ready worker. Calls a member
+  did not answer, and calls that arrive while it has no ready replacement, end
+  as `LocalCallError::Unanswered`.
+- The default limit is three recoveries within five seconds;
+  `.restart_limit(max_restarts, window)` replaces it (`one_for_one` and
+  `one_for_all` admit `max_restarts` recoveries; `rest_for_one` scales its
+  replacement budget by the group's member count, admitting at least
+  `max_restarts` full-cascade recoveries from the first member and at most
+  `max_restarts * size` tail replacements). When restarts exceed the limit the
+  whole group stops (`ActorNodeStatus::StoppedFailed`) and `stopped()`
+  resolves. The limit is checked once the replacements are built, so a factory
+  or `actor_with` closure also runs for the replacement the limit refuses; that
+  member is dropped without starting.
+- A periodic member is restarted by its group: its own `.restart_limit(..)`
+  and `.unsupervised()` do not apply there. Each periodic member keeps its own
+  timer, and restarting a member starts over that member's timer only.
+- The shutdown report holds one `RetiredActor` row for the whole group, and
+  `ActorRef::recipient()` is `None` for a member.
+
+## Inspecting a running application
+
+`app.inspect()` returns a `SupervisionTreeSnapshot`: what the application runs
+and what its supervisors and pools counted so far. It reads counters and
+mailbox occupancy directly and sends no message to any actor.
+
+| `SupervisionTreeSnapshot` field | Holds |
+| --- | --- |
+| `stop_state` | `ApplicationStopState::Active`, or `StopRequested` once a `StopHandle` or a signal requested the stop |
+| `nodes` | One `ActorNodeSnapshot` per started root actor, in start order: one per registration and launched behavior, and for a pool a second one of kind `OutcomeSettler` |
+| `families` | One `EntityFamilySnapshot` per virtual-actor family and hosted aggregate, in start order |
+
+| `ActorNodeSnapshot` field | Holds |
+| --- | --- |
+| `name`, `address` | The registered actor type (for a group, its member types) and the root actor's address |
+| `kind` | An `ActorNodeKind`: `Singleton`, `Supervised`, `Periodic`, `TopicSubscriber`, `SupervisorGroup`, `Pool`, `KeyedPool`, `DynamicSupervisor`, `OutcomeSettler` or `Launched`, with the limits it was configured with |
+| `status` | An `ActorNodeStatus`: `Running`, `Retired`, `StoppedNormal`, `StoppedFailed` or `StoppedCancelled` |
+| `mailbox` | The root actor's `MailboxSnapshot { depth, capacity, messages_processed }`; `None` once it no longer admits |
+| `restarts` | Replacement workers that became ready, for supervisors and pools |
+| `failures` | For a supervisor, the worker failures it observed (including a failure that exhausted the restart limit); for a pool, the worker roles it permanently gave up on |
+| `unavailable_rejections` | Messages that arrived while a supervised actor or group member had no ready worker |
+| `active_children` | Children a dynamic supervisor runs now |
+| `pool_rejected`, `pool_returned` | Calls a pool refused because its queue rejected them or its mailbox was full, and calls it returned unrun after admitting them |
+| `members` | For a group, one `GroupMemberSnapshot` per member in declaration order: `role_index`, `name`, `address`, `status`, `restarts`, `failures`, `unavailable_rejections` and `proxy_mailbox` |
+
+An `EntityFamilySnapshot` holds the hosted type's `name`, its
+`EntityFamilyKind` (`VirtualActors` or `DurableAggregate`), `active_residents`,
+`activations`, `hydration_failures`, `launch_failures`, `capacity_refusals`,
+`forced_retirements` and `peak_hydrations`.
+
+```rust
+use bombay::prelude::*;
+
+#[derive(Clone, Default)]
+struct Meter {
+    reading: u64,
+}
+
+#[bombay::actor]
+impl Meter {
+    fn advance(&mut self) -> u64 {
+        self.reading += 1;
+        self.reading
+    }
+}
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().actor(Meter::default().supervise()).start().await?;
+let meter: ActorRef<Meter> = app.actor();
+assert_eq!(meter.advance().await?, 1);
+
+let tree = app.inspect();
+assert_eq!(tree.stop_state, ApplicationStopState::Active);
+let [node] = tree.nodes.as_slice() else {
+    return Err("one registration is one node".into());
+};
+assert_eq!(node.name, core::any::type_name::<Meter>());
+assert_eq!(node.status, ActorNodeStatus::Running);
+assert_eq!(node.restarts, 0);
+assert!(matches!(node.kind, ActorNodeKind::Supervised { max_restarts: 3, .. }));
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+- Each value is read on its own while the application runs, so two fields of
+  one snapshot can describe slightly different moments. `depth` is an estimate
+  bounded by `capacity`. A supervisor's own `restarts`, `failures` and
+  `unavailable_rejections` are never behind the same counts of its members in
+  one snapshot.
+- A supervisor records an event after the turn that published it, so a counter
+  can trail the call that caused it.
+- A supervisor that stopped because its restart limit refused a restart
+  reports `StoppedFailed` and counts the failure that exhausted the limit;
+  the failed member also reports `StoppedFailed`, while healthy siblings that
+  stopped with the group report `StoppedNormal`.
+- `pool_rejected` also counts a `try_` attempt refused because the pool's
+  mailbox was full.
+- With `remote` or `durable`, every snapshot type implements
+  `serde::Serialize` and `serde::Deserialize`.
 
 ## Raw behaviors
 
@@ -1252,6 +1445,8 @@ Behavior authoring vocabulary (`Actions`,
 | Method actors, calls | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs) |
 | Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs), [`application/keyed_pool.rs`](../crates/bombay/src/application/keyed_pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs), [keyed-pool](../examples/keyed-pool/src/main.rs), [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Supervision | [`application/supervision.rs`](../crates/bombay/src/application/supervision.rs) | [supervision](../examples/supervision/src/main.rs) |
+| Supervisor groups | [`application/supervisor_group/`](../crates/bombay/src/application/supervisor_group/mod.rs) | [`tests/app_supervisor_group.rs`](../crates/bombay/tests/app_supervisor_group.rs), [`renamed-downstream`](../tests/renamed-downstream/tests/renamed.rs) |
+| Inspection | [`application/inspect.rs`](../crates/bombay/src/application/inspect.rs), [`application/custody.rs`](../crates/bombay/src/application/custody.rs) | [`tests/app_inspect.rs`](../crates/bombay/tests/app_inspect.rs) |
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
 | Aggregates | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs) |
 | HTTP | [`application/http.rs`](../crates/bombay/src/application/http.rs) | [axum](../examples/axum/src/main.rs) |

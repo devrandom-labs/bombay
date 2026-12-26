@@ -5,6 +5,8 @@ use core::fmt;
 use core::future::IntoFuture;
 use core::marker::PhantomData;
 use core::pin::pin;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use behavior::{
     Behavior, BirthMode, Delivery, EstablishedRecipient, Here, Inside, InterpreterRequests,
@@ -21,17 +23,22 @@ use behavior_actors::supervisor::directory::{
     QueryReply, ReplaceRejection, StartRejection, StopRejection, UnexpectedExit,
     WorkerChangeReceipt, WorkerChangeRejection,
 };
-use behavior_actors::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{ImmediateStartup, StartupLimit, StartupPlan, WorkerSubmission};
 
 use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, ProtocolOf, RegisteredActor, closed,
 };
+use super::custody::NodeVitalSigns;
 use super::endpoint::EndpointRef;
+use super::inspect::ActorNodeKind;
 use super::registration::{
     RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
 use super::root::{LaunchOn, Outermost, ShutdownLane, start_root};
-use super::supervision::{LifecycleDisposal, SettleLifecycle, SettledSupervisor};
+use super::supervision::{LifecycleObservation, SettleLifecycle, SettledSupervisor};
+use super::vital_signs::{
+    DynamicChange, DynamicObservation, DynamicVitalSigns, ObserveLifecycle, Unobserved,
+};
 use super::{App, AppIdentity, Custody, RunningApp, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::ExternalActor;
@@ -154,7 +161,66 @@ type RawDynamicSupervisor<Child, Key> = DynamicSupervisor<
     ExactReplies,
 >;
 type SettledDynamicSupervisor<Child, Key> =
-    StopOnShutdown<SettledSupervisor<RawDynamicSupervisor<Child, Key>>>;
+    StopOnShutdown<SettledSupervisor<RawDynamicSupervisor<Child, Key>, StartedChildren<Key>>>;
+
+/// The keys whose child became ready and has not retired, kept by the
+/// supervisor so each retirement is counted against a child that started.
+///
+/// An entry can retire without ever starting, when its first worker never
+/// becomes ready, so a retirement alone does not prove a running child ended.
+pub(crate) struct StartedChildren<Key> {
+    keys: BTreeSet<Key>,
+    signs: Arc<DynamicVitalSigns>,
+}
+
+impl<Key, Worker, Plan> ObserveLifecycle<DynamicLifecycle<Key, Worker, Plan>>
+    for StartedChildren<Key>
+where
+    Key: Clone + Ord + Send + 'static,
+    Worker: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Plan: StartupPlan,
+    StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+{
+    type Observation = DynamicObservation;
+
+    fn observe(&mut self, message: &DynamicLifecycle<Key, Worker, Plan>) -> DynamicObservation {
+        let change = match message {
+            DynamicLifecycle::Started { key, .. } => {
+                if self.keys.insert(key.clone()) {
+                    DynamicChange::ChildStarted
+                } else {
+                    DynamicChange::Unrecorded
+                }
+            }
+            DynamicLifecycle::EntryRetired { key, .. } => {
+                if self.keys.remove(key) {
+                    DynamicChange::ChildRetired
+                } else {
+                    DynamicChange::Unrecorded
+                }
+            }
+            DynamicLifecycle::Replaced { .. } => DynamicChange::ChildRestarted,
+            DynamicLifecycle::UnexpectedWorkerStopped { .. }
+            | DynamicLifecycle::ReplacementFailed { .. } => DynamicChange::ChildFailed,
+            DynamicLifecycle::StartCreationRejected { .. }
+            | DynamicLifecycle::WorkerChangeInterrupted { .. }
+            | DynamicLifecycle::StartInputRejected { .. }
+            | DynamicLifecycle::ReplacementInputRejected { .. }
+            | DynamicLifecycle::StartOutcomeRejected { .. }
+            | DynamicLifecycle::StopFinished { .. }
+            | DynamicLifecycle::CommandUnavailable { .. }
+            | DynamicLifecycle::OperationCancelled { .. } => DynamicChange::Unrecorded,
+        };
+        DynamicObservation {
+            signs: Arc::clone(&self.signs),
+            change,
+        }
+    }
+
+    fn record(observation: DynamicObservation) {
+        observation.record();
+    }
+}
 type DynamicCommandOf<Child, Key> =
     DynamicCommand<Key, BehaviorOf<Child>, ImmediateStartup, ExactReplies>;
 type DynamicManagementProtocol<Child, Key> =
@@ -172,7 +238,8 @@ impl<
     StopReplies,
     QueryReplies,
     CancelReplies,
-> SettleLifecycle
+    Observer,
+> SettleLifecycle<Observer>
     for DynamicSupervisorRequests<
         ProxyObservations,
         ProxyOperations,
@@ -188,6 +255,7 @@ impl<
 where
     Lifecycle: Send + 'static,
     Diagnostic: Send + 'static,
+    Observer: ObserveLifecycle<Lifecycle>,
     DynamicSupervisorRequests<
         ProxyObservations,
         ProxyOperations,
@@ -197,8 +265,8 @@ where
         StopReplies,
         QueryReplies,
         CancelReplies,
-        InterpreterRequests<LifecycleDisposal<Lifecycle>>,
-        InterpreterRequests<LifecycleDisposal<Diagnostic>>,
+        InterpreterRequests<LifecycleObservation<Lifecycle, Observer>>,
+        InterpreterRequests<LifecycleObservation<Diagnostic, Unobserved>>,
     >: SendEffects,
 {
     type Settled = DynamicSupervisorRequests<
@@ -210,22 +278,24 @@ where
         StopReplies,
         QueryReplies,
         CancelReplies,
-        InterpreterRequests<LifecycleDisposal<Lifecycle>>,
-        InterpreterRequests<LifecycleDisposal<Diagnostic>>,
+        InterpreterRequests<LifecycleObservation<Lifecycle, Observer>>,
+        InterpreterRequests<LifecycleObservation<Diagnostic, Unobserved>>,
     >;
 
-    fn settle_lifecycle(self) -> Self::Settled {
+    fn settle_lifecycle(self, observer: &mut Observer) -> Self::Settled {
         let lifecycle = self
             .lifecycle
             .into_iter()
-            .map(|delivery| LifecycleDisposal::new(delivery.message))
+            .map(|delivery| LifecycleObservation::of(delivery.message, observer))
             .collect();
         let diagnostics = self
             .diagnostics
             .into_iter()
             .map(|action| match action {
                 DiagnosticAction::Deliver { diagnostic, .. }
-                | DiagnosticAction::Terminal { diagnostic } => LifecycleDisposal::new(diagnostic),
+                | DiagnosticAction::Terminal { diagnostic } => {
+                    LifecycleObservation::of(diagnostic, &mut Unobserved)
+                }
             })
             .collect();
         DynamicSupervisorRequests {
@@ -298,15 +368,23 @@ where
                 MailAddr::APPLICATION_ROOT,
             )),
         });
+        let signs = Arc::new(DynamicVitalSigns::default());
+        let started = StartedChildren {
+            keys: BTreeSet::new(),
+            signs: Arc::clone(&signs),
+        };
         let supervisor: SettledDynamicSupervisor<Child, Key> =
-            StopOnShutdown::new(SettledSupervisor::new(inner));
+            StopOnShutdown::new(SettledSupervisor::new(inner, started));
         let root = start_root(name, supervisor, Box::new(keep_unread), custody)
             .await
             .map_err(|refusal| refusal.of(name))?;
         let directory = root.endpoint.established_recipient();
         let termination = root.endpoint.termination_observation();
         let allocations = custody.host().allocations.clone();
-        custody.track(root.running);
+        custody.track(root.running.reported_as(NodeVitalSigns::Dynamic {
+            kind: ActorNodeKind::DynamicSupervisor,
+            signs,
+        }));
         Ok(StartedDynamicSupervisor {
             directory,
             termination,

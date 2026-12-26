@@ -175,17 +175,76 @@ where
     }
 }
 
-pub(crate) async fn settle_worker_preparation<Source, Role, Worker, Plan>(
-    mut request: StartingWorkerPreparation<Source, Role, Worker, Plan>,
-) -> WorkerPreparation<Source, Role, Worker, Plan>
+/// Preparation Bombay runs for one `PrepareWorkers` request, given what the
+/// issuing actor knew when it asked.
+///
+/// Every [`WorkerPreparationSource`] prepares from the role alone. A source
+/// whose workers need the issuing actor's context implements this port
+/// instead, so the public source contract carries no context parameter.
+pub(crate) trait PrepareInContext<Role, Worker, Plan, Context>:
+    WorkerSource<Role, Worker, Plan>
 where
-    Source: WorkerPreparationSource<Role, Worker, Plan>,
-    Role: Send + Sync,
+    Role: Sync,
     Worker: Behavior + Send,
     Plan: StartupPlan,
 {
-    let (source, role) = request.source_and_role();
-    let first = source.prepare_first(role).await;
+    /// Prepare the first role or reject the entire, still-owned source.
+    fn prepare_first_in(
+        &mut self,
+        role: &Role,
+        context: &Context,
+    ) -> impl Future<
+        Output = WorkerPreparationStart<Worker, Plan, Self::WorkerRejection, Self::SourceRejection>,
+    > + Send;
+
+    /// Prepare a later role after the source has been admitted.
+    fn prepare_next_in(
+        &mut self,
+        role: &Role,
+        context: &Context,
+    ) -> impl Future<Output = Result<WorkerSubmission<Worker, Plan>, Self::WorkerRejection>> + Send;
+}
+
+impl<Source, Role, Worker, Plan, Context> PrepareInContext<Role, Worker, Plan, Context> for Source
+where
+    Source: WorkerPreparationSource<Role, Worker, Plan>,
+    Role: Sync,
+    Worker: Behavior + Send,
+    Plan: StartupPlan,
+    Context: Sync,
+{
+    fn prepare_first_in(
+        &mut self,
+        role: &Role,
+        _context: &Context,
+    ) -> impl Future<
+        Output = WorkerPreparationStart<Worker, Plan, Self::WorkerRejection, Self::SourceRejection>,
+    > + Send {
+        self.prepare_first(role)
+    }
+
+    fn prepare_next_in(
+        &mut self,
+        role: &Role,
+        _context: &Context,
+    ) -> impl Future<Output = Result<WorkerSubmission<Worker, Plan>, Self::WorkerRejection>> + Send
+    {
+        self.prepare_next(role)
+    }
+}
+
+pub(crate) async fn settle_worker_preparation<Source, Role, Worker, Plan, Context>(
+    mut request: StartingWorkerPreparation<Source, Role, Worker, Plan, Context>,
+) -> WorkerPreparation<Source, Role, Worker, Plan>
+where
+    Source: PrepareInContext<Role, Worker, Plan, Context>,
+    Role: Send + Sync,
+    Worker: Behavior + Send,
+    Plan: StartupPlan,
+    Context: Send + Sync,
+{
+    let (source, role, context) = request.source_role_and_context();
+    let first = source.prepare_first_in(role, context).await;
     let mut preparation = match first {
         WorkerPreparationStart::Submitted(submission) => request.accept(submission),
         WorkerPreparationStart::WorkerRejected(reason) => {
@@ -199,8 +258,8 @@ where
         preparation = match preparation {
             ControlFlow::Break(prepared) => return prepared,
             ControlFlow::Continue(mut pending) => {
-                let (source, role) = pending.source_and_role();
-                match source.prepare_next(role).await {
+                let (source, role, context) = pending.source_role_and_context();
+                match source.prepare_next_in(role, context).await {
                     Ok(submission) => pending.accept(submission),
                     Err(reason) => return pending.reject(reason),
                 }

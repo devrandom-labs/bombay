@@ -23,7 +23,7 @@ help: `(Slot, Older)` implements trait `bombay::application::keyed_pool::SelectK
    | |     Key: Ord + Hash + Clone + Send + Sync + 'static,
    | |     Slot: RegistrationSlot,
    | |     Older: SelectKeyedPool<Actor, Key, Index>,
-   | |______________________________________________^ `bombay::application::keyed_pool::SelectKeyedPool<Actor, Key, Inside<Index>>`
+   | |______________________________________________^ `bombay::application::keyed_pool::SelectKeyedPool<Actor, Key, bombay::behavior::Inside<Index>>`
    = note: required for `(KeyedPooled<Counter, String>, ())` to implement `HasKeyedPool<Counter, u64, _>`
 note: required by a bound in `bombay::application::keyed_pool::<impl RunningApp<Actors, Store, Identity>>::keyed_pool`
   --> src/application/keyed_pool.rs

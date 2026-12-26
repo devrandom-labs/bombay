@@ -24,6 +24,7 @@ use serde::de::DeserializeOwned;
 use super::Custody;
 use super::actor::{MethodActor, MethodCalls, ProtocolOf, RegisteredActor};
 use super::answer::{ActorAnswer, ActorContinuation, Answer, IntoMethodAnswer};
+use super::inspect::ActorNodeKind;
 use super::registration::{
     Registration, RegistrationSlot, Standalone, StartEntry, Started, StartupRefusal,
     register_behavior,
@@ -31,7 +32,8 @@ use super::registration::{
 use super::remote::{Meshed, resolve_topic_actor};
 use super::root::{InterpretedHost, LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::supervision::{
-    MemberSource, Supervised, SupervisorCommand, SupervisorOf, start_supervised,
+    MemberSource, RestartBudget, Restarts, Supervised, SupervisorCommand, SupervisorOf,
+    start_supervised,
 };
 use crate::address::MailAddr;
 use crate::capabilities::interpreters::Runtime;
@@ -188,7 +190,7 @@ pub struct TopicActor<
     OnNotice = IgnoredNotices<A, Checkpoints>,
 > {
     subscribing: Subscribing<A, Payload, OnMessage, Checkpoints, OnNotice>,
-    recovery: Option<RestartLimit>,
+    recovery: Option<RestartBudget>,
 }
 
 /// The registered state and subscription each member starts from.
@@ -253,7 +255,7 @@ impl<A, Payload, OnMessage, Checkpoints: TopicCheckpointPort>
                 healing: TopicHealingLimits::standard(),
                 payload: PhantomData,
             },
-            recovery: Some(Self::DEFAULT_RESTART_LIMIT),
+            recovery: Some(RestartBudget::DEFAULT),
         }
     }
 }
@@ -314,14 +316,14 @@ impl<A, Payload, OnMessage, Checkpoints: TopicCheckpointPort, OnNotice>
     /// [`Self::DEFAULT_RESTART_LIMIT`], the default.
     #[must_use]
     pub const fn supervise(mut self) -> Self {
-        self.recovery = Some(Self::DEFAULT_RESTART_LIMIT);
+        self.recovery = Some(RestartBudget::DEFAULT);
         self
     }
 
     /// Allow at most `maximum` restarts within any `window`.
     #[must_use]
     pub const fn restart_limit(mut self, maximum: u32, window: Duration) -> Self {
-        self.recovery = Some(RestartLimit::new(maximum, window));
+        self.recovery = Some(RestartBudget { maximum, window });
         self
     }
 
@@ -381,8 +383,9 @@ pub(crate) struct TopicMethodActor<
     on_notice: OnNotice,
     /// The subscription the stream opens while the actor initializes.
     ///
-    /// Boxed because a supervised worker travels by value through supervisor
-    /// events and proxy mailbox blocks.
+    /// Boxed: a worker travels by value through its supervisor's events and
+    /// through every slot of its proxy's mailbox blocks, and the source is
+    /// most of its size.
     opening: Option<Box<TopicPullSource<Payload, Id, Checkpoints>>>,
     checkpointing: Option<Checkpointing<Checkpoints>>,
     credit: Credit,
@@ -784,14 +787,19 @@ where
             Runtime::with_interpreter(StreamSubscription::factory()),
         ));
         match recovery {
-            Some(limit) => {
-                Box::pin(start_supervised::<A, _, _>(
-                    subscribed, limit, host, custody,
-                ))
-                .await
+            Some(budget) => {
+                let restarts = Restarts {
+                    budget,
+                    kind: ActorNodeKind::TopicSubscriber {
+                        topic: topic.to_string(),
+                        max_restarts: budget.maximum,
+                        window: budget.window,
+                    },
+                };
+                start_supervised::<A, _, _>(subscribed, restarts, host, custody).await
             }
             None => {
-                Box::pin(register_behavior::<A, _, _>(
+                register_behavior::<A, _, _>(
                     subscribed.into_member(),
                     Box::new(|unread: &mut Vec<User<MailAddr, A::Call>>| {
                         for unread in unread.iter_mut() {
@@ -800,7 +808,7 @@ where
                     }),
                     host,
                     custody,
-                ))
+                )
                 .await
             }
         }

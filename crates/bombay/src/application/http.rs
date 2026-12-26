@@ -14,7 +14,7 @@ use super::aggregate::HostedAggregate;
 use super::dynamic_supervisor::DynamicSupervisorEntry;
 use super::identity::ApplicationIdentity;
 use super::keyed_pool::KeyedPooled;
-use super::registration::{Registration, StartRegistration};
+use super::registration::StartRegistration;
 #[cfg(feature = "remote")]
 use super::remote::Meshed;
 #[cfg(feature = "remote")]
@@ -24,6 +24,7 @@ use super::remote_topic_actor::TopicActor;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use super::signal::{OsSignalError, OsSignalListener, ShutdownTrigger};
 use super::startup_context::DeferredRegistration;
+use super::supervisor_group::SupervisorGroup;
 use super::virtual_actors::VirtualActorsSpec;
 use super::{App, AppIdentity, Registrations, RunningApp, ShutdownError, StartupError};
 use crate::http::{
@@ -164,11 +165,12 @@ impl<A, Payload, OnMessage, Checkpoints: TopicCheckpointPort, OnNotice> NonExpos
     for TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
 {
 }
-impl<Build, Reg, Kind, Store, Identity> NonExposedSlot
-    for DeferredRegistration<Build, Reg, Kind, Store, Identity>
+impl<Members> NonExposedSlot for SupervisorGroup<Members> {}
+impl<Entry, EarlierEntries, Identity> NonExposedSlot
+    for DeferredRegistration<Entry, EarlierEntries, Identity>
 where
-    Reg: Registration<Store, Identity, Kind>,
-    Reg::Entry: NonExposedSlot,
+    Entry: NonExposedSlot,
+    EarlierEntries: Registrations<Identity>,
     Identity: ApplicationIdentity,
 {
 }
@@ -549,5 +551,38 @@ mod tests {
         assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert!(shutdown.is_ok(), "{shutdown:?}");
+    }
+
+    #[derive(Clone, Default)]
+    struct LocalFirst;
+
+    #[crate::actor]
+    impl LocalFirst {
+        const fn ping(&self) -> u64 {
+            1
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LocalSecond;
+
+    #[crate::actor]
+    impl LocalSecond {
+        const fn ping(&self) -> u64 {
+            2
+        }
+    }
+
+    fn assert_no_exposed<Actors: NoExposedActors, Store, Identity>(
+        _app: &App<Actors, Store, Identity>,
+    ) {
+    }
+
+    #[test]
+    fn a_supervisor_group_direct_or_deferred_satisfies_no_exposed_actors() {
+        let app = App::new()
+            .supervisor(SupervisorGroup::one_for_one().actor(LocalFirst))
+            .actor_with(|_ctx| SupervisorGroup::rest_for_one().actor(LocalSecond));
+        assert_no_exposed(&app);
     }
 }

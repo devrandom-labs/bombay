@@ -1,7 +1,7 @@
 //! Layer 4 live mTLS `App::remote_fan_out` and `RemoteRef` query DX tests (`QUERY-01..06`).
 //!
 //! Mounted from `remote_app.rs` so `bombay-remote-debug`, `bombay-remote-release`, and
-//! `bombay-minimum-remote` (MSRV 1.96) execute these scenarios automatically.
+//! `bombay-minimum-remote` (MSRV 1.99) execute these scenarios automatically.
 
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;

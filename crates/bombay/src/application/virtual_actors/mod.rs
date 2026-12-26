@@ -15,7 +15,6 @@ use core::future::Future;
 use core::hash::Hash;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
-use core::pin::Pin;
 use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -33,11 +32,13 @@ use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, LocalTrySendError, MessageOf, ProtocolOf,
     RegisteredActor,
 };
+use super::custody::FamilyNode;
 use super::identity::ApplicationIdentity;
-use super::keyed_pool::KeyedSubmit;
+use super::inspect::EntityFamilyKind;
 use super::registration::{
     Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
+use super::routed::{RoutedSubmission, RoutedTarget};
 use super::{App, AppIdentity, Custody, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::{
@@ -494,14 +495,22 @@ where
         let entities = installed.entities();
         let allocations = custody.host().allocations.clone();
         let family_name = type_name::<<Self as RegistrationSlot>::Key>();
-        custody.retire_family(Box::new(move || {
-            Box::pin(async move {
-                RetiredFamily::new::<VirtualActorsKey<Actor, Key>, Key>(
-                    family_name,
-                    installed.retire().await,
-                )
-            })
-        }));
+        let family = FamilyNode {
+            name: type_name::<Actor>(),
+            kind: EntityFamilyKind::VirtualActors,
+            metrics: entities.metric_state(),
+        };
+        custody.retire_family(
+            family,
+            Box::new(move || {
+                Box::pin(async move {
+                    RetiredFamily::new::<VirtualActorsKey<Actor, Key>, Key>(
+                        family_name,
+                        installed.retire().await,
+                    )
+                })
+            }),
+        );
         core::future::ready(Ok(StartedVirtualActors {
             entities,
             allocations,
@@ -575,7 +584,7 @@ where
     key: Key,
 }
 
-impl<Actor, Key> KeyedSubmit<MessageOf<Actor>> for VirtualKeyBinding<Actor, Key>
+impl<Actor, Key> RoutedTarget<MessageOf<Actor>> for VirtualKeyBinding<Actor, Key>
 where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
@@ -587,7 +596,7 @@ where
         origin: MailAddr,
         call: MessageOf<Actor>,
         refusal: Reply<LocalCallError>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), LocalCallError>> + Send + '_>> {
+    ) -> RoutedSubmission<'_> {
         Box::pin(async move {
             let entity = self.entities.entity(self.key.clone());
             match entity.admit_from(origin, call).await {
@@ -671,7 +680,7 @@ where
             entities: self.entities.clone(),
             key: key.to_owned(),
         };
-        let client = LocalClient::<Actor>::keyed(binding, self.allocations.clone());
+        let client = LocalClient::<Actor>::routed(binding, self.allocations.clone());
         ActorRef::new(client.into())
     }
 

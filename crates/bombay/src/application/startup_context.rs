@@ -1,5 +1,6 @@
 //! Startup wiring context (`App::actor_with` & `StartupContext`, Gap B1).
 
+use core::any::TypeId;
 use core::fmt;
 #[cfg(feature = "remote")]
 use core::future::Future;
@@ -27,8 +28,8 @@ use super::endpoint::EndpointRef;
 use super::identity::{AppIdentity, ApplicationIdentity};
 use super::keyed_pool::{HasKeyedPool, KeyedPoolRef, SelectKeyedPool};
 use super::registration::{
-    AfterEarlier, HasActor, Registration, RegistrationSlot, SelectActor, StartEntry, StartFor,
-    StartRegistrations, StartupRefusal,
+    AfterEarlier, HasActor, Registration, RegistrationSlot, SelectActor, Standalone, StartEntry,
+    StartFor, StartRegistrations, StartupRefusal,
 };
 #[cfg(feature = "remote")]
 use super::remote::Meshed;
@@ -404,45 +405,72 @@ where
     }
 }
 
-/// Deferred registration entry built via [`App::actor_with`].
-pub struct DeferredRegistration<Build, Reg, Kind, Store, Identity> {
-    build: Build,
-    store: Store,
-    marker: PhantomData<fn(Identity, Kind) -> Reg>,
+type DeferredBuild<Entry, Actors, Mesh> = Box<dyn FnOnce(&Actors, &Custody, &Mesh) -> Entry + Send>;
+
+/// Deferred registration entry built via [`App::actor_with`] or
+/// [`App::actor_built`].
+///
+/// Erasing the one-shot startup build closure keeps `App<Actors, ..>` free of
+/// nested closure types so chaining arbitrary numbers of `.actor_with` stages
+/// compiles cleanly instead of growing exponentially (`O(2^N)`).
+pub struct DeferredRegistration<Entry, EarlierEntries, Identity>
+where
+    EarlierEntries: Registrations<Identity>,
+    Identity: ApplicationIdentity,
+{
+    build: DeferredBuild<
+        Entry,
+        <EarlierEntries as StartRegistrations>::Running,
+        <Identity as AppIdentity>::Running,
+    >,
 }
 
-impl<Build, Reg, Kind, Store, Identity> fmt::Debug
-    for DeferredRegistration<Build, Reg, Kind, Store, Identity>
+impl<Entry, EarlierEntries, Identity> fmt::Debug
+    for DeferredRegistration<Entry, EarlierEntries, Identity>
+where
+    EarlierEntries: Registrations<Identity>,
+    Identity: ApplicationIdentity,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("DeferredRegistration")
-            .field("registration", &core::any::type_name::<Reg>())
+            .field("entry", &core::any::type_name::<Entry>())
             .finish_non_exhaustive()
     }
 }
 
-impl<Build, Reg, Kind, Store, Identity> RegistrationSlot
-    for DeferredRegistration<Build, Reg, Kind, Store, Identity>
+impl<Entry, EarlierEntries, Identity> RegistrationSlot
+    for DeferredRegistration<Entry, EarlierEntries, Identity>
 where
-    Build: Send + 'static,
-    Reg: Registration<Store, Identity, Kind> + 'static,
-    Kind: 'static,
-    Store: Send + 'static,
+    Entry: RegistrationSlot,
+    EarlierEntries: Registrations<Identity>,
     Identity: ApplicationIdentity,
 {
-    type Key = <Reg::Entry as RegistrationSlot>::Key;
-    type Started = <Reg::Entry as RegistrationSlot>::Started;
+    type Key = Entry::Key;
+    type Started = Entry::Started;
     type Start = AfterEarlier;
+
+    fn holds(actor: TypeId) -> bool {
+        Entry::holds(actor)
+    }
+
+    fn repeated(earlier: fn(TypeId) -> bool) -> Option<&'static str> {
+        Entry::repeated(earlier)
+    }
 
     #[cfg(feature = "remote")]
     fn exposed_protocol() -> Option<&'static str> {
-        <Reg::Entry as RegistrationSlot>::exposed_protocol()
+        Entry::exposed_protocol()
     }
 
     #[cfg(feature = "remote")]
     fn exposed_schema_version() -> NonZeroU64 {
-        <Reg::Entry as RegistrationSlot>::exposed_schema_version()
+        Entry::exposed_schema_version()
+    }
+
+    #[cfg(feature = "remote")]
+    fn has_deferred_topic_gate(started: &Self::Started) -> bool {
+        Entry::has_deferred_topic_gate(started)
     }
 
     #[cfg(feature = "remote")]
@@ -450,49 +478,36 @@ where
         started: &Self::Started,
         mesh: &Arc<Mesh<Id>>,
     ) -> impl Future<Output = Result<Option<Exposure>, MeshStartupError>> + Send {
-        <Reg::Entry as RegistrationSlot>::expose(started, mesh)
+        Entry::expose(started, mesh)
     }
 }
 
-/// What a [`DeferredRegistration`] runs once every earlier registration
-/// started: a closure given to [`App::actor_with`], or a named
-/// [`StartupBuilder`](super::StartupBuilder) given to
-/// [`App::actor_built`](super::App::actor_built).
-pub(crate) trait BuildRegistration<Older, Store, Identity>: Send + 'static
-where
-    Older: Registrations<Identity>,
-    Identity: ApplicationIdentity,
-{
-    type Built;
-
-    fn build(self, context: &StartupContext<'_, Older, Store, Identity>) -> Self::Built;
-}
-
-impl<Build, Reg, Older, Store, Identity> BuildRegistration<Older, Store, Identity> for Build
-where
-    Older: Registrations<Identity>,
-    Identity: ApplicationIdentity,
-    Build: FnOnce(&StartupContext<'_, Older, Store, Identity>) -> Reg + Send + 'static,
-{
-    type Built = Reg;
-
-    fn build(self, context: &StartupContext<'_, Older, Store, Identity>) -> Reg {
-        self(context)
-    }
-}
-
-impl<Build, Reg, Kind, Older, Store, Identity> StartFor<Identity>
+#[allow(
+    private_bounds,
+    reason = "only the runtime starts registrations; applications build the list through `App::actor_with`"
+)]
+impl<Entry, Older, Identity> Registrations<Identity>
     for (
-        DeferredRegistration<Build, Reg, Kind, Store, Identity>,
+        DeferredRegistration<Entry, <Older as Registrations<Identity>>::Entries, Identity>,
         Older,
     )
 where
+    Entry: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
+    Older: Registrations<Identity>,
+    Identity: ApplicationIdentity,
+{
+    type Entries = (Entry, <Older as Registrations<Identity>>::Entries);
+}
+
+impl<Entry, Older, Identity> StartFor<Identity>
+    for (
+        DeferredRegistration<Entry, <Older as Registrations<Identity>>::Entries, Identity>,
+        Older,
+    )
+where
+    Entry: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
     Older: Registrations<Identity>,
     Identity: AppIdentity,
-    Store: Send + 'static,
-    Kind: 'static,
-    Reg: Registration<Store, Identity, Kind> + 'static,
-    Build: BuildRegistration<Older, Store, Identity, Built = Reg>,
 {
     fn check_entries(&self) -> Result<(), StartupRefusal> {
         let (_newest, older) = self;
@@ -519,13 +534,7 @@ where
     ) -> Result<Self::Running, StartupRefusal> {
         let (newest, older) = self;
         let older_running = Box::pin(older.start_with_identity(custody, mesh)).await?;
-        let context = StartupContext {
-            actors: &older_running,
-            custody: &*custody,
-            mesh,
-            store: PhantomData,
-        };
-        let entry = newest.build.build(&context).entry(&newest.store);
+        let entry = (newest.build)(&older_running, &*custody, mesh);
         entry.check()?;
         #[cfg(feature = "durable")]
         if entry.needs_fault_withdrawal() && custody.mesh_withdraw_tx.is_none() {
@@ -540,15 +549,19 @@ where
     }
 }
 
-/// Application builder extended with one deferred [`App::actor_with`] registration.
-pub type DeferredApp<Build, Reg, Kind, Actors, Store, Identity> = App<
+pub(crate) type DeferredEntryApp<Entry, Actors, Store, Identity> = App<
     (
-        DeferredRegistration<Build, Reg, Kind, Store, Identity>,
+        DeferredRegistration<Entry, <Actors as Registrations<Identity>>::Entries, Identity>,
         Actors,
     ),
     Store,
     Identity,
 >;
+
+/// Application builder extended with one deferred [`App::actor_with`] or
+/// [`App::actor_built`] registration.
+pub type DeferredApp<Reg, Kind, Actors, Store, Identity> =
+    DeferredEntryApp<<Reg as Registration<Store, Identity, Kind>>::Entry, Actors, Store, Identity>;
 
 impl<Actors, Store, Identity> App<Actors, Store, Identity>
 where
@@ -567,30 +580,46 @@ where
     pub fn actor_with<Build, Reg, Kind>(
         self,
         build: Build,
-    ) -> DeferredApp<Build, Reg, Kind, Actors, Store, Identity>
+    ) -> DeferredApp<Reg, Kind, Actors, Store, Identity>
     where
-        Build: FnOnce(&StartupContext<'_, Actors, Store, Identity>) -> Reg + Send + 'static,
+        Build: FnOnce(
+                &StartupContext<'_, <Actors as Registrations<Identity>>::Entries, Store, Identity>,
+            ) -> Reg
+            + Send
+            + 'static,
         Reg: Registration<Store, Identity, Kind> + 'static,
         Kind: 'static,
     {
-        self.deferred(build)
+        let store_copy = self.store.clone();
+        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
+            let context: StartupContext<
+                '_,
+                <Actors as Registrations<Identity>>::Entries,
+                Store,
+                Identity,
+            > = StartupContext {
+                actors: older_running,
+                custody,
+                mesh,
+                store: PhantomData,
+            };
+            build(&context).entry(&store_copy)
+        }))
     }
 
-    /// Add one registration built once every earlier registration started.
-    pub(crate) fn deferred<Build, Reg, Kind>(
+    pub(crate) fn deferred_entry<Entry>(
         self,
-        build: Build,
-    ) -> DeferredApp<Build, Reg, Kind, Actors, Store, Identity> {
-        let store_copy = self.store.clone();
+        build: DeferredBuild<
+            Entry,
+            <<Actors as Registrations<Identity>>::Entries as StartRegistrations>::Running,
+            <Identity as AppIdentity>::Running,
+        >,
+    ) -> DeferredEntryApp<Entry, Actors, Store, Identity>
+    where
+        Entry: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
+    {
         App {
-            actors: (
-                DeferredRegistration {
-                    build,
-                    store: store_copy,
-                    marker: PhantomData,
-                },
-                self.actors,
-            ),
+            actors: (DeferredRegistration { build }, self.actors),
             store: self.store,
             identity: self.identity,
             allocations: self.allocations,

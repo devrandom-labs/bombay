@@ -1,13 +1,12 @@
 //! Named startup builders and reusable groups of registrations
 //! ([`App::actor_built`] and [`App::install`]).
 
-use core::fmt;
 use core::marker::PhantomData;
 
 use super::App;
 use super::identity::ApplicationIdentity;
 use super::registration::{Registration, Registrations};
-use super::startup_context::{BuildRegistration, DeferredApp, StartupContext};
+use super::startup_context::{DeferredApp, StartupContext};
 
 /// A named type that builds one registration from every earlier registration.
 ///
@@ -91,39 +90,8 @@ where
     fn build(self, context: &StartupContext<'_, Actors, Store, Identity>) -> Self::Registration;
 }
 
-/// A [`StartupBuilder`] registered with [`App::actor_built`].
-pub struct Built<Builder, Indices> {
-    builder: Builder,
-    indices: PhantomData<fn() -> Indices>,
-}
-
-impl<Builder, Indices> fmt::Debug for Built<Builder, Indices> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Built")
-            .field("builder", &core::any::type_name::<Builder>())
-            .finish_non_exhaustive()
-    }
-}
-
-impl<Builder, Indices, Older, Store, Identity> BuildRegistration<Older, Store, Identity>
-    for Built<Builder, Indices>
-where
-    Older: Registrations<Identity>,
-    Identity: ApplicationIdentity,
-    Builder: StartupBuilder<Older, Store, Identity, Indices>,
-    Indices: 'static,
-{
-    type Built = Builder::Registration;
-
-    fn build(self, context: &StartupContext<'_, Older, Store, Identity>) -> Self::Built {
-        self.builder.build(context)
-    }
-}
-
 /// The application [`App::actor_built`] returns for `Builder`.
 pub type BuiltApp<Builder, Indices, Kind, Actors, Store, Identity> = DeferredApp<
-    Built<Builder, Indices>,
     <Builder as StartupBuilder<Actors, Store, Identity, Indices>>::Registration,
     Kind,
     Actors,
@@ -216,10 +184,16 @@ where
         Indices: 'static,
         Kind: 'static,
     {
-        self.deferred(Built {
-            builder,
-            indices: PhantomData,
-        })
+        let store_copy = self.store.clone();
+        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
+            let context: StartupContext<'_, Actors, Store, Identity> = StartupContext {
+                actors: older_running,
+                custody,
+                mesh,
+                store: PhantomData,
+            };
+            builder.build(&context).entry(&store_copy)
+        }))
     }
 }
 

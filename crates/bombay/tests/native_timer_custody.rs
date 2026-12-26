@@ -14,7 +14,7 @@ use bombay::{ActorFailureAssessment, App, MailAddr, RetirementAssessment};
 use core::time::Duration;
 use std::time::Instant;
 
-#[derive(behavior_macros::SendProduct)]
+#[derive(behavior_macros::Sends)]
 struct ReminderSends<Absolute, Relative> {
     absolute: Absolute,
     relative: Relative,
