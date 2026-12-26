@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.8.1...bombay-macros-v0.9.0) - 2026-12-26
+
+### Added
+
+- *(application,macros)* [**breaking**] host applications without a tokio dependency ([#1057](https://github.com/devrandom-labs/bombay/pull/1057))
+
 ## [0.8.1](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.8.0...bombay-macros-v0.8.1) - 2026-12-26
 
 ### Added

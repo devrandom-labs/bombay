@@ -1,7 +1,7 @@
 [package]
 name = "bombay-macros"
 description = "The #[bombay::actor], #[bombay::main], and #[bombay::test] attribute macros for Bombay."
-version = "0.8.1"
+version = "0.9.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.24.1...bombay-rs-v0.25.0) - 2026-12-26
+
+### Added
+
+- *(application,macros)* [**breaking**] host applications without a tokio dependency ([#1057](https://github.com/devrandom-labs/bombay/pull/1057))
+
+### Other
+
+- *(remote)* judge live durable evidence from the stored artifact (#486 Step 3g) ([#1055](https://github.com/devrandom-labs/bombay/pull/1055))
+
 ## [0.24.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.24.0...bombay-rs-v0.24.1) - 2026-12-26
 
 ### Added
