@@ -1,7 +1,7 @@
 //! C-05 over separate OS binaries: the caller crashes between its durable commit on `FjallStore`
 //! and the relay of the outbox intent, and a later caller generation relays it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::super::durable_evidence::{Credit, DrainedOutbox, DurableEvidence, RelayBacklog};
 use super::super::fault::{Fault, FaultPlan, Peer, for_live};
@@ -37,8 +37,6 @@ struct OpenCall {
 struct LedgerRun {
     cluster: LiveCluster,
     open: BTreeMap<CallId, OpenCall>,
-    /// Committed calls of every caller generation whose acknowledgement has not crossed back.
-    unacknowledged: BTreeSet<CallId>,
     drains: Vec<DrainedOutbox>,
     now_ms: u64,
 }
@@ -81,7 +79,6 @@ impl LedgerRun {
                 progress: CallProgress::AwaitingRelay,
             },
         );
-        self.unacknowledged.insert(call);
         let line = self.caller_line(&LiveCallerCommand::CommitDurable(Credit { call, by }));
         assert_eq!(
             line,
@@ -91,8 +88,8 @@ impl LedgerRun {
         call
     }
 
-    /// One relay cycle, every apply that the host reports, every acknowledgement that settled a
-    /// row, then one read per confirmed call.
+    /// One relay cycle, every apply that the host reports, every acknowledgement that crossed
+    /// back, then one read per confirmed call.
     fn relay_and_read(&mut self, budget: CallBudget) {
         self.now_ms = self
             .now_ms
@@ -106,17 +103,17 @@ impl LedgerRun {
         };
         self.drains.push(drain.drained);
         for (call, open) in &mut self.open {
-            if open.progress == CallProgress::AwaitingRelay && !drain.pending.contains(call) {
+            if drain.published.contains(call) {
                 open.progress = CallProgress::AwaitingRead;
             }
         }
         self.cluster.sync_host();
-        let settled = self
-            .unacknowledged
-            .extract_if(.., |call| !drain.pending.contains(call));
-        self.cluster
-            .schedule
-            .extend(settled.map(LiveStep::DurableAcknowledged));
+        self.cluster.schedule.extend(
+            drain
+                .published
+                .into_iter()
+                .map(LiveStep::DurableAcknowledged),
+        );
         let awaiting: Vec<CallId> = self
             .open
             .iter()
@@ -187,7 +184,6 @@ pub(super) fn run_c05(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscrip
     let mut run = LedgerRun {
         cluster: LiveCluster::boot(seed, apps),
         open: BTreeMap::new(),
-        unacknowledged: BTreeSet::new(),
         drains: Vec::new(),
         now_ms: 0,
     };

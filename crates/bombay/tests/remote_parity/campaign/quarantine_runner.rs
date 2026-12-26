@@ -585,6 +585,57 @@ mod tests {
         }
     }
 
+    /// One edit to healthy C-06 evidence and a part of the detail that must reject it.
+    struct RefusalEdit {
+        edit: fn(&mut C06Report),
+        detail: &'static str,
+    }
+
+    /// The remaining refusals still satisfy every other check, so only the comparison with the
+    /// transcript, the sent calls and the denials can see each edit.
+    #[test]
+    fn sim_c06_rejects_refusal_evidence_that_omits_or_misplaces_a_call() {
+        let edits = [
+            RefusalEdit {
+                edit: |report| {
+                    let _omitted = report.evidence.refused.pop();
+                },
+                detail: "but the evidence names",
+            },
+            RefusalEdit {
+                edit: |report| {
+                    let first = &mut report.evidence.refused[0];
+                    first.subject = WakeSubject::FutureSchemaQuarantined;
+                    first.cause = QuarantineCause::FutureSchema;
+                    let mut early = report.evidence.refused[0];
+                    early.subject = WakeSubject::CorruptRecovered;
+                    early.cause = QuarantineCause::Decode;
+                    report.evidence.refused.insert(0, early);
+                },
+                detail: "was not sent to",
+            },
+            RefusalEdit {
+                edit: |report| {
+                    let omitted = report.evidence.refused.pop().expect("a refused call");
+                    report
+                        .transcript
+                        .refusals
+                        .retain(|refusal| refusal.call != omitted.call);
+                },
+                detail: "that no ledger recorded",
+            },
+        ];
+        for RefusalEdit { edit, detail } in edits {
+            let mut report = healthy_report(seed(0x0486_0006));
+            edit(&mut report);
+            let violation = report
+                .verify()
+                .expect_err("incomplete refusal evidence must be rejected");
+            assert_eq!(violation.law, CampaignLaw::CaseRefusalsTyped);
+            assert!(violation.detail.contains(detail), "{violation}");
+        }
+    }
+
     #[test]
     fn sim_c06_reminder_checks_reject_each_changed_cycle() {
         let seed = seed(0x0486_0006);

@@ -2873,7 +2873,7 @@ pub(super) fn judge(
         }
     }
     if let Substrate::SeparateOsBinaries(iso) = &transcript.substrate {
-        check_live_durable_evidence(transcript, iso.durable.as_deref())?;
+        check_live_durable_evidence(transcript, iso)?;
     }
     Ok(())
 }
@@ -4803,6 +4803,12 @@ mod tests {
                 inject: |tx| relay_backlog_mut(tx).open_after_heal.push(CallId(5)),
                 law: CampaignLaw::RecoversAfterHeal,
                 detail: "C-05 calls [CallId(5)] did not settle after the heal",
+            },
+            // Call 1 stays uncertain, so no confirmation needs its acknowledgement.
+            InjectedDefect {
+                inject: |tx| remove_step(tx, LiveStep::DurableAcknowledged(CallId(1))),
+                law: CampaignLaw::FaultsExercised,
+                detail: "C-05 left no backlog, but the schedule records no DurableAcknowledged(CallId(1))",
             },
             // The caller never learned the fate of call 1, so no other law misses its commit.
             InjectedDefect {

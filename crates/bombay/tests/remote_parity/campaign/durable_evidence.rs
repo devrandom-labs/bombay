@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::CampaignCase;
 use super::law::{
-    Barrier, CallId, CallerOutcome, CampaignLaw, CampaignTranscript, LawViolation, TimelineEvent,
-    TimelineEventKind, WakeSubject, violate,
+    Barrier, CallId, CallerOutcome, CampaignLaw, CampaignTranscript, HostRefusal, LawViolation,
+    TimelineEvent, TimelineEventKind, WakeSubject, violate,
 };
+use super::{CampaignCase, LiveStep, OsIsolation};
 
 /// The evidence of the one durable case that a live run executed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -25,11 +25,13 @@ pub(super) enum DurableEvidence {
 /// other case carries any.
 pub(super) fn check_live_durable_evidence(
     transcript: &CampaignTranscript,
-    evidence: Option<&DurableEvidence>,
+    iso: &OsIsolation,
 ) -> Result<(), LawViolation> {
+    let evidence = iso.durable.as_deref();
     match (transcript.seed.case, evidence) {
         (CampaignCase::CrashBetweenCommitAndRelay, Some(DurableEvidence::Relay(backlog))) => {
-            backlog.verify(transcript)
+            backlog.verify(transcript)?;
+            check_commits_acknowledged(transcript, iso)
         }
         (
             CampaignCase::IncompatiblePersistedStateAndMissedWake,
@@ -47,6 +49,29 @@ pub(super) fn check_live_durable_evidence(
         )),
         (_, None) => Ok(()),
     }
+}
+
+/// An empty backlog means that an acknowledgement settled every committed row, also a row that a
+/// crashed caller generation left behind.
+fn check_commits_acknowledged(
+    transcript: &CampaignTranscript,
+    iso: &OsIsolation,
+) -> Result<(), LawViolation> {
+    let unacknowledged = transcript
+        .attempts
+        .iter()
+        .chain([&transcript.recovery_probe])
+        .map(|attempt| attempt.call)
+        .find(|call| !iso.schedule.contains(&LiveStep::DurableAcknowledged(*call)));
+    unacknowledged.map_or(Ok(()), |call| {
+        Err(violate(
+            transcript.seed,
+            CampaignLaw::FaultsExercised,
+            format!(
+                "C-05 left no backlog, but the schedule records no DurableAcknowledged({call:?})"
+            ),
+        ))
+    })
 }
 
 /// One credit; its JSON form is the outbox payload.
@@ -293,6 +318,7 @@ impl QuarantineCheck<'_> {
             ));
         };
         self.verify_refusals(corrected_at)?;
+        self.verify_refusals_complete()?;
         self.verify_reminder_cycles(corrected_at)
     }
 
@@ -390,6 +416,51 @@ impl QuarantineCheck<'_> {
             return Err(self.violated(
                 law,
                 "C-06 caller saw no refusal of the future schema after the recovery".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The refusal evidence omits nothing: it names each call that the host refused as quarantined and
+    /// each denial that the caller read, with the ledger that the call was sent to.
+    fn verify_refusals_complete(&self) -> Result<(), LawViolation> {
+        let law = CampaignLaw::CaseRefusalsTyped;
+        let evidence = self.evidence;
+        let recorded: BTreeSet<CallId> = self
+            .transcript
+            .refusals
+            .iter()
+            .filter(|refusal| refusal.kind == HostRefusal::Quarantined)
+            .map(|refusal| refusal.call)
+            .collect();
+        let refused: BTreeMap<CallId, &RefusedCredit> = evidence
+            .refused
+            .iter()
+            .map(|refused| (refused.call, refused))
+            .collect();
+        if !recorded.iter().eq(refused.keys()) {
+            return Err(self.violated(
+                law,
+                format!("C-06 host refused {recorded:?}, but the evidence names {refused:?}"),
+            ));
+        }
+        if let Some(refused) = refused
+            .values()
+            .find(|refused| evidence.sent.get(&refused.call) != Some(&refused.subject))
+        {
+            return Err(self.violated(
+                law,
+                format!("C-06 refusal names a ledger that its call was not sent to: {refused:?}"),
+            ));
+        }
+        if let Some(denial) = evidence
+            .denials
+            .iter()
+            .find(|(call, cause)| refused.get(call).map(|refused| refused.cause) != Some(**cause))
+        {
+            return Err(self.violated(
+                law,
+                format!("C-06 caller read a refusal that no ledger recorded: {denial:?}"),
             ));
         }
         Ok(())

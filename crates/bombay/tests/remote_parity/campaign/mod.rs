@@ -178,7 +178,8 @@ enum LiveStep {
     SchemaProbe(SchemaProbe),
     /// C-05: the host applied this outbox call, which an earlier `Call` committed.
     DurableApplied(CallId),
-    /// C-05: the outbox acknowledgement of this applied call crossed back to a caller generation.
+    /// C-05: the outbox acknowledgement of this applied call crossed back to a caller generation,
+    /// which stored its row as published.
     DurableAcknowledged(CallId),
     /// C-05: the caller read the settled value of this applied outbox call back.
     DurableConfirmed(CallId),

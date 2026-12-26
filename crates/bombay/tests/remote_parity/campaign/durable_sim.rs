@@ -31,10 +31,10 @@ use crate::ports::identity::{
     TenantId,
 };
 use crate::ports::outbox::{
-    CommandId, HostingEpoch, OutboxDispatch, OutboxDraft, OutboxPort, OutboxRelay,
-    OutboxRelayConfig, OutboxRetryPolicy, OutboxTime, OutboxTransportPort, OwnedOutboxRoute,
-    OwnedOutboxStamp, OwnedStreamScope, PublicationAck, PublicationConfirmation,
-    PublicationOutcome, TerminalPoisonDisposition,
+    ActionableOutbox, CommandId, HostingEpoch, OutboxDispatch, OutboxDraft, OutboxPort,
+    OutboxProgress, OutboxRelay, OutboxRelayConfig, OutboxRetryPolicy, OutboxTime,
+    OutboxTransportPort, OwnedOutboxRoute, OwnedOutboxStamp, OwnedStreamScope, PublicationAck,
+    PublicationConfirmation, PublicationOutcome, TerminalPoisonDisposition,
 };
 use crate::ports::reminder::PersistentTimestamp;
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
@@ -286,7 +286,8 @@ pub(super) async fn commit_credit<Backend: PolicyInbox + 'static>(
     );
 }
 
-/// One relay cycle at `now`, and the calls whose rows it left unsettled.
+/// One relay cycle at `now`, and the calls whose rows it published. A row also leaves the backlog
+/// when it is quarantined or dead-lettered, so the store names the end of each one.
 pub(super) async fn drain_cycle<Backend, Transport>(
     relay: &OutboxRelay<MnesisOutbox<Backend>, Transport>,
     outbox: &MnesisOutbox<Backend>,
@@ -298,10 +299,40 @@ where
     Backend: PolicyInbox + Send + Sync + 'static,
     Transport: OutboxTransportPort,
 {
+    let before = load_backlog(outbox, origin).await;
     let report = relay
         .drain_origin(origin, epoch, now)
         .await
         .expect("the store loads the backlog");
+    let mut published = Vec::new();
+    for record in before.records() {
+        let ended = outbox
+            .load_record(record.intent().token())
+            .await
+            .expect("the store loads a row");
+        let progress = ended.record().map(|row| row.head().progress());
+        if matches!(progress, Some(OutboxProgress::Published(_))) {
+            let credit = serde_json::from_slice::<Credit>(record.intent().payload())
+                .expect("the origin encoded this credit");
+            published.push(credit.call);
+        }
+    }
+    LedgerDrain {
+        drained: DrainedOutbox {
+            remaining: load_backlog(outbox, origin).await.records().len(),
+            quarantined: report.quarantined,
+            dead_lettered: report.dead_lettered,
+            fenced: report.fenced,
+        },
+        published,
+    }
+}
+
+/// Every row that no relay cycle has ended yet, whatever its retry time.
+async fn load_backlog<Backend: PolicyInbox + Send + Sync + 'static>(
+    outbox: &MnesisOutbox<Backend>,
+    origin: &OwnedStreamScope,
+) -> ActionableOutbox {
     let backlog = outbox
         .load_actionable(origin, BACKLOG_HORIZON, None, PACKET_LIMIT)
         .await
@@ -310,31 +341,14 @@ where
         backlog.next_cursor().is_none(),
         "the campaign backlog fits one page"
     );
-    let pending = backlog
-        .records()
-        .iter()
-        .map(|record| {
-            serde_json::from_slice::<Credit>(record.intent().payload())
-                .expect("the origin encoded this credit")
-                .call
-        })
-        .collect::<Vec<_>>();
-    LedgerDrain {
-        drained: DrainedOutbox {
-            remaining: pending.len(),
-            quarantined: report.quarantined,
-            dead_lettered: report.dead_lettered,
-            fenced: report.fenced,
-        },
-        pending,
-    }
+    backlog
 }
 
-/// What one relay cycle left behind, with the calls of its unsettled rows.
+/// What one relay cycle left behind, with the calls whose acknowledgement it received.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct LedgerDrain {
     pub(super) drained: DrainedOutbox,
-    pub(super) pending: Vec<CallId>,
+    pub(super) published: Vec<CallId>,
 }
 
 /// The identity, session and clock of one booted host.
