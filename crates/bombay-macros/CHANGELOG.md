@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.8.0...bombay-macros-v0.8.1) - 2026-12-26
+
+### Added
+
+- feat!(application,macros): generic and async method actors, RemoteProtocol, PeriodicActor, and supervised-by-default pools ([#1052](https://github.com/devrandom-labs/bombay/pull/1052))
+
 ## [0.8.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.7.0...bombay-macros-v0.8.0) - 2026-12-24
 
 ### Added
