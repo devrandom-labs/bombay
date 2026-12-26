@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.9.0...bombay-macros-v0.10.0) - 2026-12-26
+
+### Added
+
+- *(application,remote,macros)* [**breaking**] actor answers, overload shedding, supervised topic actors and installable subsystems ([#1058](https://github.com/devrandom-labs/bombay/pull/1058))
+
 ## [0.9.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.8.1...bombay-macros-v0.9.0) - 2026-12-26
 
 ### Added

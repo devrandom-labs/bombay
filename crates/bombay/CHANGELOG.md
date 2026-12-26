@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.25.0...bombay-rs-v0.26.0) - 2026-12-26
+
+### Added
+
+- *(application,local)* [**breaking**] supervisor groups, supervision-tree snapshots and linear actor_with ([#1059](https://github.com/devrandom-labs/bombay/pull/1059))
+- *(application,remote,macros)* [**breaking**] actor answers, overload shedding, supervised topic actors and installable subsystems ([#1058](https://github.com/devrandom-labs/bombay/pull/1058))
+
 ## [0.25.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.24.1...bombay-rs-v0.25.0) - 2026-12-26
 
 ### Added
