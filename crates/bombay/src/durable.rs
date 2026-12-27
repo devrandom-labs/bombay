@@ -15,6 +15,7 @@ use mnesis_store::{Decode, Encode};
 
 use command::DecidedEvents;
 use family_port::ErasedCommand;
+use saga::reaction::ReactionOrigin;
 
 pub use crate::application::{
     AggregateHosting, ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver,
@@ -57,6 +58,10 @@ pub use reminder::{
     MnesisReminders, MnesisRemindersError, ReminderMetadataError, ReminderStreamAddressing,
 };
 pub use replay::{BackendSnapshots, CustomSnapshots, IncompatibleEvent, NoSnapshots, Quarantine};
+pub use saga::{
+    DurableStoreBackend, FamilySagaRouter, IdentityCorrelator, SagaCorrelator, SagaCursorStatus,
+    SagaCursorView, SagaHosting, SagaReactionArm, SagaRef, SagaRefusalSummary, SagaRouter,
+};
 pub use stream_source::MnesisStreamSource;
 
 mod aggregate;
@@ -76,6 +81,7 @@ pub(crate) mod outbox;
 pub(crate) mod projection;
 pub(crate) mod reminder;
 pub(crate) mod replay;
+pub(crate) mod saga;
 mod stream_source;
 
 pub mod placement;
@@ -199,7 +205,31 @@ pub(crate) trait Decide<A: Aggregate>: Send {
     fn decide(
         self: Box<Self>,
         state: &A::State,
-    ) -> Result<Option<DecidedEvents<EventOf<A>>>, A::Error>;
+    ) -> Result<Option<DecidedTurn<EventOf<A>>>, DecideError<A::Error>>;
+}
+
+/// What one decided command commits: its events and the outbox intents derived from them.
+pub(crate) struct DecidedTurn<Event> {
+    pub(crate) events: DecidedEvents<Event>,
+    pub(crate) derived_outbox: Vec<OutboxDraft>,
+}
+
+impl<Event> DecidedTurn<Event> {
+    /// Events that derive no outbox intent.
+    pub(crate) const fn without_outbox(events: DecidedEvents<Event>) -> Self {
+        Self {
+            events,
+            derived_outbox: Vec::new(),
+        }
+    }
+}
+
+/// Why a command decided nothing.
+pub(crate) enum DecideError<Rejection> {
+    /// The aggregate refused the command.
+    Domain(Rejection),
+    /// An outbox intent derived from the decided events could not be encoded.
+    IntentEncode(SharedError),
 }
 
 /// The typed command of one `Handle<Cmd, N>` implementation.
@@ -213,8 +243,14 @@ where
     fn decide(
         self: Box<Self>,
         state: &A::State,
-    ) -> Result<Option<DecidedEvents<EventOf<A>>>, A::Error> {
-        A::handle(state, self.0).map(|events| events.and_then(DecidedEvents::from_events))
+    ) -> Result<Option<DecidedTurn<EventOf<A>>>, DecideError<A::Error>> {
+        A::handle(state, self.0)
+            .map(|events| {
+                events
+                    .and_then(DecidedEvents::from_events)
+                    .map(DecidedTurn::without_outbox)
+            })
+            .map_err(DecideError::Domain)
     }
 }
 
@@ -239,7 +275,8 @@ pub(crate) enum CommandAttachment {
     Reminders(Arc<[ReminderDraft]>),
 }
 
-/// Identity of one durable command, inbound outbox delivery, or claimed reminder delivery.
+/// Identity of one durable command, inbound outbox delivery, claimed reminder delivery, or
+/// saga reaction to one upstream event.
 #[derive(Clone, Debug)]
 pub(crate) enum CommandIdentity {
     Ordinary {
@@ -248,6 +285,7 @@ pub(crate) enum CommandIdentity {
     },
     OutboxDelivery(Box<OwnedDeliveryToken>),
     ReminderDelivery(Box<OwnedReminderToken>),
+    SagaReaction(Box<ReactionOrigin>),
 }
 
 /// One command or delivery identity and its complete canonical representation.
@@ -321,11 +359,23 @@ impl CommandOffer {
         }
     }
 
+    /// The reaction to one upstream event. Its canonical representation is the origin's
+    /// fingerprint, so a replay of the same event offers the same command.
+    pub(crate) fn saga_reaction(origin: ReactionOrigin) -> Self {
+        let original = Bytes::copy_from_slice(origin.fingerprint());
+        Self {
+            identity: CommandIdentity::SagaReaction(Box::new(origin)),
+            original,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn id(&self) -> OrdinaryCommandId {
         match &self.identity {
             CommandIdentity::Ordinary { id, .. } => *id,
-            CommandIdentity::OutboxDelivery(_) | CommandIdentity::ReminderDelivery(_) => {
+            CommandIdentity::OutboxDelivery(_)
+            | CommandIdentity::ReminderDelivery(_)
+            | CommandIdentity::SagaReaction(_) => {
                 panic!("CommandOffer::id() called on a delivery offer")
             }
         }
@@ -343,11 +393,17 @@ impl CommandOffer {
         matches!(self.identity, CommandIdentity::ReminderDelivery(_))
     }
 
+    pub(crate) const fn is_saga_reaction(&self) -> bool {
+        matches!(self.identity, CommandIdentity::SagaReaction(_))
+    }
+
+    /// The command generation whose window retains this offer's receipt, or `None` for an
+    /// offer whose receipt never expires and whose pristine stream opens its own first window.
     pub(crate) fn retention_generation(&self) -> Option<CommandGeneration> {
         match &self.identity {
             CommandIdentity::Ordinary { id, .. } => Some(id.get().generation()),
             CommandIdentity::ReminderDelivery(token) => Some(token.command_generation()),
-            CommandIdentity::OutboxDelivery(_) => None,
+            CommandIdentity::OutboxDelivery(_) | CommandIdentity::SagaReaction(_) => None,
         }
     }
 
@@ -372,7 +428,7 @@ impl CommandOffer {
     }
 
     pub(crate) const fn has_event_metadata(&self) -> bool {
-        self.has_outbox_drafts() || self.has_reminder_drafts()
+        self.has_outbox_drafts() || self.has_reminder_drafts() || self.is_saga_reaction()
     }
 
     pub(crate) fn original(&self) -> &[u8] {
@@ -410,6 +466,7 @@ impl CommandOffer {
             } => "bombay.durable.command-with-reminders-result",
             CommandIdentity::OutboxDelivery(_) => "bombay.durable.outbox-delivery-result",
             CommandIdentity::ReminderDelivery(_) => reminder::REMINDER_DELIVERY_RECORD_TAG,
+            CommandIdentity::SagaReaction(_) => "bombay.durable.saga-reaction-result",
         }
     }
 }

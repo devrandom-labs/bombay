@@ -20,7 +20,7 @@ mod periodic;
 mod pool;
 mod pool_lifecycle;
 #[cfg(feature = "durable")]
-mod projection;
+pub(crate) mod projection;
 mod registration;
 #[cfg(feature = "remote")]
 mod remote;
@@ -35,6 +35,8 @@ mod remote_topic_actor;
 mod root;
 mod routed;
 pub(crate) mod runtime;
+#[cfg(feature = "durable")]
+pub(crate) mod saga;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) mod signal;
 pub(crate) mod snapshot;
@@ -84,8 +86,6 @@ pub use keyed_pool::{
 pub use lifecycle::{AppLifecycle, PreparedApp, ShutdownSignal};
 pub use periodic::{InitialTick, PeriodicActor, TickAction};
 pub use pool::{OverloadPolicy, Pooled};
-#[cfg(feature = "durable")]
-pub use projection::{DeferredProjectionApp, HasProjection, HostedProjection, ProjectionSlotKey};
 pub use registration::{ActorRegistration, HasActor, Registration, Registrations, StartupError};
 #[cfg(feature = "remote")]
 pub use remote::{
@@ -349,14 +349,14 @@ where
             mailbox_capacity,
         } = self;
         async move {
-            let inner = Self::start_with_exposure(
+            let inner = Box::pin(Self::start_with_exposure(
                 actors,
                 store,
                 identity,
                 allocations,
                 mailbox_capacity,
                 StartupExposure::Defer,
-            )
+            ))
             .await?;
             Ok(PreparedApp { inner })
         }
@@ -384,14 +384,14 @@ where
             allocations,
             mailbox_capacity,
         } = self;
-        Self::start_with_exposure(
+        Box::pin(Self::start_with_exposure(
             actors,
             store,
             identity,
             allocations,
             mailbox_capacity,
             StartupExposure::Immediate,
-        )
+        ))
     }
 }
 

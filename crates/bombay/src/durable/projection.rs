@@ -245,14 +245,7 @@ impl<P: Projector<State: Clone>> ProjectionHosting<P> {
 
     /// The durable key of this projection's checkpoint in a store using `streams`.
     pub(crate) fn checkpoint_id<Authority>(&self, streams: &Streams<Authority>) -> CheckpointId {
-        let mut key = CHECKPOINT_KEY_PREFIX.to_vec();
-        match streams {
-            Streams::Dedicated => key.push(0),
-            Streams::Shared { namespace, mode } => {
-                key.push(if keeps_existing_keys(mode) { 2 } else { 1 });
-                push_framed(&mut key, namespace.stream_bytes(&[]).as_bytes());
-            }
-        }
+        let mut key = store_scoped_key(CHECKPOINT_KEY_PREFIX, streams);
         match &self.owner {
             ProjectionOwner::SingleProcess => key.push(0),
             ProjectionOwner::Replica(replica) => {
@@ -262,10 +255,7 @@ impl<P: Projector<State: Clone>> ProjectionHosting<P> {
         }
         push_framed(&mut key, self.name.as_str().as_bytes());
         key.extend_from_slice(&self.stream_filter.fingerprint());
-        CheckpointId {
-            name: Arc::from(self.name.as_str()),
-            key: Arc::from(key),
-        }
+        CheckpointId::new(&self.name, key)
     }
 
     /// Resolve the configured filter against a store using `streams`.
@@ -372,6 +362,16 @@ pub(crate) struct CheckpointId {
     /// Shown in diagnostics; `key` alone identifies the checkpoint.
     name: Arc<str>,
     key: Arc<[u8]>,
+}
+
+impl CheckpointId {
+    /// The checkpoint stored under `key`, shown as `name` in diagnostics.
+    pub(crate) fn new(name: &ProtocolName, key: Vec<u8>) -> Self {
+        Self {
+            name: Arc::from(name.as_str()),
+            key: Arc::from(key),
+        }
+    }
 }
 
 impl AsRef<[u8]> for CheckpointId {
@@ -483,7 +483,9 @@ impl ProjectionStreamFilter {
     }
 }
 
-const fn keeps_existing_keys<Authority>(mode: &DurabilityMode<Assigned<Authority>>) -> bool {
+pub(crate) const fn keeps_existing_keys<Authority>(
+    mode: &DurabilityMode<Assigned<Authority>>,
+) -> bool {
     matches!(
         mode,
         DurabilityMode::Assigned(Assigned {
@@ -493,8 +495,22 @@ const fn keeps_existing_keys<Authority>(mode: &DurabilityMode<Assigned<Authority
     )
 }
 
+/// Begin a durable key with `prefix` and the framed stream scope of a store using
+/// `streams`, so stores sharing one backend under different scopes never share the key.
+fn store_scoped_key<Authority>(prefix: &[u8], streams: &Streams<Authority>) -> Vec<u8> {
+    let mut key = prefix.to_vec();
+    match streams {
+        Streams::Dedicated => key.push(0),
+        Streams::Shared { namespace, mode } => {
+            key.push(if keeps_existing_keys(mode) { 2 } else { 1 });
+            push_framed(&mut key, namespace.stream_bytes(&[]).as_bytes());
+        }
+    }
+    key
+}
+
 /// Address `family` exactly as an aggregate hosted under it is addressed.
-fn family_partition<Authority>(
+pub(crate) fn family_partition<Authority>(
     streams: &Streams<Authority>,
     family: &ProtocolName,
 ) -> OutboxStreamAddressing {
@@ -504,7 +520,7 @@ fn family_partition<Authority>(
     }
 }
 
-fn push_framed(key: &mut Vec<u8>, component: &[u8]) {
+pub(crate) fn push_framed(key: &mut Vec<u8>, component: &[u8]) {
     key.extend_from_slice(&(component.len() as u64).to_be_bytes());
     key.extend_from_slice(component);
 }

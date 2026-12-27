@@ -29,10 +29,16 @@ pub use ::behavior_actors::{
 pub mod actors;
 #[cfg(all(feature = "axum", not(any(target_os = "ios", target_os = "android"))))]
 pub use crate::application::SignalServeError;
+#[cfg(feature = "durable")]
+pub use crate::application::projection::{
+    DeferredProjectionApp, HasProjection, HostedProjection, ProjectionSlotKey,
+};
 pub use crate::application::runtime::{
     RuntimeBuildError, RuntimeConfig, RuntimeMode, RuntimeUnavailable, run, run_test,
     run_test_with, run_with, try_run, try_run_with, yield_now,
 };
+#[cfg(feature = "durable")]
+pub use crate::application::saga::{DeferredSagaApp, HasSaga, HostedSaga, SagaSlotKey};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use crate::application::signal::{
     OsSignal, OsSignalError, OsSignalListener, ShutdownTrigger, SignalShutdown,
@@ -64,10 +70,7 @@ pub use crate::application::{
     SupervisionTreeSnapshot, SupervisorGroup, SupervisorGroupRegistration,
 };
 #[cfg(feature = "durable")]
-pub use crate::application::{
-    AggregateRegistration, DeferredProjectionApp, HasAggregate, HasProjection, HostedAggregate,
-    HostedProjection, ProjectionSlotKey,
-};
+pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
 #[cfg(feature = "axum")]
 pub use crate::application::{LocalHttp, NoExposedActors, ServeError};
 pub use crate::application::{blocking, time};
@@ -217,6 +220,8 @@ pub use bytes::Bytes;
 pub mod prelude {
     #[cfg(feature = "durable")]
     pub use crate::HasProjection;
+    #[cfg(feature = "durable")]
+    pub use crate::HasSaga;
     pub use crate::actors::ActorExt;
     pub use crate::behavior::{
         Actions, BehaviorActed, ChildDelivery, ChildRole, Children, CreationRejection, Delivery,
@@ -225,10 +230,12 @@ pub mod prelude {
     };
     #[cfg(feature = "durable")]
     pub use crate::durable::{
-        Decision, Entities, EntityRef, Hosted, MnesisStreamSource, ProjectionHosting,
-        ProjectionOwner, ProjectionRef, ProjectionSchemaPolicy, ProjectionStatus,
-        ProjectionStreamFilter, ProjectionView, ReadOnly, ReadOnlyEntities, ReadOnlyEntityRef,
-        ReadWrite, StoreConfig, StoreFaultEscalation, VersionedState,
+        Decision, DurableStoreBackend, Entities, EntityRef, FamilySagaRouter, Hosted,
+        IdentityCorrelator, MnesisStreamSource, Namespace, ProjectionHosting, ProjectionOwner,
+        ProjectionRef, ProjectionSchemaPolicy, ProjectionStatus, ProjectionStreamFilter,
+        ProjectionView, ReadOnly, ReadOnlyEntities, ReadOnlyEntityRef, ReadWrite, SagaCorrelator,
+        SagaCursorStatus, SagaCursorView, SagaHosting, SagaReactionArm, SagaRef,
+        SagaRefusalSummary, SagaRouter, StoreConfig, StoreFaultEscalation, VersionedState,
     };
     #[cfg(feature = "remote")]
     pub use crate::remote::{

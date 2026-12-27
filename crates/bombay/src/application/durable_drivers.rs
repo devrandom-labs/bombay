@@ -6,6 +6,7 @@
 //! `timers::TimerQueue`.
 
 use core::future::Future;
+use core::ops::ControlFlow;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::BTreeSet;
@@ -28,6 +29,7 @@ use tokio::task::yield_now;
 use crate::address::MailAddr;
 use crate::capabilities::interpreters::{CustodyRunnable, CustodyTask};
 use crate::domain::durable::HostingEpoch;
+use crate::durable::fault_escalation::StoreFaultMonitor;
 use crate::durable::{MnesisOutbox, MnesisReminders, OutboxStreamAddressing};
 use crate::launch::keep_unread;
 use crate::local::outbox_relay::{OutboxRelay, OutboxRelayConfig};
@@ -55,11 +57,53 @@ type DriverEvent = EventLayer<ShutdownRequested, User<MailAddr, Never>>;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoOutboxDriver;
 
+/// The cursor ownership a saga's relay publishes under.
+///
+/// A saga's intents belong to the one owner of its cursor, so a superseded owner stops
+/// relaying before it claims another intent.
+pub(crate) struct RelayOwnership {
+    pub(crate) lock: StreamKey,
+    pub(crate) epoch: HostingEpoch,
+    /// The monitor of the store that holds `lock`.
+    pub(crate) fault_monitor: Arc<StoreFaultMonitor>,
+}
+
+/// Whether a relay may still publish.
+enum RelayStanding<Cause> {
+    Owner,
+    /// A later owner holds the cursor.
+    Superseded,
+    /// The store lost the ownership epoch it granted: it answers none, or an earlier one.
+    Regressed,
+    /// The store did not answer; the scope is drained again later.
+    Unknown(Cause),
+}
+
+impl<Cause> RelayStanding<Cause> {
+    async fn of<Backend: PolicyInbox<Error = Cause>>(
+        ownership: Option<&RelayOwnership>,
+        store: &Store<Backend>,
+    ) -> Self {
+        let Some(ownership) = ownership else {
+            return Self::Owner;
+        };
+        match store.raw().read_policy(&ownership.lock, None).await {
+            Ok(read) => match read.epoch.map(HostingEpoch::new) {
+                Some(current) if current == ownership.epoch => Self::Owner,
+                Some(current) if current > ownership.epoch => Self::Superseded,
+                Some(_) | None => Self::Regressed,
+            },
+            Err(cause) => Self::Unknown(cause),
+        }
+    }
+}
+
 /// Configured event-driven outbox driver specification on [`AggregateHosting`](super::AggregateHosting) (`B8`).
 pub struct ConfiguredOutboxDriver<Transport, Clock = SystemOutboxClock> {
     pub(crate) transport: Arc<Transport>,
     pub(crate) clock: Arc<Clock>,
     pub(crate) config: OutboxRelayConfig,
+    pub(crate) ownership: Option<RelayOwnership>,
 }
 
 impl<Transport> ConfiguredOutboxDriver<Transport, SystemOutboxClock> {
@@ -68,6 +112,7 @@ impl<Transport> ConfiguredOutboxDriver<Transport, SystemOutboxClock> {
             transport: Arc::new(transport),
             clock: Arc::new(SystemOutboxClock),
             config: OutboxRelayConfig::standard(),
+            ownership: None,
         }
     }
 }
@@ -82,7 +127,14 @@ impl<Transport, Clock> ConfiguredOutboxDriver<Transport, Clock> {
             transport: Arc::new(transport),
             clock: Arc::new(clock),
             config,
+            ownership: None,
         }
+    }
+
+    /// Relay only while `ownership` still names the cursor's owner.
+    pub(crate) fn owned_by(mut self, ownership: RelayOwnership) -> Self {
+        self.ownership = Some(ownership);
+        self
     }
 }
 
@@ -173,6 +225,7 @@ where
                 addressing,
                 relay,
                 clock: self.clock,
+                ownership: self.ownership,
                 stop_rx,
             }),
             stop_tx,
@@ -256,6 +309,7 @@ struct OutboxDriverJob<Backend: PolicyInbox + 'static, Transport: OutboxTranspor
     addressing: OutboxStreamAddressing,
     relay: OutboxRelay<MnesisOutbox<Backend>, Transport>,
     clock: Arc<Clock>,
+    ownership: Option<RelayOwnership>,
     stop_rx: watch::Receiver<bool>,
 }
 
@@ -268,13 +322,7 @@ where
     Clock: OutboxClock,
 {
     fn run(self, _control: ControlSender<DriverEvent>) -> impl Future<Output = ()> + Send {
-        run_outbox_driver(
-            self.store,
-            self.addressing,
-            self.relay,
-            self.clock,
-            self.stop_rx,
-        )
+        run_outbox_driver(self)
     }
 }
 
@@ -516,6 +564,48 @@ fn drain_ready_cursor_scopes<Cursor, Pos, Env, Err>(
     }
 }
 
+/// What one drain answered, and the scopes the log named while it ran.
+struct Followed<Outcome> {
+    outcome: Outcome,
+    named: BTreeSet<OwnedStreamScope>,
+}
+
+/// Await `drain` while still following `cursor`.
+///
+/// A read the cursor left pending may already be queued on the store's lock. A fair lock is
+/// handed to that read next, so store work that stopped polling the cursor would wait behind
+/// a read nobody advances.
+async fn follow_while_draining<Cursor, Pos, Env, Err, Drain>(
+    cursor: &mut core::pin::Pin<&mut Cursor>,
+    addressing: &OutboxStreamAddressing,
+    drain: Drain,
+) -> Followed<Drain::Output>
+where
+    Cursor: futures_util::Stream<Item = Result<Step<(Pos, mnesis_store::StreamKey, Env)>, Err>>,
+    Drain: Future,
+{
+    let mut drain = pin!(drain);
+    let mut named = BTreeSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            outcome = drain.as_mut() => return Followed { outcome, named },
+            item = cursor.next() => match item {
+                Some(Ok(Step::Event((_pos, stream_key, _env)))) => {
+                    if let Some(scope) = scope_from_stream_key(addressing, &stream_key) {
+                        named.insert(scope);
+                    }
+                }
+                Some(Ok(Step::CaughtUp)) => {}
+                // The cursor answered, so it holds no pending read; the next wake reports it.
+                Some(Err(_)) | None => break,
+            },
+        }
+    }
+    let outcome = drain.await;
+    Followed { outcome, named }
+}
+
 async fn await_next_driver_wake<Cursor, Pos, Env, Err>(
     cursor: &mut core::pin::Pin<&mut Cursor>,
     addressing: &OutboxStreamAddressing,
@@ -552,17 +642,21 @@ where
 }
 
 async fn run_outbox_driver<Backend, Transport, Clock>(
-    store: Store<Backend>,
-    addressing: OutboxStreamAddressing,
-    relay: OutboxRelay<MnesisOutbox<Backend>, Transport>,
-    clock: Arc<Clock>,
-    mut stop_rx: watch::Receiver<bool>,
+    job: OutboxDriverJob<Backend, Transport, Clock>,
 ) where
     Backend: PolicyInbox + WakeSource<Error: Send + Sync + 'static> + 'static,
     <Backend as RawEventStore>::AllStream: Unpin,
     Transport: OutboxTransportPort,
     Clock: OutboxClock,
 {
+    let OutboxDriverJob {
+        store,
+        addressing,
+        relay,
+        clock,
+        ownership,
+        mut stop_rx,
+    } = job;
     let Ok(cursor) = Subscription::new(&store).subscribe_all(None) else {
         return;
     };
@@ -577,8 +671,38 @@ async fn run_outbox_driver<Backend, Transport, Clock>(
         drain_ready_cursor_scopes(&mut cursor, &addressing, &mut schedule);
         schedule.pop_expired();
         if let Some(scope) = schedule.pending.pop_first() {
-            drain_one_outbox_scope(&store, &addressing, &relay, &*clock, scope, &mut schedule)
-                .await;
+            let drain = async {
+                match RelayStanding::of(ownership.as_ref(), &store).await {
+                    RelayStanding::Owner => {
+                        drain_one_outbox_scope(
+                            &store,
+                            &addressing,
+                            &relay,
+                            &*clock,
+                            scope,
+                            &mut schedule,
+                        )
+                        .await;
+                        ControlFlow::Continue(())
+                    }
+                    RelayStanding::Unknown(_retried_later) => {
+                        schedule.schedule_after(scope, relay.config().poll_interval());
+                        ControlFlow::Continue(())
+                    }
+                    RelayStanding::Regressed => {
+                        if let Some(lost) = &ownership {
+                            lost.fault_monitor.escalate_fatal_fault();
+                        }
+                        ControlFlow::Break(())
+                    }
+                    RelayStanding::Superseded => ControlFlow::Break(()),
+                }
+            };
+            let followed = follow_while_draining(&mut cursor, &addressing, drain).await;
+            schedule.pending.extend(followed.named);
+            if followed.outcome.is_break() {
+                return;
+            }
             yield_now().await;
             continue;
         }
@@ -656,15 +780,16 @@ async fn run_reminder_driver<Backend, Delivery, Clock>(
         drain_ready_cursor_scopes(&mut cursor, &addressing, &mut schedule);
         schedule.pop_expired();
         if let Some(scope) = schedule.pending.pop_first() {
-            drain_one_reminder_scope(
+            let drain = drain_one_reminder_scope(
                 &store,
                 &addressing,
                 &dispatcher,
                 &*clock,
                 scope,
                 &mut schedule,
-            )
-            .await;
+            );
+            let followed = follow_while_draining(&mut cursor, &addressing, drain).await;
+            schedule.pending.extend(followed.named);
             yield_now().await;
             continue;
         }

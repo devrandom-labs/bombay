@@ -44,7 +44,7 @@ where
         if !is_pristine {
             return Ok(point);
         }
-        if offer.command.is_outbox_delivery() {
+        if offer.command.retention_generation().is_none() {
             return match mode {
                 RunPointMode::InspectUnloaded => Err(Resolution::Missing),
                 RunPointMode::ExecuteUnloaded => {

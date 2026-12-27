@@ -204,6 +204,8 @@ app.shutdown().await?;
 | `.test_identity(identity)` | With `remote`: join the mTLS mesh allowing simulated test proofs |
 | `.enable_forwarding()` / `.with_forwarding(config)` | With `remote` (after `.identity(..)` / `.test_identity(..)`): expose two-hop authenticated gateway forwarding routes |
 | `.actor(registration)` | Register an actor, pool, supervised actor, exposed remote actor (`.expose()`), or aggregate |
+| `.projection(hosting)` | With `durable` (after `.store(..)`): fold the store's log into a read model described by a `ProjectionHosting`; `.projection_with(build)` and `.projection_built(builder)` build it from the earlier registrations |
+| `.saga(hosting)` | With `durable` (after `.store(..)`): host an event-sourced saga described by a `SagaHosting`; `.saga_with(build)` and `.saga_built(builder)` build it from the earlier registrations |
 | `.supervisor(group)` | Register a `SupervisorGroup`: several actors restarted together under one strategy |
 | `.actor_built(builder)` | Register what a named `StartupBuilder` builds from the earlier registrations |
 | `.install(subsystem)` | Add every registration of an `AppSubsystem`, in the order it declares them |
@@ -247,6 +249,8 @@ evidence in its `started` field.
 | `actor::<A, _>()` | `ActorRef<A>`; looking up an unregistered `A` does not compile |
 | `entity::<A, _>(id)` | With `durable`: `EntityRef` of aggregate `A`; looking up an unregistered `A` does not compile |
 | `entities_read_only::<A, _>()`, `entity_read_only::<A, _>(id)` | With `durable`: the same handles without commands or lifecycle control |
+| `projection::<P, _>()` | With `durable`: `ProjectionRef` of projector `P`, its read model and status; also on `PreparedApp` and `StartupContext` |
+| `saga::<S, _>()` | With `durable`: `SagaRef` of saga `S`, its cursor status and counts and its instances, read-only; also on `PreparedApp` and `StartupContext` |
 | `remote::<A>(peer_aid)` | With `remote`: `RemoteRef<A, Id>` for actor `A` on peer `peer_aid`; requires `.identity(...)` |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
@@ -1125,6 +1129,152 @@ app.shutdown().await?;
   `ProjectionStatus::Failed`, keeps its last good state, and
   `ProjectionRef::failure` returns the cause. A store error also makes shutdown
   unclean, and stops the application under `StoreFaultEscalation::FailClosedShutdown`.
+
+### Sagas
+
+A `mnesis::Saga` is an aggregate that reacts to events other families commit.
+`App::saga` hosts one: its cursor follows the store's log, offers each event to
+the saga instance it correlates to, and publishes the commands the saga asks for
+through an outbox transport:
+
+```rust
+# #[cfg(feature = "durable")]
+# mod saga_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use core::convert::Infallible;
+
+use bombay::ports::identity::ProtocolName;
+use bombay::ports::outbox::{
+    OutboxDispatch, OutboxTransportPort, PublicationConfirmation, PublicationOutcome,
+};
+use bombay::prelude::*;
+use mnesis::{AggregateState, DomainEvent, Events, Message, React, Saga};
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum OrderEvent {
+    Placed { order: String, cents: u64 },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, DomainEvent)]
+enum BillingEvent {
+    ChargeRequested { order: String, cents: u64 },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct BillingState {
+    requested: u64,
+}
+
+impl AggregateState for BillingState {
+    type Event = BillingEvent;
+
+    fn initial() -> Self {
+        Self::default()
+    }
+
+    fn apply(self, BillingEvent::ChargeRequested { cents, .. }: &BillingEvent) -> Self {
+        Self { requested: *cents }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Charge {
+    order: String,
+    cents: u64,
+}
+
+impl Message for Charge {}
+
+#[mnesis::aggregate(state = BillingState, error = Infallible, id = String)]
+struct Billing;
+
+impl Saga for Billing {
+    type CorrelationKey = String;
+    type Command = Charge;
+
+    fn intent_for(BillingEvent::ChargeRequested { order, cents }: &BillingEvent) -> Option<Charge> {
+        Some(Charge { order: order.clone(), cents: *cents })
+    }
+}
+
+impl React<OrderEvent> for Billing {
+    fn correlate(OrderEvent::Placed { order, .. }: &OrderEvent) -> Option<String> {
+        Some(order.clone())
+    }
+
+    fn react(
+        state: &BillingState,
+        OrderEvent::Placed { order, cents }: &OrderEvent,
+    ) -> Result<Option<Events<BillingEvent>>, Infallible> {
+        Ok((state.requested == 0).then(|| {
+            Events::new(BillingEvent::ChargeRequested { order: order.clone(), cents: *cents })
+        }))
+    }
+}
+
+struct Charges;
+
+impl OutboxTransportPort for Charges {
+    type Error = Infallible;
+
+    async fn publish(&self, _dispatch: &OutboxDispatch) -> Result<PublicationOutcome, Infallible> {
+        // Hand `_dispatch.intent().payload()`, the encoded `Charge`, to the charging system.
+        Ok(PublicationOutcome::Confirmed(PublicationConfirmation::ExternalEffectConfirmed))
+    }
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let name = |raw: &str| ProtocolName::try_from(Box::<str>::from(raw)).expect("a valid name");
+let billing = SagaHosting::new(Billing, name("billing"), Charges)
+    .react_from_family::<OrderEvent, 0>(name("orders"));
+let app = App::new().store(InMemoryStore::new()).saga(billing).start().await?;
+let billing = app.saga::<Billing, _>();
+assert_eq!(billing.status(), SagaCursorStatus::Active);
+assert_eq!(billing.processed_count(), 0);
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# saga_example::run().await?;
+# Ok(())
+# }
+```
+
+- Startup claims the saga family's cursor, reacts to the whole backlog and
+  checkpoints it before the next registration starts, then follows new commits
+  until shutdown. `SagaRef::status` reads `SagaCursorStatus::Active` from then on.
+- A reaction commits at most once per upstream event. Its command key is derived
+  from the event's stream and version, so an event seen again after a crash is
+  answered from the stored receipt and `react` is not called for it.
+- One cursor owns a saga family on a store. A later start of the same family
+  takes the cursor over; the earlier one publishes
+  `SagaCursorStatus::Superseded`, stops reacting and publishing, and reports no
+  failure.
+- `react_from_family::<E, N>` names the saga's `React<E, N>` implementation.
+  `react_from_family_events` reads only the named event types of a family, and
+  two reactions may share a family when their names do not overlap.
+- `SagaHosting::correlated` maps correlation keys to instance IDs with a
+  `SagaCorrelator`; `with_router` chooses each command's outbox route with a
+  `SagaRouter`. `checkpoint_every`, `snapshot_every`, `capacity`, `directory`
+  and `idle_passivate_after` tune the cursor and the saga family. When the
+  family is at `capacity`, the cursor retires the settled instance it used least
+  recently (or another resident hosted by a `SagaRef` read) to host the next one.
+- An event the saga rejects, or whose key maps to no instance, is counted in
+  `SagaRef::rejected_count` or `SagaRef::unmapped_correlation_count`, kept in
+  `SagaRef::last_refusal`, checkpointed at once and never offered again. The
+  counts continue across restarts; `last_refusal` covers the current start only.
+- `saga_with` and `saga_built` build the hosting from earlier registrations, as
+  `actor_with` and `actor_built` do for actors.
+- An error no retry resolves, or a panic in the saga's own code, stops only the
+  cursor. It publishes `SagaCursorStatus::Failed` and `SagaRef::failure` returns
+  the cause. An event or intent the codec cannot decode or encode leaves shutdown
+  clean; every other cause makes it unclean. Only a store fault stops the
+  application under `StoreFaultEscalation::FailClosedShutdown`.
 
 ## HTTP (`axum`)
 

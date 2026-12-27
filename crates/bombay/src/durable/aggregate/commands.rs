@@ -9,6 +9,7 @@ use crate::ports::reminder::{
 };
 
 use super::super::family_port::{ErasedCommand, FreshOfferKind};
+use super::super::saga::reaction::ReactionOrigin;
 use super::super::{
     Accepted, CommandGeneration, CommandOffer, Decision, DurableRequest, Hosted, HostingEpoch,
     OrdinaryCommandId, Resolution, Typed,
@@ -422,6 +423,24 @@ impl<A: Hosted> EntityRef<A, ReadWrite> {
     /// Returns the directory's retirement refusal.
     pub async fn retire(&self) -> Result<RetirementMode, EntityRetirementError> {
         self.family.dispatch().retire(self.id.get()).await
+    }
+
+    /// Submit the saga reaction to the upstream event `origin` names, deduplicated by the
+    /// receipt that origin derives.
+    pub(crate) async fn react(
+        &self,
+        origin: ReactionOrigin,
+        command: ErasedCommand<A>,
+    ) -> Result<Handled<A::State, A::Error>, EntityError<A>> {
+        let submitted = SubmittedIdentity::SagaReaction {
+            origin_stream: origin.stream().clone(),
+            origin_version: origin.version(),
+        };
+        let request = DurableRequest::Execute {
+            offer: CommandOffer::saga_reaction(origin),
+            command,
+        };
+        self.submit(request, submitted).await
     }
 
     /// Submit one write and translate its resolution into the caller's answer.

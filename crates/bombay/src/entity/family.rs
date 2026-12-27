@@ -514,6 +514,14 @@ where
             .await
     }
 
+    /// Retire any active resident other than `keep`, returning whether one retired.
+    #[cfg(feature = "durable")]
+    pub(crate) async fn retire_any_except(&self, keep: &D::Id) -> bool {
+        self.receptionist
+            .retire_any_except(&EntityId::new(keep.clone()))
+            .await
+    }
+
     /// Begin passivation of the live incarnation of `id`.
     #[must_use]
     pub(crate) fn passivate(&self, id: &D::Id) -> Passivation {

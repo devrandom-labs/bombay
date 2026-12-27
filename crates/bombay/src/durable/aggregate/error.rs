@@ -2,7 +2,8 @@
 
 use core::fmt;
 
-use mnesis_store::AppendError;
+use mnesis::Version;
+use mnesis_store::{AppendError, StreamKey};
 
 use crate::entity::Refusal;
 use crate::entity::durable::InterruptedBy;
@@ -108,6 +109,21 @@ pub enum EntityError<A: Hosted> {
         /// Why the outcome could not be observed.
         cause: Uncertainty,
     },
+    /// A saga reaction to one upstream event was submitted and its outcome is unknown.
+    ///
+    /// The saga cursor resubmits the reaction under the same receipt key, so the store
+    /// answers a reaction that did commit from its record instead of deciding it again.
+    #[error(
+        "the saga reaction to `{origin_stream}` at version {origin_version} may or may not have committed"
+    )]
+    UncertainReaction {
+        /// The stream of the upstream event the reaction answers.
+        origin_stream: StreamKey,
+        /// The version of that upstream event on its stream.
+        origin_version: Version,
+        /// Why the outcome could not be observed.
+        cause: Uncertainty,
+    },
     /// The store committed the command with a receipt that did not match the prepared write.
     #[error("the store committed the command with a mismatched receipt: {mismatch:?}")]
     ReceiptMismatch {
@@ -168,6 +184,14 @@ impl<A: Hosted> EntityError<A> {
             SubmittedIdentity::Ordinary(command) => Self::Uncertain { command, cause },
             SubmittedIdentity::OutboxDelivery(token) => Self::UncertainDelivery { token, cause },
             SubmittedIdentity::ReminderDelivery(token) => Self::UncertainReminder { token, cause },
+            SubmittedIdentity::SagaReaction {
+                origin_stream,
+                origin_version,
+            } => Self::UncertainReaction {
+                origin_stream,
+                origin_version,
+                cause,
+            },
         }
     }
 }
@@ -203,6 +227,16 @@ impl<A: Hosted> fmt::Debug for EntityError<A> {
             Self::UncertainReminder { token, cause } => formatter
                 .debug_struct("UncertainReminder")
                 .field("token", token)
+                .field("cause", cause)
+                .finish(),
+            Self::UncertainReaction {
+                origin_stream,
+                origin_version,
+                cause,
+            } => formatter
+                .debug_struct("UncertainReaction")
+                .field("origin_stream", origin_stream)
+                .field("origin_version", origin_version)
                 .field("cause", cause)
                 .finish(),
             Self::ReceiptMismatch { accepted, mismatch } => formatter

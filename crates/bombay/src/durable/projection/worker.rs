@@ -59,7 +59,7 @@ type LoadedProjection<P, Backend, Codec> = Projection<
 >;
 
 /// Extract any human-readable message from a caught panic payload (`Law 2`).
-fn panic_detail(payload: &(dyn Any + Send)) -> Option<Arc<str>> {
+pub(crate) fn panic_detail(payload: &(dyn Any + Send)) -> Option<Arc<str>> {
     if let Some(message) = payload.downcast_ref::<&'static str>() {
         return Some(Arc::from(*message));
     }
@@ -505,8 +505,22 @@ where
         }
     }
 
-    /// Follow one subscription, opened after the last observed position.
+    /// Follow one subscription, then write the final checkpoint a stop request asks for.
     async fn follow_once<Stop: Future<Output = ()> + Send>(
+        &mut self,
+        goal: FollowGoal,
+        stop: Pin<&mut Stop>,
+    ) -> Result<FollowEnd, Interruption> {
+        match self.follow_log(goal, stop).await? {
+            // The subscription is closed by now: a read it left pending could otherwise be
+            // handed the store's lock while the final checkpoint waits behind it.
+            FollowEnd::StopRequested => self.stop().await,
+            reached @ FollowEnd::ReachedLiveTail => Ok(reached),
+        }
+    }
+
+    /// Follow one subscription, opened after the last observed position.
+    async fn follow_log<Stop: Future<Output = ()> + Send>(
         &mut self,
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
@@ -518,7 +532,7 @@ where
         loop {
             let first = tokio::select! {
                 biased;
-                () = stop.as_mut() => return self.stop().await,
+                () = stop.as_mut() => return Ok(FollowEnd::StopRequested),
                 item = log.next() => item,
             };
             self.step_log_item(first).await?;

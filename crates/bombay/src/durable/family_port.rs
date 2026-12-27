@@ -24,7 +24,6 @@ use crate::ports::placement::{QuiescedImage, SourceFreeze};
 use crate::ports::reminder::ReminderDraft;
 
 use super::aggregate::{EntityError, Handled, Recorded, SubmittedIdentity};
-use super::command::DecidedEvents;
 use super::migration::{MigrationSupport, QuiesceError};
 use super::mnesis_port::{FIRST_GENERATION, IdOf, Mnesis};
 use super::outbox::OutboxStreamAddressing;
@@ -32,8 +31,8 @@ use super::placement::Assignments;
 use super::reminder::SharedScopeCache;
 use super::replay::SnapshotPolicy;
 use super::{
-    CommandGeneration, CommandOffer, Decide, Decision, DurableRequest, EventCodec, Hosted,
-    IssueError, OrdinaryCommandId, PolicyError, Resolution,
+    CommandGeneration, CommandOffer, Decide, DecideError, DecidedTurn, Decision, DurableRequest,
+    EventCodec, Hosted, IssueError, OrdinaryCommandId, PolicyError, Resolution,
 };
 
 /// One typed command of aggregate `A`, erased so the per-ID actor accepts any of them.
@@ -47,7 +46,7 @@ impl<A: Aggregate> ErasedCommand<A> {
     pub(super) fn decide(
         self,
         state: &A::State,
-    ) -> Result<Option<DecidedEvents<EventOf<A>>>, A::Error> {
+    ) -> Result<Option<DecidedTurn<EventOf<A>>>, DecideError<A::Error>> {
         self.0.decide(state)
     }
 }
@@ -132,6 +131,8 @@ pub(crate) trait EntityFamilyDispatch<A: Hosted>: Send + Sync + 'static {
         &'a self,
         id: &'a A::Id,
     ) -> FamilyFuture<'a, Result<RetirementMode, EntityRetirementError>>;
+
+    fn retire_any_except<'a>(&'a self, keep: &'a A::Id) -> FamilyFuture<'a, bool>;
 }
 
 /// Shared authority over the installed family of aggregate `A`.
@@ -380,5 +381,9 @@ where
         id: &'a A::Id,
     ) -> FamilyFuture<'a, Result<RetirementMode, EntityRetirementError>> {
         Box::pin(self.entities.retire_entity(id))
+    }
+
+    fn retire_any_except<'a>(&'a self, keep: &'a A::Id) -> FamilyFuture<'a, bool> {
+        Box::pin(self.entities.retire_any_except(keep))
     }
 }

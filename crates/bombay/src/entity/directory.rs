@@ -482,10 +482,10 @@ type Shard<I, C, E, L> = Mutex<HashMap<EntityId<I>, Arc<Slot<C, E, L>>>>;
 /// then run during table operations while that shard lock is held and therefore
 /// must not reenter this directory. Lifecycle effect callbacks run only after
 /// directory synchronization is released.
-pub struct LocalDirectory<I, C, E, L, S = RandomState> {
-    shards: Vec<Shard<I, C, E, L>>,
+pub struct LocalDirectory<Id, Command, Endpoint, Lease, Hasher = RandomState> {
+    pub(super) shards: Vec<Shard<Id, Command, Endpoint, Lease>>,
     mask: u64,
-    hash_builder: S,
+    hash_builder: Hasher,
     waiter_limit: NonZeroUsize,
     next_activation: AtomicU64,
     next_dispatch: AtomicU64,

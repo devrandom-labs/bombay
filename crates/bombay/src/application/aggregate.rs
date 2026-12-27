@@ -27,7 +27,7 @@ use crate::domain::auth::ProtocolName;
 use crate::durable::family_port::{FamilyHandle, HostedFamily};
 use crate::durable::migration::MigrationSupport;
 use crate::durable::mnesis_port::{
-    FamilyPort, IdOf, Mnesis, compute_stream_scope, resolve_aggregate_partition,
+    FamilyPort, IdOf, Mnesis, Streams, compute_stream_scope, resolve_aggregate_partition,
 };
 use crate::durable::placement::Assignments;
 use crate::durable::replay::SnapshotPolicy;
@@ -222,6 +222,16 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
         clock: Clock,
         config: OutboxRelayConfig,
     ) -> AggregateHosting<A, Snap, ConfiguredOutboxDriver<Transport, Clock>, ReminderDrv> {
+        self.with_configured_outbox_driver(ConfiguredOutboxDriver::with_config(
+            transport, clock, config,
+        ))
+    }
+
+    /// Start the supervised outbox dispatcher `driver` describes.
+    pub(super) fn with_configured_outbox_driver<Transport, Clock>(
+        self,
+        driver: ConfiguredOutboxDriver<Transport, Clock>,
+    ) -> AggregateHosting<A, Snap, ConfiguredOutboxDriver<Transport, Clock>, ReminderDrv> {
         AggregateHosting {
             family: self.family,
             namespace: self.namespace,
@@ -229,7 +239,45 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
             capacity: self.capacity,
             idle_passivate_after: self.idle_passivate_after,
             snapshots: self.snapshots,
-            outbox_driver: ConfiguredOutboxDriver::with_config(transport, clock, config),
+            outbox_driver: driver,
+            reminder_driver: self.reminder_driver,
+            aggregate: PhantomData,
+        }
+    }
+
+    /// Replace the snapshot policy with one the caller already built.
+    pub(super) fn with_snapshot_policy<NextSnap>(
+        self,
+        snapshots: NextSnap,
+    ) -> AggregateHosting<A, NextSnap, OutboxDrv, ReminderDrv> {
+        AggregateHosting {
+            family: self.family,
+            namespace: self.namespace,
+            directory: self.directory,
+            capacity: self.capacity,
+            idle_passivate_after: self.idle_passivate_after,
+            snapshots,
+            outbox_driver: self.outbox_driver,
+            reminder_driver: self.reminder_driver,
+            aggregate: PhantomData,
+        }
+    }
+
+    /// This configuration resolved against `store`, whose directory and capacity it
+    /// inherits where it sets none.
+    pub(super) fn hosted_on<Backend, Codec, Authority, Mig>(
+        self,
+        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
+    ) -> HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig> {
+        HostedAggregate {
+            store_family: Arc::clone(&store.family),
+            family_override: self.family,
+            namespace_override: self.namespace,
+            directory: self.directory.unwrap_or(store.directory),
+            capacity: self.capacity.unwrap_or(store.capacity),
+            idle_passivate_after: self.idle_passivate_after,
+            snapshots: self.snapshots,
+            outbox_driver: self.outbox_driver,
             reminder_driver: self.reminder_driver,
             aggregate: PhantomData,
         }
@@ -293,6 +341,19 @@ impl<A, Snap, OutboxDrv, ReminderDrv> fmt::Debug
             .field("family", &self.family)
             .finish_non_exhaustive()
     }
+}
+
+/// The stream space the Entity family of `aggregate` claims on a store using `streams`.
+pub(super) fn family_claim<Authority>(
+    streams: &Streams<Authority>,
+    aggregate: &'static str,
+    family_override: Option<ProtocolName>,
+    namespace_override: Option<Namespace>,
+) -> Option<StoreClaim> {
+    let (namespace, dedicated_family) =
+        resolve_aggregate_partition(streams, family_override, namespace_override);
+    compute_stream_scope(streams, namespace.as_ref(), dedicated_family.as_ref())
+        .map(|scope| StoreClaim::Streams { aggregate, scope })
 }
 
 /// One aggregate registered on an application, hosted as one actor per ID.
@@ -373,18 +434,7 @@ where
     type Entry = HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>;
 
     fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority, Mig>) -> Self::Entry {
-        HostedAggregate {
-            store_family: Arc::clone(&store.family),
-            family_override: self.family,
-            namespace_override: self.namespace,
-            directory: self.directory.unwrap_or(store.directory),
-            capacity: self.capacity.unwrap_or(store.capacity),
-            idle_passivate_after: self.idle_passivate_after,
-            snapshots: self.snapshots,
-            outbox_driver: self.outbox_driver,
-            reminder_driver: self.reminder_driver,
-            aggregate: PhantomData,
-        }
+        self.hosted_on(store)
     }
 }
 
@@ -427,20 +477,12 @@ where
     }
 
     fn store_claim(&self) -> Option<StoreClaim> {
-        let (namespace, dedicated_family) = resolve_aggregate_partition(
+        family_claim(
             &self.store_family.streams,
+            type_name::<A>(),
             self.family_override.clone(),
             self.namespace_override.clone(),
-        );
-        compute_stream_scope(
-            &self.store_family.streams,
-            namespace.as_ref(),
-            dedicated_family.as_ref(),
         )
-        .map(|scope| StoreClaim::Streams {
-            aggregate: type_name::<A>(),
-            scope,
-        })
     }
 
     async fn start(

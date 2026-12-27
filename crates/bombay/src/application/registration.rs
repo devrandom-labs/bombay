@@ -4,40 +4,36 @@ use core::any::TypeId;
 use core::future::{Future, ready};
 #[cfg(feature = "remote")]
 use core::num::NonZeroU64;
-use core::num::NonZeroUsize;
 use std::sync::Arc;
 
-use behavior::{AllocationRejection, Behavior, Here, Inside};
-use tokio::runtime::TryCurrentError;
+use behavior::{Behavior, Here, Inside};
 
 use super::actor::{LocalClient, ProtocolOf, RegisteredActor};
 #[cfg(feature = "durable")]
 use super::custody::StoreClaim;
 use super::identity::{AppIdentity, ApplicationIdentity};
-#[cfg(feature = "durable")]
-use super::projection::ProjectionRefusal;
 use super::root::{
     InterpretedHost, LaunchError, LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot,
     start_root_on,
 };
-use super::{Custody, Retired, actor_name};
+use super::{Custody, actor_name};
 use crate::address::MailAddr;
 use crate::capabilities::interpreters::{Interpreted, InterpreterFactory, Runtime};
-#[cfg(feature = "durable")]
-use crate::durable::SharedError;
-use crate::launch::{LaunchPhase, SettleUnread, keep_unread};
+use crate::launch::{SettleUnread, keep_unread};
 use crate::observe::Observation;
 #[cfg(feature = "remote")]
 use crate::ports::identity::AdvertisedProtocol;
-#[cfg(any(feature = "durable", feature = "remote"))]
+#[cfg(feature = "remote")]
 use crate::ports::identity::ProtocolName;
 #[cfg(feature = "remote")]
-use crate::ports::topic::TopicName;
-#[cfg(feature = "remote")]
 use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
-use crate::terminal::ShutdownReport;
-use crate::termination::{ActorRetirementReport, Termination};
+use crate::termination::Termination;
 use crate::topology::AppSpaces;
+
+pub use error::StartupError;
+pub(crate) use error::StartupRefusal;
+
+mod error;
 
 /// A value [`App::actor`](crate::App::actor) registers on an application
 /// whose store is `Store` and whose identity is `Identity`.
@@ -671,298 +667,4 @@ where
             custody,
         )
     }
-}
-
-/// One registration's refusal before earlier registrations are retired.
-pub(crate) enum StartupRefusal {
-    Duplicate {
-        actor: &'static str,
-    },
-    #[cfg(feature = "durable")]
-    SharedStreamSpace {
-        first: &'static str,
-        second: &'static str,
-    },
-    #[cfg(feature = "durable")]
-    Projection(ProjectionRefusal),
-    #[cfg(feature = "remote")]
-    DuplicateProtocol {
-        protocol: &'static str,
-        first: &'static str,
-        second: &'static str,
-    },
-    Allocation {
-        actor: &'static str,
-        rejection: AllocationRejection,
-    },
-    Actor {
-        actor: &'static str,
-        phase: LaunchPhase,
-        retirement: ActorRetirementReport,
-    },
-    NoWorkers {
-        actor: &'static str,
-    },
-    UncountableRestarts {
-        actor: &'static str,
-        max_restarts: NonZeroUsize,
-    },
-    Stopped {
-        actor: &'static str,
-    },
-    #[cfg(feature = "remote")]
-    TopicPublisher {
-        topic: TopicName,
-        error: Box<dyn core::error::Error + Send + Sync>,
-    },
-    #[cfg(feature = "remote")]
-    TopicSubscriber {
-        topic: TopicName,
-        error: Box<dyn core::error::Error + Send + Sync>,
-    },
-}
-
-impl StartupRefusal {
-    pub(crate) fn after_retiring(self, retired: Retired) -> StartupError {
-        let started = retired.into_report();
-        match self {
-            Self::Duplicate { actor } => StartupError::DuplicateActor { actor, started },
-            #[cfg(feature = "durable")]
-            Self::SharedStreamSpace { first, second } => StartupError::SharedStreamSpace {
-                first,
-                second,
-                started,
-            },
-            #[cfg(feature = "durable")]
-            Self::Projection(refusal) => refusal.after_retiring(started),
-            #[cfg(feature = "remote")]
-            Self::DuplicateProtocol {
-                protocol,
-                first,
-                second,
-            } => StartupError::DuplicateProtocol {
-                protocol,
-                first,
-                second,
-                started,
-            },
-            Self::Allocation { actor, rejection } => StartupError::Allocation {
-                actor,
-                rejection,
-                started,
-            },
-            Self::Actor {
-                actor,
-                phase,
-                retirement,
-            } => StartupError::Actor {
-                actor,
-                phase,
-                retirement,
-                started,
-            },
-            Self::NoWorkers { actor } => StartupError::NoWorkers { actor, started },
-            Self::UncountableRestarts {
-                actor,
-                max_restarts,
-            } => StartupError::UncountableRestarts {
-                actor,
-                max_restarts,
-                started,
-            },
-            Self::Stopped { actor } => StartupError::Stopped { actor, started },
-            #[cfg(feature = "remote")]
-            Self::TopicPublisher { topic, error } => StartupError::TopicPublisher {
-                topic,
-                error,
-                started,
-            },
-            #[cfg(feature = "remote")]
-            Self::TopicSubscriber { topic, error } => StartupError::TopicSubscriber {
-                topic,
-                error,
-                started,
-            },
-        }
-    }
-}
-
-/// Why an application did not start.
-///
-/// Every variant names the registration that failed and carries the joined
-/// evidence of the registrations that had started before it. A join failure
-/// found while retiring them stays on its actor's
-/// [`RetiredActor::join_error`](crate::RetiredActor::join_error).
-#[derive(Debug, thiserror::Error)]
-pub enum StartupError {
-    /// `App::start` was awaited outside a Tokio runtime; nothing was started.
-    #[error("the application was started outside a Tokio runtime")]
-    NoRuntime(#[source] TryCurrentError),
-    /// The same actor or aggregate type was registered twice; nothing was
-    /// started.
-    #[error("actor `{actor}` is registered more than once")]
-    DuplicateActor {
-        /// The registered actor's type name.
-        actor: &'static str,
-        /// Empty: the registrations are checked before anything starts.
-        started: ShutdownReport,
-    },
-    /// Two aggregates registered on the same store share one stream key space;
-    /// nothing was started.
-    #[cfg(feature = "durable")]
-    #[error(
-        "aggregates `{first}` and `{second}` share one stream key space; isolate each with `.family(..)` or `.namespace(..)`"
-    )]
-    SharedStreamSpace {
-        /// The earlier aggregate's type name.
-        first: &'static str,
-        /// The conflicting aggregate's type name.
-        second: &'static str,
-        /// Empty: the registrations are checked before anything starts.
-        started: ShutdownReport,
-    },
-    /// A projection could not load its checkpoint or fold the log's backlog.
-    #[cfg(feature = "durable")]
-    #[error("projection `{projection}` (checkpoint `{}`) did not catch up", name.as_str())]
-    Projection {
-        /// The projector's type name.
-        projection: &'static str,
-        /// The projection's checkpoint name.
-        name: ProtocolName,
-        /// The original projector, codec, store or checkpoint error.
-        #[source]
-        error: SharedError,
-        /// Joined evidence of the registrations started before this one.
-        started: ShutdownReport,
-    },
-    /// Two projections have one checkpoint: the same name, owner and filter.
-    #[cfg(feature = "durable")]
-    #[error("projection `{projection}` reuses checkpoint `{}` of an earlier projection", name.as_str())]
-    DuplicateProjection {
-        /// The later projector's type name.
-        projection: &'static str,
-        /// The checkpoint name both use.
-        name: ProtocolName,
-        /// Joined evidence of the registrations started before this one.
-        started: ShutdownReport,
-    },
-    /// The store cannot answer a projection's stream filter.
-    #[cfg(feature = "durable")]
-    #[error("projection `{projection}` (checkpoint `{}`) cannot use its stream filter: {reason}", name.as_str())]
-    ProjectionFilterUnsupported {
-        /// The projector's type name.
-        projection: &'static str,
-        /// The projection's checkpoint name.
-        name: ProtocolName,
-        /// What the filter lacks.
-        reason: &'static str,
-        /// Joined evidence of the registrations started before this one.
-        started: ShutdownReport,
-    },
-    /// Two exposed actors share one mesh protocol name; nothing was started.
-    #[cfg(feature = "remote")]
-    #[error(
-        "actors `{first}` and `{second}` are both exposed as protocol `{protocol}`; give one its own `remote = \"name\"`"
-    )]
-    DuplicateProtocol {
-        /// The shared protocol name.
-        protocol: &'static str,
-        /// The earlier exposed actor's type name.
-        first: &'static str,
-        /// The conflicting exposed actor's type name.
-        second: &'static str,
-        /// Empty: the registrations are checked before anything starts.
-        started: ShutdownReport,
-    },
-    /// The application's local address space is exhausted.
-    #[error("no local address could be allocated for actor `{actor}`")]
-    Allocation {
-        /// The registered actor's type name.
-        actor: &'static str,
-        /// The exact allocation rejection.
-        #[source]
-        rejection: AllocationRejection,
-        /// Joined evidence of the registrations started before this one.
-        started: ShutdownReport,
-    },
-    /// One actor did not reach its running state.
-    #[error("actor `{actor}` failed to start: {phase:?}")]
-    Actor {
-        /// The registered actor's type name.
-        actor: &'static str,
-        /// The startup phase that failed.
-        phase: LaunchPhase,
-        /// The runtime's joined assessment of the failed actor.
-        retirement: ActorRetirementReport,
-        /// Joined evidence of the registrations started before this one.
-        started: ShutdownReport,
-    },
-    /// A pool was registered with zero workers; nothing was started.
-    #[error("actor `{actor}` was registered as a pool of zero workers")]
-    NoWorkers {
-        /// The registered actor's type name.
-        actor: &'static str,
-        /// Empty: the registrations are checked before anything starts.
-        started: ShutdownReport,
-    },
-    /// A supervisor group's declared or group-scaled replacement limit exceeds
-    /// what a supervisor counts ([`u32::MAX`]).
-    #[error(
-        "supervisor group `{actor}` restart limit ({max_restarts}) exceeds the replacements a supervisor counts"
-    )]
-    UncountableRestarts {
-        /// The type name of the group's member list.
-        actor: &'static str,
-        /// The declared restart limit.
-        max_restarts: NonZeroUsize,
-        /// Empty for an eager registration (checked before anything starts);
-        /// joined evidence of earlier registrations when built inside [`App::actor_with`](crate::App::actor_with).
-        started: ShutdownReport,
-    },
-    /// A supervisor stopped before its actor became ready.
-    #[error("the supervisor of actor `{actor}` stopped before the actor was ready")]
-    Stopped {
-        /// The registered actor's type name.
-        actor: &'static str,
-        /// Joined evidence of every started registration, this supervisor
-        /// included.
-        started: ShutdownReport,
-    },
-    /// The mesh did not open, or an exposed actor's route was not declared.
-    #[cfg(feature = "remote")]
-    #[error("the mesh did not start")]
-    Mesh {
-        /// The mesh's refusal.
-        #[source]
-        error: MeshStartupError,
-        /// Joined evidence of every started registration; empty when the
-        /// session did not open.
-        started: ShutdownReport,
-    },
-    /// A declaratively registered [`TopicPublisher`](crate::remote::TopicPublisher)
-    /// could not be opened during startup.
-    #[cfg(feature = "remote")]
-    #[error("topic publisher `{topic}` did not start")]
-    TopicPublisher {
-        /// The topic name that failed to open.
-        topic: TopicName,
-        /// The underlying topic publication refusal.
-        #[source]
-        error: Box<dyn core::error::Error + Send + Sync>,
-        /// Joined evidence of every started registration before this failure.
-        started: ShutdownReport,
-    },
-    /// The subscription of a [`TopicActor`](crate::remote::TopicActor) was
-    /// refused during startup.
-    #[cfg(feature = "remote")]
-    #[error("topic subscriber `{topic}` did not start")]
-    TopicSubscriber {
-        /// The topic name whose subscription was refused.
-        topic: TopicName,
-        /// The underlying topic subscription refusal.
-        #[source]
-        error: Box<dyn core::error::Error + Send + Sync>,
-        /// Joined evidence of every started registration before this failure.
-        started: ShutdownReport,
-    },
 }

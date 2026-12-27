@@ -213,10 +213,7 @@ impl<A: Hosted> Resolution<A> {
             | Self::Regressed { .. }
             | Self::StorePoisoned => true,
             Self::Uncertain(append_error) => matches!(append_error, AppendError::Store(_)),
-            Self::Advance(advance_error) => matches!(
-                advance_error,
-                AdvanceError::Read(_) | AdvanceError::Uncertain(_) | AdvanceError::Policy(_)
-            ),
+            Self::Advance(advance_error) => advance_error.is_fatal_store_fault(),
             Self::ReminderStore(rem_error) => matches!(
                 rem_error,
                 MnesisRemindersError::Read(_)

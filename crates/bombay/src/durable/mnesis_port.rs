@@ -265,10 +265,10 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
         let next =
             Horizon::new(stream.as_bytes(), issued, expired).map_err(AdvanceError::Invalid)?;
         let result = ledger::advance(self.family.store.raw(), &stream, &next).await;
-        if matches!(
-            &result,
-            Err(AdvanceError::Read(_) | AdvanceError::Uncertain(_) | AdvanceError::Policy(_))
-        ) {
+        if result
+            .as_ref()
+            .is_err_and(AdvanceError::is_fatal_store_fault)
+        {
             self.escalate_fatal_fault();
         }
         result
@@ -282,10 +282,10 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
     ) -> Result<(), AdvanceError> {
         let stream = self.stream_key(id);
         let result = ledger::open_initial(self.family.store.raw(), &stream, first).await;
-        if matches!(
-            &result,
-            Err(AdvanceError::Read(_) | AdvanceError::Uncertain(_) | AdvanceError::Policy(_))
-        ) {
+        if result
+            .as_ref()
+            .is_err_and(AdvanceError::is_fatal_store_fault)
+        {
             self.escalate_fatal_fault();
         }
         result
