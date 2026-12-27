@@ -1,8 +1,6 @@
 //! Named startup builders and reusable groups of registrations
 //! ([`App::actor_built`] and [`App::install`]).
 
-use core::marker::PhantomData;
-
 use super::App;
 use super::identity::ApplicationIdentity;
 use super::registration::{Registration, Registrations};
@@ -190,7 +188,7 @@ where
                 actors: older_running,
                 custody,
                 mesh,
-                store: PhantomData,
+                store: &store_copy,
             };
             builder.build(&context).entry(&store_copy)
         }))

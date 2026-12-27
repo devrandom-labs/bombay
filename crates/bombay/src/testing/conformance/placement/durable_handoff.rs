@@ -12,9 +12,11 @@ use tokio::runtime::Handle as TokioHandle;
 
 use crate::address::ApplicationAddresses;
 use crate::application::MailboxCapacity;
+use crate::durable::family_port::{FamilyHandle, HostedFamily};
 use crate::durable::mnesis_port::Mnesis;
 use crate::durable::{
-    AssignedKeys, AuthorityError, EntityError, EntityRef, Namespace, Resolution, StoreConfig,
+    AssignedKeys, AuthorityError, Entities, EntityError, EntityRef, Namespace, Resolution,
+    StoreConfig,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{
@@ -190,18 +192,18 @@ pub async fn run_placement_durable_handoff_law<Backend: PolicyInbox + 'static>(
     let family_a = install_family(&port_a, &namespace, holder_a.clone(), &alloc_a, &executor);
     let family_b = install_family(&port_b, &namespace, holder_b.clone(), &alloc_b, &executor);
 
-    let ref_a = EntityRef::new(
+    let ref_a = Entities::<HandoffAccount>::new(FamilyHandle::new(HostedFamily::new(
         family_a.entities(),
         port_a,
-        EntityId::new(entity_id.clone()),
         alloc_a,
-    );
-    let ref_b = EntityRef::new(
+    )))
+    .get(entity_id.clone());
+    let ref_b = Entities::<HandoffAccount>::new(FamilyHandle::new(HostedFamily::new(
         family_b.entities(),
         port_b,
-        EntityId::new(entity_id),
         alloc_b,
-    );
+    )))
+    .get(entity_id);
 
     let outcome =
         exercise_live_handoff(&authority, &scope, &[&holder_a, &holder_b], &ref_a, &ref_b).await;
@@ -228,12 +230,12 @@ pub async fn run_placement_durable_handoff_law<Backend: PolicyInbox + 'static>(
     Ok(())
 }
 
-async fn exercise_live_handoff<Backend: PolicyInbox + 'static>(
+async fn exercise_live_handoff(
     authority: &ReferencePlacementAuthority,
     scope: &crate::ports::placement::PlacementScope,
     holders: &[&Holder; 2],
-    ref_a: &EntityRef<HandoffAccount, Backend, JsonCodec, ReferencePlacementAuthority>,
-    ref_b: &EntityRef<HandoffAccount, Backend, JsonCodec, ReferencePlacementAuthority>,
+    ref_a: &EntityRef<HandoffAccount>,
+    ref_b: &EntityRef<HandoffAccount>,
 ) -> Result<(), PlacementConformanceFailure<Infallible, PlacementFaultError<Infallible>>> {
     let holder_a = holders[0];
     let holder_b = holders[1];

@@ -1,6 +1,8 @@
 //! `Mnesis::activate`, `Mnesis::deliver_reminder`, and pre-execution active-claim verification
 //! (`REM-03`, `REM-05`, `REM-06`).
 
+use core::error::Error;
+
 use mnesis::Version;
 use mnesis_store::StreamKey;
 use mnesis_store::inbox::{CommandLookup, PolicyInbox};
@@ -12,13 +14,15 @@ use crate::ports::reminder::{
     ReminderRefusal, ReminderScheduleMachine,
 };
 
+use super::super::error_cause::SharedError;
+use super::super::family_port::ErasedCommand;
 use super::super::ledger::{self, Window};
 use super::super::mnesis_port::{
     Execution, FIRST_GENERATION, Fresh, HorizonBounds, IdOf, Mnesis, Offer, ProgressOf, Run, RunOf,
     RunPointMode, Session, Writer, WriterTarget,
 };
 use super::super::placement::{Assignments, PlacementScope};
-use super::super::{CommandOffer, Decide, EventCodec, Hosted, Resolution};
+use super::super::{CommandOffer, EventCodec, Hosted, Resolution};
 use super::{MnesisReminders, MnesisRemindersError};
 
 struct VerifyClaimInput<'a, Backend> {
@@ -30,16 +34,38 @@ struct VerifyClaimInput<'a, Backend> {
     horizon: &'a OwnedReminderHorizon,
 }
 
-enum VerifyClaimError<StoreError> {
+enum VerifyClaimError {
     Refused(ReminderRefusal),
-    Store(MnesisRemindersError<StoreError>),
+    Store(MnesisRemindersError<SharedError>),
+}
+
+impl VerifyClaimError {
+    fn store<StoreError: Error + Send + Sync + 'static>(
+        error: MnesisRemindersError<StoreError>,
+    ) -> Self {
+        Self::Store(match error {
+            MnesisRemindersError::Read(cause) => {
+                MnesisRemindersError::Read(SharedError::new(cause))
+            }
+            MnesisRemindersError::Commit(cause) => {
+                MnesisRemindersError::Commit(SharedError::append(cause))
+            }
+            MnesisRemindersError::WrongScope { deployment, family } => {
+                MnesisRemindersError::WrongScope { deployment, family }
+            }
+            MnesisRemindersError::Malformed(detail) => MnesisRemindersError::Malformed(detail),
+            MnesisRemindersError::HeadRegressed { expected, actual } => {
+                MnesisRemindersError::HeadRegressed { expected, actual }
+            }
+        })
+    }
 }
 
 /// Verify that `dispatch` still matches an actively claimed, uncancelled, unrescheduled reminder
 /// under `writer_epoch` before executing `A::handle` (`REM-06`).
 async fn verify_active_claim<Backend: PolicyInbox + 'static>(
     input: VerifyClaimInput<'_, Backend>,
-) -> Result<(), VerifyClaimError<Backend::Error>> {
+) -> Result<(), VerifyClaimError> {
     let VerifyClaimInput {
         reminders,
         stream,
@@ -55,14 +81,14 @@ async fn verify_active_claim<Backend: PolicyInbox + 'static>(
             scope_cache.rows.get(key).cloned()
         })
         .await
-        .map_err(VerifyClaimError::Store)?;
+        .map_err(VerifyClaimError::store)?;
     let synced_head =
         match cached_row {
             Some(mut row) => {
                 reminders
                     .sync_row_slots(scope, stream, key, &mut row)
                     .await
-                    .map_err(VerifyClaimError::Store)?;
+                    .map_err(VerifyClaimError::store)?;
                 Some(row.effective_head(key.clone()).map_err(|cause| {
                     VerifyClaimError::Store(MnesisRemindersError::Malformed(cause))
                 })?)
@@ -96,26 +122,27 @@ async fn verify_active_claim<Backend: PolicyInbox + 'static>(
     Ok(())
 }
 
-impl<Backend, A, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: crate::durable::replay::SnapshotPolicy<Backend, A, Codec>,
+    Mig: 'static,
 {
     async fn activate_cold_writer(
         &self,
         id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
-        writer: &mut Option<Writer<A, Codec>>,
+        writer: &mut Option<Writer<A>>,
         selected: Option<&PlacementScope>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        progress: &mut ProgressOf<A>,
+    ) -> RunOf<A> {
         let store = self.family.store.raw();
         let mut read = match ledger::read_policy(store, stream, None).await {
             Ok(read) => read,
-            Err(cause) => return Run::Done(Resolution::Read(cause)),
+            Err(cause) => return Run::Done(Resolution::Read(SharedError::new(cause))),
         };
         if read.policy.is_none() && read.epoch.is_none() && read.head.is_none() {
             if let Err(cause) = ledger::open_initial(store, stream, FIRST_GENERATION).await {
@@ -123,7 +150,7 @@ where
             }
             read = match ledger::read_policy(store, stream, None).await {
                 Ok(read) => read,
-                Err(cause) => return Run::Done(Resolution::Read(cause)),
+                Err(cause) => return Run::Done(Resolution::Read(SharedError::new(cause))),
             };
         }
         let window = match Window::read(stream.as_bytes(), read.policy) {
@@ -157,13 +184,13 @@ where
         &self,
         id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
-        active_writer: &mut Writer<A, Codec>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        active_writer: &mut Writer<A>,
+        progress: &mut ProgressOf<A>,
+    ) -> RunOf<A> {
         let store = self.family.store.raw();
         let post_read = match ledger::read_policy(store, stream, None).await {
             Ok(read) => read,
-            Err(cause) => return Run::Done(Resolution::Read(cause)),
+            Err(cause) => return Run::Done(Resolution::Read(SharedError::new(cause))),
         };
         if let Err(run) = Self::check_writer(
             active_writer,
@@ -211,9 +238,9 @@ where
     /// and zero epoch bump, while re-hydrating `Cache::Reload` and preserving `Cache::Quarantined`).
     pub(in crate::durable) async fn activate(
         &self,
-        session: &mut Session<A, Codec>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        session: &mut Session<A>,
+        progress: &mut ProgressOf<A>,
+    ) -> RunOf<A> {
         let Session { id, stream, writer } = session;
         let selected = match self.check_scope(id, progress.host()) {
             Ok(scope) => scope,
@@ -232,9 +259,9 @@ where
         &self,
         stream: &StreamKey,
         dispatch: &ReminderDispatch,
-        writer: &Writer<A, Codec>,
+        writer: &Writer<A>,
         horizon_bounds: Option<HorizonBounds>,
-    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
+    ) -> Result<(), RunOf<A>> {
         let Some(bounds) = horizon_bounds else {
             return Err(Run::Done(Resolution::ReminderStore(
                 MnesisRemindersError::Malformed(
@@ -278,11 +305,11 @@ where
     /// (`REM-05`, `REM-06`).
     pub(in crate::durable) async fn deliver_reminder(
         &self,
-        session: &mut Session<A, Codec>,
+        session: &mut Session<A>,
         dispatch: &ReminderDispatch,
-        command: Box<dyn Decide<A>>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        command: ErasedCommand<A>,
+        progress: &mut ProgressOf<A>,
+    ) -> RunOf<A> {
         if dispatch.scope() != &self.outbox_scope(&session.id) {
             return Run::Done(Resolution::ReminderRefused(
                 ReminderRefusal::WrongAuthorityScope,
@@ -321,10 +348,10 @@ where
                 mismatch,
             )));
         }
-        if let Err(run) = Self::check_point(writer.as_mut(), &point, Some(command.as_ref())) {
+        if let Err(run) = Self::check_point(writer.as_mut(), &point, Some(&command)) {
             return run;
         }
-        let fresh = match Self::classify(stream, &offer, point, progress) {
+        let fresh = match Self::classify(stream, &offer, point) {
             Ok(fresh) => fresh,
             Err(result) => return Run::Done(result),
         };

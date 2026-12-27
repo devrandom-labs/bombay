@@ -2,7 +2,6 @@ use core::convert::Infallible;
 
 use bombay::prelude::{ReadOnlyEntities, ReadOnlyEntityRef};
 use mnesis::{AggregateState, DomainEvent, Events, Handle};
-use mnesis_store::inbox::PolicyInbox;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, DomainEvent)]
@@ -36,17 +35,17 @@ impl Handle<Bump> for Counter {
     }
 }
 
-fn family_reads<Backend: PolicyInbox + 'static>(counters: &ReadOnlyEntities<Counter, Backend>) {
-    let _one: ReadOnlyEntityRef<Counter, Backend> = counters.clone().read_only().get("one");
+fn family_reads(counters: &ReadOnlyEntities<Counter>) {
+    let _one: ReadOnlyEntityRef<Counter> = counters.clone().read_only().get("one");
 }
 
-fn family_writes<Backend: PolicyInbox + 'static>(counters: &ReadOnlyEntities<Counter, Backend>) {
+fn family_writes(counters: &ReadOnlyEntities<Counter>) {
     counters.passivate(&"one".to_owned());
     counters.retire(&"one".to_owned());
 }
 
-fn entity_reads<Backend: PolicyInbox + 'static>(counter: &ReadOnlyEntityRef<Counter, Backend>) {
-    let _again: ReadOnlyEntityRef<Counter, Backend> = counter.clone().read_only();
+fn entity_reads(counter: &ReadOnlyEntityRef<Counter>) {
+    let _again: ReadOnlyEntityRef<Counter> = counter.clone().read_only();
     let _reads = (
         counter.state(),
         counter.version(),
@@ -55,7 +54,7 @@ fn entity_reads<Backend: PolicyInbox + 'static>(counter: &ReadOnlyEntityRef<Coun
     );
 }
 
-fn entity_writes<Backend: PolicyInbox + 'static>(counter: &ReadOnlyEntityRef<Counter, Backend>) {
+fn entity_writes(counter: &ReadOnlyEntityRef<Counter>) {
     counter.handle(Bump);
     counter.handle_with_id((), &[], Bump);
     counter.handle_with_outbox(Bump, &[]);

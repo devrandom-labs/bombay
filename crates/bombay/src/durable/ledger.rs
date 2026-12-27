@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::domain::durable::{Horizon, HorizonError};
 
 use super::command::PreparedWrite;
+use super::error_cause::SharedError;
 use super::outbox::{outbox_delivery_command_id, outbox_delivery_command_key};
 use super::reminder::{reminder_delivery_command_id, reminder_delivery_command_key};
 use super::{
@@ -76,9 +77,7 @@ fn command_id(command: OrdinaryCommandId) -> [u8; 32] {
     id
 }
 
-pub(super) fn issue<StoreError>(
-    generation: CommandGeneration,
-) -> Result<OrdinaryCommandId, IssueError<StoreError>> {
+pub(super) fn issue(generation: CommandGeneration) -> Result<OrdinaryCommandId, IssueError> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(IssueError::Random)?;
     let discriminator = NonZeroU128::new(OrdinaryCommandId::clear_reserved_bit(
@@ -97,8 +96,8 @@ pub enum PolicyError {
     Invalid(HorizonError),
 }
 
-/// The original opaque bytes of a malformed policy.
-pub struct PolicyValueEvidence(pub PolicyValue);
+/// The original opaque bytes of a malformed policy (boxed so `EntityError<A>` stays compact).
+pub struct PolicyValueEvidence(pub Box<PolicyValue>);
 
 impl core::fmt::Debug for PolicyValueEvidence {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -111,8 +110,8 @@ impl core::fmt::Debug for PolicyValueEvidence {
 
 /// A command ID could not be issued from the persisted window.
 #[derive(Debug)]
-pub enum IssueError<StoreError> {
-    Read(StoreError),
+pub enum IssueError {
+    Read(SharedError),
     Policy(PolicyError),
     UnexpectedLookup,
     Closed { through: CommandGeneration },
@@ -133,13 +132,13 @@ impl<'scope> Window<'scope> {
     ) -> Result<Self, PolicyError> {
         let Policy { revision, value } = policy.ok_or(PolicyError::Missing)?;
         let Some((&POLICY_FORMAT, encoded)) = value.as_slice().split_first() else {
-            return Err(PolicyError::Malformed(PolicyValueEvidence(value)));
+            return Err(PolicyError::Malformed(PolicyValueEvidence(Box::new(value))));
         };
         let ([issued, expired], []) = encoded.as_chunks::<8>() else {
-            return Err(PolicyError::Malformed(PolicyValueEvidence(value)));
+            return Err(PolicyError::Malformed(PolicyValueEvidence(Box::new(value))));
         };
         let Some(issued) = NonZeroU64::new(u64::from_be_bytes(*issued)) else {
-            return Err(PolicyError::Malformed(PolicyValueEvidence(value)));
+            return Err(PolicyError::Malformed(PolicyValueEvidence(Box::new(value))));
         };
         let expired = NonZeroU64::new(u64::from_be_bytes(*expired));
         let current = Horizon::new(
@@ -165,8 +164,8 @@ pub(super) fn encode(window: &Horizon<&[u8]>) -> PolicyValue {
 
 /// Result of a policy compare-and-set. Reread before using an uncertain advancement.
 #[derive(Debug)]
-pub enum AdvanceError<StoreError> {
-    Read(StoreError),
+pub enum AdvanceError {
+    Read(SharedError),
     Policy(PolicyError),
     UnexpectedLookup,
     MissingOnExistingStream {
@@ -179,7 +178,7 @@ pub enum AdvanceError<StoreError> {
         current: Option<PolicyRevision>,
     },
     Exhausted,
-    Uncertain(StoreError),
+    Uncertain(SharedError),
     InvalidRevision {
         expected: Option<PolicyRevision>,
         returned: PolicyChange,
@@ -190,10 +189,10 @@ pub(super) async fn advance<Backend: PolicyInbox>(
     store: &Backend,
     stream: &StreamKey,
     proposed: &Horizon<&[u8]>,
-) -> Result<PolicyRevision, AdvanceError<Backend::Error>> {
+) -> Result<PolicyRevision, AdvanceError> {
     let read = read_policy(store, stream, None)
         .await
-        .map_err(AdvanceError::Read)?;
+        .map_err(|cause| AdvanceError::Read(SharedError::new(cause)))?;
     if read.command.is_some() {
         return Err(AdvanceError::UnexpectedLookup);
     }
@@ -227,10 +226,10 @@ pub(super) async fn open_initial<Backend: PolicyInbox>(
     store: &Backend,
     stream: &StreamKey,
     first: CommandGeneration,
-) -> Result<(), AdvanceError<Backend::Error>> {
+) -> Result<(), AdvanceError> {
     let read = read_policy(store, stream, None)
         .await
-        .map_err(AdvanceError::Read)?;
+        .map_err(|cause| AdvanceError::Read(SharedError::new(cause)))?;
     if read.command.is_some() {
         return Err(AdvanceError::UnexpectedLookup);
     }
@@ -259,11 +258,11 @@ async fn compare<Backend: PolicyInbox>(
     stream: &StreamKey,
     expected: Option<PolicyRevision>,
     proposed: &Horizon<&[u8]>,
-) -> Result<PolicyRevision, AdvanceError<Backend::Error>> {
+) -> Result<PolicyRevision, AdvanceError> {
     let change = store
         .compare_policy(stream, expected, encode(proposed))
         .await
-        .map_err(AdvanceError::Uncertain)?;
+        .map_err(|cause| AdvanceError::Uncertain(SharedError::new(cause)))?;
     let successor = PolicyChange::compare(expected, expected);
     match change {
         PolicyChange::Applied(revision) if change == successor => Ok(revision),
@@ -342,12 +341,12 @@ pub(super) async fn transfer<Backend: PolicyInbox>(
     store: &Backend,
     stream: &StreamKey,
     prior: Option<HostingEpoch>,
-) -> Result<HostingEpoch, TransferError<Backend::Error>> {
+) -> Result<HostingEpoch, TransferError> {
     let expected = prior.map(HostingEpoch::get);
     let reply = store
         .transfer_authority(stream, expected)
         .await
-        .map_err(TransferError::Uncertain)?;
+        .map_err(|cause| TransferError::Uncertain(SharedError::new(cause)))?;
     let successor = AuthorityChange::compare(expected, expected);
     match reply {
         AuthorityChange::Advanced(epoch) if reply == successor => Ok(HostingEpoch::new(epoch)),
@@ -363,14 +362,14 @@ pub(super) async fn transfer<Backend: PolicyInbox>(
 
 /// The store did not confirm the requested successor epoch.
 #[derive(Debug)]
-pub enum TransferError<StoreError> {
+pub enum TransferError {
     Mismatch { current: Option<HostingEpoch> },
     Exhausted,
-    Uncertain(StoreError),
+    Uncertain(SharedError),
     Invalid { returned: AuthorityChange },
 }
 
-pub(super) enum Submission<Position, StoreError> {
+pub(super) enum Submission<Position> {
     Committed(CommandReceipt<Position>),
     Replayed(RecordedCommand<Position>),
     ConflictingPayload,
@@ -379,7 +378,7 @@ pub(super) enum Submission<Position, StoreError> {
     Conflict { actual: Option<Version> },
     Regressed { actual: Option<Version> },
     Invalid(InboxViolation),
-    Uncertain(AppendError<StoreError>),
+    Uncertain(AppendError<SharedError>),
 }
 
 pub(super) struct Fence {
@@ -393,7 +392,7 @@ pub(super) async fn submit<Backend: PolicyInbox>(
     stream: &StreamKey,
     fence: Fence,
     write: PreparedWrite<'_>,
-) -> Submission<Backend::AllPosition, Backend::Error> {
+) -> Submission<Backend::AllPosition> {
     let Fence {
         key,
         revision,
@@ -465,6 +464,6 @@ pub(super) async fn submit<Backend: PolicyInbox>(
                 Submission::Conflict { actual }
             }
         }
-        Err(cause) => Submission::Uncertain(cause),
+        Err(cause) => Submission::Uncertain(SharedError::append(cause)),
     }
 }

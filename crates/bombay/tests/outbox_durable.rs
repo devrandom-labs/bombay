@@ -1998,13 +1998,13 @@ impl fmt::Display for LocalTransportError {
 
 impl std::error::Error for LocalTransportError {}
 
-struct DirectRecipientTransport<Backend: PolicyInbox + 'static> {
-    recipient: bombay::durable::EntityRef<RecipientAccount, Backend>,
+struct DirectRecipientTransport {
+    recipient: bombay::durable::EntityRef<RecipientAccount>,
     drop_first_reply: AtomicBool,
     deliver_calls: AtomicUsize,
 }
 
-impl<Backend: PolicyInbox + 'static> OutboxTransportPort for DirectRecipientTransport<Backend> {
+impl OutboxTransportPort for DirectRecipientTransport {
     type Error = LocalTransportError;
 
     async fn publish(&self, dispatch: &OutboxDispatch) -> Result<PublicationOutcome, Self::Error> {
@@ -2546,7 +2546,7 @@ async fn write_corrupt_head_slot(
 async fn assert_corrupt_head_case_rejected(
     store: &Store<InMemoryStore>,
     outbox: &MnesisOutbox<InMemoryStore>,
-    origin: &bombay::durable::EntityRef<OriginAccount, InMemoryStore>,
+    origin: &bombay::durable::EntityRef<OriginAccount>,
     entity_name: &str,
     rcpt: OwnedStreamScope,
     bad_json: &str,
@@ -3415,7 +3415,7 @@ async fn step_reconciled_transition(
 }
 
 async fn step_deliver_to_recipient(
-    rcpt: &bombay::durable::EntityRef<RecipientAccount, InMemoryStore>,
+    rcpt: &bombay::durable::EntityRef<RecipientAccount>,
     token: &OwnedDeliveryToken,
     duplicate: bool,
     tracker: &mut ModelTracker,
@@ -3446,7 +3446,7 @@ async fn step_deliver_to_recipient(
 async fn verify_final_model_state(
     store: Store<InMemoryStore>,
     addressing: OutboxStreamAddressing,
-    rcpt: &bombay::durable::EntityRef<RecipientAccount, InMemoryStore>,
+    rcpt: &bombay::durable::EntityRef<RecipientAccount>,
     token: &OwnedDeliveryToken,
     reconciled_token: &OwnedDeliveryToken,
     tracker: &ModelTracker,

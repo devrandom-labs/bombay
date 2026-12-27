@@ -1172,7 +1172,7 @@ mod durable_handoff {
         start_router,
     };
 
-    type LedgerRef = EntityRef<Ledger, InMemoryStore, JsonCodec, InMemoryPlacementAuthority>;
+    type LedgerRef = EntityRef<Ledger>;
 
     #[derive(Debug, Deserialize, Serialize, DomainEvent)]
     enum LedgerEvent {

@@ -10,7 +10,6 @@ mod application_support;
 #[cfg(feature = "remote")]
 mod network_support;
 
-use core::convert::Infallible;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -19,8 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use application_support::within;
 use bombay::durable::{
-    AuthorityError, BackendSnapshots, Decision, Entities, EntityError, Hosted, Resolution,
-    StoreConfig, StoreFaultEscalation,
+    AuthorityError, Decision, Entities, EntityError, Hosted, Resolution, StoreConfig,
+    StoreFaultEscalation,
 };
 use bombay::entity::EntityCapacity;
 use bombay::ports::outbox::{
@@ -43,7 +42,7 @@ use mnesis_store::inbox::{
     GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
-use mnesis_store::{AppendError, JsonCodec, PendingBatch, RawEventStore, Store, StreamKey};
+use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Barrier, Notify, RwLock};
 
@@ -689,12 +688,12 @@ impl OutboxTransportPort for RecordingOutboxTarget {
 }
 
 #[derive(Clone)]
-struct EntityReminderTarget<Backend: PolicyInbox + 'static> {
-    entities: Arc<OnceLock<Entities<DurableCounter, Backend>>>,
+struct EntityReminderTarget {
+    entities: Arc<OnceLock<Entities<DurableCounter>>>,
     fired_notify: Arc<Notify>,
 }
 
-impl<Backend: PolicyInbox + 'static> ReminderDeliveryPort for EntityReminderTarget<Backend> {
+impl ReminderDeliveryPort for EntityReminderTarget {
     type Error = AdapterError;
 
     async fn deliver(
@@ -754,7 +753,7 @@ async fn verify_live_wakesource_drivers(path: &std::path::Path) {
         published_payloads: Arc::clone(&payloads),
         notified: Arc::clone(&outbox_notify),
     };
-    let reminder_target = EntityReminderTarget::<FjallStore> {
+    let reminder_target = EntityReminderTarget {
         entities: Arc::clone(&entities_slot),
         fired_notify: Arc::clone(&reminder_notify),
     };
@@ -859,7 +858,7 @@ async fn verify_reopen_catchup_drivers(path: &std::path::Path) {
                         published_payloads: Arc::clone(&reopen_payloads),
                         notified: Arc::clone(&reopen_outbox_notify),
                     })
-                    .with_reminder_target(EntityReminderTarget::<FjallStore> {
+                    .with_reminder_target(EntityReminderTarget {
                         entities: Arc::clone(&reopen_entities_slot),
                         fired_notify: Arc::clone(&reopen_rem_notify),
                     }),
@@ -1176,10 +1175,8 @@ async fn b19_a_snapshot_answers_a_cold_read_with_its_exact_version() {
     within(app.shutdown()).await.expect("clean shutdown");
 }
 
-type SnapshottedCounters =
-    ReadOnlyEntities<DurableCounter, FjallStore, JsonCodec, Infallible, BackendSnapshots>;
-type SnapshottedCounter =
-    ReadOnlyEntityRef<DurableCounter, FjallStore, JsonCodec, Infallible, BackendSnapshots>;
+type SnapshottedCounters = ReadOnlyEntities<DurableCounter>;
+type SnapshottedCounter = ReadOnlyEntityRef<DurableCounter>;
 
 struct Observer {
     counters: SnapshottedCounters,

@@ -343,7 +343,6 @@ impl<Id: AsRef<[u8]> + Sync> Assignments<Id> for Authority {
 
 #[cfg(test)]
 mod tests {
-    use crate::durable::mnesis_port::ResolutionOf;
     use crate::durable::placement::AdmissionRefusal;
     use crate::durable::{AssignedKeys, AuthorityError, DurableRequest, Resolution, TransferError};
     use crate::entity::durable::{Answer, DurableCall, DurableEntity};
@@ -353,13 +352,13 @@ mod tests {
     use mnesis_store::inbox::{AuthorityChange, CommandInbox, PolicyInbox};
     use mnesis_store::{RawEventStore, Store};
 
-    use super::super::super::{CallEntity, Codec, Gate as WorkGate, Live};
+    use super::super::super::{CallEntity, Gate as WorkGate, Live};
     use super::super::inbox::{Acknowledgement, Fault, Observed};
     use super::super::{CHANGE, FIRST, Observations, Wallet, WalletPort, assigned, execute, offer};
     use super::*;
 
     type Port = WalletPort<Observed, String, Authority>;
-    type Response = ResolutionOf<Observed, Wallet<String>, Codec, Authority>;
+    type Response = Resolution<Wallet<String>>;
 
     fn request(id: u128, observe: &Arc<Observations>) -> DurableRequest<Wallet<String>> {
         execute(offer(FIRST, id, CHANGE), observe)
@@ -513,8 +512,11 @@ mod tests {
             let Resolution::Authority(AuthorityError::Reserve(actual)) = result else {
                 panic!("the reservation owner must deny before native transfer");
             };
+            let actual = actual
+                .downcast_ref::<Refusal>()
+                .expect("the reservation owner's own refusal");
             assert_eq!(
-                core::mem::discriminant(&actual),
+                core::mem::discriminant(actual),
                 core::mem::discriminant(&denial)
             );
             assert_eq!(counts.transfers.load(Ordering::Relaxed), 0);
@@ -651,11 +653,12 @@ mod tests {
         let Resolution::Authority(AuthorityError::Transfer {
             prior: Some(prior),
             reservation: Some(reservation),
-            cause: TransferError::Uncertain(Fault::LostTransfer),
+            cause: TransferError::Uncertain(cause),
         }) = result
         else {
             panic!("the lost acknowledgement retains the exact pending reservation")
         };
+        assert!(matches!(cause.downcast_ref(), Some(Fault::LostTransfer)));
         assert_eq!(prior, fifth);
         assert_eq!(reservation.target().epoch, sixth);
         assert_eq!(reservation.target().holder, authority.holder);
@@ -907,14 +910,15 @@ mod binary {
             .await
             .expect("native binary write");
         let Answer::Outcome(Resolution::Committed {
-            answer,
+            accepted,
+            version,
             receipt_check: Ok(()),
         }) = result
         else {
             panic!("the binary-keyed write commits")
         };
-        assert_eq!(answer.receipt.version, Version::new(2));
-        assert_eq!(answer.accepted, Accepted::Changed(Counter(2)));
+        assert_eq!(version, Version::new(2));
+        assert_eq!(accepted, Accepted::Changed(Counter(2)));
         assert_eq!(counts.transfers.load(Ordering::Relaxed), 1);
         assert_eq!(counts.submits.load(Ordering::Relaxed), 1);
         {

@@ -14,6 +14,7 @@ use mnesis_store::bytes::Bytes;
 use mnesis_store::{Decode, Encode};
 
 use command::DecidedEvents;
+use family_port::ErasedCommand;
 
 pub use crate::application::{
     AggregateHosting, ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver,
@@ -35,6 +36,7 @@ pub use aggregate::{
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{PrepareError, ReceiptMismatch};
 pub use entities::{Entities, ReadOnlyEntities};
+pub use error_cause::{RecordedPosition, SharedError};
 pub use event_store::{
     ConfiguredStore, FromBackend, FromConfig, FromStore, IntoEventStore, StoreConfig, StoreOf,
 };
@@ -42,7 +44,7 @@ pub use fault_escalation::StoreFaultEscalation;
 pub use ledger::{
     AdvanceError, InboxViolation, IssueError, PolicyError, PolicyValueEvidence, TransferError,
 };
-pub use migration::QuiesceError;
+pub use migration::{NoMigration, QuiesceError, WithMigration};
 pub use mnesis_port::{
     AssignedKeys, AuthorityError, Evidence, Namespace, RecordError, Resolution, ScopeError,
 };
@@ -56,10 +58,12 @@ pub use stream_source::MnesisStreamSource;
 mod aggregate;
 pub(crate) mod command;
 mod entities;
+mod error_cause;
 mod event_store;
+pub(crate) mod family_port;
 pub(crate) mod fault_escalation;
 pub(crate) mod ledger;
-mod migration;
+pub(crate) mod migration;
 mod mnesis_claim;
 pub(crate) mod mnesis_port;
 pub(crate) mod mnesis_types;
@@ -124,11 +128,11 @@ impl<Value> Accepted<Value> {
 }
 
 /// A store-confirmed answer and the native receipt that proves it.
-pub struct ConfirmedAnswer<Value, Position> {
+pub(crate) struct ConfirmedAnswer<Value, Position> {
     /// Whether the command appended events, and its value.
-    pub accepted: Accepted<Value>,
+    pub(crate) accepted: Accepted<Value>,
     /// The native receipt of the guarded commit.
-    pub receipt: mnesis_store::inbox::CommandReceipt<Position>,
+    pub(crate) receipt: mnesis_store::inbox::CommandReceipt<Position>,
 }
 
 /// An aggregate Bombay can host: each answer carries a clone of its state.
@@ -410,12 +414,12 @@ pub(crate) enum DurableRequest<A: Aggregate> {
     /// Decide and commit one typed command.
     Execute {
         offer: CommandOffer,
-        command: Box<dyn Decide<A>>,
+        command: ErasedCommand<A>,
     },
     /// Verify an active claimed reminder and commit its correlated delivery command (`REM-05`, `REM-06`).
     DeliverReminder {
         dispatch: Box<ReminderDispatch>,
-        command: Box<dyn Decide<A>>,
+        command: ErasedCommand<A>,
     },
     /// Read the recorded outcome of an earlier command.
     Recover(CommandOffer),

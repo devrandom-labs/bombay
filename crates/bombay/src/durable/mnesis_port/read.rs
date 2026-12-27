@@ -10,29 +10,31 @@ use mnesis_store::inbox::{CommandLookup, PolicyInbox, PolicyRead};
 use crate::entity::{EntityId, Scans};
 
 use super::super::command::PrepareError;
+use super::super::error_cause::SharedError;
 use super::super::ledger::{self, Point};
 use super::super::placement::Assignments;
 use super::super::replay::{self, ReplayError, SnapshotPolicy};
 use super::super::{EventCodec, Hosted, HostingEpoch, VersionedState};
 use super::{
-    Cache, FIRST_GENERATION, Fresh, IdOf, Mnesis, Offer, ProgressOf, Resolution, ResolutionOf, Run,
-    RunOf, RunPointMode, Session, Writer,
+    Cache, FIRST_GENERATION, Fresh, IdOf, Mnesis, Offer, ProgressOf, Resolution, Run, RunOf,
+    RunPointMode, Session, Writer,
 };
 
-impl<Backend, A, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
+    Mig: 'static,
 {
     pub(in crate::durable) async fn read_run_point(
         &self,
         stream: &StreamKey,
         offer: &Offer<'_>,
         mode: RunPointMode,
-    ) -> Result<Point<Backend::AllPosition>, ResolutionOf<Backend, A, Codec, Authority>> {
+    ) -> Result<Point<Backend::AllPosition>, Resolution<A>> {
         let point = self.point(stream, offer.key).await?;
         let is_pristine = !matches!(mode, RunPointMode::Loaded)
             && point.policy.is_none()
@@ -64,9 +66,9 @@ where
     /// replay a private root when this activation has not written yet. Never writes.
     pub(super) async fn current(
         &self,
-        session: &mut Session<A, Codec>,
-        progress: &ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        session: &mut Session<A>,
+        progress: &ProgressOf<A>,
+    ) -> RunOf<A> {
         let Session { id, stream, writer } = session;
         let observed = match self.observe(id, stream, progress).await {
             Ok(observed) => observed,
@@ -107,9 +109,9 @@ where
     /// Never writes.
     pub(super) async fn version(
         &self,
-        session: &mut Session<A, Codec>,
-        progress: &ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        session: &mut Session<A>,
+        progress: &ProgressOf<A>,
+    ) -> RunOf<A> {
         let Session { id, stream, writer } = session;
         let observed = match self.observe(id, stream, progress).await {
             Ok(observed) => observed,
@@ -132,24 +134,24 @@ where
         &self,
         id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
-        progress: &ProgressOf<Backend, A, Codec, Authority>,
-    ) -> Result<PolicyRead<Backend::AllPosition>, ResolutionOf<Backend, A, Codec, Authority>> {
+        progress: &ProgressOf<A>,
+    ) -> Result<PolicyRead<Backend::AllPosition>, Resolution<A>> {
         self.check_scope(id, progress.host())
             .map_err(Resolution::Authority)?;
         ledger::read_policy(self.family.store.raw(), stream, None)
             .await
-            .map_err(Resolution::Read)
+            .map_err(|cause| Resolution::Read(SharedError::new(cause)))
     }
 
     /// The writer's verified root, admitted and caught up to `observed`.
     async fn fenced_root<'writer>(
         &self,
-        writer: &'writer mut Writer<A, Codec>,
+        writer: &'writer mut Writer<A>,
         id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
         observed: &PolicyRead<Backend::AllPosition>,
         scans: &Scans,
-    ) -> Result<&'writer AggregateRoot<A>, RunOf<Backend, A, Codec, Authority>> {
+    ) -> Result<&'writer AggregateRoot<A>, RunOf<A>> {
         let fresh = Fresh {
             epoch: observed.epoch.map(HostingEpoch::new),
             head: observed.head,
@@ -163,7 +165,7 @@ where
         Ok(root)
     }
 
-    fn versioned_state(root: &AggregateRoot<A>) -> RunOf<Backend, A, Codec, Authority> {
+    fn versioned_state(root: &AggregateRoot<A>) -> RunOf<A> {
         Run::Done(match root.state() {
             Ok(state) => Resolution::Current(VersionedState {
                 state: state.clone(),
@@ -175,12 +177,12 @@ where
 
     pub(in crate::durable) async fn load(
         &self,
-        writer: &mut Writer<A, Codec>,
+        writer: &mut Writer<A>,
         id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
         fresh: &Fresh,
         scans: &Scans,
-    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
+    ) -> Result<(), RunOf<A>> {
         Self::check_writer(writer, fresh.epoch, fresh.head)?;
         self.admit(&mut writer.claim).await?;
         writer.discard_behind_floor();

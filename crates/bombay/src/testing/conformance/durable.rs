@@ -55,6 +55,7 @@ mod faults;
 mod laws_core;
 mod laws_effects;
 mod laws_fencing;
+mod laws_recovery;
 mod model;
 
 pub use faults::{
@@ -79,7 +80,8 @@ use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
 use crate::application::{App, RunningApp};
 use crate::durable::{
     AdvanceError, AuthorityError, ConfiguredStore, EntityError, EventCodec, Hosted, IssueError,
-    MnesisOutboxError, MnesisRemindersError, Resolution, StoreConfig, TransferError, Uncertainty,
+    MnesisOutboxError, MnesisRemindersError, Resolution, SharedError, StoreConfig, TransferError,
+    Uncertainty,
 };
 use crate::{ShutdownError, StartupError};
 
@@ -390,6 +392,10 @@ pub enum DurableConformanceFailure<SetupError, StoreError> {
     /// A direct store operation failed unexpectedly (cause preserved without erasure).
     #[error("store operation failed unexpectedly")]
     Store(#[source] Box<StoreError>),
+    /// The store failed under an aggregate call; `cause.downcast_ref::<StoreError>()` returns
+    /// the backend's own error.
+    #[error("store operation failed under an aggregate call")]
+    EntityStore(#[source] SharedError),
     /// Starting a Bombay `App` over the fixture's store failed.
     #[error("application startup failed")]
     AppStartup(#[source] Box<StartupError>),
@@ -453,8 +459,8 @@ async fn execute_law<Fixture: DurableFixture>(
     match law {
         DurableLaw::Dur05AtomicBatch => laws_core::verify_dur05(&instance).await,
         DurableLaw::Dur07ConflictAndUncertainty => laws_core::verify_dur07(&instance).await,
-        DurableLaw::Dur09CrashReopenRecovery => laws_core::verify_dur09(&instance).await,
-        DurableLaw::Dur10SchemaUpcastAndQuarantine => laws_core::verify_dur10(&instance).await,
+        DurableLaw::Dur09CrashReopenRecovery => laws_recovery::verify_dur09(&instance).await,
+        DurableLaw::Dur10SchemaUpcastAndQuarantine => laws_recovery::verify_dur10(&instance).await,
         DurableLaw::Dur13StaleEpochFencing => laws_fencing::verify_dur13(&instance).await,
         DurableLaw::Dur17SnapshotAndWakeSurvival => laws_fencing::verify_dur17(&instance).await,
         DurableLaw::Dur18PostCommitReadYourWrites => laws_fencing::verify_dur18(&instance).await,
@@ -478,16 +484,6 @@ type LawResult<Instance, Output = ()> = Result<Output, LawFailure<Instance>>;
 type GuardedCommitResult<Instance> = Result<
     GuardedCommit<<<Instance as DurableInstance>::Backend as RawEventStore>::AllPosition>,
     AppendError<<<Instance as DurableInstance>::Backend as RawEventStore>::Error>,
->;
-
-type FaultEntityResult<Instance, Output> = Result<
-    Output,
-    EntityError<
-        CommitFaultStore<<Instance as DurableInstance>::Backend>,
-        LedgerAccount,
-        mnesis_store::JsonCodec,
-        core::convert::Infallible,
-    >,
 >;
 
 fn setup_failure<SetupError, StoreError>(
@@ -550,13 +546,7 @@ trait ResolutionLabel {
     fn variant_label(&self) -> &'static str;
 }
 
-impl<Backend, A, Codec, AuthorityCause> ResolutionLabel
-    for Resolution<Backend, A, Codec, AuthorityCause>
-where
-    Backend: RawEventStore,
-    A: Hosted,
-    Codec: EventCodec<A>,
-{
+impl<A: Hosted> ResolutionLabel for Resolution<A> {
     fn variant_label(&self) -> &'static str {
         match self {
             Self::Committed { .. } => "Resolution::Committed",
@@ -568,7 +558,7 @@ where
             Self::WriterNotActive { .. } => "Resolution::WriterNotActive",
             Self::ReminderRefused(_) => "Resolution::ReminderRefused",
             Self::ReminderStore(_) => "Resolution::ReminderStore",
-            Self::Recovered(_) => "Resolution::Recovered",
+            Self::Recovered { .. } => "Resolution::Recovered",
             Self::Missing => "Resolution::Missing",
             Self::Advance(_) => "Resolution::Advance",
             Self::Retention(_) => "Resolution::Retention",
@@ -631,75 +621,31 @@ where
     }
 }
 
-fn extract_entity_error<SetupError, StoreError, Agg, Codec, Authority>(
+/// Attribute an aggregate call's failure: `on_store_cause` receives the shared store cause.
+fn attribute_entity_error<Agg: Hosted, SetupError, StoreError>(
     context: &'static str,
-    err: EntityError<impl RawEventStore<Error = StoreError>, Agg, Codec, Authority>,
-) -> DurableConformanceFailure<SetupError, StoreError>
-where
-    Agg: Hosted,
-    Codec: EventCodec<Agg>,
-    Authority: crate::durable::placement::Assignments<Agg::Id>,
-{
-    match err {
-        EntityError::Uncertain {
-            cause: Uncertainty::Store(AppendError::Store(cause)),
-            ..
-        }
-        | EntityError::UncertainDelivery {
-            cause: Uncertainty::Store(AppendError::Store(cause)),
-            ..
-        }
-        | EntityError::UncertainReminder {
-            cause: Uncertainty::Store(AppendError::Store(cause)),
-            ..
-        }
-        | EntityError::Issue(IssueError::Read(cause))
-        | EntityError::Advance(AdvanceError::Read(cause) | AdvanceError::Uncertain(cause)) => {
-            DurableConformanceFailure::Store(Box::new(cause))
-        }
-        EntityError::Store(resolution) => match *resolution {
-            Resolution::Read(cause)
-            | Resolution::ReplayRead { cause, .. }
-            | Resolution::Advance(AdvanceError::Read(cause) | AdvanceError::Uncertain(cause))
-            | Resolution::Authority(AuthorityError::Transfer {
-                cause: TransferError::Uncertain(cause),
-                ..
-            })
-            | Resolution::Uncertain(AppendError::Store(cause)) => {
-                DurableConformanceFailure::Store(Box::new(cause))
-            }
-            Resolution::ReminderStore(cause) => map_reminder_error(context, cause),
-            other => unexpected_outcome(context, other.variant_label()),
-        },
-        other => unexpected_outcome(context, other),
-    }
-}
-
-fn extract_fault_entity_error<SetupError, StoreError>(
-    context: &'static str,
-    err: EntityError<
-        CommitFaultStore<impl PolicyInbox<Error = StoreError> + 'static>,
-        LedgerAccount,
-        mnesis_store::JsonCodec,
-        core::convert::Infallible,
-    >,
+    err: EntityError<Agg>,
+    on_store_cause: impl FnOnce(SharedError) -> DurableConformanceFailure<SetupError, StoreError>,
 ) -> DurableConformanceFailure<SetupError, StoreError> {
     match err {
         EntityError::Uncertain {
-            cause: Uncertainty::Store(AppendError::Store(cause)),
+            cause: Uncertainty::Store(append_err),
             ..
         }
         | EntityError::UncertainDelivery {
-            cause: Uncertainty::Store(AppendError::Store(cause)),
+            cause: Uncertainty::Store(append_err),
             ..
         }
         | EntityError::UncertainReminder {
-            cause: Uncertainty::Store(AppendError::Store(cause)),
+            cause: Uncertainty::Store(append_err),
             ..
-        }
-        | EntityError::Issue(IssueError::Read(cause))
+        } => match *append_err {
+            AppendError::Store(cause) => on_store_cause(cause),
+            other => unexpected_outcome(context, other),
+        },
+        EntityError::Issue(IssueError::Read(cause))
         | EntityError::Advance(AdvanceError::Read(cause) | AdvanceError::Uncertain(cause)) => {
-            extract_commit_fault_error(cause)
+            on_store_cause(cause)
         }
         EntityError::Store(resolution) => match *resolution {
             Resolution::Read(cause)
@@ -713,11 +659,26 @@ fn extract_fault_entity_error<SetupError, StoreError>(
             | Resolution::ReminderStore(
                 MnesisRemindersError::Read(cause)
                 | MnesisRemindersError::Commit(AppendError::Store(cause)),
-            ) => extract_commit_fault_error(cause),
+            ) => on_store_cause(cause),
+            Resolution::ReminderStore(other) => invariant_violated(format!("{context}: {other}")),
             other => unexpected_outcome(context, other.variant_label()),
         },
         other => unexpected_outcome(context, other),
     }
+}
+
+fn extract_entity_error<Agg: Hosted, SetupError, StoreError>(
+    context: &'static str,
+    err: EntityError<Agg>,
+) -> DurableConformanceFailure<SetupError, StoreError> {
+    attribute_entity_error(context, err, DurableConformanceFailure::EntityStore)
+}
+
+fn extract_fault_entity_error<SetupError, StoreError: Error + 'static>(
+    context: &'static str,
+    err: EntityError<LedgerAccount>,
+) -> DurableConformanceFailure<SetupError, StoreError> {
+    attribute_entity_error(context, err, extract_commit_fault_error)
 }
 
 type SingleLedgerApp<Backend, Codec> = RunningApp<

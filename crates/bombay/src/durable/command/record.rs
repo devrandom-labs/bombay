@@ -2,12 +2,13 @@
 
 use core::ops::Range;
 
-use mnesis_store::inbox::{CommandLookup, CommandOutcome, RecordedCommand};
+use mnesis_store::inbox::{CommandLookup, CommandOutcome, CommandReceipt, RecordedCommand};
 use mnesis_store::wire::{self, DecodeError, WireError};
-use mnesis_store::{EventType, Metadata, Payload, SchemaVersion, ValueError};
+use mnesis_store::{AllPosition, EventType, Metadata, Payload, SchemaVersion, ValueError};
 
 use mnesis_store::bytes::Bytes;
 
+use super::super::error_cause::RecordedPosition;
 use super::{Accepted, CommandOffer, ConfirmedAnswer};
 
 const FORMAT: SchemaVersion = SchemaVersion::INITIAL;
@@ -112,6 +113,38 @@ pub(in crate::durable) fn classify<Position>(
                 Ok(None) => RecordedLookup::ConflictingPayload,
                 Err(cause) => RecordedLookup::Unreadable(UnreadableRecord { record, cause }),
             }
+        }
+    }
+}
+
+/// The recorded command with its store position kept for diagnosis only.
+pub(in crate::durable) fn diagnostic<Position: AllPosition>(
+    record: RecordedCommand<Position>,
+) -> RecordedCommand<RecordedPosition> {
+    let RecordedCommand { outcome, receipt } = record;
+    RecordedCommand {
+        outcome,
+        receipt: CommandReceipt {
+            version: receipt.version,
+            position: receipt.position.as_ref().map(RecordedPosition::new),
+        },
+    }
+}
+
+impl<Position: AllPosition, Cause> UnreadableRecord<Position, Cause> {
+    pub(in crate::durable) fn diagnostic(self) -> UnreadableRecord<RecordedPosition, Cause> {
+        UnreadableRecord {
+            record: diagnostic(self.record),
+            cause: self.cause,
+        }
+    }
+}
+
+impl<Position: AllPosition> MatchingRecord<Position> {
+    pub(in crate::durable) fn diagnostic(self) -> MatchingRecord<RecordedPosition> {
+        MatchingRecord {
+            record: diagnostic(self.record),
+            result: self.result,
         }
     }
 }

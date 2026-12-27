@@ -13,10 +13,12 @@ use mnesis_store::bytes::Bytes;
 use crate::entity::EntityId;
 use crate::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 
+use super::super::family_port::ErasedCommand;
 use super::super::mnesis_port::{Assigned, FamilyPort, Mnesis, Streams};
+use super::super::replay::NoSnapshots;
 use super::super::{
     AssignedKeys, CommandGeneration, CommandId, CommandOffer, DurabilityMode, DurableRequest,
-    Namespace, OrdinaryCommandId, Typed,
+    Namespace, NoMigration, OrdinaryCommandId, Typed, WithMigration,
 };
 use super::{Codec, Counter, Increment};
 
@@ -133,17 +135,21 @@ pub(crate) fn execute<Identity: Id>(
     let command = Command::of(offer.original(), observe);
     DurableRequest::Execute {
         offer,
-        command: Box::new(Typed::<Command, 0>(command)),
+        command: ErasedCommand::new(Typed::<Command, 0>(command)),
     }
 }
 
-pub(crate) type WalletPort<Backend, Identity = String, Authority = Infallible> =
-    Mnesis<Backend, Wallet<Identity>, Codec, Authority>;
+pub(crate) type WalletPort<
+    Backend,
+    Identity = String,
+    Authority = Infallible,
+    Migration = NoMigration,
+> = Mnesis<Backend, Wallet<Identity>, Codec, Authority, NoSnapshots, Migration>;
 
-fn hosted<Backend, Identity: Id, Authority>(
+fn hosted<Backend, Identity: Id, Authority, Migration>(
     store: Store<Backend>,
     streams: Streams<Authority>,
-) -> WalletPort<Backend, Identity, Authority> {
+) -> WalletPort<Backend, Identity, Authority, Migration> {
     Mnesis::hosted(Arc::new(FamilyPort {
         store,
         codec: Arc::new(Codec(Increment)),
@@ -151,6 +157,7 @@ fn hosted<Backend, Identity: Id, Authority>(
         fault_monitor: Arc::new(crate::durable::fault_escalation::StoreFaultMonitor::new(
             crate::durable::StoreFaultEscalation::default(),
         )),
+        migration: PhantomData,
     }))
 }
 
@@ -180,6 +187,22 @@ pub(crate) fn assigned<Backend, Identity: Id, Authority>(
     authority: Authority,
     keys: AssignedKeys,
 ) -> WalletPort<Backend, Identity, Authority> {
+    hosted(
+        store,
+        Streams::Shared {
+            namespace,
+            mode: DurabilityMode::Assigned(Assigned::new(authority, keys)),
+        },
+    )
+}
+
+/// A shared store whose writer `authority` assigns and migrates between hosts.
+pub(crate) fn migratable<Backend, Identity: Id, Authority>(
+    store: Store<Backend>,
+    namespace: Namespace,
+    authority: Authority,
+    keys: AssignedKeys,
+) -> WalletPort<Backend, Identity, Authority, WithMigration> {
     hosted(
         store,
         Streams::Shared {

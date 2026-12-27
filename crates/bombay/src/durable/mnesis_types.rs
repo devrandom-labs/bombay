@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use mnesis::{Aggregate, AggregateRoot, Version};
+use mnesis::{AggregateRoot, Version};
 use mnesis_store::inbox::{PolicyRevision, RecordedCommand};
-use mnesis_store::{AppendError, RawEventStore, StreamKey};
+use mnesis_store::{AllPosition, AppendError, StreamKey};
 
 use crate::domain::durable::StreamVersion;
 use crate::domain::placement::PeerHealth;
@@ -12,22 +12,19 @@ use crate::ports::identity::{DeploymentId, ProtocolName};
 use crate::ports::reminder::ReminderRefusal;
 
 use super::command::record::{self, MalformedRecord, UnreadableRecord};
-use super::command::{Failure, ReceiptMismatch};
+use super::command::{PrepareError, ReceiptMismatch};
+use super::error_cause::{RecordedPosition, SharedError};
 use super::migration::stream_head;
 use super::namespace::ScopeError;
 use super::placement::{
     AdmissionRefusal, Assignment, FenceRefusal, Holder, PlacementClaim, PlacementScope,
 };
 use super::reminder::MnesisRemindersError;
-use super::replay::{EventError, Quarantine};
+use super::replay::{IncompatibleEvent, Quarantine};
 use super::{
-    AdvanceError, ConfirmedAnswer, DeduplicationStop, EventCodec, Hosted, HostingEpoch,
-    InboxViolation, PolicyError, RecordedEvidence, TransferError, VersionedState,
+    Accepted, AdvanceError, DeduplicationStop, Hosted, HostingEpoch, InboxViolation, PolicyError,
+    RecordedEvidence, TransferError, VersionedState,
 };
-
-type PositionOf<Backend> = <Backend as RawEventStore>::AllPosition;
-type StoreErrorOf<Backend> = <Backend as RawEventStore>::Error;
-type AnswerOf<Backend, A> = ConfirmedAnswer<<A as Aggregate>::State, PositionOf<Backend>>;
 
 /// Exact stored outcome evidence, preserved before decoding application results.
 pub enum Evidence<Position> {
@@ -39,22 +36,53 @@ pub enum Evidence<Position> {
     },
 }
 
+impl<Position: AllPosition> Evidence<Position> {
+    /// The same evidence with its store position kept for diagnosis only.
+    fn diagnostic(self) -> Evidence<RecordedPosition> {
+        match self {
+            Self::Matching(record) => Evidence::Matching(record.diagnostic()),
+            Self::Unreadable(record) => Evidence::Unreadable(record.diagnostic()),
+            Self::Head { head, record } => Evidence::Head {
+                head,
+                record: record::diagnostic(record),
+            },
+        }
+    }
+}
+
+fn diagnostic_evidence<Position: AllPosition>(
+    evidence: RecordedEvidence<Evidence<Position>>,
+) -> RecordedEvidence<Box<Evidence<RecordedPosition>>> {
+    match evidence {
+        RecordedEvidence::Matching(record) => {
+            RecordedEvidence::Matching(Box::new(record.diagnostic()))
+        }
+        RecordedEvidence::ConflictingPayload => RecordedEvidence::ConflictingPayload,
+        RecordedEvidence::Unreadable(record) => {
+            RecordedEvidence::Unreadable(Box::new(record.diagnostic()))
+        }
+    }
+}
+
 /// A matching command record that could not be read back.
-pub enum RecordError<Position> {
-    Interrupted(RecordedCommand<Position>),
-    Format(UnreadableRecord<Position, MalformedRecord>),
-    Result(UnreadableRecord<Position, MalformedRecord>),
+pub enum RecordError {
+    Format(UnreadableRecord<RecordedPosition, MalformedRecord>),
+    Result(UnreadableRecord<RecordedPosition, MalformedRecord>),
     Head {
         head: Option<Version>,
-        record: RecordedCommand<Position>,
+        record: RecordedCommand<RecordedPosition>,
     },
 }
 
 /// Whether the command ran, recovered an original result, or stopped with typed evidence.
-pub enum Resolution<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, AuthorityCause> {
+pub enum Resolution<A: Hosted> {
     /// The guarded inbox committed the command.
     Committed {
-        answer: AnswerOf<Backend, A>,
+        /// Whether the command appended events, and the state it left behind.
+        accepted: Accepted<A::State>,
+        /// The stream version of the native receipt.
+        version: Option<Version>,
+        /// Whether the native receipt matches the prepared write.
         receipt_check: Result<(), ReceiptMismatch>,
     },
     /// The aggregate refused the command; nothing was written.
@@ -74,27 +102,34 @@ pub enum Resolution<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, Aut
     /// A reminder delivery or recovery failed Layer 2a authority, claim, or scope checks.
     ReminderRefused(ReminderRefusal),
     /// Reading or verifying reminder state failed in the native reminder store.
-    ReminderStore(MnesisRemindersError<Backend::Error>),
+    ReminderStore(MnesisRemindersError<SharedError>),
     /// The command was committed earlier; its recorded decision.
-    Recovered(ConfirmedAnswer<(), PositionOf<Backend>>),
+    Recovered {
+        /// Whether the original command appended events.
+        accepted: Accepted<()>,
+        /// The stream version its receipt recorded.
+        version: Option<Version>,
+    },
     /// The point read saw no record. An overlapping write or an omitted result
     /// can still have committed.
     Missing,
     /// Opening the initial command policy on a pristine recipient stream failed.
-    Advance(AdvanceError<Backend::Error>),
-    Retention(DeduplicationStop<Evidence<Backend::AllPosition>>),
-    Unreadable(RecordError<Backend::AllPosition>),
-    Read(StoreErrorOf<Backend>),
+    Advance(AdvanceError),
+    /// The command window or an earlier record stopped the command. The recorded evidence is
+    /// boxed so that this cold stop does not widen every other resolution.
+    Retention(DeduplicationStop<Box<Evidence<RecordedPosition>>>),
+    Unreadable(RecordError),
+    Read(SharedError),
     Policy {
         cause: PolicyError,
-        observed: Option<Box<RecordedEvidence<Evidence<Backend::AllPosition>>>>,
+        observed: Option<RecordedEvidence<Box<Evidence<RecordedPosition>>>>,
     },
     PolicyChanged {
         expected: PolicyRevision,
         current: PolicyRevision,
     },
     Inbox(InboxViolation),
-    Authority(AuthorityError<Backend::Error, AuthorityCause>),
+    Authority(AuthorityError),
     /// The attempt made no changes. An absent `actual` gives no head proof.
     Conflict {
         expected: Option<Version>,
@@ -106,19 +141,59 @@ pub enum Resolution<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, Aut
     },
     ReplayRead {
         stream: StreamKey,
-        cause: Backend::Error,
+        cause: SharedError,
     },
-    Quarantined(Arc<Quarantine<EventError<A, Codec>>>),
-    Prepare(Failure<Codec, A>),
+    Quarantined(Arc<Quarantine<IncompatibleEvent<SharedError>>>),
+    Prepare(PrepareError),
     /// A submission error whose precise store cause is still owned by the caller.
-    Uncertain(AppendError<Backend::Error>),
+    Uncertain(AppendError<SharedError>),
     /// The store family was fail-closed poisoned by an earlier fatal durability fault (`B5`).
     StorePoisoned,
 }
 
-impl<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, AuthorityCause>
-    Resolution<Backend, A, Codec, AuthorityCause>
-{
+impl<A: Hosted> Resolution<A> {
+    /// A retention stop whose recorded evidence keeps its store position for diagnosis only.
+    pub(super) fn retained<Position: AllPosition>(
+        stop: DeduplicationStop<Evidence<Position>>,
+    ) -> Self {
+        Self::Retention(match stop {
+            DeduplicationStop::DuplicateRecorded(record) => {
+                DeduplicationStop::DuplicateRecorded(Box::new(record.diagnostic()))
+            }
+            DeduplicationStop::ConflictingPayload => DeduplicationStop::ConflictingPayload,
+            DeduplicationStop::Unreadable(record) => {
+                DeduplicationStop::Unreadable(Box::new(record.diagnostic()))
+            }
+            DeduplicationStop::RetentionExpired { through, recorded } => {
+                DeduplicationStop::RetentionExpired {
+                    through,
+                    recorded: recorded.map(diagnostic_evidence),
+                }
+            }
+            DeduplicationStop::InconsistentHorizon {
+                issued_through,
+                observed,
+                recorded,
+            } => DeduplicationStop::InconsistentHorizon {
+                issued_through,
+                observed,
+                recorded: diagnostic_evidence(recorded),
+            },
+            DeduplicationStop::Refused(refusal) => DeduplicationStop::Refused(refusal),
+        })
+    }
+
+    /// An unusable command policy and the record observed beside it.
+    pub(super) fn policy<Position: AllPosition>(
+        cause: PolicyError,
+        observed: Option<RecordedEvidence<Evidence<Position>>>,
+    ) -> Self {
+        Self::Policy {
+            cause,
+            observed: observed.map(diagnostic_evidence),
+        }
+    }
+
     /// Whether this resolution witnesses a fatal underlying store I/O or corruption fault
     /// requiring node escalation under [`StoreFaultEscalation::FailClosedShutdown`](super::StoreFaultEscalation::FailClosedShutdown) (`B5`).
     ///
@@ -159,7 +234,7 @@ impl<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, AuthorityCause>
             | Self::Activated(_)
             | Self::WriterNotActive { .. }
             | Self::ReminderRefused(_)
-            | Self::Recovered(_)
+            | Self::Recovered { .. }
             | Self::Missing
             | Self::Retention(_)
             | Self::Policy { .. }
@@ -173,15 +248,15 @@ impl<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, AuthorityCause>
 
 /// Failure to acquire or retain the precise writer claim.
 #[derive(Debug)]
-pub enum AuthorityError<StoreError, ProviderError> {
-    Scope(ScopeError<ProviderError>),
-    PlacementMap(ProviderError),
+pub enum AuthorityError {
+    Scope(ScopeError<SharedError>),
+    PlacementMap(SharedError),
     MissingHostIdentity,
     WrongDeployment {
         expected: DeploymentId,
         observed: DeploymentId,
     },
-    Reserve(ProviderError),
+    Reserve(SharedError),
     WrongScope {
         expected: PlacementScope,
         reservation: Box<Assignment>,
@@ -201,18 +276,18 @@ pub enum AuthorityError<StoreError, ProviderError> {
     Transfer {
         prior: Option<HostingEpoch>,
         reservation: Option<Box<Assignment>>,
-        cause: TransferError<StoreError>,
+        cause: TransferError,
     },
     Confirm {
         epoch: HostingEpoch,
         reservation: Box<Assignment>,
-        cause: ProviderError,
+        cause: SharedError,
     },
     WrongClaim {
         reservation: Box<Assignment>,
         observed: Box<PlacementClaim>,
     },
-    Observe(ProviderError),
+    Observe(SharedError),
     Blocked {
         reason: AdmissionRefusal,
         authority: Result<(), FenceRefusal>,
@@ -255,20 +330,20 @@ impl Claim {
     }
 }
 
-pub(super) enum Cache<A: Hosted, Codec: EventCodec<A>> {
+pub(super) enum Cache<A: Hosted> {
     Reload,
     Ready(AggregateRoot<A>),
-    Quarantined(Arc<Quarantine<EventError<A, Codec>>>),
+    Quarantined(Arc<Quarantine<IncompatibleEvent<SharedError>>>),
 }
 
-pub(super) struct Writer<A: Hosted, Codec: EventCodec<A>> {
+pub(super) struct Writer<A: Hosted> {
     pub(super) claim: Claim,
     pub(super) floor: Option<Version>,
     pub(super) revision: PolicyRevision,
-    pub(super) cache: Cache<A, Codec>,
+    pub(super) cache: Cache<A>,
 }
 
-impl<A: Hosted, Codec: EventCodec<A>> Writer<A, Codec> {
+impl<A: Hosted> Writer<A> {
     /// A fresh writer whose floor is the observed head, raised to a planned handoff's
     /// recorded version, so a store head below it is refused as `Regressed` (`FAIL-07`).
     pub(super) fn new(claim: Claim, head: Option<Version>, revision: PolicyRevision) -> Self {

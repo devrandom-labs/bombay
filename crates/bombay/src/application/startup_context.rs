@@ -5,7 +5,6 @@ use core::fmt;
 #[cfg(feature = "remote")]
 use core::future::Future;
 use core::hash::Hash;
-use core::marker::PhantomData;
 #[cfg(feature = "remote")]
 use core::num::NonZeroU64;
 #[cfg(feature = "remote")]
@@ -17,10 +16,7 @@ use mnesis_store::inbox::PolicyInbox;
 
 use super::actor::{ActorRef, MethodCalls, ProtocolOf, RegisteredActor};
 #[cfg(feature = "durable")]
-use super::aggregate::{
-    HasAggregate, RegisteredEntities, RegisteredEntityRef, RegisteredReadOnlyEntities,
-    RegisteredReadOnlyEntityRef, SelectAggregate,
-};
+use super::aggregate::HasAggregate;
 use super::dynamic_supervisor::{
     DynamicSupervisorRef, HasDynamicSupervisor, SelectDynamicSupervisor,
 };
@@ -43,12 +39,11 @@ use super::virtual_actors::{
 use super::{App, Custody, Registrations, ShutdownSignal, StopHandle};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
-use crate::durable::mnesis_port::{IdOf, StreamScope};
-#[cfg(feature = "durable")]
-use crate::durable::placement::Assignments;
+use crate::durable::mnesis_port::StreamScope;
 #[cfg(feature = "durable")]
 use crate::durable::{
-    ConfiguredStore, Entities, EventCodec, Hosted, MnesisOutbox, MnesisReminders,
+    ConfiguredStore, Entities, EntityRef, Hosted, MnesisOutbox, MnesisReminders, ReadOnlyEntities,
+    ReadOnlyEntityRef,
 };
 #[cfg(feature = "remote")]
 use crate::ports::identity::NodeAid;
@@ -130,7 +125,14 @@ where
         )
     )]
     pub(crate) mesh: &'a Identity::Running,
-    pub(crate) store: PhantomData<fn() -> &'a Store>,
+    #[cfg_attr(
+        not(feature = "durable"),
+        allow(
+            dead_code,
+            reason = "the application's store is read by durable StartupContext getters"
+        )
+    )]
+    pub(crate) store: &'a Store,
 }
 
 impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity> fmt::Debug
@@ -290,118 +292,80 @@ impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
 }
 
 #[cfg(feature = "durable")]
-impl<Actors, Backend, Codec, Authority, Identity>
-    StartupContext<'_, Actors, ConfiguredStore<Backend, Codec, Authority>, Identity>
-where
-    Actors: Registrations<Identity>,
-    Identity: ApplicationIdentity,
+impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
+    StartupContext<'_, Actors, Store, Identity>
 {
     /// Obtain the cloneable [`Entities`] family handle for an earlier
-    /// registered aggregate `Aggregate`.
+    /// registered aggregate `A`.
     #[must_use]
-    pub fn entities<Aggregate, Index>(
-        &self,
-    ) -> RegisteredEntities<Actors, Aggregate, Backend, Codec, Authority, Index>
+    pub fn entities<A, Index>(&self) -> Entities<A>
     where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
-        let family =
-            <Actors as SelectAggregate<Aggregate, Backend, Codec, Authority, Index>>::family(
-                self.actors,
-            );
-        Entities::new(
-            family.entities.clone(),
-            family.port.clone(),
-            self.custody.host().allocations.clone(),
-        )
+        Entities::new(Actors::family(self.actors).clone())
     }
 
-    /// Shorthand for `self.entities::<Aggregate, _>().get(id)`.
+    /// Shorthand for `self.entities::<A, _>().get(id)`.
     #[must_use]
-    pub fn entity<Aggregate, Index>(
-        &self,
-        id: impl Into<Aggregate::Id>,
-    ) -> RegisteredEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index>
+    pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A>
     where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
-        self.entities::<Aggregate, Index>().get(id)
+        self.entities::<A, Index>().get(id)
     }
 
-    /// Obtain the [`ReadOnlyEntities`](crate::durable::ReadOnlyEntities) family handle for an earlier registered aggregate
-    /// `Aggregate`: it reads state and versions, and cannot run commands.
+    /// Obtain the [`ReadOnlyEntities`] family handle for an earlier registered
+    /// aggregate `A`: it reads state and versions, and cannot run commands.
     #[must_use]
-    pub fn entities_read_only<Aggregate, Index>(
-        &self,
-    ) -> RegisteredReadOnlyEntities<Actors, Aggregate, Backend, Codec, Authority, Index>
+    pub fn entities_read_only<A, Index>(&self) -> ReadOnlyEntities<A>
     where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
-        self.entities::<Aggregate, Index>().read_only()
+        self.entities::<A, Index>().read_only()
     }
 
-    /// Shorthand for `self.entities_read_only::<Aggregate, _>().get(id)`.
+    /// Shorthand for `self.entities_read_only::<A, _>().get(id)`.
     #[must_use]
-    pub fn entity_read_only<Aggregate, Index>(
-        &self,
-        id: impl Into<Aggregate::Id>,
-    ) -> RegisteredReadOnlyEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index>
+    pub fn entity_read_only<A, Index>(&self, id: impl Into<A::Id>) -> ReadOnlyEntityRef<A>
     where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
-        self.entity::<Aggregate, Index>(id).read_only()
+        self.entity::<A, Index>(id).read_only()
+    }
+}
+
+#[cfg(feature = "durable")]
+impl<Actors, Backend, Codec, Authority, Mig, Identity>
+    StartupContext<'_, Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
+where
+    Actors: Registrations<Identity>,
+    Backend: PolicyInbox + 'static,
+    Identity: ApplicationIdentity,
+{
+    /// Obtain a [`MnesisOutbox`] bound to aggregate `A`'s store and stream
+    /// addressing.
+    #[must_use]
+    pub fn outbox_for<A, Index>(&self) -> MnesisOutbox<Backend>
+    where
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
+    {
+        self.store.outbox_of(Actors::family(self.actors))
     }
 
-    /// Obtain a [`MnesisOutbox`] bound to aggregate `Aggregate`'s store and
-    /// stream addressing.
+    /// Obtain a [`MnesisReminders`] bound to aggregate `A`'s store, stream
+    /// addressing, and shared scope cache.
     #[must_use]
-    pub fn outbox_for<Aggregate, Index>(&self) -> MnesisOutbox<Backend>
+    pub fn reminders_for<A, Index>(&self) -> MnesisReminders<Backend>
     where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
-        let family =
-            <Actors as SelectAggregate<Aggregate, Backend, Codec, Authority, Index>>::family(
-                self.actors,
-            );
-        family.port.outbox()
-    }
-
-    /// Obtain a [`MnesisReminders`] bound to aggregate `Aggregate`'s store,
-    /// stream addressing, and shared scope cache.
-    #[must_use]
-    pub fn reminders_for<Aggregate, Index>(&self) -> MnesisReminders<Backend>
-    where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
-    {
-        let family =
-            <Actors as SelectAggregate<Aggregate, Backend, Codec, Authority, Index>>::family(
-                self.actors,
-            );
-        family.port.reminders()
+        self.store.reminders_of(Actors::family(self.actors))
     }
 }
 
@@ -601,7 +565,7 @@ where
                 actors: older_running,
                 custody,
                 mesh,
-                store: PhantomData,
+                store: &store_copy,
             };
             build(&context).entry(&store_copy)
         }))

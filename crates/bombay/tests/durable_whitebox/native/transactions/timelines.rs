@@ -141,14 +141,15 @@ async fn check_ending(
 }
 
 fn check_cause(end: End, outcome: ResultKind, address: usize) {
-    let (marker, value) = match (end, outcome) {
-        (End::ReadFailed, Resolution::Read(Fault::Transport(marker))) => (marker, 89),
-        (End::Uncertain, Resolution::Uncertain(AppendError::Store(Fault::Transport(marker)))) => {
-            (marker, 82)
-        }
+    let (cause, value) = match (end, outcome) {
+        (End::ReadFailed, Resolution::Read(cause)) => (cause, 89),
+        (End::Uncertain, Resolution::Uncertain(AppendError::Store(cause))) => (cause, 82),
         _ => panic!("wrong evidence for {end:?}"),
     };
-    assert_eq!(*marker, value);
+    let Some(Fault::Transport(marker)) = cause.downcast_ref() else {
+        panic!("wrong evidence for {end:?}");
+    };
+    assert_eq!(**marker, value);
     assert_eq!(ptr::from_ref(marker.as_ref()) as usize, address);
 }
 
@@ -390,12 +391,13 @@ fn check_reload(epoch: EpochAtWrite, requested: u64, observed: u64, result: Resu
         (
             EpochAtWrite::Same,
             Resolution::Committed {
-                answer,
+                accepted,
+                version,
                 receipt_check: Ok(()),
             },
         ) => {
-            assert_eq!(answer.receipt.version, Version::new(3));
-            assert_eq!(answer.accepted, Accepted::Changed(Counter(3)));
+            assert_eq!(version, Version::new(3));
+            assert_eq!(accepted, Accepted::Changed(Counter(3)));
         }
         (
             EpochAtWrite::Missing | EpochAtWrite::Earlier,
@@ -453,7 +455,7 @@ async fn transaction_head(case: HeadCase) {
         assert!(ack.send(write.apply(destination.raw()).await).is_ok());
     });
     if case.auth == EpochAtWrite::Same {
-        check_head(&case, answer);
+        check_head(&case, &answer);
     } else {
         check_authority(&case, answer);
     }
@@ -475,6 +477,16 @@ async fn check_native_head(
         .expect("independent receipt read");
     let did_commit = case.auth == EpochAtWrite::Same && case.expected == case.observed;
     assert_eq!(matches!(lookup, CommandLookup::Recorded(_)), did_commit);
+    if let CommandLookup::Recorded(saved) = lookup {
+        assert_eq!(
+            saved.receipt.position,
+            if case.bytes == CHANGE {
+                InMemoryAllPos::new(case.expected + 1)
+            } else {
+                None
+            }
+        );
+    }
     let head = store
         .raw()
         .read_policy(stream, None)
@@ -503,33 +515,26 @@ fn check_authority(case: &HeadCase, result: ResultKind) {
     );
 }
 
-fn check_head(case: &HeadCase, result: ResultKind) {
+fn check_head(case: &HeadCase, result: &ResultKind) {
     match result {
         Resolution::Regressed { floor, actual } => {
             assert!(case.observed < case.expected);
-            assert_eq!(floor, Version::new(case.expected));
-            assert_eq!(actual, Version::new(case.observed));
+            assert_eq!(*floor, Version::new(case.expected));
+            assert_eq!(*actual, Version::new(case.observed));
         }
         Resolution::Conflict { expected, actual } => {
             assert!(case.observed > case.expected);
-            assert_eq!(expected, Version::new(case.expected));
-            assert_eq!(actual, Version::new(case.observed));
+            assert_eq!(*expected, Version::new(case.expected));
+            assert_eq!(*actual, Version::new(case.observed));
         }
         Resolution::Committed {
-            answer,
+            version,
             receipt_check: Ok(()),
+            ..
         } => {
             assert_eq!(case.observed, case.expected);
             let new_head = case.expected + u64::from(case.bytes == CHANGE);
-            assert_eq!(answer.receipt.version, Version::new(new_head));
-            assert_eq!(
-                answer.receipt.position,
-                if case.bytes == CHANGE {
-                    InMemoryAllPos::new(new_head).map(Cursor::at)
-                } else {
-                    None
-                }
-            );
+            assert_eq!(*version, Version::new(new_head));
         }
         _ => panic!("wrong head or receipt for {case:?}"),
     }

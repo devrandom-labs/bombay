@@ -36,7 +36,7 @@ use crate::interface::ExternalTarget;
 use crate::local::reply::{ApplicationCallResult, Reply};
 
 use super::replay::{ReplayError, lookup, read, replay};
-use super::{IncompatibleEvent, Quarantine};
+use super::{IncompatibleEvent, Quarantine, SharedError};
 
 pub(crate) mod native;
 mod simulation;
@@ -262,7 +262,7 @@ pub(crate) enum PanicAt {
 
 pub(crate) enum ScanFailure {
     Read,
-    Quarantined(Quarantine<IncompatibleEvent<Malformed>>),
+    Quarantined(Quarantine<IncompatibleEvent<SharedError>>),
 }
 
 pub(crate) enum Outcome {
@@ -727,7 +727,7 @@ async fn replay_quarantines_a_future_schema_an_undecodable_payload_and_a_kernel_
     };
     assert!(matches!(
         evidence.cause(),
-        IncompatibleEvent::Decode(Malformed)
+        IncompatibleEvent::Decode(cause) if cause.is::<Malformed>()
     ));
     assert_eq!(evidence.original().version(), Version::INITIAL);
     assert_eq!(evidence.original().payload(), b"bad");
@@ -822,7 +822,7 @@ async fn cold_receipt_recovery_bypasses_two_held_replays_and_corrupt_history() {
         };
         assert!(matches!(
             evidence.cause(),
-            IncompatibleEvent::Decode(Malformed)
+            IncompatibleEvent::Decode(cause) if cause.is::<Malformed>()
         ));
         assert_eq!(evidence.original().payload(), b"bad");
         assert_eq!(evidence.original().version(), Version::INITIAL);

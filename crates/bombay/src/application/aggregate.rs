@@ -26,6 +26,8 @@ use super::registration::{
 };
 use super::{AppIdentity, Custody, RunningApp};
 use crate::domain::auth::ProtocolName;
+use crate::durable::family_port::{FamilyHandle, HostedFamily};
+use crate::durable::migration::MigrationSupport;
 use crate::durable::mnesis_port::{
     FamilyPort, IdOf, Mnesis, compute_stream_scope, resolve_aggregate_partition,
 };
@@ -33,11 +35,11 @@ use crate::durable::placement::Assignments;
 use crate::durable::replay::SnapshotPolicy;
 pub use crate::durable::replay::{BackendSnapshots, CustomSnapshots, NoSnapshots};
 use crate::durable::{
-    ConfiguredStore, Entities as HostedEntities, EntityRef, EventCodec, Hosted, MnesisOutbox,
-    MnesisReminders, Namespace, ReadOnlyEntities, ReadOnlyEntityRef, StoreFaultEscalation,
+    ConfiguredStore, Entities, EntityRef, EventCodec, Hosted, MnesisOutbox, MnesisReminders,
+    Namespace, NoMigration, ReadOnlyEntities, ReadOnlyEntityRef, StoreFaultEscalation,
 };
 use crate::entity::durable::DurableEntity;
-use crate::entity::{DirectoryConfig, Entities, EntityCapacity, InstalledEntityFamily};
+use crate::entity::{DirectoryConfig, EntityCapacity, InstalledEntityFamily};
 use crate::local::outbox_relay::OutboxRelayConfig;
 use crate::local::reminder_dispatcher::ReminderDispatcherConfig;
 use crate::ports::outbox::SystemOutboxClock;
@@ -47,9 +49,6 @@ use crate::terminal::RetiredFamily;
 /// [`Registration`] kind of an `#[mnesis::aggregate]` on an application
 /// with a store.
 pub enum AggregateRegistration {}
-
-type Family<Backend, A, Codec, Authority, Snap> =
-    DurableEntity<Mnesis<Backend, A, Codec, Authority, Snap>>;
 
 /// Per-aggregate hosting overrides for [`App::actor`](crate::App::actor):
 /// family isolation, namespace, resident capacity, directory shards, snapshot
@@ -282,8 +281,9 @@ pub struct HostedAggregate<
     Snap = NoSnapshots,
     OutboxDrv = NoOutboxDriver,
     ReminderDrv = NoReminderDriver,
+    Mig = NoMigration,
 > {
-    store_family: Arc<FamilyPort<Backend, Codec, Authority>>,
+    store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
     family_override: Option<ProtocolName>,
     namespace_override: Option<Namespace>,
     directory: DirectoryConfig,
@@ -295,18 +295,29 @@ pub struct HostedAggregate<
     aggregate: PhantomData<fn() -> A>,
 }
 
-impl<A, Backend, Codec, Authority, Identity>
-    Registration<ConfiguredStore<Backend, Codec, Authority>, Identity, AggregateRegistration> for A
+impl<A, Backend, Codec, Authority, Mig, Identity>
+    Registration<ConfiguredStore<Backend, Codec, Authority, Mig>, Identity, AggregateRegistration>
+    for A
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
+    Mig: MigrationSupport<Authority>,
     Identity: ApplicationIdentity,
 {
-    type Entry = HostedAggregate<A, Backend, Codec, Authority>;
+    type Entry = HostedAggregate<
+        A,
+        Backend,
+        Codec,
+        Authority,
+        NoSnapshots,
+        NoOutboxDriver,
+        NoReminderDriver,
+        Mig,
+    >;
 
-    fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority>) -> Self::Entry {
+    fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority, Mig>) -> Self::Entry {
         HostedAggregate {
             store_family: Arc::clone(&store.family),
             family_override: None,
@@ -322,8 +333,8 @@ where
     }
 }
 
-impl<A, Backend, Codec, Authority, Identity, Snap, OutboxDrv, ReminderDrv>
-    Registration<ConfiguredStore<Backend, Codec, Authority>, Identity, AggregateRegistration>
+impl<A, Backend, Codec, Authority, Mig, Identity, Snap, OutboxDrv, ReminderDrv>
+    Registration<ConfiguredStore<Backend, Codec, Authority, Mig>, Identity, AggregateRegistration>
     for AggregateHosting<A, Snap, OutboxDrv, ReminderDrv>
 where
     A: Hosted,
@@ -333,11 +344,12 @@ where
     Snap: SnapshotPolicy<Backend, A, Codec>,
     OutboxDrv: StartOutboxDriver<Backend>,
     ReminderDrv: StartReminderDriver<Backend>,
+    Mig: MigrationSupport<Authority>,
     Identity: ApplicationIdentity,
 {
-    type Entry = HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>;
+    type Entry = HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>;
 
-    fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority>) -> Self::Entry {
+    fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority, Mig>) -> Self::Entry {
         HostedAggregate {
             store_family: Arc::clone(&store.family),
             family_override: self.family,
@@ -353,21 +365,8 @@ where
     }
 }
 
-/// The installed family of one hosted aggregate.
-pub(crate) struct AggregateFamily<A, Backend, Codec, Authority, Snap = NoSnapshots>
-where
-    A: Hosted,
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-    Snap: SnapshotPolicy<Backend, A, Codec>,
-{
-    pub(crate) entities: Entities<Family<Backend, A, Codec, Authority, Snap>>,
-    pub(crate) port: Mnesis<Backend, A, Codec, Authority, Snap>,
-}
-
-impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv> RegistrationSlot
-    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>
+impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig> RegistrationSlot
+    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
@@ -376,14 +375,15 @@ where
     Snap: SnapshotPolicy<Backend, A, Codec>,
     OutboxDrv: StartOutboxDriver<Backend>,
     ReminderDrv: StartReminderDriver<Backend>,
+    Mig: MigrationSupport<Authority>,
 {
     type Key = A;
-    type Started = AggregateFamily<A, Backend, Codec, Authority, Snap>;
+    type Started = FamilyHandle<A>;
     type Start = Standalone;
 }
 
-impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Identity> StartEntry<Identity>
-    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>
+impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig, Identity> StartEntry<Identity>
+    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
@@ -392,6 +392,7 @@ where
     Snap: SnapshotPolicy<Backend, A, Codec>,
     OutboxDrv: StartOutboxDriver<Backend>,
     ReminderDrv: StartReminderDriver<Backend>,
+    Mig: MigrationSupport<Authority>,
     Identity: AppIdentity,
 {
     fn check(&self) -> Result<(), StartupRefusal> {
@@ -471,14 +472,19 @@ where
             )
             .await?;
 
-        Ok(AggregateFamily { entities, port })
+        Ok(FamilyHandle::new(HostedFamily::new(
+            entities,
+            port,
+            custody.host().allocations.clone(),
+        )))
     }
 }
 
-/// Registrations that host aggregate `A` on store parts `Backend`, `Codec`
-/// and `Authority`, at position `Index`.
+/// Registrations that host aggregate `A`, at position `Index`, on any store.
 ///
-/// The compiler infers `Index`; write `app.entity::<A, _>(id)`.
+/// The compiler infers `Index`; write `app.entity::<A, _>(id)`. A reusable
+/// [`AppSubsystem`](crate::AppSubsystem) requires it of the registrations it
+/// extends without naming their store, codec, authority or snapshot policy.
 #[diagnostic::on_unimplemented(
     message = "aggregate `{A}` was not registered on this `App`",
     label = "`{A}` is not among these registrations",
@@ -488,128 +494,37 @@ where
     private_bounds,
     reason = "only the runtime reads an installed family out of the registration list"
 )]
-pub trait HasAggregate<A, Backend, Codec, Authority, Index>:
-    SelectAggregate<A, Backend, Codec, Authority, Index, Snap = Self::Snapshot>
-where
-    A: Hosted,
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-{
-    /// Static snapshot persistence strategy configured for this registered aggregate (`B14`).
-    type Snapshot: SnapshotPolicy<Backend, A, Codec>;
-}
+pub trait HasAggregate<A: Hosted, Index>: SelectAggregate<A, Index> {}
 
-#[allow(
-    private_bounds,
-    reason = "only the runtime reads an installed family out of the registration list"
-)]
-impl<A, Backend, Codec, Authority, Index, Snap, Actors>
-    HasAggregate<A, Backend, Codec, Authority, Index> for Actors
-where
-    A: Hosted,
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-    Snap: SnapshotPolicy<Backend, A, Codec>,
-    Actors: SelectAggregate<A, Backend, Codec, Authority, Index, Snap = Snap>,
-{
-    type Snapshot = Snap;
-}
-
-/// Typed [`Entities`](crate::durable::Entities) handle projected for a registered aggregate.
-pub type RegisteredEntities<Actors, A, Backend, Codec, Authority, Index> = HostedEntities<
-    A,
-    Backend,
-    Codec,
-    Authority,
-    <Actors as HasAggregate<A, Backend, Codec, Authority, Index>>::Snapshot,
->;
-
-/// Typed [`EntityRef`] handle projected for one ID of a registered aggregate.
-pub type RegisteredEntityRef<Actors, A, Backend, Codec, Authority, Index> = EntityRef<
-    A,
-    Backend,
-    Codec,
-    Authority,
-    <Actors as HasAggregate<A, Backend, Codec, Authority, Index>>::Snapshot,
->;
-
-/// Typed [`ReadOnlyEntities`] handle projected for a registered aggregate.
-pub type RegisteredReadOnlyEntities<Actors, Aggregate, Backend, Codec, Authority, Index> =
-    ReadOnlyEntities<
-        Aggregate,
-        Backend,
-        Codec,
-        Authority,
-        <Actors as HasAggregate<Aggregate, Backend, Codec, Authority, Index>>::Snapshot,
-    >;
-
-/// Typed [`ReadOnlyEntityRef`] handle projected for one ID of a registered aggregate.
-pub type RegisteredReadOnlyEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index> =
-    ReadOnlyEntityRef<
-        Aggregate,
-        Backend,
-        Codec,
-        Authority,
-        <Actors as HasAggregate<Aggregate, Backend, Codec, Authority, Index>>::Snapshot,
-    >;
+impl<A: Hosted, Index, Actors: SelectAggregate<A, Index>> HasAggregate<A, Index> for Actors {}
 
 #[diagnostic::on_unimplemented(
     message = "aggregate `{A}` was not registered on this `App`",
     label = "`{A}` is not among these registrations",
     note = "register it with `App::new().store(store).actor(...)` before `start`"
 )]
-pub(crate) trait SelectAggregate<A, Backend, Codec, Authority, Index>:
-    StartRegistrations
-where
-    A: Hosted,
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-{
-    type Snap: SnapshotPolicy<Backend, A, Codec>;
-
-    fn family(
-        running: &Self::Running,
-    ) -> &AggregateFamily<A, Backend, Codec, Authority, Self::Snap>;
+pub(crate) trait SelectAggregate<A: Hosted, Index>: StartRegistrations {
+    fn family(running: &Self::Running) -> &FamilyHandle<A>;
 }
 
-impl<A, Backend, Codec, Authority, Snap, Slot, Older>
-    SelectAggregate<A, Backend, Codec, Authority, Here> for (Slot, Older)
+impl<A, Slot, Older> SelectAggregate<A, Here> for (Slot, Older)
 where
     A: Hosted,
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-    Snap: SnapshotPolicy<Backend, A, Codec>,
-    Slot: RegistrationSlot<Key = A, Started = AggregateFamily<A, Backend, Codec, Authority, Snap>>,
+    Slot: RegistrationSlot<Key = A, Started = FamilyHandle<A>>,
     Older: StartRegistrations,
 {
-    type Snap = Snap;
-
-    fn family(
-        running: &Self::Running,
-    ) -> &AggregateFamily<A, Backend, Codec, Authority, Self::Snap> {
+    fn family(running: &Self::Running) -> &FamilyHandle<A> {
         &running.0
     }
 }
 
-impl<A, Backend, Codec, Authority, Index, Slot, Older>
-    SelectAggregate<A, Backend, Codec, Authority, Inside<Index>> for (Slot, Older)
+impl<A, Index, Slot, Older> SelectAggregate<A, Inside<Index>> for (Slot, Older)
 where
     A: Hosted,
-    Backend: PolicyInbox + 'static,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Slot: RegistrationSlot,
-    Older: SelectAggregate<A, Backend, Codec, Authority, Index>,
+    Older: SelectAggregate<A, Index>,
 {
-    type Snap = Older::Snap;
-
-    fn family(
-        running: &Self::Running,
-    ) -> &AggregateFamily<A, Backend, Codec, Authority, Self::Snap> {
+    fn family(running: &Self::Running) -> &FamilyHandle<A> {
         Older::family(&running.1)
     }
 }
@@ -618,32 +533,20 @@ where
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Actors, Backend, Codec, Authority, Identity>
-    RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>, Identity>
+impl<Actors, Store, Identity> RunningApp<Actors, Store, Identity>
 where
     Actors: StartRegistrations,
     Identity: AppIdentity,
 {
-    /// Obtain the cloneable [`Entities`](crate::durable::Entities) family handle
-    /// for registered aggregate `A` (`B1`).
+    /// Obtain the cloneable [`Entities`] family handle for registered
+    /// aggregate `A` (`B1`).
     #[must_use]
-    pub fn entities<A, Index>(
-        &self,
-    ) -> RegisteredEntities<Actors, A, Backend, Codec, Authority, Index>
+    pub fn entities<A, Index>(&self) -> Entities<A>
     where
         A: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<A>,
-        Authority: Assignments<IdOf<A>>,
-        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+        Actors: HasAggregate<A, Index>,
     {
-        let family =
-            <Actors as SelectAggregate<A, Backend, Codec, Authority, Index>>::family(&self.actors);
-        HostedEntities::new(
-            family.entities.clone(),
-            family.port.clone(),
-            self.custody.host().allocations.clone(),
-        )
+        Entities::new(Actors::family(&self.actors).clone())
     }
 
     /// The Entity of registered aggregate `A` with this ID.
@@ -652,65 +555,55 @@ where
     /// `app.entity::<Counter, _>("counter")`. Looking up an aggregate the
     /// application did not register does not compile.
     #[must_use]
-    pub fn entity<A, Index>(
-        &self,
-        id: impl Into<A::Id>,
-    ) -> RegisteredEntityRef<Actors, A, Backend, Codec, Authority, Index>
+    pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A>
     where
         A: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<A>,
-        Authority: Assignments<IdOf<A>>,
-        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+        Actors: HasAggregate<A, Index>,
     {
         self.entities::<A, Index>().get(id)
     }
 
     /// Obtain the [`ReadOnlyEntities`] family handle for registered aggregate
-    /// `Aggregate`: it reads state and versions, and cannot run commands.
+    /// `A`: it reads state and versions, and cannot run commands.
     #[must_use]
-    pub fn entities_read_only<Aggregate, Index>(
-        &self,
-    ) -> RegisteredReadOnlyEntities<Actors, Aggregate, Backend, Codec, Authority, Index>
+    pub fn entities_read_only<A, Index>(&self) -> ReadOnlyEntities<A>
     where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
-        self.entities::<Aggregate, Index>().read_only()
+        self.entities::<A, Index>().read_only()
     }
 
-    /// Shorthand for `self.entities_read_only::<Aggregate, _>().get(id)`.
+    /// Shorthand for `self.entities_read_only::<A, _>().get(id)`.
     #[must_use]
-    pub fn entity_read_only<Aggregate, Index>(
-        &self,
-        id: impl Into<Aggregate::Id>,
-    ) -> RegisteredReadOnlyEntityRef<Actors, Aggregate, Backend, Codec, Authority, Index>
+    pub fn entity_read_only<A, Index>(&self, id: impl Into<A::Id>) -> ReadOnlyEntityRef<A>
     where
-        Aggregate: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<Aggregate>,
-        Authority: Assignments<IdOf<Aggregate>>,
-        Actors: HasAggregate<Aggregate, Backend, Codec, Authority, Index>,
+        A: Hosted,
+        Actors: HasAggregate<A, Index>,
     {
-        self.entity::<Aggregate, Index>(id).read_only()
+        self.entity::<A, Index>(id).read_only()
     }
+}
 
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+impl<Actors, Backend, Codec, Authority, Mig, Identity>
+    RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
+where
+    Actors: StartRegistrations,
+    Backend: PolicyInbox + 'static,
+    Identity: AppIdentity,
+{
     /// Obtain a [`MnesisOutbox`] bound to aggregate `A`'s exact store and stream addressing.
     #[must_use]
     pub fn outbox_for<A, Index>(&self) -> MnesisOutbox<Backend>
     where
         A: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<A>,
-        Authority: Assignments<IdOf<A>>,
-        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+        Actors: HasAggregate<A, Index>,
     {
-        let family =
-            <Actors as SelectAggregate<A, Backend, Codec, Authority, Index>>::family(&self.actors);
-        family.port.outbox()
+        self.store.outbox_of(Actors::family(&self.actors))
     }
 
     /// Obtain a [`MnesisReminders`] bound to aggregate `A`'s exact store, stream addressing,
@@ -719,13 +612,8 @@ where
     pub fn reminders_for<A, Index>(&self) -> MnesisReminders<Backend>
     where
         A: Hosted,
-        Backend: PolicyInbox + 'static,
-        Codec: EventCodec<A>,
-        Authority: Assignments<IdOf<A>>,
-        Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+        Actors: HasAggregate<A, Index>,
     {
-        let family =
-            <Actors as SelectAggregate<A, Backend, Codec, Authority, Index>>::family(&self.actors);
-        family.port.reminders()
+        self.store.reminders_of(Actors::family(&self.actors))
     }
 }

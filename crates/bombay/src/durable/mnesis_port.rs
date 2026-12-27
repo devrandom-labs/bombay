@@ -7,9 +7,8 @@ use core::num::NonZeroU64;
 use std::sync::Arc;
 
 use mnesis::{Aggregate, Version};
+use mnesis_store::StreamKey;
 use mnesis_store::inbox::{CommandKey, PolicyInbox, PolicyRevision};
-use mnesis_store::{RawEventStore, StreamKey};
-use parking_lot::Mutex;
 
 use crate::domain::durable::Horizon;
 use crate::entity::EntityId;
@@ -17,18 +16,21 @@ use crate::entity::durable::{DurablePort, Progress, SessionUpdate, sealed};
 use crate::ports::identity::ProtocolName;
 use crate::ports::outbox::OwnedStreamScope;
 
+use super::error_cause::SharedError;
+use super::family_port::ErasedCommand;
 use super::ledger::{self, Point, Window};
+use super::migration::NoMigration;
 pub use super::mnesis_types::{AuthorityError, Evidence, RecordError, Resolution};
 pub(super) use super::mnesis_types::{Cache, Claim, Writer};
 pub(crate) use super::namespace::{Assigned, FamilyPort, StreamScope, Streams};
 pub use super::namespace::{AssignedKeys, Namespace, ScopeError};
 use super::outbox::{MnesisOutbox, OutboxStreamAddressing};
 use super::placement::{Assignments, Holder, PlacementScope};
-use super::reminder::{self, MnesisReminders, ScopeCacheState};
+use super::reminder::{MnesisReminders, SharedScopeCache};
 use super::replay::{NoSnapshots, SnapshotPolicy};
 use super::{
-    AdvanceError, CommandGeneration, CommandOffer, Decide, DurabilityMode, DurableRequest,
-    EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError, OrdinaryCommandId, Receipts,
+    AdvanceError, CommandGeneration, CommandOffer, DurabilityMode, DurableRequest, EventCodec,
+    Hosted, HostingEpoch, InboxViolation, IssueError, OrdinaryCommandId, Receipts,
 };
 
 mod attempt;
@@ -37,11 +39,6 @@ mod read;
 pub(super) const FIRST_GENERATION: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
 
 pub(crate) type IdOf<A> = <A as Aggregate>::Id;
-type PositionOf<Backend> = <Backend as RawEventStore>::AllPosition;
-type StoreErrorOf<Backend> = <Backend as RawEventStore>::Error;
-type AuthorityErrorOf<A, Authority> = <Authority as Assignments<IdOf<A>>>::Error;
-pub(crate) type ResolutionOf<Backend, A, Codec, Authority> =
-    Resolution<Backend, A, Codec, AuthorityErrorOf<A, Authority>>;
 
 /// Resolve effective `(namespace, dedicated_family)` overrides for an aggregate family.
 pub(crate) fn resolve_aggregate_partition(
@@ -100,18 +97,25 @@ pub(crate) fn compute_stream_scope<Authority>(
 ///
 /// The port needs exclusive guarded-write access to its stream namespace. Raw
 /// appends and unguarded command writes bypass the retention and fencing checks.
-pub(crate) struct Mnesis<Backend, A: Hosted, Codec, Authority = Infallible, Snap = NoSnapshots> {
-    pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority>>,
+pub(crate) struct Mnesis<
+    Backend,
+    A: Hosted,
+    Codec,
+    Authority = Infallible,
+    Snap = NoSnapshots,
+    Mig = NoMigration,
+> {
+    pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
     pub(super) namespace: Option<Namespace>,
     dedicated_family: Option<ProtocolName>,
     receipts: Receipts,
-    reminder_cache: Arc<Mutex<ScopeCacheState>>,
+    reminder_cache: SharedScopeCache,
     snapshots: Snap,
     aggregate: PhantomData<fn() -> A>,
 }
 
-impl<Backend, A: Hosted, Codec, Authority, Snap: Clone> Clone
-    for Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend, A: Hosted, Codec, Authority, Snap: Clone, Mig> Clone
+    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 {
     fn clone(&self) -> Self {
         Self {
@@ -119,24 +123,26 @@ impl<Backend, A: Hosted, Codec, Authority, Snap: Clone> Clone
             namespace: self.namespace.clone(),
             dedicated_family: self.dedicated_family.clone(),
             receipts: self.receipts,
-            reminder_cache: Arc::clone(&self.reminder_cache),
+            reminder_cache: self.reminder_cache.clone(),
             snapshots: self.snapshots.clone(),
             aggregate: PhantomData,
         }
     }
 }
 
-impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority, NoSnapshots> {
+impl<Backend, A: Hosted, Codec, Authority, Mig>
+    Mnesis<Backend, A, Codec, Authority, NoSnapshots, Mig>
+{
     /// Host one aggregate on a configured store; replies are recorded.
     #[allow(dead_code, reason = "used directly by durable whitebox harnesses")]
-    pub(crate) fn hosted(family: Arc<FamilyPort<Backend, Codec, Authority>>) -> Self {
+    pub(crate) fn hosted(family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>) -> Self {
         Self::hosted_with(family, None, None)
     }
 
     /// Host one aggregate on a configured store with optional per-aggregate
     /// family or namespace isolation.
     pub(crate) fn hosted_with(
-        family: Arc<FamilyPort<Backend, Codec, Authority>>,
+        family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
         family_override: Option<ProtocolName>,
         namespace_override: Option<Namespace>,
     ) -> Self {
@@ -147,18 +153,20 @@ impl<Backend, A: Hosted, Codec, Authority> Mnesis<Backend, A, Codec, Authority, 
             namespace,
             dedicated_family,
             receipts: Receipts::Record,
-            reminder_cache: reminder::new_shared_cache(),
+            reminder_cache: SharedScopeCache::default(),
             snapshots: NoSnapshots,
             aggregate: PhantomData,
         }
     }
 }
 
-impl<Backend, A: Hosted, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap> {
+impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
+    Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+{
     pub(crate) fn with_snapshots<NextSnap>(
         self,
         snapshots: NextSnap,
-    ) -> Mnesis<Backend, A, Codec, Authority, NextSnap> {
+    ) -> Mnesis<Backend, A, Codec, Authority, NextSnap, Mig> {
         Mnesis {
             family: self.family,
             namespace: self.namespace,
@@ -214,8 +222,12 @@ impl<Backend, A: Hosted, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Autho
         MnesisReminders::with_shared_cache(
             self.family.store.clone(),
             self.outbox_addressing(),
-            Arc::clone(&self.reminder_cache),
+            self.reminder_cache.clone(),
         )
+    }
+
+    pub(super) const fn reminder_scope_cache(&self) -> &SharedScopeCache {
+        &self.reminder_cache
     }
 
     pub(crate) fn outbox_scope(&self, id: &EntityId<IdOf<A>>) -> OwnedStreamScope {
@@ -236,8 +248,8 @@ impl<Backend, A: Hosted, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Autho
     }
 }
 
-impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap>
-    Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig>
+    Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 {
     /// Install a window on a pristine stream or advance the existing window monotonically.
     ///
@@ -248,7 +260,7 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap>
         id: &EntityId<IdOf<A>>,
         issued: CommandGeneration,
         expired: Option<CommandGeneration>,
-    ) -> Result<PolicyRevision, AdvanceError<Backend::Error>> {
+    ) -> Result<PolicyRevision, AdvanceError> {
         let stream = self.stream_key(id);
         let next =
             Horizon::new(stream.as_bytes(), issued, expired).map_err(AdvanceError::Invalid)?;
@@ -267,7 +279,7 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap>
         &self,
         id: &EntityId<IdOf<A>>,
         first: CommandGeneration,
-    ) -> Result<(), AdvanceError<Backend::Error>> {
+    ) -> Result<(), AdvanceError> {
         let stream = self.stream_key(id);
         let result = ledger::open_initial(self.family.store.raw(), &stream, first).await;
         if matches!(
@@ -283,16 +295,13 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap>
     ///
     /// # Errors
     /// The current window must be readable and open. System randomness errors are retained.
-    pub async fn issue(
-        &self,
-        id: &EntityId<IdOf<A>>,
-    ) -> Result<OrdinaryCommandId, IssueError<Backend::Error>> {
+    pub async fn issue(&self, id: &EntityId<IdOf<A>>) -> Result<OrdinaryCommandId, IssueError> {
         let stream = self.stream_key(id);
         let read = match ledger::read_policy(self.family.store.raw(), &stream, None).await {
             Ok(read) => read,
             Err(cause) => {
                 self.escalate_fatal_fault();
-                return Err(IssueError::Read(cause));
+                return Err(IssueError::Read(SharedError::new(cause)));
             }
         };
         if read.command.is_some() {
@@ -319,10 +328,10 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap>
 }
 
 /// State owned by one native activation.
-pub(crate) struct Session<A: Hosted, Codec: EventCodec<A>> {
+pub(crate) struct Session<A: Hosted> {
     pub(super) id: EntityId<IdOf<A>>,
     pub(super) stream: StreamKey,
-    pub(super) writer: Option<Writer<A, Codec>>,
+    pub(super) writer: Option<Writer<A>>,
 }
 
 pub(super) struct Offer<'offer> {
@@ -359,34 +368,28 @@ pub(super) enum Run<Result> {
     SettledDrain,
 }
 
-pub(super) type RunOf<Backend, A, Codec, Authority> =
-    Run<ResolutionOf<Backend, A, Codec, Authority>>;
-pub(super) type ClaimResult<Backend, A, Authority> =
-    Result<Claim, AuthorityError<StoreErrorOf<Backend>, AuthorityErrorOf<A, Authority>>>;
-pub(super) type ProgressOf<Backend, A, Codec, Authority> =
-    Progress<ResolutionOf<Backend, A, Codec, Authority>>;
-pub(super) type FreshResult<Backend, A, Codec, Authority> =
-    Result<Fresh, ResolutionOf<Backend, A, Codec, Authority>>;
-pub(super) type PointResult<Backend, A, Codec, Authority> =
-    Result<Point<PositionOf<Backend>>, ResolutionOf<Backend, A, Codec, Authority>>;
+pub(super) type RunOf<A> = Run<Resolution<A>>;
+pub(super) type ProgressOf<A> = Progress<Resolution<A>>;
 
-impl<Backend, A: Hosted, Codec, Authority, Snap> sealed::Sealed
-    for Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend, A: Hosted, Codec, Authority, Snap, Mig> sealed::Sealed
+    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 {
 }
 
-impl<Backend, A, Codec, Authority, Snap> DurablePort for Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend, A, Codec, Authority, Snap, Mig> DurablePort
+    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
+    Mig: 'static,
 {
     type Id = IdOf<A>;
     type Request = DurableRequest<A>;
-    type Outcome = ResolutionOf<Backend, A, Codec, Authority>;
-    type Session = Session<A, Codec>;
+    type Outcome = Resolution<A>;
+    type Session = Session<A>;
 
     fn open(&self, id: EntityId<Self::Id>) -> Self::Session {
         let stream = self.stream_key(&id);
@@ -472,21 +475,22 @@ pub(super) enum RunPointMode {
     Loaded,
 }
 
-impl<Backend, A, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
+    Mig: 'static,
 {
     async fn run(
         &self,
-        session: &mut Session<A, Codec>,
+        session: &mut Session<A>,
         offer: &Offer<'_>,
-        command: Option<Box<dyn Decide<A>>>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        command: Option<ErasedCommand<A>>,
+        progress: &mut ProgressOf<A>,
+    ) -> RunOf<A> {
         let Session { id, stream, writer } = session;
         let selected = match self.check_scope(id, progress.host()) {
             Ok(scope) => scope,
@@ -501,10 +505,10 @@ where
             Ok(point) => point,
             Err(result) => return Run::Done(result),
         };
-        if let Err(run) = Self::check_point(writer.as_mut(), &point, command.as_deref()) {
+        if let Err(run) = Self::check_point(writer.as_mut(), &point, command.as_ref()) {
             return run;
         }
-        let mut fresh = match Self::classify(stream, offer, point, progress) {
+        let mut fresh = match Self::classify(stream, offer, point) {
             Ok(fresh) => fresh,
             Err(result) => return Run::Done(result),
         };
@@ -527,7 +531,7 @@ where
                     Err(cause) => return Run::Drain(Resolution::Authority(cause)),
                 };
                 let writer = unloaded.insert(Writer::new(claim, fresh.head, fresh.revision));
-                fresh = match self.refresh(stream, offer, writer, progress).await {
+                fresh = match self.refresh(stream, offer, writer).await {
                     Ok(fresh) => fresh,
                     Err(run) => return run,
                 };
@@ -550,7 +554,7 @@ where
         floor: &mut Option<Version>,
         current: Option<HostingEpoch>,
         head: Option<Version>,
-    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
+    ) -> Result<(), RunOf<A>> {
         Self::check_epoch(offered, current)?;
         if head < *floor {
             return Err(Run::Done(Resolution::Regressed {
@@ -563,18 +567,18 @@ where
     }
 
     pub(super) fn check_writer(
-        writer: &mut Writer<A, Codec>,
+        writer: &mut Writer<A>,
         current: Option<HostingEpoch>,
         head: Option<Version>,
-    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
+    ) -> Result<(), RunOf<A>> {
         Self::check_writer_parts(writer.claim.epoch(), &mut writer.floor, current, head)
     }
 
-    pub(super) fn check_point<Command: ?Sized>(
-        writer: Option<&mut Writer<A, Codec>>,
+    pub(super) fn check_point(
+        writer: Option<&mut Writer<A>>,
         point: &Point<Backend::AllPosition>,
-        command: Option<&Command>,
-    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
+        command: Option<&ErasedCommand<A>>,
+    ) -> Result<(), RunOf<A>> {
         if let Some(writer) = writer {
             if command.is_some() {
                 Self::check_writer(writer, point.epoch, point.head)?;
@@ -584,10 +588,7 @@ where
         Ok(())
     }
 
-    fn check_epoch(
-        offered: HostingEpoch,
-        current: Option<HostingEpoch>,
-    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
+    fn check_epoch(offered: HostingEpoch, current: Option<HostingEpoch>) -> Result<(), RunOf<A>> {
         match current.cmp(&Some(offered)) {
             Ordering::Greater => Err(Run::Drain(Resolution::Authority(AuthorityError::Stale {
                 offered,
@@ -603,7 +604,7 @@ where
     pub(super) fn check_revision_policy(
         writer_revision: &mut PolicyRevision,
         current: Option<PolicyRevision>,
-    ) -> Result<(), ResolutionOf<Backend, A, Codec, Authority>> {
+    ) -> Result<(), Resolution<A>> {
         if let Some(current) = current {
             if current.get() < writer_revision.get() {
                 return Err(Resolution::Inbox(InboxViolation::PolicyRegressed {
@@ -619,7 +620,7 @@ where
     fn check_revision_parts(
         writer_revision: &mut PolicyRevision,
         point: &Point<Backend::AllPosition>,
-    ) -> Result<(), ResolutionOf<Backend, A, Codec, Authority>> {
+    ) -> Result<(), Resolution<A>> {
         Self::check_revision_policy(
             writer_revision,
             point.policy.as_ref().map(|policy| policy.revision),
@@ -627,9 +628,9 @@ where
     }
 
     fn check_revision(
-        writer: &mut Writer<A, Codec>,
+        writer: &mut Writer<A>,
         point: &Point<Backend::AllPosition>,
-    ) -> Result<(), ResolutionOf<Backend, A, Codec, Authority>> {
+    ) -> Result<(), Resolution<A>> {
         Self::check_revision_parts(&mut writer.revision, point)
     }
 
@@ -637,12 +638,11 @@ where
         &self,
         stream: &StreamKey,
         offer: &Offer<'_>,
-        writer: &mut Writer<A, Codec>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> Result<Fresh, RunOf<Backend, A, Codec, Authority>> {
+        writer: &mut Writer<A>,
+    ) -> Result<Fresh, RunOf<A>> {
         let point = self.point(stream, offer.key).await.map_err(Run::Done)?;
         Self::check_writer(writer, point.epoch, point.head)?;
         Self::check_revision(writer, &point).map_err(Run::Done)?;
-        Self::classify(stream, offer, point, progress).map_err(Run::Done)
+        Self::classify(stream, offer, point).map_err(Run::Done)
     }
 }

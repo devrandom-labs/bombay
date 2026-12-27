@@ -151,8 +151,8 @@ impl<Actor, Key> NonExposedSlot for KeyedPooled<Actor, Key> {}
 impl<Child, Key> NonExposedSlot for DynamicSupervisorEntry<Child, Key> {}
 impl<Actor, Key, Factory> NonExposedSlot for VirtualActorsSpec<Actor, Key, Factory> {}
 #[cfg(feature = "durable")]
-impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv> NonExposedSlot
-    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv>
+impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig> NonExposedSlot
+    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>
 {
 }
 #[cfg(feature = "remote")]
@@ -189,7 +189,7 @@ where
 impl<Actors, Store, Identity> App<Actors, Store, Identity>
 where
     Actors: Registrations<Identity>,
-    Store: 'static,
+    Store: Send + 'static,
     Identity: AppIdentity,
 {
     /// Bind `address`, start the application, and serve the router built from
@@ -323,7 +323,7 @@ where
 impl<Actors, Store, Identity> App<Actors, Store, Identity>
 where
     Actors: Registrations<Identity>,
-    Store: 'static,
+    Store: Send + 'static,
     Identity: AppIdentity,
 {
     /// Serve like [`Self::serve`], and also drain and shut down when the
@@ -444,7 +444,7 @@ struct RoutedApp<Actors: Registrations<Identity>, Store, Identity: AppIdentity, 
 impl<Actors, Store, Identity, Listener> RoutedApp<Actors, Store, Identity, Listener>
 where
     Actors: Registrations<Identity>,
-    Store: 'static,
+    Store: Send + 'static,
     Identity: AppIdentity,
 {
     /// Start `app` and build its router, shutting the application down before

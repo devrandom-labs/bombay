@@ -2,16 +2,21 @@
 
 use core::convert::Infallible;
 use core::fmt;
+use core::marker::PhantomData;
 use std::sync::Arc;
 
 use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::{JsonCodec, Store};
 
 use crate::entity::{DirectoryConfig, EntityCapacity};
+use crate::ports::placement::MigrationAuthorityPort;
 
+use super::family_port::FamilyHandle;
 use super::fault_escalation::StoreFaultEscalation;
 use super::mnesis_port::{Assigned, FamilyPort, Streams};
-use super::{AssignedKeys, DurabilityMode, Namespace};
+use super::outbox::MnesisOutbox;
+use super::reminder::MnesisReminders;
+use super::{AssignedKeys, DurabilityMode, Hosted, Namespace, NoMigration, WithMigration};
 
 /// How an application's aggregates use one Mnesis store.
 ///
@@ -35,13 +40,14 @@ use super::{AssignedKeys, DurabilityMode, Namespace};
 /// let config = StoreConfig::new(Store::new(InMemoryStore::new()));
 /// let _app = bombay::App::new().store(config);
 /// ```
-pub struct StoreConfig<Backend, Codec = JsonCodec, Authority = Infallible> {
+pub struct StoreConfig<Backend, Codec = JsonCodec, Authority = Infallible, Mig = NoMigration> {
     store: Store<Backend>,
     codec: Codec,
     streams: Streams<Authority>,
     directory: DirectoryConfig,
     capacity: EntityCapacity,
     fault_escalation: StoreFaultEscalation,
+    migration: PhantomData<fn() -> Mig>,
 }
 
 impl<Backend> StoreConfig<Backend> {
@@ -56,6 +62,7 @@ impl<Backend> StoreConfig<Backend> {
             directory: DirectoryConfig::default(),
             capacity: EntityCapacity::standard(),
             fault_escalation: StoreFaultEscalation::default(),
+            migration: PhantomData,
         }
     }
 }
@@ -66,10 +73,10 @@ impl<Backend: Default> Default for StoreConfig<Backend> {
     }
 }
 
-impl<Backend, Codec, Authority> StoreConfig<Backend, Codec, Authority> {
+impl<Backend, Codec, Authority, Mig> StoreConfig<Backend, Codec, Authority, Mig> {
     /// Encode and decode events with `codec` instead of JSON.
     #[must_use]
-    pub fn codec<Next>(self, codec: Next) -> StoreConfig<Backend, Next, Authority> {
+    pub fn codec<Next>(self, codec: Next) -> StoreConfig<Backend, Next, Authority, Mig> {
         StoreConfig {
             store: self.store,
             codec,
@@ -77,6 +84,7 @@ impl<Backend, Codec, Authority> StoreConfig<Backend, Codec, Authority> {
             directory: self.directory,
             capacity: self.capacity,
             fault_escalation: self.fault_escalation,
+            migration: PhantomData,
         }
     }
 
@@ -121,6 +129,9 @@ impl<Backend, Codec> StoreConfig<Backend, Codec> {
 
     /// Partition a shared store by `namespace` and let `authority` assign each
     /// Entity's writer. `keys` selects the stable native stream key format.
+    ///
+    /// The store starts without planned migration; add [`with_migration`](Self::with_migration)
+    /// when `authority` also records migrations.
     #[must_use]
     pub fn assigned<Authority>(
         self,
@@ -138,11 +149,32 @@ impl<Backend, Codec> StoreConfig<Backend, Codec> {
             directory: self.directory,
             capacity: self.capacity,
             fault_escalation: self.fault_escalation,
+            migration: PhantomData,
         }
     }
 }
 
-impl<Backend, Codec, Authority> fmt::Debug for StoreConfig<Backend, Codec, Authority> {
+impl<Backend, Codec, Authority> StoreConfig<Backend, Codec, Authority>
+where
+    Authority: MigrationAuthorityPort,
+{
+    /// Let the assigned authority record planned migrations, so
+    /// [`EntityRef::quiesce`](crate::durable::EntityRef::quiesce) can hand an Entity over.
+    #[must_use]
+    pub fn with_migration(self) -> StoreConfig<Backend, Codec, Authority, WithMigration> {
+        StoreConfig {
+            store: self.store,
+            codec: self.codec,
+            streams: self.streams,
+            directory: self.directory,
+            capacity: self.capacity,
+            fault_escalation: self.fault_escalation,
+            migration: PhantomData,
+        }
+    }
+}
+
+impl<Backend, Codec, Authority, Mig> fmt::Debug for StoreConfig<Backend, Codec, Authority, Mig> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("StoreConfig")
@@ -152,13 +184,13 @@ impl<Backend, Codec, Authority> fmt::Debug for StoreConfig<Backend, Codec, Autho
 
 /// The store an [`App`](crate::App) hosts its aggregates on, after
 /// [`App::store`](crate::App::store).
-pub struct ConfiguredStore<Backend, Codec = JsonCodec, Authority = Infallible> {
-    pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority>>,
+pub struct ConfiguredStore<Backend, Codec = JsonCodec, Authority = Infallible, Mig = NoMigration> {
+    pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
     pub(crate) directory: DirectoryConfig,
     pub(crate) capacity: EntityCapacity,
 }
 
-impl<Backend, Codec, Authority> Clone for ConfiguredStore<Backend, Codec, Authority> {
+impl<Backend, Codec, Authority, Mig> Clone for ConfiguredStore<Backend, Codec, Authority, Mig> {
     fn clone(&self) -> Self {
         Self {
             family: Arc::clone(&self.family),
@@ -168,11 +200,38 @@ impl<Backend, Codec, Authority> Clone for ConfiguredStore<Backend, Codec, Author
     }
 }
 
-impl<Backend, Codec, Authority> fmt::Debug for ConfiguredStore<Backend, Codec, Authority> {
+impl<Backend, Codec, Authority, Mig> fmt::Debug
+    for ConfiguredStore<Backend, Codec, Authority, Mig>
+{
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ConfiguredStore")
             .finish_non_exhaustive()
+    }
+}
+
+impl<Backend, Codec, Authority, Mig> ConfiguredStore<Backend, Codec, Authority, Mig>
+where
+    Backend: PolicyInbox + 'static,
+{
+    /// The outbox of `family` on this store.
+    pub(crate) fn outbox_of<A: Hosted>(&self, family: &FamilyHandle<A>) -> MnesisOutbox<Backend> {
+        MnesisOutbox::new(
+            self.family.store.clone(),
+            family.dispatch().addressing().clone(),
+        )
+    }
+
+    /// The reminders of `family` on this store, sharing the family's scope cache.
+    pub(crate) fn reminders_of<A: Hosted>(
+        &self,
+        family: &FamilyHandle<A>,
+    ) -> MnesisReminders<Backend> {
+        MnesisReminders::with_shared_cache(
+            self.family.store.clone(),
+            family.dispatch().addressing().clone(),
+            family.dispatch().reminder_scope_cache().clone(),
+        )
     }
 }
 
@@ -181,12 +240,17 @@ pub type StoreOf<S, Kind> = ConfiguredStore<
     <S as IntoEventStore<Kind>>::Backend,
     <S as IntoEventStore<Kind>>::Codec,
     <S as IntoEventStore<Kind>>::Authority,
+    <S as IntoEventStore<Kind>>::Migration,
 >;
 
 /// A value [`App::store`](crate::App::store) accepts: a raw Mnesis backend, a
 /// [`Store`], or a [`StoreConfig`].
 ///
 /// `Kind` is always inferred.
+#[allow(
+    private_bounds,
+    reason = "planned-migration dispatch is sealed to NoMigration and WithMigration"
+)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a Mnesis event store",
     label = "expected a `PolicyInbox` backend, a `mnesis_store::Store` or a `StoreConfig`",
@@ -199,9 +263,13 @@ pub trait IntoEventStore<Kind> {
     type Codec: Send + Sync + 'static;
     /// The writer authority.
     type Authority: Send + Sync + 'static;
+    /// Whether the authority records planned migrations: [`NoMigration`] or [`WithMigration`].
+    type Migration: super::migration::MigrationSupport<Self::Authority>;
 
     /// The complete configuration.
-    fn into_config(self) -> StoreConfig<Self::Backend, Self::Codec, Self::Authority>;
+    fn into_config(
+        self,
+    ) -> StoreConfig<Self::Backend, Self::Codec, Self::Authority, Self::Migration>;
 }
 
 /// [`IntoEventStore`] kind of a raw backend such as `InMemoryStore`.
@@ -215,6 +283,7 @@ impl<Backend: PolicyInbox + 'static> IntoEventStore<FromBackend> for Backend {
     type Backend = Backend;
     type Codec = JsonCodec;
     type Authority = Infallible;
+    type Migration = NoMigration;
 
     fn into_config(self) -> StoreConfig<Backend> {
         StoreConfig::new(Store::new(self))
@@ -225,30 +294,37 @@ impl<Backend: PolicyInbox + 'static> IntoEventStore<FromStore> for Store<Backend
     type Backend = Backend;
     type Codec = JsonCodec;
     type Authority = Infallible;
+    type Migration = NoMigration;
 
     fn into_config(self) -> StoreConfig<Backend> {
         StoreConfig::new(self)
     }
 }
 
-impl<Backend, Codec, Authority> IntoEventStore<FromConfig>
-    for StoreConfig<Backend, Codec, Authority>
+#[allow(
+    private_bounds,
+    reason = "planned-migration dispatch is sealed to NoMigration and WithMigration"
+)]
+impl<Backend, Codec, Authority, Mig> IntoEventStore<FromConfig>
+    for StoreConfig<Backend, Codec, Authority, Mig>
 where
     Backend: PolicyInbox + 'static,
     Codec: Send + Sync + 'static,
     Authority: Send + Sync + 'static,
+    Mig: super::migration::MigrationSupport<Authority>,
 {
     type Backend = Backend;
     type Codec = Codec;
     type Authority = Authority;
+    type Migration = Mig;
 
     fn into_config(self) -> Self {
         self
     }
 }
 
-impl<Backend, Codec, Authority> StoreConfig<Backend, Codec, Authority> {
-    pub(crate) fn configure(self) -> ConfiguredStore<Backend, Codec, Authority> {
+impl<Backend, Codec, Authority, Mig> StoreConfig<Backend, Codec, Authority, Mig> {
+    pub(crate) fn configure(self) -> ConfiguredStore<Backend, Codec, Authority, Mig> {
         ConfiguredStore {
             family: Arc::new(FamilyPort::new(
                 self.store,

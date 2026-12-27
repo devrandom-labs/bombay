@@ -7,7 +7,6 @@ use core::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use bombay_durable_drivers::fjall::FjallStore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as DispatchGate;
 
@@ -69,8 +68,8 @@ impl DirectLedger {
 /// What a remote dispatch needs. A dispatch holds `gate` from its command to its record, so a
 /// report taken under the gate misses no credit that already began.
 struct SubjectHost {
-    corrupt: SubjectEntity<FjallStore>,
-    future: SubjectEntity<FjallStore>,
+    corrupt: SubjectEntity,
+    future: SubjectEntity,
     observed: Arc<Mutex<Vec<CampaignLine>>>,
     gate: DispatchGate<()>,
 }
@@ -79,7 +78,7 @@ struct SubjectHost {
 static SUBJECT_HOST: OnceLock<SubjectHost> = OnceLock::new();
 
 impl SubjectHost {
-    const fn entity(&self, subject: WakeSubject) -> &SubjectEntity<FjallStore> {
+    const fn entity(&self, subject: WakeSubject) -> &SubjectEntity {
         match subject {
             WakeSubject::CorruptRecovered => &self.corrupt,
             WakeSubject::FutureSchemaQuarantined => &self.future,

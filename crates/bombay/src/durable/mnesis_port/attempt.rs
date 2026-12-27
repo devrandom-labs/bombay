@@ -8,13 +8,13 @@ use crate::entity::EntityId;
 
 use super::super::command::record::{self, RecordedLookup};
 use super::super::command::{self, OutboxPrepareContext, PrepareInput};
+use super::super::family_port::ErasedCommand;
 use super::super::ledger::{self, Fence, Submission};
 use super::super::placement::Assignments;
 use super::super::replay::SnapshotPolicy;
-use super::super::{CommandOffer, Decide, DeduplicationStop, EventCodec, Hosted};
+use super::super::{CommandOffer, DeduplicationStop, EventCodec, Hosted};
 use super::{
-    Cache, Claim, Execution, IdOf, Mnesis, ProgressOf, RecordError, Resolution, ResolutionOf, Run,
-    RunOf, Writer,
+    Cache, Claim, Execution, IdOf, Mnesis, ProgressOf, RecordError, Resolution, Run, RunOf, Writer,
 };
 
 const MAX_STALE_POLICY_RETRIES: usize = 4;
@@ -25,22 +25,22 @@ struct SubmitFence<'a> {
     writer_revision: &'a mut PolicyRevision,
 }
 
-impl<Backend, A, Codec, Authority, Snap> Mnesis<Backend, A, Codec, Authority, Snap>
+impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
     Backend: PolicyInbox + 'static,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
+    Mig: 'static,
 {
     async fn submit_prepared(
         &self,
         fence_state: &mut SubmitFence<'_>,
         prepared: &command::Prepared<'_, A>,
         execution: &mut Execution<'_, '_>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> Result<Submission<Backend::AllPosition, Backend::Error>, RunOf<Backend, A, Codec, Authority>>
-    {
+        progress: &mut ProgressOf<A>,
+    ) -> Result<Submission<Backend::AllPosition>, RunOf<A>> {
         let epoch = fence_state.claim.epoch();
         let expected = prepared.write().expected;
         let mut stale_policy_retries = 0usize;
@@ -64,8 +64,8 @@ where
             }
             Self::check_writer_parts(epoch, fence_state.floor, point.epoch, point.head)?;
             Self::check_revision_parts(fence_state.writer_revision, &point).map_err(Run::Done)?;
-            let fresh = Self::classify(execution.stream, execution.offer, point, progress)
-                .map_err(Run::Done)?;
+            let fresh =
+                Self::classify(execution.stream, execution.offer, point).map_err(Run::Done)?;
             if fresh.head != expected {
                 return Ok(Submission::Conflict { actual: fresh.head });
             }
@@ -78,11 +78,11 @@ where
     pub(in crate::durable) async fn attempt(
         &self,
         id: &EntityId<IdOf<A>>,
-        writer: &mut Writer<A, Codec>,
+        writer: &mut Writer<A>,
         mut execution: Execution<'_, '_>,
-        command: Box<dyn Decide<A>>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        command: ErasedCommand<A>,
+        progress: &mut ProgressOf<A>,
+    ) -> RunOf<A> {
         let epoch = writer.claim.epoch();
         let origin_scope = execution
             .offer
@@ -143,7 +143,8 @@ where
             }
             let version = answer.receipt.version;
             progress.settle(Resolution::Committed {
-                answer,
+                accepted: answer.accepted,
+                version,
                 receipt_check,
             });
             match cache {
@@ -170,7 +171,7 @@ where
             Submission::StaleAuthority { .. } | Submission::StalePolicy(_) => None,
             _ => Some(Cache::Reload),
         };
-        let run = Self::refused(writer, execution, expected, result, progress);
+        let run = Self::refused(writer, execution, expected, result);
         let settled = self.settle_refusal(run, progress);
         if let Some(replacement) = replacement {
             writer.cache = replacement;
@@ -186,7 +187,7 @@ where
         stream: &StreamKey,
         expected: Option<Version>,
         version: Option<Version>,
-        cache: &Cache<A, Codec>,
+        cache: &Cache<A>,
     ) {
         if let (Some(new_version), Cache::Ready(root)) = (version, cache)
             && self.snapshots.should_persist(expected, new_version)
@@ -204,11 +205,7 @@ where
         }
     }
 
-    fn settle_refusal(
-        &self,
-        run: RunOf<Backend, A, Codec, Authority>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+    fn settle_refusal(&self, run: RunOf<A>, progress: &mut ProgressOf<A>) -> RunOf<A> {
         match run {
             Run::Done(result) => {
                 if result.is_fatal_store_fault() {
@@ -229,12 +226,11 @@ where
     }
 
     fn refused(
-        writer: &mut Writer<A, Codec>,
+        writer: &mut Writer<A>,
         execution: Execution<'_, '_>,
         expected: Option<Version>,
-        submission: Submission<Backend::AllPosition, Backend::Error>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> RunOf<Backend, A, Codec, Authority> {
+        submission: Submission<Backend::AllPosition>,
+    ) -> RunOf<A> {
         let Execution {
             offer,
             stream,
@@ -265,7 +261,7 @@ where
                 if let Err(result) = Self::check_revision(writer, &point) {
                     return Run::Done(result);
                 }
-                match Self::classify(stream, offer, point, progress) {
+                match Self::classify(stream, offer, point) {
                     Err(result) => result,
                     Ok(fresh) => Resolution::PolicyChanged {
                         expected: revision,
@@ -274,7 +270,7 @@ where
                 }
             }
             Submission::Replayed(record) => {
-                Self::replayed(offer.command, CommandLookup::Recorded(record), progress)
+                Self::replayed(offer.command, CommandLookup::Recorded(record))
             }
             Submission::ConflictingPayload => {
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)
@@ -287,12 +283,11 @@ where
     fn replayed(
         command: &CommandOffer,
         lookup: CommandLookup<Backend::AllPosition>,
-        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
-    ) -> ResolutionOf<Backend, A, Codec, Authority> {
+    ) -> Resolution<A> {
         match record::classify(command, lookup) {
-            RecordedLookup::Matching(record) => Self::decode_record(record, progress),
+            RecordedLookup::Matching(record) => Self::decode_record(record),
             RecordedLookup::Unreadable(record) => {
-                Resolution::Unreadable(RecordError::Format(record))
+                Resolution::Unreadable(RecordError::Format(record.diagnostic()))
             }
             RecordedLookup::ConflictingPayload => {
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)

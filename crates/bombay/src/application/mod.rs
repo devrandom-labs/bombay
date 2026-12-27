@@ -118,7 +118,6 @@ pub use virtual_actors::{
 use core::any::type_name;
 use core::fmt;
 use core::future::Future;
-use core::marker::PhantomData;
 use std::sync::Arc;
 
 use behavior::Protocol;
@@ -277,10 +276,12 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
 impl<Actors, Store, Identity> App<Actors, Store, Identity>
 where
     Actors: Registrations<Identity>,
+    Store: Send,
     Identity: AppIdentity,
 {
     async fn start_with_exposure(
         actors: Actors,
+        store: Store,
         identity: Identity,
         allocations: ApplicationAddresses,
         mailbox_capacity: MailboxCapacity,
@@ -342,7 +343,7 @@ where
             custody,
             actors,
             mesh,
-            store: PhantomData,
+            store,
         })
     }
 
@@ -365,7 +366,7 @@ where
     {
         let Self {
             actors,
-            store: _,
+            store,
             identity,
             allocations,
             mailbox_capacity,
@@ -373,6 +374,7 @@ where
         async move {
             let inner = Self::start_with_exposure(
                 actors,
+                store,
                 identity,
                 allocations,
                 mailbox_capacity,
@@ -400,13 +402,14 @@ where
     {
         let Self {
             actors,
-            store: _,
+            store,
             identity,
             allocations,
             mailbox_capacity,
         } = self;
         Self::start_with_exposure(
             actors,
+            store,
             identity,
             allocations,
             mailbox_capacity,
@@ -454,7 +457,12 @@ pub struct RunningApp<Actors: StartRegistrations = (), Store = (), Identity: App
     /// [`shutdown`](RunningApp::shutdown) withdraws every route, answering
     /// accepted calls, and closes the mesh session before any actor retires.
     mesh: Identity::Running,
-    store: PhantomData<fn() -> Store>,
+    /// The configured store, read by the durable outbox and reminder getters.
+    #[cfg_attr(
+        not(feature = "durable"),
+        allow(dead_code, reason = "only durable getters read the store")
+    )]
+    store: Store,
 }
 
 /// A cloneable request to stop a running application's serving loop.

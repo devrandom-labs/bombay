@@ -4,11 +4,11 @@
 
 mod codec;
 mod delivery;
+mod scope_cache;
 
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::pin::pin;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
@@ -18,7 +18,6 @@ use mnesis_store::inbox::{
     PolicyRevision,
 };
 use mnesis_store::{AppendError, PersistedEnvelope, Store, StreamKey};
-use parking_lot::Mutex;
 
 use crate::ports::reminder::{
     ActionableReminders, DeduplicationWindow, HostingEpoch, OwnedReminderClaim,
@@ -45,9 +44,12 @@ pub(crate) use codec::{
     encode_reminder_mutations_metadata, reminder_delivery_command_id,
     reminder_delivery_command_key,
 };
+pub(crate) use scope_cache::SharedScopeCache;
+use scope_cache::{
+    CachedPayload, CachedRow, DEFAULT_MAX_CACHED_SCOPES, ScopeCache, SyncedSlotProgress,
+};
 
 const MAX_CONTENTION_RETRIES: usize = 8;
-const DEFAULT_MAX_CACHED_SCOPES: usize = 1_024;
 
 /// How a hosted aggregate maps its entity IDs onto `OwnedStreamScope` and native `StreamKey`s.
 ///
@@ -85,220 +87,6 @@ pub enum MnesisRemindersError<StoreError> {
         /// Regressed stream head reported by the store.
         actual: Option<Version>,
     },
-}
-
-// =============================================================================
-// Bounded Scope Cache & Raw/Effective Slot Separation
-// =============================================================================
-
-#[derive(Clone)]
-enum CachedPayload {
-    Live(Arc<[u8]>),
-    Dropped,
-}
-
-#[derive(Clone)]
-enum SyncedSlotProgress {
-    Raw(OwnedReminderProgress),
-    CommandRecorded {
-        raw_claim: OwnedReminderClaim,
-        effective_cursor: ReminderCursor,
-    },
-}
-
-#[derive(Clone)]
-struct CachedRow {
-    event_version: Version,
-    generation: ReminderGeneration,
-    schedule: ReminderSchedule,
-    payload: CachedPayload,
-    raw_slot_index: u64,
-    slot_progress: SyncedSlotProgress,
-}
-
-impl CachedRow {
-    fn scheduled(
-        event_version: Version,
-        generation: ReminderGeneration,
-        schedule: ReminderSchedule,
-        payload: Arc<[u8]>,
-    ) -> Self {
-        Self {
-            event_version,
-            generation,
-            schedule,
-            payload: CachedPayload::Live(payload),
-            raw_slot_index: 0,
-            slot_progress: SyncedSlotProgress::Raw(OwnedReminderProgress::Cursor(
-                ReminderCursor::Waiting { next: 0 },
-            )),
-        }
-    }
-
-    fn effective_progress(&self) -> OwnedReminderProgress {
-        match &self.slot_progress {
-            SyncedSlotProgress::Raw(progress) => progress.clone(),
-            SyncedSlotProgress::CommandRecorded {
-                effective_cursor, ..
-            } => OwnedReminderProgress::Cursor(*effective_cursor),
-        }
-    }
-
-    fn raw_progress(&self) -> OwnedReminderProgress {
-        match &self.slot_progress {
-            SyncedSlotProgress::Raw(progress) => progress.clone(),
-            SyncedSlotProgress::CommandRecorded { raw_claim, .. } => {
-                OwnedReminderProgress::Claimed(raw_claim.clone())
-            }
-        }
-    }
-
-    fn is_complete_effective(&self) -> bool {
-        matches!(
-            &self.slot_progress,
-            SyncedSlotProgress::Raw(OwnedReminderProgress::Cursor(
-                ReminderCursor::Complete { .. }
-            )) | SyncedSlotProgress::CommandRecorded {
-                effective_cursor: ReminderCursor::Complete { .. },
-                ..
-            }
-        )
-    }
-
-    fn effective_head(&self, key: OwnedReminderKey) -> Result<OwnedReminderHead, String> {
-        OwnedReminderHead::restore(
-            key,
-            self.generation,
-            self.schedule,
-            self.effective_progress(),
-        )
-        .map_err(|cause| format!("cached effective reminder head violated invariants: {cause}"))
-    }
-
-    fn raw_head(&self, key: OwnedReminderKey) -> Result<OwnedReminderHead, String> {
-        OwnedReminderHead::restore(key, self.generation, self.schedule, self.raw_progress())
-            .map_err(|cause| format!("cached raw reminder head violated invariants: {cause}"))
-    }
-
-    fn apply_raw_slot(&mut self, slot_index: u64, progress: OwnedReminderProgress) {
-        if slot_index > self.raw_slot_index {
-            if matches!(
-                progress,
-                OwnedReminderProgress::Cursor(ReminderCursor::Complete { .. })
-            ) {
-                self.payload = CachedPayload::Dropped;
-            }
-            self.raw_slot_index = slot_index;
-            self.slot_progress = SyncedSlotProgress::Raw(progress);
-        }
-    }
-
-    fn mark_command_recorded(
-        &mut self,
-        expected_slot_index: u64,
-        raw_claim: OwnedReminderClaim,
-        effective_cursor: ReminderCursor,
-    ) {
-        if self.raw_slot_index == expected_slot_index
-            && matches!(
-                self.slot_progress,
-                SyncedSlotProgress::Raw(OwnedReminderProgress::Claimed(_))
-            )
-        {
-            if matches!(effective_cursor, ReminderCursor::Complete { .. }) {
-                self.payload = CachedPayload::Dropped;
-            }
-            self.slot_progress = SyncedSlotProgress::CommandRecorded {
-                raw_claim,
-                effective_cursor,
-            };
-        }
-    }
-}
-
-struct ScopeCache {
-    next_scan_version: Option<Version>,
-    next_generation: Option<ReminderGeneration>,
-    rows: BTreeMap<OwnedReminderKey, CachedRow>,
-    last_access: u64,
-}
-
-impl ScopeCache {
-    fn new(access_tick: u64) -> Self {
-        Self {
-            next_scan_version: Some(Version::INITIAL),
-            next_generation: Some(ReminderGeneration::FIRST),
-            rows: BTreeMap::new(),
-            last_access: access_tick,
-        }
-    }
-
-    fn has_active_rows(&self) -> bool {
-        self.rows.values().any(|row| !row.is_complete_effective())
-    }
-}
-
-pub(super) struct ScopeCacheState {
-    scopes: BTreeMap<OwnedStreamScope, ScopeCache>,
-    access_clock: u64,
-    max_scopes: usize,
-}
-
-impl ScopeCacheState {
-    fn new(max_scopes: usize) -> Self {
-        Self {
-            scopes: BTreeMap::new(),
-            access_clock: 0,
-            max_scopes,
-        }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.access_clock = self.access_clock.wrapping_add(1);
-        self.access_clock
-    }
-
-    fn touch_existing(&mut self, scope: &OwnedStreamScope) -> Option<&mut ScopeCache> {
-        let tick = self.next_tick();
-        let entry = self.scopes.get_mut(scope)?;
-        entry.last_access = tick;
-        Some(entry)
-    }
-
-    fn ensure_scope(&mut self, scope: &OwnedStreamScope) -> &mut ScopeCache {
-        let tick = self.next_tick();
-        if !self.scopes.contains_key(scope) && self.scopes.len() >= self.max_scopes {
-            self.evict_one();
-        }
-        let entry = self
-            .scopes
-            .entry(scope.clone())
-            .or_insert_with(|| ScopeCache::new(tick));
-        entry.last_access = tick;
-        entry
-    }
-
-    fn evict_one(&mut self) {
-        let idle_victim = self
-            .scopes
-            .iter()
-            .filter(|(_, cache)| !cache.has_active_rows())
-            .min_by_key(|(_, cache)| cache.last_access)
-            .map(|(scope, _)| scope.clone());
-        let victim = idle_victim.or_else(|| {
-            self.scopes
-                .iter()
-                .min_by_key(|(_, cache)| cache.last_access)
-                .map(|(scope, _)| scope.clone())
-        });
-        if let Some(scope) = victim {
-            self.scopes.remove(&scope);
-        }
-    }
-}
-
-pub(super) fn new_shared_cache() -> Arc<Mutex<ScopeCacheState>> {
-    Arc::new(Mutex::new(ScopeCacheState::new(DEFAULT_MAX_CACHED_SCOPES)))
 }
 
 fn should_scan(next_scan_version: Option<Version>, stream_head: Option<Version>) -> bool {
@@ -400,7 +188,7 @@ enum SlotStep<Position, StoreError> {
 pub struct MnesisReminders<Backend> {
     store: Store<Backend>,
     addressing: ReminderStreamAddressing,
-    cache: Arc<Mutex<ScopeCacheState>>,
+    cache: SharedScopeCache,
 }
 
 impl<Backend> Clone for MnesisReminders<Backend> {
@@ -408,7 +196,7 @@ impl<Backend> Clone for MnesisReminders<Backend> {
         Self {
             store: self.store.clone(),
             addressing: self.addressing.clone(),
-            cache: Arc::clone(&self.cache),
+            cache: self.cache.clone(),
         }
     }
 }
@@ -416,7 +204,7 @@ impl<Backend> Clone for MnesisReminders<Backend> {
 impl<Backend> fmt::Debug for MnesisReminders<Backend> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cached_scopes = {
-            let guard = self.cache.lock();
+            let guard = self.cache.0.lock();
             guard.scopes.len()
         };
         formatter
@@ -445,14 +233,14 @@ impl<Backend> MnesisReminders<Backend> {
         Self {
             store,
             addressing,
-            cache: Arc::new(Mutex::new(ScopeCacheState::new(max_cached_scopes.max(1)))),
+            cache: SharedScopeCache::with_capacity(max_cached_scopes.max(1)),
         }
     }
 
     pub(super) fn with_shared_cache(
         store: Store<Backend>,
         addressing: ReminderStreamAddressing,
-        cache: Arc<Mutex<ScopeCacheState>>,
+        cache: SharedScopeCache,
     ) -> Self {
         Self {
             store,
@@ -580,7 +368,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
     {
         loop {
             let from_version = {
-                let mut state = self.cache.lock();
+                let mut state = self.cache.0.lock();
                 if let Some(entry) = state.touch_existing(scope) {
                     if !should_scan(entry.next_scan_version, stream_head) {
                         return Ok(reader(entry));
@@ -597,7 +385,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
                 continue;
             };
             let scanned = self.scan_stream_from(scope, stream, from_version).await?;
-            let mut state = self.cache.lock();
+            let mut state = self.cache.0.lock();
             let entry = state.ensure_scope(scope);
             if entry.next_scan_version != Some(from_version) {
                 if !should_scan(entry.next_scan_version, stream_head) {
@@ -755,7 +543,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
             }
         }
         row.apply_raw_slot(low, best_progress.clone());
-        let mut state = self.cache.lock();
+        let mut state = self.cache.0.lock();
         if let Some(scope_cache) = state.scopes.get_mut(scope)
             && let Some(cached) = scope_cache.rows.get_mut(key)
             && cached.generation == row.generation
@@ -826,7 +614,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
                 })?;
                 let slot_index = row.raw_slot_index;
                 row.mark_command_recorded(slot_index, claim.clone(), effective_cursor);
-                let mut state = self.cache.lock();
+                let mut state = self.cache.0.lock();
                 if let Some(scope_cache) = state.scopes.get_mut(scope)
                     && let Some(cached) = scope_cache.rows.get_mut(key)
                     && cached.generation == row.generation
@@ -1223,7 +1011,7 @@ impl<Backend: PolicyInbox + 'static> MnesisReminders<Backend> {
             .await
         {
             Ok(GuardedCommit::Checked(CommandCommit::Committed(_))) => {
-                let mut state = self.cache.lock();
+                let mut state = self.cache.0.lock();
                 if let Some(scope_cache) = state.scopes.get_mut(transition.scope())
                     && let Some(cached) = scope_cache.rows.get_mut(transition.key())
                     && cached.generation == transition.generation()

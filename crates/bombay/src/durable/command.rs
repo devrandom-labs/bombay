@@ -10,11 +10,13 @@ use mnesis_store::{
 
 use crate::ports::outbox::OwnedStreamScope;
 
+use super::error_cause::SharedError;
+use super::family_port::ErasedCommand;
 use super::outbox::{self, OutboxMetadataError};
 use super::reminder::{self, ReminderMetadataError};
 use super::{
-    Accepted, CommandAttachment, CommandIdentity, CommandOffer, ConfirmedAnswer, Decide,
-    HostingEpoch, Receipts, folded,
+    Accepted, CommandAttachment, CommandIdentity, CommandOffer, ConfirmedAnswer, HostingEpoch,
+    Receipts, folded,
 };
 
 pub(crate) mod record;
@@ -23,15 +25,13 @@ pub(crate) mod record;
 #[path = "../../tests/durable_whitebox/command.rs"]
 mod tests;
 
-pub(super) type Failure<Codec, A> = PrepareError<<Codec as Encode<EventOf<A>>>::Error>;
-
 /// Why a decided command could not be prepared for the guarded inbox.
 #[derive(Debug, thiserror::Error)]
-pub enum PrepareError<EventError> {
+pub enum PrepareError {
     #[error("aggregate command preparation failed")]
     Kernel(#[source] KernelError),
     #[error("unable to encode the domain event")]
-    Event(#[source] EventError),
+    Event(#[source] SharedError),
     #[error("unable to prepare the event envelope")]
     Envelope(#[source] EnvelopeError),
     #[error("unable to prepare the command record")]
@@ -122,14 +122,14 @@ pub(super) struct PrepareInput<'attempt, A: Aggregate, Codec> {
     pub(super) root: &'attempt mut AggregateRoot<A>,
     pub(super) codec: &'attempt Codec,
     pub(super) offer: &'attempt CommandOffer,
-    pub(super) command: Box<dyn Decide<A>>,
+    pub(super) command: ErasedCommand<A>,
     pub(super) receipts: Receipts,
     pub(super) outbox: Option<OutboxPrepareContext<'attempt>>,
 }
 
 pub(super) fn prepare<A, Codec>(
     input: PrepareInput<'_, A, Codec>,
-) -> Result<Preparation<'_, A>, Failure<Codec, A>>
+) -> Result<Preparation<'_, A>, PrepareError>
 where
     A: Aggregate<State: Clone>,
     Codec: Encode<EventOf<A>>,
@@ -236,7 +236,7 @@ fn encode_change<A: Aggregate, Codec: Encode<EventOf<A>>>(
     root: &AggregateRoot<A>,
     events: DecidedEvents<EventOf<A>>,
     outbox_metadata: Option<Bytes>,
-) -> Result<EventBatch<EventOf<A>>, Failure<Codec, A>> {
+) -> Result<EventBatch<EventOf<A>>, PrepareError> {
     let overflow = || PrepareError::Kernel(KernelError::VersionOverflow);
     root.state().map_err(PrepareError::Kernel)?;
     let start = match root.version() {
@@ -281,8 +281,10 @@ fn encode_event<A: Aggregate, Codec: Encode<EventOf<A>>>(
     event: &EventOf<A>,
     version: Version,
     metadata: Option<Bytes>,
-) -> Result<PendingEnvelope, Failure<Codec, A>> {
-    let bytes = codec.encode(event).map_err(PrepareError::Event)?;
+) -> Result<PendingEnvelope, PrepareError> {
+    let bytes = codec
+        .encode(event)
+        .map_err(|cause| PrepareError::Event(SharedError::new(cause)))?;
     let payload =
         Payload::from_bytes(bytes).map_err(|cause| PrepareError::Envelope(cause.into()))?;
     let builder = pending_envelope(version)

@@ -65,7 +65,7 @@ pub(super) async fn verify_out01<Instance: DurableInstance>(
 }
 
 async fn out01_assert_refusals<Instance: DurableInstance>(
-    entity: &crate::durable::EntityRef<LedgerAccount, Instance::Backend>,
+    entity: &crate::durable::EntityRef<LedgerAccount>,
     outbox: &crate::durable::MnesisOutbox<Instance::Backend>,
     scope: &OwnedStreamScope,
     drafts: &[OutboxDraft],
@@ -740,7 +740,7 @@ pub(super) async fn verify_rem02<Instance: DurableInstance>(
 }
 
 async fn rem02_assert_refusals<Instance: DurableInstance>(
-    entity: &crate::durable::EntityRef<LedgerAccount, Instance::Backend>,
+    entity: &crate::durable::EntityRef<LedgerAccount>,
     reminders: &crate::durable::MnesisReminders<Instance::Backend>,
     scope: &OwnedStreamScope,
     due_time: PersistentTimestamp,

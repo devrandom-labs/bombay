@@ -248,11 +248,11 @@ impl MeshIdentity for ToggleDenyIdentity {
     }
 }
 
-struct DurableRecipientResponder<Backend: PolicyInbox + 'static> {
-    entity: bombay::durable::EntityRef<RecipientAccount, Backend>,
+struct DurableRecipientResponder {
+    entity: bombay::durable::EntityRef<RecipientAccount>,
 }
 
-impl<Backend: PolicyInbox + 'static> OutboxResponder for DurableRecipientResponder<Backend> {
+impl OutboxResponder for DurableRecipientResponder {
     async fn deliver(&self, delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
         if delivery.payload() == PROBE_PAYLOAD {
             return OutboxDeliveryOutcome::Committed;
@@ -351,8 +351,8 @@ impl Drop for InFlightGuard {
 
 /// One-shot 3-arrival concurrency barrier that opens permanently once `peak == 3` is observed
 /// so the final wave (`13 % 3 == 1`) drains without deadlocking.
-struct BarrierThreeResponder<Backend: PolicyInbox + 'static> {
-    entity: bombay::durable::EntityRef<RecipientAccount, Backend>,
+struct BarrierThreeResponder {
+    entity: bombay::durable::EntityRef<RecipientAccount>,
     in_flight: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     recorded: Arc<AtomicUsize>,
@@ -360,7 +360,7 @@ struct BarrierThreeResponder<Backend: PolicyInbox + 'static> {
     opened_rx: watch::Receiver<bool>,
 }
 
-impl<Backend: PolicyInbox + 'static> OutboxResponder for BarrierThreeResponder<Backend> {
+impl OutboxResponder for BarrierThreeResponder {
     async fn deliver(&self, delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
         if delivery.payload() == PROBE_PAYLOAD {
             return OutboxDeliveryOutcome::Committed;
@@ -404,8 +404,8 @@ impl<Backend: PolicyInbox + 'static> OutboxResponder for BarrierThreeResponder<B
     }
 }
 
-struct CommitThenStallResponder<Backend: PolicyInbox + 'static> {
-    entity: bombay::durable::EntityRef<RecipientAccount, Backend>,
+struct CommitThenStallResponder {
+    entity: bombay::durable::EntityRef<RecipientAccount>,
 }
 
 fn emit_stdout_line(line: &str) {
@@ -414,7 +414,7 @@ fn emit_stdout_line(line: &str) {
     stdout.flush().expect("flush marker");
 }
 
-impl<Backend: PolicyInbox + 'static> OutboxResponder for CommitThenStallResponder<Backend> {
+impl OutboxResponder for CommitThenStallResponder {
     async fn deliver(&self, delivery: InboundOutboxDelivery) -> OutboxDeliveryOutcome {
         if delivery.payload() == PROBE_PAYLOAD {
             return OutboxDeliveryOutcome::Committed;
@@ -957,8 +957,8 @@ async fn verify_protocol_not_advertised_quarantines(
     assert_quarantined_unresolved_poison(outbox, &token).await;
 }
 
-async fn enqueue_durable_drafts<Backend: PolicyInbox + Send + Sync + 'static>(
-    origin: &bombay::durable::EntityRef<OriginAccount, Backend>,
+async fn enqueue_durable_drafts(
+    origin: &bombay::durable::EntityRef<OriginAccount>,
     recipient: &OwnedStreamScope,
     amounts: &[u64],
 ) {
@@ -1223,7 +1223,7 @@ async fn verify_reexpose_after_withdraw(
     dep: &str,
     recipient_app: &InMemoryApp<RecipientAccount>,
     sender_app: &InMemoryApp<OriginAccount>,
-    recipient_entity: &bombay::durable::EntityRef<RecipientAccount, InMemoryStore>,
+    recipient_entity: &bombay::durable::EntityRef<RecipientAccount>,
     relay: &InMemoryRelay,
 ) {
     let re_exposed = recipient_app
@@ -1272,7 +1272,7 @@ async fn verify_reexpose_after_withdraw(
 
 async fn verify_initial_commit_and_reject_cycle(
     sender_app: &InMemoryApp<OriginAccount>,
-    recipient_entity: &bombay::durable::EntityRef<RecipientAccount, InMemoryStore>,
+    recipient_entity: &bombay::durable::EntityRef<RecipientAccount>,
     outbox: &Arc<bombay::durable::MnesisOutbox<InMemoryStore>>,
     relay: &InMemoryRelay,
 ) {

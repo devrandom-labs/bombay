@@ -1,7 +1,6 @@
 //! The two C-06 ledgers that start with persisted state their codec cannot replay. SIM and live
 //! seed, credit and drain them through this one path, over any store.
 
-use core::convert::Infallible;
 use core::mem;
 use core::num::NonZeroU32;
 use std::sync::Arc;
@@ -43,10 +42,10 @@ const REMINDER_ID: u32 = 1;
 const FUTURE_SCHEMA: SchemaVersion =
     SchemaVersion::new(NonZeroU32::new(2).expect("nonzero schema version"));
 
-pub(super) type SubjectEntity<Backend> = EntityRef<RecipientLedger, Backend, CampaignCodec>;
-type SubjectError<Backend> = EntityError<Backend, RecipientLedger, CampaignCodec, Infallible>;
+pub(super) type SubjectEntity = EntityRef<RecipientLedger>;
+type SubjectError = EntityError<RecipientLedger>;
 type SubjectReport<Backend> =
-    ReminderCycleReport<<MnesisReminders<Backend> as ReminderPort>::Error, SubjectError<Backend>>;
+    ReminderCycleReport<<MnesisReminders<Backend> as ReminderPort>::Error, SubjectError>;
 
 pub(super) const fn subject_id(subject: WakeSubject) -> &'static str {
     match subject {
@@ -141,9 +140,7 @@ async fn append_event<Backend: RawEventStore>(
 }
 
 /// The cause of a campaign quarantine, or `None` when something else stopped the ledger.
-fn quarantine_cause<Backend: PolicyInbox + 'static>(
-    error: &SubjectError<Backend>,
-) -> Option<QuarantineCause> {
+fn quarantine_cause(error: &SubjectError) -> Option<QuarantineCause> {
     let EntityError::Store(resolution) = error else {
         return None;
     };
@@ -152,21 +149,20 @@ fn quarantine_cause<Backend: PolicyInbox + 'static>(
     };
     match quarantine.cause() {
         IncompatibleEvent::FutureSchema => Some(QuarantineCause::FutureSchema),
-        IncompatibleEvent::Decode(LedgerDecodeError::UnreadableSeed) => {
-            Some(QuarantineCause::Decode)
-        }
-        IncompatibleEvent::Decode(LedgerDecodeError::Json(_)) | IncompatibleEvent::Replay(_) => {
-            None
-        }
+        IncompatibleEvent::Decode(cause) => match cause.downcast_ref()? {
+            LedgerDecodeError::UnreadableSeed => Some(QuarantineCause::Decode),
+            LedgerDecodeError::Json(_) => None,
+        },
+        IncompatibleEvent::Replay(_) => None,
     }
 }
 
 /// Run one direct credit. The refusal comes from the entity, not from admission. An error is any
 /// stop other than a campaign quarantine, so it proves neither an apply nor a refusal.
-pub(super) async fn credit_subject<Backend: PolicyInbox + 'static>(
-    entity: &SubjectEntity<Backend>,
+pub(super) async fn credit_subject(
+    entity: &SubjectEntity,
     credit: Credit,
-) -> Result<LedgerReply, SubjectError<Backend>> {
+) -> Result<LedgerReply, SubjectError> {
     match entity.handle(credit).await {
         Ok(Decision::Changed(state)) => Ok(LedgerReply::Applied(state.settled[&credit.call])),
         Ok(Decision::NoOp(_)) => panic!("a credit always changes the ledger"),
@@ -185,21 +181,18 @@ pub(super) struct ReminderDrain {
 }
 
 /// Production [`ReminderDeliveryPort`] seam: each claimed tick is one command on the ledger.
-struct LedgerReminderDelivery<Backend: PolicyInbox + 'static> {
-    entity: SubjectEntity<Backend>,
+struct LedgerReminderDelivery {
+    entity: SubjectEntity,
     woken: Mutex<Vec<Wake>>,
 }
 
-impl<Backend> ReminderDeliveryPort for LedgerReminderDelivery<Backend>
-where
-    Backend: PolicyInbox + Send + Sync + 'static,
-{
-    type Error = SubjectError<Backend>;
+impl ReminderDeliveryPort for LedgerReminderDelivery {
+    type Error = SubjectError;
 
     async fn deliver(
         &self,
         dispatch: &ReminderDispatch,
-    ) -> Result<ReminderDeliveryOutcome, SubjectError<Backend>> {
+    ) -> Result<ReminderDeliveryOutcome, SubjectError> {
         let reminder = dispatch
             .key()
             .id()
@@ -284,7 +277,7 @@ fn classify_cycle<Backend: PolicyInbox + 'static>(
 
 /// Run one production reminder cycle of `subject` at `now`.
 pub(super) async fn drain_subject<Backend>(
-    entity: SubjectEntity<Backend>,
+    entity: SubjectEntity,
     reminders: MnesisReminders<Backend>,
     subject: WakeSubject,
     now: PersistentTimestamp,
@@ -385,7 +378,8 @@ mod tests {
         };
         assert!(matches!(
             quarantine.cause(),
-            IncompatibleEvent::Decode(LedgerDecodeError::Json(_))
+            IncompatibleEvent::Decode(cause)
+                if matches!(cause.downcast_ref(), Some(LedgerDecodeError::Json(_)))
         ));
         assert_eq!(drain.woken, []);
         assert_eq!(drain.drained.claim, None);
