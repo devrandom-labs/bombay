@@ -884,9 +884,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56e661984cb550eaa027a7149dea51cd5856e6c9a785ef32faa990a775c41e91"
+checksum = "3732f0835cbd10fdc645b697457ce5cb27b3f1baf5a4b3fd65c5ffc09f5b1b95"
 dependencies = [
  "arrayvec",
  "mnesis-macros",
@@ -895,9 +895,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-fjall"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb9de8ac13e8bf8719291c11071b1e4503c912b011c979fe76a8d5d79bf2eb00"
+checksum = "3172157020218a5b04e71b7259b89bed642a10c78940d01839c49a5f4d0b9c0c"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -913,9 +913,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-macros"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad3e24bef995a4345f4b476af97090ceda074c2cd0d22e38a3caf2413637a4c"
+checksum = "e9ccd7220385b9337619a288f8ea8bbacce2419862422b1a30504641c5ff716f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -924,9 +924,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-store"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3b3cc969e08307595fbd4e421e505bc4a09ee9af325ad8b3c556c2ff484bbed"
+checksum = "270e2c4c5f974589433c12427ab74208da35068b04eac4a5793c9ecebbd63800"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -942,9 +942,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-wake"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67227221b9fd70e9d44d34a766108b1780e1d2631f9adc67f5171c2c60772592"
+checksum = "f3c4c9e0c01d07d6aea637a99b80d475a3a8b44eadde9c48eaf5a848e047347c"
 dependencies = [
  "foldhash",
  "mnesis-store",

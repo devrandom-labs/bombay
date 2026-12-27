@@ -49,10 +49,21 @@ pub use migration::{NoMigration, QuiesceError, WithMigration};
 pub use mnesis_port::{
     AssignedKeys, AuthorityError, Evidence, Namespace, RecordError, Resolution, ScopeError,
 };
+pub use mnesis_store::table::{
+    CommittedBatch, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition,
+    MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN,
+    MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit, ScanLimitError, TableBatch,
+    TableBatchBuildError, TableBatchBuilder, TableEntry, TableIdError, TableKey, TableKeyError,
+    TableMutation, TablePage, TableRange, TableRangeError, TableRejection,
+};
 pub use outbox::{MnesisOutbox, MnesisOutboxError, OutboxMetadataError, OutboxStreamAddressing};
 pub use projection::{
     ProjectionBackend, ProjectionCodec, ProjectionHosting, ProjectionOwner, ProjectionRef,
     ProjectionSchemaPolicy, ProjectionStatus, ProjectionStreamFilter, ProjectionView,
+};
+pub use projection_sink::{
+    ProjectedEvent, ProjectionProgress, ProjectionSink, ProjectionSinkBackend, ProjectionSinkCodec,
+    ProjectionSinkHosting, SinkCatchUpError, SinkRef,
 };
 pub use reminder::{
     MnesisReminders, MnesisRemindersError, ReminderMetadataError, ReminderStreamAddressing,
@@ -62,7 +73,16 @@ pub use saga::{
     DurableStoreBackend, FamilySagaRouter, IdentityCorrelator, SagaCorrelator, SagaCursorStatus,
     SagaCursorView, SagaHosting, SagaReactionArm, SagaRef, SagaRefusalSummary, SagaRouter,
 };
+pub use state_table::{
+    ReadOnlyStateTable, StateTable, StateTableError, StateTableHosting, StateTableReadError,
+    StateTableSchema,
+};
 pub use stream_source::MnesisStreamSource;
+pub use table_projection::{
+    DeclaredProjectionTables, HasDeclaredTable, ProjectionTables, SingleTable, TableChangeset,
+    TableProjectionBackend, TableProjectionCodec, TableProjectionHosting, TableProjectionOwner,
+    TableProjector, TableSlot0, TableSlot1, TableSlot2, TableSlot3,
+};
 
 mod aggregate;
 pub(crate) mod command;
@@ -79,10 +99,13 @@ pub(crate) mod mnesis_types;
 pub(crate) mod namespace;
 pub(crate) mod outbox;
 pub(crate) mod projection;
+pub(crate) mod projection_sink;
 pub(crate) mod reminder;
 pub(crate) mod replay;
 pub(crate) mod saga;
+pub(crate) mod state_table;
 mod stream_source;
+pub(crate) mod table_projection;
 
 pub mod placement;
 

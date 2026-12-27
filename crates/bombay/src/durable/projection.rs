@@ -7,7 +7,7 @@
 
 use core::any::type_name;
 use core::fmt;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
@@ -160,6 +160,7 @@ pub struct ProjectionHosting<P: Projector<State: Clone>> {
     schema_policy: ProjectionSchemaPolicy,
     checkpoint_every: NonZeroU64,
     stream_filter: ProjectionStreamFilter,
+    max_state_bytes: Option<NonZeroUsize>,
 }
 
 impl<P: Projector<State: Clone>> ProjectionHosting<P> {
@@ -180,6 +181,7 @@ impl<P: Projector<State: Clone>> ProjectionHosting<P> {
             schema_policy: ProjectionSchemaPolicy::FailClosed,
             checkpoint_every: Self::DEFAULT_CHECKPOINT_CADENCE,
             stream_filter: ProjectionStreamFilter::StoreScope,
+            max_state_bytes: None,
         }
     }
 
@@ -206,6 +208,24 @@ impl<P: Projector<State: Clone>> ProjectionHosting<P> {
     pub const fn checkpoint_every(mut self, cadence: NonZeroU64) -> Self {
         self.checkpoint_every = cadence;
         self
+    }
+
+    /// Bound the serialized byte size of the checkpointed in-memory read model.
+    ///
+    /// When a checkpoint's encoded state exceeds `max_bytes`, the projection
+    /// stops with [`ProjectionStatus::Failed`] without tripping store-fault
+    /// escalation. Use [`App::table_projection`](crate::App::table_projection)
+    /// for unbounded disk-backed secondary indexes.
+    #[must_use]
+    pub const fn max_state_bytes(mut self, max_bytes: NonZeroUsize) -> Self {
+        self.max_state_bytes = Some(max_bytes);
+        self
+    }
+
+    /// The configured maximum serialized state size, if any.
+    #[must_use]
+    pub const fn max_state_bytes_limit(&self) -> Option<NonZeroUsize> {
+        self.max_state_bytes
     }
 
     /// Choose which streams this projection reads.
@@ -278,6 +298,7 @@ impl<P: Projector<State: Clone>> fmt::Debug for ProjectionHosting<P> {
             .field("schema_policy", &self.schema_policy)
             .field("checkpoint_every", &self.checkpoint_every)
             .field("stream_filter", &self.stream_filter)
+            .field("max_state_bytes", &self.max_state_bytes)
             .finish()
     }
 }
@@ -412,7 +433,7 @@ pub(crate) enum StreamSelection {
 }
 
 impl StreamSelection {
-    fn includes(&self, stream: &StreamKey) -> bool {
+    pub(crate) fn includes(&self, stream: &StreamKey) -> bool {
         match self {
             Self::Every => true,
             Self::StoreScope(namespace) => namespace.matches_store_scope(stream.as_bytes()),
@@ -424,7 +445,7 @@ impl StreamSelection {
 }
 
 impl ProjectionStreamFilter {
-    fn resolve<Authority>(
+    pub(crate) fn resolve<Authority>(
         &self,
         streams: &Streams<Authority>,
     ) -> Result<StreamSelection, UnsupportedFilter> {
@@ -454,7 +475,7 @@ impl ProjectionStreamFilter {
     }
 
     /// Identify the filter by what it selects, not by the order it lists it in.
-    fn fingerprint(&self) -> [u8; FILTER_FINGERPRINT_BYTES] {
+    pub(crate) fn fingerprint(&self) -> [u8; FILTER_FINGERPRINT_BYTES] {
         let mut framed = Vec::new();
         match self {
             Self::StoreScope => framed.push(0),
@@ -497,11 +518,27 @@ pub(crate) const fn keeps_existing_keys<Authority>(
 
 /// Begin a durable key with `prefix` and the framed stream scope of a store using
 /// `streams`, so stores sharing one backend under different scopes never share the key.
-fn store_scoped_key<Authority>(prefix: &[u8], streams: &Streams<Authority>) -> Vec<u8> {
+pub(crate) fn store_scoped_key<Authority>(prefix: &[u8], streams: &Streams<Authority>) -> Vec<u8> {
+    store_scoped_key_with_namespace(prefix, streams, None)
+}
+
+/// Like [`store_scoped_key`], substituting `override_namespace` when provided so
+/// per-registration `.in_namespace(ns)` addresses the exact same durable scope
+/// as `StoreConfig::namespace(ns)`.
+pub(crate) fn store_scoped_key_with_namespace<Authority>(
+    prefix: &[u8],
+    streams: &Streams<Authority>,
+    override_namespace: Option<&super::namespace::Namespace>,
+) -> Vec<u8> {
     let mut key = prefix.to_vec();
-    match streams {
-        Streams::Dedicated => key.push(0),
-        Streams::Shared { namespace, mode } => {
+    match (override_namespace, streams) {
+        (Some(namespace), Streams::Dedicated) => {
+            key.push(1);
+            push_framed(&mut key, namespace.stream_bytes(&[]).as_bytes());
+        }
+        (None, Streams::Dedicated) => key.push(0),
+        (Some(namespace), Streams::Shared { mode, .. })
+        | (None, Streams::Shared { namespace, mode }) => {
             key.push(if keeps_existing_keys(mode) { 2 } else { 1 });
             push_framed(&mut key, namespace.stream_bytes(&[]).as_bytes());
         }

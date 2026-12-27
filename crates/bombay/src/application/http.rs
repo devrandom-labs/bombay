@@ -19,6 +19,8 @@ use super::identity::ApplicationIdentity;
 use super::keyed_pool::KeyedPooled;
 #[cfg(feature = "durable")]
 use super::projection::HostedProjection;
+#[cfg(feature = "durable")]
+use super::projection_sink::HostedProjectionSink;
 use super::registration::StartRegistration;
 #[cfg(feature = "remote")]
 use super::remote::Meshed;
@@ -31,9 +33,15 @@ use super::saga::HostedSaga;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use super::signal::{OsSignalError, OsSignalListener, ShutdownTrigger};
 use super::startup_context::DeferredRegistration;
+#[cfg(feature = "durable")]
+use super::state_table::HostedStateTable;
 use super::supervisor_group::SupervisorGroup;
+#[cfg(feature = "durable")]
+use super::table_projection::HostedTableProjection;
 use super::virtual_actors::VirtualActorsSpec;
 use super::{App, AppIdentity, Registrations, RunningApp, ShutdownError, StartupError};
+#[cfg(feature = "durable")]
+use crate::durable::{ProjectionSink, StateTableSchema, TableProjector};
 use crate::http::{
     BoundLocalIpcAddr, LocalIpcBindError, LocalIpcEndpoint, LocalIpcServer, Router, bind_listener,
     serve_until_shutdown,
@@ -170,6 +178,21 @@ impl<P: Projector<State: Clone>, Backend, Codec, Authority, Mig> NonExposedSlot
 #[cfg(feature = "durable")]
 impl<Hosting, Backend, Codec, Authority, Mig> NonExposedSlot
     for HostedSaga<Hosting, Backend, Codec, Authority, Mig>
+{
+}
+#[cfg(feature = "durable")]
+impl<T: StateTableSchema, Backend, Codec, Authority, Mig> NonExposedSlot
+    for HostedStateTable<T, Backend, Codec, Authority, Mig>
+{
+}
+#[cfg(feature = "durable")]
+impl<P: TableProjector, Backend, Codec, Authority, Mig> NonExposedSlot
+    for HostedTableProjection<P, Backend, Codec, Authority, Mig>
+{
+}
+#[cfg(feature = "durable")]
+impl<S: ProjectionSink, Backend, Codec, Authority, Mig> NonExposedSlot
+    for HostedProjectionSink<S, Backend, Codec, Authority, Mig>
 {
 }
 #[cfg(feature = "remote")]

@@ -12,6 +12,8 @@ use super::super::projection::ProjectionRefusal;
 #[cfg(feature = "durable")]
 use super::super::saga::SagaRefusal;
 #[cfg(feature = "durable")]
+use super::super::state_table::StateTableRefusal;
+#[cfg(feature = "durable")]
 use crate::durable::SharedError;
 use crate::launch::LaunchPhase;
 #[cfg(feature = "durable")]
@@ -37,6 +39,8 @@ pub(crate) enum StartupRefusal {
     Projection(ProjectionRefusal),
     #[cfg(feature = "durable")]
     Saga(SagaRefusal),
+    #[cfg(feature = "durable")]
+    StateTable(StateTableRefusal),
     #[cfg(feature = "remote")]
     DuplicateProtocol {
         protocol: &'static str,
@@ -89,6 +93,8 @@ impl StartupRefusal {
             Self::Projection(refusal) => refusal.after_retiring(started),
             #[cfg(feature = "durable")]
             Self::Saga(refusal) => refusal.after_retiring(started),
+            #[cfg(feature = "durable")]
+            Self::StateTable(refusal) => refusal.after_retiring(started),
             #[cfg(feature = "remote")]
             Self::DuplicateProtocol {
                 protocol,
@@ -211,6 +217,33 @@ pub enum StartupError {
         /// What the filter lacks.
         reason: &'static str,
         /// Joined evidence of the registrations started before this one.
+        started: ShutdownReport,
+    },
+    /// Two registrations claim the same durable state table key (either two
+    /// `App::state_table` registrations or a state table also owned by a
+    /// `TableProjector`).
+    #[cfg(feature = "durable")]
+    #[error(
+        "state tables `{first}` and `{second}` claim the same durable table key; give each its own name or namespace"
+    )]
+    DuplicateStateTable {
+        /// The earlier registration owning the table key.
+        first: &'static str,
+        /// The conflicting registration claiming the same table key.
+        second: &'static str,
+        /// Joined evidence of registrations started before this refusal.
+        started: ShutdownReport,
+    },
+    /// A state table schema name or framed key was invalid.
+    #[cfg(feature = "durable")]
+    #[error("state table `{schema}` has an invalid durable table key: {error}")]
+    InvalidStateTable {
+        /// The state table schema's type name.
+        schema: &'static str,
+        /// Why the table name or framed key was rejected.
+        #[source]
+        error: SharedError,
+        /// Joined evidence of registrations started before this refusal.
         started: ShutdownReport,
     },
     /// A saga was registered without any reaction, so its cursor would react to nothing.
