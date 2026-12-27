@@ -51,9 +51,12 @@ use mnesis_store::inbox::{
     PolicyValue,
 };
 use mnesis_store::state::{Hydrated, SnapshotStore};
+use mnesis_store::table::{
+    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, StateTableStore, TableError,
+};
 use mnesis_store::{
-    AppendError, JsonCodec, PendingBatch, PersistedEnvelope, RawEventStore, SchemaVersion, Store,
-    StreamKey, WakeSource, pending_envelope,
+    AllWatermarkStore, AppendError, JsonCodec, PendingBatch, PersistedEnvelope, RawEventStore,
+    SchemaVersion, Store, StreamKey, WakeSource, pending_envelope,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -998,6 +1001,67 @@ impl CheckpointStore<Vec<u8>, MemPos> for FaultyStore {
             self.conflicts_injected.fetch_add(1, Ordering::AcqRel);
         }
         self.inner.commit_checkpoint(id, w).await
+    }
+}
+
+impl AllWatermarkStore for FaultyStore {
+    async fn await_readable_head(&self) -> MemRes<Option<MemPos>> {
+        self.inner.await_readable_head().await
+    }
+}
+
+impl StateTableStore for FaultyStore {
+    type Error = InMemoryStoreError;
+
+    async fn get_entry(
+        &self,
+        table: &impl Id,
+        key: &TableKey,
+    ) -> Result<Option<TableEntry>, TableError<Self::Error>> {
+        self.inner.get_entry(table, key).await
+    }
+
+    async fn scan_entries(
+        &self,
+        table: &impl Id,
+        range: &TableRange,
+        limit: ScanLimit,
+    ) -> Result<TablePage, TableError<Self::Error>> {
+        self.inner.scan_entries(table, range, limit).await
+    }
+
+    async fn scan_expired_entries(
+        &self,
+        table: &impl Id,
+        as_of: ExpiryTick,
+        after: Option<&ExpiredCursor>,
+        limit: ScanLimit,
+    ) -> Result<ExpiredPage, TableError<Self::Error>> {
+        self.inner
+            .scan_expired_entries(table, as_of, after, limit)
+            .await
+    }
+
+    async fn commit_table_batch(
+        &self,
+        table: &impl Id,
+        batch: &TableBatch,
+    ) -> Result<CommittedBatch, TableError<Self::Error>> {
+        self.inner.commit_table_batch(table, batch).await
+    }
+}
+
+impl AtomicProjectionStore<MemPos> for FaultyStore {
+    async fn commit_checkpoint_with_tables(
+        &self,
+        checkpoint_id: &impl Id,
+        checkpoint: CkptW<'_>,
+        tables_to_clear: &[&StreamKey],
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<NonZeroU64, AtomicCheckpointError<InMemoryStoreError>> {
+        self.inner
+            .commit_checkpoint_with_tables(checkpoint_id, checkpoint, tables_to_clear, tables)
+            .await
     }
 }
 

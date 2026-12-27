@@ -21,6 +21,8 @@ mod pool;
 mod pool_lifecycle;
 #[cfg(feature = "durable")]
 pub(crate) mod projection;
+#[cfg(feature = "durable")]
+pub(crate) mod projection_sink;
 mod registration;
 #[cfg(feature = "remote")]
 mod remote;
@@ -41,9 +43,13 @@ pub(crate) mod saga;
 pub(crate) mod signal;
 pub(crate) mod snapshot;
 mod startup_context;
+#[cfg(feature = "durable")]
+pub(crate) mod state_table;
 mod subsystem;
 mod supervision;
 mod supervisor_group;
+#[cfg(feature = "durable")]
+pub(crate) mod table_projection;
 pub mod time;
 mod virtual_actors;
 mod vital_signs;

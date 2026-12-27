@@ -33,6 +33,10 @@ pub use crate::application::SignalServeError;
 pub use crate::application::projection::{
     DeferredProjectionApp, HasProjection, HostedProjection, ProjectionSlotKey,
 };
+#[cfg(feature = "durable")]
+pub use crate::application::projection_sink::{
+    DeferredProjectionSinkApp, HasProjectionSink, HostedProjectionSink, ProjectionSinkSlotKey,
+};
 pub use crate::application::runtime::{
     RuntimeBuildError, RuntimeConfig, RuntimeMode, RuntimeUnavailable, run, run_test,
     run_test_with, run_with, try_run, try_run_with, yield_now,
@@ -45,6 +49,15 @@ pub use crate::application::signal::{
     SignalShutdownError, wait_for_shutdown_signal,
 };
 pub use crate::application::snapshot::{Snapshot, SnapshotReader, SnapshotWriter};
+#[cfg(feature = "durable")]
+pub use crate::application::state_table::{
+    DeferredStateTableApp, HasStateTable, HostedStateTable, StateTableSlotKey,
+};
+#[cfg(feature = "durable")]
+pub use crate::application::table_projection::{
+    DeferredTableProjectionApp, HasProjectedTable, HasTableProjection, HostedTableProjection,
+    ProjectedTableAt, StartedTableProjection, TableProjectionSlotKey,
+};
 pub use crate::application::{
     ActorAnswer, ActorContinuation, ActorInterface, ActorRef, ActorRegistration, Answer, App,
     AppLifecycle, AppSubsystem, ApplicationClient, ApplicationIdentity, ApplicationSender,
@@ -218,10 +231,6 @@ pub use bytes::Bytes;
 
 /// Conventional imports for Bombay applications.
 pub mod prelude {
-    #[cfg(feature = "durable")]
-    pub use crate::HasProjection;
-    #[cfg(feature = "durable")]
-    pub use crate::HasSaga;
     pub use crate::actors::ActorExt;
     pub use crate::behavior::{
         Actions, BehaviorActed, ChildDelivery, ChildRole, Children, CreationRejection, Delivery,
@@ -230,12 +239,19 @@ pub mod prelude {
     };
     #[cfg(feature = "durable")]
     pub use crate::durable::{
-        Decision, DurableStoreBackend, Entities, EntityRef, FamilySagaRouter, Hosted,
-        IdentityCorrelator, MnesisStreamSource, Namespace, ProjectionHosting, ProjectionOwner,
-        ProjectionRef, ProjectionSchemaPolicy, ProjectionStatus, ProjectionStreamFilter,
-        ProjectionView, ReadOnly, ReadOnlyEntities, ReadOnlyEntityRef, ReadWrite, SagaCorrelator,
-        SagaCursorStatus, SagaCursorView, SagaHosting, SagaReactionArm, SagaRef,
-        SagaRefusalSummary, SagaRouter, StoreConfig, StoreFaultEscalation, VersionedState,
+        CommittedBatch, Decision, DeclaredProjectionTables, DurableStoreBackend, Entities,
+        EntityRef, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick, FamilySagaRouter,
+        HasDeclaredTable, Hosted, IdentityCorrelator, KeyCondition, MnesisStreamSource, Namespace,
+        ProjectedEvent, ProjectionHosting, ProjectionOwner, ProjectionProgress, ProjectionRef,
+        ProjectionSchemaPolicy, ProjectionSink, ProjectionSinkHosting, ProjectionStatus,
+        ProjectionStreamFilter, ProjectionTables, ProjectionView, ReadOnly, ReadOnlyEntities,
+        ReadOnlyEntityRef, ReadOnlyStateTable, ReadWrite, SagaCorrelator, SagaCursorStatus,
+        SagaCursorView, SagaHosting, SagaReactionArm, SagaRef, SagaRefusalSummary, SagaRouter,
+        ScanLimit, SinkCatchUpError, SinkRef, StateTable, StateTableError, StateTableHosting,
+        StateTableReadError, StateTableSchema, StoreConfig, StoreFaultEscalation, TableBatch,
+        TableBatchBuilder, TableChangeset, TableEntry, TableKey, TableMutation, TablePage,
+        TableProjectionHosting, TableProjectionOwner, TableProjector, TableRange, TableRejection,
+        VersionedState,
     };
     #[cfg(feature = "remote")]
     pub use crate::remote::{
@@ -267,6 +283,11 @@ pub mod prelude {
     };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub use crate::{FramedProcessPort, FramedProcessPortFactory};
+    #[cfg(feature = "durable")]
+    pub use crate::{
+        HasProjectedTable, HasProjection, HasProjectionSink, HasSaga, HasStateTable,
+        HasTableProjection,
+    };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,
         TimerId,

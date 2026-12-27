@@ -15,7 +15,8 @@ use mnesis::{Aggregate, Saga, Version};
 use mnesis_store::checkpoint::CheckpointStore;
 use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::state::SnapshotStore;
-use mnesis_store::{RawEventStore, StreamKey, WakeSource};
+use mnesis_store::table::{AtomicProjectionStore, StateTableStore};
+use mnesis_store::{AllWatermarkStore, RawEventStore, StreamKey, WakeSource};
 
 use crate::local::snapshot::SnapshotReader;
 use crate::ports::identity::ProtocolName;
@@ -33,31 +34,43 @@ pub(crate) mod hosting;
 pub(crate) mod reaction;
 pub(crate) mod worker;
 
-/// A store backend that hosts aggregates, projections and sagas alike.
+/// A store backend that hosts aggregates, state tables, projections, sinks and sagas alike.
 ///
 /// Implemented for every such backend; it is a bound, not something to implement. Name
 /// it where a library is generic over the application's store.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot host sagas",
-    label = "expected a `PolicyInbox` backend with `WakeSource`, `SnapshotStore<Vec<u8>, Version>` and `CheckpointStore<Vec<u8>, AllPosition>`"
+    message = "`{Self}` cannot host durable Bombay components",
+    label = "expected a `PolicyInbox` backend with `WakeSource`, `AllWatermarkStore`, `SnapshotStore`, `CheckpointStore`, `StateTableStore` and `AtomicProjectionStore`"
 )]
 pub trait DurableStoreBackend:
     PolicyInbox
     + RawEventStore<AllStream: Unpin>
+    + AllWatermarkStore
     + WakeSource
     + SnapshotStore<Vec<u8>, Version>
     + CheckpointStore<Vec<u8>, <Self as RawEventStore>::AllPosition>
+    + StateTableStore<
+        Error = <Self as CheckpointStore<Vec<u8>, <Self as RawEventStore>::AllPosition>>::Error,
+    > + AtomicProjectionStore<<Self as RawEventStore>::AllPosition>
     + 'static
 {
 }
 
 impl<Backend> DurableStoreBackend for Backend where
-    Backend: PolicyInbox
-        + RawEventStore<AllStream: Unpin>
-        + WakeSource
-        + SnapshotStore<Vec<u8>, Version>
-        + CheckpointStore<Vec<u8>, <Backend as RawEventStore>::AllPosition>
-        + 'static
+    Backend:
+        PolicyInbox
+            + RawEventStore<AllStream: Unpin>
+            + AllWatermarkStore
+            + WakeSource
+            + SnapshotStore<Vec<u8>, Version>
+            + CheckpointStore<Vec<u8>, <Backend as RawEventStore>::AllPosition>
+            + StateTableStore<
+                Error = <Backend as CheckpointStore<
+                    Vec<u8>,
+                    <Backend as RawEventStore>::AllPosition,
+                >>::Error,
+            > + AtomicProjectionStore<<Backend as RawEventStore>::AllPosition>
+            + 'static
 {
 }
 

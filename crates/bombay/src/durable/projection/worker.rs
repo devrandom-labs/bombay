@@ -3,16 +3,17 @@
 use core::any::Any;
 use core::fmt;
 use core::future::Future;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::{Pin, pin};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
 use futures_util::{FutureExt, StreamExt};
+use mnesis_store::bytes::Bytes;
 use mnesis_store::checkpoint::{CheckpointError, CheckpointRejection, CheckpointStore};
 use mnesis_store::projection::{Projection, ProjectionError, Projector};
 use mnesis_store::{
-    AfterEventTypes, CodecSnapshotStore, CodecSnapshotStoreError, Decode, Decoded,
+    AfterEventTypes, CodecSnapshotStore, CodecSnapshotStoreError, Decode, Decoded, Encode,
     PersistedEnvelope, RawEventStore, Step, Store, StreamKey, Subscription,
 };
 use tokio::task::yield_now;
@@ -37,8 +38,89 @@ type LogStep<Backend> = Step<(PositionOf<Backend>, StreamKey, PersistedEnvelope)
 /// Next item polled from `Backend`'s `$all` subscription stream.
 type NextLogItem<Backend> = Option<Result<LogStep<Backend>, <Backend as RawEventStore>::Error>>;
 
-/// Stores typed projection state through the application's codec.
-type StateStore<Backend, Codec> = CodecSnapshotStore<Store<Backend>, Arc<Codec>>;
+/// Codec wrapper enforcing [`ProjectionHosting::max_state_bytes`] during
+/// checkpoint state serialization without affecting event decoding.
+#[derive(Clone)]
+pub(crate) struct BoundedStateCodec<Codec> {
+    codec: Arc<Codec>,
+    max_state_bytes: Option<NonZeroUsize>,
+}
+
+/// Error returned when encoding a checkpoint state fails or exceeds
+/// [`ProjectionHosting::max_state_bytes`].
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BoundedStateEncodeError<E> {
+    #[error("{0}")]
+    Encode(#[source] E),
+    #[error(
+        "serialized projection state size {actual} bytes exceeds configured max_state_bytes ({limit})"
+    )]
+    StateTooLarge { actual: usize, limit: NonZeroUsize },
+}
+
+impl<Codec, T> Encode<T> for BoundedStateCodec<Codec>
+where
+    Codec: Encode<T>,
+{
+    type Error = BoundedStateEncodeError<Codec::Error>;
+
+    fn encode(&self, value: &T) -> Result<Bytes, Self::Error> {
+        let bytes = self
+            .codec
+            .encode(value)
+            .map_err(BoundedStateEncodeError::Encode)?;
+        if let Some(limit) = self.max_state_bytes
+            && bytes.len() > limit.get()
+        {
+            return Err(BoundedStateEncodeError::StateTooLarge {
+                actual: bytes.len(),
+                limit,
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BoundedStateDecodeError<E> {
+    #[error("{0}")]
+    Decode(#[source] E),
+    #[error(
+        "stored projection checkpoint state size {actual} bytes exceeds configured max_state_bytes ({limit})"
+    )]
+    StateTooLarge { actual: usize, limit: NonZeroUsize },
+}
+
+impl<Codec, T> Decode<T> for BoundedStateCodec<Codec>
+where
+    Codec: Decode<T>,
+{
+    type Output<'a>
+        = Codec::Output<'a>
+    where
+        Self: 'a;
+    type Error = BoundedStateDecodeError<Codec::Error>;
+
+    fn decode<'a>(
+        &'a self,
+        envelope: &'a PersistedEnvelope,
+    ) -> Result<Self::Output<'a>, Self::Error> {
+        if let Some(limit) = self.max_state_bytes
+            && envelope.payload().len() > limit.get()
+        {
+            return Err(BoundedStateDecodeError::StateTooLarge {
+                actual: envelope.payload().len(),
+                limit,
+            });
+        }
+        self.codec
+            .decode(envelope)
+            .map_err(BoundedStateDecodeError::Decode)
+    }
+}
+
+/// Stores typed projection state through the application's bounded codec.
+type StateStore<Backend, Codec> = CodecSnapshotStore<Store<Backend>, BoundedStateCodec<Codec>>;
 
 /// Why a checkpoint of `P` could not be loaded.
 type LoadError<P, Backend, Codec> =
@@ -78,6 +160,7 @@ pub(crate) struct ProjectionSource<P, Backend, Codec> {
     schema_version: NonZeroU32,
     schema_policy: ProjectionSchemaPolicy,
     checkpoint_every: NonZeroU64,
+    max_state_bytes: Option<NonZeroUsize>,
 }
 
 impl<P, Backend, Codec> ProjectionSource<P, Backend, Codec>
@@ -93,6 +176,7 @@ where
         checkpoint: CheckpointId,
         streams: StreamSelection,
     ) -> Self {
+        let max_state_bytes = hosting.max_state_bytes_limit();
         Self {
             store,
             codec,
@@ -102,6 +186,7 @@ where
             schema_version: hosting.schema_version,
             schema_policy: hosting.schema_policy,
             checkpoint_every: hosting.checkpoint_every,
+            max_state_bytes,
         }
     }
 
@@ -125,6 +210,16 @@ where
         loaded.map_err(checkpoint_failure)
     }
 
+    fn state_store(&self) -> StateStore<Backend, Codec> {
+        CodecSnapshotStore::new(
+            self.store.clone(),
+            BoundedStateCodec {
+                codec: Arc::clone(&self.codec),
+                max_state_bytes: self.max_state_bytes,
+            },
+        )
+    }
+
     async fn load_stored(
         &self,
     ) -> Result<LoadedProjection<P, Backend, Codec>, LoadError<P, Backend, Codec>> {
@@ -132,7 +227,7 @@ where
             self.checkpoint.clone(),
             Arc::clone(&self.projector),
             AfterEventTypes::new(&[]),
-            CodecSnapshotStore::new(self.store.clone(), Arc::clone(&self.codec)),
+            self.state_store(),
             self.schema_version,
         )
         .await
@@ -145,7 +240,7 @@ where
             self.checkpoint.clone(),
             Arc::clone(&self.projector),
             AfterEventTypes::new(&[]),
-            CodecSnapshotStore::new(self.store.clone(), Arc::clone(&self.codec)),
+            self.state_store(),
             self.schema_version,
         )
         .await

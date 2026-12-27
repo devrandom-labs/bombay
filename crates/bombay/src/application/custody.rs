@@ -23,6 +23,8 @@ use super::projection::ProjectionRefusal;
 #[cfg(feature = "durable")]
 use super::registration::StartupRefusal;
 use super::root::RootHost;
+#[cfg(feature = "durable")]
+use super::state_table::StateTableRefusal;
 use super::vital_signs::{DynamicVitalSigns, PoolVitalSigns, RosterVitalSigns, stopped_status};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
@@ -42,6 +44,8 @@ use crate::terminal::{
 use crate::termination::{
     ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, Termination,
 };
+#[cfg(feature = "durable")]
+use mnesis_store::StreamKey;
 
 pub(crate) type ShutdownRequest = Arc<dyn Fn() -> Result<(), ShutdownRejection> + Send + Sync>;
 pub(crate) type FamilyRetiring =
@@ -207,6 +211,13 @@ impl RunningActor {
     }
 }
 
+/// One durable table claimed exclusively by a state table or table projector.
+#[cfg(feature = "durable")]
+pub(crate) struct ClaimedTable {
+    pub(crate) owner: &'static str,
+    pub(crate) key: StreamKey,
+}
+
 /// What one durable registration holds exclusively in the application's store.
 #[cfg(feature = "durable")]
 pub(crate) enum StoreClaim {
@@ -215,46 +226,119 @@ pub(crate) enum StoreClaim {
         aggregate: &'static str,
         scope: StreamScope,
     },
-    /// The checkpoint a hosted projection replaces.
+    /// The checkpoint a hosted projection or sink replaces.
     Checkpoint {
         projection: &'static str,
         name: ProtocolName,
         checkpoint: CheckpointId,
     },
+    /// An operational state table written directly through `StateTable<T>`.
+    StateTable {
+        schema: &'static str,
+        key: StreamKey,
+    },
+    /// One checkpoint plus every state table owned exclusively by a `TableProjector`.
+    TableProjection {
+        projection: &'static str,
+        name: ProtocolName,
+        checkpoint: CheckpointId,
+        tables: Vec<ClaimedTable>,
+    },
 }
 
 #[cfg(feature = "durable")]
 impl StoreClaim {
+    fn checkpoint_entry(&self) -> Option<(&'static str, &ProtocolName, &CheckpointId)> {
+        match self {
+            Self::Checkpoint {
+                projection,
+                name,
+                checkpoint,
+            }
+            | Self::TableProjection {
+                projection,
+                name,
+                checkpoint,
+                ..
+            } => Some((projection, name, checkpoint)),
+            Self::Streams { .. } | Self::StateTable { .. } => None,
+        }
+    }
+
+    fn visit_tables(
+        &self,
+        mut visit: impl FnMut(&'static str, &StreamKey) -> Result<(), StartupRefusal>,
+    ) -> Result<(), StartupRefusal> {
+        match self {
+            Self::StateTable { schema, key } => visit(schema, key),
+            Self::TableProjection { tables, .. } => {
+                for claimed in tables {
+                    visit(claimed.owner, &claimed.key)?;
+                }
+                Ok(())
+            }
+            Self::Streams { .. } | Self::Checkpoint { .. } => Ok(()),
+        }
+    }
+
+    fn validate_internal(&self) -> Result<(), StartupRefusal> {
+        if let Self::TableProjection { tables, .. } = self {
+            for (idx, first) in tables.iter().enumerate() {
+                for second in &tables[idx + 1..] {
+                    if first.key == second.key {
+                        return Err(StartupRefusal::StateTable(
+                            StateTableRefusal::DuplicateTable {
+                                first: first.owner,
+                                second: second.owner,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse `later` when it claims what this earlier registration holds.
     pub(crate) fn admit(&self, later: &Self) -> Result<(), StartupRefusal> {
-        match (self, later) {
-            (
-                Self::Streams {
-                    aggregate: first,
-                    scope: held,
-                },
-                Self::Streams {
-                    aggregate: second,
-                    scope,
-                },
-            ) if held == scope => Err(StartupRefusal::SharedStreamSpace { first, second }),
-            (
-                Self::Checkpoint {
-                    checkpoint: held, ..
-                },
-                Self::Checkpoint {
-                    projection,
-                    name,
-                    checkpoint,
-                },
-            ) if held == checkpoint => Err(StartupRefusal::Projection(
+        if let (
+            Self::Streams {
+                aggregate: first,
+                scope: held,
+            },
+            Self::Streams {
+                aggregate: second,
+                scope,
+            },
+        ) = (self, later)
+            && held == scope
+        {
+            return Err(StartupRefusal::SharedStreamSpace { first, second });
+        }
+        if let (Some((_first_proj, _first_name, held)), Some((projection, name, checkpoint))) =
+            (self.checkpoint_entry(), later.checkpoint_entry())
+            && held == checkpoint
+        {
+            return Err(StartupRefusal::Projection(
                 ProjectionRefusal::DuplicateCheckpoint {
                     projection,
                     name: name.clone(),
                 },
-            )),
-            _ => Ok(()),
+            ));
         }
+        self.visit_tables(|first_owner, held_key| {
+            later.visit_tables(|second_owner, next_key| {
+                if held_key == next_key {
+                    return Err(StartupRefusal::StateTable(
+                        StateTableRefusal::DuplicateTable {
+                            first: first_owner,
+                            second: second_owner,
+                        },
+                    ));
+                }
+                Ok(())
+            })
+        })
     }
 }
 
@@ -418,6 +502,7 @@ impl Custody {
 
     #[cfg(feature = "durable")]
     pub(crate) fn claim_store(&mut self, claim: StoreClaim) -> Result<(), StartupRefusal> {
+        claim.validate_internal()?;
         for held in &self.store_claims {
             held.admit(&claim)?;
         }
