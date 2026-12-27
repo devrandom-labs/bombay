@@ -388,23 +388,42 @@ impl fmt::Debug for RetiredFamily {
 /// Each actor row already covers the descendants its actor created, so the
 /// combined assessment covers the whole application.
 #[must_use = "the application shutdown evidence must be inspected or explicitly discharged"]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ShutdownReport {
     actors: Vec<RetiredActor>,
-    families: Vec<RetiredFamily>,
+    families: Box<[RetiredFamily]>,
+    internal_failures: ActorFailureAssessment,
+}
+
+impl Default for ShutdownReport {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl ShutdownReport {
     pub(crate) fn new(actors: Vec<RetiredActor>) -> Self {
         Self {
             actors,
-            families: Vec::new(),
+            families: Box::default(),
+            internal_failures: ActorFailureAssessment::NoFailuresFound,
         }
     }
 
     /// Attach every hosted entity or aggregate family's joined evidence.
     pub(crate) fn with_families(self, families: Vec<RetiredFamily>) -> Self {
-        Self { families, ..self }
+        Self {
+            families: families.into_boxed_slice(),
+            ..self
+        }
+    }
+
+    /// Record failures from internal runtime custodians or store fault monitors.
+    pub(crate) fn with_internal_failures(self, internal_failures: ActorFailureAssessment) -> Self {
+        Self {
+            internal_failures,
+            ..self
+        }
     }
 
     /// Return a join failure to the row of the actor at `address`.
@@ -430,7 +449,15 @@ impl ShutdownReport {
         &self.families
     }
 
-    /// Combine every actor's and family's assessment and notification results.
+    /// Failure assessment recorded across internal runtime custodians and store
+    /// fault monitors.
+    #[must_use]
+    pub const fn internal_failures(&self) -> ActorFailureAssessment {
+        self.internal_failures
+    }
+
+    /// Combine every actor's, family's, and internal custodian's assessment and
+    /// notification results.
     pub fn assessment(&self) -> ActorRetirementReport {
         let actors = self.actors.iter().map(|actor| {
             let notifications = if actor.notifications.has_failures() {
@@ -442,10 +469,7 @@ impl ShutdownReport {
         });
         let actors = actors.chain(self.families.iter().map(|family| family.retirement));
         actors.fold(
-            ActorRetirementReport::new(
-                RetirementAssessment::Established,
-                ActorFailureAssessment::NoFailuresFound,
-            ),
+            ActorRetirementReport::new(RetirementAssessment::Established, self.internal_failures),
             ActorRetirementReport::combine,
         )
     }

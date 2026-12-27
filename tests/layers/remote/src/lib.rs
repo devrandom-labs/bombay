@@ -71,6 +71,7 @@ pub use local::endpoint::{ActorRef, InstalledActor, SendError};
 pub use local::environment::LocalActivationRejection;
 pub use local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
+pub use local::snapshot::{Snapshot, SnapshotReader, SnapshotWriter};
 pub(crate) use retirement::Retirement;
 #[cfg(feature = "durable")]
 pub use terminal::RetiredFamily;

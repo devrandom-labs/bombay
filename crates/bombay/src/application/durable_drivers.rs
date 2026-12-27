@@ -41,10 +41,7 @@ use super::Custody;
 use super::registration::StartupRefusal;
 use super::root::start_root;
 
-const DEDICATED_FAMILY_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
-const NAMESPACED_STREAM_PREFIX: &[u8] = b"bombay/durable/stream/v1\0";
-
-async fn wait_stopped(stop_rx: &mut watch::Receiver<bool>) {
+pub(super) async fn wait_stopped(stop_rx: &mut watch::Receiver<bool>) {
     while !*stop_rx.borrow_and_update() {
         if stop_rx.changed().await.is_err() {
             break;
@@ -435,41 +432,9 @@ fn scope_from_stream_key(
     addressing: &OutboxStreamAddressing,
     stream: &StreamKey,
 ) -> Option<OwnedStreamScope> {
-    let bytes = stream.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    match addressing {
-        OutboxStreamAddressing::Dedicated => {
-            if bytes.starts_with(DEDICATED_FAMILY_PREFIX)
-                || bytes.starts_with(NAMESPACED_STREAM_PREFIX)
-            {
-                return None;
-            }
-            Some(addressing.scope_for_entity_id(bytes))
-        }
-        OutboxStreamAddressing::AssignedExisting { .. } => {
-            Some(addressing.scope_for_entity_id(bytes))
-        }
-        OutboxStreamAddressing::DedicatedFamily(family) => {
-            let cursor = bytes.strip_prefix(DEDICATED_FAMILY_PREFIX)?;
-            let (len_bytes, rest) = cursor.split_at_checked(8)?;
-            let len_arr: [u8; 8] = len_bytes.try_into().ok()?;
-            let expected_len = usize::try_from(u64::from_be_bytes(len_arr)).ok()?;
-            let family_bytes = family.as_str().as_bytes();
-            if expected_len != family_bytes.len() {
-                return None;
-            }
-            let (matched, entity_id) = rest.split_at_checked(expected_len)?;
-            if matched != family_bytes || entity_id.is_empty() {
-                return None;
-            }
-            Some(addressing.scope_for_entity_id(entity_id))
-        }
-        OutboxStreamAddressing::Namespaced(namespace) => namespace
-            .entity_id_from_stream_bytes(bytes)
-            .map(|entity_id| addressing.scope_for_entity_id(entity_id)),
-    }
+    addressing
+        .entity_id_of(stream)
+        .map(|entity_id| addressing.scope_for_entity_id(entity_id))
 }
 
 struct DriverSchedule {

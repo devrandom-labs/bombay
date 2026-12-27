@@ -17,6 +17,8 @@ use mnesis_store::inbox::PolicyInbox;
 use super::actor::{ActorRef, MethodCalls, ProtocolOf, RegisteredActor};
 #[cfg(feature = "durable")]
 use super::aggregate::HasAggregate;
+#[cfg(feature = "durable")]
+use super::custody::StoreClaim;
 use super::dynamic_supervisor::{
     DynamicSupervisorRef, HasDynamicSupervisor, SelectDynamicSupervisor,
 };
@@ -38,8 +40,6 @@ use super::virtual_actors::{
 };
 use super::{App, Custody, Registrations, ShutdownSignal, StopHandle};
 use crate::address::MailAddr;
-#[cfg(feature = "durable")]
-use crate::durable::mnesis_port::StreamScope;
 #[cfg(feature = "durable")]
 use crate::durable::{
     ConfiguredStore, Entities, EntityRef, Hosted, MnesisOutbox, MnesisReminders, ReadOnlyEntities,
@@ -480,9 +480,9 @@ where
     }
 
     #[cfg(feature = "durable")]
-    fn conflicting_eager_stream_scope(&self, scope: &StreamScope) -> Option<&'static str> {
+    fn admit_store_claim(&self, claim: &StoreClaim) -> Result<(), StartupRefusal> {
         let (_newest, older) = self;
-        older.conflicting_eager_stream_scope(scope)
+        older.admit_store_claim(claim)
     }
 
     #[cfg(feature = "durable")]
@@ -505,8 +505,8 @@ where
             custody.mesh_withdraw_tx = Identity::fault_withdraw_hook(mesh, custody).await?;
         }
         #[cfg(feature = "durable")]
-        if let Some(claimed) = entry.stream_scope() {
-            custody.claim_stream_scope(claimed)?;
+        if let Some(claim) = entry.store_claim() {
+            custody.claim_store(claim)?;
         }
         let started = entry.start(custody, mesh).await?;
         Ok((started, older_running))

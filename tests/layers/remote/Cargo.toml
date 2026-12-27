@@ -17,6 +17,7 @@ durable = ["dep:mnesis", "dep:mnesis-store"]
 remote = ["bytes/serde", "dep:ciborium", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "tokio/net"]
 
 [dependencies]
+arc-swap = { workspace = true }
 behavior = { workspace = true }
 behavior-actors = { workspace = true }
 bombay-address = { workspace = true }
@@ -30,7 +31,7 @@ futures-util = { workspace = true }
 json-event-parser = { workspace = true, optional = true }
 keri-events = { workspace = true }
 mnesis = { workspace = true, optional = true }
-mnesis-store = { workspace = true, optional = true, features = ["json", "subscription"] }
+mnesis-store = { workspace = true, optional = true, features = ["json", "projection", "subscription"] }
 parking_lot = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

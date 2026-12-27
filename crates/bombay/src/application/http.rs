@@ -10,10 +10,15 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 #[cfg(feature = "durable")]
+use mnesis_store::projection::Projector;
+
+#[cfg(feature = "durable")]
 use super::aggregate::HostedAggregate;
 use super::dynamic_supervisor::DynamicSupervisorEntry;
 use super::identity::ApplicationIdentity;
 use super::keyed_pool::KeyedPooled;
+#[cfg(feature = "durable")]
+use super::projection::HostedProjection;
 use super::registration::StartRegistration;
 #[cfg(feature = "remote")]
 use super::remote::Meshed;
@@ -153,6 +158,11 @@ impl<Actor, Key, Factory> NonExposedSlot for VirtualActorsSpec<Actor, Key, Facto
 #[cfg(feature = "durable")]
 impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig> NonExposedSlot
     for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>
+{
+}
+#[cfg(feature = "durable")]
+impl<P: Projector<State: Clone>, Backend, Codec, Authority, Mig> NonExposedSlot
+    for HostedProjection<P, Backend, Codec, Authority, Mig>
 {
 }
 #[cfg(feature = "remote")]

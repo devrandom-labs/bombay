@@ -19,6 +19,8 @@ mod lifecycle;
 mod periodic;
 mod pool;
 mod pool_lifecycle;
+#[cfg(feature = "durable")]
+mod projection;
 mod registration;
 #[cfg(feature = "remote")]
 mod remote;
@@ -82,6 +84,8 @@ pub use keyed_pool::{
 pub use lifecycle::{AppLifecycle, PreparedApp, ShutdownSignal};
 pub use periodic::{InitialTick, PeriodicActor, TickAction};
 pub use pool::{OverloadPolicy, Pooled};
+#[cfg(feature = "durable")]
+pub use projection::{DeferredProjectionApp, HasProjection, HostedProjection, ProjectionSlotKey};
 pub use registration::{ActorRegistration, HasActor, Registration, Registrations, StartupError};
 #[cfg(feature = "remote")]
 pub use remote::{
@@ -126,8 +130,6 @@ use tokio::sync::watch;
 use tokio::task::JoinError;
 
 use crate::address::{ApplicationAddresses, MailAddr};
-#[cfg(feature = "durable")]
-use crate::durable::{IntoEventStore, StoreOf};
 use crate::entity::EntityHost;
 use crate::interface::call_target;
 use crate::local::endpoint::ActorRef as Endpoint;
@@ -174,31 +176,6 @@ impl App {
             identity: (),
             allocations: ApplicationAddresses::new(),
             mailbox_capacity: MailboxCapacity::default(),
-        }
-    }
-}
-
-#[cfg(feature = "durable")]
-impl<Actors, Identity> App<Actors, (), Identity> {
-    /// Host this application's aggregates on one Mnesis event store.
-    ///
-    /// Accepts a raw backend such as `InMemoryStore`, a `mnesis_store::Store`,
-    /// or a [`StoreConfig`](crate::durable::StoreConfig) for a custom codec,
-    /// capacity or shared [`Namespace`](crate::durable::Namespace). When more
-    /// than one aggregate is registered on the same store, give each its own
-    /// family name with [`Hosted::family`](crate::durable::Hosted::family) (or
-    /// its own [`Hosted::namespace`](crate::durable::Hosted::namespace)).
-    /// `Kind` is always inferred.
-    pub fn store<S, Kind>(self, store: S) -> App<Actors, StoreOf<S, Kind>, Identity>
-    where
-        S: IntoEventStore<Kind>,
-    {
-        App {
-            actors: self.actors,
-            store: store.into_config().configure(),
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
         }
     }
 }

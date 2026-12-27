@@ -49,6 +49,10 @@ pub use mnesis_port::{
     AssignedKeys, AuthorityError, Evidence, Namespace, RecordError, Resolution, ScopeError,
 };
 pub use outbox::{MnesisOutbox, MnesisOutboxError, OutboxMetadataError, OutboxStreamAddressing};
+pub use projection::{
+    ProjectionBackend, ProjectionCodec, ProjectionHosting, ProjectionOwner, ProjectionRef,
+    ProjectionSchemaPolicy, ProjectionStatus, ProjectionStreamFilter, ProjectionView,
+};
 pub use reminder::{
     MnesisReminders, MnesisRemindersError, ReminderMetadataError, ReminderStreamAddressing,
 };
@@ -69,6 +73,7 @@ pub(crate) mod mnesis_port;
 pub(crate) mod mnesis_types;
 pub(crate) mod namespace;
 pub(crate) mod outbox;
+pub(crate) mod projection;
 pub(crate) mod reminder;
 pub(crate) mod replay;
 mod stream_source;

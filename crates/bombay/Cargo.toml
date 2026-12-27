@@ -47,7 +47,7 @@ triomphe = { workspace = true }
 axum = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 mnesis = { workspace = true, optional = true, features = ["derive"] }
-mnesis-store = { workspace = true, optional = true, features = ["json", "subscription"] }
+mnesis-store = { workspace = true, optional = true, features = ["json", "projection", "subscription"] }
 sha2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
