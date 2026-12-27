@@ -12,19 +12,17 @@ use behavior::{Here, Inside};
 use mnesis_store::JsonCodec;
 use mnesis_store::inbox::PolicyInbox;
 
-#[cfg(feature = "durable")]
-use super::custody::FamilyNode;
+use super::custody::{FamilyNode, StoreClaim};
 use super::durable_drivers::{
     ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,
     StartOutboxDriver, StartReminderDriver,
 };
 use super::identity::ApplicationIdentity;
 use super::inspect::EntityFamilyKind;
-use super::registration::RegisteredStreamScope;
 use super::registration::{
     Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
-use super::{AppIdentity, Custody, RunningApp};
+use super::{App, AppIdentity, Custody, RunningApp};
 use crate::domain::auth::ProtocolName;
 use crate::durable::family_port::{FamilyHandle, HostedFamily};
 use crate::durable::migration::MigrationSupport;
@@ -35,8 +33,9 @@ use crate::durable::placement::Assignments;
 use crate::durable::replay::SnapshotPolicy;
 pub use crate::durable::replay::{BackendSnapshots, CustomSnapshots, NoSnapshots};
 use crate::durable::{
-    ConfiguredStore, Entities, EntityRef, EventCodec, Hosted, MnesisOutbox, MnesisReminders,
-    Namespace, NoMigration, ReadOnlyEntities, ReadOnlyEntityRef, StoreFaultEscalation,
+    ConfiguredStore, Entities, EntityRef, EventCodec, Hosted, IntoEventStore, MnesisOutbox,
+    MnesisReminders, Namespace, NoMigration, ReadOnlyEntities, ReadOnlyEntityRef,
+    StoreFaultEscalation, StoreOf,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, EntityCapacity, InstalledEntityFamily};
@@ -45,6 +44,30 @@ use crate::local::reminder_dispatcher::ReminderDispatcherConfig;
 use crate::ports::outbox::SystemOutboxClock;
 use crate::ports::reminder::SystemPersistentClock;
 use crate::terminal::RetiredFamily;
+
+impl<Actors, Identity> App<Actors, (), Identity> {
+    /// Host this application's aggregates on one Mnesis event store.
+    ///
+    /// Accepts a raw backend such as `InMemoryStore`, a `mnesis_store::Store`,
+    /// or a [`StoreConfig`](crate::durable::StoreConfig) for a custom codec,
+    /// capacity or shared [`Namespace`](crate::durable::Namespace). When more
+    /// than one aggregate is registered on the same store, give each its own
+    /// family name with [`Hosted::family`](crate::durable::Hosted::family) (or
+    /// its own [`Hosted::namespace`](crate::durable::Hosted::namespace)).
+    /// `Kind` is always inferred.
+    pub fn store<S, Kind>(self, store: S) -> App<Actors, StoreOf<S, Kind>, Identity>
+    where
+        S: IntoEventStore<Kind>,
+    {
+        App {
+            actors: self.actors,
+            store: store.into_config().configure(),
+            identity: self.identity,
+            allocations: self.allocations,
+            mailbox_capacity: self.mailbox_capacity,
+        }
+    }
+}
 
 /// [`Registration`] kind of an `#[mnesis::aggregate]` on an application
 /// with a store.
@@ -403,7 +426,7 @@ where
         self.store_family.fault_monitor.policy() == StoreFaultEscalation::FailClosedShutdown
     }
 
-    fn stream_scope(&self) -> Option<RegisteredStreamScope> {
+    fn store_claim(&self) -> Option<StoreClaim> {
         let (namespace, dedicated_family) = resolve_aggregate_partition(
             &self.store_family.streams,
             self.family_override.clone(),
@@ -414,7 +437,7 @@ where
             namespace.as_ref(),
             dedicated_family.as_ref(),
         )
-        .map(|scope| RegisteredStreamScope {
+        .map(|scope| StoreClaim::Streams {
             aggregate: type_name::<A>(),
             scope,
         })

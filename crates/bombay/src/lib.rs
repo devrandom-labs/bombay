@@ -64,7 +64,10 @@ pub use crate::application::{
     SupervisionTreeSnapshot, SupervisorGroup, SupervisorGroupRegistration,
 };
 #[cfg(feature = "durable")]
-pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
+pub use crate::application::{
+    AggregateRegistration, DeferredProjectionApp, HasAggregate, HasProjection, HostedAggregate,
+    HostedProjection, ProjectionSlotKey,
+};
 #[cfg(feature = "axum")]
 pub use crate::application::{LocalHttp, NoExposedActors, ServeError};
 pub use crate::application::{blocking, time};
@@ -212,6 +215,8 @@ pub use bytes::Bytes;
 
 /// Conventional imports for Bombay applications.
 pub mod prelude {
+    #[cfg(feature = "durable")]
+    pub use crate::HasProjection;
     pub use crate::actors::ActorExt;
     pub use crate::behavior::{
         Actions, BehaviorActed, ChildDelivery, ChildRole, Children, CreationRejection, Delivery,
@@ -220,8 +225,10 @@ pub mod prelude {
     };
     #[cfg(feature = "durable")]
     pub use crate::durable::{
-        Decision, Entities, EntityRef, Hosted, MnesisStreamSource, ReadOnly, ReadOnlyEntities,
-        ReadOnlyEntityRef, ReadWrite, StoreConfig, StoreFaultEscalation, VersionedState,
+        Decision, Entities, EntityRef, Hosted, MnesisStreamSource, ProjectionHosting,
+        ProjectionOwner, ProjectionRef, ProjectionSchemaPolicy, ProjectionStatus,
+        ProjectionStreamFilter, ProjectionView, ReadOnly, ReadOnlyEntities, ReadOnlyEntityRef,
+        ReadWrite, StoreConfig, StoreFaultEscalation, VersionedState,
     };
     #[cfg(feature = "remote")]
     pub use crate::remote::{

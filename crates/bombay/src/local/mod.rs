@@ -14,6 +14,7 @@ pub(crate) mod reminder_dispatcher;
 pub(crate) mod reply;
 pub(crate) mod reports;
 pub(crate) mod settlement;
+pub(crate) mod snapshot;
 pub(crate) mod stream_port;
 pub(crate) mod timers;
 pub(crate) mod topic_checkpoints;

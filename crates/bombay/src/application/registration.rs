@@ -11,7 +11,11 @@ use behavior::{AllocationRejection, Behavior, Here, Inside};
 use tokio::runtime::TryCurrentError;
 
 use super::actor::{LocalClient, ProtocolOf, RegisteredActor};
+#[cfg(feature = "durable")]
+use super::custody::StoreClaim;
 use super::identity::{AppIdentity, ApplicationIdentity};
+#[cfg(feature = "durable")]
+use super::projection::ProjectionRefusal;
 use super::root::{
     InterpretedHost, LaunchError, LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot,
     start_root_on,
@@ -20,11 +24,13 @@ use super::{Custody, Retired, actor_name};
 use crate::address::MailAddr;
 use crate::capabilities::interpreters::{Interpreted, InterpreterFactory, Runtime};
 #[cfg(feature = "durable")]
-use crate::durable::mnesis_port::StreamScope;
+use crate::durable::SharedError;
 use crate::launch::{LaunchPhase, SettleUnread, keep_unread};
 use crate::observe::Observation;
 #[cfg(feature = "remote")]
-use crate::ports::identity::{AdvertisedProtocol, ProtocolName};
+use crate::ports::identity::AdvertisedProtocol;
+#[cfg(any(feature = "durable", feature = "remote"))]
+use crate::ports::identity::ProtocolName;
 #[cfg(feature = "remote")]
 use crate::ports::topic::TopicName;
 #[cfg(feature = "remote")]
@@ -132,13 +138,6 @@ pub(crate) trait StartRegistration: Send + 'static {
     ) -> impl Future<Output = Result<Started<Self::Actor>, StartupRefusal>> + Send + '_;
 }
 
-/// The stream scope claimed by one hosted aggregate registration.
-#[cfg(feature = "durable")]
-pub(crate) struct RegisteredStreamScope {
-    pub(crate) aggregate: &'static str,
-    pub(crate) scope: StreamScope,
-}
-
 /// One element of the registration list an application whose identity is
 /// `Identity` starts: an actor registration, a hosted aggregate, or an entry
 /// that needs the opened identity.
@@ -146,8 +145,9 @@ pub(crate) trait StartEntry<Identity: AppIdentity = ()>: RegistrationSlot {
     /// Refuse an entry that cannot start, before anything starts.
     fn check(&self) -> Result<(), StartupRefusal>;
 
+    /// What this entry holds exclusively in the application's store.
     #[cfg(feature = "durable")]
-    fn stream_scope(&self) -> Option<RegisteredStreamScope> {
+    fn store_claim(&self) -> Option<StoreClaim> {
         None
     }
 
@@ -278,11 +278,11 @@ pub(crate) trait StartRegistrations: Send + 'static {
 
 pub(crate) trait StartFor<Identity: AppIdentity>: StartRegistrations {
     /// Refuse the first eager registration, oldest first, that repeats an actor
-    /// type, shares an eager stream scope, or cannot start, before anything starts.
+    /// type, repeats an eager store claim, or cannot start, before anything starts.
     fn check_entries(&self) -> Result<(), StartupRefusal>;
 
     #[cfg(feature = "durable")]
-    fn conflicting_eager_stream_scope(&self, scope: &StreamScope) -> Option<&'static str>;
+    fn admit_store_claim(&self, claim: &StoreClaim) -> Result<(), StartupRefusal>;
 
     #[cfg(feature = "durable")]
     fn needs_fault_withdrawal(&self) -> bool;
@@ -333,8 +333,8 @@ impl<Identity: AppIdentity> StartFor<Identity> for () {
     }
 
     #[cfg(feature = "durable")]
-    fn conflicting_eager_stream_scope(&self, _scope: &StreamScope) -> Option<&'static str> {
-        None
+    fn admit_store_claim(&self, _claim: &StoreClaim) -> Result<(), StartupRefusal> {
+        Ok(())
     }
 
     #[cfg(feature = "durable")]
@@ -432,14 +432,12 @@ where
     Identity: AppIdentity,
 {
     #[cfg(feature = "durable")]
-    fn conflicting_eager_stream_scope(&self, scope: &StreamScope) -> Option<&'static str> {
+    fn admit_store_claim(&self, claim: &StoreClaim) -> Result<(), StartupRefusal> {
         let (newest, older) = self;
-        older.conflicting_eager_stream_scope(scope).or_else(|| {
-            newest
-                .stream_scope()
-                .filter(|claimed| &claimed.scope == scope)
-                .map(|claimed| claimed.aggregate)
-        })
+        older.admit_store_claim(claim)?;
+        newest
+            .store_claim()
+            .map_or(Ok(()), |held| held.admit(claim))
     }
 
     #[cfg(feature = "durable")]
@@ -453,13 +451,8 @@ where
         older.check_entries()?;
         Self::check_slot_static()?;
         #[cfg(feature = "durable")]
-        if let Some(claimed) = newest.stream_scope()
-            && let Some(first) = older.conflicting_eager_stream_scope(&claimed.scope)
-        {
-            return Err(StartupRefusal::SharedStreamSpace {
-                first,
-                second: claimed.aggregate,
-            });
+        if let Some(claim) = newest.store_claim() {
+            older.admit_store_claim(&claim)?;
         }
         newest.check()
     }
@@ -472,8 +465,8 @@ where
         let (newest, older) = self;
         let older = Box::pin(older.start_with_identity(custody, mesh)).await?;
         #[cfg(feature = "durable")]
-        if let Some(claimed) = newest.stream_scope() {
-            custody.claim_stream_scope(claimed)?;
+        if let Some(claim) = newest.store_claim() {
+            custody.claim_store(claim)?;
         }
         let newest = newest.start(custody, mesh).await?;
         Ok((newest, older))
@@ -690,6 +683,8 @@ pub(crate) enum StartupRefusal {
         first: &'static str,
         second: &'static str,
     },
+    #[cfg(feature = "durable")]
+    Projection(ProjectionRefusal),
     #[cfg(feature = "remote")]
     DuplicateProtocol {
         protocol: &'static str,
@@ -738,6 +733,8 @@ impl StartupRefusal {
                 second,
                 started,
             },
+            #[cfg(feature = "durable")]
+            Self::Projection(refusal) => refusal.after_retiring(started),
             #[cfg(feature = "remote")]
             Self::DuplicateProtocol {
                 protocol,
@@ -822,6 +819,44 @@ pub enum StartupError {
         /// The conflicting aggregate's type name.
         second: &'static str,
         /// Empty: the registrations are checked before anything starts.
+        started: ShutdownReport,
+    },
+    /// A projection could not load its checkpoint or fold the log's backlog.
+    #[cfg(feature = "durable")]
+    #[error("projection `{projection}` (checkpoint `{}`) did not catch up", name.as_str())]
+    Projection {
+        /// The projector's type name.
+        projection: &'static str,
+        /// The projection's checkpoint name.
+        name: ProtocolName,
+        /// The original projector, codec, store or checkpoint error.
+        #[source]
+        error: SharedError,
+        /// Joined evidence of the registrations started before this one.
+        started: ShutdownReport,
+    },
+    /// Two projections have one checkpoint: the same name, owner and filter.
+    #[cfg(feature = "durable")]
+    #[error("projection `{projection}` reuses checkpoint `{}` of an earlier projection", name.as_str())]
+    DuplicateProjection {
+        /// The later projector's type name.
+        projection: &'static str,
+        /// The checkpoint name both use.
+        name: ProtocolName,
+        /// Joined evidence of the registrations started before this one.
+        started: ShutdownReport,
+    },
+    /// The store cannot answer a projection's stream filter.
+    #[cfg(feature = "durable")]
+    #[error("projection `{projection}` (checkpoint `{}`) cannot use its stream filter: {reason}", name.as_str())]
+    ProjectionFilterUnsupported {
+        /// The projector's type name.
+        projection: &'static str,
+        /// The projection's checkpoint name.
+        name: ProtocolName,
+        /// What the filter lacks.
+        reason: &'static str,
+        /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
     /// Two exposed actors share one mesh protocol name; nothing was started.

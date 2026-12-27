@@ -42,7 +42,7 @@ pub(crate) use codec::{
     encode_outbox_intents_metadata, outbox_delivery_command_id, outbox_delivery_command_key,
 };
 
-const FAMILY_STREAM_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
+pub(super) const FAMILY_STREAM_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
 const LOCAL_DEPLOYMENT: &str = "local";
 const MAX_CONTENTION_RETRIES: usize = 8;
 const DEFAULT_MAX_CACHED_ORIGINS: usize = 1_024;

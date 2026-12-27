@@ -19,14 +19,22 @@ use super::inspect::{
 };
 use super::lifecycle::ShutdownSignal;
 #[cfg(feature = "durable")]
-use super::registration::{RegisteredStreamScope, StartupRefusal};
+use super::projection::ProjectionRefusal;
+#[cfg(feature = "durable")]
+use super::registration::StartupRefusal;
 use super::root::RootHost;
 use super::vital_signs::{DynamicVitalSigns, PoolVitalSigns, RosterVitalSigns, stopped_status};
 use crate::address::MailAddr;
+#[cfg(feature = "durable")]
+use crate::durable::mnesis_port::StreamScope;
+#[cfg(feature = "durable")]
+use crate::durable::projection::CheckpointId;
 use crate::entity::{EntityHost, EntityMetricState};
 use crate::launch::ReportedJoin;
 use crate::local::endpoint::ActorRef as Endpoint;
 use crate::observe::Observation;
+#[cfg(feature = "durable")]
+use crate::ports::identity::ProtocolName;
 use crate::terminal::{
     ActorNotificationReceipts, RetiredActor, RetiredFamily, RetirementNotificationError,
     ShutdownReport, UnreadMail,
@@ -199,6 +207,57 @@ impl RunningActor {
     }
 }
 
+/// What one durable registration holds exclusively in the application's store.
+#[cfg(feature = "durable")]
+pub(crate) enum StoreClaim {
+    /// The stream key space a hosted aggregate writes.
+    Streams {
+        aggregate: &'static str,
+        scope: StreamScope,
+    },
+    /// The checkpoint a hosted projection replaces.
+    Checkpoint {
+        projection: &'static str,
+        name: ProtocolName,
+        checkpoint: CheckpointId,
+    },
+}
+
+#[cfg(feature = "durable")]
+impl StoreClaim {
+    /// Refuse `later` when it claims what this earlier registration holds.
+    pub(crate) fn admit(&self, later: &Self) -> Result<(), StartupRefusal> {
+        match (self, later) {
+            (
+                Self::Streams {
+                    aggregate: first,
+                    scope: held,
+                },
+                Self::Streams {
+                    aggregate: second,
+                    scope,
+                },
+            ) if held == scope => Err(StartupRefusal::SharedStreamSpace { first, second }),
+            (
+                Self::Checkpoint {
+                    checkpoint: held, ..
+                },
+                Self::Checkpoint {
+                    projection,
+                    name,
+                    checkpoint,
+                },
+            ) if held == checkpoint => Err(StartupRefusal::Projection(
+                ProjectionRefusal::DuplicateCheckpoint {
+                    projection,
+                    name: name.clone(),
+                },
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The runtime resources and lifecycle custody of one application, whatever
 /// it registered.
 pub(crate) struct Custody {
@@ -213,9 +272,9 @@ pub(crate) struct Custody {
     internal_post_family: Vec<RunningActor>,
     /// Every hosted entity or aggregate family in start order; retires after every actor.
     families: Vec<HostedFamily>,
-    /// Claimed aggregate stream scopes across eager and `actor_with` registrations.
+    /// Exclusive store claims across eager and deferred registrations.
     #[cfg(feature = "durable")]
-    claimed_stream_scopes: Vec<RegisteredStreamScope>,
+    store_claims: Vec<StoreClaim>,
     /// Latched when a hosted store escalates under `StoreFaultEscalation::FailClosedShutdown` (`B5`).
     #[cfg(feature = "durable")]
     pub(super) store_faulted: Arc<AtomicBool>,
@@ -241,7 +300,7 @@ impl Custody {
             internal_post_family: Vec::new(),
             families: Vec::new(),
             #[cfg(feature = "durable")]
-            claimed_stream_scopes: Vec::new(),
+            store_claims: Vec::new(),
             #[cfg(feature = "durable")]
             store_faulted: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "durable")]
@@ -358,21 +417,11 @@ impl Custody {
     }
 
     #[cfg(feature = "durable")]
-    pub(crate) fn claim_stream_scope(
-        &mut self,
-        claimed: RegisteredStreamScope,
-    ) -> Result<(), StartupRefusal> {
-        if let Some(existing) = self
-            .claimed_stream_scopes
-            .iter()
-            .find(|prior| prior.scope == claimed.scope)
-        {
-            return Err(StartupRefusal::SharedStreamSpace {
-                first: existing.aggregate,
-                second: claimed.aggregate,
-            });
+    pub(crate) fn claim_store(&mut self, claim: StoreClaim) -> Result<(), StartupRefusal> {
+        for held in &self.store_claims {
+            held.admit(&claim)?;
         }
-        self.claimed_stream_scopes.push(claimed);
+        self.store_claims.push(claim);
         Ok(())
     }
 
@@ -403,6 +452,14 @@ impl Custody {
             let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
             internal_failures = internal_failures.combine(retired_row.retirement().failures());
         }
+        #[cfg(feature = "durable")]
+        if self
+            .store_faulted
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            internal_failures = internal_failures.combine(ActorFailureAssessment::FailuresFound);
+        }
+        let report = report.with_internal_failures(internal_failures);
         Retired {
             report,
             unjoined,

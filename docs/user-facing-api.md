@@ -1050,6 +1050,82 @@ aggregate over `mnesis-fjall`.
 (`EntityId`, `DirectoryConfig`, `LocalDirectory`, `EntityRuntime`, ...) that
 aggregate hosting is built on.
 
+### Projections
+
+A `Projector` folds the store's log into a read model. `App::projection` hosts
+one beside the aggregates that write the log:
+
+```rust
+# #[cfg(feature = "durable")]
+# mod projection_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use core::convert::Infallible;
+
+use bombay::ports::identity::ProtocolName;
+use bombay::prelude::*;
+use mnesis::DomainEvent;
+use mnesis_inmemory::InMemoryStore;
+use mnesis_store::projection::Projector;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum Movement {
+    Deposited(u64),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Turnover {
+    deposited: u64,
+}
+
+struct TurnoverProjector;
+
+impl Projector for TurnoverProjector {
+    type Event = Movement;
+    type State = Turnover;
+    type Error = Infallible;
+
+    fn initial(&self) -> Turnover {
+        Turnover::default()
+    }
+
+    fn apply(&self, state: Turnover, Movement::Deposited(amount): &Movement) -> Result<Turnover, Infallible> {
+        Ok(Turnover { deposited: state.deposited + amount })
+    }
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let name = ProtocolName::try_from(Box::<str>::from("turnover")).expect("a valid name");
+let turnover = ProjectionHosting::new(name, ProjectionOwner::SingleProcess, TurnoverProjector);
+let app = App::new().store(InMemoryStore::new()).projection(turnover).start().await?;
+let turnover = app.projection::<TurnoverProjector, _>();
+assert_eq!(turnover.status(), ProjectionStatus::Live);
+assert_eq!(turnover.state().deposited, 0);
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# projection_example::run().await?;
+# Ok(())
+# }
+```
+
+- Startup folds the whole backlog and checkpoints it before the next
+  registration starts, then follows new commits until shutdown.
+- The checkpoint name and owner are durable. Give each replica that follows the
+  store on its own a stable `ProjectionOwner::Replica`.
+- `from_families` and `from_namespaces` narrow the streams read. Each filter has
+  its own checkpoint.
+- `projection_with` and `projection_built` build the hosting from earlier
+  registrations, as `actor_with` and `actor_built` do for actors.
+- A projector or codec error stops only the projection. It publishes
+  `ProjectionStatus::Failed`, keeps its last good state, and
+  `ProjectionRef::failure` returns the cause. A store error also makes shutdown
+  unclean, and stops the application under `StoreFaultEscalation::FailClosedShutdown`.
+
 ## HTTP (`axum`)
 
 ```rust,no_run

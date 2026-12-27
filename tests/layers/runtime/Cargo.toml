@@ -17,6 +17,7 @@ durable = ["dep:mnesis", "dep:mnesis-store"]
 remote = []
 
 [dependencies]
+arc-swap = { workspace = true }
 behavior = { workspace = true }
 behavior-actors = { workspace = true }
 bombay-address = { workspace = true }
@@ -28,7 +29,7 @@ communication = { workspace = true }
 futures-util = { workspace = true }
 keri-events = { workspace = true }
 mnesis = { workspace = true, optional = true }
-mnesis-store = { workspace = true, optional = true, features = ["json", "subscription"] }
+mnesis-store = { workspace = true, optional = true, features = ["json", "projection", "subscription"] }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 timers = { workspace = true }
@@ -38,7 +39,7 @@ triomphe = { workspace = true }
 
 [dev-dependencies]
 behavior-macros = { workspace = true }
-mnesis-fjall = { workspace = true, features = ["snapshot"] }
+mnesis-fjall = { workspace = true, features = ["snapshot", "projection"] }
 mnesis-inmemory = { workspace = true }
 proptest = { workspace = true }
 

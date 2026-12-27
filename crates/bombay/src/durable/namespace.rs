@@ -16,7 +16,16 @@ use crate::ports::identity::{
 use super::DurabilityMode;
 use super::fault_escalation::{StoreFaultEscalation, StoreFaultMonitor};
 use super::migration::NoMigration;
+use super::outbox::{FAMILY_STREAM_PREFIX, OutboxStreamAddressing};
 use super::placement::PlacementScope;
+
+const NAMESPACED_STREAM_PREFIX: &[u8] = b"bombay/durable/stream/v1\0";
+
+/// Split one `len_be8 || component` frame off `cursor`.
+fn split_component(cursor: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = cursor.split_first_chunk::<8>()?;
+    rest.split_at_checked(usize::try_from(u64::from_be_bytes(*length)).ok()?)
+}
 
 /// Trusted deployment configuration shared by issuance, receipt lookup and the writer.
 /// Each family uses its own protocol name within the deployment, tenant and controller.
@@ -76,7 +85,7 @@ impl Namespace {
 
     pub(crate) fn stream_bytes(&self, entity_id: &[u8]) -> StreamKey {
         let controller = self.controller.to_qb64();
-        let mut key = b"bombay/durable/stream/v1\0".to_vec();
+        let mut key = NAMESPACED_STREAM_PREFIX.to_vec();
         for component in [
             self.deployment.as_str(),
             self.tenant.as_str(),
@@ -90,26 +99,34 @@ impl Namespace {
         StreamKey::from_bytes(key)
     }
 
-    pub(crate) fn entity_id_from_stream_bytes<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    /// Whether `stream_key` belongs to this deployment, tenant and controller,
+    /// whatever its aggregate family.
+    ///
+    /// A key that is not namespace-framed, or that names no entity, never matches.
+    #[must_use]
+    pub fn matches_store_scope(&self, stream_key: &[u8]) -> bool {
+        self.entity_id_in(stream_key, None).is_some()
+    }
+
+    /// The entity ID behind this namespace's frames; `None` for `family` accepts every family.
+    fn entity_id_in<'key>(
+        &self,
+        stream_key: &'key [u8],
+        family: Option<&ProtocolName>,
+    ) -> Option<&'key [u8]> {
         let controller = self.controller.to_qb64();
-        let mut cursor = bytes.strip_prefix(b"bombay/durable/stream/v1\0")?;
-        for component in [
-            self.deployment.as_str(),
-            self.tenant.as_str(),
-            self.family.as_str(),
-            &controller,
+        let mut cursor = stream_key.strip_prefix(NAMESPACED_STREAM_PREFIX)?;
+        for expected in [
+            Some(self.deployment.as_str()),
+            Some(self.tenant.as_str()),
+            family.map(ProtocolName::as_str),
+            Some(controller.as_str()),
         ] {
-            let (len_bytes, rest) = cursor.split_at_checked(8)?;
-            let len_arr: [u8; 8] = len_bytes.try_into().ok()?;
-            let expected_len = usize::try_from(u64::from_be_bytes(len_arr)).ok()?;
-            if expected_len != component.len() {
+            let (component, rest) = split_component(cursor)?;
+            if expected.is_some_and(|name| name.as_bytes() != component) {
                 return None;
             }
-            let (matched, tail) = rest.split_at_checked(expected_len)?;
-            if matched != component.as_bytes() {
-                return None;
-            }
-            cursor = tail;
+            cursor = rest;
         }
         (!cursor.is_empty()).then_some(cursor)
     }
@@ -243,4 +260,25 @@ pub(crate) enum StreamScope {
     Dedicated,
     DedicatedFamily(ProtocolName),
     Namespaced(Namespace),
+}
+
+impl OutboxStreamAddressing {
+    /// The entity ID `stream` carries, or `None` when the stream belongs to
+    /// another partition of the store.
+    pub(crate) fn entity_id_of<'key>(&self, stream: &'key StreamKey) -> Option<&'key [u8]> {
+        let bytes = stream.as_bytes();
+        let entity_id = match self {
+            Self::Dedicated => (!bytes.starts_with(FAMILY_STREAM_PREFIX)
+                && !bytes.starts_with(NAMESPACED_STREAM_PREFIX))
+            .then_some(bytes),
+            Self::AssignedExisting { .. } => Some(bytes),
+            Self::DedicatedFamily(family) => {
+                let (component, entity_id) =
+                    split_component(bytes.strip_prefix(FAMILY_STREAM_PREFIX)?)?;
+                (component == family.as_str().as_bytes()).then_some(entity_id)
+            }
+            Self::Namespaced(namespace) => namespace.entity_id_in(bytes, Some(namespace.family())),
+        }?;
+        (!entity_id.is_empty()).then_some(entity_id)
+    }
 }
