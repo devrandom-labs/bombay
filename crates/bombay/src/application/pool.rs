@@ -31,7 +31,7 @@ use super::actor::{
     LocalCallError, LocalClient, LocalTrySendError, MethodCalls, ProtocolOf, RegisteredActor,
     closed,
 };
-use super::answer::{ActorAnswer, ActorContinuation, Answer, Continuity, SyncPublish};
+use super::answer::{ActorAnswer, ActorContinuation, Answer, SyncPublish};
 use super::custody::NodeVitalSigns;
 use super::inspect::ActorNodeKind;
 use super::pool_lifecycle::{RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle};
@@ -328,14 +328,16 @@ impl<Call: Send + 'static> PoolJob<Call> {
 /// the worker stops.
 ///
 /// The worker reports its assignment complete in the turn whose answer no
-/// longer returns to it, ahead of that answer's publications. While a step
-/// that awaits a future is pending (an `async fn` method, an
-/// [`Answer::effect`] or an [`Answer::then`]) the pool still counts the
-/// worker busy, and a caller woken by its answer never reaches the pool
-/// before the completion that frees the worker.
+/// longer returns to it, ahead of that answer's publications. While any
+/// continuation-producing step remains pending (an `async fn` method, an
+/// [`Answer::effect`], an [`Answer::then`], or an [`Answer::pipe`]) the pool
+/// counts the worker busy; a non-blocking [`Answer::pipe`] method may wake
+/// its caller immediately (`-> ()` / early `ReplyHandle::respond`) while the
+/// worker stays occupied until every piped continuation settles.
 pub(crate) struct PoolWorker<A: MethodCalls> {
     state: A,
     in_flight: Option<Assignment<PoolJob<A::Call>>>,
+    pending_continuations: usize,
 }
 
 impl<A: MethodCalls> PoolWorker<A> {
@@ -343,6 +345,7 @@ impl<A: MethodCalls> PoolWorker<A> {
         Self {
             state,
             in_flight: None,
+            pending_continuations: 0,
         }
     }
 }
@@ -423,19 +426,38 @@ impl<A: MethodCalls> Behavior for PoolWorker<A> {
 
     fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
         let answer = match event {
-            EventLayer::Owned(continuation) => continuation.apply(&mut self.state),
+            EventLayer::Owned(continuation) => {
+                debug_assert!(
+                    self.pending_continuations > 0,
+                    "pool continuation arrived with zero pending continuations"
+                );
+                self.pending_continuations = self.pending_continuations.saturating_sub(1);
+                continuation.apply(&mut self.state)
+            }
             EventLayer::Inner(assigned) => {
+                debug_assert!(
+                    self.in_flight.is_none(),
+                    "pool worker received a new assignment while an assignment was in flight"
+                );
+                debug_assert_eq!(
+                    self.pending_continuations, 0,
+                    "pool worker received a new assignment with unfinished continuations"
+                );
                 let assignment = assigned.message;
                 let answer = assignment
                     .payload()
                     .take_call()
                     .map_or_else(ActorAnswer::deferred, |call| self.state.answer(call));
                 self.in_flight = Some(assignment);
+                self.pending_continuations = 0;
                 answer
             }
         };
+        self.pending_continuations = self
+            .pending_continuations
+            .saturating_add(answer.spawned_continuations());
         let mut actions = Actions::cont();
-        if answer.continuity() == Continuity::Terminal
+        if self.pending_continuations == 0
             && let Some(assignment) = self.in_flight.take()
         {
             actions = actions.with_send(assignment.complete(()));

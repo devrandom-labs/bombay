@@ -60,7 +60,7 @@ pub use actor::{
 #[cfg(feature = "durable")]
 pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
 pub use answer::{
-    ActorAnswer, ActorContinuation, Answer, CallReply, IntoMethodAnswer, ReplyHandle,
+    ActorAnswer, ActorContinuation, Answer, CallReply, IntoMethodAnswer, PipeRefusal, ReplyHandle,
 };
 #[cfg(feature = "durable")]
 pub use durable_drivers::{

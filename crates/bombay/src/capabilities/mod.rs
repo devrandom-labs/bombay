@@ -9,7 +9,7 @@ pub(crate) mod timers;
 
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::children::{NoChildBindings, RetireChildTasks};
-use crate::local::execution::ActivationTasks;
+use crate::local::execution::{ActivationTasks, PipeRefusal};
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::observation::TerminationObservations;
 use crate::local::reports::LocalTerminalReports;
@@ -31,6 +31,9 @@ use behavior_actors::ObservationId;
 use bombay_engine::ActionsOf;
 use communication::{ControlClosed, ControlSender};
 
+use crate::observe::Observation;
+use core::future::Future;
+use core::num::NonZeroUsize;
 use interpreters::InterpreterStartup;
 use observation::ObservationRegistration;
 use reports::TerminalReportTransaction;
@@ -200,6 +203,28 @@ where
     pub(crate) fn stage_continuation(&mut self, continuation: C::Event) {
         self.continuations.push_back(continuation);
     }
+
+    pub(crate) fn check_pipe_capacity(
+        &mut self,
+        limit: NonZeroUsize,
+    ) -> Result<Observation<()>, PipeRefusal> {
+        self.activation_tasks
+            .as_mut()
+            .expect("live activation tasks remain installed")
+            .check_pipe_capacity(limit, self.mailbox_capacity)
+    }
+
+    pub(crate) fn record_spawned_pipe(
+        &mut self,
+        task: impl Future<Output = Result<(), C::Event>> + Send + 'static,
+    ) where
+        C::Event: Send + 'static,
+    {
+        self.activation_tasks
+            .as_mut()
+            .expect("live activation tasks remain installed")
+            .spawn_piped(task);
+    }
 }
 
 impl<C, N, P, Bindings, Services> RetireCapabilities
@@ -268,10 +293,11 @@ where
             (Some(_), Some(_)) | (None, None) => return,
             (None, Some(_)) => {}
             (Some(_), None) => {
-                let activation_tasks = owner
+                let mut activation_tasks = owner
                     .activation_tasks
                     .take()
                     .expect("the original activation task owner was just observed");
+                activation_tasks.signal_retirement();
                 *received = Some(CapabilityRetirement {
                     activation_tasks,
                     descendants: (),
