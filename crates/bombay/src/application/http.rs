@@ -26,6 +26,8 @@ use super::remote::Meshed;
 use super::remote_topic::TopicPublisherRegistration;
 #[cfg(feature = "remote")]
 use super::remote_topic_actor::TopicActor;
+#[cfg(feature = "durable")]
+use super::saga::HostedSaga;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use super::signal::{OsSignalError, OsSignalListener, ShutdownTrigger};
 use super::startup_context::DeferredRegistration;
@@ -163,6 +165,11 @@ impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig> NonExposed
 #[cfg(feature = "durable")]
 impl<P: Projector<State: Clone>, Backend, Codec, Authority, Mig> NonExposedSlot
     for HostedProjection<P, Backend, Codec, Authority, Mig>
+{
+}
+#[cfg(feature = "durable")]
+impl<Hosting, Backend, Codec, Authority, Mig> NonExposedSlot
+    for HostedSaga<Hosting, Backend, Codec, Authority, Mig>
 {
 }
 #[cfg(feature = "remote")]

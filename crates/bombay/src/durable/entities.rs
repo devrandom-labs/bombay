@@ -69,6 +69,11 @@ impl<A: Hosted> Entities<A, ReadWrite> {
     pub async fn retire(&self, id: &A::Id) -> Result<RetirementMode, EntityRetirementError> {
         self.family.dispatch().retire(id).await
     }
+
+    /// Retire any active resident other than `keep`, returning whether one retired.
+    pub(crate) async fn retire_any_except(&self, keep: &A::Id) -> bool {
+        self.family.dispatch().retire_any_except(keep).await
+    }
 }
 
 impl<A: Hosted, Access> Clone for Entities<A, Access> {

@@ -4,6 +4,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use mnesis::Version;
+use mnesis_store::StreamKey;
 
 use crate::entity::EntityId;
 use crate::ports::outbox::OwnedDeliveryToken;
@@ -54,6 +55,10 @@ pub(crate) enum SubmittedIdentity {
     Ordinary(OrdinaryCommandId),
     OutboxDelivery(Box<OwnedDeliveryToken>),
     ReminderDelivery(Box<OwnedReminderToken>),
+    SagaReaction {
+        origin_stream: StreamKey,
+        origin_version: Version,
+    },
 }
 
 impl<A: Hosted, Access> EntityRef<A, Access> {

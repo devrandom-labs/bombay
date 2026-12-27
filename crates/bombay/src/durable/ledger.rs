@@ -58,6 +58,7 @@ pub(crate) fn key(stream: &StreamKey, offer: &CommandOffer) -> CommandKey {
         CommandIdentity::ReminderDelivery(token) => {
             reminder_delivery_command_key(stream, token, offer.original())
         }
+        CommandIdentity::SagaReaction(origin) => origin.key(),
     }
 }
 
@@ -66,6 +67,7 @@ fn identity_bytes(identity: &CommandIdentity) -> [u8; 32] {
         CommandIdentity::Ordinary { id: ordinary, .. } => command_id(*ordinary),
         CommandIdentity::OutboxDelivery(token) => outbox_delivery_command_id(token),
         CommandIdentity::ReminderDelivery(token) => reminder_delivery_command_id(token),
+        CommandIdentity::SagaReaction(origin) => origin.key().id,
     }
 }
 
@@ -183,6 +185,13 @@ pub enum AdvanceError {
         expected: Option<PolicyRevision>,
         returned: PolicyChange,
     },
+}
+
+impl AdvanceError {
+    /// Whether the store failed or holds an unreadable policy, as opposed to a refusal.
+    pub(crate) const fn is_fatal_store_fault(&self) -> bool {
+        matches!(self, Self::Read(_) | Self::Uncertain(_) | Self::Policy(_))
+    }
 }
 
 pub(super) async fn advance<Backend: PolicyInbox>(

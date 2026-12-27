@@ -8,15 +8,16 @@ use mnesis_store::{
     Encode, Payload, PendingBatch, PendingEnvelope, SchemaVersion, pending_envelope,
 };
 
-use crate::ports::outbox::OwnedStreamScope;
+use crate::ports::outbox::{OutboxDraft, OwnedStreamScope};
+use crate::ports::reminder::ReminderDraft;
 
 use super::error_cause::SharedError;
 use super::family_port::ErasedCommand;
 use super::outbox::{self, OutboxMetadataError};
 use super::reminder::{self, ReminderMetadataError};
 use super::{
-    Accepted, CommandAttachment, CommandIdentity, CommandOffer, ConfirmedAnswer, HostingEpoch,
-    Receipts, folded,
+    Accepted, CommandAttachment, CommandId, CommandIdentity, CommandOffer, ConfirmedAnswer,
+    DecideError, DecidedTurn, HostingEpoch, Receipts, folded,
 };
 
 pub(crate) mod record;
@@ -44,6 +45,8 @@ pub enum PrepareError {
     OutboxMetadata(#[source] OutboxMetadataError),
     #[error("outbox drafts require an ordinary command offer with outbox context")]
     OutboxContextMissing,
+    #[error("unable to encode an outbox intent derived from the decided events")]
+    IntentEncode(#[source] SharedError),
     #[error(
         "persisting reminder mutations requires the aggregate command to append at least one event"
     )]
@@ -145,61 +148,15 @@ where
     let prior = root.state().map_err(PrepareError::Kernel)?;
     let decided = match command.decide(prior) {
         Ok(decided) => decided,
-        Err(rejection) => return Ok(Err(rejection)),
+        Err(DecideError::Domain(rejection)) => return Ok(Err(rejection)),
+        Err(DecideError::IntentEncode(cause)) => return Err(PrepareError::IntentEncode(cause)),
     };
-    let (accepted, change) = if let Some(events) = decided {
-        let event_metadata = match (offer.identity(), outbox) {
-            (
-                CommandIdentity::Ordinary {
-                    id: ordinary,
-                    attachment: CommandAttachment::Outbox(drafts),
-                },
-                Some(context),
-            ) if !drafts.is_empty() => {
-                if u32::try_from(drafts.len()).is_err() {
-                    return Err(PrepareError::TooManyOutboxIntents);
-                }
-                let meta = outbox::encode_outbox_intents_metadata(
-                    context.origin_scope,
-                    ordinary.get(),
-                    context.epoch,
-                    drafts,
-                )
-                .map_err(PrepareError::OutboxMetadata)?;
-                Some(meta.into_bytes())
-            }
-            (
-                CommandIdentity::Ordinary {
-                    attachment: CommandAttachment::Outbox(drafts),
-                    ..
-                },
-                None,
-            ) if !drafts.is_empty() => {
-                return Err(PrepareError::OutboxContextMissing);
-            }
-            (
-                CommandIdentity::Ordinary {
-                    attachment: CommandAttachment::Reminders(drafts),
-                    ..
-                },
-                Some(context),
-            ) if !drafts.is_empty() => {
-                let meta =
-                    reminder::encode_reminder_mutations_metadata(context.origin_scope, drafts)
-                        .map_err(PrepareError::ReminderMetadata)?;
-                Some(meta.into_bytes())
-            }
-            (
-                CommandIdentity::Ordinary {
-                    attachment: CommandAttachment::Reminders(drafts),
-                    ..
-                },
-                None,
-            ) if !drafts.is_empty() => {
-                return Err(PrepareError::ReminderContextMissing);
-            }
-            _ => None,
-        };
+    let (accepted, change) = if let Some(DecidedTurn {
+        events,
+        derived_outbox,
+    }) = decided
+    {
+        let event_metadata = event_metadata(offer, outbox, &derived_outbox)?;
         let state = folded::<A>(prior, events.iter());
         let change = encode_change::<A, Codec>(codec, root, events, event_metadata)?;
         (Accepted::Changed(state), Some(change))
@@ -226,6 +183,60 @@ where
         change,
         result,
     }))
+}
+
+/// The metadata the last event of a decided change carries: the outbox intents or reminder
+/// mutations the same commit persists.
+fn event_metadata(
+    offer: &CommandOffer,
+    outbox: Option<OutboxPrepareContext<'_>>,
+    derived_outbox: &[OutboxDraft],
+) -> Result<Option<Bytes>, PrepareError> {
+    let (origin_command, drafts): (CommandId, &[OutboxDraft]) = match offer.identity() {
+        CommandIdentity::Ordinary {
+            id,
+            attachment: CommandAttachment::Outbox(drafts),
+        } => (id.get(), drafts),
+        CommandIdentity::SagaReaction(origin) => (origin.outbox_command(), derived_outbox),
+        CommandIdentity::Ordinary {
+            attachment: CommandAttachment::Reminders(drafts),
+            ..
+        } => return reminder_metadata(outbox, drafts),
+        CommandIdentity::Ordinary {
+            attachment: CommandAttachment::None,
+            ..
+        }
+        | CommandIdentity::OutboxDelivery(_)
+        | CommandIdentity::ReminderDelivery(_) => return Ok(None),
+    };
+    if drafts.is_empty() {
+        return Ok(None);
+    }
+    let context = outbox.ok_or(PrepareError::OutboxContextMissing)?;
+    if u32::try_from(drafts.len()).is_err() {
+        return Err(PrepareError::TooManyOutboxIntents);
+    }
+    outbox::encode_outbox_intents_metadata(
+        context.origin_scope,
+        origin_command,
+        context.epoch,
+        drafts,
+    )
+    .map(|metadata| Some(metadata.into_bytes()))
+    .map_err(PrepareError::OutboxMetadata)
+}
+
+fn reminder_metadata(
+    outbox: Option<OutboxPrepareContext<'_>>,
+    drafts: &[ReminderDraft],
+) -> Result<Option<Bytes>, PrepareError> {
+    if drafts.is_empty() {
+        return Ok(None);
+    }
+    let context = outbox.ok_or(PrepareError::ReminderContextMissing)?;
+    reminder::encode_reminder_mutations_metadata(context.origin_scope, drafts)
+        .map(|metadata| Some(metadata.into_bytes()))
+        .map_err(PrepareError::ReminderMetadata)
 }
 
 // Mnesis's repository save_events combines this envelope preparation with

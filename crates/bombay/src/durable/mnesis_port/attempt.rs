@@ -57,7 +57,7 @@ where
             let Submission::StalePolicy(point) = submission else {
                 return Ok(submission);
             };
-            if !execution.offer.command.is_outbox_delivery()
+            if execution.offer.command.retention_generation().is_some()
                 || stale_policy_retries >= MAX_STALE_POLICY_RETRIES
             {
                 return Ok(Submission::StalePolicy(point));
@@ -167,19 +167,53 @@ where
             return Run::Settled;
         }
         let discarded = prepared.discard();
+        let settled = self.settle_unconfirmed(writer, execution, expected, result, progress);
+        drop(discarded);
+        settled
+    }
+
+    fn settle_unconfirmed(
+        &self,
+        writer: &mut Writer<A>,
+        execution: Execution<'_, '_>,
+        expected: Option<Version>,
+        result: Submission<Backend::AllPosition>,
+        progress: &mut ProgressOf<A>,
+    ) -> RunOf<A> {
         let replacement = match &result {
             Submission::StaleAuthority { .. } | Submission::StalePolicy(_) => None,
             _ => Some(Cache::Reload),
         };
+        // The saga cursor resubmits an uncertain reaction under the same receipt key until the
+        // store resolves it, so that uncertainty is recovered rather than escalated.
+        let resubmitted = execution.offer.command.is_saga_reaction()
+            && matches!(result, Submission::Uncertain(_));
         let run = Self::refused(writer, execution, expected, result);
-        let settled = self.settle_refusal(run, progress);
+        let settled = if resubmitted {
+            Self::settle_resubmitted(run, progress)
+        } else {
+            self.settle_refusal(run, progress)
+        };
         if let Some(replacement) = replacement {
             writer.cache = replacement;
         } else {
             writer.discard_behind_floor();
         }
-        drop(discarded);
         settled
+    }
+
+    fn settle_resubmitted(run: RunOf<A>, progress: &mut ProgressOf<A>) -> RunOf<A> {
+        match run {
+            Run::Done(result) => {
+                progress.settle(result);
+                Run::Settled
+            }
+            Run::Drain(result) => {
+                progress.settle(result);
+                Run::SettledDrain
+            }
+            settled @ (Run::Settled | Run::SettledDrain) => settled,
+        }
     }
 
     async fn maybe_commit_snapshot(

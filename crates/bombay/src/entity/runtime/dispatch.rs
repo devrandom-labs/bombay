@@ -190,4 +190,23 @@ where
         }
         .offer(origin, entity_id, command)
     }
+
+    /// Retire any active resident other than `keep`, returning whether one retired.
+    pub(crate) async fn retire_any_except(&self, keep: &EntityId<Id>) -> bool {
+        let mut candidates = Vec::new();
+        for shard in &self.inner.directory.shards {
+            let entries = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            for id in entries.keys() {
+                if id != keep {
+                    candidates.push(id.clone());
+                }
+            }
+        }
+        for victim in candidates {
+            if self.retire_entity(&victim).await.is_ok() {
+                return true;
+            }
+        }
+        false
+    }
 }
