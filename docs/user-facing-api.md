@@ -37,7 +37,7 @@ impl Counter {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut plain = Counter::default();
 assert_eq!(plain.increment(2), 2);
@@ -123,7 +123,7 @@ impl<R: Rates> Exchange<R> {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let app = App::new().actor(Exchange { rates: Flat(3) }.workers(2)).start().await?;
 let exchange: ActorRef<Exchange<Flat>> = app.actor();
@@ -159,7 +159,7 @@ impl Cache {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let app = App::new().actor(Cache::default()).start().await?;
 let cache: ActorRef<Cache> = app.actor();
@@ -193,6 +193,74 @@ app.shutdown().await?;
   returning an `ActorAnswer<Self>` hidden behind a type alias does not
   compile.
 
+### Bounded non-blocking background effects: `Answer::pipe`
+
+`Answer::then` holds the actor in that call until its future ends (non-reentrant
+turn execution): no other mailbox message runs meanwhile. When an actor must
+start background async work and release its turn immediately so subsequent
+mailbox messages, reads or cancellations run without head-of-line blocking,
+return `Answer::pipe(limit, future, on_outcome)` (or chain `.pipe(..)` on an
+`ActorAnswer<Self>`):
+
+```rust
+use core::num::NonZeroUsize;
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct Enricher {
+    completed: Vec<u64>,
+}
+
+#[bombay::actor]
+impl Enricher {
+    fn dispatch(&mut self, item: u64) -> ActorAnswer<Self> {
+        Answer::pipe(
+            NonZeroUsize::new(4).expect("non-zero"),
+            async move { item * 10 },
+            |enricher: &mut Self, outcome| {
+                if let Ok(value) = outcome {
+                    enricher.completed.push(value);
+                }
+            },
+        )
+    }
+
+    fn completed(&self) -> Vec<u64> {
+        self.completed.clone()
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().actor(Enricher::default()).start().await?;
+let enricher: ActorRef<Enricher> = app.actor();
+enricher.dispatch(7).await?;
+while enricher.completed().await?.is_empty() {
+    bombay::yield_now().await;
+}
+assert_eq!(enricher.completed().await?, vec![70]);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+- At most `limit` piped futures may be in flight or awaiting delivery on one
+  actor activation at once. Exceeding `limit` or the activation's task budget
+  never spawns an unbounded task: it drops `future` unpolled and runs
+  `on_outcome(&mut actor, Err(PipeRefusal))` (`PipeRefusal::LimitReached` or
+  `PipeRefusal::ActorTasksFull`) ahead of the mailbox.
+- Because other calls, ticks or deliveries may mutate `&mut Self` while
+  `future` is pending, `on_outcome` must re-verify any mutable state
+  preconditions rather than assuming state stayed unchanged since admission.
+- On `.workers(n)` and `.keyed_workers::<Key>(n)` pools, a worker slot remains
+  leased until every piped continuation staged during that call settles, so pool
+  concurrency bounds cover in-flight piped work. On `TopicActor` handlers,
+  replayable-topic checkpoints and pull credits wait until piped continuations
+  of that delivery settle while ordinary RPC calls stay non-blocking.
+- When the actor stops or restarts under supervision, all in-flight piped
+  futures cancel cooperatively in `O(1)` memory and never deliver stale
+  completions to a replacement activation.
+
 ## `App` and `RunningApp`
 
 | `App` call | Effect |
@@ -204,8 +272,11 @@ app.shutdown().await?;
 | `.test_identity(identity)` | With `remote`: join the mTLS mesh allowing simulated test proofs |
 | `.enable_forwarding()` / `.with_forwarding(config)` | With `remote` (after `.identity(..)` / `.test_identity(..)`): expose two-hop authenticated gateway forwarding routes |
 | `.actor(registration)` | Register an actor, pool, supervised actor, exposed remote actor (`.expose()`), or aggregate |
-| `.projection(hosting)` | With `durable` (after `.store(..)`): fold the store's log into a read model described by a `ProjectionHosting`; `.projection_with(build)` and `.projection_built(builder)` build it from the earlier registrations |
+| `.projection(hosting)` | With `durable` (after `.store(..)`): fold the store's log into an in-memory read model described by a `ProjectionHosting`; `.projection_with(build)` and `.projection_built(builder)` build it from the earlier registrations |
+| `.table_projection(hosting)` | With `durable` (after `.store(..)`): fold the store's log atomically with its checkpoint into declared `StateTable`s (`TableProjectionHosting`, `O(1)` RAM); `_with` and `_built` build from earlier registrations |
+| `.projection_sink(hosting)` | With `durable` (after `.store(..)`): stream `$all` batches into an external idempotent `ProjectionSink` (`ProjectionSinkHosting`, `O(1)` RAM); `_with` and `_built` build from earlier registrations |
 | `.saga(hosting)` | With `durable` (after `.store(..)`): host an event-sourced saga described by a `SagaHosting`; `.saga_with(build)` and `.saga_built(builder)` build it from the earlier registrations |
+| `.state_table(hosting)` | With `durable` (after `.store(..)`): host a mutable/TTL operational `StateTable` described by a `StateTableHosting`; `.state_table_with(build)` and `.state_table_built(builder)` build from earlier registrations |
 | `.supervisor(group)` | Register a `SupervisorGroup`: several actors restarted together under one strategy |
 | `.actor_built(builder)` | Register what a named `StartupBuilder` builds from the earlier registrations |
 | `.install(subsystem)` | Add every registration of an `AppSubsystem`, in the order it declares them |
@@ -247,10 +318,13 @@ evidence in its `started` field.
 | `RunningApp` call | Result |
 | --- | --- |
 | `actor::<A, _>()` | `ActorRef<A>`; looking up an unregistered `A` does not compile |
-| `entity::<A, _>(id)` | With `durable`: `EntityRef` of aggregate `A`; looking up an unregistered `A` does not compile |
+| `entities::<A, _>()`, `entity::<A, _>(id)` | With `durable`: backend-erased `Entities<A>` family handle or `EntityRef<A>` of aggregate `A`; looking up an unregistered `A` does not compile |
 | `entities_read_only::<A, _>()`, `entity_read_only::<A, _>(id)` | With `durable`: the same handles without commands or lifecycle control |
 | `projection::<P, _>()` | With `durable`: `ProjectionRef` of projector `P`, its read model and status; also on `PreparedApp` and `StartupContext` |
+| `table_projection::<P, _>()`, `projected_table::<T, _>()` | With `durable`: `SinkRef<P>` progress/catch-up handle of table projector `P` and `ReadOnlyStateTable<T>` of any table declared in `P::Tables`; also on `PreparedApp` and `StartupContext` |
+| `projection_sink::<S, _>()` | With `durable`: `SinkRef<S>` progress/catch-up handle of external sink `S`; also on `PreparedApp` and `StartupContext` |
 | `saga::<S, _>()` | With `durable`: `SagaRef` of saga `S`, its cursor status and counts and its instances, read-only; also on `PreparedApp` and `StartupContext` |
+| `state_table::<T, _>()`, `state_table_read_only::<T, _>()` | With `durable`: backend-erased `StateTable<T>` or `ReadOnlyStateTable<T>` for operational table `T`; also on `PreparedApp` and `StartupContext` |
 | `remote::<A>(peer_aid)` | With `remote`: `RemoteRef<A, Id>` for actor `A` on peer `peer_aid`; requires `.identity(...)` |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
@@ -449,7 +523,7 @@ impl Search {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let app = App::new().actor(Search.workers(4).backlog(16)).start().await?;
 let search: ActorRef<Search> = app.actor();
@@ -510,7 +584,7 @@ impl Shard {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let app = App::new()
     .actor(
@@ -583,7 +657,7 @@ impl Ledger {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let app = App::new().actor(Ledger::default().supervise()).start().await?;
 let ledger: ActorRef<Ledger> = app.actor();
@@ -648,7 +722,7 @@ impl Heartbeat {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let periodic = Heartbeat::default().every(Duration::from_millis(1), Heartbeat::beat);
 let app = App::new().actor(periodic).start().await?;
@@ -733,7 +807,7 @@ impl Orders {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let group = SupervisorGroup::rest_for_one()
     .actor(Inventory::default())
@@ -829,7 +903,7 @@ impl Meter {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let app = App::new().actor(Meter::default().supervise()).start().await?;
 let meter: ActorRef<Meter> = app.actor();
@@ -894,7 +968,7 @@ impl Doubler {
     }
 }
 
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut app = App::new().actor(Doubler.stop_on_shutdown()).start().await?;
 let registered = app.actor::<StopOnShutdown<Doubler>, _>();
@@ -997,7 +1071,7 @@ app.shutdown().await?;
 # Ok(())
 # }
 # }
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # #[cfg(feature = "durable")]
 # durable_example::run().await?;
@@ -1109,7 +1183,7 @@ app.shutdown().await?;
 # Ok(())
 # }
 # }
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # #[cfg(feature = "durable")]
 # projection_example::run().await?;
@@ -1125,6 +1199,11 @@ app.shutdown().await?;
   its own checkpoint.
 - `projection_with` and `projection_built` build the hosting from earlier
   registrations, as `actor_with` and `actor_built` do for actors.
+- `max_state_bytes(limit)` bounds the serialized byte size of the checkpointed
+  in-memory state; exceeding `limit` stops only the projection with
+  `ProjectionStatus::Failed` without tripping `StoreFaultEscalation::FailClosedShutdown`.
+  For unbounded secondary indexes that must live on disk in `O(1)` RAM, use
+  `App::table_projection` or `App::projection_sink`.
 - A projector or codec error stops only the projection. It publishes
   `ProjectionStatus::Failed`, keeps its last good state, and
   `ProjectionRef::failure` returns the cause. A store error also makes shutdown
@@ -1237,7 +1316,7 @@ app.shutdown().await?;
 # Ok(())
 # }
 # }
-# #[tokio::main(flavor = "current_thread")]
+# #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # #[cfg(feature = "durable")]
 # saga_example::run().await?;
@@ -1275,6 +1354,269 @@ app.shutdown().await?;
   the cause. An event or intent the codec cannot decode or encode leaves shutdown
   clean; every other cause makes it unclean. Only a store fault stops the
   application under `StoreFaultEscalation::FailClosedShutdown`.
+
+### Operational state tables
+
+State that is inherently mutable, ephemeral, range-indexed or TTL-expiring
+(replay nonces, leases, delete-on-ack queues, mutable directory entries) shares
+the application's store through `App::state_table` without append-only event
+growth and without importing database drivers into domain crates:
+
+```rust
+# #[cfg(feature = "durable")]
+# mod state_table_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use bombay::prelude::*;
+use mnesis_inmemory::InMemoryStore;
+
+struct Nonces;
+
+impl StateTableSchema for Nonces {
+    const NAME: &'static str = "nonces";
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new()
+    .store(InMemoryStore::new())
+    .state_table(StateTableHosting::<Nonces>::new())
+    .start()
+    .await?;
+let nonces: StateTable<Nonces> = app.state_table();
+let key = TableKey::try_from(b"jti-1".as_slice())?;
+let mut batch = TableBatchBuilder::new();
+batch
+    .expect(key.clone(), ExpectedEntry::Absent)
+    .put(key.clone(), Bytes::from_static(b"seen"), Some(ExpiryTick::from_raw(60)));
+nonces.commit(batch.build()?).await?;
+let stored = nonces.get(&key).await?.expect("entry committed");
+assert_eq!(stored.value.as_ref(), b"seen");
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# state_table_example::run().await?;
+# Ok(())
+# }
+```
+
+- `StateTable<T>` and `ReadOnlyStateTable<T>` (`nonces.read_only()` or
+  `app.state_table_read_only::<T, _>()`) erase the store backend, so actors hold
+  `StateTable<T>` directly.
+- `get(&key)`, `scan(range, limit)` and `scan_expired(as_of, after, limit)` read
+  entries and TTL-indexed expirations in deterministic key / `(expires_at, key)`
+  order.
+- `commit(batch)` evaluates all `TableBatchBuilder` preconditions
+  (`expect(key, ExpectedEntry::Absent | Revision(..) | Any)`) and mutations (`put`,
+  `delete`, `delete_range`) atomically in one transaction. Proven CAS or size rejections return
+  `StateTableError::Rejected(TableRejection)` without tripping store-fault
+  escalation; pre-admission shutdown returns `StateTableError::Stopped`; and an
+  adapter storage fault during commit returns `StateTableError::Uncertain` and
+  escalates under `StoreFaultEscalation::FailClosedShutdown`.
+- `StateTableHosting::<T>::new()` supports `.with_name(name)`,
+  `.in_namespace(namespace)` and `.max_in_flight(capacity)`. The runtime drains
+  all admitted operations before closing the store on shutdown.
+
+### Disk-backed table projections
+
+When a read model indexes an unbounded keyspace that cannot live as one cloned
+struct in RAM, `App::table_projection` folds `$all` batches into one or more
+exclusively owned `StateTableSchema`s (`T` through `(T0, T1, T2, T3)`) and
+commits the table mutations alongside the `$all` checkpoint in a single ACID
+transaction (`O(1)` in-memory watermark):
+
+```rust
+# #[cfg(feature = "durable")]
+# mod table_projection_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use core::convert::Infallible;
+use core::time::Duration;
+
+use bombay::ports::identity::ProtocolName;
+use bombay::prelude::*;
+use mnesis::{AggregateState, DomainEvent, Events, Handle};
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum DirectoryEvent {
+    Bound { alias: String, owner: String },
+}
+
+#[derive(Clone, Debug, Default)]
+struct DirectoryState;
+
+impl AggregateState for DirectoryState {
+    type Event = DirectoryEvent;
+    fn initial() -> Self { Self }
+    fn apply(self, _: &DirectoryEvent) -> Self { self }
+}
+
+#[mnesis::aggregate(state = DirectoryState, error = Infallible, id = String)]
+struct Directory;
+
+struct Bind {
+    alias: String,
+    owner: String,
+}
+
+impl Handle<Bind> for Directory {
+    fn handle(_: &DirectoryState, cmd: Bind) -> Result<Option<Events<DirectoryEvent>>, Infallible> {
+        Ok(Some(Events::new(DirectoryEvent::Bound { alias: cmd.alias, owner: cmd.owner })))
+    }
+}
+
+struct AliasByOwnerTable;
+impl StateTableSchema for AliasByOwnerTable {
+    const NAME: &'static str = "alias-by-owner";
+}
+
+struct AliasByOwnerProjector;
+
+impl TableProjector for AliasByOwnerProjector {
+    type Event = DirectoryEvent;
+    type Tables = AliasByOwnerTable;
+    type Error = mnesis_store::table::TableKeyError;
+
+    async fn plan_batch<'a>(
+        &'a self,
+        _tables: &'a ProjectionTables<'a, Self::Tables>,
+        batch: &'a [ProjectedEvent<Self::Event>],
+    ) -> Result<TableChangeset<Self::Tables>, Self::Error> {
+        let mut changes = TableChangeset::new();
+        for item in batch {
+            let DirectoryEvent::Bound { alias, owner } = &item.event;
+            let key = TableKey::try_from(owner.as_bytes())?;
+            changes.on::<AliasByOwnerTable, _>().put(key, Bytes::copy_from_slice(alias.as_bytes()), None);
+        }
+        Ok(changes)
+    }
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let name = ProtocolName::try_from(Box::<str>::from("alias-index")).expect("a valid name");
+let hosting = TableProjectionHosting::new(
+    name,
+    TableProjectionOwner::SharedSingleCheckpoint,
+    AliasByOwnerProjector,
+);
+let app = App::new()
+    .store(InMemoryStore::new())
+    .actor(Directory)
+    .table_projection(hosting)
+    .start()
+    .await?;
+app.entity::<Directory, _>("dir-1")
+    .handle(Bind { alias: "primary".to_owned(), owner: "owner-1".to_owned() })
+    .await?;
+let sink: SinkRef<AliasByOwnerProjector> = app.table_projection();
+sink.catch_up(Duration::from_secs(5)).await?;
+let table: ReadOnlyStateTable<AliasByOwnerTable> = app.projected_table();
+let row = table.get(&TableKey::try_from(b"owner-1".as_slice())?).await?.expect("projected");
+assert_eq!(row.value.as_ref(), b"primary");
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# table_projection_example::run().await?;
+# Ok(())
+# }
+```
+
+- `TableProjectionOwner::SharedSingleCheckpoint` coordinates a shared durable
+  checkpoint and shared projected tables across writers via optimistic
+  checkpoint CAS; `TableProjectionOwner::ReplicaScoped(replica)` gives each
+  replica its own durable checkpoint and replica-scoped table keys.
+- `app.projected_table::<T, _>()` returns a `ReadOnlyStateTable<T>` only: the
+  projector owns all writes to `P::Tables`, and registering the same table
+  schema twice fails startup.
+- Under `ProjectionSchemaPolicy::RebuildOnMismatch`, `ProjectionTables` masks
+  stale pre-rebuild rows until the first atomic table-clear + checkpoint commit
+  succeeds, and batches exceeding store mutation/condition limits halve
+  automatically.
+- `SinkRef::catch_up(timeout)` awaits the store's MVCC readable-head watermark
+  (`AllWatermarkStore::await_readable_head`) and resolves once every event
+  committed before `catch_up` was called has been durably projected, giving
+  read-your-own-writes consistency before querying `projected_table`.
+
+### External projection sinks
+
+For external search or analytics engines outside the event store (such as a
+local full-text index), `App::projection_sink` streams `$all` batches to an
+async `ProjectionSink` while tracking durable checkpoints and a 24-byte
+`ProjectionProgress` watermark in `SinkRef<S>`:
+
+```rust
+# #[cfg(feature = "durable")]
+# mod projection_sink_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use core::convert::Infallible;
+
+use bombay::ports::identity::ProtocolName;
+use bombay::prelude::*;
+use mnesis::DomainEvent;
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum IndexedEvent {
+    Added(String),
+}
+
+struct SearchIndexSink {
+    indexed: SnapshotWriter<u64>,
+}
+
+impl ProjectionSink for SearchIndexSink {
+    type Event = IndexedEvent;
+    type Error = Infallible;
+
+    async fn apply_batch<'a>(
+        &'a self,
+        batch: &'a [ProjectedEvent<Self::Event>],
+    ) -> Result<(), Self::Error> {
+        let next = *self.indexed.load() + batch.len() as u64;
+        self.indexed.publish(next);
+        Ok(())
+    }
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let Snapshot { writer, reader } = Snapshot::new(0);
+let name = ProtocolName::try_from(Box::<str>::from("search-sink")).expect("a valid name");
+let hosting = ProjectionSinkHosting::new(
+    name,
+    ProjectionOwner::SingleProcess,
+    SearchIndexSink { indexed: writer },
+);
+let app = App::new().store(InMemoryStore::new()).projection_sink(hosting).start().await?;
+let sink: SinkRef<SearchIndexSink> = app.projection_sink();
+assert_eq!(sink.status(), ProjectionStatus::Live);
+assert_eq!(*reader.load(), 0);
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# projection_sink_example::run().await?;
+# Ok(())
+# }
+```
+
+- Because the external write and the store checkpoint live in separate systems,
+  a crash between `apply_batch` and the checkpoint commit replays that batch on
+  restart: `apply_batch` must deduplicate on `(event.stream, event.version)`.
+- `SinkRef<S>` exposes `progress()`, `status()`, `failure()` and
+  `catch_up(timeout)`, matching `app.table_projection::<P, _>()`. A sink error
+  or panic transitions only the sink to `ProjectionStatus::Failed` without
+  tripping `StoreFaultEscalation::FailClosedShutdown`.
 
 ## HTTP (`axum`)
 
@@ -1663,9 +2005,15 @@ actor. A subscription that the application's identity refuses fails
 ## Imports and sources
 
 `bombay::prelude::*` holds the names the examples above use, among them
-`App`, `ActorRef`, `ActorExt`, `KeyedPoolRef`, `LocalCallError`, `Reply`,
-`StopOnShutdown`, with
-`durable` `Decision`, `EntityRef`, `Hosted` and `StoreConfig`, with `remote`
+`App`, `ActorRef`, `ActorAnswer`, `Answer`, `PipeRefusal`, `ActorExt`,
+`KeyedPoolRef`, `LocalCallError`, `Reply`, `Snapshot`, `SnapshotReader`,
+`SnapshotWriter`, `SupervisorGroup`, `StopOnShutdown`, with
+`durable` `Decision`, `Entities`, `EntityRef`, `Hosted`, `ProjectionHosting`,
+`ProjectionOwner`, `ProjectionRef`, `ProjectionSink`, `ProjectionSinkHosting`,
+`ReadOnlyEntities`, `ReadOnlyStateTable`, `SagaHosting`, `SagaRef`, `SinkRef`,
+`StateTable`, `StateTableHosting`, `StateTableSchema`, `StoreConfig`,
+`TableBatchBuilder`, `TableChangeset`, `TableKey`, `TableProjectionHosting`,
+`TableProjectionOwner` and `TableProjector`, with `remote`
 `MeshIdentity`, `RemoteActor`, `RemoteProtocol`, `RemoteCallError` and
 `RemoteRef`, and the
 Behavior authoring vocabulary (`Actions`,
@@ -1676,13 +2024,16 @@ Behavior authoring vocabulary (`Actions`,
 | --- | --- | --- |
 | `App`, `RunningApp`, shutdown | [`application/mod.rs`](../crates/bombay/src/application/mod.rs) | [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Hosting: runtime, signals, blocking, time, snapshots | [`application/runtime.rs`](../crates/bombay/src/application/runtime.rs), [`signal.rs`](../crates/bombay/src/application/signal.rs), [`blocking.rs`](../crates/bombay/src/application/blocking.rs), [`time.rs`](../crates/bombay/src/application/time.rs), [`snapshot.rs`](../crates/bombay/src/application/snapshot.rs) | [`tests/host_runtime.rs`](../crates/bombay/tests/host_runtime.rs), [`tests/host_signals.rs`](../crates/bombay/tests/host_signals.rs), [`renamed-downstream`](../tests/renamed-downstream/tests/renamed.rs) |
-| Method actors, calls | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs) |
+| Method actors, calls, `Answer::then`, `Answer::pipe` | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`application/answer.rs`](../crates/bombay/src/application/answer.rs), [`application/answer/pipe.rs`](../crates/bombay/src/application/answer/pipe.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs), [`tests/app_actor_answer.rs`](../crates/bombay/tests/app_actor_answer.rs), [`tests/answer_pipe.rs`](../crates/bombay/tests/answer_pipe.rs) |
 | Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs), [`application/keyed_pool.rs`](../crates/bombay/src/application/keyed_pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs), [keyed-pool](../examples/keyed-pool/src/main.rs), [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Supervision | [`application/supervision.rs`](../crates/bombay/src/application/supervision.rs) | [supervision](../examples/supervision/src/main.rs) |
 | Supervisor groups | [`application/supervisor_group/`](../crates/bombay/src/application/supervisor_group/mod.rs) | [`tests/app_supervisor_group.rs`](../crates/bombay/tests/app_supervisor_group.rs), [`renamed-downstream`](../tests/renamed-downstream/tests/renamed.rs) |
 | Inspection | [`application/inspect.rs`](../crates/bombay/src/application/inspect.rs), [`application/custody.rs`](../crates/bombay/src/application/custody.rs) | [`tests/app_inspect.rs`](../crates/bombay/tests/app_inspect.rs) |
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
-| Aggregates | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs) |
+| Aggregates (`Entities<A>`, `EntityRef<A>`) | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs), [`tests/entities_backend_erasure.rs`](../crates/bombay/tests/entities_backend_erasure.rs) |
+| Projections, table projections, external sinks | [`durable/projection.rs`](../crates/bombay/src/durable/projection.rs), [`durable/table_projection.rs`](../crates/bombay/src/durable/table_projection.rs), [`durable/projection_sink.rs`](../crates/bombay/src/durable/projection_sink.rs), [`application/projection.rs`](../crates/bombay/src/application/projection.rs), [`application/table_projection.rs`](../crates/bombay/src/application/table_projection.rs), [`application/projection_sink.rs`](../crates/bombay/src/application/projection_sink.rs) | [`tests/app_projection.rs`](../crates/bombay/tests/app_projection.rs), [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
+| Sagas | [`durable/saga/`](../crates/bombay/src/durable/saga/mod.rs), [`application/saga.rs`](../crates/bombay/src/application/saga.rs) | [`tests/app_saga.rs`](../crates/bombay/tests/app_saga.rs), [`tests/app_saga_faults.rs`](../crates/bombay/tests/app_saga_faults.rs), [`tests/durable_triad_scale.rs`](../crates/bombay/tests/durable_triad_scale.rs) |
+| Operational state tables (`StateTable<T>`) | [`durable/state_table.rs`](../crates/bombay/src/durable/state_table.rs), [`application/state_table.rs`](../crates/bombay/src/application/state_table.rs) | [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
 | HTTP | [`application/http.rs`](../crates/bombay/src/application/http.rs) | [axum](../examples/axum/src/main.rs) |
 | Remote | [`application/remote.rs`](../crates/bombay/src/application/remote.rs), [`remote/mesh.rs`](../crates/bombay/src/remote/mesh.rs), [`remote/forwarding.rs`](../crates/bombay/src/remote/forwarding.rs) | [remote-counter](../examples/remote-counter/src/main.rs), [`tests/remote_app.rs`](../crates/bombay/tests/remote_app.rs) |
 | Deterministic simulation, `bombay::testing::sim` | [`testing/mod.rs`](../crates/bombay/src/testing/mod.rs), [`sim/`](../crates/bombay/src/sim/mod.rs) | its module doctest, [`tests/cluster_sim_transport.rs`](../crates/bombay/tests/cluster_sim_transport.rs) |
