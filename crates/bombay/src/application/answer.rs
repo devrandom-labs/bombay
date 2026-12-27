@@ -1,10 +1,16 @@
 //! Reply custody and staged answers of method calls.
 
+mod pipe;
+mod reply;
+
+pub use pipe::PipeRefusal;
+pub use reply::{CallReply, ReplyHandle};
+
 use core::fmt;
 use core::future::{Future, poll_fn};
+use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use behavior::{
     ActionItem, Behavior, Here, InjectEvent, InterpretItem, InterpreterRequest,
@@ -12,116 +18,8 @@ use behavior::{
     Protocol, ReturnsToEmitter,
 };
 
-use super::actor::LocalCallError;
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
-use crate::local::reply::Reply;
-
-/// A correlated-call token that never leaves its caller waiting.
-///
-/// Dropping the token unanswered answers the call as
-/// [`LocalCallError::Unanswered`], so a caller observes an actor that failed
-/// while holding it. A call the actor retired without reading answers
-/// [`LocalCallError::Unread`]. Generated actor calls carry this token.
-pub struct CallReply<Value> {
-    reply: Option<Reply<Result<Value, LocalCallError>>>,
-}
-
-impl<Value> CallReply<Value> {
-    /// Detached one-way token used by fire-and-forget
-    /// [`ActorRef::cast`](super::actor::ActorRef::cast) and
-    /// [`ActorRef::try_tell`](super::actor::ActorRef::try_tell) sends (`B2`).
-    #[must_use]
-    pub const fn detached() -> Self {
-        Self { reply: None }
-    }
-}
-
-impl<Value: Send + 'static> CallReply<Value> {
-    /// Stage `value` as this call's answer.
-    ///
-    /// The answer is published when the runtime interprets the returned
-    /// action; dropping it unpublished answers the call as unanswered.
-    pub fn respond(self, value: Value) -> Answer {
-        Answer::publishing(Responded { reply: self, value })
-    }
-
-    pub(crate) fn publish_now(&mut self, value: Value) {
-        if let Some(reply) = self.reply.take() {
-            let publication = catch_unwind(AssertUnwindSafe(|| {
-                reply.respond(Ok(value)).publish();
-            }));
-            drop(publication);
-        }
-    }
-}
-
-/// Affine one-shot reply custody for deferred local and remote method calls (`!Clone`, `B2`).
-///
-/// Declare a trailing `reply: ReplyHandle<T>` parameter on a `#[bombay::actor]`
-/// or `#[bombay::actor(remote)]` method to delegate or defer answering across
-/// multi-hop actor, pool, entity, or service turns while keeping client method
-/// signatures (`async fn(...) -> Result<T, ...>`) identical.
-///
-/// Dropping `ReplyHandle<Value>` without calling [`Self::stage`] or
-/// [`Self::respond`] automatically settles local callers as
-/// [`LocalCallError::Unanswered`] (and remote callers according to wire outcome
-/// conservation), never leaving callers hung.
-#[must_use = "a ReplyHandle must be answered with .stage(value) / .respond(value) or stored for a later turn; dropping it leaves the caller unanswered"]
-pub struct ReplyHandle<Value> {
-    inner: CallReply<Value>,
-}
-
-impl<Value: Send + 'static> ReplyHandle<Value> {
-    /// Stage `value` as an [`Answer`] action published outside a pure actor turn.
-    pub fn stage(self, value: Value) -> Answer {
-        self.inner.respond(value)
-    }
-
-    /// Publish `value` immediately from outside a pure actor fold (for example,
-    /// inside an async `Service`, entity pipeline, or worker completion).
-    pub fn respond(mut self, value: Value) {
-        self.inner.publish_now(value);
-    }
-
-    /// Run `compute` outside the pure actor fold under Driver capability custody
-    /// and publish its resulting value to the caller (`B2`).
-    ///
-    /// The actor stays in this call until `compute` ends: its value returns
-    /// to the actor, whose next turn stages it for the caller. A pool worker
-    /// is busy for that long. An actor that retires after `compute` ended
-    /// still answers the call with its value.
-    pub fn respond_async<Fut>(self, compute: Fut) -> Answer
-    where
-        Fut: Future<Output = Value> + Send + 'static,
-    {
-        Answer {
-            staged: AnswerKind::Single(Box::pin(Computing {
-                future: Some(Box::pin(compute)),
-                computed: None,
-                reply: Some(self.inner),
-            })),
-        }
-    }
-
-    pub(crate) fn into_call_reply(self) -> CallReply<Value> {
-        self.inner
-    }
-}
-
-impl<Value> From<CallReply<Value>> for ReplyHandle<Value> {
-    fn from(inner: CallReply<Value>) -> Self {
-        Self { inner }
-    }
-}
-
-impl<Value> fmt::Debug for ReplyHandle<Value> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ReplyHandle")
-            .finish_non_exhaustive()
-    }
-}
 
 /// Return contract of a `#[bombay::actor]` method that stages its own answer:
 /// one declaring a trailing [`ReplyHandle`], or one returning
@@ -193,53 +91,6 @@ impl<Actor> IntoMethodAnswer<Actor> for InterpreterRequests<ActorAnswer<Actor>> 
     }
 }
 
-impl<Value> CallReply<Value> {
-    /// Answer this call as [`LocalCallError::Unread`]: the actor retired
-    /// before reading it.
-    ///
-    /// The runtime calls this once the actor stopped, outside every
-    /// transition. A caller's panicking waker does not unwind it.
-    pub fn settle_unread(&mut self) {
-        if let Some(reply) = self.reply.take() {
-            let publication = catch_unwind(AssertUnwindSafe(|| {
-                reply.respond(Err(LocalCallError::Unread)).publish();
-            }));
-            drop(publication);
-        }
-    }
-}
-
-impl<Value> From<Reply<Result<Value, LocalCallError>>> for CallReply<Value> {
-    fn from(reply: Reply<Result<Value, LocalCallError>>) -> Self {
-        Self { reply: Some(reply) }
-    }
-}
-
-impl<Value> Drop for CallReply<Value> {
-    fn drop(&mut self) {
-        if let Some(reply) = self.reply.take() {
-            // This drop can run while a failed method unwinds; a caller's
-            // panicking waker must not turn that into a double panic.
-            let publication = catch_unwind(AssertUnwindSafe(|| reply.decline().publish()));
-            drop(publication);
-        }
-    }
-}
-
-impl<Value> fmt::Debug for CallReply<Value> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("CallReply").finish_non_exhaustive()
-    }
-}
-
-/// One method's value staged for its caller.
-///
-/// Dropped unpublished, its [`CallReply`] answers the call as unanswered.
-struct Responded<Value> {
-    reply: CallReply<Value>,
-    value: Value,
-}
-
 /// A synchronous publication the capability interpreter runs outside the transition.
 pub(crate) trait SyncPublish: Send {
     fn publish(self);
@@ -250,9 +101,24 @@ pub(crate) trait SyncPublish: Send {
 pub(crate) enum Continuity {
     /// Every step publishes at once, outside the actor; nothing returns to it.
     Terminal,
+    /// A step spawns a background piped task that re-enters in a future
+    /// independent turn without pausing steps staged after it.
+    Piped,
     /// A step awaits a future, and the actor resumes when it ends: the actor
     /// is still in the call that staged this answer.
     Continuing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnScan {
+    Continue,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TurnContinuations {
+    count: usize,
+    scan: TurnScan,
 }
 
 /// What one staged step did when the interpreter polled it to completion.
@@ -268,6 +134,12 @@ pub(crate) trait Publish<Actor>: Send {
     fn continuity(&self) -> Continuity {
         Continuity::Terminal
     }
+
+    fn pipe_limit(&self) -> Option<NonZeroUsize> {
+        None
+    }
+
+    fn refuse_pipe(self: Pin<&mut Self>, _refusal: PipeRefusal) {}
 
     fn poll_publish(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<PublishOutcome>;
 
@@ -433,6 +305,14 @@ impl<Inner: 'static, Outer: 'static> Publish<Outer> for Within<Inner, Outer> {
         self.step.continuity()
     }
 
+    fn pipe_limit(&self) -> Option<NonZeroUsize> {
+        self.step.pipe_limit()
+    }
+
+    fn refuse_pipe(mut self: Pin<&mut Self>, refusal: PipeRefusal) {
+        self.step.as_mut().refuse_pipe(refusal);
+    }
+
     fn poll_publish(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<PublishOutcome> {
         self.step.as_mut().poll_publish(context)
     }
@@ -443,15 +323,6 @@ impl<Inner: 'static, Outer: 'static> Publish<Outer> for Within<Inner, Outer> {
             .as_mut()
             .apply_continuation(inner(actor))
             .within(inner)
-    }
-}
-
-impl<Value: Send> SyncPublish for Responded<Value> {
-    fn publish(self) {
-        let Self { mut reply, value } = self;
-        if let Some(reply) = reply.reply.take() {
-            reply.respond(Ok(value)).publish();
-        }
     }
 }
 
@@ -602,12 +473,13 @@ enum ActorAnswerKind<Actor> {
 
 /// One method call's staged answer that may fold values back into `Actor`.
 ///
-/// Its steps run strictly in order, outside the transition. A step staged
-/// with [`Answer::then`] or [`Self::then`] pauses the steps after it until
-/// the actor folded that step's value and the answer that fold returned ran
-/// to its end. Every step that awaits a future, an [`Answer::effect`]
-/// included, returns to the actor when it ends: the steps after it run from
-/// the actor's next turn.
+/// Steps run in order outside the transition. Steps staged with
+/// [`Answer::then`], [`Self::then`], or [`Answer::effect`] pause steps staged
+/// after them until their future ends and any continuation fold finishes.
+/// Steps staged with [`Answer::pipe`] or [`Self::pipe`] spawn onto the
+/// actor's activation task table immediately without pausing subsequent
+/// synchronous publications or later steps in the same turn, re-entering
+/// `&mut Actor` in an independent turn when ready.
 #[must_use = "emit this answer in the actor's actions to complete the call"]
 pub struct ActorAnswer<Actor> {
     staged: ActorAnswerKind<Actor>,
@@ -642,7 +514,11 @@ impl<Actor> ActorAnswer<Actor> {
         self.and(Answer::then(future, on_ready))
     }
 
-    /// Run `next` after this answer finished, its continuations included.
+    /// Stage `next` after this answer.
+    ///
+    /// Pausing steps ([`Answer::then`], [`Answer::effect`]) hold `next` until
+    /// their continuation finishes; non-blocking [`Answer::pipe`] steps admit
+    /// onto the actor's task table and proceed immediately to `next`.
     pub fn and<Next>(self, next: Next) -> Self
     where
         Next: IntoMethodAnswer<Actor>,
@@ -697,19 +573,50 @@ impl<Actor> ActorAnswer<Actor> {
         ActorAnswer { staged }
     }
 
-    pub(crate) fn continuity(&self) -> Continuity {
+    pub(crate) fn spawned_continuations(&self) -> usize {
+        self.scan_turn_continuations().count
+    }
+
+    fn scan_turn_continuations(&self) -> TurnContinuations {
+        const fn continuity_scan(continuity: Continuity) -> TurnContinuations {
+            match continuity {
+                Continuity::Terminal => TurnContinuations {
+                    count: 0,
+                    scan: TurnScan::Continue,
+                },
+                Continuity::Piped => TurnContinuations {
+                    count: 1,
+                    scan: TurnScan::Continue,
+                },
+                Continuity::Continuing => TurnContinuations {
+                    count: 1,
+                    scan: TurnScan::Paused,
+                },
+            }
+        }
+
         match &self.staged {
-            ActorAnswerKind::Deferred => Continuity::Terminal,
-            ActorAnswerKind::Single(staged) => staged.continuity(),
-            ActorAnswerKind::Independent(staged) => staged.continuity(),
+            ActorAnswerKind::Deferred => TurnContinuations {
+                count: 0,
+                scan: TurnScan::Continue,
+            },
+            ActorAnswerKind::Single(staged) => continuity_scan(staged.continuity()),
+            ActorAnswerKind::Independent(staged) => continuity_scan(staged.continuity()),
             ActorAnswerKind::Batch(answers) => {
-                if answers
-                    .iter()
-                    .any(|answer| answer.continuity() == Continuity::Continuing)
-                {
-                    Continuity::Continuing
-                } else {
-                    Continuity::Terminal
+                let mut count = 0_usize;
+                for answer in answers {
+                    let sub = answer.scan_turn_continuations();
+                    count = count.saturating_add(sub.count);
+                    if sub.scan == TurnScan::Paused {
+                        return TurnContinuations {
+                            count,
+                            scan: TurnScan::Paused,
+                        };
+                    }
+                }
+                TurnContinuations {
+                    count,
+                    scan: TurnScan::Continue,
                 }
             }
         }
@@ -908,7 +815,7 @@ impl<Responder, Actor, Spaces, Parent, Bindings, Path, Services>
     for ApplicationCapabilities<Responder, Spaces, Parent, Bindings, Services>
 where
     Responder: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Responder::Event: InjectEvent<ActorContinuation<Actor>, Path> + Send,
+    Responder::Event: InjectEvent<ActorContinuation<Actor>, Path> + Send + 'static,
     Actor: 'static,
     Self: Send,
 {
@@ -931,9 +838,7 @@ where
             let Some(answer) = input.take() else {
                 return;
             };
-            if let Some(continuation) = answer.advance().await {
-                self.stage_continuation(Responder::Event::inject_at(continuation));
-            }
+            pipe::interpret_actor_answer(self, answer).await;
             *received = Some(ItemSettlement::Accepted(()));
         }
     }

@@ -1,14 +1,93 @@
 use core::convert::Infallible;
 use core::future::{Future, pending};
+use core::num::NonZeroUsize;
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinSet};
+
+use crate::local::mailbox::MailboxCapacity;
+use crate::observe::{self, Observation, Publisher};
+
+/// Why an `Answer::pipe` or `ActorAnswer::pipe` request was refused
+/// synchronously without starting its future.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PipeRefusal {
+    /// The actor already has `limit` piped futures in flight or awaiting
+    /// completion delivery.
+    #[error("actor already has {limit} piped futures in flight")]
+    LimitReached {
+        /// Configured per-call in-flight ceiling passed to `Answer::pipe`.
+        limit: NonZeroUsize,
+    },
+    /// The actor's activation task table reached its configured mailbox
+    /// capacity across all active capabilities.
+    #[error("actor activation task table reached mailbox capacity {capacity}")]
+    ActorTasksFull {
+        /// Configured mailbox capacity of the owning actor.
+        capacity: usize,
+    },
+}
+
+struct PipedTasks {
+    in_flight: usize,
+    retire: Option<Publisher<()>>,
+    retired: Observation<()>,
+}
+
+impl PipedTasks {
+    fn new() -> Self {
+        let (retire, retired) = observe::pair();
+        Self {
+            in_flight: 0,
+            retire: Some(retire),
+            retired,
+        }
+    }
+
+    fn signal_retirement(&mut self) {
+        if let Some(retire) = self.retire.take() {
+            retire.complete(());
+        }
+    }
+}
+
+impl Drop for PipedTasks {
+    fn drop(&mut self) {
+        self.signal_retirement();
+    }
+}
 
 impl<E> ActivationTasks<E> {
     pub(crate) fn new() -> Self {
         Self {
             tasks: JoinSet::new(),
             unsettled: Vec::new(),
+            pipes: None,
         }
+    }
+
+    pub(crate) fn signal_retirement(&mut self) {
+        if let Some(pipes) = self.pipes.as_mut() {
+            pipes.signal_retirement();
+        }
+    }
+
+    pub(crate) fn check_pipe_capacity(
+        &mut self,
+        limit: NonZeroUsize,
+        mailbox_capacity: MailboxCapacity,
+    ) -> Result<Observation<()>, PipeRefusal> {
+        let in_flight = self.pipes.as_ref().map_or(0, |pipes| pipes.in_flight);
+        if in_flight >= limit.get() {
+            return Err(PipeRefusal::LimitReached { limit });
+        }
+        let capacity = mailbox_capacity.get();
+        if self.tasks.len() >= capacity {
+            return Err(PipeRefusal::ActorTasksFull { capacity });
+        }
+        let pipes = self
+            .pipes
+            .get_or_insert_with(|| Box::new(PipedTasks::new()));
+        Ok(pipes.retired.clone())
     }
 
     /// A future that ends once the actor offered the settlement of the
@@ -51,6 +130,22 @@ impl<E> ActivationTasks<E> {
             .spawn(async move { TaskCompletion::Control(task.await) });
     }
 
+    pub(crate) fn spawn_piped(&mut self, task: impl Future<Output = Result<(), E>> + Send + 'static)
+    where
+        E: Send + 'static,
+    {
+        let pipes = self
+            .pipes
+            .get_or_insert_with(|| Box::new(PipedTasks::new()));
+        pipes.in_flight += 1;
+        self.tasks.spawn(async move {
+            match task.await {
+                Ok(()) => TaskCompletion::Settled,
+                Err(event) => TaskCompletion::Piped(event),
+            }
+        });
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.tasks.len()
     }
@@ -67,6 +162,16 @@ impl<E> ActivationTasks<E> {
             match self.tasks.join_next().await {
                 Some(Ok(TaskCompletion::Settled)) => {}
                 Some(Ok(TaskCompletion::Control(event))) => return Ok(event),
+                Some(Ok(TaskCompletion::Piped(event))) => {
+                    if let Some(pipes) = self.pipes.as_mut() {
+                        debug_assert!(
+                            pipes.in_flight > 0,
+                            "piped task completed with zero in-flight count"
+                        );
+                        pipes.in_flight = pipes.in_flight.saturating_sub(1);
+                    }
+                    return Ok(event);
+                }
                 Some(Err(failure)) => return Err(failure),
                 None => pending().await,
             }
@@ -83,11 +188,14 @@ impl<E> ActivationTasks<E> {
     ) where
         E: 'static,
     {
+        self.signal_retirement();
         self.release_settled();
         while let Some(completed) = self.tasks.join_next().await {
             match completed {
                 Ok(TaskCompletion::Settled) => {}
-                Ok(TaskCompletion::Control(event)) => control.push(event),
+                Ok(TaskCompletion::Control(event) | TaskCompletion::Piped(event)) => {
+                    control.push(event);
+                }
                 Err(failure) => failures.push(failure),
             }
         }
@@ -108,6 +216,7 @@ impl<E> ActivationTasks<E> {
 enum TaskCompletion<Event> {
     Settled,
     Control(Event),
+    Piped(Event),
 }
 
 /// Actor-owned startup and external work with exact control-event custody.
@@ -115,6 +224,7 @@ pub(crate) struct ActivationTasks<E> {
     tasks: JoinSet<TaskCompletion<E>>,
     /// Held for each task that waits for its interpretation's settlement.
     unsettled: Vec<oneshot::Sender<Infallible>>,
+    pipes: Option<Box<PipedTasks>>,
 }
 
 /// Affine fact that the actor's task owner requested forced retirement.

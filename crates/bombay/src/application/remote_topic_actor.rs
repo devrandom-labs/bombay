@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 use core::mem;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use behavior::{
@@ -171,12 +171,15 @@ where
 /// restarts before the supervisor stops and
 /// [`RunningApp::stopped`](crate::RunningApp::stopped) wakes.
 ///
-/// A graceful shutdown lets the step in flight finish. An
-/// [unsupervised](Self::unsupervised) actor then runs the rest of that
-/// answer and stores its checkpoint before it stops. A supervised one is
-/// retired by its stopping supervisor: the steps after the one in flight are
-/// dropped unrun, so nothing is stored for that delivery and a replayable
-/// topic delivers it again after the next start.
+/// A graceful shutdown lets the pausing step in flight finish. An
+/// [unsupervised](Self::unsupervised) actor then runs the rest of a pausing
+/// answer and stores its checkpoint before it stops; non-blocking
+/// [`Answer::pipe`] futures still pending at retirement cancel cooperatively
+/// without storing that delivery's checkpoint so a replayable topic delivers
+/// it again after the next start. A supervised actor is retired by its
+/// stopping supervisor: steps after the one in flight are dropped unrun, so
+/// nothing is stored for that delivery and a replayable topic delivers it
+/// again after the next start.
 ///
 /// A subscription that the application's identity refuses fails
 /// [`App::start`](crate::App::start). One that ends later, or does not open
@@ -368,6 +371,12 @@ impl<Checkpoints> Checkpointing<Checkpoints> {
 type TopicPull<Payload, Id, Checkpoints> =
     <TopicPullSource<Payload, Id, Checkpoints> as StreamSource>::Item;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PullTurn {
+    None,
+    Resumed,
+}
+
 /// The method-actor behavior of a [`TopicActor`]: each call runs its
 /// method, and each pulled publication runs `on_message`.
 pub(crate) struct TopicMethodActor<
@@ -389,6 +398,9 @@ pub(crate) struct TopicMethodActor<
     opening: Option<Box<TopicPullSource<Payload, Id, Checkpoints>>>,
     checkpointing: Option<Checkpointing<Checkpoints>>,
     credit: Credit,
+    pull_turn: PullTurn,
+    pull_continuations: usize,
+    after_pull: VecDeque<ActorAnswer<Self>>,
 }
 
 impl<A, Payload, Id: MeshIdentity, OnMessage, Checkpoints: TopicCheckpointPort, OnNotice>
@@ -443,7 +455,14 @@ where
             EventLayer::Owned(StreamEvent::ReachedLiveTail { .. } | StreamEvent::Ended { .. }) => {
                 ActorAnswer::deferred()
             }
-            EventLayer::Inner(EventLayer::Owned(continuation)) => continuation.apply(self),
+            EventLayer::Inner(EventLayer::Owned(continuation)) => {
+                self.pull_turn = PullTurn::None;
+                let answer = continuation.apply(self);
+                match mem::replace(&mut self.pull_turn, PullTurn::None) {
+                    PullTurn::Resumed => self.advance_pull_stage(answer),
+                    PullTurn::None => answer,
+                }
+            }
             EventLayer::Inner(EventLayer::Inner(call)) => {
                 self.state.answer(call.message).within(Self::state)
             }
@@ -473,30 +492,76 @@ where
         &mut actor.state
     }
 
+    fn mark_pull_resumed(&mut self) {
+        debug_assert!(
+            self.pull_continuations > 0,
+            "topic pull continuation resumed with zero pending pull continuations"
+        );
+        self.pull_continuations = self.pull_continuations.saturating_sub(1);
+        self.pull_turn = PullTurn::Resumed;
+    }
+
+    fn advance_pull_stage(&mut self, mut answer: ActorAnswer<Self>) -> ActorAnswer<Self> {
+        loop {
+            let spawned = answer.spawned_continuations();
+            self.pull_continuations = self.pull_continuations.saturating_add(spawned);
+            if self.pull_continuations > 0 {
+                return answer;
+            }
+            let Some(next_stage) = self.after_pull.pop_front() else {
+                return answer;
+            };
+            answer = answer.and(next_stage);
+        }
+    }
+
     fn pulled(&mut self, item: TopicPull<Payload, Id, Checkpoints>) -> ActorAnswer<Self> {
-        match item {
-            Ok(TopicRecv::Delivered(delivery)) => self.deliver(delivery).and(Self::next_pull()),
+        debug_assert_eq!(
+            self.pull_continuations, 0,
+            "topic actor received a new stream item before prior pull continuations settled"
+        );
+        debug_assert!(
+            self.after_pull.is_empty(),
+            "topic actor received a new stream item with unrun pull stages"
+        );
+        let answer = match item {
+            Ok(TopicRecv::Delivered(delivery)) => {
+                let commit = delivery
+                    .provenance()
+                    .advances_high_water()
+                    .then(|| self.commit_after(delivery.binding()))
+                    .flatten();
+                if let Some(commit) = commit {
+                    self.after_pull.push_back(commit);
+                }
+                self.after_pull.push_back(Self::next_pull());
+                self.deliver(delivery)
+            }
             Ok(TopicRecv::RejectedProvenance {
                 binding,
                 provenance,
-            }) => self
-                .notify(TopicNotice::RejectedProvenance {
+            }) => {
+                self.after_pull.push_back(Self::next_pull());
+                self.notify(TopicNotice::RejectedProvenance {
                     binding,
                     provenance,
                 })
-                .and(Self::next_pull()),
-            Ok(TopicRecv::CheckpointLoadFailed { publisher, error }) => self
-                .notify(TopicNotice::CheckpointLoadFailed { publisher, error })
-                .and(Self::next_pull()),
+            }
+            Ok(TopicRecv::CheckpointLoadFailed { publisher, error }) => {
+                self.after_pull.push_back(Self::next_pull());
+                self.notify(TopicNotice::CheckpointLoadFailed { publisher, error })
+            }
             Ok(TopicRecv::Ended(ended)) => self.notify(TopicNotice::Ended(ended)),
             Err(refused) => self.notify(TopicNotice::SubscribeFailed(Box::new(refused))),
-        }
+        };
+        self.advance_pull_stage(answer)
     }
 
     /// The last step of one pull's answer: only its fold asks for the next
     /// publication.
     fn next_pull() -> ActorAnswer<Self> {
         Answer::then(ready(()), |actor: &mut Self, ()| {
+            actor.mark_pull_resumed();
             actor.credit = Credit::Due;
         })
     }
@@ -504,23 +569,13 @@ where
     fn notify(&mut self, notice: TopicNotice<Checkpoints::Error>) -> ActorAnswer<Self> {
         self.on_notice
             .fold(&mut self.state, notice)
-            .within(Self::state)
+            .within_pull(Self::state, Self::mark_pull_resumed)
     }
 
     fn deliver(&mut self, delivery: TopicDelivery<Payload>) -> ActorAnswer<Self> {
-        let commit = delivery
-            .provenance()
-            .advances_high_water()
-            .then(|| self.commit_after(delivery.binding()))
-            .flatten();
-        let answer = self
-            .on_message
+        self.on_message
             .fold(&mut self.state, delivery)
-            .within(Self::state);
-        match commit {
-            Some(commit) => answer.and(commit),
-            None => answer,
-        }
+            .within_pull(Self::state, Self::mark_pull_resumed)
     }
 
     /// The step that stores `binding`'s checkpoint. Staged after the
@@ -547,10 +602,14 @@ where
                 let known = checkpointing.revisions.get(&publisher).copied();
                 Answer::then(
                     async move { commit_advance(&*store, known, advance).await },
-                    move |actor: &mut Self, commit| actor.committed(binding, commit),
+                    move |actor: &mut Self, commit| {
+                        actor.mark_pull_resumed();
+                        actor.committed(binding, commit)
+                    },
                 )
             }
             Err(SequenceExhausted) => Answer::then(ready(()), move |actor: &mut Self, ()| {
+                actor.mark_pull_resumed();
                 actor.notify(TopicNotice::CheckpointCommitFailed {
                     binding,
                     error: TopicCheckpointCommitError::SequenceExhausted,
@@ -657,6 +716,9 @@ where
             ))),
             checkpointing,
             credit: Credit::Spent,
+            pull_turn: PullTurn::None,
+            pull_continuations: 0,
+            after_pull: VecDeque::new(),
         })
     }
 }
