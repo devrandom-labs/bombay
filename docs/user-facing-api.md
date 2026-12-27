@@ -1200,10 +1200,13 @@ app.shutdown().await?;
 - `projection_with` and `projection_built` build the hosting from earlier
   registrations, as `actor_with` and `actor_built` do for actors.
 - `max_state_bytes(limit)` bounds the serialized byte size of the checkpointed
-  in-memory state; exceeding `limit` stops only the projection with
-  `ProjectionStatus::Failed` without tripping `StoreFaultEscalation::FailClosedShutdown`.
-  For unbounded secondary indexes that must live on disk in `O(1)` RAM, use
-  `App::table_projection` or `App::projection_sink`.
+  in-memory state. During startup hydration or catch-up (including when an
+  existing stored checkpoint exceeds a newly tightened `limit`), exceeding
+  `limit` fails `App::start` (`StartupError::Projection`); once live, exceeding
+  `limit` stops only the projection with `ProjectionStatus::Failed` without
+  tripping `StoreFaultEscalation::FailClosedShutdown`. For unbounded secondary
+  indexes that must live on disk in `O(1)` RAM, use `App::table_projection` or
+  `App::projection_sink`.
 - A projector or codec error stops only the projection. It publishes
   `ProjectionStatus::Failed`, keeps its last good state, and
   `ProjectionRef::failure` returns the cause. A store error also makes shutdown
@@ -1409,8 +1412,9 @@ app.shutdown().await?;
   entries and TTL-indexed expirations in deterministic key / `(expires_at, key)`
   order.
 - `commit(batch)` evaluates all `TableBatchBuilder` preconditions
-  (`expect(key, ExpectedEntry::Absent | Revision(..) | Any)`) and mutations (`put`,
-  `delete`, `delete_range`) atomically in one transaction. Proven CAS or size rejections return
+  (`expect(key, ExpectedEntry::Absent | Revision(..) | Present)`, where `Present`
+  requires the row to exist at any revision) and mutations (`put`, `delete`,
+  `delete_range`) atomically in one transaction. Proven CAS or size rejections return
   `StateTableError::Rejected(TableRejection)` without tripping store-fault
   escalation; pre-admission shutdown returns `StateTableError::Stopped`; and an
   adapter storage fault during commit returns `StateTableError::Uncertain` and
@@ -1537,8 +1541,10 @@ app.shutdown().await?;
   schema twice fails startup.
 - Under `ProjectionSchemaPolicy::RebuildOnMismatch`, `ProjectionTables` masks
   stale pre-rebuild rows until the first atomic table-clear + checkpoint commit
-  succeeds, and batches exceeding store mutation/condition limits halve
-  automatically.
+  succeeds.
+- Under any schema policy, multi-event batches that exceed the store's per-batch
+  condition or mutation limits halve automatically and retry; a single event
+  whose changeset alone exceeds those limits fails the projection.
 - `SinkRef::catch_up(timeout)` awaits the store's MVCC readable-head watermark
   (`AllWatermarkStore::await_readable_head`) and resolves once every event
   committed before `catch_up` was called has been durably projected, giving
@@ -1556,11 +1562,13 @@ async `ProjectionSink` while tracking durable checkpoints and a 24-byte
 # mod projection_sink_example {
 # use bombay_durable_drivers::memory as mnesis_inmemory;
 use core::convert::Infallible;
+use std::collections::HashSet;
 
 use bombay::ports::identity::ProtocolName;
 use bombay::prelude::*;
-use mnesis::DomainEvent;
+use mnesis::{DomainEvent, Version};
 use mnesis_inmemory::InMemoryStore;
+use mnesis_store::StreamKey;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, DomainEvent)]
@@ -1569,7 +1577,7 @@ enum IndexedEvent {
 }
 
 struct SearchIndexSink {
-    indexed: SnapshotWriter<u64>,
+    indexed: SnapshotWriter<HashSet<(StreamKey, Version)>>,
 }
 
 impl ProjectionSink for SearchIndexSink {
@@ -1580,14 +1588,17 @@ impl ProjectionSink for SearchIndexSink {
         &'a self,
         batch: &'a [ProjectedEvent<Self::Event>],
     ) -> Result<(), Self::Error> {
-        let next = *self.indexed.load() + batch.len() as u64;
+        let mut next = (*self.indexed.load()).clone();
+        for item in batch {
+            next.insert((item.stream.clone(), item.version));
+        }
         self.indexed.publish(next);
         Ok(())
     }
 }
 
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let Snapshot { writer, reader } = Snapshot::new(0);
+let Snapshot { writer, reader } = Snapshot::new(HashSet::new());
 let name = ProtocolName::try_from(Box::<str>::from("search-sink")).expect("a valid name");
 let hosting = ProjectionSinkHosting::new(
     name,
@@ -1597,7 +1608,7 @@ let hosting = ProjectionSinkHosting::new(
 let app = App::new().store(InMemoryStore::new()).projection_sink(hosting).start().await?;
 let sink: SinkRef<SearchIndexSink> = app.projection_sink();
 assert_eq!(sink.status(), ProjectionStatus::Live);
-assert_eq!(*reader.load(), 0);
+assert!(reader.load().is_empty());
 app.shutdown().await?;
 # Ok(())
 # }
@@ -1614,9 +1625,11 @@ app.shutdown().await?;
   a crash between `apply_batch` and the checkpoint commit replays that batch on
   restart: `apply_batch` must deduplicate on `(event.stream, event.version)`.
 - `SinkRef<S>` exposes `progress()`, `status()`, `failure()` and
-  `catch_up(timeout)`, matching `app.table_projection::<P, _>()`. A sink error
-  or panic transitions only the sink to `ProjectionStatus::Failed` without
-  tripping `StoreFaultEscalation::FailClosedShutdown`.
+  `catch_up(timeout)`, matching `app.table_projection::<P, _>()`. During
+  startup catch-up, a sink error or panic fails `App::start`; once live, neither
+  trips `StoreFaultEscalation::FailClosedShutdown` (both transition the sink to
+  `ProjectionStatus::Failed`), while a panic makes shutdown unclean whereas a
+  returned `Err(Self::Error)` leaves shutdown clean.
 
 ## HTTP (`axum`)
 
@@ -2032,7 +2045,7 @@ Behavior authoring vocabulary (`Actions`,
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
 | Aggregates (`Entities<A>`, `EntityRef<A>`) | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs), [`tests/entities_backend_erasure.rs`](../crates/bombay/tests/entities_backend_erasure.rs) |
 | Projections, table projections, external sinks | [`durable/projection.rs`](../crates/bombay/src/durable/projection.rs), [`durable/table_projection.rs`](../crates/bombay/src/durable/table_projection.rs), [`durable/projection_sink.rs`](../crates/bombay/src/durable/projection_sink.rs), [`application/projection.rs`](../crates/bombay/src/application/projection.rs), [`application/table_projection.rs`](../crates/bombay/src/application/table_projection.rs), [`application/projection_sink.rs`](../crates/bombay/src/application/projection_sink.rs) | [`tests/app_projection.rs`](../crates/bombay/tests/app_projection.rs), [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
-| Sagas | [`durable/saga/`](../crates/bombay/src/durable/saga/mod.rs), [`application/saga.rs`](../crates/bombay/src/application/saga.rs) | [`tests/app_saga.rs`](../crates/bombay/tests/app_saga.rs), [`tests/app_saga_faults.rs`](../crates/bombay/tests/app_saga_faults.rs), [`tests/durable_triad_scale.rs`](../crates/bombay/tests/durable_triad_scale.rs) |
+| Sagas | [`durable/saga.rs`](../crates/bombay/src/durable/saga.rs), [`application/saga.rs`](../crates/bombay/src/application/saga.rs) | [`tests/app_saga.rs`](../crates/bombay/tests/app_saga.rs), [`tests/app_saga_faults.rs`](../crates/bombay/tests/app_saga_faults.rs), [`tests/durable_triad_scale.rs`](../crates/bombay/tests/durable_triad_scale.rs) |
 | Operational state tables (`StateTable<T>`) | [`durable/state_table.rs`](../crates/bombay/src/durable/state_table.rs), [`application/state_table.rs`](../crates/bombay/src/application/state_table.rs) | [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
 | HTTP | [`application/http.rs`](../crates/bombay/src/application/http.rs) | [axum](../examples/axum/src/main.rs) |
 | Remote | [`application/remote.rs`](../crates/bombay/src/application/remote.rs), [`remote/mesh.rs`](../crates/bombay/src/remote/mesh.rs), [`remote/forwarding.rs`](../crates/bombay/src/remote/forwarding.rs) | [remote-counter](../examples/remote-counter/src/main.rs), [`tests/remote_app.rs`](../crates/bombay/tests/remote_app.rs) |

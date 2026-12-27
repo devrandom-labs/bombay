@@ -212,8 +212,9 @@ Zenoh roles:
 
 `.expose()` and `app.remote` do not compile on an `App` without an identity.
 Every remote call ends in a value, a proof that the method did not run
-(`Protection`, `Refused`, or the host's authenticated `Denied`), or explicit
-`Uncertain`. Tests opt in to simulated proofs with `.test_identity(..)`.
+(`Protection`, `Refused`, `Overloaded`, or the host's authenticated `Denied`),
+or explicit `Uncertain`. Tests opt in to simulated proofs with
+`.test_identity(..)`.
 
 ### 4. Local single-node HTTP (`feature = "axum"`)
 
