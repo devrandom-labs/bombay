@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.27.0...bombay-rs-v0.27.1) - 2026-12-27
+
+### Added
+
+- feat!(durable,application): add StateTable, App::table_projection, App::projection_sink, and max_state_bytes ([#1068](https://github.com/devrandom-labs/bombay/pull/1068))
+- *(application,local)* add bounded non-blocking Answer::pipe and ActorAnswer::pipe ([#1067](https://github.com/devrandom-labs/bombay/pull/1067))
+- *(durable,application)* add App::saga process managers and DurableStoreBackend ([#1065](https://github.com/devrandom-labs/bombay/pull/1065))
+
 ## [0.27.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.26.0...bombay-rs-v0.27.0) - 2026-12-27
 
 ### Added
