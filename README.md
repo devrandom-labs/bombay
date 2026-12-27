@@ -6,11 +6,13 @@ runtime for Rust.**
 Bombay (crate `bombay-rs`, library `bombay`) runs actors whose every
 transition is a pure, synchronous value step from the
 [`bombay-behavior`](https://crates.io/crates/bombay-behavior) algebra
-(`State × Message → State × Actions`), executed on Tokio. One builder,
-`bombay::App`, registers plain Rust types as actors, hosts
-[`mnesis`](https://crates.io/crates/mnesis) aggregates as event-sourced
-entities, joins a mutual-TLS [Zenoh](https://zenoh.io) mesh addressed by
-cryptographic identity, and serves HTTP through `axum`.
+(`State × Message → State × Actions`). One builder, `bombay::App`, registers
+plain Rust types as actors and OTP supervision trees, hosts
+[`mnesis`](https://crates.io/crates/mnesis) event-sourced aggregates,
+projections, sagas and operational state tables, joins a mutual-TLS
+[Zenoh](https://zenoh.io) mesh addressed by cryptographic identity, and serves
+HTTP through `axum` — with zero direct `tokio` or database-driver boilerplate
+in application crates.
 
 ## Why Bombay exists
 
@@ -24,7 +26,7 @@ nodes, cloud clusters) and must still talk to each other quickly, with static
 types, and without trusting the network in between:
 
 - **Identity is cryptographic.** A node is addressed by its KERI
-  [autonomic identifier](https://trustoverip.github.io/tswg-keri-specification/)
+  [autonomic identifier](https://trustoverip.github.io/kswg-keri-specification/)
   (`NodeAid`), principals by `PrincipalAid`, and the identity provider
   (`MeshIdentity`, built on the `IdentityPort` contract) owns keys and proofs.
   A remote actor is addressed by its node's AID, not by host and port.
@@ -93,15 +95,22 @@ let app = App::new()
     .await?;
 ```
 
-`.workers(n)` builds on the `FifoPool` template and `.supervise()` on
-`FixedSupervisor` with a `StableProxy`, so the same `ActorRef` reaches each
-replacement. Every template of
+`.workers(n)` builds on the `FifoPool` template, `.supervise()` on
+`FixedSupervisor` with a `StableProxy` (so the same `ActorRef` reaches each
+replacement), and `App::supervisor(SupervisorGroup::rest_for_one()..)` groups
+heterogeneous actors under one correlated OTP restart policy while
+`app.inspect()` snapshots mailbox occupancy, restart counters and entity
+residency without locking or messaging any actor. Async work off-turn uses
+`Answer::then(future, on_ready)` for non-reentrant turn continuations (holding
+the mailbox until the future settles) or
+`Answer::pipe(limit, future, on_outcome)` for bounded, cooperatively cancelled
+non-blocking background continuations. Every template of
 [`bombay-behavior-actors`](https://crates.io/crates/bombay-behavior-actors)
 (`Machine`, `Stash`, `KeyedPool`, `DynamicSupervisor`, timers, workflows, ...)
 and any `#[bombay::actor]` with a raw `fn receive(&mut self, ..)` registers as
 `behavior.stop_on_shutdown()` or starts later with `app.launch(behavior)`.
 
-### 2. Event-sourced entities (`feature = "durable"`)
+### 2. Durable entities, projections, sagas and state tables (`feature = "durable"`)
 
 ```rust,ignore
 #[mnesis::aggregate(state = Balance, error = Infallible, id = String)]
@@ -113,18 +122,49 @@ impl Handle<Deposit> for Account {
     }
 }
 
-let app = App::new().store(store).actor(Account).start().await?;
-let decision = app.entity::<Account, _>("alice").handle(Deposit(5)).await?;
+struct Nonces;
+impl StateTableSchema for Nonces {
+    const NAME: &'static str = "nonces";
+}
+
+let app = App::new()
+    .store(store)
+    .actor(Account)
+    .state_table(StateTableHosting::<Nonces>::new())
+    .start()
+    .await?;
+let accounts: Entities<Account> = app.entities();
+let decision = accounts.get("alice").handle(Deposit(5)).await?;
+let nonces: StateTable<Nonces> = app.state_table();
 ```
 
 `.store(..)` takes any `mnesis-store` `PolicyInbox` backend, such as
-`mnesis_inmemory::InMemoryStore` or the embedded `mnesis_fjall::FjallStore`;
-database drivers stay outside `bombay-rs`. Each entity ID is one actor,
-activated on its first command and rehydrated from its events. Commands to one
-ID run in arrival order through an epoch-fenced guarded commit. A write whose
-outcome is unknown returns `EntityError::Uncertain { command, cause }`, and
-`recover(command, &[])` reads back what was recorded. `Account.family(name)`
-(from `Hosted`) isolates one aggregate's streams on a shared store.
+`mnesis_inmemory::InMemoryStore`, `mnesis_fjall::FjallStore` or
+`mnesis_postgres::PostgresStore`; physical database drivers stay outside
+`bombay-rs`, and `Entities<A>`, `EntityRef<A>` and `StateTable<T>` erase the
+store backend so domain crates stay completely driver-free:
+
+- **Aggregates (`App::actor(Aggregate)`):** Each entity ID is one actor,
+  activated on its first command and rehydrated from its events (with optional
+  `.snapshot_every(..)` and `.idle_passivate_after(..)`). Commands to one ID
+  run in arrival order through an epoch-fenced guarded commit. A write whose
+  outcome is unknown returns `EntityError::Uncertain { command, cause }`, and
+  `recover(command, &[])` reads back what was recorded. `Account.family(name)`
+  (from `Hosted`) isolates one aggregate's streams on a shared store.
+- **Read models (`App::projection`, `App::table_projection`, `App::projection_sink`):**
+  `App::projection` folds `$all` into a checkpointed in-memory `ProjectionRef<P>`
+  snapshot (bounded by optional `.max_state_bytes(..)`); `App::table_projection`
+  commits `$all` checkpoints and multi-table `StateTable` mutations atomically in
+  one ACID transaction with `O(1)` RAM footprint; and `App::projection_sink`
+  drives idempotent external indexes with `SinkRef<S>::catch_up(timeout)`
+  read-your-own-writes barriers.
+- **Sagas (`App::saga`):** Event-sourced process managers react at most once per
+  upstream event through `0x05`-tagged receipts, stage external commands
+  atomically in `MnesisOutbox`, and fence cursor ownership across takeovers.
+- **Operational state tables (`App::state_table`):** Mutable, ephemeral,
+  range-indexed or TTL-expiring records (`StateTable<T>` / `ReadOnlyStateTable<T>`)
+  share the same store through optimistic compare-and-set (`TableBatchBuilder`)
+  and `scan_expired` without append-only stream growth.
 
 ### 3. Cryptographic mesh (`feature = "remote"`)
 
@@ -172,8 +212,9 @@ Zenoh roles:
 
 `.expose()` and `app.remote` do not compile on an `App` without an identity.
 Every remote call ends in a value, a proof that the method did not run
-(`Protection`, `Refused`, or the host's authenticated `Denied`), or explicit
-`Uncertain`. Tests opt in to simulated proofs with `.test_identity(..)`.
+(`Protection`, `Refused`, `Overloaded`, or the host's authenticated `Denied`),
+or explicit `Uncertain`. Tests opt in to simulated proofs with
+`.test_identity(..)`.
 
 ### 4. Local single-node HTTP (`feature = "axum"`)
 
@@ -198,7 +239,8 @@ down and reports both results.
 | --- | --- | --- |
 | Local call | `Allocation`, `Closed`, `Refused`, `Returned`, `KeyedRefused`, `KeyedReturned`, `Unread` | `LocalCallError::Unanswered` |
 | Entity command | Pre-commit `EntityError` variants (`Allocation`, `Refused`, `Declined`, `Busy`, `Interrupted`, ...) and domain `Decision::Rejected` (commits nothing) | `EntityError::Uncertain { command, cause }` |
-| Remote call | `Protection`, `Refused`, `Denied` | `RemoteCallError::Uncertain` |
+| State table batch | `StateTableError::Rejected(TableRejection)` (`Conflict`, `EntryTooLarge`, ...) and `StateTableError::Stopped` | `StateTableError::Uncertain` |
+| Remote call | `Protection`, `Refused`, `Denied`, `Overloaded` | `RemoteCallError::Uncertain` |
 
 A call has no deadline of its own; an expired `bombay::time::timeout` around
 it proves nothing about execution. `RunningApp::shutdown` returns `Ok(())`
@@ -270,7 +312,7 @@ describes them and how to run them.
 
 | Feature | Adds |
 | --- | --- |
-| `durable` | `bombay::durable`: `App::store`, `mnesis` aggregate hosting, `EntityRef` |
+| `durable` | `bombay::durable`: `App::store`, backend-erased `Entities<A>` / `EntityRef<A>`, `App::projection`, `App::table_projection`, `App::projection_sink`, `App::saga`, and `App::state_table` (`StateTable<T>`) |
 | `remote` | `bombay::remote`: `App::identity`, `#[bombay::actor(remote)]`, `.expose()`, `app.remote` |
 | `axum` | `bombay::http` and `App::serve` |
 | `conformance` | Portable conformance suites for identity-port implementations |
