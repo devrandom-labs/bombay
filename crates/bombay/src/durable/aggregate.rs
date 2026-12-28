@@ -7,14 +7,13 @@ use mnesis::Version;
 use mnesis_store::StreamKey;
 
 use crate::entity::EntityId;
-use crate::ports::outbox::OwnedDeliveryToken;
-use crate::ports::reminder::OwnedReminderToken;
 
 use super::family_port::FamilyHandle;
+use super::job::receipt::JobReceiptKey;
 use super::mnesis_port::IdOf;
 use super::{DurableRequest, Hosted, HostingEpoch, OrdinaryCommandId, Resolution, VersionedState};
 
-pub use commands::{Handled, OutboxDelivery, Recorded};
+pub use commands::{Handled, Recorded};
 pub use error::{EntityError, Uncertainty};
 
 mod commands;
@@ -53,8 +52,7 @@ pub type ReadOnlyEntityRef<A> = EntityRef<A, ReadOnly>;
 /// The identity under which a call submits its write.
 pub(crate) enum SubmittedIdentity {
     Ordinary(OrdinaryCommandId),
-    OutboxDelivery(Box<OwnedDeliveryToken>),
-    ReminderDelivery(Box<OwnedReminderToken>),
+    JobDelivery(JobReceiptKey),
     SagaReaction {
         origin_stream: StreamKey,
         origin_version: Version,

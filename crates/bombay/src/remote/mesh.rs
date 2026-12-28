@@ -46,14 +46,14 @@ use super::envelope::{self, DecodedRequest, EnvelopeError, ForwardedProofs};
 pub(crate) use super::exposure::Exposure;
 use super::exposure::{Route, serve};
 use super::ingress::{Charged, try_retain_charged};
+use super::job::JobExposures;
 use super::key::{self, QueryKey};
-use super::outbox::OutboxExposures;
 use super::peer_discovery::{DiscoveryPublication, PeerSubscriptions};
 use super::placement::{DeclaredDiscovery, PlacedSessionEnd};
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::query_execution::RemoteCaller;
 use super::query_execution::WrongHostRechecks;
-use super::topic::{TopicLifecycleRegistry, TopicSequenceKey};
+use super::topic::{TopicLifecycleRegistry, TopicSequence, TopicSequenceKey};
 use super::{TransportSession, TransportStartupError, json};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
 use crate::domain::wire::query::{
@@ -147,15 +147,15 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     wrong_host_rechecks: Mutex<WrongHostRechecks>,
     peer_subscriptions: Mutex<PeerSubscriptions>,
     // Strictly monotonic publication sequences per `(topic, actor)` across handle close+reopen.
-    topic_sequences: Mutex<BTreeMap<TopicSequenceKey, RequestSequence>>,
+    topic_sequences: Mutex<BTreeMap<TopicSequenceKey, TopicSequence>>,
     // Active and retiring topic publisher/subscriber monitor/watchdog tasks.
     topics: Mutex<TopicLifecycleRegistry>,
     // Answers peers that pull this node's signed advertisement; published post-activation and withdrawn at close.
     pub(crate) discovery: Mutex<DiscoveryPublication>,
-    // Serializes discovery publication, dynamic outbox exposure/withdrawal, and shutdown withdrawal.
+    // Serializes discovery publication, dynamic job exposure/withdrawal, and shutdown withdrawal.
     discovery_update: AsyncMutex<()>,
-    // Active and retiring dynamic inbound outbox exposures owned by this live mesh.
-    outbox_exposures: Mutex<OutboxExposures>,
+    // Active and retiring dynamic inbound job exposures owned by this live mesh.
+    job_exposures: Mutex<JobExposures>,
     // Unfiltered exposed protocols and forwarding declared once at startup, re-filtered on republish.
     declared_discovery: OnceLock<DeclaredDiscovery>,
     // True while `PreparedApp` is running before `expose_mesh()`, preventing dynamic
@@ -366,7 +366,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             topics: Mutex::new(TopicLifecycleRegistry::open()),
             discovery: Mutex::new(DiscoveryPublication::Unpublished),
             discovery_update: AsyncMutex::new(()),
-            outbox_exposures: Mutex::new(OutboxExposures::open()),
+            job_exposures: Mutex::new(JobExposures::open()),
             declared_discovery: OnceLock::new(),
             exposure_deferred: AtomicBool::new(false),
             identity,
@@ -449,7 +449,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
     pub(super) const fn topic_sequences_ref(
         &self,
-    ) -> &Mutex<BTreeMap<TopicSequenceKey, RequestSequence>> {
+    ) -> &Mutex<BTreeMap<TopicSequenceKey, TopicSequence>> {
         &self.topic_sequences
     }
 
@@ -469,8 +469,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.discovery_update
     }
 
-    pub(super) const fn outbox_exposures_ref(&self) -> &Mutex<OutboxExposures> {
-        &self.outbox_exposures
+    pub(super) const fn job_exposures_ref(&self) -> &Mutex<JobExposures> {
+        &self.job_exposures
     }
 
     pub(super) const fn replay_ref(&self) -> &Mutex<ReplayWindow> {
@@ -485,7 +485,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         self.identity.assurance() == self.assurance
     }
 
-    /// Withdraw discovery (idempotently), drain all exposed outbox routes, close all peer
+    /// Withdraw discovery (idempotently), drain all exposed job routes, close all peer
     /// subscriptions and topic handles, and close the session.
     pub(crate) async fn close(&self) -> Result<(), MeshCloseError> {
         self.end_placed_session(PlacedSessionEnd::Closed);
@@ -495,7 +495,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             if let Err(error) = self.withdraw_discovery_locked(&guard).await {
                 MeshCloseError::combine(&mut failure, error);
             }
-            if let Err(error) = self.close_outbox_exposures_locked(&guard).await {
+            if let Err(error) = self.close_job_exposures_locked(&guard).await {
                 MeshCloseError::combine(&mut failure, error);
             }
         }

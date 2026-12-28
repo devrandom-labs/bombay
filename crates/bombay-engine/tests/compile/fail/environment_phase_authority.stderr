@@ -1,10 +1,10 @@
 error[E0599]: no method named `next` found for struct `Prepared` in the current scope
-   --> tests/compile/fail/environment_phase_authority.rs:150:22
+   --> tests/compile/fail/environment_phase_authority.rs:152:22
     |
- 30 | struct Prepared;
+ 32 | struct Prepared;
     | --------------- method `next` not found for this struct
 ...
-150 |     let _ = prepared.next();
+152 |     let _ = prepared.next();
     |                      ^^^^ method not found in `Prepared`
     |
     = help: items from traits can only be used if the trait is implemented and in scope
@@ -13,37 +13,62 @@ error[E0599]: no method named `next` found for struct `Prepared` in the current 
             candidate #2: `Iterator`
 
 error[E0277]: the trait bound `Active: Environment<Definition>` is not satisfied
-   --> tests/compile/fail/environment_phase_authority.rs:157:49
+   --> tests/compile/fail/environment_phase_authority.rs:159:76
     |
-157 |     let _ = Environment::<Definition>::activate(&mut active, &mut actions, &mut received);
-    |             ----------------------------------- ^^^^^^^^^^^ unsatisfied trait bound
+159 |     let _ = Environment::<Definition>::activate(&mut active, &mut actions, &mut received);
+    |             -----------------------------------                            ^^^^^^^^^^^^^ unsatisfied trait bound
     |             |
     |             required by a bound introduced by this call
     |
 help: the trait `Environment<Definition>` is not implemented for `Active`
-   --> tests/compile/fail/environment_phase_authority.rs:29:1
+   --> tests/compile/fail/environment_phase_authority.rs:31:1
     |
- 29 | struct Active;
+ 31 | struct Active;
     | ^^^^^^^^^^^^^
 help: the trait `Environment<Definition>` is implemented for `Prepared`
-   --> tests/compile/fail/environment_phase_authority.rs:39:1
+   --> tests/compile/fail/environment_phase_authority.rs:41:1
     |
- 39 | impl Environment<Definition> for Prepared {
+ 41 | impl Environment<Definition> for Prepared {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error[E0277]: the trait bound `Active: Environment<Definition>` is not satisfied
-   --> tests/compile/fail/environment_phase_authority.rs:157:76
+   --> tests/compile/fail/environment_phase_authority.rs:158:24
     |
-157 |     let _ = Environment::<Definition>::activate(&mut active, &mut actions, &mut received);
-    |                                                                            ^^^^^^^^^^^^^ unsatisfied trait bound
+158 |     let mut received = None;
+    |                        ^^^^ unsatisfied trait bound
     |
 help: the trait `Environment<Definition>` is not implemented for `Active`
-   --> tests/compile/fail/environment_phase_authority.rs:29:1
+   --> tests/compile/fail/environment_phase_authority.rs:31:1
     |
- 29 | struct Active;
+ 31 | struct Active;
     | ^^^^^^^^^^^^^
 help: the trait `Environment<Definition>` is implemented for `Prepared`
-   --> tests/compile/fail/environment_phase_authority.rs:39:1
+   --> tests/compile/fail/environment_phase_authority.rs:41:1
     |
- 39 | impl Environment<Definition> for Prepared {
+ 41 | impl Environment<Definition> for Prepared {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Activated`
+   --> src/environment.rs
+    |
+    | pub struct Activated<Env, B>
+    |            --------- required by a bound in this struct
+...
+    |     Env: Environment<B>,
+    |          ^^^^^^^^^^^^^^ required by this bound in `Activated`
+
+error[E0277]: the trait bound `Active: Environment<Definition>` is not satisfied
+   --> tests/compile/fail/environment_phase_authority.rs:159:13
+    |
+159 |     let _ = Environment::<Definition>::activate(&mut active, &mut actions, &mut received);
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+    |
+help: the trait `Environment<Definition>` is not implemented for `Active`
+   --> tests/compile/fail/environment_phase_authority.rs:31:1
+    |
+ 31 | struct Active;
+    | ^^^^^^^^^^^^^
+help: the trait `Environment<Definition>` is implemented for `Prepared`
+   --> tests/compile/fail/environment_phase_authority.rs:41:1
+    |
+ 41 | impl Environment<Definition> for Prepared {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -10,12 +10,13 @@ use std::sync::Arc;
 use mnesis::{Aggregate, Saga};
 
 use crate::entity::{DirectoryConfig, EntityCapacity};
-use crate::local::outbox_relay::OutboxRelayConfig;
 use crate::ports::identity::ProtocolName;
-use crate::ports::outbox::SystemOutboxClock;
+use crate::ports::job::JobQueueSchema;
 
+use super::super::Hosted;
+use super::super::job::{FedBy, JobQueueHosting};
 use super::super::replay::{BackendSnapshots, CustomSnapshots, NoSnapshots};
-use super::{FamilySagaRouter, IdentityCorrelator};
+use super::{IdentityCorrelator, PayloadRouter, SagaJobs, SagaRouter};
 
 const DEFAULT_CHECKPOINT_CADENCE: NonZeroU64 =
     NonZeroU64::new(64).expect("the default cadence is nonzero");
@@ -99,12 +100,15 @@ impl<E, const EXTRA: usize> fmt::Debug for SagaReactionArm<E, EXTRA> {
 #[derive(Clone, Debug)]
 pub(crate) struct SagaSettings {
     pub(crate) family: ProtocolName,
-    pub(crate) relay: OutboxRelayConfig,
     pub(crate) checkpoint_every: NonZeroU64,
     pub(crate) capacity: Option<EntityCapacity>,
     pub(crate) directory: Option<DirectoryConfig>,
     pub(crate) idle_passivate_after: Option<Duration>,
 }
+
+/// A saga whose commands have no queue yet: name one with [`SagaHosting::on_queue`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NoQueue;
 
 /// Configuration of one saga for [`App::saga`](crate::App::saga).
 ///
@@ -112,73 +116,63 @@ pub(crate) struct SagaSettings {
 /// advances by reacting to the events of other families. Every reaction is committed
 /// with a receipt keyed by the upstream event, so an event is reacted to exactly once
 /// across crashes and restarts. The commands a reaction's events ask for
-/// (`Saga::intent_for`) are committed in the same write as outbox intents and published
-/// through `Transport`.
+/// (`Saga::intent_for`) become jobs of the queue given to [`Self::on_queue`], derived from
+/// the committed events themselves.
 ///
 /// One process at a time drives the saga's cursor over a store: a later process hosting
 /// the same `family` takes the cursor over and the earlier one stops as
-/// [`SagaCursorStatus::Superseded`](super::SagaCursorStatus::Superseded).
+/// [`SagaCursorStatus::Superseded`](super::SagaCursorStatus::Superseded). Every process
+/// runs jobs of the saga's queue.
 pub struct SagaHosting<
     S,
-    Transport,
+    Queue = NoQueue,
     Reactions = (),
     Correlator = IdentityCorrelator,
-    Router = FamilySagaRouter,
     Snap = NoSnapshots,
-    Clock = SystemOutboxClock,
 > {
     pub(crate) settings: SagaSettings,
-    pub(crate) transport: Transport,
-    pub(crate) clock: Clock,
+    pub(crate) queue: Queue,
     pub(crate) reactions: Reactions,
     pub(crate) correlator: Correlator,
-    pub(crate) router: Router,
     pub(crate) snapshots: Snap,
     pub(crate) saga: S,
 }
 
-impl<S, Transport> SagaHosting<S, Transport>
+impl<S> SagaHosting<S>
 where
     S: Saga<CorrelationKey = <S as Aggregate>::Id>,
 {
-    /// Host `saga` as Entity family `family`, publishing its intents through `transport`.
+    /// Host `saga` as Entity family `family`.
     ///
     /// Each upstream event's correlation key is the ID of the saga instance that reacts
-    /// to it. Add at least one reaction with [`Self::react_from_family`].
+    /// to it. Add at least one reaction with [`Self::react_from_family`], and the queue
+    /// that runs the saga's commands with [`Self::on_queue`].
     #[must_use]
-    pub fn new(saga: S, family: ProtocolName, transport: Transport) -> Self {
-        Self::correlated(saga, family, transport, IdentityCorrelator)
+    pub const fn new(saga: S, family: ProtocolName) -> Self {
+        Self::correlated(saga, family, IdentityCorrelator)
     }
 }
 
-impl<S, Transport> SagaHosting<S, Transport> {
+impl<S> SagaHosting<S> {
     /// How many observed events the cursor lets pass between two checkpoints unless
     /// [`Self::checkpoint_every`] says otherwise.
     pub const DEFAULT_CHECKPOINT_CADENCE: NonZeroU64 = DEFAULT_CHECKPOINT_CADENCE;
 }
 
-impl<S, Transport, Correlator> SagaHosting<S, Transport, (), Correlator> {
+impl<S, Correlator> SagaHosting<S, NoQueue, (), Correlator> {
     /// [`Self::new`] for a saga whose correlation key is not its instance ID:
     /// `correlator` maps each key to the instance that reacts.
     #[must_use]
-    pub fn correlated(
-        saga: S,
-        family: ProtocolName,
-        transport: Transport,
-        correlator: Correlator,
-    ) -> Self {
+    pub const fn correlated(saga: S, family: ProtocolName, correlator: Correlator) -> Self {
         Self {
-            router: FamilySagaRouter::new(&family),
             settings: SagaSettings {
                 family,
-                relay: OutboxRelayConfig::standard(),
                 checkpoint_every: DEFAULT_CHECKPOINT_CADENCE,
                 capacity: None,
                 directory: None,
                 idle_passivate_after: None,
             },
-            transport,
-            clock: SystemOutboxClock,
+            queue: NoQueue,
             reactions: (),
             correlator,
             snapshots: NoSnapshots,
@@ -187,9 +181,60 @@ impl<S, Transport, Correlator> SagaHosting<S, Transport, (), Correlator> {
     }
 }
 
-impl<S, Transport, Reactions, Correlator, Router, Snap, Clock>
-    SagaHosting<S, Transport, Reactions, Correlator, Router, Snap, Clock>
+/// A saga whose commands feed `Q`'s hosting as `Router` turns them into jobs.
+type QueuedSaga<S, Q, Worker, Router, Sources, Reactions, Correlator, Snap> = SagaHosting<
+    S,
+    JobQueueHosting<Q, Worker, (FedBy<S, SagaJobs<S, Router>>, Sources)>,
+    Reactions,
+    Correlator,
+    Snap,
+>;
+
+impl<S: Saga + Hosted, Reactions, Correlator, Snap>
+    SagaHosting<S, NoQueue, Reactions, Correlator, Snap>
 {
+    /// Run each command of the saga as one job of `queue`, whose payload is built from the
+    /// command by its `From` implementation.
+    ///
+    /// The application hosts `queue` with the saga, so it is not registered again. Give it
+    /// an [`intake_start`](JobQueueHosting::intake_start) when the store may already hold
+    /// events the first time it starts.
+    #[must_use]
+    pub fn on_queue<Q, Worker, Sources>(
+        self,
+        queue: JobQueueHosting<Q, Worker, Sources>,
+    ) -> QueuedSaga<S, Q, Worker, PayloadRouter, Sources, Reactions, Correlator, Snap>
+    where
+        Q: JobQueueSchema<Payload: From<S::Command>>,
+    {
+        self.on_queue_with(queue, PayloadRouter)
+    }
+
+    /// [`Self::on_queue`] with `router` building the job of each command.
+    #[must_use]
+    pub fn on_queue_with<Q, Worker, Sources, Router>(
+        self,
+        queue: JobQueueHosting<Q, Worker, Sources>,
+        router: Router,
+    ) -> QueuedSaga<S, Q, Worker, Router, Sources, Reactions, Correlator, Snap>
+    where
+        Q: JobQueueSchema,
+        Router: SagaRouter<S, Q>,
+    {
+        let queue =
+            queue.fed_by_family::<S, _>(self.settings.family.clone(), SagaJobs::new(router));
+        SagaHosting {
+            settings: self.settings,
+            queue,
+            reactions: self.reactions,
+            correlator: self.correlator,
+            snapshots: self.snapshots,
+            saga: self.saga,
+        }
+    }
+}
+
+impl<S, Queue, Reactions, Correlator, Snap> SagaHosting<S, Queue, Reactions, Correlator, Snap> {
     /// The Entity family the saga's instances are hosted under.
     #[must_use]
     pub const fn family(&self) -> &ProtocolName {
@@ -231,53 +276,13 @@ impl<S, Transport, Reactions, Correlator, Router, Snap, Clock>
         self
     }
 
-    /// Route the saga's intents with `router` instead of to its own family name.
-    #[must_use]
-    pub fn with_router<NextRouter>(
-        self,
-        router: NextRouter,
-    ) -> SagaHosting<S, Transport, Reactions, Correlator, NextRouter, Snap, Clock> {
-        SagaHosting {
-            settings: self.settings,
-            transport: self.transport,
-            clock: self.clock,
-            reactions: self.reactions,
-            correlator: self.correlator,
-            router,
-            snapshots: self.snapshots,
-            saga: self.saga,
-        }
-    }
-
-    /// Publish the saga's intents under an explicit clock and relay configuration.
-    #[must_use]
-    pub fn with_outbox_driver<NextClock>(
-        self,
-        clock: NextClock,
-        config: OutboxRelayConfig,
-    ) -> SagaHosting<S, Transport, Reactions, Correlator, Router, Snap, NextClock> {
-        SagaHosting {
-            settings: SagaSettings {
-                relay: config,
-                ..self.settings
-            },
-            transport: self.transport,
-            clock,
-            reactions: self.reactions,
-            correlator: self.correlator,
-            router: self.router,
-            snapshots: self.snapshots,
-            saga: self.saga,
-        }
-    }
-
     /// Snapshot each saga instance's state in the application's store every `cadence`
     /// events.
     #[must_use]
     pub fn snapshot_every(
         self,
         cadence: NonZeroU64,
-    ) -> SagaHosting<S, Transport, Reactions, Correlator, Router, BackendSnapshots, Clock> {
+    ) -> SagaHosting<S, Queue, Reactions, Correlator, BackendSnapshots> {
         self.with_snapshots(BackendSnapshots { cadence })
     }
 
@@ -287,7 +292,7 @@ impl<S, Transport, Reactions, Correlator, Router, Snap, Clock>
         self,
         cadence: NonZeroU64,
         snapshot_store: SS,
-    ) -> SagaHosting<S, Transport, Reactions, Correlator, Router, CustomSnapshots<SS>, Clock> {
+    ) -> SagaHosting<S, Queue, Reactions, Correlator, CustomSnapshots<SS>> {
         self.with_snapshots(CustomSnapshots {
             cadence,
             store: Arc::new(snapshot_store),
@@ -297,14 +302,12 @@ impl<S, Transport, Reactions, Correlator, Router, Snap, Clock>
     fn with_snapshots<NextSnap>(
         self,
         snapshots: NextSnap,
-    ) -> SagaHosting<S, Transport, Reactions, Correlator, Router, NextSnap, Clock> {
+    ) -> SagaHosting<S, Queue, Reactions, Correlator, NextSnap> {
         SagaHosting {
             settings: self.settings,
-            transport: self.transport,
-            clock: self.clock,
+            queue: self.queue,
             reactions: self.reactions,
             correlator: self.correlator,
-            router: self.router,
             snapshots,
             saga: self.saga,
         }
@@ -317,15 +320,7 @@ impl<S, Transport, Reactions, Correlator, Router, Snap, Clock>
     pub fn react_from_family<E, const EXTRA: usize>(
         self,
         family: ProtocolName,
-    ) -> SagaHosting<
-        S,
-        Transport,
-        (SagaReactionArm<E, EXTRA>, Reactions),
-        Correlator,
-        Router,
-        Snap,
-        Clock,
-    > {
+    ) -> SagaHosting<S, Queue, (SagaReactionArm<E, EXTRA>, Reactions), Correlator, Snap> {
         self.with_arm(family, ReactionEvents::Every)
     }
 
@@ -339,15 +334,7 @@ impl<S, Transport, Reactions, Correlator, Router, Snap, Clock>
         self,
         family: ProtocolName,
         event_types: &'static [&'static str],
-    ) -> SagaHosting<
-        S,
-        Transport,
-        (SagaReactionArm<E, EXTRA>, Reactions),
-        Correlator,
-        Router,
-        Snap,
-        Clock,
-    > {
+    ) -> SagaHosting<S, Queue, (SagaReactionArm<E, EXTRA>, Reactions), Correlator, Snap> {
         self.with_arm(family, ReactionEvents::Named(event_types))
     }
 
@@ -355,15 +342,7 @@ impl<S, Transport, Reactions, Correlator, Router, Snap, Clock>
         self,
         source_family: ProtocolName,
         events: ReactionEvents,
-    ) -> SagaHosting<
-        S,
-        Transport,
-        (SagaReactionArm<E, EXTRA>, Reactions),
-        Correlator,
-        Router,
-        Snap,
-        Clock,
-    > {
+    ) -> SagaHosting<S, Queue, (SagaReactionArm<E, EXTRA>, Reactions), Correlator, Snap> {
         let arm = SagaReactionArm {
             source_family,
             events,
@@ -371,19 +350,17 @@ impl<S, Transport, Reactions, Correlator, Router, Snap, Clock>
         };
         SagaHosting {
             settings: self.settings,
-            transport: self.transport,
-            clock: self.clock,
+            queue: self.queue,
             reactions: (arm, self.reactions),
             correlator: self.correlator,
-            router: self.router,
             snapshots: self.snapshots,
             saga: self.saga,
         }
     }
 }
 
-impl<S, Transport, Reactions, Correlator, Router, Snap, Clock> fmt::Debug
-    for SagaHosting<S, Transport, Reactions, Correlator, Router, Snap, Clock>
+impl<S, Queue, Reactions, Correlator, Snap> fmt::Debug
+    for SagaHosting<S, Queue, Reactions, Correlator, Snap>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

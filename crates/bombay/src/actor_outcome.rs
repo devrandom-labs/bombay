@@ -5,6 +5,9 @@ use std::any::Any;
 
 use bombay_engine::{Completion, DriverError, DriverRetirement, SettlementFailure};
 
+/// The original payload of one caught panic.
+pub type PanicPayload = Box<dyn Any + Send>;
+
 /// Every factual way one incarnation can terminate.
 ///
 /// Behavior and environment failures retain their concrete owned payloads.
@@ -12,6 +15,8 @@ use bombay_engine::{Completion, DriverError, DriverRetirement, SettlementFailure
 /// native payloads and outside owners. Uncaught execution panic and cancellation
 /// remain guard classifications; they do not claim that cleanup joined.
 /// Caught initialization retains the original native payload through retirement.
+/// Panics raised while retiring never replace that primary classification: they
+/// are kept beside it, in order, in `retirement_panics`.
 #[allow(
     dead_code,
     reason = "the task owner destroys retained actor custody after assessing it; in-crate kernel tests inspect every field"
@@ -23,6 +28,7 @@ pub enum ActorExecutionOutcome<B, R, BehaviorError, ActivationError, Request = N
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
+        retirement_panics: Vec<PanicPayload>,
         completion: Completion<Request>,
     },
     /// Behavior initialization or one Behavior fold failed.
@@ -30,6 +36,7 @@ pub enum ActorExecutionOutcome<B, R, BehaviorError, ActivationError, Request = N
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
+        retirement_panics: Vec<PanicPayload>,
         error: BehaviorError,
     },
     /// The pure initialization fold panicked while the current behavior survived.
@@ -37,47 +44,46 @@ pub enum ActorExecutionOutcome<B, R, BehaviorError, ActivationError, Request = N
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
-        payload: Box<dyn Any + Send>,
+        retirement_panics: Vec<PanicPayload>,
+        payload: PanicPayload,
     },
     /// A pure event fold panicked while its partially mutated behavior survived.
     TransitionPanicked {
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
-        payload: Box<dyn Any + Send>,
+        retirement_panics: Vec<PanicPayload>,
+        payload: PanicPayload,
     },
     /// A borrowing host operation panicked while the active owners survived.
     HostExecutionPanicked {
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
-        payload: Box<dyn Any + Send>,
+        retirement_panics: Vec<PanicPayload>,
+        payload: PanicPayload,
     },
     /// Borrowing activation panicked while its exact prepared or partially initialized owner survived.
     ActivationPanicked {
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
-        payload: Box<dyn Any + Send>,
-    },
-    /// Retirement itself panicked; this variant does not imply an active incarnation.
-    RetirementPanicked {
-        behavior: B,
-        residual: R,
-        additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
-        payload: Box<dyn Any + Send>,
+        retirement_panics: Vec<PanicPayload>,
+        payload: PanicPayload,
     },
     /// A host returned incomplete original-input/reply custody.
     InterpreterContractFailed {
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
+        retirement_panics: Vec<PanicPayload>,
     },
     /// The prepared environment rejected activation.
     ActivationFailed {
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
+        retirement_panics: Vec<PanicPayload>,
         error: ActivationError,
     },
     /// Complete action-settlement custody could not lawfully continue.
@@ -85,6 +91,7 @@ pub enum ActorExecutionOutcome<B, R, BehaviorError, ActivationError, Request = N
         behavior: B,
         residual: R,
         additional_failures: Vec<DriverError<BehaviorError, ActivationError>>,
+        retirement_panics: Vec<PanicPayload>,
         error: SettlementFailure,
     },
     /// Driver execution unwound through a panic.
@@ -105,65 +112,69 @@ impl<B, R, BehaviorError, ActivationError, Request>
             residual,
             disposition,
             additional_failures,
+            retirement_panics,
         } = retirement;
         match disposition {
             Ok(completion) => Self::Completed {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 completion,
             },
             Err(DriverError::Behavior(error)) => Self::BehaviorFailed {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 error,
             },
             Err(DriverError::InitializationPanicked(payload)) => Self::InitializationPanicked {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 payload,
             },
             Err(DriverError::TransitionPanicked(payload)) => Self::TransitionPanicked {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 payload,
             },
             Err(DriverError::HostExecutionPanicked(payload)) => Self::HostExecutionPanicked {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 payload,
             },
             Err(DriverError::ActivationPanicked(payload)) => Self::ActivationPanicked {
                 behavior,
                 residual,
                 additional_failures,
-                payload,
-            },
-            Err(DriverError::RetirementPanicked(payload)) => Self::RetirementPanicked {
-                behavior,
-                residual,
-                additional_failures,
+                retirement_panics,
                 payload,
             },
             Err(DriverError::InterpreterContractFailed) => Self::InterpreterContractFailed {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
             },
             Err(DriverError::Activation(error)) => Self::ActivationFailed {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 error,
             },
             Err(DriverError::Settlement(error)) => Self::SettlementFailed {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 error,
             },
         }
@@ -187,6 +198,7 @@ mod tests {
                 behavior: 7_u8,
                 residual: String::from("retained settlement"),
                 additional_failures: vec![DriverError::Behavior("later behavior failure")],
+                retirement_panics: vec![Box::new("later retirement panic")],
                 disposition: Err::<_, DriverError<&'static str, &'static str>>(
                     DriverError::Settlement(failure),
                 ),
@@ -196,6 +208,7 @@ mod tests {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 error,
             } = outcome
             else {
@@ -208,6 +221,13 @@ mod tests {
                 panic!("the independent later failure must survive projection");
             };
             assert_eq!(*later, "later behavior failure");
+            let [panic] = retirement_panics.as_slice() else {
+                panic!("the one retirement panic must survive projection");
+            };
+            assert_eq!(
+                panic.downcast_ref::<&'static str>(),
+                Some(&"later retirement panic")
+            );
         }
     }
 }

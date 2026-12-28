@@ -3,34 +3,32 @@
 use core::any::type_name;
 use core::convert::Infallible;
 use core::fmt;
+use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
 use std::sync::Arc;
 
-use behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, Here,
-    InitializationTurn, Inside, InterpreterRequests, MessageProtocol, Never, NoBirths, User,
-};
-use behavior_actors::ShutdownRequested;
-use communication::ControlSender;
+use behavior::{Here, Inside};
 use mnesis::Saga;
 use mnesis_store::JsonCodec;
-use tokio::sync::watch;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use super::aggregate::{AggregateHosting, family_claim};
 use super::custody::StoreClaim;
-use super::durable_drivers::{ConfiguredOutboxDriver, RelayOwnership, wait_stopped};
+use super::follower::{FaultReporting, FollowerEnd, LogFollower, start_follower};
 use super::identity::{AppIdentity, ApplicationIdentity};
+use super::job_queue::{QueueOpening, ServesQueue, queue_claim, queue_keys, queue_policy};
 use super::registration::{
     RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
-use super::root::start_root;
-use super::startup_context::{DeferredEntryApp, StartupContext};
-use super::subsystem::StartupBuilder;
+use super::startup_context::{
+    DeferredEntryApp, DeferredRegistration, HostedOn, StartupContext, StoreHosting,
+};
+use super::subsystem::{BuiltBy, StartupBuilder};
 use super::{App, Custody, PreparedApp, RunningApp, StartupError};
-use crate::address::MailAddr;
-use crate::capabilities::interpreters::{CustodyRunnable, CustodyTask};
-use crate::durable::fault_escalation::StoreFaultMonitor;
+use crate::durable::fault_escalation::needs_fault_withdrawal;
+use crate::durable::job::{JobQueue, JobQueueHosting, JobSources};
 use crate::durable::migration::MigrationSupport;
 use crate::durable::mnesis_port::{IdOf, Streams};
 use crate::durable::placement::Assignments;
@@ -44,11 +42,10 @@ use crate::durable::saga::worker::{
 };
 use crate::durable::{
     ConfiguredStore, DurabilityMode, DurableStoreBackend, Entities, EventCodec, Hosted,
-    NoMigration, SagaHosting, SagaRef, SharedError, StoreFaultEscalation,
+    NoMigration, SagaHosting, SagaRef, SharedError,
 };
-use crate::launch::keep_unread;
 use crate::ports::identity::ProtocolName;
-use crate::ports::outbox::{OutboxClock, OutboxTransportPort};
+use crate::ports::job::{JobQueueSchema, JobWorker};
 use crate::terminal::ShutdownReport;
 
 /// The key a saga is looked up and deduplicated by: its saga type.
@@ -166,10 +163,16 @@ fn family_hosting<S>(saga: S, settings: &SagaSettings) -> AggregateHosting<S> {
     }
 }
 
-impl<S, Transport, Reactions, Correlator, Router, Snap, Clock, Backend, Codec, Authority, Mig>
+/// What a started saga keeps for lookups: its cursor and the queue of its commands.
+pub(crate) struct StartedSaga<S: Saga + Hosted, Q: JobQueueSchema> {
+    saga: SagaRef<S>,
+    queue: JobQueue<Q>,
+}
+
+impl<S, Q, Worker, Sources, Reactions, Correlator, Snap, Backend, Codec, Authority, Mig>
     RegistrationSlot
     for HostedSaga<
-        SagaHosting<S, Transport, Reactions, Correlator, Router, Snap, Clock>,
+        SagaHosting<S, JobQueueHosting<Q, Worker, Sources>, Reactions, Correlator, Snap>,
         Backend,
         Codec,
         Authority,
@@ -177,38 +180,26 @@ impl<S, Transport, Reactions, Correlator, Router, Snap, Clock, Backend, Codec, A
     >
 where
     S: Saga + Hosted,
-    Transport: OutboxTransportPort,
-    Reactions: ReactionList<S, Codec, Correlator, Router>,
+    Q: JobQueueSchema<Payload: Serialize + DeserializeOwned>,
+    Worker: JobWorker<Q>,
+    Sources: JobSources<Q, Codec>,
+    Reactions: ReactionList<S, Codec, Correlator>,
     Correlator: Send + Sync + 'static,
-    Router: Send + Sync + 'static,
     Snap: SnapshotPolicy<Backend, S, Codec>,
-    Clock: OutboxClock,
     Backend: DurableStoreBackend,
     Codec: EventCodec<S>,
     Authority: Assignments<IdOf<S>>,
     Mig: MigrationSupport<Authority>,
 {
     type Key = SagaSlotKey<S>;
-    type Started = SagaRef<S>;
+    type Started = StartedSaga<S, Q>;
     type Start = Standalone;
 }
 
-impl<
-    S,
-    Transport,
-    Reactions,
-    Correlator,
-    Router,
-    Snap,
-    Clock,
-    Backend,
-    Codec,
-    Authority,
-    Mig,
-    Identity,
-> StartEntry<Identity>
+impl<S, Q, Worker, Sources, Reactions, Correlator, Snap, Backend, Codec, Authority, Mig>
+    ServesQueue<Q>
     for HostedSaga<
-        SagaHosting<S, Transport, Reactions, Correlator, Router, Snap, Clock>,
+        SagaHosting<S, JobQueueHosting<Q, Worker, Sources>, Reactions, Correlator, Snap>,
         Backend,
         Codec,
         Authority,
@@ -216,12 +207,66 @@ impl<
     >
 where
     S: Saga + Hosted,
-    Transport: OutboxTransportPort,
-    Reactions: ReactionList<S, Codec, Correlator, Router>,
+    Q: JobQueueSchema<Payload: Serialize + DeserializeOwned>,
+    Worker: JobWorker<Q>,
+    Sources: JobSources<Q, Codec>,
+    Reactions: ReactionList<S, Codec, Correlator>,
     Correlator: Send + Sync + 'static,
-    Router: Send + Sync + 'static,
     Snap: SnapshotPolicy<Backend, S, Codec>,
-    Clock: OutboxClock,
+    Backend: DurableStoreBackend,
+    Codec: EventCodec<S>,
+    Authority: Assignments<IdOf<S>>,
+    Mig: MigrationSupport<Authority>,
+{
+    fn queue(started: &Self::Started) -> &JobQueue<Q> {
+        &started.queue
+    }
+}
+
+impl<S, Q, Worker, Sources, Reactions, Correlator, Snap, Backend, Codec, Authority, Mig>
+    ServesSaga<S>
+    for HostedSaga<
+        SagaHosting<S, JobQueueHosting<Q, Worker, Sources>, Reactions, Correlator, Snap>,
+        Backend,
+        Codec,
+        Authority,
+        Mig,
+    >
+where
+    S: Saga + Hosted,
+    Q: JobQueueSchema<Payload: Serialize + DeserializeOwned>,
+    Worker: JobWorker<Q>,
+    Sources: JobSources<Q, Codec>,
+    Reactions: ReactionList<S, Codec, Correlator>,
+    Correlator: Send + Sync + 'static,
+    Snap: SnapshotPolicy<Backend, S, Codec>,
+    Backend: DurableStoreBackend,
+    Codec: EventCodec<S>,
+    Authority: Assignments<IdOf<S>>,
+    Mig: MigrationSupport<Authority>,
+{
+    fn saga(started: &Self::Started) -> &SagaRef<S> {
+        &started.saga
+    }
+}
+
+impl<S, Q, Worker, Sources, Reactions, Correlator, Snap, Backend, Codec, Authority, Mig, Identity>
+    StartEntry<Identity>
+    for HostedSaga<
+        SagaHosting<S, JobQueueHosting<Q, Worker, Sources>, Reactions, Correlator, Snap>,
+        Backend,
+        Codec,
+        Authority,
+        Mig,
+    >
+where
+    S: Saga + Hosted,
+    Q: JobQueueSchema<Payload: Serialize + DeserializeOwned>,
+    Worker: JobWorker<Q>,
+    Sources: JobSources<Q, Codec>,
+    Reactions: ReactionList<S, Codec, Correlator>,
+    Correlator: Send + Sync + 'static,
+    Snap: SnapshotPolicy<Backend, S, Codec>,
     Backend: DurableStoreBackend,
     Codec: EventCodec<S>,
     Authority: Assignments<IdOf<S>>,
@@ -253,32 +298,39 @@ where
                 family: family.clone(),
             }));
         }
-        match ambiguous_source(&arms) {
-            Some(source_family) => Err(StartupRefusal::Saga(SagaRefusal::DuplicateReaction {
+        if let Some(source_family) = ambiguous_source(&arms) {
+            return Err(StartupRefusal::Saga(SagaRefusal::DuplicateReaction {
                 saga,
                 family: family.clone(),
                 source_family: source_family.clone(),
-            })),
-            None => Ok(()),
+            }));
         }
+        queue_keys::<Q, _, _, _, _>(&self.store.family).map(drop)
     }
 
     fn needs_fault_withdrawal(&self) -> bool {
-        self.store.family.fault_monitor.policy() == StoreFaultEscalation::FailClosedShutdown
+        let saga_policy = self.store.family.fault_monitor.default_policy();
+        needs_fault_withdrawal(
+            saga_policy.strictest(queue_policy(&self.hosting.queue, &self.store.family)),
+        )
     }
 
-    fn store_claim(&self) -> Option<StoreClaim> {
-        family_claim(
+    fn store_claims(&self) -> Vec<StoreClaim> {
+        let family = family_claim(
             &self.store.family.streams,
             type_name::<S>(),
             Some(self.hosting.family().clone()),
             None,
-        )
+        );
+        family
+            .into_iter()
+            .chain(queue_claim::<Q, _, _, _, _>(&self.store.family))
+            .collect()
     }
 
-    /// Claim the cursor, host the saga's Entity family under that claim, react to the whole
-    /// backlog before any later registration starts, then hand the live log to a
-    /// supervised custodian.
+    /// Host the queue, claim the cursor, host the saga's Entity family under that claim,
+    /// react to the whole backlog before any later registration starts, then hand the live
+    /// log to a supervised custodian.
     async fn start(
         self,
         custody: &mut Custody,
@@ -288,14 +340,21 @@ where
         let Self { store, hosting } = self;
         let SagaHosting {
             settings,
-            transport,
-            clock,
+            queue,
             reactions,
             correlator,
-            router,
             snapshots,
             saga: process,
         } = hosting;
+        // The intake fixes where it starts before the cursor writes its first event. The
+        // other way round, an intake that starts at the log's head would skip the commands
+        // of the backlog.
+        let queue = QueueOpening {
+            store_family: &store.family,
+            hosting: queue,
+        }
+        .host(custody)
+        .await?;
         let streams = &store.family.streams;
         let keys = CursorKeys::of(streams, &settings.family);
         let mut arms = Vec::new();
@@ -304,7 +363,6 @@ where
             .iter()
             .map(|arm| family_partition(streams, arm.family))
             .collect();
-        let fault_monitor = Arc::clone(&store.family.fault_monitor);
         let refused = |failure: CursorFailure| {
             StartupRefusal::Saga(SagaRefusal::CatchUp {
                 saga,
@@ -322,17 +380,8 @@ where
                 }
             }
         };
-        // The relay publishes under the cursor's claim: a superseded owner stops relaying.
-        let relay = ConfiguredOutboxDriver::with_config(transport, clock, settings.relay).owned_by(
-            RelayOwnership {
-                lock: keys.lock.clone(),
-                epoch,
-                fault_monitor: Arc::clone(&fault_monitor),
-            },
-        );
         let family = family_hosting(process, &settings)
             .with_snapshot_policy(snapshots)
-            .with_configured_outbox_driver(relay)
             .hosted_on(&store);
         let entities =
             Entities::new(StartEntry::<Identity>::start(family, custody, identity).await?);
@@ -343,13 +392,12 @@ where
             reactions,
             partitions,
             correlator,
-            router: Arc::new(router),
             keys,
             checkpoint_every: settings.checkpoint_every,
             residents: settings.capacity.unwrap_or(store.capacity).residents(),
+            drain: custody.drain_window(),
         };
-        let stop = pin!(custody.shutdown_signal().resolved());
-        let mut stop = stop;
+        let mut stop = pin!(custody.shutdown_signal().resolved());
         let Some(mut worker) = SagaWorker::open(source, epoch, stop.as_mut())
             .await
             .map_err(refused)?
@@ -357,6 +405,7 @@ where
             return Err(StartupRefusal::Stopped { actor: saga });
         };
         match worker.follow(FollowGoal::LiveTail, stop.as_mut()).await {
+            // A superseded cursor stopped cleanly: its custodian reports that end.
             Ok(FollowEnd::ReachedLiveTail | FollowEnd::Superseded) => {}
             Ok(FollowEnd::StopRequested) => {
                 return Err(StartupRefusal::Stopped { actor: saga });
@@ -364,126 +413,65 @@ where
             Err(failure) => return Err(refused(failure)),
         }
         let reader = worker.reader();
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let custodian = SagaCustodian {
-            job: Some(SagaJob {
-                worker,
-                fault_monitor,
-                stop_rx,
-            }),
-            stop_tx,
+        let monitor = Arc::clone(&store.family.fault_monitor);
+        let faults = FaultReporting {
+            policy: monitor.default_policy(),
+            monitor,
         };
-        let root = start_root(saga, custodian, Box::new(keep_unread), custody)
-            .await
-            .map_err(|refusal| refusal.of(saga))?;
-        custody.track_internal_pre_family(root.running);
-        Ok(reader)
+        start_follower(saga, worker, faults, custody).await?;
+        Ok(StartedSaga {
+            saga: reader,
+            queue,
+        })
     }
 }
 
-/// Reported by the job when it stopped following the log.
-struct SagaEnded {
-    outcome: Result<FollowEnd, CursorFailure>,
-}
-
-type SagaEvent = EventLayer<ShutdownRequested, EventLayer<SagaEnded, User<MailAddr, Never>>>;
-
-struct SagaJob<S: Saga + Hosted, Backend: DurableStoreBackend, Codec, Reactions, Correlator, Router>
-{
-    worker: SagaWorker<S, Backend, Codec, Reactions, Correlator, Router>,
-    fault_monitor: Arc<StoreFaultMonitor>,
-    stop_rx: watch::Receiver<bool>,
-}
-
-impl<S, Backend, Codec, Reactions, Correlator, Router> CustodyRunnable<SagaEvent>
-    for SagaJob<S, Backend, Codec, Reactions, Correlator, Router>
+impl<S, Backend, Codec, Reactions, Correlator> LogFollower
+    for SagaWorker<S, Backend, Codec, Reactions, Correlator>
 where
     S: Saga + Hosted,
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Reactions: ReactionList<S, Codec, Correlator, Router>,
+    Reactions: ReactionList<S, Codec, Correlator>,
     Correlator: Send + Sync + 'static,
-    Router: Send + Sync + 'static,
 {
-    async fn run(self, control: ControlSender<SagaEvent>) {
-        let Self {
-            mut worker,
-            fault_monitor,
-            mut stop_rx,
-        } = self;
-        let stopped = pin!(wait_stopped(&mut stop_rx));
-        let outcome = worker.follow(FollowGoal::StopRequest, stopped).await;
-        if let Err(CursorFailure {
-            origin: CursorFailureOrigin::Store,
-            ..
-        }) = &outcome
-        {
-            fault_monitor.escalate_fatal_fault();
-        }
-        let ended = EventLayer::Owned(SagaEnded { outcome });
-        let _custodian_already_retired = control.send(EventLayer::Inner(ended));
+    async fn follow_until(mut self, stopped: impl Future<Output = ()> + Send) -> FollowerEnd {
+        self.follow(FollowGoal::StopRequest, pin!(stopped))
+            .await
+            .into()
     }
 }
 
-/// Owns one live saga cursor and joins its final checkpoint before retiring.
-struct SagaCustodian<Job> {
-    job: Option<Job>,
-    stop_tx: watch::Sender<bool>,
-}
-
-impl<Job> Drop for SagaCustodian<Job> {
-    fn drop(&mut self) {
-        self.stop_tx.send_replace(true);
-    }
-}
-
-impl<Job: CustodyRunnable<SagaEvent>> BehaviorBase for SagaCustodian<Job> {
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl<Job: CustodyRunnable<SagaEvent>> Behavior for SagaCustodian<Job> {
-    type Protocol = MessageProtocol<MailAddr, Never>;
-    type Event = SagaEvent;
-    type Sends = InterpreterRequests<CustodyTask<Job>>;
-    type Ph = Never;
-    type Error = SharedError;
-    type Birth = NoBirths;
-
-    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        Ok(match self.job.take() {
-            Some(job) => Actions::send(InterpreterRequests::one(CustodyTask::new(job))),
-            None => Actions::cont(),
-        })
-    }
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event {
-            // Retire only once the job reports its final checkpoint, so a failed one is
-            // not lost.
-            EventLayer::Owned(ShutdownRequested) => {
-                self.stop_tx.send_replace(true);
-                Ok(Actions::cont())
-            }
-            EventLayer::Inner(EventLayer::Owned(SagaEnded { outcome })) => match outcome {
-                Err(CursorFailure {
-                    origin:
-                        CursorFailureOrigin::Store
-                        | CursorFailureOrigin::Local
-                        | CursorFailureOrigin::Panic,
-                    cause,
-                }) => Err(cause),
-                Ok(_)
-                | Err(CursorFailure {
-                    origin: CursorFailureOrigin::Codec,
-                    ..
-                }) => Ok(Actions::stop()),
+impl From<Result<FollowEnd, CursorFailure>> for FollowerEnd {
+    fn from(outcome: Result<FollowEnd, CursorFailure>) -> Self {
+        match outcome {
+            // A cursor told to follow until the stop request never ends at the live tail.
+            Ok(FollowEnd::StopRequested | FollowEnd::ReachedLiveTail) => Self::StopRequested,
+            Ok(FollowEnd::Superseded) => Self::Superseded,
+            Err(CursorFailure { origin, cause }) => match origin {
+                CursorFailureOrigin::Store => Self::StoreFault(cause),
+                CursorFailureOrigin::Codec => Self::ReadSide,
+                CursorFailureOrigin::Local => Self::Unusable(cause),
+                CursorFailureOrigin::Panic => Self::Panicked(cause),
             },
-            EventLayer::Inner(EventLayer::Inner(user)) => match user.message {},
         }
+    }
+}
+
+/// A registration that hosts saga `S`.
+pub(crate) trait ServesSaga<S: Saga + Hosted>: RegistrationSlot {
+    fn saga(started: &Self::Started) -> &SagaRef<S>;
+}
+
+impl<S, Build, Binding, Entry, Store> ServesSaga<S>
+    for DeferredRegistration<Build, Binding, Entry, Store>
+where
+    S: Saga + Hosted,
+    Entry: ServesSaga<S>,
+    Self: RegistrationSlot<Started = Entry::Started>,
+{
+    fn saga(started: &Self::Started) -> &SagaRef<S> {
+        Entry::saga(started)
     }
 }
 
@@ -515,11 +503,11 @@ pub(crate) trait SelectSaga<S: Saga + Hosted, Index>: StartRegistrations {
 impl<S, Slot, Older> SelectSaga<S, Here> for (Slot, Older)
 where
     S: Saga + Hosted,
-    Slot: RegistrationSlot<Key = SagaSlotKey<S>, Started = SagaRef<S>>,
+    Slot: ServesSaga<S>,
     Older: StartRegistrations,
 {
     fn saga(running: &Self::Running) -> &SagaRef<S> {
-        &running.0
+        Slot::saga(&running.0)
     }
 }
 
@@ -588,9 +576,19 @@ impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
     }
 }
 
+impl<Hosting, Backend, Codec, Authority, Mig>
+    HostedOn<ConfiguredStore<Backend, Codec, Authority, Mig>, Hosting>
+    for HostedSaga<Hosting, Backend, Codec, Authority, Mig>
+{
+    fn hosted(store: &ConfiguredStore<Backend, Codec, Authority, Mig>, hosting: Hosting) -> Self {
+        Self::new(store, hosting)
+    }
+}
+
 /// Application builder extended with one deferred [`App::saga_with`] or
 /// [`App::saga_built`] registration.
 pub type DeferredSagaApp<
+    Build,
     Hosting,
     Backend,
     Codec,
@@ -599,7 +597,14 @@ pub type DeferredSagaApp<
     Identity,
     Authority = Infallible,
     Mig = NoMigration,
-> = DeferredEntryApp<HostedSaga<Hosting, Backend, Codec, Authority, Mig>, Actors, Store, Identity>;
+> = DeferredEntryApp<
+    Build,
+    StoreHosting,
+    HostedSaga<Hosting, Backend, Codec, Authority, Mig>,
+    Actors,
+    Store,
+    Identity,
+>;
 
 /// An application extended with one saga on the store it was configured with.
 type HostedOnStore<Hosting, Backend, Codec, Authority, Mig, Actors, Identity> = App<
@@ -609,16 +614,31 @@ type HostedOnStore<Hosting, Backend, Codec, Authority, Mig, Actors, Identity> = 
 >;
 
 /// A deferred saga on the store `App` was configured with.
-type DeferredOnStore<Hosting, Backend, Codec, Authority, Mig, Actors, Identity> = DeferredSagaApp<
-    Hosting,
-    Backend,
-    Codec,
-    Actors,
-    ConfiguredStore<Backend, Codec, Authority, Mig>,
-    Identity,
-    Authority,
-    Mig,
->;
+type DeferredOnStore<Build, Hosting, Backend, Codec, Authority, Mig, Actors, Identity> =
+    DeferredSagaApp<
+        Build,
+        Hosting,
+        Backend,
+        Codec,
+        Actors,
+        ConfiguredStore<Backend, Codec, Authority, Mig>,
+        Identity,
+        Authority,
+        Mig,
+    >;
+
+/// A deferred saga on the store `App` was configured with, built by `Builder`.
+type BuiltOnStore<Builder, Indices, Hosting, Backend, Codec, Authority, Mig, Actors, Identity> =
+    DeferredOnStore<
+        BuiltBy<Builder, Indices>,
+        Hosting,
+        Backend,
+        Codec,
+        Authority,
+        Mig,
+        Actors,
+        Identity,
+    >;
 
 #[allow(
     private_bounds,
@@ -629,9 +649,14 @@ impl<Actors, Backend, Codec, Authority, Mig, Identity>
 {
     /// Host a saga on this application's store.
     ///
-    /// Startup hosts the saga's Entity family, claims the family's cursor and reacts to
-    /// the whole backlog before any later registration starts, so a later actor reads a
-    /// caught-up saga through [`StartupContext::saga`]. The cursor then follows new
+    /// The commands of its events run as jobs of the queue the saga was given with
+    /// [`SagaHosting::on_queue`]; without one this does not compile. The application hosts
+    /// that queue here, so it is not registered again, and `job_queue::<Q, _>()` finds it.
+    ///
+    /// Startup hosts the queue and the saga's Entity family, claims the family's cursor and
+    /// reacts to the whole backlog before any later registration starts, so a later actor
+    /// reads a caught-up saga through [`StartupContext::saga`]. The queue takes up the
+    /// backlog's commands as it reads those reactions. The cursor then follows new
     /// commits until shutdown, which joins its final checkpoint. A store that does not
     /// answer the final checkpoint does not hold shutdown up: the next start then resumes
     /// from the last stored one.
@@ -648,7 +673,7 @@ impl<Actors, Backend, Codec, Authority, Mig, Identity>
     ///
     /// Any error or panic that no retry resolves stops only this cursor. It publishes
     /// [`SagaCursorStatus::Failed`](crate::durable::SagaCursorStatus::Failed) and records
-    /// the cause on [`SagaRef::failure`]. An event or intent the codec cannot decode or
+    /// the cause on [`SagaRef::failure`]. An event the codec cannot decode or
     /// encode leaves shutdown clean; every other cause makes it unclean. Only a store
     /// fault follows the store's [`StoreFaultEscalation`].
     pub fn saga<Hosting>(
@@ -664,6 +689,7 @@ impl<Actors, Backend, Codec, Authority, Mig, Identity>
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 
@@ -671,7 +697,7 @@ impl<Actors, Backend, Codec, Authority, Mig, Identity>
     pub fn saga_with<Hosting, Build>(
         self,
         build: Build,
-    ) -> DeferredOnStore<Hosting, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> DeferredOnStore<Build, Hosting, Backend, Codec, Authority, Mig, Actors, Identity>
     where
         HostedSaga<Hosting, Backend, Codec, Authority, Mig>:
             StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
@@ -692,21 +718,7 @@ impl<Actors, Backend, Codec, Authority, Mig, Identity>
             + Send
             + 'static,
     {
-        let store = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<
-                '_,
-                <Actors as Registrations<Identity>>::Entries,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-            > = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store,
-            };
-            HostedSaga::new(&store, build(&context))
-        }))
+        self.deferred_entry(build)
     }
 
     /// [`Self::saga`], built by a named [`StartupBuilder`].
@@ -715,7 +727,17 @@ impl<Actors, Backend, Codec, Authority, Mig, Identity>
     pub fn saga_built<Builder, Indices>(
         self,
         builder: Builder,
-    ) -> DeferredOnStore<Builder::Registration, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> BuiltOnStore<
+        Builder,
+        Indices,
+        Builder::Registration,
+        Backend,
+        Codec,
+        Authority,
+        Mig,
+        Actors,
+        Identity,
+    >
     where
         HostedSaga<Builder::Registration, Backend, Codec, Authority, Mig>:
             StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
@@ -733,20 +755,6 @@ impl<Actors, Backend, Codec, Authority, Mig, Identity>
             >,
         Indices: 'static,
     {
-        let store = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<
-                '_,
-                Actors,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-            > = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store,
-            };
-            HostedSaga::new(&store, builder.build(&context))
-        }))
+        self.deferred_entry(BuiltBy::new(builder))
     }
 }

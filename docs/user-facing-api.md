@@ -81,10 +81,17 @@ rejects:
 | `remote` argument, route key or output naming a generic parameter | `remote actor wire arguments and outputs must be concrete types` |
 | no `&self` or `&mut self` method and no `receive` | `#[actor] requires a` |
 
-`ActorRef` answers those trait methods itself before its `Deref` reaches the
-client, so an actor method of the same name would be unreachable. Its inherent
-functions are associated, so they hide no actor method: `ActorRef::local`,
-`forward`, `cast` and `try_tell`, each taking `&actor`.
+`ActorRef<Actor>` is that generated client itself. It has the actor's methods
+and no others, so nothing hides an actor method. Everything else a reference
+can do is a function of `bombay::calls` (in the prelude) taking `&actor`:
+
+| Function | Gives |
+| --- | --- |
+| `calls::local(&actor)` | The message-level `LocalClient`: `send`, `try_send`, `call`, `recipient` |
+| `calls::try_tell(&actor)` | Attempts that never wait for the mailbox |
+| `calls::cast(&actor)` | One-way calls an actor emits from its own turn |
+| `calls::forward(&actor)` | Calls that hand their caller's reply to another actor |
+| `calls::endpoint(&actor)` | The `EndpointRef` of its message protocol, or `None` for a pooled, keyed or grouped actor |
 
 ### Generic actors and `async fn` methods
 
@@ -260,6 +267,172 @@ app.shutdown().await?;
 - When the actor stops or restarts under supervision, all in-flight piped
   futures cancel cooperatively in `O(1)` memory and never deliver stale
   completions to a replacement activation.
+- An RPC method can also take a trailing `reply: ReplyHandle<T>` and settle it
+  inside `on_outcome` (releasing the actor's turn while `future` runs; if the
+  actor stops or restarts before `future` completes, `reply` drops and the
+  caller observes `LocalCallError::Unanswered`):
+
+```rust
+use core::num::NonZeroUsize;
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct Resolver {
+    calls: u64,
+}
+
+#[bombay::actor]
+impl Resolver {
+    fn resolve(&mut self, input: u64, reply: ReplyHandle<Result<u64, PipeRefusal>>) -> ActorAnswer<Self> {
+        self.calls += 1;
+        Answer::pipe(
+            NonZeroUsize::new(4).expect("non-zero"),
+            async move { input + 1 },
+            |_resolver: &mut Self, outcome| reply.stage(outcome),
+        )
+    }
+
+    fn calls(&self) -> u64 {
+        self.calls
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().actor(Resolver::default()).start().await?;
+let resolver: ActorRef<Resolver> = app.actor();
+assert_eq!(resolver.resolve(41).await?, Ok(42));
+assert_eq!(resolver.calls().await?, 1);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+### Urgent calls and calls held until ready
+
+`#[bombay(priority = "high")]` sends a method's calls through a lane the actor
+reads before the normal one. Calls of one sender keep their order within one
+priority, and a high call may overtake an earlier normal one. It does not
+interrupt a turn: an `async fn` method in progress ends first.
+
+```rust
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct Breaker {
+    log: Vec<&'static str>,
+}
+
+#[bombay::actor]
+impl Breaker {
+    fn record(&mut self, sample: &'static str) {
+        self.log.push(sample);
+    }
+    #[bombay(priority = "high")]
+    fn trip(&mut self) {
+        self.log.push("tripped");
+    }
+    fn log(&self) -> Vec<&'static str> {
+        self.log.clone()
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().actor(Breaker::default()).start().await?;
+let breaker: ActorRef<Breaker> = app.actor();
+calls::try_tell(&breaker).record("sample")?;
+calls::try_tell(&breaker).trip()?;
+assert_eq!(breaker.log().await?, ["tripped", "sample"]);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+`#[bombay(stash_unless = Self::is_open)]` on the `impl`, below
+`#[bombay::actor]`, holds every call that arrives while
+`fn is_open(&self) -> bool` is false. The method marked
+`#[bombay(unstash_all)]` makes the actor ready: its call runs at once, then
+every held call in arrival order. A method marked `#[bombay(bypass_stash)]` runs
+at once even while the actor is not ready, and leaves the held calls held.
+
+```rust
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct Session {
+    open: bool,
+    frames: Vec<u64>,
+}
+
+#[bombay::actor]
+#[bombay(stash_unless = Self::is_open, stash_limit = 256)]
+impl Session {
+    fn is_open(&self) -> bool {
+        self.open
+    }
+    #[bombay(unstash_all)]
+    fn open(&mut self, token: u64) -> Result<(), &'static str> {
+        self.open = token == 42;
+        if self.open { Ok(()) } else { Err("unknown token") }
+    }
+    #[bombay(bypass_stash)]
+    fn received(&self) -> usize {
+        self.frames.len()
+    }
+    fn push(&mut self, frame: u64) {
+        self.frames.push(frame);
+    }
+    fn frames(&self) -> Vec<u64> {
+        self.frames.clone()
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().actor(Session::default()).start().await?;
+let session: ActorRef<Session> = app.actor();
+calls::try_tell(&session).push(1)?;
+calls::try_tell(&session).push(2)?;
+assert_eq!(session.open(7).await?, Err("unknown token"));
+assert_eq!(session.received().await?, 0);
+assert_eq!(session.open(42).await?, Ok(()));
+assert_eq!(session.frames().await?, [1, 2]);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+`stash_limit` defaults to 1,024. A call beyond it fails with
+`LocalCallError::StashFull`, and a call still held when the actor retires ends
+as `Unread`; neither ran. A stash without an `unstash_all` method does not
+compile, nor does the reverse. An `unstash_all` method is a synchronous
+`&mut self` method that returns its value, because the held calls replay as its
+turn ends. One that leaves the actor not ready, like the first `open` above,
+keeps every held call in its place. If a replayed call awaits a future
+(`async fn`, `Answer::then`, `respond_async`, `Answer::effect`), stash replay
+pauses until that turn finishes before replaying the next held call. A stashing
+actor composes with `.supervise()` and `.every(..)`, while `.workers(..)`,
+`.keyed_workers(..)` and `.on_topic(..)` reject it at compile time (`UnstashedCalls`):
+
+```rust,compile_fail
+use bombay::prelude::*;
+
+#[derive(Clone, Default)]
+struct Gated(bool);
+
+#[bombay::actor]
+#[bombay(stash_unless = Self::is_open)]
+impl Gated {
+    fn is_open(&self) -> bool { self.0 }
+    #[bombay(unstash_all)]
+    fn open(&mut self) { self.0 = true; }
+}
+
+let _ = Gated::default().workers(2);
+```
+
+A raw behavior uses `ActorExt::with_stash`.
 
 ## `App` and `RunningApp`
 
@@ -267,6 +440,8 @@ app.shutdown().await?;
 | --- | --- |
 | `App::new()` | No actors, default mailbox capacity |
 | `.mailbox_capacity(capacity)` | Bound every actor mailbox the application creates |
+| `.shutdown_budget(budget)` | Bound how long retirement may take, instead of `ShutdownBudget::standard()` |
+| `.pubsub(hosting)` | Host one bounded in-process hub of topics `K` and values `P` (`PubSubHosting::<K, P>`) |
 | `.store(store)` | With `durable`: the event store every aggregate uses |
 | `.identity(identity)` | With `remote`: join the deployment's mTLS mesh in production mode |
 | `.test_identity(identity)` | With `remote`: join the mTLS mesh allowing simulated test proofs |
@@ -276,6 +451,8 @@ app.shutdown().await?;
 | `.table_projection(hosting)` | With `durable` (after `.store(..)`): fold the store's log atomically with its checkpoint into declared `StateTable`s (`TableProjectionHosting`, `O(1)` RAM); `_with` and `_built` build from earlier registrations |
 | `.projection_sink(hosting)` | With `durable` (after `.store(..)`): stream `$all` batches into an external idempotent `ProjectionSink` (`ProjectionSinkHosting`, `O(1)` RAM); `_with` and `_built` build from earlier registrations |
 | `.saga(hosting)` | With `durable` (after `.store(..)`): host an event-sourced saga described by a `SagaHosting`; `.saga_with(build)` and `.saga_built(builder)` build it from the earlier registrations |
+| `.job_queue(hosting)` | With `durable` (after `.store(..)`): host a durable job queue described by a `JobQueueHosting`; `_with` and `_built` build from earlier registrations |
+| `.durable_state(hosting)` | With `durable` (after `.store(..)`): host entities whose state is stored whole (`DurableStateHosting`); `_with` and `_built` build from earlier registrations |
 | `.state_table(hosting)` | With `durable` (after `.store(..)`): host a mutable/TTL operational `StateTable` described by a `StateTableHosting`; `.state_table_with(build)` and `.state_table_built(builder)` build from earlier registrations |
 | `.supervisor(group)` | Register a `SupervisorGroup`: several actors restarted together under one strategy |
 | `.actor_built(builder)` | Register what a named `StartupBuilder` builds from the earlier registrations |
@@ -287,9 +464,10 @@ app.shutdown().await?;
 
 Each `.actor` call extends the application's type, so
 `RunningApp` knows every registration at compile time. Name the actor in the
-binding, `let counter: ActorRef<Counter> = app.actor();`, and the compiler
-infers the rest. The `_` in the turbofish form `app.actor::<Counter, _>()` is
-the inferred position of `Counter` among the registrations.
+turbofish, `app.actor::<Counter, _>()`; the `_` is the inferred position of
+`Counter` among the registrations. An application with a single registered actor
+may name it in the binding instead,
+`let counter: ActorRef<Counter> = app.actor();`.
 
 A library exports its registrations as named types, so the application they
 extend has a type another crate can write. A `StartupBuilder` builds one
@@ -325,6 +503,10 @@ evidence in its `started` field.
 | `projection_sink::<S, _>()` | With `durable`: `SinkRef<S>` progress/catch-up handle of external sink `S`; also on `PreparedApp` and `StartupContext` |
 | `saga::<S, _>()` | With `durable`: `SagaRef` of saga `S`, its cursor status and counts and its instances, read-only; also on `PreparedApp` and `StartupContext` |
 | `state_table::<T, _>()`, `state_table_read_only::<T, _>()` | With `durable`: backend-erased `StateTable<T>` or `ReadOnlyStateTable<T>` for operational table `T`; also on `PreparedApp` and `StartupContext` |
+| `commit_tables(changes).await` | With `durable`: commit batches of several state tables in one atomic write; also on `PreparedApp` and `StartupContext` |
+| `job_queue::<Q, _>()` | With `durable`: `JobQueue<Q>`, to enqueue, cancel and look up jobs; also finds a saga's queue; also on `PreparedApp` and `StartupContext` |
+| `durable_states::<M, _>()` | With `durable`: `StateEntities<M>` of durable state `M`; also on `PreparedApp` and `StartupContext` |
+| `pubsub::<K, P, _>()` | `PubSubRef<K, P>` of the registered hub; also on `PreparedApp` and `StartupContext` |
 | `remote::<A>(peer_aid)` | With `remote`: `RemoteRef<A, Id>` for actor `A` on peer `peer_aid`; requires `.identity(...)` |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
@@ -336,6 +518,7 @@ evidence in its `started` field.
 | `shutdown().await` | Retire everything; `Ok(())` only when clean |
 | `shutdown_with_report().await` | Retire everything; return the `ShutdownReport` |
 | `run_until_shutdown_signal().await` | Wait for a signal or `stopped()`, retire everything, and return the `ShutdownTrigger`; also on `AppLifecycle` |
+| `run_until_signal(&mut signals).await` | Same shutdown wait using an `OsSignalListener` bound before opening storage or calling `start()`; also on `AppLifecycle` |
 
 `StopHandle::stop` only resolves `stopped`; it shuts no actor down. The
 request is latched: every `stopped` waiter, before or after it, resolves.
@@ -343,7 +526,8 @@ A `ShutdownSignal` can be cloned into tasks and actors, also from the `StartupCo
 before the application has started. It observes actors that start or launch later, and it
 also resolves when the application is dropped. It keeps no actor alive.
 Dropping a `RunningApp` without calling a shutdown method cancels its actors
-without waiting for their retirement.
+without waiting for their retirement. Its job queues, projections and sagas stop
+too; a job attempt that already runs still ends first.
 
 Shutdown requests each actor's stop in reverse start order and joins it before
 requesting the next. Aggregate families retire after every actor.
@@ -353,10 +537,18 @@ start order, with `actor()` (the Rust type name), `address()`, `retirement()`,
 the messages its mailbox still held when it retired; each row covers the
 descendants that actor created.
 With `durable`, `families()` returns one `RetiredFamily` per registered
-aggregate, with its `EntityMetrics`. `assessment()` combines every row into two
+aggregate, with its `EntityMetrics`, and `followers()` one `RetiredFollower`
+per background task that follows the store, such as a projection, a saga cursor
+or a job queue's intake, with the `FollowerEndKind` that ended it. `assessment()` combines every row into two
 answers:
 `retirement()` is `Established` or `NotEstablished`, and `failures()` is
 `NoFailuresFound`, `FailuresFound` or `Incomplete`.
+
+Retirement is bounded. `ShutdownBudget::standard()` allows 25 s and keeps the
+last 10 s for durable families and state tables to finish the writes they
+admitted; `ShutdownBudget::new(total, store_reserve)?` sets both. What has not
+retired by its deadline is abandoned and named by
+`ShutdownReport::abandoned()`, which makes the shutdown unclean.
 
 `shutdown()` returns `Ok(())` only when the combined assessment is
 `Established` with `NoFailuresFound`; otherwise it returns
@@ -411,6 +603,39 @@ still shut down, and `SignalShutdownError::Signal` carries both the listener's
 error and the shutdown's own result. Once an application has listened, the
 signals no longer end the process by themselves: a second Ctrl-C during the
 drain is ignored. The signal items do not exist on iOS and Android.
+
+A process that opens storage before it starts its `App` binds an
+`OsSignalListener` first. `run_until_signal` returns the future's output, or
+the `OsSignal` that arrived before it was ready; the future is then dropped, so
+a signal during startup ends it cleanly:
+
+```rust,no_run
+use bombay::OsSignalListener;
+use bombay::prelude::*;
+
+struct Journal;
+
+#[bombay::actor]
+impl Journal {
+    fn record(&mut self, _entry: String) {}
+}
+
+#[bombay::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut signals = OsSignalListener::bind()?;
+    let started = signals.run_until_signal(App::new().actor(Journal).start()).await;
+    let app = match started {
+        Ok(app) => app?,
+        Err(signal) => {
+            println!("stopped by {signal:?} during startup");
+            return Ok(());
+        }
+    };
+    let trigger = app.run_until_signal(&mut signals).await?;
+    println!("stopped by {trigger:?}");
+    Ok(())
+}
+```
 
 | Module | Use |
 | --- | --- |
@@ -468,6 +693,10 @@ A generated client method returns a `LocalCallError` when no value arrived:
 | `Returned(QueuedReturnReason)` | A FIFO pool returned the queued call; no worker received it |
 | `KeyedRefused(KeyedAdmissionRejection)` | A keyed pool refused the call; no worker received it |
 | `KeyedReturned(KeyedQueuedReturnReason)` | A keyed pool returned the queued call; no worker received it |
+| `BatchRefused(BatcherRejection)` | A batching pool could not hold the call; no worker received it |
+| `Throttled { retry_after }` | The call's partition used its rate; nothing was delivered |
+| `RatePartitionsExhausted` | The rate limiter tracks no further partition; nothing was delivered |
+| `StashFull` | The actor's stash of held calls is full; the method never ran |
 | `Unread` | The actor retired with the call unread in its mailbox; the method never ran |
 | `Unanswered` | Nothing about execution |
 
@@ -480,8 +709,10 @@ shuts down returns its queued calls as `Returned(PoolShutdown)`, and a keyed
 pool returns its queued calls as `KeyedReturned(PoolShutdown)`.
 
 `LocalCallError::is_overloaded()` is true when the actor shed the call under
-load, so a later attempt can succeed: `Full`, `Refused(BacklogFull)`,
-`KeyedRefused(RoleBacklogFull)` and `KeyedRefused(BindingCapacityExhausted)`.
+load, so a later attempt can succeed: `Full`, `StashFull`, `Throttled`,
+`RatePartitionsExhausted`, `BatchRefused`, `Refused(BacklogFull)`,
+`KeyedRefused(RoleBacklogFull)`, `KeyedRefused(BindingCapacityExhausted)`, and
+`Returned(DwellExceeded)` and `KeyedReturned(DwellExceeded)`.
 
 A call has no deadline of its own. Wrap it in `bombay::time::timeout` when one
 is needed; expiry proves nothing about whether the method ran. Dropping a call
@@ -494,15 +725,16 @@ instead (a `Service`, an Axum route, an orchestrator), attempt the mailbox:
 
 | Attempt | Takes | On refusal returns |
 | --- | --- | --- |
-| `ActorRef::try_tell(&actor).method(..)` | a synchronous `-> ()` method's arguments | `LocalTrySendError<()>` |
-| `ActorRef::local(&actor).try_send(message)` | the actor's message | `LocalTrySendError<Message>` |
+| `calls::try_tell(&actor).method(..)` | a synchronous `-> ()` method's arguments | `LocalTrySendError<()>` |
+| `calls::local(&actor).try_send(message)` | the actor's message | `LocalTrySendError<Message>` |
 | `EndpointRef::try_send(message)` | the protocol's message | `LocalTrySendError<Message>` |
 
-`Ok(())` proves mailbox admission only: a pool can still refuse the call later,
-and a dormant virtual actor's activation can still fail, both unreported.
+`Ok(())` proves mailbox admission only: a pool or a rate limit can still refuse
+the call later, and a dormant virtual actor's activation can still fail, all
+unreported.
 `Full`, `Closed` and `Allocation` each prove the actor did not receive the
 message, and `into_message()` returns it. Never attempt a mailbox inside an
-actor method or a `Behavior` transition; emit `ActorRef::cast(&actor)` there.
+actor method or a `Behavior` transition; emit `calls::cast(&actor)` there.
 
 ## Pools
 
@@ -556,7 +788,7 @@ app.shutdown().await?;
   remaining workers keep serving.
 - A pool runs as two actors, its queue and the actor that settles call
   outcomes, so a shutdown report lists two rows for it.
-- `ActorRef::local(&pool).recipient()` is `None` for a pooled actor: its
+- `calls::local(&pool).recipient()` is `None` for a pooled actor: its
   workers are reached only through the queue.
 
 ### Keyed pools
@@ -605,10 +837,14 @@ app.shutdown().await?;
 
 - `KeyedPooled` is for bounded-keyspace shard affinity: `.bindings(capacity)`
   bounds retained key-to-worker bindings (default
-  `KeyedPooled::DEFAULT_BINDING_CAPACITY = 1024`, no LRU eviction; excess new
-  keys fail with
-  `LocalCallError::KeyedRefused(KeyedAdmissionRejection::BindingCapacityExhausted)`).
-  For unbounded or evicting per-ID lifecycles, host an `#[mnesis::aggregate]`
+  `KeyedPooled::DEFAULT_BINDING_CAPACITY = 1024`). A new key beyond it evicts
+  the binding that has been idle longest. While every binding has work, it
+  fails with
+  `LocalCallError::KeyedRefused(KeyedAdmissionRejection::BindingCapacityExhausted)`.
+  `.retention(KeyRetentionPolicy::RejectWhenFull)` never evicts and refuses
+  every new key instead. An evicted key may bind to another worker later, so
+  keep no state in a worker that a key must find again.
+  For per-ID state, host an `#[mnesis::aggregate]`
   with `App::store`; for explicit `rebalance` / `unbind` control, launch
   `bombay::pool::router::new(...)` directly via `RunningApp::launch`.
 - `.backlog(calls)` bounds waiting calls in *each* worker role's queue
@@ -625,9 +861,157 @@ app.shutdown().await?;
   (or `NoRecoverableWorkers` if no worker remains).
 - `app.keyed_pool::<Actor, Key, _>()` returns a cloneable
   `KeyedPoolRef<Actor, Key>`, and `for_key(key)` projects a standard
-  `ActorRef<Actor>` whose `ActorRef::local(&actor).recipient()` is `None`.
+  `ActorRef<Actor>` whose `calls::local(&actor).recipient()` is `None`.
   Under `remote`, `.expose_keyed()` replaces `.expose()` and routes each call by
   its `#[bombay(route_key)]` parameter.
+
+### Waiting limits, fairness, batches and rates
+
+- `.max_queue_dwell(limit)`, on both kinds of pool, returns a call that waited
+  longer than `limit` instead of running it. The wait counts from the caller's
+  submission. The call fails with `Returned(DwellExceeded)` or
+  `KeyedReturned(DwellExceeded)`, which proves its method never ran and is an
+  overload. A zero limit is refused at start.
+- `#[bombay(flow_key)]` on one parameter names the flow a call belongs to: a
+  tenant, a session, a user. `#[bombay(flow_key = Self::tenant)]` on a method
+  reads it from the method's one argument with an associated function of the
+  same `impl`. All keys of one actor have one type. When some methods have no
+  key, their calls share one flow of their own. A `#[bombay::actor(remote)]`
+  actor that marks no other key names the flow of each method with a
+  `CallContext` after its verified caller, a `PrincipalAid`. An actor with a
+  message type of its own implements `FlowCalls` by hand.
+- `.fair()` serves the callers of a `.workers(n)` pool round-robin by flow
+  instead of in strict arrival order. Calls of one flow stay in order, and a
+  busy flow delays another by at most one of its calls per turn. On a keyed
+  pool, the keys that wait for one worker take turns by themselves.
+- `.batch_workers(limits)` hands a worker several calls of one method at once.
+  The method is marked `#[bombay(batch)]` and takes
+  `Batch<Partition, BatchedCall<Request, Output>>`; its client method still
+  takes one `Request` and returns that request's own `Output`.
+- `.rate_limited(policy)`, on a single, supervised, pooled or keyed actor,
+  admits each flow's calls at a bounded rate and refuses the rest at once.
+- `.fair_by(flow)` and `.rate_limited_by(policy, partition)` take a function of
+  the call message instead of the flow that the actor names.
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bombay::Batch;
+use bombay::prelude::*;
+
+struct Row {
+    tenant: u64,
+    cents: u64,
+}
+
+/// Every worker writes to the same store.
+#[derive(Clone, Default)]
+struct Ledger {
+    committed: Arc<AtomicU64>,
+}
+
+impl Ledger {
+    /// Stands in for one external write of a whole batch.
+    async fn commit(&self, cents: u64) -> u64 {
+        bombay::yield_now().await;
+        self.committed.fetch_add(cents, Ordering::AcqRel) + cents
+    }
+}
+
+#[bombay::actor]
+impl Ledger {
+    fn tenant(row: &Row) -> u64 {
+        row.tenant
+    }
+
+    #[bombay(batch = Self::tenant)]
+    async fn append(&self, batch: Batch<u64, BatchedCall<Row, u64>>) {
+        let cents = batch.items.iter().map(|call| call.request().cents).sum();
+        let committed = self.commit(cents).await;
+        for call in batch.items {
+            call.reply(committed);
+        }
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new()
+    .actor(Ledger::default().workers(2).batch_workers(BatchLimits::standard()))
+    .start()
+    .await?;
+let ledger: ActorRef<Ledger> = app.actor();
+assert_eq!(ledger.append(Row { tenant: 7, cents: 5 }).await?, 5);
+assert_eq!(ledger.append(Row { tenant: 7, cents: 2 }).await?, 7);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+A call whose partition has no batch running starts one at once, or after
+`BatchLimits::linger`. Calls that arrive meanwhile form that partition's next
+batch, and batches of different partitions run in parallel. Write plain
+`#[bombay(batch)]` when `Partition` is `()`. `BatchLimits::standard()` holds 64
+calls per batch, 1,024 waiting calls per partition and 1,024 partitions; a call
+beyond them fails with `BatchRefused`. A `BatchedCall` dropped without
+`reply(..)` answers its caller as `Unanswered`. An `async fn(&self, batch)` runs
+on a clone of its worker, and that worker and the batch's partition stay busy
+until it returns. A synchronous batch method takes `&self` or `&mut self`.
+
+```rust
+use core::num::NonZeroU32;
+use core::time::Duration;
+
+use bombay::prelude::*;
+
+#[derive(Clone, Default)]
+struct Search {
+    served: u64,
+}
+
+#[bombay::actor]
+impl Search {
+    fn find(&mut self, #[bombay(flow_key)] tenant: String, query: String) -> String {
+        self.served += 1;
+        format!("{}: {tenant} looked for {query}", self.served)
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+// Tenants take turns, however many calls one of them has waiting.
+let app = App::new()
+    .actor(Search::default().workers(1).fair())
+    .start()
+    .await?;
+let search: ActorRef<Search> = app.actor();
+let found = search.find("acme".to_owned(), "rust".to_owned()).await?;
+assert_eq!(found, "1: acme looked for rust");
+app.shutdown().await?;
+
+// Each tenant has a rate of its own.
+let one_an_hour = RatePolicy::new(NonZeroU32::MIN, Duration::from_secs(3_600))?;
+let app = App::new()
+    .actor(Search::default().rate_limited(one_an_hour))
+    .start()
+    .await?;
+let search: ActorRef<Search> = app.actor();
+search.find("acme".to_owned(), "rust".to_owned()).await?;
+let refused = search.find("acme".to_owned(), "nix".to_owned()).await;
+assert!(matches!(refused, Err(LocalCallError::Throttled { .. })));
+let other = search.find("globex".to_owned(), "nix".to_owned()).await?;
+assert_eq!(other, "2: globex looked for nix");
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+`RatePolicy::new(burst, replenish_one_every)` admits `burst` calls at once and
+one more every interval, for at most 65,536 partitions unless
+`.with_max_partitions(..)` says otherwise. The limiter is one more actor in the
+shutdown report. To limit every call of an actor together, name one partition:
+`.rate_limited_by(policy, |_call| ())`.
 
 ## Supervision
 
@@ -815,8 +1199,8 @@ let group = SupervisorGroup::rest_for_one()
         inventory: group.actor::<Inventory, _>(),
     });
 let app = App::new().supervisor(group).start().await?;
-let inventory: ActorRef<Inventory> = app.actor();
-let orders: ActorRef<Orders> = app.actor();
+let inventory = app.actor::<Inventory, _>();
+let orders = app.actor::<Orders, _>();
 assert_eq!(inventory.add(4).await?, 4);
 assert!(matches!(orders.reject(9).await, Err(LocalCallError::Unanswered)));
 // `Orders` is replaced. `Inventory`, declared before it, kept its state.
@@ -855,7 +1239,52 @@ assert_eq!(report.actors().len(), 1);
   and `.unsupervised()` do not apply there. Each periodic member keeps its own
   timer, and restarting a member starts over that member's timer only.
 - The shutdown report holds one `RetiredActor` row for the whole group, and
-  `ActorRef::recipient()` is `None` for a member.
+  `calls::local(&member).recipient()` is `None`.
+
+## Publish and subscribe in one process
+
+`App::pubsub` hosts a hub that offers each value published on a topic to every
+current subscriber of that topic. It replaces a subscriber list kept by hand
+inside an actor. An application hosts one hub per pair of topic and value
+types.
+
+```rust
+use core::num::NonZeroUsize;
+
+use bombay::prelude::*;
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new()
+    .pubsub(PubSubHosting::<&'static str, u32>::default())
+    .start()
+    .await?;
+let hub: PubSubRef<&'static str, u32> = app.pubsub();
+let buffer = NonZeroUsize::new(16).expect("non-zero");
+let mut readings = hub.subscribe("readings", buffer).await?;
+let _offered = hub.publish("readings", 21).await?;
+let received = readings.recv().await.expect("the hub is running");
+assert_eq!((received.topic, received.ordinal.get(), received.value), ("readings", 1, 21));
+assert_eq!(hub.publish("nobody", 1).await?, bombay::Published::NoSubscribers);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+- A publisher never waits for a subscriber. `Published::Offered` says how many
+  subscribers the value was offered to, not that they received it.
+- `subscribe(topic, buffer)` bounds what may wait for this subscriber. A value
+  its full buffer refuses is missed, and `Publication::ordinal` then skips a
+  number. After eight refusals in a row the standard hub evicts the subscriber;
+  `PubSubLimits::slow_subscriber` chooses `SlowSubscriber::Skip` or another
+  count.
+- `recv()` returns `None` once the hub stopped or evicted the subscriber.
+  Dropping the `PubSubSubscription` unsubscribes.
+- `PubSubHosting::new(PubSubLimits { .. })` bounds the topics and the
+  subscribers per topic, 1,024 each by default.
+- Values live in memory only. Publish committed events to other nodes with
+  [`TopicProducer`](#publishing-committed-events), and run work that must not be
+  lost as [jobs](#job-queues).
 
 ## Inspecting a running application
 
@@ -866,13 +1295,13 @@ mailbox occupancy directly and sends no message to any actor.
 | `SupervisionTreeSnapshot` field | Holds |
 | --- | --- |
 | `stop_state` | `ApplicationStopState::Active`, or `StopRequested` once a `StopHandle` or a signal requested the stop |
-| `nodes` | One `ActorNodeSnapshot` per started root actor, in start order: one per registration and launched behavior, and for a pool a second one of kind `OutcomeSettler` |
-| `families` | One `EntityFamilySnapshot` per virtual-actor family and hosted aggregate, in start order |
+| `nodes` | One `ActorNodeSnapshot` per started root actor, in start order: one per registration and launched behavior, for a pool a second one of kind `OutcomeSettler`, and one more for a rate limit (`RateLimiter`) or a batching pool (`Batcher`) |
+| `families` | One `EntityFamilySnapshot` per virtual-actor family, hosted aggregate and durable state, in start order |
 
 | `ActorNodeSnapshot` field | Holds |
 | --- | --- |
 | `name`, `address` | The registered actor type (for a group, its member types) and the root actor's address |
-| `kind` | An `ActorNodeKind`: `Singleton`, `Supervised`, `Periodic`, `TopicSubscriber`, `SupervisorGroup`, `Pool`, `KeyedPool`, `DynamicSupervisor`, `OutcomeSettler` or `Launched`, with the limits it was configured with |
+| `kind` | An `ActorNodeKind`: `Singleton`, `Supervised`, `Periodic`, `TopicSubscriber`, `SupervisorGroup`, `Pool`, `KeyedPool`, `DynamicSupervisor`, `OutcomeSettler`, `RateLimiter`, `Batcher` or `Launched`, with the limits it was configured with |
 | `status` | An `ActorNodeStatus`: `Running`, `Retired`, `StoppedNormal`, `StoppedFailed` or `StoppedCancelled` |
 | `mailbox` | The root actor's `MailboxSnapshot { depth, capacity, messages_processed }`; `None` once it no longer admits |
 | `restarts` | Replacement workers that became ready, for supervisors and pools |
@@ -883,9 +1312,10 @@ mailbox occupancy directly and sends no message to any actor.
 | `members` | For a group, one `GroupMemberSnapshot` per member in declaration order: `role_index`, `name`, `address`, `status`, `restarts`, `failures`, `unavailable_rejections` and `proxy_mailbox` |
 
 An `EntityFamilySnapshot` holds the hosted type's `name`, its
-`EntityFamilyKind` (`VirtualActors` or `DurableAggregate`), `active_residents`,
-`activations`, `hydration_failures`, `launch_failures`, `capacity_refusals`,
-`forced_retirements` and `peak_hydrations`.
+`EntityFamilyKind` (`VirtualActors`, `DurableAggregate` or `DurableState`),
+`active_residents`, `activations`, `hydration_failures`, `launch_failures`,
+`capacity_refusals`, `evicted_idle`, `forced_retirements` and
+`peak_hydrations`.
 
 ```rust
 use bombay::prelude::*;
@@ -938,6 +1368,11 @@ app.shutdown().await?;
   mailbox was full.
 - With `remote` or `durable`, every snapshot type implements
   `serde::Serialize` and `serde::Deserialize`.
+- Internal durable custodians (`StateTable`, `Projection`, `TableProjection`,
+  `ProjectionSink`, `Saga` cursors, job queues and durable state) run outside `nodes` (surfacing any
+  custodian fault in `ShutdownReport::internal_failures()`); poll
+  `ProjectionRef`, `SinkRef` and `SagaRef` for live projection/saga status,
+  watermarks and failure causes.
 
 ## Raw behaviors
 
@@ -987,7 +1422,7 @@ assert_eq!(retirement, bombay::RetirementAssessment::Established);
 # }
 ```
 
-- The `ActorRef` of a raw behavior dereferences to `LocalClient`, with
+- The `ActorRef` of a raw behavior is its `LocalClient`, with
   `send(message)`, `call(build)` and `recipient()`.
 - `launch` returns `ActorEndpoint<Protocol>`, the launched actor's only
   handle, with `established_recipient()`, `address()`, `termination()`,
@@ -1083,7 +1518,8 @@ app.shutdown().await?;
 `mnesis_fjall::FjallStore`), a `mnesis_store::Store` of one, or a
 `bombay::durable::StoreConfig` that chooses the codec (`JsonCodec` by default),
 a shared namespace, or assigned authority. Registering an aggregate without
-`.store` does not compile.
+`.store` does not compile. `mnesis-fjall` implements the traits a store needs
+here under its `snapshot` and `projection` features, so enable both.
 
 Each ID is one actor that rehydrates from the store on its first command.
 Commands to one ID run one at a time, in arrival order; different IDs run
@@ -1098,7 +1534,10 @@ store. `EntityRef` (in the prelude):
 - `EntityError::Uncertain { command, cause }` reports a write whose outcome is
   unknown; it is never reported as a failure. `recover(command, &[])` reads
   back the recorded answer of a `handle` call, or `None` when no record was
-  seen.
+  seen. `EntityError::NotApplied` is the opposite proof: the store did nothing,
+  for a passing cause, and the same call may be repeated.
+- `handle_job(attempt.delivery(), command)` applies a [job](#job-queues) at most
+  once, and `recover_job` reads back its recorded answer.
 - `state()` reads the current state without writing. `version()` reads the
   current stream version, without replaying events when the entity is cold, and
   `read()` returns both from one turn as `VersionedState { state, version }`.
@@ -1116,6 +1555,21 @@ store. `EntityRef` (in the prelude):
 - `quiesce` needs `StoreConfig::with_migration()`, which compiles only when the
   assigned authority implements `MigrationAuthorityPort`. Without it `quiesce`
   returns `QuiesceError::MigrationUnsupported`.
+
+Every durable error separates what is proven from what is not. A store adapter
+classes each failure as an `ErrorProvenance`: `NotApplied` proves that nothing
+changed and that the same call may be repeated, `Store` claims neither. The
+first becomes the `NotApplied` variant of the call's error. A write that failed
+the other way is `Uncertain`. `StoreConfig::fault_escalation(policy)` decides
+what a storage fault does beyond that error:
+`StoreFaultEscalation::ReturnErrorOnly` (the default) returns it to the caller,
+and `FailClosedShutdown` also stops the application and makes its shutdown
+unclean. A rejection, a version conflict and a `NotApplied` call never escalate.
+A state table, a job queue and a durable state can each override the policy
+with `.fault_escalation(policy)`.
+
+A store written by Bombay 0.27 cannot be used by 0.28. Nothing detects or
+converts one, so start 0.28 on a new store.
 
 Aggregates that share one store with dedicated streams share one key space, so
 their IDs must not collide. `Hosted` (in the prelude) gives one aggregate its
@@ -1212,23 +1666,224 @@ app.shutdown().await?;
   `ProjectionRef::failure` returns the cause. A store error also makes shutdown
   unclean, and stops the application under `StoreFaultEscalation::FailClosedShutdown`.
 
+### Job queues
+
+`App::job_queue` hosts work that must survive a restart: calls to another
+system, transfers between aggregates, timers. A `JobQueueSchema` names the queue
+and its payload, and a `JobWorker` runs one attempt. Jobs are rows of the
+application's store. Most are derived from committed events: a `JobSource` turns
+each event of an aggregate into the jobs it asks for, so no job is lost between
+the commit and the queue.
+
+```rust
+# #[cfg(feature = "durable")]
+# mod job_queue_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use core::convert::Infallible;
+use core::time::Duration;
+
+use bombay::durable::{Cancelled, EntityError, Enqueued};
+use bombay::prelude::*;
+use bombay::time::{sleep, timeout};
+use mnesis::{AggregateState, DomainEvent, Events, Handle};
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum Movement {
+    Sent { to: String, cents: i64 },
+    Received { cents: i64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Balance(i64);
+
+impl AggregateState for Balance {
+    type Event = Movement;
+
+    fn initial() -> Self {
+        Self(0)
+    }
+
+    fn apply(self, movement: &Movement) -> Self {
+        match movement {
+            Movement::Sent { cents, .. } => Self(self.0 - cents),
+            Movement::Received { cents } => Self(self.0 + cents),
+        }
+    }
+}
+
+#[mnesis::aggregate(state = Balance, error = Infallible, id = String)]
+struct Account;
+
+struct Transfer {
+    to: String,
+    cents: i64,
+}
+
+impl Handle<Transfer> for Account {
+    fn handle(_: &Balance, Transfer { to, cents }: Transfer) -> Result<Option<Events<Movement>>, Infallible> {
+        Ok(Some(Events::new(Movement::Sent { to, cents })))
+    }
+}
+
+struct Receive {
+    cents: i64,
+}
+
+impl Handle<Receive> for Account {
+    fn handle(_: &Balance, Receive { cents }: Receive) -> Result<Option<Events<Movement>>, Infallible> {
+        Ok(Some(Events::new(Movement::Received { cents })))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Credit {
+    to: String,
+    cents: i64,
+}
+
+struct Credits;
+
+impl JobQueueSchema for Credits {
+    const NAME: &'static str = "credits";
+    type Payload = Credit;
+}
+
+struct SentMoney;
+
+impl JobSource<Credits> for SentMoney {
+    type Event = Movement;
+
+    fn changes(&self, event: &ProjectedEvent<Movement>) -> impl IntoIterator<Item = JobChange<Credits>> {
+        match &event.event {
+            Movement::Sent { to, cents } => {
+                let credit = Credit { to: to.clone(), cents: *cents };
+                Some(JobChange::Enqueue(JobDraft::new(credit)))
+            }
+            Movement::Received { .. } => None,
+        }
+    }
+}
+
+struct Crediting {
+    accounts: Entities<Account>,
+}
+
+impl JobWorker<Credits> for Crediting {
+    type Error = EntityError<Account>;
+
+    async fn run(&self, attempt: JobAttempt<Credit>) -> Result<JobOutcome, Self::Error> {
+        let Credit { to, cents } = attempt.payload();
+        let recipient = self.accounts.get(to.clone());
+        let _applied = recipient.handle_job(attempt.delivery(), Receive { cents: *cents }).await?;
+        Ok(JobOutcome::Done)
+    }
+}
+
+async fn holds(account: &EntityRef<Account>, balance: Balance) -> Result<(), EntityError<Account>> {
+    while account.state().await? != balance {
+        sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let timings = JobTimings::standard(Duration::from_secs(30))?;
+let app = App::new()
+    .store(InMemoryStore::new())
+    .actor(Account)
+    .job_queue_with(move |started| {
+        let worker = Crediting { accounts: started.entities() };
+        JobQueueHosting::<Credits, _>::new(worker, timings).fed_by::<Account, _>(SentMoney)
+    })
+    .start()
+    .await?;
+let alice = app.entity::<Account, _>("alice");
+let sent = alice.handle(Transfer { to: "bob".to_owned(), cents: 3 }).await?;
+assert_eq!(sent, Decision::Changed(Balance(-3)));
+let bob = app.entity::<Account, _>("bob");
+timeout(Duration::from_secs(10), holds(&bob, Balance(3))).await??;
+
+// A caller can also enqueue a job, and cancel it by its unique key.
+let credits: JobQueue<Credits> = app.job_queue();
+let bonus = UniqueKey::new(b"bonus-bob".as_slice())?;
+let year_2100 = PersistentTimestamp::from_unix_millis(4_102_444_800_000);
+let draft = JobDraft::new(Credit { to: "bob".to_owned(), cents: 1 })
+    .scheduled(JobSchedule::At(year_2100))
+    .unique(bonus.clone());
+let Enqueued::Created(id) = credits.enqueue(draft).await? else {
+    return Err("no job held this key".into());
+};
+assert_eq!(credits.cancel(&bonus).await?, Cancelled::Removed(id));
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# job_queue_example::run().await?;
+# Ok(())
+# }
+```
+
+- A job runs at least once. `EntityRef::handle_job` applies it to an aggregate
+  at most once: a delivery that committed before is answered from its record. A
+  worker that calls another system passes `attempt.delivery().id()` and
+  `occurrence()` as that system's idempotency key. `attempt.prior()` is
+  `PriorAttempt::Unresolved` once an earlier attempt of the occurrence ended
+  without an outcome: an `Err`, a panic, a timeout or a lost process. It stays so
+  through later `Retry` outcomes, because none of them says what that attempt
+  did. The attempt owns its `delivery()` and `payload()`; `into_parts()` moves
+  both out.
+- `JobOutcome` is `Done`, `Retry`, `Later(delay)`, which gives the attempt back,
+  or `Discard(reason)`. An `Err`, a panic and an attempt that ran out of time
+  are tried again like `Retry`. `RetryPolicy::standard()` waits from one second up to five
+  minutes and allows 20 attempts; `.retry(policy)` changes it for the queue or
+  for one `JobDraft`.
+- `JobTimings::standard(attempt_timeout)` holds a claimed job for 60 s at a time,
+  allows 5 s of clock skew between processes and keeps finished jobs for 24
+  hours. `with_lease`, `with_max_clock_skew`, `with_retain_settled` and
+  `with_max_deferrals` change it.
+- `JobSchedule` is `Now`, `At(instant)`, or `Every { first, period, missed }` for
+  a repeating job, where `MissedTicks` says what happens to ticks missed while no
+  process ran.
+- A draft with a `.unique(key)` replaces the live job that holds the key, which
+  is how an event moves a timer; `JobChange::Cancel(key)` removes it. A draft with
+  `.idempotent(key)` is enqueued once: a second one returns `AlreadyQueued` or
+  `AlreadySettled`.
+- `changes` must be pure. The first start of a queue with sources on a store
+  that already holds events needs `.intake_start(..)`: `IntakeStart::Beginning`
+  runs the jobs of those events and `Head` skips them. Without it the start fails
+  with `JobQueueRefusal::IntakeStartRequired`. `fed_by_family` reads an aggregate
+  hosted under `Account.family(name)`.
+- Several processes may host one queue on one store: each due job is claimed by
+  one of them at a time. `.max_running(n)` bounds the attempts in one process, 16
+  by default.
+- `JobQueueError::NotApplied`, `Rejected`, `Contended`, `Encode` and `Read` prove
+  that nothing was written; `Uncertain` means the write may have committed.
+- `ManualPersistentClock` from `bombay::ports::job` moves time by hand in tests:
+  pass its `clock()` to `.clock(..)`.
+- With `remote`, `bombay::remote::ZenohJobTransport` is a `JobWorker` that sends
+  each job to the peer a `JobPeerResolver` names, and a `JobResponder` receives it
+  there. A job is done once its recipient reports a durable commit.
+
 ### Sagas
 
 A `mnesis::Saga` is an aggregate that reacts to events other families commit.
 `App::saga` hosts one: its cursor follows the store's log, offers each event to
-the saga instance it correlates to, and publishes the commands the saga asks for
-through an outbox transport:
+the saga instance it correlates to, and runs the commands the saga asks for as
+jobs of a [job queue](#job-queues):
 
 ```rust
 # #[cfg(feature = "durable")]
 # mod saga_example {
 # use bombay_durable_drivers::memory as mnesis_inmemory;
 use core::convert::Infallible;
+use core::time::Duration;
 
 use bombay::ports::identity::ProtocolName;
-use bombay::ports::outbox::{
-    OutboxDispatch, OutboxTransportPort, PublicationConfirmation, PublicationOutcome,
-};
 use bombay::prelude::*;
 use mnesis::{AggregateState, DomainEvent, Events, Message, React, Saga};
 use mnesis_inmemory::InMemoryStore;
@@ -1298,18 +1953,29 @@ impl React<OrderEvent> for Billing {
 
 struct Charges;
 
-impl OutboxTransportPort for Charges {
+impl JobQueueSchema for Charges {
+    const NAME: &'static str = "charges";
+    type Payload = Charge;
+}
+
+struct Charging;
+
+impl JobWorker<Charges> for Charging {
     type Error = Infallible;
 
-    async fn publish(&self, _dispatch: &OutboxDispatch) -> Result<PublicationOutcome, Infallible> {
-        // Hand `_dispatch.intent().payload()`, the encoded `Charge`, to the charging system.
-        Ok(PublicationOutcome::Confirmed(PublicationConfirmation::ExternalEffectConfirmed))
+    async fn run(&self, attempt: JobAttempt<Charge>) -> Result<JobOutcome, Infallible> {
+        // Hand the charge to the charging system here, under the job's ID.
+        let Charge { order, cents } = attempt.payload();
+        println!("charge {cents} cents for {order}");
+        Ok(JobOutcome::Done)
     }
 }
 
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 let name = |raw: &str| ProtocolName::try_from(Box::<str>::from(raw)).expect("a valid name");
-let billing = SagaHosting::new(Billing, name("billing"), Charges)
+let timings = JobTimings::standard(Duration::from_secs(30))?;
+let billing = SagaHosting::new(Billing, name("billing"))
+    .on_queue(JobQueueHosting::<Charges, _>::new(Charging, timings))
     .react_from_family::<OrderEvent, 0>(name("orders"));
 let app = App::new().store(InMemoryStore::new()).saga(billing).start().await?;
 let billing = app.saga::<Billing, _>();
@@ -1335,14 +2001,18 @@ app.shutdown().await?;
   answered from the stored receipt and `react` is not called for it.
 - One cursor owns a saga family on a store. A later start of the same family
   takes the cursor over; the earlier one publishes
-  `SagaCursorStatus::Superseded`, stops reacting and publishing, and reports no
-  failure.
+  `SagaCursorStatus::Superseded`, stops reacting, and reports no failure. Every
+  process that hosts the saga keeps running its jobs.
+- `on_queue(queue)` hosts the saga's queue together with the saga, so it is not
+  registered a second time; `app.job_queue::<Charges, _>()` finds it. Its payload
+  is the command, or a type `From` it. `on_queue_with(queue, router)` lets a
+  `SagaRouter` choose each command's `JobDraft`: its schedule, its unique key, its
+  retry policy.
 - `react_from_family::<E, N>` names the saga's `React<E, N>` implementation.
   `react_from_family_events` reads only the named event types of a family, and
   two reactions may share a family when their names do not overlap.
 - `SagaHosting::correlated` maps correlation keys to instance IDs with a
-  `SagaCorrelator`; `with_router` chooses each command's outbox route with a
-  `SagaRouter`. `checkpoint_every`, `snapshot_every`, `capacity`, `directory`
+  `SagaCorrelator`. `checkpoint_every`, `snapshot_every`, `capacity`, `directory`
   and `idle_passivate_after` tune the cursor and the saga family. When the
   family is at `capacity`, the cursor retires the settled instance it used least
   recently (or another resident hosted by a `SagaRef` read) to host the next one.
@@ -1361,7 +2031,7 @@ app.shutdown().await?;
 ### Operational state tables
 
 State that is inherently mutable, ephemeral, range-indexed or TTL-expiring
-(replay nonces, leases, delete-on-ack queues, mutable directory entries) shares
+(replay nonces, leases, cached replies, mutable directory entries) shares
 the application's store through `App::state_table` without append-only event
 growth and without importing database drivers into domain crates:
 
@@ -1378,21 +2048,37 @@ impl StateTableSchema for Nonces {
     const NAME: &'static str = "nonces";
 }
 
+struct Replies;
+
+impl StateTableSchema for Replies {
+    const NAME: &'static str = "replies";
+}
+
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 let app = App::new()
     .store(InMemoryStore::new())
     .state_table(StateTableHosting::<Nonces>::new())
+    .state_table(StateTableHosting::<Replies>::new())
     .start()
     .await?;
 let nonces: StateTable<Nonces> = app.state_table();
+let replies: StateTable<Replies> = app.state_table();
 let key = TableKey::try_from(b"jti-1".as_slice())?;
 let mut batch = TableBatchBuilder::new();
 batch
     .expect(key.clone(), ExpectedEntry::Absent)
     .put(key.clone(), Bytes::from_static(b"seen"), Some(ExpiryTick::from_raw(60)));
-nonces.commit(batch.build()?).await?;
-let stored = nonces.get(&key).await?.expect("entry committed");
+let mut reply = TableBatchBuilder::new();
+reply.put(key.clone(), Bytes::from_static(b"accepted"), None);
+// Both tables change, or neither does.
+let changes = TableChanges::new().with(&nonces, batch.build()?).with(&replies, reply.build()?);
+assert_eq!(app.commit_tables(changes).await?.len(), 2);
+
+let stored = nonces.get_live(&key, ExpiryTick::from_raw(59)).await?.expect("not expired yet");
 assert_eq!(stored.value.as_ref(), b"seen");
+assert_eq!(nonces.get_live(&key, ExpiryTick::from_raw(60)).await?, None);
+let stored = replies.get(&key).await?.expect("committed with the nonce");
+assert_eq!(stored.value.as_ref(), b"accepted");
 app.shutdown().await?;
 # Ok(())
 # }
@@ -1410,18 +2096,133 @@ app.shutdown().await?;
   `StateTable<T>` directly.
 - `get(&key)`, `scan(range, limit)` and `scan_expired(as_of, after, limit)` read
   entries and TTL-indexed expirations in deterministic key / `(expires_at, key)`
-  order.
+  order. `get` and `scan` never consult a clock and return expired rows until
+  they are swept. `get_live(&key, as_of)` and `scan_live(range, limit, as_of)`
+  leave out the rows expired at `as_of`; a page of `scan_live` may hold fewer
+  rows than `limit` and still have a continuation. A row is expired from its
+  `expires_at` tick on.
+- An `ExpiryTick` counts milliseconds since the Unix epoch wherever Bombay
+  writes one. Your own tables may use another scale, as the example does.
 - `commit(batch)` evaluates all `TableBatchBuilder` preconditions
-  (`expect(key, ExpectedEntry::Absent | Revision(..) | Present)`, where `Present`
-  requires the row to exist at any revision) and mutations (`put`, `delete`,
+  (`expect(key, ExpectedEntry::Absent | Revision(..) | Present | AbsentOrExpired(as_of))`,
+  where `Absent` tests for the physical row, `Present` accepts any revision and
+  `AbsentOrExpired` also accepts a row expired at `as_of`) and mutations (`put`, `delete`,
   `delete_range`) atomically in one transaction. Proven CAS or size rejections return
   `StateTableError::Rejected(TableRejection)` without tripping store-fault
-  escalation; pre-admission shutdown returns `StateTableError::Stopped`; and an
+  escalation; pre-admission shutdown returns `StateTableError::Stopped`; a commit
+  the store proves it did not apply returns `StateTableError::NotApplied`, does
+  not escalate and may be repeated; and any other
   adapter storage fault during commit returns `StateTableError::Uncertain` and
-  escalates under `StoreFaultEscalation::FailClosedShutdown`.
+  escalates under the table's effective `StoreFaultEscalation` policy (inherited
+  from `StoreConfig`, or overridden per table via `.fault_escalation(policy)`).
+- `app.commit_tables(changes)` commits one batch for each of several tables of
+  the store in one atomic write. `CommitTablesError::Rejected { table, .. }` names
+  the table that refused, and no table changed. The strictest
+  `StoreFaultEscalation` among the tables applies.
 - `StateTableHosting::<T>::new()` supports `.with_name(name)`,
-  `.in_namespace(namespace)` and `.max_in_flight(capacity)`. The runtime drains
-  all admitted operations before closing the store on shutdown.
+  `.in_namespace(namespace)`, `.max_in_flight(capacity)` and
+  `.fault_escalation(policy)` (for example, `StoreFaultEscalation::ReturnErrorOnly`
+  on ephemeral caches hosted beside `FailClosedShutdown` aggregates). The runtime
+  drains all admitted operations before closing the store on shutdown.
+
+### Durable state
+
+`App::durable_state` hosts entities whose state is stored whole, one row per ID,
+with no event history. A `DurableState` names the family and its row keys, and a
+`StateCommand` decides against the stored state, purely:
+
+```rust
+# #[cfg(feature = "durable")]
+# mod durable_state_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use bombay::prelude::*;
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Cart {
+    items: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the cart is empty")]
+struct EmptyCart;
+
+impl DurableState for Cart {
+    const NAME: &'static str = "carts";
+    type Id = u64;
+    type Error = EmptyCart;
+
+    fn key(id: &u64) -> TableKey {
+        TableKey::try_from(id.to_be_bytes().as_slice()).expect("eight bytes are a valid key")
+    }
+}
+
+struct Add(String);
+
+impl StateCommand<Cart> for Add {
+    type Reply = usize;
+
+    fn decide(self, stored: Option<&Cart>) -> Result<StateEffect<Cart, usize>, EmptyCart> {
+        let mut items = stored.map_or_else(Vec::new, |cart| cart.items.clone());
+        items.push(self.0);
+        let held = items.len();
+        Ok(StateEffect::persist(Cart { items }, held))
+    }
+}
+
+struct CheckOut;
+
+impl StateCommand<Cart> for CheckOut {
+    type Reply = Vec<String>;
+
+    fn decide(self, stored: Option<&Cart>) -> Result<StateEffect<Cart, Vec<String>>, EmptyCart> {
+        let cart = stored.ok_or(EmptyCart)?;
+        Ok(StateEffect::delete(cart.items.clone()))
+    }
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new()
+    .store(InMemoryStore::new())
+    .durable_state(DurableStateHosting::<Cart>::new())
+    .start()
+    .await?;
+let carts: StateEntities<Cart> = app.durable_states();
+let cart = carts.get(7_u64);
+assert_eq!(cart.ask(Add("tea".to_owned())).await?, 1);
+assert_eq!(cart.read().await?, Some(Cart { items: vec!["tea".to_owned()] }));
+assert_eq!(cart.ask(CheckOut).await?, ["tea"]);
+let refused = cart.ask(CheckOut).await;
+assert!(matches!(refused, Err(DurableStateError::Rejected(EmptyCart))));
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# durable_state_example::run().await?;
+# Ok(())
+# }
+```
+
+- `StateEffect` is `keep(reply)`, `persist(state, reply)` or `delete(reply)`. The
+  caller gets the reply once the write is confirmed. `.expiring_at(instant)` lets
+  the row expire, and a command then sees `None`.
+- `.with_job(&queue, JobChange::Enqueue(draft))` enqueues or cancels a job of a
+  `JobQueue` in the same atomic write as the state change. The command carries the
+  `JobQueue` it needs.
+- Commands to one ID run one at a time. A command is not deduplicated: one that is
+  sent again runs again, so keep an idempotency key in the state where that
+  matters.
+- `Superseded` means that another process wrote the row; nothing was written, and
+  the next command reads it afresh. `NotApplied` and `NotRun` also prove that
+  nothing was written, and `Uncertain` means that the command may have been.
+- A row records `DurableState::SCHEMA_VERSION`. There is no migration: a row
+  written under another version is refused as `SchemaMismatch`.
+- `DurableStateHosting` supports `in_namespace`, `capacity`, `max_in_flight`,
+  `idle_passivate_after`, `clock` and `fault_escalation`.
 
 ### Disk-backed table projections
 
@@ -1484,10 +2285,10 @@ impl TableProjector for AliasByOwnerProjector {
     type Tables = AliasByOwnerTable;
     type Error = mnesis_store::table::TableKeyError;
 
-    async fn plan_batch<'a>(
-        &'a self,
-        _tables: &'a ProjectionTables<'a, Self::Tables>,
-        batch: &'a [ProjectedEvent<Self::Event>],
+    async fn plan_batch(
+        &self,
+        _tables: &ProjectionTables<'_, Self::Tables>,
+        batch: &[ProjectedEvent<Self::Event>],
     ) -> Result<TableChangeset<Self::Tables>, Self::Error> {
         let mut changes = TableChangeset::new();
         for item in batch {
@@ -1532,13 +2333,21 @@ app.shutdown().await?;
 # }
 ```
 
+- Startup catches up the whole `$all` backlog (including any
+  `ProjectionSchemaPolicy::RebuildOnMismatch` table clear and rebuild) before
+  the next registration starts or `PreparedApp` returns, then follows live
+  commits until shutdown.
 - `TableProjectionOwner::SharedSingleCheckpoint` coordinates a shared durable
   checkpoint and shared projected tables across writers via optimistic
   checkpoint CAS; `TableProjectionOwner::ReplicaScoped(replica)` gives each
   replica its own durable checkpoint and replica-scoped table keys.
 - `app.projected_table::<T, _>()` returns a `ReadOnlyStateTable<T>` only: the
   projector owns all writes to `P::Tables`, and registering the same table
-  schema twice fails startup.
+  schema twice fails startup. If a live projector later enters
+  `ProjectionStatus::Failed`, `ReadOnlyStateTable<T>` continues serving the last
+  committed rows; security-sensitive readers must verify
+  `sink.status() == ProjectionStatus::Live` (or await `sink.catch_up(timeout)`,
+  which fails if the projection entered `Failed`).
 - Under `ProjectionSchemaPolicy::RebuildOnMismatch`, `ProjectionTables` masks
   stale pre-rebuild rows until the first atomic table-clear + checkpoint commit
   succeeds.
@@ -1841,8 +2650,9 @@ schema version, typed client and each method's permission and mutability.
 implements `RemoteProtocol` for every type argument without the `impl`'s
 bounds, so a caller-only node names `struct Directory<S = ()>` as
 `app.remote::<Directory>(peer)`; put bounds on the `impl`, not on the struct.
-Arguments and outputs travel as JSON, so each must be a concrete type
-implementing `serde::Serialize` and `serde::Deserialize`. Every `&self` /
+Arguments and outputs travel as JSON by default (`wire = "json"`), or as
+binary CBOR with `#[bombay::actor(remote, wire = "binary")]`, so each must be
+a concrete type implementing `serde::Serialize` and `serde::Deserialize`. Every `&self` /
 `&mut self` method of that impl is callable by every verified peer, so an impl
 mixing `pub` and private methods does not compile: keep private helpers in a
 separate `impl` block. Methods default to `OperationPermission::Send`
@@ -1862,8 +2672,8 @@ methods default to `Mutating`. Mark an `async fn(&self)` that changes nothing
 `administer` method.
 
 `#[bombay(permission = ...)]` is rejected on non-remote actors and on items
-other than `&self` / `&mut self` methods, and remote method names cannot shadow
-`RemoteRef`'s `with_timeout` or `via`.
+other than `&self` / `&mut self` methods, and a remote method cannot take the name of
+one of `RemoteRef`'s own, such as `with_timeout`, `via` or `remote_caller`.
 `.actor(actor.expose())`, `.actor(actor.workers(n).expose())`,
 `.actor(actor.supervise().expose())` or
 `.actor(actor.every(interval, tick).expose())` declares the actor's route once the
@@ -1876,7 +2686,7 @@ through `app.actor::<A, _>()`.
 (re-exported from `bombay::ports::identity` alongside `AuthorizationDenial`,
 `DeploymentId`, `ForwardingHop`, `ForwardingLimits`, `ForwardingProvenance`,
 `ForwardingRefusal`, `IdentityStartupError` and `OperationPermission`), returns a
-cloneable `RemoteRef` that dereferences to a typed client with one async method
+cloneable `RemoteRef`, the actor's generated remote client, with one async method
 per actor method. `.with_timeout(duration)` overrides the default call wait
 (`DEFAULT_CALL_TIMEOUT`), and `.via(gateway_aid)` routes every call on that
 reference through a two-hop authenticated forwarding gateway (`C -> G -> T`),
@@ -2015,23 +2825,125 @@ actor. A subscription that the application's identity refuses fails
 `App::start`. One that ends later, or does not open after a restart, reaches
 `on_notice` and leaves the actor serving its calls.
 
+### Publishing committed events
+
+With `durable` as well, `bombay::remote::TopicProducer` publishes the committed
+events of one aggregate family to a topic. It is a `ProjectionSink`, so its
+progress is checkpointed and a restart continues where it stopped (`TopicProducer`
+catches up with `SinkCatchUp::AfterExposure` so pre-start backlog events publish
+only after `Identity::expose` opens the mesh):
+
+```rust,no_run
+# #[cfg(all(feature = "durable", feature = "remote"))]
+# mod topic_producer_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use core::convert::Infallible;
+
+use bombay::ports::identity::ProtocolName;
+use bombay::prelude::*;
+use bombay::remote::{TopicEvent, TopicName, TopicProducer, TopicPublisherConfig};
+use mnesis::{AggregateState, DomainEvent, Events, Handle};
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum OrderEvent {
+    Paid { cents: u64 },
+}
+
+#[derive(Clone, Debug)]
+struct OrderState;
+
+impl AggregateState for OrderState {
+    type Event = OrderEvent;
+
+    fn initial() -> Self {
+        Self
+    }
+
+    fn apply(self, _: &OrderEvent) -> Self {
+        self
+    }
+}
+
+#[mnesis::aggregate(state = OrderState, error = Infallible, id = String)]
+struct Order;
+
+struct Pay(u64);
+
+impl Handle<Pay> for Order {
+    fn handle(_: &OrderState, Pay(cents): Pay) -> Result<Option<Events<OrderEvent>>, Infallible> {
+        Ok(Some(Events::new(OrderEvent::Paid { cents })))
+    }
+}
+
+/// What subscribers receive, instead of the private event.
+#[derive(Deserialize, Serialize)]
+struct Payment {
+    cents: u64,
+}
+
+# pub async fn run(identity: impl MeshIdentity) -> Result<(), Box<dyn std::error::Error>> {
+let orders = ProtocolName::try_from(Box::<str>::from("orders")).expect("a valid name");
+let only_orders = ProjectionStreamFilter::Families([orders.clone()].into());
+let producer = ProtocolName::try_from(Box::<str>::from("payments")).expect("a valid name");
+let topic = TopicName::try_from("orders/payments").expect("a topic name");
+let app = App::new()
+    .store(InMemoryStore::new())
+    .identity(identity)
+    .actor(Order.family(orders))
+    .topic_publisher::<TopicEvent<Payment>>(topic, TopicPublisherConfig::ephemeral())
+    .projection_sink_with(move |started| {
+        let publisher = started.topic_publisher::<TopicEvent<Payment>, _>();
+        let payments = TopicProducer::<Order, Payment, _, _>::new(
+            publisher,
+            |event: &ProjectedEvent<OrderEvent>| {
+                let OrderEvent::Paid { cents } = &event.event;
+                Some(Payment { cents: *cents })
+            },
+        );
+        ProjectionSinkHosting::new(producer, ProjectionOwner::SingleProcess, payments)
+            .filter(only_orders)
+    })
+    .start()
+    .await?;
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# fn main() {}
+```
+
+- An event for which the function returns `None` stays private.
+- Delivery is at least once, in version order within each stream. Subscribers see
+  repeats and deduplicate on `(TopicEvent::stream, TopicEvent::version)`. A mesh
+  sequence number cannot do that, because a restarted producer starts a new
+  sequence.
+- The sink's `ProjectionStreamFilter` must select only streams of that aggregate.
+
 ## Imports and sources
 
 `bombay::prelude::*` holds the names the examples above use, among them
 `App`, `ActorRef`, `ActorAnswer`, `Answer`, `PipeRefusal`, `ActorExt`,
 `KeyedPoolRef`, `LocalCallError`, `Reply`, `Snapshot`, `SnapshotReader`,
-`SnapshotWriter`, `SupervisorGroup`, `StopOnShutdown`, with
-`durable` `Decision`, `Entities`, `EntityRef`, `Hosted`, `ProjectionHosting`,
+`SnapshotWriter`, `SupervisorGroup`, `StopOnShutdown`, `calls`, `BatchLimits`,
+`BatchedCall`, `RatePolicy`, `PubSubHosting`, `PubSubRef`, with
+`durable` `Decision`, `DurableState`, `DurableStateHosting`, `Entities`,
+`EntityRef`, `Hosted`, `JobDraft`, `JobQueue`, `JobQueueHosting`,
+`JobQueueSchema`, `JobSource`, `JobTimings`, `JobWorker`, `ProjectionHosting`,
 `ProjectionOwner`, `ProjectionRef`, `ProjectionSink`, `ProjectionSinkHosting`,
 `ReadOnlyEntities`, `ReadOnlyStateTable`, `SagaHosting`, `SagaRef`, `SinkRef`,
-`StateTable`, `StateTableHosting`, `StateTableSchema`, `StoreConfig`,
-`TableBatchBuilder`, `TableChangeset`, `TableKey`, `TableProjectionHosting`,
+`StateCommand`, `StateEffect`, `StateTable`, `StateTableHosting`,
+`StateTableSchema`, `StoreConfig`, `TableBatchBuilder`, `TableChanges`,
+`TableChangeset`, `TableKey`, `TableProjectionHosting`,
 `TableProjectionOwner` and `TableProjector`, with `remote`
 `MeshIdentity`, `RemoteActor`, `RemoteProtocol`, `RemoteCallError` and
 `RemoteRef`, and the
 Behavior authoring vocabulary (`Actions`,
 `BehaviorActed`, ...). Other names come from the crate root or
-`bombay::behavior`.
+`bombay::behavior`. `bombay::ports` holds only contracts. The in-memory
+placement authority, live grants and restore checks are in `bombay::placement`,
+and the local receipt mint `Identity` is in `bombay::identity`.
 
 | Topic | Source | Executed by |
 | --- | --- | --- |
@@ -2039,14 +2951,18 @@ Behavior authoring vocabulary (`Actions`,
 | Hosting: runtime, signals, blocking, time, snapshots | [`application/runtime.rs`](../crates/bombay/src/application/runtime.rs), [`signal.rs`](../crates/bombay/src/application/signal.rs), [`blocking.rs`](../crates/bombay/src/application/blocking.rs), [`time.rs`](../crates/bombay/src/application/time.rs), [`snapshot.rs`](../crates/bombay/src/application/snapshot.rs) | [`tests/host_runtime.rs`](../crates/bombay/tests/host_runtime.rs), [`tests/host_signals.rs`](../crates/bombay/tests/host_signals.rs), [`renamed-downstream`](../tests/renamed-downstream/tests/renamed.rs) |
 | Method actors, calls, `Answer::then`, `Answer::pipe` | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`application/answer.rs`](../crates/bombay/src/application/answer.rs), [`application/answer/pipe.rs`](../crates/bombay/src/application/answer/pipe.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs), [`tests/app_actor_answer.rs`](../crates/bombay/tests/app_actor_answer.rs), [`tests/answer_pipe.rs`](../crates/bombay/tests/answer_pipe.rs) |
 | Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs), [`application/keyed_pool.rs`](../crates/bombay/src/application/keyed_pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs), [keyed-pool](../examples/keyed-pool/src/main.rs), [`tests/app.rs`](../crates/bombay/tests/app.rs) |
+| Batching, rate limits, held calls | [`application/batch_pool.rs`](../crates/bombay/src/application/batch_pool.rs), [`application/rate_limited.rs`](../crates/bombay/src/application/rate_limited.rs), [`application/stash.rs`](../crates/bombay/src/application/stash.rs) | [`application_whitebox/`](../crates/bombay/tests/application_whitebox) |
+| Publish and subscribe | [`application/pubsub.rs`](../crates/bombay/src/application/pubsub.rs) | [`application_whitebox/pubsub.rs`](../crates/bombay/tests/application_whitebox/pubsub.rs) |
 | Supervision | [`application/supervision.rs`](../crates/bombay/src/application/supervision.rs) | [supervision](../examples/supervision/src/main.rs) |
 | Supervisor groups | [`application/supervisor_group/`](../crates/bombay/src/application/supervisor_group/mod.rs) | [`tests/app_supervisor_group.rs`](../crates/bombay/tests/app_supervisor_group.rs), [`renamed-downstream`](../tests/renamed-downstream/tests/renamed.rs) |
 | Inspection | [`application/inspect.rs`](../crates/bombay/src/application/inspect.rs), [`application/custody.rs`](../crates/bombay/src/application/custody.rs) | [`tests/app_inspect.rs`](../crates/bombay/tests/app_inspect.rs) |
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
 | Aggregates (`Entities<A>`, `EntityRef<A>`) | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs), [`tests/entities_backend_erasure.rs`](../crates/bombay/tests/entities_backend_erasure.rs) |
 | Projections, table projections, external sinks | [`durable/projection.rs`](../crates/bombay/src/durable/projection.rs), [`durable/table_projection.rs`](../crates/bombay/src/durable/table_projection.rs), [`durable/projection_sink.rs`](../crates/bombay/src/durable/projection_sink.rs), [`application/projection.rs`](../crates/bombay/src/application/projection.rs), [`application/table_projection.rs`](../crates/bombay/src/application/table_projection.rs), [`application/projection_sink.rs`](../crates/bombay/src/application/projection_sink.rs) | [`tests/app_projection.rs`](../crates/bombay/tests/app_projection.rs), [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
+| Job queues | [`ports/job.rs`](../crates/bombay/src/ports/job.rs), [`durable/job.rs`](../crates/bombay/src/durable/job.rs), [`application/job_queue.rs`](../crates/bombay/src/application/job_queue.rs) | [`durable_whitebox/job_runner.rs`](../crates/bombay/tests/durable_whitebox/job_runner.rs), [`tests/durable_conformance.rs`](../crates/bombay/tests/durable_conformance.rs) |
 | Sagas | [`durable/saga.rs`](../crates/bombay/src/durable/saga.rs), [`application/saga.rs`](../crates/bombay/src/application/saga.rs) | [`tests/app_saga.rs`](../crates/bombay/tests/app_saga.rs), [`tests/app_saga_faults.rs`](../crates/bombay/tests/app_saga_faults.rs), [`tests/durable_triad_scale.rs`](../crates/bombay/tests/durable_triad_scale.rs) |
 | Operational state tables (`StateTable<T>`) | [`durable/state_table.rs`](../crates/bombay/src/durable/state_table.rs), [`application/state_table.rs`](../crates/bombay/src/application/state_table.rs) | [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
+| Durable state (`StateEntities<M>`) | [`durable/durable_state.rs`](../crates/bombay/src/durable/durable_state.rs), [`application/durable_state.rs`](../crates/bombay/src/application/durable_state.rs) | [`durable_whitebox/durable_state_row.rs`](../crates/bombay/tests/durable_whitebox/durable_state_row.rs) |
 | HTTP | [`application/http.rs`](../crates/bombay/src/application/http.rs) | [axum](../examples/axum/src/main.rs) |
 | Remote | [`application/remote.rs`](../crates/bombay/src/application/remote.rs), [`remote/mesh.rs`](../crates/bombay/src/remote/mesh.rs), [`remote/forwarding.rs`](../crates/bombay/src/remote/forwarding.rs) | [remote-counter](../examples/remote-counter/src/main.rs), [`tests/remote_app.rs`](../crates/bombay/tests/remote_app.rs) |
 | Deterministic simulation, `bombay::testing::sim` | [`testing/mod.rs`](../crates/bombay/src/testing/mod.rs), [`sim/`](../crates/bombay/src/sim/mod.rs) | its module doctest, [`tests/cluster_sim_transport.rs`](../crates/bombay/tests/cluster_sim_transport.rs) |

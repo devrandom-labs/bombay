@@ -1822,4 +1822,77 @@ git add . && git commit --quiet --message 'Standard Error source and cfg(test) M
   --trailer "Skills: $bombay_skill" --trailer "Reuse: bombay-engine"
 expect 0 "Box<dyn std::error::Error> and #[cfg(test)] Mutex do not trigger actor-purity-ratchet" '' 'actor-purity-ratchet'
 
+# Each stricter counter names what it caught, so a case fails when its pattern goes.
+ratchet() {
+  git add . && git commit --quiet --message "$1" --trailer "Skills: $bombay_skill" --trailer "Reuse: bombay-engine"
+}
+branch
+cat > crates/bombay/src/local/aliased.rs <<'RUST'
+use parking_lot::Mutex as ParkingMutex;
+pub struct Aliased { lock: ParkingMutex<u8> }
+RUST
+ratchet 'Lock behind an alias'
+expect 1 "an aliased lock type counts as a raw lock" '^  raw-lock: 0 -> 1 (+1)$'
+
+branch
+cat > crates/bombay/src/local/spawning.rs <<'RUST'
+pub fn start(tasks: &mut JoinSet<()>, runtime: &Handle) {
+    tasks.spawn(async {});
+    runtime.spawn_blocking(|| ());
+    let _child = command.spawn();
+}
+RUST
+ratchet 'Tasks beside the driver'
+expect 1 "JoinSet and blocking tasks count as raw spawns, a process does not" '^  raw-tokio-spawn: 0 -> 2 (+2)$'
+
+branch
+mkdir -p crates/bombay/src/local/holder
+cat > crates/bombay/src/local/holder.rs <<'RUST'
+pub struct Failure { source: Box<dyn Error + Send + Sync>, other: Arc<dyn Error> }
+#[cfg(all(test, not(layer_check)))]
+#[path = "holder/fakes.rs"]
+mod fakes;
+#[cfg(test)]
+pub(crate) mod doubles;
+RUST
+for file in fakes doubles lock_tests; do
+  printf '%s\n' 'struct Held { port: Box<dyn Port>, lock: Mutex<u8> }' > "crates/bombay/src/local/holder/$file.rs"
+done
+ratchet 'Bare Error causes and test-only files'
+expect 0 "a bare dyn Error and files only test builds include are not production" '' 'actor-purity-ratchet'
+printf '%s\n' '#[cfg(any(test, feature = "testing"))]' 'mod doubles;' >> crates/bombay/src/local/mod.rs
+printf '%s\n' '#[path = "holder/doubles.rs"]' 'mod shipped;' >> crates/bombay/src/local/mod.rs
+ratchet 'A test double also ships'
+expect 1 "a file that a production module also includes counts" '^  raw-lock: 0 -> 1 (+1)$'
+
+branch
+mkdir -p crates/bombay/src/ports
+cat > crates/bombay/src/ports/mod.rs <<'RUST'
+//! Never tokio::spawn or Mutex<u8> here.
+mod clock;
+pub use clock::Clock;
+pub use crate::domain::placement::READY;
+RUST
+cat > crates/bombay/src/ports/clock.rs <<'RUST'
+pub trait Clock { async fn now(&self) -> u64; }
+#[cfg(test)]
+mod tests {
+    fn fake() { let _clock = tokio::sync::Mutex::new(1); }
+}
+RUST
+ratchet 'A thin port'
+expect 1 "a port of contracts passes the thin-ports checks" 'ports-impl-lines' 'error\[thin-ports'
+for broken in \
+  'pub struct Held { lock: AsyncRwLock<u8> }|holds a lock' \
+  'pub type Ticks = tokio::time::Interval;|names tokio' \
+  'pub async fn wait() {}|has an async fn with a body' \
+  'pub use crate::local::Engine;|re-exports a path outside ports/ and domain/' \
+  'pub use super::super::local::Engine;|re-exports a path outside ports/ and domain/'; do
+  branch
+  mkdir -p crates/bombay/src/ports
+  printf '%s\n' "${broken%|*}" > crates/bombay/src/ports/clock.rs
+  ratchet 'A thick port'
+  expect 1 "a port that ${broken#*|} fails" "^  crates/bombay/src/ports/clock.rs:1: ${broken#*|}$"
+done
+
 echo "step-test: all cases pass"

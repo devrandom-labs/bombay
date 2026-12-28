@@ -8,31 +8,31 @@ use std::sync::Arc;
 
 use mnesis::{Aggregate, Version};
 use mnesis_store::StreamKey;
-use mnesis_store::inbox::{CommandKey, PolicyInbox, PolicyRevision};
+use mnesis_store::inbox::{CommandKey, PolicyRevision};
 
 use crate::domain::durable::Horizon;
 use crate::entity::EntityId;
 use crate::entity::durable::{DurablePort, Progress, SessionUpdate, sealed};
 use crate::ports::identity::ProtocolName;
-use crate::ports::outbox::OwnedStreamScope;
+use crate::ports::job::JobQueueName;
 
-use super::error_cause::SharedError;
 use super::family_port::ErasedCommand;
+use super::job::recipient::{self, OwnJobStop};
 use super::ledger::{self, Point, Window};
 use super::migration::NoMigration;
 pub use super::mnesis_types::{AuthorityError, Evidence, RecordError, Resolution};
 pub(super) use super::mnesis_types::{Cache, Claim, Writer};
-pub(crate) use super::namespace::{Assigned, FamilyPort, StreamScope, Streams};
+pub(crate) use super::namespace::{Assigned, FamilyPort, StreamAddressing, StreamScope, Streams};
 pub use super::namespace::{AssignedKeys, Namespace, ScopeError};
-use super::outbox::{MnesisOutbox, OutboxStreamAddressing};
 use super::placement::{Assignments, Holder, PlacementScope};
-use super::reminder::{MnesisReminders, SharedScopeCache};
 use super::replay::{NoSnapshots, SnapshotPolicy};
 use super::{
-    AdvanceError, CommandGeneration, CommandOffer, DurabilityMode, DurableRequest, EventCodec,
-    Hosted, HostingEpoch, InboxViolation, IssueError, OrdinaryCommandId, Receipts,
+    AdvanceError, CommandGeneration, CommandOffer, DurabilityMode, DurableRequest,
+    DurableStoreBackend, EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError,
+    OrdinaryCommandId, Receipts, TransferError,
 };
 
+mod activate;
 mod attempt;
 mod read;
 
@@ -109,7 +109,6 @@ pub(crate) struct Mnesis<
     pub(super) namespace: Option<Namespace>,
     dedicated_family: Option<ProtocolName>,
     receipts: Receipts,
-    reminder_cache: SharedScopeCache,
     snapshots: Snap,
     aggregate: PhantomData<fn() -> A>,
 }
@@ -123,7 +122,6 @@ impl<Backend, A: Hosted, Codec, Authority, Snap: Clone, Mig> Clone
             namespace: self.namespace.clone(),
             dedicated_family: self.dedicated_family.clone(),
             receipts: self.receipts,
-            reminder_cache: self.reminder_cache.clone(),
             snapshots: self.snapshots.clone(),
             aggregate: PhantomData,
         }
@@ -153,7 +151,6 @@ impl<Backend, A: Hosted, Codec, Authority, Mig>
             namespace,
             dedicated_family,
             receipts: Receipts::Record,
-            reminder_cache: SharedScopeCache::default(),
             snapshots: NoSnapshots,
             aggregate: PhantomData,
         }
@@ -172,7 +169,6 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
             namespace: self.namespace,
             dedicated_family: self.dedicated_family,
             receipts: self.receipts,
-            reminder_cache: self.reminder_cache,
             snapshots,
             aggregate: PhantomData,
         }
@@ -182,61 +178,36 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
         self.family.fault_monitor.is_poisoned()
     }
 
-    pub(crate) fn escalate_fatal_fault(&self) {
-        self.family.fault_monitor.escalate_fatal_fault();
+    /// Report a storage fault this family observed under the store's own policy.
+    pub(crate) fn report_store_fault(&self) {
+        let monitor = &self.family.fault_monitor;
+        let _reaction = monitor.report(monitor.default_policy());
     }
 
-    pub(crate) fn outbox_addressing(&self) -> OutboxStreamAddressing {
-        if let Streams::Shared {
-            namespace: shared_namespace,
-            mode:
-                DurabilityMode::Assigned(Assigned {
+    pub(crate) fn addressing(&self) -> StreamAddressing {
+        if matches!(
+            &self.family.streams,
+            Streams::Shared {
+                mode: DurabilityMode::Assigned(Assigned {
                     keys: AssignedKeys::Existing,
                     ..
                 }),
-        } = &self.family.streams
-        {
-            let effective = self.namespace.as_ref().unwrap_or(shared_namespace);
-            return OutboxStreamAddressing::AssignedExisting {
-                deployment: effective.deployment().clone(),
-                family: effective.family().clone(),
-            };
+                ..
+            }
+        ) {
+            return StreamAddressing::AssignedExisting;
         }
         if let Some(namespace) = &self.namespace {
-            return OutboxStreamAddressing::Namespaced(namespace.clone());
+            return StreamAddressing::Namespaced(namespace.clone());
         }
         if let Some(name) = &self.dedicated_family {
-            return OutboxStreamAddressing::DedicatedFamily(name.clone());
+            return StreamAddressing::DedicatedFamily(name.clone());
         }
-        OutboxStreamAddressing::Dedicated
-    }
-
-    pub(crate) fn outbox(&self) -> MnesisOutbox<Backend>
-    where
-        Backend: PolicyInbox + 'static,
-    {
-        MnesisOutbox::new(self.family.store.clone(), self.outbox_addressing())
-    }
-
-    pub(crate) fn reminders(&self) -> MnesisReminders<Backend> {
-        MnesisReminders::with_shared_cache(
-            self.family.store.clone(),
-            self.outbox_addressing(),
-            self.reminder_cache.clone(),
-        )
-    }
-
-    pub(super) const fn reminder_scope_cache(&self) -> &SharedScopeCache {
-        &self.reminder_cache
-    }
-
-    pub(crate) fn outbox_scope(&self, id: &EntityId<IdOf<A>>) -> OwnedStreamScope {
-        self.outbox_addressing()
-            .scope_for_entity_id(id.get().as_ref())
+        StreamAddressing::Dedicated
     }
 
     pub(super) fn stream_key(&self, id: &EntityId<IdOf<A>>) -> StreamKey {
-        self.outbox_addressing()
+        self.addressing()
             .stream_key_for_entity_id(id.get().as_ref())
     }
 
@@ -248,7 +219,7 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
     }
 }
 
-impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig>
+impl<Backend: DurableStoreBackend, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig>
     Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 {
     /// Install a window on a pristine stream or advance the existing window monotonically.
@@ -269,7 +240,7 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
             .as_ref()
             .is_err_and(AdvanceError::is_fatal_store_fault)
         {
-            self.escalate_fatal_fault();
+            self.report_store_fault();
         }
         result
     }
@@ -286,7 +257,7 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
             .as_ref()
             .is_err_and(AdvanceError::is_fatal_store_fault)
         {
-            self.escalate_fatal_fault();
+            self.report_store_fault();
         }
         result
     }
@@ -299,20 +270,23 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
         let stream = self.stream_key(id);
         let read = match ledger::read_policy(self.family.store.raw(), &stream, None).await {
             Ok(read) => read,
-            Err(cause) => {
-                self.escalate_fatal_fault();
-                return Err(IssueError::Read(SharedError::new(cause)));
+            Err(failure) => {
+                let refused = IssueError::from(failure);
+                if matches!(refused, IssueError::Read(_)) {
+                    self.report_store_fault();
+                }
+                return Err(refused);
             }
         };
         if read.command.is_some() {
-            self.escalate_fatal_fault();
+            self.report_store_fault();
             return Err(IssueError::UnexpectedLookup);
         }
         let Window { current, .. } = match Window::read(stream.as_bytes(), read.policy) {
             Ok(window) => window,
             Err(cause) => {
                 if !matches!(cause, super::PolicyError::Missing) {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 return Err(IssueError::Policy(cause));
             }
@@ -339,17 +313,10 @@ pub(super) struct Offer<'offer> {
     pub(super) key: CommandKey,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct HorizonBounds {
-    pub(super) issued_through: CommandGeneration,
-    pub(super) expired_through: Option<CommandGeneration>,
-}
-
 pub(super) struct Fresh {
     pub(super) epoch: Option<HostingEpoch>,
     pub(super) head: Option<Version>,
     pub(super) revision: PolicyRevision,
-    pub(super) horizon: Option<HorizonBounds>,
 }
 
 pub(super) struct WriterTarget<'scope> {
@@ -379,7 +346,7 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig> sealed::Sealed
 impl<Backend, A, Codec, Authority, Snap, Mig> DurablePort
     for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
@@ -422,25 +389,34 @@ where
                     key: ledger::key(&session.stream, &offer),
                     command: &offer,
                 };
-                self.run(&mut session, &offer, None, progress).await
+                self.run(&mut session, &offer, Turn::Recover, progress)
+                    .await
             }
             DurableRequest::Execute { offer, command } => {
                 let offer = Offer {
                     key: ledger::key(&session.stream, &offer),
                     command: &offer,
                 };
-                self.run(&mut session, &offer, Some(command), progress)
+                self.run(&mut session, &offer, Turn::Execute(command), progress)
                     .await
             }
-            DurableRequest::DeliverReminder { dispatch, command } => {
-                self.deliver_reminder(&mut session, &dispatch, command, progress)
-                    .await
+            DurableRequest::ExecuteOwnJob {
+                queue,
+                offer,
+                command,
+            } => {
+                let offer = Offer {
+                    key: ledger::key(&session.stream, &offer),
+                    command: &offer,
+                };
+                let turn = Turn::ExecuteOwnJob { queue, command };
+                self.run(&mut session, &offer, turn, progress).await
             }
         };
         match run {
             Run::Done(result) => {
                 if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 progress.settle(result);
                 if let Some(writer) = session.writer.as_mut() {
@@ -450,7 +426,7 @@ where
             }
             Run::Drain(result) => {
                 if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 progress.settle(result);
                 SessionUpdate::Drain
@@ -459,6 +435,18 @@ where
             Run::SettledDrain => SessionUpdate::Drain,
         }
     }
+}
+
+/// What one turn on an offer does once the store holds no record of it.
+enum Turn<A: Aggregate> {
+    /// Answer that no record exists.
+    Recover,
+    Execute(ErasedCommand<A>),
+    /// Execute only while `queue` still runs the offered job of this Entity.
+    ExecuteOwnJob {
+        queue: JobQueueName,
+        command: ErasedCommand<A>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -477,7 +465,7 @@ pub(super) enum RunPointMode {
 
 impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
@@ -488,7 +476,7 @@ where
         &self,
         session: &mut Session<A>,
         offer: &Offer<'_>,
-        command: Option<ErasedCommand<A>>,
+        turn: Turn<A>,
         progress: &mut ProgressOf<A>,
     ) -> RunOf<A> {
         let Session { id, stream, writer } = session;
@@ -496,24 +484,26 @@ where
             Ok(scope) => scope,
             Err(cause) => return Run::Done(Resolution::Authority(cause)),
         };
-        let point_mode = match (command.is_some(), writer.is_some()) {
+        let point_mode = match (&turn, writer.is_some()) {
             (_, true) => RunPointMode::Loaded,
-            (false, false) => RunPointMode::InspectUnloaded,
-            (true, false) => RunPointMode::ExecuteUnloaded,
+            (Turn::Recover, false) => RunPointMode::InspectUnloaded,
+            (Turn::Execute(_) | Turn::ExecuteOwnJob { .. }, false) => RunPointMode::ExecuteUnloaded,
         };
         let point = match self.read_run_point(stream, offer, point_mode).await {
             Ok(point) => point,
             Err(result) => return Run::Done(result),
         };
-        if let Err(run) = Self::check_point(writer.as_mut(), &point, command.as_ref()) {
+        if let Err(run) = Self::check_point(writer.as_mut(), &point, &turn) {
             return run;
         }
         let mut fresh = match Self::classify(stream, offer, point) {
             Ok(fresh) => fresh,
             Err(result) => return Run::Done(result),
         };
-        let Some(command) = command else {
-            return Run::Done(Resolution::Missing);
+        let (own_queue, command) = match turn {
+            Turn::Recover => return Run::Done(Resolution::Missing),
+            Turn::Execute(command) => (None, command),
+            Turn::ExecuteOwnJob { queue, command } => (Some(queue), command),
         };
         let writer = match writer {
             Some(writer) => writer,
@@ -528,7 +518,7 @@ where
                         });
                 let claim = match self.claim(id, stream, fresh.epoch, target).await {
                     Ok(claim) => claim,
-                    Err(cause) => return Run::Drain(Resolution::Authority(cause)),
+                    Err(cause) => return Self::unclaimed(cause),
                 };
                 let writer = unloaded.insert(Writer::new(claim, fresh.head, fresh.revision));
                 fresh = match self.refresh(stream, offer, writer).await {
@@ -541,12 +531,51 @@ where
         if let Err(run) = self.load(writer, id, stream, &fresh, &progress.scans).await {
             return run;
         }
+        if let Some(queue) = &own_queue
+            && let Err(refused) = self.check_own_job(queue, offer.command).await
+        {
+            return Run::Done(refused);
+        }
         let execution = Execution {
             offer,
             stream,
             revision: fresh.revision,
         };
-        self.attempt(id, writer, execution, command, progress).await
+        self.attempt(writer, execution, command, progress).await
+    }
+
+    /// Whether `queue` still runs the job in `offer`, which this Entity set for itself.
+    ///
+    /// It runs under the loaded writer, so no event of this stream can appear between the
+    /// check and the guarded commit that follows it.
+    async fn check_own_job(
+        &self,
+        queue: &JobQueueName,
+        offer: &CommandOffer,
+    ) -> Result<(), Resolution<A>> {
+        let Some(run) = offer.job_run() else {
+            return Ok(());
+        };
+        recipient::check_own_job(&self.family.store, &self.family.streams, queue, run)
+            .await
+            .map_err(|stop| match stop {
+                OwnJobStop::Refused(refusal) => Resolution::JobRefused(refusal),
+                OwnJobStop::NotApplied(cause) => Resolution::NotApplied(cause),
+                OwnJobStop::Store(cause) => Resolution::Read(cause),
+            })
+    }
+
+    /// The writer claim failed. The activation retires unless the store proves that it did
+    /// nothing and no reservation is outstanding.
+    pub(super) fn unclaimed(cause: AuthorityError) -> RunOf<A> {
+        match cause {
+            AuthorityError::Transfer {
+                reservation: None,
+                cause: TransferError::NotApplied(cause),
+                ..
+            } => Run::Done(Resolution::NotApplied(cause)),
+            refused => Run::Drain(Resolution::Authority(refused)),
+        }
     }
 
     fn check_writer_parts(
@@ -574,13 +603,13 @@ where
         Self::check_writer_parts(writer.claim.epoch(), &mut writer.floor, current, head)
     }
 
-    pub(super) fn check_point(
+    fn check_point(
         writer: Option<&mut Writer<A>>,
         point: &Point<Backend::AllPosition>,
-        command: Option<&ErasedCommand<A>>,
+        turn: &Turn<A>,
     ) -> Result<(), RunOf<A>> {
         if let Some(writer) = writer {
-            if command.is_some() {
+            if !matches!(turn, Turn::Recover) {
                 Self::check_writer(writer, point.epoch, point.head)?;
             }
             Self::check_revision(writer, point).map_err(Run::Done)?;

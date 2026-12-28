@@ -86,6 +86,7 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
                     },
             },
         additional_failures,
+        retirement_panics,
         completion,
     }) = old_result
     else {
@@ -109,9 +110,10 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!(behavior.base().entries, [43]);
     assert_eq!(behavior.base().received.len(), 0);
-    assert!(ingress.control.is_empty() && ingress.user.is_empty());
+    assert!(ingress.control.is_empty() && ingress.high.is_empty() && ingress.normal.is_empty());
     assert_eq!(descendants, ());
     assert!(activation_tasks.is_empty());
     assert!(capability_failures.is_empty());
@@ -200,6 +202,7 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
                     },
             },
         additional_failures,
+        retirement_panics,
         completion,
     }) = retired
     else {
@@ -223,6 +226,7 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!(behavior.base().entries, [47]);
     assert!(activation_tasks.is_empty());
     assert!(capability_failures.is_empty());
@@ -236,7 +240,8 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
         *fresh_actions.lock().expect("fresh full actions"),
         expected_actions
     );
-    let mut originals = behavior.base().received.iter().chain(ingress.user.iter());
+    assert_eq!(ingress.high.len(), 0);
+    let mut originals = behavior.base().received.iter().chain(ingress.normal.iter());
     let original = originals.next().expect("one admitted original user input");
     assert_eq!(original.from, MailAddr(61));
     assert_eq!(original.message, [53, 59]);

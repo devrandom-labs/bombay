@@ -16,10 +16,11 @@ use timers::TimerQueue;
 
 use crate::MailAddr;
 use crate::domain::auth::ReplayWindow;
+use crate::local::identity::Identity;
 use crate::ports::identity::{
-    ActorHost, AuthorityTime, AuthorizationRefusal, DeploymentMode, Identity, PrincipalAid,
-    ProofPurpose, ProofSubject, ProtectionInput, RequestBinding, VerificationContext,
-    VerificationFailure, VerificationInput, VerifiedEvidence,
+    ActorHost, AuthorityTime, AuthorizationRefusal, DeploymentMode, PrincipalAid, ProofPurpose,
+    ProofSubject, ProtectionInput, RequestBinding, VerificationContext, VerificationFailure,
+    VerificationInput, VerifiedEvidence,
 };
 #[cfg(feature = "conformance")]
 use crate::ports::identity::{AuthorizationDenial, CallerSession};

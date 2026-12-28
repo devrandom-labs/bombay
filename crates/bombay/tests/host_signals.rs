@@ -121,6 +121,68 @@ async fn a_listener_reports_each_signal_by_name() {
 }
 
 #[bombay::test]
+async fn pre_bound_signal_listener_retires_running_app_and_lifecycle() {
+    let mut signals = ProcessSignals::take().await;
+
+    let completed = within(signals.listener.run_until_signal(async { 42_u8 })).await;
+    assert_eq!(completed, Ok(42_u8));
+    raise(libc::SIGTERM);
+    let interrupted = within(
+        signals
+            .listener
+            .run_until_signal(core::future::pending::<u8>()),
+    )
+    .await;
+    assert_eq!(interrupted, Err(OsSignal::Terminate));
+
+    let (witness, retired) = counted_witness();
+    let app = App::new().actor(witness).start().await.expect("start");
+    raise(libc::SIGINT);
+    let trigger = within(app.run_until_signal(&mut signals.listener))
+        .await
+        .expect("app retires cleanly on pre-bound signal listener");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
+    assert_eq!(retired.load(Ordering::SeqCst), 1);
+
+    let (reported, reported_retired) = counted_witness();
+    let app = App::new().actor(reported).start().await.expect("start");
+    raise(libc::SIGTERM);
+    let app_settled = within(app.run_until_signal_with_report(&mut signals.listener))
+        .await
+        .expect("app retires cleanly with report");
+    assert_eq!(
+        app_settled.trigger,
+        ShutdownTrigger::Signal(OsSignal::Terminate)
+    );
+    assert_eq!(app_settled.report.actors().len(), 1);
+    assert_eq!(reported_retired.load(Ordering::SeqCst), 1);
+
+    let (erased, erased_retired) = counted_witness();
+    let app = App::new().actor(erased).start().await.expect("start");
+    let lifecycle = app.into_lifecycle();
+    raise(libc::SIGINT);
+    let erased_trigger = within(lifecycle.run_until_signal(&mut signals.listener))
+        .await
+        .expect("lifecycle retires cleanly");
+    assert_eq!(erased_trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
+    assert_eq!(erased_retired.load(Ordering::SeqCst), 1);
+
+    let (second, second_retired) = counted_witness();
+    let app = App::new().actor(second).start().await.expect("start");
+    let lifecycle = app.into_lifecycle();
+    raise(libc::SIGTERM);
+    let settled = within(lifecycle.run_until_signal_with_report(&mut signals.listener))
+        .await
+        .expect("lifecycle retires cleanly with report");
+    assert_eq!(
+        settled.trigger,
+        ShutdownTrigger::Signal(OsSignal::Terminate)
+    );
+    assert_eq!(settled.report.actors().len(), 1);
+    assert_eq!(second_retired.load(Ordering::SeqCst), 1);
+}
+
+#[bombay::test]
 async fn a_signal_retires_a_running_application() {
     let _signals = ProcessSignals::take().await;
     let (witness, retired) = counted_witness();

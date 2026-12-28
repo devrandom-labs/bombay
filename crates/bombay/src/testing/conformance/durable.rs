@@ -1,27 +1,28 @@
 //! Portable durable storage and runtime conformance suite for Bombay's native
-//! `mnesis` + `mnesis-store` (`PolicyInbox`) integration.
+//! `mnesis` + `mnesis-store` integration.
 //!
 //! Downstream storage adapters (`mnesis-inmemory`, `mnesis-fjall`, SQL backends,
-//! or custom `PolicyInbox` implementations) implement [`DurableFixture`] and
-//! [`DurableInstance`] and verify all twelve durable runtime laws with
+//! or any other [`DurableStoreBackend`]) implement [`DurableFixture`] and
+//! [`DurableInstance`] and verify all sixteen durable runtime laws with
 //! [`run_durable_conformance`] or individual laws with [`run_durable_law`].
 //!
 //! ```
 //! # use std::convert::Infallible;
 //! # use bombay::testing::conformance::durable::{
-//! #     DurableFixture, DurableInstance, DurableLaw, SharedPolicyInbox,
-//! #     run_durable_conformance,
+//! #     DurableFixture, DurableInstance, DurableLaw, run_durable_conformance,
 //! # };
 //! # use bombay_durable_drivers::memory::InMemoryStore;
+//! use mnesis_store::Store;
+//!
 //! struct MemoryInstance {
-//!     store: SharedPolicyInbox<InMemoryStore>,
+//!     store: Store<InMemoryStore>,
 //! }
 //!
 //! impl DurableInstance for MemoryInstance {
-//!     type Backend = SharedPolicyInbox<InMemoryStore>;
+//!     type Backend = InMemoryStore;
 //!     type Error = Infallible;
 //!
-//!     async fn open(&self) -> Result<Self::Backend, Self::Error> {
+//!     async fn open(&self) -> Result<Store<Self::Backend>, Self::Error> {
 //!         Ok(self.store.clone())
 //!     }
 //! }
@@ -34,7 +35,7 @@
 //!
 //!     async fn instance(&self) -> Result<Self::Instance, Self::Error> {
 //!         Ok(MemoryInstance {
-//!             store: SharedPolicyInbox::new(InMemoryStore::new()),
+//!             store: Store::new(InMemoryStore::new()),
 //!         })
 //!     }
 //! }
@@ -51,10 +52,13 @@
 //! # });
 //! ```
 
+mod commit_fault;
 mod faults;
+mod jobs;
 mod laws_core;
-mod laws_effects;
 mod laws_fencing;
+mod laws_jobs;
+mod laws_reads;
 mod laws_recovery;
 mod model;
 
@@ -66,28 +70,21 @@ pub use faults::{
 use core::error::Error;
 use core::fmt;
 use core::future::Future;
-use core::num::NonZeroU64;
-use std::sync::Arc;
 
-use mnesis::Version;
-use mnesis_store::inbox::{
-    AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
-    PolicyValue,
-};
-use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
+use mnesis_store::inbox::{GuardedCommit, InboxError};
+use mnesis_store::{AppendError, RawEventStore, RepositoryError, Store};
 
 use crate::application::{App, RunningApp};
 use crate::durable::{
-    AdvanceError, AuthorityError, ConfiguredStore, EntityError, EventCodec, Hosted, IssueError,
-    MnesisOutboxError, MnesisRemindersError, Resolution, SharedError, StoreConfig, TransferError,
-    Uncertainty,
+    AdvanceError, AuthorityError, ConfiguredStore, DurableStoreBackend, EntityError, EventCodec,
+    Hosted, IssueError, Resolution, SharedError, StoreConfig, TransferError, Uncertainty,
 };
 use crate::{ShutdownError, StartupError};
 
-use model::{CommitFaultController, CommitFaultStore, LedgerAccount, extract_commit_fault_error};
+use commit_fault::{CommitFaultController, CommitFaultStore, extract_commit_fault_error};
+use model::LedgerAccount;
 
-/// The twelve durable storage and runtime laws verified by the portable conformance suite.
+/// The sixteen durable storage and runtime laws verified by the portable conformance suite.
 #[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -106,21 +103,29 @@ pub enum DurableLaw {
     Dur17SnapshotAndWakeSurvival,
     /// Post-commit read-your-writes and stale-read regression refusal (`DUR-18`).
     Dur18PostCommitReadYourWrites,
-    /// Atomic outbox intent persistence with the originating command (`OUT-01`).
-    Out01AtomicOutboxIntents,
-    /// Crash-safe epoch-fenced outbox checkpoints (`OUT-04`).
-    Out04CrashSafeOutboxCheckpoints,
-    /// Transactional recipient outbox deduplication (`OUT-05`).
-    Out05RecipientOutboxDeduplication,
-    /// Atomic reminder upsert and cancel persistence (`REM-02`).
-    Rem02AtomicReminderMutations,
+    /// A job exists exactly when the command that asked for it committed (`JOB-01`).
+    Job01AtomicEnqueue,
+    /// A unique scheduled job is set, retried and cancelled by events alone (`JOB-02`).
+    Job02AtomicScheduleAndCancel,
+    /// A claim whose runner died is run once more and told so (`JOB-03`).
+    Job03LapsedClaimIsRunOnce,
+    /// Claims and settlements survive a reopen and refuse stale writers (`JOB-04`).
+    Job04CrashSafeClaims,
+    /// A recipient applies one delivery once, warm or cold (`JOB-05`).
+    Job05RecipientDeduplication,
+    /// The attempt count outlives its runners; a spent job is kept (`JOB-06`).
+    Job06RetryBudgetAndDiscard,
+    /// An entity refuses its own cancelled job, or one it cannot judge yet (`JOB-07`).
+    Job07SupersededSelfJobRefused,
+    /// Due instants are inclusive; missed occurrences follow their policy (`JOB-08`).
+    Job08MissedOccurrences,
     /// Placement-authority supersession and assigned-mode epoch fencing (`PLACE-07`).
     Place07AssignedEpochFencing,
 }
 
 impl DurableLaw {
-    /// All twelve durable laws in canonical execution order.
-    pub const ALL: [Self; 12] = [
+    /// All sixteen durable laws in canonical execution order.
+    pub const ALL: [Self; 16] = [
         Self::Dur05AtomicBatch,
         Self::Dur07ConflictAndUncertainty,
         Self::Dur09CrashReopenRecovery,
@@ -128,14 +133,18 @@ impl DurableLaw {
         Self::Dur13StaleEpochFencing,
         Self::Dur17SnapshotAndWakeSurvival,
         Self::Dur18PostCommitReadYourWrites,
-        Self::Out01AtomicOutboxIntents,
-        Self::Out04CrashSafeOutboxCheckpoints,
-        Self::Out05RecipientOutboxDeduplication,
-        Self::Rem02AtomicReminderMutations,
+        Self::Job01AtomicEnqueue,
+        Self::Job02AtomicScheduleAndCancel,
+        Self::Job03LapsedClaimIsRunOnce,
+        Self::Job04CrashSafeClaims,
+        Self::Job05RecipientDeduplication,
+        Self::Job06RetryBudgetAndDiscard,
+        Self::Job07SupersededSelfJobRefused,
+        Self::Job08MissedOccurrences,
         Self::Place07AssignedEpochFencing,
     ];
 
-    /// Stable law identifier (e.g. `"DUR-05"`, `"OUT-01"`, `"REM-02"`, `"PLACE-07"`).
+    /// Stable law identifier (e.g. `"DUR-05"`, `"JOB-01"`, `"PLACE-07"`).
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
@@ -146,10 +155,14 @@ impl DurableLaw {
             Self::Dur13StaleEpochFencing => "DUR-13",
             Self::Dur17SnapshotAndWakeSurvival => "DUR-17",
             Self::Dur18PostCommitReadYourWrites => "DUR-18",
-            Self::Out01AtomicOutboxIntents => "OUT-01",
-            Self::Out04CrashSafeOutboxCheckpoints => "OUT-04",
-            Self::Out05RecipientOutboxDeduplication => "OUT-05",
-            Self::Rem02AtomicReminderMutations => "REM-02",
+            Self::Job01AtomicEnqueue => "JOB-01",
+            Self::Job02AtomicScheduleAndCancel => "JOB-02",
+            Self::Job03LapsedClaimIsRunOnce => "JOB-03",
+            Self::Job04CrashSafeClaims => "JOB-04",
+            Self::Job05RecipientDeduplication => "JOB-05",
+            Self::Job06RetryBudgetAndDiscard => "JOB-06",
+            Self::Job07SupersededSelfJobRefused => "JOB-07",
+            Self::Job08MissedOccurrences => "JOB-08",
             Self::Place07AssignedEpochFencing => "PLACE-07",
         }
     }
@@ -188,159 +201,28 @@ impl DurableConformanceReport {
     }
 }
 
-/// Thin `Arc`-backed delegating `PolicyInbox` handle for backends that are `!Clone`
-/// (such as `mnesis_inmemory::InMemoryStore`), allowing [`DurableInstance::open`] to
-/// return a fresh handle backed by the same underlying state across drop-and-reopen.
-pub struct SharedPolicyInbox<Backend> {
-    inner: Arc<Backend>,
-}
-
-impl<Backend> Clone for SharedPolicyInbox<Backend> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-impl<Backend> fmt::Debug for SharedPolicyInbox<Backend> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SharedPolicyInbox")
-            .finish_non_exhaustive()
-    }
-}
-
-impl<Backend> SharedPolicyInbox<Backend> {
-    /// Wrap a backend in a shared delegating handle.
-    #[must_use]
-    pub fn new(backend: Backend) -> Self {
-        Self {
-            inner: Arc::new(backend),
-        }
-    }
-
-    /// Wrap an existing `Arc<Backend>` in a shared delegating handle.
-    #[must_use]
-    pub fn from_arc(inner: Arc<Backend>) -> Self {
-        Self { inner }
-    }
-
-    /// Borrow the underlying backend.
-    #[must_use]
-    pub fn inner(&self) -> &Backend {
-        &self.inner
-    }
-}
-
-impl<Backend: RawEventStore> RawEventStore for SharedPolicyInbox<Backend> {
-    type Error = Backend::Error;
-    type Stream = Backend::Stream;
-    type AllPosition = Backend::AllPosition;
-    type AllStream = Backend::AllStream;
-
-    async fn append(
-        &self,
-        id: &StreamKey,
-        expected_version: Option<Version>,
-        batch: PendingBatch<'_>,
-    ) -> Result<Self::AllPosition, AppendError<Self::Error>> {
-        self.inner.append(id, expected_version, batch).await
-    }
-
-    async fn read_stream(
-        &self,
-        id: &StreamKey,
-        from: Version,
-    ) -> Result<Self::Stream, Self::Error> {
-        self.inner.read_stream(id, from).await
-    }
-
-    async fn read_all(
-        &self,
-        from: Option<Self::AllPosition>,
-    ) -> Result<Self::AllStream, Self::Error> {
-        self.inner.read_all(from).await
-    }
-}
-
-impl<Backend: CommandInbox> CommandInbox for SharedPolicyInbox<Backend> {
-    async fn transfer_authority(
-        &self,
-        stream: &StreamKey,
-        expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, Self::Error> {
-        self.inner.transfer_authority(stream, expected).await
-    }
-
-    async fn lookup_command(
-        &self,
-        stream: &StreamKey,
-        key: CommandKey,
-    ) -> Result<CommandLookup<Self::AllPosition>, Self::Error> {
-        self.inner.lookup_command(stream, key).await
-    }
-
-    async fn commit_command(
-        &self,
-        stream: &StreamKey,
-        write: CommandWrite<'_>,
-    ) -> Result<CommandCommit<Self::AllPosition>, AppendError<Self::Error>> {
-        self.inner.commit_command(stream, write).await
-    }
-}
-
-impl<Backend: PolicyInbox> PolicyInbox for SharedPolicyInbox<Backend> {
-    async fn read_policy(
-        &self,
-        stream: &StreamKey,
-        key: Option<CommandKey>,
-    ) -> Result<PolicyRead<Self::AllPosition>, Self::Error> {
-        self.inner.read_policy(stream, key).await
-    }
-
-    async fn compare_policy(
-        &self,
-        stream: &StreamKey,
-        expected: Option<PolicyRevision>,
-        value: PolicyValue,
-    ) -> Result<PolicyChange, Self::Error> {
-        self.inner.compare_policy(stream, expected, value).await
-    }
-
-    async fn commit_guarded(
-        &self,
-        stream: &StreamKey,
-        expected_policy: Option<PolicyRevision>,
-        write: GuardedWrite<'_>,
-    ) -> Result<GuardedCommit<Self::AllPosition>, AppendError<Self::Error>> {
-        self.inner
-            .commit_guarded(stream, expected_policy, write)
-            .await
-    }
-}
-
 /// One isolated storage instance that can be cleanly closed, dropped, and reopened
-/// against the same underlying durable state (`DUR-09`, `DUR-17`, `OUT-01`, `OUT-04`,
-/// `OUT-05`, `REM-02`).
+/// against the same underlying durable state (`DUR-09`, `DUR-17`, `JOB-01` to `JOB-08`).
 ///
 /// # Exclusive-lock & async-teardown contract (embedded stores such as `FjallStore`)
 ///
 /// Before every reopen (and before returning from a law), the conformance suite shuts
-/// down every `RunningApp`, drops every `MnesisOutbox`, `MnesisReminders`, and
-/// `Store<Self::Backend>` handle obtained from the previous `open()` call, and awaits
+/// down every `RunningApp`, drops every `JobQueue` and `Store<Self::Backend>`
+/// handle obtained from the previous `open()` call, and awaits
 /// `self.close().await?` before invoking `self.open().await?`. Backends whose teardown
 /// releases locks on a background I/O thread (such as `FjallStore::close`) await full
 /// worker shutdown inside `close()`. Concurrent multi-writer laws (`DUR-13`, `PLACE-07`)
 /// open the store once and share `Store::clone()` across independent hosts.
 pub trait DurableInstance: Send + Sync + 'static {
-    /// Concrete `mnesis-store` `PolicyInbox` backend under verification.
-    type Backend: PolicyInbox + 'static;
+    /// Concrete `mnesis-store` backend under verification.
+    type Backend: DurableStoreBackend;
     /// Fixture setup, reopen, or close error.
     type Error: Error + Send + Sync + 'static;
 
-    /// Open (or reopen after full handle drop and [`close`](Self::close)) this instance's backend.
-    fn open(&self) -> impl Future<Output = Result<Self::Backend, Self::Error>> + Send;
+    /// Open (or reopen after full handle drop and [`close`](Self::close)) this instance's store.
+    ///
+    /// A backend that lives in memory returns a clone of one [`Store`], which shares its state.
+    fn open(&self) -> impl Future<Output = Result<Store<Self::Backend>, Self::Error>> + Send;
 
     /// Await complete teardown of any previously opened handle after the suite has
     /// dropped all `RunningApp` and `Store<Self::Backend>` references.
@@ -396,6 +278,10 @@ pub enum DurableConformanceFailure<SetupError, StoreError> {
     /// the backend's own error.
     #[error("store operation failed under an aggregate call")]
     EntityStore(#[source] SharedError),
+    /// The store failed under a job queue or its state table;
+    /// `cause.downcast_ref::<StoreError>()` returns the backend's own table error.
+    #[error("store operation failed under a job queue")]
+    TableStore(#[source] SharedError),
     /// Starting a Bombay `App` over the fixture's store failed.
     #[error("application startup failed")]
     AppStartup(#[source] Box<StartupError>),
@@ -418,7 +304,7 @@ pub enum DurableConformanceFailure<SetupError, StoreError> {
     },
 }
 
-/// Execute all twelve durable conformance laws against fresh isolated instances of `fixture`.
+/// Execute all sixteen durable conformance laws against fresh isolated instances of `fixture`.
 ///
 /// # Errors
 /// Returns the first failing [`DurableLaw`] and its preserved typed cause.
@@ -463,13 +349,15 @@ async fn execute_law<Fixture: DurableFixture>(
         DurableLaw::Dur10SchemaUpcastAndQuarantine => laws_recovery::verify_dur10(&instance).await,
         DurableLaw::Dur13StaleEpochFencing => laws_fencing::verify_dur13(&instance).await,
         DurableLaw::Dur17SnapshotAndWakeSurvival => laws_fencing::verify_dur17(&instance).await,
-        DurableLaw::Dur18PostCommitReadYourWrites => laws_fencing::verify_dur18(&instance).await,
-        DurableLaw::Out01AtomicOutboxIntents => laws_effects::verify_out01(&instance).await,
-        DurableLaw::Out04CrashSafeOutboxCheckpoints => laws_effects::verify_out04(&instance).await,
-        DurableLaw::Out05RecipientOutboxDeduplication => {
-            laws_effects::verify_out05(&instance).await
-        }
-        DurableLaw::Rem02AtomicReminderMutations => laws_effects::verify_rem02(&instance).await,
+        DurableLaw::Dur18PostCommitReadYourWrites => laws_reads::verify_dur18(&instance).await,
+        DurableLaw::Job01AtomicEnqueue
+        | DurableLaw::Job02AtomicScheduleAndCancel
+        | DurableLaw::Job03LapsedClaimIsRunOnce
+        | DurableLaw::Job04CrashSafeClaims
+        | DurableLaw::Job05RecipientDeduplication
+        | DurableLaw::Job06RetryBudgetAndDiscard
+        | DurableLaw::Job07SupersededSelfJobRefused
+        | DurableLaw::Job08MissedOccurrences => laws_jobs::verify(law, &instance).await,
         DurableLaw::Place07AssignedEpochFencing => laws_fencing::verify_place07(&instance).await,
     }
 }
@@ -496,6 +384,18 @@ fn store_failure<SetupError, StoreError>(
     cause: StoreError,
 ) -> DurableConformanceFailure<SetupError, StoreError> {
     DurableConformanceFailure::Store(Box::new(cause))
+}
+
+fn inbox_failure<SetupError, StoreError>(
+    err: InboxError<StoreError>,
+) -> DurableConformanceFailure<SetupError, StoreError>
+where
+    StoreError: fmt::Display,
+{
+    match err {
+        InboxError::NotApplied(cause) | InboxError::Store(cause) => store_failure(cause),
+        other => invariant_violated(format!("unrecognized inbox error: {other}")),
+    }
 }
 
 fn unexpected_outcome<SetupError, StoreError>(
@@ -555,9 +455,8 @@ impl<A: Hosted> ResolutionLabel for Resolution<A> {
             Self::Version(_) => "Resolution::Version",
             Self::HostingEpoch(_) => "Resolution::HostingEpoch",
             Self::Activated(_) => "Resolution::Activated",
-            Self::WriterNotActive { .. } => "Resolution::WriterNotActive",
-            Self::ReminderRefused(_) => "Resolution::ReminderRefused",
-            Self::ReminderStore(_) => "Resolution::ReminderStore",
+            Self::NotApplied(_) => "Resolution::NotApplied",
+            Self::JobRefused(_) => "Resolution::JobRefused",
             Self::Recovered { .. } => "Resolution::Recovered",
             Self::Missing => "Resolution::Missing",
             Self::Advance(_) => "Resolution::Advance",
@@ -579,34 +478,9 @@ impl<A: Hosted> ResolutionLabel for Resolution<A> {
     }
 }
 
-fn map_outbox_error<SetupError, StoreError>(
-    context: &'static str,
-    err: MnesisOutboxError<StoreError>,
-) -> DurableConformanceFailure<SetupError, StoreError> {
-    match err {
-        MnesisOutboxError::Read(cause) | MnesisOutboxError::Commit(AppendError::Store(cause)) => {
-            DurableConformanceFailure::Store(Box::new(cause))
-        }
-        other => invariant_violated(format!("{context}: {other}")),
-    }
-}
-
-fn map_reminder_error<SetupError, StoreError>(
-    context: &'static str,
-    err: MnesisRemindersError<StoreError>,
-) -> DurableConformanceFailure<SetupError, StoreError> {
-    match err {
-        MnesisRemindersError::Read(cause)
-        | MnesisRemindersError::Commit(AppendError::Store(cause)) => {
-            DurableConformanceFailure::Store(Box::new(cause))
-        }
-        other => invariant_violated(format!("{context}: {other}")),
-    }
-}
-
 fn map_repository_error<SetupError, StoreError, EncErr, DecErr>(
     context: &'static str,
-    err: mnesis_store::StoreError<StoreError, EncErr, DecErr>,
+    err: RepositoryError<StoreError, EncErr, DecErr>,
 ) -> DurableConformanceFailure<SetupError, StoreError>
 where
     StoreError: fmt::Display,
@@ -614,9 +488,7 @@ where
     DecErr: fmt::Display,
 {
     match err {
-        mnesis_store::StoreError::Adapter(cause) => {
-            DurableConformanceFailure::Store(Box::new(cause))
-        }
+        RepositoryError::Adapter(cause) => store_failure(cause),
         other => invariant_violated(format!("{context}: {other}")),
     }
 }
@@ -632,15 +504,11 @@ fn attribute_entity_error<Agg: Hosted, SetupError, StoreError>(
             cause: Uncertainty::Store(append_err),
             ..
         }
-        | EntityError::UncertainDelivery {
-            cause: Uncertainty::Store(append_err),
-            ..
-        }
-        | EntityError::UncertainReminder {
+        | EntityError::UncertainJob {
             cause: Uncertainty::Store(append_err),
             ..
         } => match *append_err {
-            AppendError::Store(cause) => on_store_cause(cause),
+            AppendError::NotApplied(cause) | AppendError::Store(cause) => on_store_cause(cause),
             other => unexpected_outcome(context, other),
         },
         EntityError::Issue(IssueError::Read(cause))
@@ -655,12 +523,9 @@ fn attribute_entity_error<Agg: Hosted, SetupError, StoreError>(
                 cause: TransferError::Uncertain(cause),
                 ..
             })
-            | Resolution::Uncertain(AppendError::Store(cause))
-            | Resolution::ReminderStore(
-                MnesisRemindersError::Read(cause)
-                | MnesisRemindersError::Commit(AppendError::Store(cause)),
-            ) => on_store_cause(cause),
-            Resolution::ReminderStore(other) => invariant_violated(format!("{context}: {other}")),
+            | Resolution::Uncertain(AppendError::NotApplied(cause) | AppendError::Store(cause)) => {
+                on_store_cause(cause)
+            }
             other => unexpected_outcome(context, other.variant_label()),
         },
         other => unexpected_outcome(context, other),
@@ -728,8 +593,7 @@ where
         &Store<Instance::Backend>,
     ) -> LawResult<Instance, Output>,
 {
-    let backend = instance.open().await.map_err(setup_failure)?;
-    let store = Store::new(backend);
+    let store = instance.open().await.map_err(setup_failure)?;
     let config = StoreConfig::new(store.clone()).codec(codec);
     let app = match App::new().store(config).actor(aggregate).start().await {
         Ok(app) => app,
@@ -757,8 +621,7 @@ where
         &Store<Instance::Backend>,
     ) -> LawResult<Instance, Output>,
 {
-    let backend = instance.open().await.map_err(setup_failure)?;
-    let store = Store::new(backend);
+    let store = instance.open().await.map_err(setup_failure)?;
     let app_a = match App::new()
         .store(store.clone())
         .actor(LedgerAccount)
@@ -814,8 +677,7 @@ where
         &Store<Instance::Backend>,
     ) -> LawResult<Instance, Output>,
 {
-    let backend = instance.open().await.map_err(setup_failure)?;
-    let raw_store = Store::new(backend);
+    let raw_store = instance.open().await.map_err(setup_failure)?;
     let fault_store = CommitFaultStore::new(raw_store.clone());
     let controller = fault_store.controller();
     let fault_app = match App::new()
@@ -858,10 +720,10 @@ where
     Ok(value)
 }
 
-async fn finish_phase<Instance, Actors, StoreState, Output>(
+async fn finish_phase<Instance, Backend, Actors, StoreState, Output>(
     instance: &Instance,
     app: RunningApp<Actors, StoreState>,
-    store: Store<Instance::Backend>,
+    store: Store<Backend>,
     outcome: LawResult<Instance, Output>,
 ) -> LawResult<Instance, Output>
 where
@@ -892,12 +754,11 @@ const _: () = {
     reason = "compile-time Send/Sync/Unpin/'static contract assertions for generic public types"
 )]
 const fn assert_generic_public_contract_traits<
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     Fixture: DurableFixture,
     SetupError: Send + Sync + 'static,
     StoreError: Send + Sync + 'static,
 >() {
-    assert_send_sync_unpin_static::<SharedPolicyInbox<Backend>>();
     assert_send_sync_static::<FaultyPolicyInbox<Backend>>();
     assert_send_sync_unpin_static::<FaultyStoreError<StoreError>>();
     assert_send_sync_unpin_static::<FaultyEventStream<StoreError>>();

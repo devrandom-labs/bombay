@@ -21,14 +21,15 @@ use crate::durable::{
     OrdinaryCommandId, Recorded, Resolution, SharedError, Uncertainty, ledger,
 };
 
+use super::commit_fault::{CommitFaultController, CommitFaultError, CommitFaultMode};
 use super::model::{
-    AccountState, CommitFaultController, CommitFaultError, CommitFaultMode, Credit, Debit,
-    DoubleCredit, InsufficientBalance, LedgerAccount, LedgerEvent, NoOpCommand,
+    AccountState, Credit, Debit, DoubleCredit, InsufficientBalance, LedgerAccount, LedgerEvent,
+    NoOpCommand,
 };
 use super::{
     DurableConformanceFailure, DurableInstance, GuardedCommitResult, LawResult, check_invariant,
-    check_outcome_eq, extract_entity_error, extract_fault_entity_error, invariant_violated,
-    store_failure, unexpected_outcome, with_app, with_commit_fault_apps,
+    check_outcome_eq, extract_entity_error, extract_fault_entity_error, inbox_failure,
+    invariant_violated, store_failure, unexpected_outcome, with_app, with_commit_fault_apps,
 };
 
 pub(super) fn version_two() -> Result<Version, String> {
@@ -227,7 +228,7 @@ async fn dur05_probe_direct_exact_key_replay<Instance: DurableInstance>(
         .raw()
         .read_policy(stream, None)
         .await
-        .map_err(store_failure)?;
+        .map_err(inbox_failure)?;
     let policy_rev = policy_read
         .policy
         .as_ref()
@@ -263,7 +264,9 @@ async fn dur05_probe_direct_exact_key_replay<Instance: DurableInstance>(
         .await
     {
         Ok(GuardedCommit::Checked(CommandCommit::Replayed(_))) => {}
-        Err(AppendError::Store(err)) => return Err(store_failure(err)),
+        Err(AppendError::NotApplied(err) | AppendError::Store(err)) => {
+            return Err(store_failure(err));
+        }
         Ok(other) => {
             return Err(unexpected_outcome(
                 "Ok(GuardedCommit::Checked(CommandCommit::Replayed(_)))",
@@ -553,7 +556,7 @@ async fn dur07_verify_conflicts<Instance: DurableInstance>(
         Err(AppendError::Conflict {
             expected, actual, ..
         }) if expected == Some(Version::INITIAL) && actual.is_none_or(|act| act == v3) => Ok(()),
-        Err(AppendError::Store(err)) => Err(store_failure(err)),
+        Err(AppendError::NotApplied(err) | AppendError::Store(err)) => Err(store_failure(err)),
         Err(other) => Err(unexpected_outcome(
             "Err(AppendError::Conflict { expected: Some(1), actual: None | Some(3) })",
             other,
@@ -615,7 +618,7 @@ async fn dur07_verify_fingerprints<Instance: DurableInstance>(
         .raw()
         .read_policy(stream, None)
         .await
-        .map_err(store_failure)?;
+        .map_err(inbox_failure)?;
     let policy_rev = live_policy
         .policy
         .as_ref()
@@ -655,7 +658,7 @@ async fn dur07_probe_direct_fingerprint_and_replay<Instance: DurableInstance>(
         .raw()
         .lookup_command(stream, wrong_fp_key)
         .await
-        .map_err(store_failure)?;
+        .map_err(inbox_failure)?;
     if !matches!(direct_lookup, CommandLookup::FingerprintMismatch) {
         return Err(unexpected_outcome(
             "CommandLookup::FingerprintMismatch from lookup_command",
@@ -667,7 +670,7 @@ async fn dur07_probe_direct_fingerprint_and_replay<Instance: DurableInstance>(
         .raw()
         .read_policy(stream, Some(wrong_fp_key))
         .await
-        .map_err(store_failure)?;
+        .map_err(inbox_failure)?;
     if !matches!(
         policy_with_lookup.command,
         Some(CommandLookup::FingerprintMismatch)
@@ -707,7 +710,9 @@ async fn dur07_probe_direct_fingerprint_and_replay<Instance: DurableInstance>(
         .await
     {
         Ok(GuardedCommit::Checked(CommandCommit::Replayed(_))) => {}
-        Err(AppendError::Store(err)) => return Err(store_failure(err)),
+        Err(AppendError::NotApplied(err) | AppendError::Store(err)) => {
+            return Err(store_failure(err));
+        }
         Ok(other) => {
             return Err(unexpected_outcome(
                 "Ok(GuardedCommit::Checked(CommandCommit::Replayed(_)))",
@@ -788,7 +793,7 @@ fn assert_guarded_fingerprint_mismatch<Instance: DurableInstance>(
 ) -> LawResult<Instance> {
     match result {
         Ok(GuardedCommit::Checked(CommandCommit::FingerprintMismatch)) => Ok(()),
-        Err(AppendError::Store(err)) => Err(store_failure(err)),
+        Err(AppendError::NotApplied(err) | AppendError::Store(err)) => Err(store_failure(err)),
         Ok(other) => Err(unexpected_outcome(
             "Ok(GuardedCommit::Checked(CommandCommit::FingerprintMismatch))",
             guarded_commit_label(&other),

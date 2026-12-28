@@ -18,21 +18,23 @@ use bombay::entity::{
     LocalEntityRuntime, NoopPlacementObserver, PlacementScopeResolver, RetirementMode,
     VolatileFailover,
 };
+use bombay::placement::{
+    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AuthorityClockError,
+    DurableAssignmentConfig, InMemoryPlacementAuthority, InMemoryPlacementConfig,
+    PlacementAuthorityMode, ReconcileOutcome, ReservedScopeSlot, SharedStormLimiter,
+    SlotPromotionError, StaticMembership, StormReservation,
+};
 use bombay::ports::identity::{ActorName, PrincipalAid};
 use bombay::ports::placement::{
-    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, Affinity, AuthorityClock,
-    AuthorityClockError, AuthorityTime, DeploymentId, Durability, DurableAssignmentConfig,
-    FamilyPolicy, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder,
-    InMemoryPlacementAuthority, InMemoryPlacementConfig, Lease, MemberEligibility,
+    Affinity, AuthorityClock, AuthorityTime, DeploymentId, Durability, FamilyPolicy,
+    GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder, Lease, MemberEligibility,
     MembershipCapacityError, MembershipConfig, MembershipPolicy, MembershipRefusal, NodeAid,
     OwnedCandidate, OwnedEligibilityRefusal, OwnedPlacementPolicy, OwnedPlacementRefusal,
-    Ownership, OwnershipEpoch, PlacementAdmissionRefusal, PlacementAuthorityMode,
-    PlacementAuthorityPort, PlacementClaim, PlacementEpochFence, PlacementGrant, PlacementMode,
-    PlacementPortError, PlacementRead, PlacementReadError, PlacementRow, PlacementScope,
-    PlacementStormConfig, PlacementStormLimiter, ProtocolName, ReconcileOutcome, ReplicationMode,
-    ReservedScopeSlot, Resources, RuntimeSessionId, ScopedActorId, SharedStormLimiter,
-    SlotPromotionError, SourceFreeze, StaticMembership, StormRefusal, StormReservation, TenantId,
-    VolatileLoss, VolatileState,
+    Ownership, OwnershipEpoch, PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim,
+    PlacementEpochFence, PlacementGrant, PlacementMode, PlacementPortError, PlacementRead,
+    PlacementReadError, PlacementRow, PlacementScope, PlacementStormConfig, PlacementStormLimiter,
+    ProtocolName, ReplicationMode, Resources, RuntimeSessionId, ScopedActorId, SourceFreeze,
+    StormRefusal, TenantId, VolatileLoss, VolatileState,
 };
 use bombay::testing::conformance::placement::{
     FaultyPlacementAuthority, PlacementConformanceFailure, PlacementConformanceReport,
@@ -753,6 +755,10 @@ impl LocalEntityRuntime<String, String> for MinimalInnerRuntime {
 
     async fn join(task: &mut Self::Task) -> Result<(), Self::TaskFailure> {
         task.await
+    }
+
+    fn abort(task: &Self::Task) {
+        task.abort();
     }
 
     fn activate(

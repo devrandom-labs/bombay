@@ -17,6 +17,7 @@ bombay/
 │   ├── layers/              # publish = false Cargo manifests enforcing Layers 2a, 2b, 3
 │   ├── observe-{tests,fuzz,perf}/
 │   ├── renamed-downstream/  # Downstream crate-renaming compatibility test
+│   ├── test-support/        # Cancellation and heap-budget harnesses for tests
 │   └── transport-custody/   # Isolated TLS & protected-transport verification suite
 ├── tools/                   # Internal CI gates (mutants-gate, Nix reference audit)
 ├── architecture/            # Patstack multi-lane harness & AST design gates

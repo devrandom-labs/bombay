@@ -1,5 +1,7 @@
 //! Deterministic Layer 2b `ClusterSimulator` witnesses for `TOPIC-01..05`
-//! (zero Tokio runtime, compiles with `--no-default-features`).
+//! (zero Tokio runtime). They need `remote`, whose in-memory checkpoint store
+//! they run on.
+#![cfg(feature = "remote")]
 
 use core::convert::Infallible;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -13,13 +15,14 @@ use bombay::ports::identity::{
     ScopedActorId, TenantId,
 };
 use bombay::ports::topic::{
-    BoundedTopicIngress, InMemoryTopicCheckpoints, SubscriberOverflowNotice,
-    SubscriberOverflowPolicy, TopicCheckpointAdvance, TopicCheckpointExpectation,
-    TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointRevisionState, TopicCheckpointScope,
-    TopicContract, TopicIngressPush, TopicIngressState, TopicName, TopicProvenanceConfig,
-    TopicProvenanceTracker, TopicPublisherId, TopicSequenceProvenance,
+    BoundedTopicIngress, SubscriberOverflowNotice, SubscriberOverflowPolicy,
+    TopicCheckpointAdvance, TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort,
+    TopicCheckpointRevisionState, TopicCheckpointScope, TopicContract, TopicIngressPush,
+    TopicIngressState, TopicName, TopicProvenanceConfig, TopicProvenanceTracker, TopicPublisherId,
+    TopicSequenceProvenance,
 };
 use bombay::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
+use bombay::remote::InMemoryTopicCheckpoints;
 use bombay::testing::sim::{
     ClusterSimulator, HostId, HostInput, HostStep, PacketAction, PacketId, ScenarioEvent,
     ScenarioInput, SimHost,

@@ -441,6 +441,7 @@ async fn source_offer_panic_returns_the_original_admitted_receipt_and_unoffered_
                 resources,
             },
         additional_failures,
+        retirement_panics,
         payload: _,
     } = retirement
     else {
@@ -479,9 +480,11 @@ async fn source_offer_panic_returns_the_original_admitted_receipt_and_unoffered_
     assert!(resources.terminal_report.is_none());
     assert!(resources.retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(resources.capability_failures.is_empty());
     assert!(resources.unread_owner_cancellation.is_none());
-    assert_eq!(resources.ingress.user.len(), 0);
+    assert_eq!(resources.ingress.high.len(), 0);
+    assert_eq!(resources.ingress.normal.len(), 0);
     assert_eq!(resources.ingress.control.len(), 1);
     let SourceCycleEvent::Scheduling(behavior::SettledItem::Attempted(ItemSettlement::Accepted(
         receipt,
@@ -530,7 +533,8 @@ fn verify_source_retirement_custody(
                         ingress:
                             Drained {
                                 control: admitted,
-                                user,
+                                high,
+                                normal,
                             },
                         activation_tasks,
                         descendants: (),
@@ -542,6 +546,7 @@ fn verify_source_retirement_custody(
                     },
             },
         additional_failures,
+        retirement_panics,
         behavior,
     } = retirement
     else {
@@ -559,13 +564,14 @@ fn verify_source_retirement_custody(
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(capability_failures.is_empty());
     assert!(unread_owner_cancellation.is_none());
     assert_eq!(
         behavior.scheduling_receipts, 0,
         "an admitted receipt remains exact custody when owner retirement wins before its fold"
     );
-    assert_eq!(user.len(), 0);
+    assert_eq!((high.len(), normal.len()), (0, 0));
     assert_eq!(admitted.len(), 1);
     let SourceCycleEvent::Scheduling(behavior::SettledItem::Attempted(ItemSettlement::Accepted(
         receipt,

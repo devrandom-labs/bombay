@@ -11,6 +11,8 @@ use super::super::{CredentialSource, MeshIdentity, Network};
 use super::discovery::next_advertisement_version;
 use super::*;
 use crate::domain::wire::query::{OwnedResponderAuthority, OwnershipEpoch};
+use crate::local::placement_memory::InMemoryPlacementAuthority;
+use crate::local::static_membership::StaticMembership;
 use crate::ports::identity::{
     ActorHost, ActorName, AdvertisementVersion, AuthorityTime, AuthorizationDenial,
     AuthorizationRefusal, CallerSession, DeploymentId, DiscoveryEpoch, EvidenceClaims,
@@ -20,9 +22,8 @@ use crate::ports::identity::{
     VerificationFailure, VerificationInput,
 };
 use crate::ports::placement::{
-    Affinity, FamilyPolicy, GrantAcquisition, Holder, InMemoryPlacementAuthority,
-    MemberEligibility, MigrationId, OwnedCandidate, PlacementAuthorityPort, PlacementGrant,
-    PlacementMode, ReplicationMode, StaticMembership,
+    Affinity, FamilyPolicy, GrantAcquisition, Holder, MemberEligibility, MigrationId,
+    OwnedCandidate, PlacementAuthorityPort, PlacementGrant, PlacementMode, ReplicationMode,
 };
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError, SimulatedTopicAuthority};
 

@@ -258,7 +258,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
     }
 
     /// Authorize, encode, and sign this node's [`NodeAdvertisement`] at an explicit
-    /// [`AdvertisementVersion`] (`DISC-02`, dynamic outbox exposure/withdrawal).
+    /// [`AdvertisementVersion`] (`DISC-02`, dynamic job exposure/withdrawal).
     pub(super) async fn prepare_advertisement_with_version(
         &self,
         protocols: Vec<AdvertisedProtocol>,

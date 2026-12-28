@@ -56,7 +56,15 @@ pub(crate) trait AppIdentity: Send + 'static {
         actors: &'a Actors::Running,
     ) -> impl Future<Output = Result<(), ExposeFailure>> + Send + 'a;
 
-    /// Withdraw every route and close, before any actor retires.
+    /// Withdraw every route, answering its accepted calls, before any actor
+    /// retires. The actors still reach their peers until [`Self::close`],
+    /// which reports a failure of this.
+    fn withdraw(_running: &mut Self::Running) -> impl Future<Output = ()> + Send + '_ {
+        ready(())
+    }
+
+    /// Close, after every actor retired. Withdraws first whatever
+    /// [`Self::withdraw`] has not.
     fn close(running: Self::Running) -> impl Future<Output = Result<(), CloseFailure>> + Send;
 }
 

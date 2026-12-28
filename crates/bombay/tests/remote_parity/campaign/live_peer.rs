@@ -20,6 +20,7 @@ use tokio::time::{Instant, sleep, timeout};
 use zenoh_config::Config;
 
 use crate::actors::ActorExt as _;
+use crate::application::calls;
 use crate::behavior::{
     Actions, BehaviorActed, EstablishedDelivery, EstablishedRecipient, MessageProtocol, User,
 };
@@ -66,9 +67,11 @@ use super::super::peer::{
     roots_for, spawn_stdin_lines,
 };
 #[cfg(feature = "durable")]
+use super::credit_jobs::LedgerDrain;
+#[cfg(feature = "durable")]
 use super::durable_evidence::{Credit, DirectCredit, QuarantineCause, StoppedCredit};
 #[cfg(feature = "durable")]
-use super::durable_sim::{LedgerDrain, LedgerReply};
+use super::durable_sim::LedgerReply;
 use super::fault::{AclBlock, AclDirection, RestrictedAcl, RouterPolicy};
 #[cfg(feature = "durable")]
 use super::law::WakeSubject;
@@ -77,7 +80,7 @@ use super::law::{
     classify_remote_call,
 };
 #[cfg(feature = "durable")]
-use super::wake_subjects::ReminderDrain;
+use super::wake_subjects::WakeDrain;
 use super::{HostRetirement, HostShutdown};
 
 pub(super) const ENV_ROLE: &str = "BOMBAY_CAMPAIGN_ROLE";
@@ -226,7 +229,7 @@ pub(super) enum CampaignLine {
     #[cfg(feature = "durable")]
     DurableCommitted(CallId),
     #[cfg(feature = "durable")]
-    OutboxDrained(LedgerDrain),
+    JobsDrained(LedgerDrain),
     #[cfg(feature = "durable")]
     SettledRead(SettledRead),
     /// The calls that the recipient ledger has settled.
@@ -240,7 +243,7 @@ pub(super) enum CampaignLine {
     #[cfg(feature = "durable")]
     DirectSettled(DirectSettlement),
     #[cfg(feature = "durable")]
-    RemindersDrained(ReminderDrain),
+    WakesDrained(WakeDrain),
 }
 
 /// One direct credit that a quarantined ledger refused on the host.
@@ -280,12 +283,12 @@ pub(super) enum LiveCallerCommand {
     WarmRoute {
         schema_version: NonZeroU64,
     },
-    /// C-05: commit the credit and its outbox intent; nothing is relayed yet.
+    /// C-05: commit the credit, whose event is its job; nothing is relayed yet.
     #[cfg(feature = "durable")]
     CommitDurable(Credit),
     /// C-05: run one relay cycle at this authority time.
     #[cfg(feature = "durable")]
-    DrainOutbox {
+    DrainJobs {
         now_ms: u64,
     },
     #[cfg(feature = "durable")]
@@ -293,7 +296,7 @@ pub(super) enum LiveCallerCommand {
         call: CallId,
         budget: CallBudget,
     },
-    /// C-06: credit one persisted ledger without the outbox.
+    /// C-06: credit one persisted ledger without the queue.
     #[cfg(feature = "durable")]
     CallDirect {
         direct: DirectCredit,
@@ -315,9 +318,9 @@ pub(super) enum LiveHostCommand {
     ReportLedger,
     #[cfg(feature = "durable")]
     RepublishDiscovery,
-    /// C-06: run one reminder cycle at this authority time.
+    /// C-06: run one wake cycle at this authority time.
     #[cfg(feature = "durable")]
-    DrainReminders {
+    DrainWakes {
         subject: WakeSubject,
         now_ms: u64,
     },
@@ -583,7 +586,7 @@ async fn dispatch_hosted_increment(
     let local_id = ctx.allocate_local_call_id();
     let reply_rx = ctx.register_reply(local_id);
     let (unread_tx, unread_rx) = oneshot::channel();
-    let recipient = ActorRef::local(actor)
+    let recipient = calls::local(actor)
         .recipient()
         .expect("hosted campaign counter is a single actor");
     let send_result = {
@@ -639,7 +642,7 @@ impl RemoteActor for HostedCampaignCounter {
                 let local_id = ctx.allocate_local_call_id();
                 let reply_rx = ctx.register_reply(local_id);
                 let (unread_tx, unread_rx) = oneshot::channel();
-                let sent = ActorRef::local(actor)
+                let sent = calls::local(actor)
                     .send(CounterMessage::Value {
                         local_id,
                         unread: Some(unread_tx),
@@ -1318,7 +1321,7 @@ async fn run_caller(addr: &str, certs: &Path) {
             }
             #[cfg(feature = "durable")]
             ledger @ (LiveCallerCommand::CommitDurable(_)
-            | LiveCallerCommand::DrainOutbox { .. }
+            | LiveCallerCommand::DrainJobs { .. }
             | LiveCallerCommand::ReadSettled { .. }
             | LiveCallerCommand::CallDirect { .. }) => {
                 panic!("the counter caller has no ledger for {ledger:?}")
@@ -1373,7 +1376,7 @@ async fn release_host_gate(state: &mut HostState, app: &CampaignHostApp) {
     let local_id = state.ctx.allocate_local_call_id();
     let rx = state.ctx.register_reply(local_id);
     let value_fut = async {
-        ActorRef::local(&counter)
+        calls::local(&counter)
             .send(CounterMessage::Value {
                 local_id,
                 unread: None,
@@ -1614,7 +1617,7 @@ async fn run_host(addr: &str, certs: &Path, launch: HostLaunch) {
             #[cfg(feature = "durable")]
             LiveHostCommand::ReportLedger
             | LiveHostCommand::RepublishDiscovery
-            | LiveHostCommand::DrainReminders { .. } => {
+            | LiveHostCommand::DrainWakes { .. } => {
                 panic!("the counter host has no ledger")
             }
         }

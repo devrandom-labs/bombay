@@ -15,14 +15,16 @@ use bombay::entity::{
     GrantGatedActivationError, GrantGatedEntityRuntime, LocalEntityRuntime, OwnershipEnforcement,
     PlacementActivationObserver, PlacementScopeResolver, VolatileFailover, VolatileStateSource,
 };
+use bombay::placement::{
+    ActiveGrantError, ActiveGrantTable, InMemoryPlacementAuthority, InMemoryPlacementConfig,
+    ReconcileOutcome, SharedStormLimiter, StaticMembership,
+};
 use bombay::ports::placement::{
-    ActiveGrantError, ActiveGrantTable, AuthorityTime, DeploymentId, Durability, FenceRefusal,
-    GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder, InMemoryPlacementAuthority,
-    InMemoryPlacementConfig, MemberEligibility, OwnedPlacementRefusal, Ownership, OwnershipEpoch,
+    AuthorityTime, DeploymentId, Durability, FenceRefusal, GrantAcquisition, GrantAcquisitionMode,
+    GrantRenewal, Holder, MemberEligibility, OwnedPlacementRefusal, Ownership, OwnershipEpoch,
     PlacementAuthorityPort, PlacementClaim, PlacementGrant, PlacementPortError, PlacementRead,
-    PlacementScope, PlacementStormConfig, PriorIdentity, PriorRefusal, ReconcileOutcome,
-    SharedStormLimiter, StaticMembership, StormRefusal, VolatileLoss, VolatileRefusal,
-    VolatileState,
+    PlacementScope, PlacementStormConfig, PriorIdentity, PriorRefusal, StormRefusal, VolatileLoss,
+    VolatileRefusal, VolatileState,
 };
 use parking_lot::Mutex;
 

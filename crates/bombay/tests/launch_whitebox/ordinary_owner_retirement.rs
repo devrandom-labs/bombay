@@ -70,6 +70,7 @@ async fn ordinary_owner_retirement_is_distinct_from_live_source_exhaustion() {
             panic!("ordinary owner retirement must return its complete actual Driver result");
         });
     assert!(retirement.additional_failures.is_empty());
+    assert!(retirement.retirement_panics.is_empty());
     let LocalResidual::Retired {
         interpretation,
         source,
@@ -119,7 +120,8 @@ async fn ordinary_owner_retirement_is_distinct_from_live_source_exhaustion() {
         1,
         "a live admitted control input proves retirement is not source exhaustion"
     );
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert!(activation_tasks.is_empty());
     assert_eq!(descendants, ());
     assert_eq!(retirement.behavior.final_payload.as_slice(), [8, 13, 21]);

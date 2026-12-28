@@ -15,7 +15,10 @@ use behavior::{
     InterpretationProgress, NoBirths, NoSends, SourceCustody, SourceProgress,
     SourceSettlementCustody, User,
 };
-use bombay_engine::{ActionsOf, ActiveEnvironment, Completion, DriverError};
+use bombay_engine::{
+    ActionsOf, Activated, Activation, ActivationRefused, ActiveEnvironment, Completion,
+    RetirementLoans,
+};
 
 use super::*;
 use crate::MailAddr;
@@ -381,16 +384,17 @@ impl ActiveEnvironment<ProbeBehavior> for ProbeEnvironment {
         clippy::unused_async_trait_impl,
         reason = "Retirement effects and native fault occur on poll while original inputs remain outside."
     )]
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<ProbeBehavior>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<ControlFlow<Never, Option<<ProbeBehavior as Behavior>::Event>>>,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, ProbeBehavior>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some()
             || actions.is_some()
             || interpretation.is_some()
@@ -433,9 +437,7 @@ impl Environment<ProbeBehavior> for ProbeEnvironment {
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<ProbeBehavior>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, ProbeBehavior>>,
     ) {
         if received.is_some() {
             return;
@@ -448,7 +450,10 @@ impl Environment<ProbeBehavior> for ProbeEnvironment {
             // This concrete host has no sends/births; the Driver already owns the initialization verdict.
             drop(actions.take());
             drop(environment.take());
-            *received = Some(Err((EnvironmentFailure, ())));
+            *received = Some(Err(ActivationRefused {
+                error: EnvironmentFailure,
+                residual: (),
+            }));
             return;
         }
         let mut interpretation = None;
@@ -458,7 +463,10 @@ impl Environment<ProbeBehavior> for ProbeEnvironment {
             let owner = environment
                 .take()
                 .expect("the complete interpretation still has its original environment");
-            *received = Some(Ok((owner, interpretation)));
+            *received = Some(Ok(Activated {
+                active: owner,
+                interpretation,
+            }));
         }
     }
 
@@ -486,6 +494,7 @@ type ProbeOutcome = ActorExecutionOutcome<ProbeBehavior, (), BehaviorFailure, En
 
 #[allow(
     clippy::cognitive_complexity,
+    clippy::too_many_lines,
     reason = "keep the complete test scenario and its assertions together"
 )]
 fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
@@ -495,12 +504,14 @@ fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
                 behavior: actual_behavior,
                 residual: actual_residual,
                 additional_failures: actual_additional_failures,
+                retirement_panics: actual_retirement_panics,
                 completion: actual_completion,
             },
             ActorExecutionOutcome::Completed {
                 behavior: expected_behavior,
                 residual: expected_residual,
                 additional_failures: expected_additional_failures,
+                retirement_panics: expected_retirement_panics,
                 completion: expected_completion,
             },
         ) => {
@@ -508,6 +519,8 @@ fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
             assert_eq!(actual_residual, expected_residual);
             assert!(actual_additional_failures.is_empty());
             assert!(expected_additional_failures.is_empty());
+            assert!(actual_retirement_panics.is_empty());
+            assert!(expected_retirement_panics.is_empty());
             assert_eq!(actual_completion, expected_completion);
         }
         (
@@ -515,12 +528,14 @@ fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
                 behavior: actual_behavior,
                 residual: actual_residual,
                 additional_failures: actual_additional_failures,
+                retirement_panics: actual_retirement_panics,
                 error: actual_error,
             },
             ActorExecutionOutcome::BehaviorFailed {
                 behavior: expected_behavior,
                 residual: expected_residual,
                 additional_failures: expected_additional_failures,
+                retirement_panics: expected_retirement_panics,
                 error: expected_error,
             },
         ) => {
@@ -528,6 +543,8 @@ fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
             assert_eq!(actual_residual, expected_residual);
             assert!(actual_additional_failures.is_empty());
             assert!(expected_additional_failures.is_empty());
+            assert!(actual_retirement_panics.is_empty());
+            assert!(expected_retirement_panics.is_empty());
             assert_eq!(actual_error, expected_error);
         }
         (
@@ -535,12 +552,14 @@ fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
                 behavior: actual_behavior,
                 residual: actual_residual,
                 additional_failures: actual_additional_failures,
+                retirement_panics: actual_retirement_panics,
                 error: actual_error,
             },
             ActorExecutionOutcome::ActivationFailed {
                 behavior: expected_behavior,
                 residual: expected_residual,
                 additional_failures: expected_additional_failures,
+                retirement_panics: expected_retirement_panics,
                 error: expected_error,
             },
         ) => {
@@ -548,6 +567,8 @@ fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
             assert_eq!(actual_residual, expected_residual);
             assert!(actual_additional_failures.is_empty());
             assert!(expected_additional_failures.is_empty());
+            assert!(actual_retirement_panics.is_empty());
+            assert!(expected_retirement_panics.is_empty());
             assert_eq!(actual_error, expected_error);
         }
         (
@@ -556,18 +577,22 @@ fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
                 behavior: actual_behavior,
                 residual: actual_residual,
                 additional_failures: actual_additional_failures,
+                retirement_panics: actual_retirement_panics,
             },
             ActorExecutionOutcome::InitializationPanicked {
                 payload: _,
                 behavior: expected_behavior,
                 residual: expected_residual,
                 additional_failures: expected_additional_failures,
+                retirement_panics: expected_retirement_panics,
             },
         ) => {
             assert_eq!(actual_behavior, expected_behavior);
             assert_eq!(actual_residual, expected_residual);
             assert!(actual_additional_failures.is_empty());
             assert!(expected_additional_failures.is_empty());
+            assert!(actual_retirement_panics.is_empty());
+            assert!(expected_retirement_panics.is_empty());
         }
         (ActorExecutionOutcome::Panicked, ActorExecutionOutcome::Panicked)
         | (ActorExecutionOutcome::Cancelled, ActorExecutionOutcome::Cancelled) => {}
@@ -713,6 +738,7 @@ async fn successful_completion_drops_driver_then_retires_once() {
             behavior: ProbeBehavior { mode: Mode::Stop },
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             completion: Completion::Stopped,
         }];
         assert_eq!(observed.len(), expected.len());
@@ -744,6 +770,7 @@ async fn source_exhaustion_preserves_its_exact_successful_cause() {
             },
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             completion: Completion::Exhausted,
         }];
         assert_eq!(observed.len(), expected.len());
@@ -764,6 +791,7 @@ async fn exact_driver_failures_remain_distinct() {
                 },
                 residual: (),
                 additional_failures: Vec::new(),
+                retirement_panics: Vec::new(),
                 error: BehaviorFailure,
             },
             0,
@@ -776,6 +804,7 @@ async fn exact_driver_failures_remain_distinct() {
                 },
                 residual: (),
                 additional_failures: Vec::new(),
+                retirement_panics: Vec::new(),
                 error: EnvironmentFailure,
             },
             1,
@@ -882,6 +911,7 @@ async fn pure_transition_panic_retires_surviving_behavior_once() {
             behavior,
             residual,
             additional_failures,
+            retirement_panics,
             payload: _,
         },
     ] = observed.as_slice()
@@ -896,6 +926,7 @@ async fn pure_transition_panic_retires_surviving_behavior_once() {
     );
     assert_eq!(*residual, ());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
 }
 
 #[test]
@@ -977,6 +1008,7 @@ async fn completed_actor_retains_later_retirement_failure() {
             residual,
             completion: Completion::Stopped,
             additional_failures,
+            retirement_panics,
         },
     ] = observed.as_slice()
     else {
@@ -984,10 +1016,8 @@ async fn completed_actor_retains_later_retirement_failure() {
     };
     assert_eq!(behavior, &ProbeBehavior { mode: Mode::Stop });
     assert_eq!(*residual, ());
-    assert!(matches!(
-        additional_failures.as_slice(),
-        [DriverError::RetirementPanicked(_)]
-    ));
+    assert!(additional_failures.is_empty());
+    assert_eq!(retirement_panics.len(), 1);
 }
 
 #[tokio::test]
@@ -1012,6 +1042,7 @@ async fn pure_initialization_panic_retires_prepared_environment_once() {
             behavior: ProbeBehavior { mode: Mode::Panic },
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
         }];
         assert_eq!(observed.len(), expected.len());
         for (actual, expected) in observed.iter().zip(&expected) {
@@ -1141,12 +1172,14 @@ async fn replayed_abnormal_terminations_are_each_accepted_once() {
                 behavior: first_behavior,
                 residual: first_residual,
                 additional_failures: first_additional_failures,
+                retirement_panics: first_retirement_panics,
                 payload: _,
             },
             ActorExecutionOutcome::TransitionPanicked {
                 behavior: second_behavior,
                 residual: second_residual,
                 additional_failures: second_additional_failures,
+                retirement_panics: second_retirement_panics,
                 payload: _,
             },
             ActorExecutionOutcome::Cancelled,
@@ -1162,6 +1195,8 @@ async fn replayed_abnormal_terminations_are_each_accepted_once() {
         assert_eq!([first_residual, second_residual], [&(); 2]);
         assert!(first_additional_failures.is_empty());
         assert!(second_additional_failures.is_empty());
+        assert!(first_retirement_panics.is_empty());
+        assert!(second_retirement_panics.is_empty());
     };
 }
 

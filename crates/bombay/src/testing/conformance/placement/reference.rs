@@ -8,13 +8,17 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use crate::durable::placement::{
     Assignment, AssignmentRequest, Assignments, InMemoryAssignmentError,
 };
+use crate::local::placement_memory::{
+    AuthorityClockError, DurableAssignmentConfig, InMemoryPlacementAuthority,
+    InMemoryPlacementConfig,
+};
+use crate::local::static_membership::StaticMembership;
 use crate::ports::placement::{
-    AbortOutcome, AuthorityClock, AuthorityClockError, AuthorityTime, DeploymentId,
-    DurableAssignmentConfig, GrantAcquisition, GrantRenewal, Holder, InMemoryPlacementAuthority,
-    InMemoryPlacementConfig, MemberEligibility, MembershipCapacityError, MigrationAuthorityPort,
-    MigrationPortError, MigrationRead, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim,
-    PlacementGrant, PlacementPortError, PlacementRead, PlacementReadError, PlacementScope,
-    QuiescedImage, SourceFreeze, StaticMembership, StreamVersion,
+    AbortOutcome, AuthorityClock, AuthorityTime, DeploymentId, GrantAcquisition, GrantRenewal,
+    Holder, MemberEligibility, MembershipCapacityError, MigrationAuthorityPort, MigrationPortError,
+    MigrationRead, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim, PlacementGrant,
+    PlacementPortError, PlacementRead, PlacementReadError, PlacementScope, QuiescedImage,
+    SourceFreeze, StreamVersion,
 };
 
 use super::PlacementFixture;

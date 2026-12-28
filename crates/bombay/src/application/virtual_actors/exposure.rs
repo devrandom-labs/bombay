@@ -2,12 +2,10 @@
 
 use core::future::Future;
 use core::hash::Hash;
-use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
 use behavior::Protocol;
-use behavior_actors::StopOnShutdown;
 
 use super::{
     DefaultVirtualFactory, StartedVirtualActors, VirtualActorFactory, VirtualActors,
@@ -20,18 +18,17 @@ use crate::application::identity::AppIdentity;
 use crate::application::registration::{
     Registration, RegistrationSlot, Standalone, StartEntry, StartupRefusal,
 };
-use crate::application::remote::{
-    ExposedRegistration, KeyedActorTarget, KeyedDispatcher, KeyedRemoteActor, Meshed,
-};
+use crate::application::remote::{ExposedRegistration, KeyedActorTarget, KeyedRemoteActor, Meshed};
 use crate::application::remote_refs::RemoteProtocol;
 use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
 
-impl<Actor, Key> KeyedActorTarget<Actor, Key> for VirtualActors<Actor, Key>
+impl<Actor, Key, Factory> KeyedActorTarget<Actor, Key> for VirtualActors<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
     fn for_key(&self, key: Key) -> ActorRef<Actor> {
         Self::for_key(self, &key)
@@ -64,11 +61,11 @@ where
     Key: Ord + Hash + Clone + Send + Sync + 'static,
     Factory: VirtualActorFactory<Actor, Key>,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
     VirtualActorsSpec<Actor, Key, Factory>: StartEntry<Identity>
         + RegistrationSlot<
             Key = VirtualActorsKey<Actor, Key>,
-            Started = StartedVirtualActors<Actor, Key>,
+            Started = StartedVirtualActors<Actor, Key, Factory>,
         >,
     Identity: Meshed,
 {
@@ -86,11 +83,11 @@ where
     Key: Ord + Hash + Clone + Send + Sync + 'static,
     Factory: VirtualActorFactory<Actor, Key>,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
     VirtualActorsSpec<Actor, Key, Factory>: StartEntry<Identity>
         + RegistrationSlot<
             Key = VirtualActorsKey<Actor, Key>,
-            Started = StartedVirtualActors<Actor, Key>,
+            Started = StartedVirtualActors<Actor, Key, Factory>,
         >,
     Identity: AppIdentity,
 {
@@ -102,8 +99,9 @@ where
         self,
         custody: &'a mut Custody,
         identity: &'a Identity::Running,
-    ) -> impl Future<Output = Result<StartedVirtualActors<Actor, Key>, StartupRefusal>> + Send + 'a
-    {
+    ) -> impl Future<Output = Result<StartedVirtualActors<Actor, Key, Factory>, StartupRefusal>>
+    + Send
+    + 'a {
         StartEntry::<Identity>::start(self.registration, custody, identity)
     }
 }
@@ -114,10 +112,10 @@ where
     Key: Ord + Hash + Clone + Send + Sync + 'static,
     Factory: VirtualActorFactory<Actor, Key>,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
     type Key = VirtualActorsKey<Actor, Key>;
-    type Started = StartedVirtualActors<Actor, Key>;
+    type Started = StartedVirtualActors<Actor, Key, Factory>;
     type Start = Standalone;
 
     fn exposed_protocol() -> Option<&'static str> {
@@ -129,15 +127,14 @@ where
     }
 
     async fn expose<Id: MeshIdentity>(
-        started: &StartedVirtualActors<Actor, Key>,
+        started: &StartedVirtualActors<Actor, Key, Factory>,
         mesh: &Arc<Mesh<Id>>,
     ) -> Result<Option<Exposure>, MeshStartupError> {
-        let responder = KeyedDispatcher::<Actor, _> {
-            target: VirtualActors::from_started(started),
-            actor: PhantomData,
-        };
-        mesh.expose(<Actor as RemoteProtocol>::PROTOCOL, responder)
-            .await
-            .map(Some)
+        mesh.expose(
+            <Actor as RemoteProtocol>::PROTOCOL,
+            VirtualActors::from_started(started),
+        )
+        .await
+        .map(Some)
     }
 }

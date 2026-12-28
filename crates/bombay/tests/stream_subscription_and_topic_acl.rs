@@ -134,7 +134,7 @@ async fn stream_subscription_enforces_credit_pacing_live_tail_reuse_and_retireme
     .await
     .expect("stream app starts");
     let sender = app.actor::<StopOnShutdown<StreamConsumer<DropSignallingSource>>, _>();
-    let local = ActorRef::local(&sender);
+    let local = calls::local(&sender);
 
     let (src_tx, src_rx) = mpsc::channel(8);
     let dropped = Arc::new(AtomicBool::new(false));
@@ -564,6 +564,9 @@ mod topic_subscriber_acl {
                 }
                 TopicReplayCompleteness::OversizedFrame { sequence } => {
                     panic!("frame {sequence} fits into one reply")
+                }
+                TopicReplayCompleteness::Truncated { floor } => {
+                    panic!("every frame is still buffered, yet the floor is {floor}")
                 }
             }
         }

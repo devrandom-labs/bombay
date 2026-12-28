@@ -9,16 +9,27 @@ publish = false
 
 [dependencies]
 bombay-rs = { path = "../../crates/bombay", features = ["durable"] }
-mnesis = { version = "0.8.3", default-features = false, features = ["std", "derive"] }
-mnesis-fjall = "0.8.3"
-mnesis-store = { version = "0.8.3", default-features = false, features = ["std", "json"] }
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "macros"] }
+mnesis = { version = "0.9.0", default-features = false, features = ["std", "derive"] }
+mnesis-fjall = { version = "0.9.0", features = ["snapshot", "projection"] }
+mnesis-store = { version = "0.9.0", default-features = false, features = ["std", "json"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
 
 [workspace]
+
+[patch.crates-io]
+bombay-communication = { path = "../../../bombay-communication/crates/communication" }
+bombay-behavior = { path = "../../../bombay-behavior/crates/behavior" }
+bombay-behavior-actors = { path = "../../../bombay-behavior/crates/actors" }
+bombay-behavior-macros = { path = "../../../bombay-behavior/crates/behavior-macros" }
+mnesis = { path = "../../../mnesis/crates/mnesis" }
+mnesis-macros = { path = "../../../mnesis/crates/macros" }
+mnesis-store = { path = "../../../mnesis/crates/store" }
+mnesis-wake = { path = "../../../mnesis/crates/wake" }
+mnesis-inmemory = { path = "../../../mnesis/adapters/inmemory" }
+mnesis-fjall = { path = "../../../mnesis/adapters/fjall" }
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }

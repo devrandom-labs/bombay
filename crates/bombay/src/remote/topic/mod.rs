@@ -14,9 +14,9 @@ mod subscriber_ingress;
 
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -52,6 +52,40 @@ use subscriber_ingress::TopicIngressShared;
 pub(super) struct TopicSequenceKey {
     pub(super) topic: TopicName,
     pub(super) actor: ScopedActorId,
+}
+
+/// The sequence of one `(topic, actor)` and the turn to assign its next number.
+pub(super) struct TopicSequence {
+    sequence: RequestSequence,
+    /// The number the last turn read and did not issue.
+    unissued: Option<u64>,
+    /// One permit, held from reading the next number until it is issued or given up.
+    turn: Arc<Semaphore>,
+}
+
+impl Default for TopicSequence {
+    fn default() -> Self {
+        Self {
+            sequence: RequestSequence::default(),
+            unissued: None,
+            turn: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+/// The right to issue `next`, the next sequence of one `(topic, actor)`. Dropped
+/// unissued, it leaves `next` to the publication after it.
+#[must_use = "a dropped turn issues nothing"]
+pub(super) struct TopicSequenceTurn {
+    key: TopicSequenceKey,
+    next: u64,
+    _turn: OwnedSemaphorePermit,
+}
+
+impl TopicSequenceTurn {
+    pub(super) const fn next(&self) -> u64 {
+        self.next
+    }
 }
 
 enum TopicRevocationTarget {
@@ -122,27 +156,59 @@ pub(super) struct RejectedTopicTask {
 }
 
 impl<Id: MeshIdentity> Mesh<Id> {
-    /// Allocate the next strictly monotonic sequence number for `(topic, actor)`.
-    pub(super) fn issue_topic_sequence(
+    fn topic_sequences(&self) -> MutexGuard<'_, BTreeMap<TopicSequenceKey, TopicSequence>> {
+        self.topic_sequences_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait for the turn to issue the next strictly monotonic sequence of
+    /// `(topic, actor)`.
+    ///
+    /// A signed publication names its sequence before anyone knows that it may go out.
+    /// One publication at a time therefore reads the next number, and issues it only
+    /// once nothing can refuse the publication: a refused one leaves no gap.
+    pub(super) async fn topic_sequence_turn(
         &self,
         topic: &TopicName,
         actor: &ScopedActorId,
-    ) -> Result<u64, SequenceExhausted> {
+    ) -> Result<TopicSequenceTurn, SequenceExhausted> {
         let key = TopicSequenceKey {
             topic: topic.clone(),
             actor: actor.clone(),
         };
-        let mut sequences = self
-            .topic_sequences_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(sequence) = sequences.get_mut(&key) {
-            return sequence.issue();
-        }
-        let mut sequence = RequestSequence::default();
-        let issued = sequence.issue();
-        sequences.insert(key, sequence);
-        issued
+        let turns = Arc::clone(&self.topic_sequences().entry(key.clone()).or_default().turn);
+        let Ok(turn) = turns.acquire_owned().await else {
+            unreachable!("nothing closes the turn of a topic sequence");
+        };
+        let next = {
+            let mut sequences = self.topic_sequences();
+            let TopicSequence {
+                sequence, unissued, ..
+            } = sequences.entry(key.clone()).or_default();
+            match *unissued {
+                Some(next) => next,
+                None => *unissued.insert(sequence.issue()?),
+            }
+        };
+        Ok(TopicSequenceTurn {
+            key,
+            next,
+            _turn: turn,
+        })
+    }
+
+    /// Issue the sequence `turn` was given.
+    pub(super) fn issue_topic_sequence(
+        &self,
+        turn: TopicSequenceTurn,
+    ) -> Result<u64, SequenceExhausted> {
+        self.topic_sequences()
+            .entry(turn.key)
+            .or_default()
+            .unissued
+            .take()
+            .ok_or(SequenceExhausted)
     }
 
     pub(super) fn is_topics_closed(&self) -> bool {
@@ -325,14 +391,13 @@ mod tests {
     use behavior::MessageProtocol;
 
     use super::*;
+    use crate::local::topic_checkpoints::InMemoryTopicCheckpoints;
     use crate::ports::identity::{
         ActorHost, ActorName, AuthorityTime, CallerSession, DeploymentId, DiscoveryEpoch, NodeAid,
         Operation, OperationName, OperationPermission, PrincipalAid, ProtocolName, RequestBinding,
         RequestScope, RuntimeSessionId, TenantId,
     };
-    use crate::ports::topic::{
-        InMemoryTopicCheckpoints, TopicEffectEvent, TopicPublicationBinding, TopicPublisherId,
-    };
+    use crate::ports::topic::{TopicEffectEvent, TopicPublicationBinding, TopicPublisherId};
 
     /// The session the publisher of [`subscribe_binding`] answers for.
     pub(super) fn session() -> TopicPublicationBinding {

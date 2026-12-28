@@ -30,7 +30,7 @@ use crate::application::registration::{
     Registration, RegistrationSlot, SelectActor, Standalone, StartEntry, StartRegistrations,
     Started, StartupRefusal,
 };
-use crate::application::root::{LaunchOn, Outermost, ShutdownLane, start_root_on};
+use crate::application::root::{LaunchOn, Outermost, ShutdownLane, start_root_with_host};
 use crate::application::supervision::{
     RecordedRoster, RosterCommand, SettledSupervisor, track_roster, unrouted_lifecycle,
 };
@@ -270,12 +270,12 @@ where
     };
     // The supervisor launches from the heap: inline, every layer of the
     // launch would hold it once more in the application's start future.
-    let root = Box::pin(start_root_on::<_, _, Outermost>(
+    let root = Box::pin(start_root_with_host::<_, _, Outermost>(
         actor,
         supervisor,
         host,
-        Box::new(keep_unread),
-        custody,
+        keep_unread,
+        &custody.host().with_lanes(RosterOf::<Members>::LANES),
     ))
     .await
     .map_err(|refusal| refusal.of(actor))?;

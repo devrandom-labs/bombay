@@ -15,6 +15,7 @@ use bombay::prelude::Exit;
 use bombay::{ActorFailureAssessment, App, MailAddr, RetirementAssessment};
 use core::time::Duration;
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum WrapperOrder {
@@ -125,7 +126,11 @@ fn replayed_elapsed_report_cannot_discharge_the_other_wrapper_order() {
     );
     let first = bombay::behavior::delegate_transition(
         &mut parent,
-        TimedParentEvent::Elapsed(ChildReport::new(timer, WrapperOrder::TimerOutside)),
+        TimedParentEvent::Elapsed(ChildReport::new(
+            timer,
+            WrapperOrder::TimerOutside,
+            Instant::now(),
+        )),
     )
     .expect("elapsed is a normal transition");
     assert!(matches!(first.become_, Step::Continue));
@@ -135,7 +140,11 @@ fn replayed_elapsed_report_cannot_discharge_the_other_wrapper_order() {
     );
     let replay = bombay::behavior::delegate_transition(
         &mut parent,
-        TimedParentEvent::Elapsed(ChildReport::new(timer, WrapperOrder::TimerOutside)),
+        TimedParentEvent::Elapsed(ChildReport::new(
+            timer,
+            WrapperOrder::TimerOutside,
+            Instant::now(),
+        )),
     )
     .expect("duplicate elapsed is a normal transition");
     assert!(matches!(replay.become_, Step::Continue));
@@ -145,7 +154,11 @@ fn replayed_elapsed_report_cannot_discharge_the_other_wrapper_order() {
     );
     let completed = bombay::behavior::delegate_transition(
         &mut parent,
-        TimedParentEvent::Elapsed(ChildReport::new(shutdown, WrapperOrder::ShutdownOutside)),
+        TimedParentEvent::Elapsed(ChildReport::new(
+            shutdown,
+            WrapperOrder::ShutdownOutside,
+            Instant::now(),
+        )),
     )
     .expect("both actual reports complete the reunion");
     assert!(matches!(completed.become_, Step::Stop(_)));

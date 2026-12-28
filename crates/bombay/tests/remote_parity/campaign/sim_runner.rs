@@ -131,7 +131,7 @@ impl CampaignSimRunner {
             },
             #[cfg(feature = "durable")]
             CampaignCase::CrashBetweenCommitAndRelay => {
-                let report = run_c05_sim(seed, plan, RecipientDedup::Token);
+                let report = run_c05_sim(seed, plan, RecipientDedup::Job);
                 let scenario_check = report.verify(seed);
                 CampaignRunOutcome {
                     transcript: report.transcript,

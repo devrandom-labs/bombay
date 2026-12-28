@@ -1,10 +1,12 @@
-use crate::address::MailAddr;
+mod resources;
+
 use crate::local::endpoint::ActorRef;
 use crate::local::execution::{
-    ActivationTasks, LocalRetirementRequest, OwnerCancellation, close_owner_cancellation,
+    LocalRetirementRequest, OwnerCancellation, close_owner_cancellation,
 };
 use crate::local::ingress::{
     Admission, AdmissionClosure, IngressMode, LocalInbox, StandardIngress, collect_retired_ingress,
+    in_service_order,
 };
 use crate::local::observation::TerminationObservations;
 use crate::local::settlement::{
@@ -13,22 +15,24 @@ use crate::local::settlement::{
 };
 use crate::local::timers::LocalTimers;
 use crate::observe::Observation;
-use crate::termination::{
-    ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, Termination,
-};
+use crate::termination::{ActorFailureAssessment, ActorRetirementReport, Termination};
 use behavior::{
     Behavior, BehaviorAddr, BehaviorMessage, BehaviorSettlements, ClassifySettlement,
     Interpretation, InterpretationProgress, Never, Protocol, SourceCustody, SourceProgress,
 };
 use bombay_address::{AddressSpace, ClaimError, Reservation};
-use bombay_engine::{ActionsOf, ActiveEnvironment, Environment};
-use communication::{Config, Consumer, ControlSender, Drained, Received, mailbox_channel};
+use bombay_engine::{
+    ActionsOf, Activated, Activation, ActivationRefused, ActiveEnvironment, Environment,
+    RetirementLoans,
+};
+use communication::{Config, Consumer, ControlSender, Drained, Mailbox, Received, mailbox_channel};
 use core::future::{pending, poll_fn};
 use core::hash::Hash;
+use core::num::NonZeroUsize;
 use core::ops::ControlFlow;
 use core::pin::{Pin, pin};
 use core::task::Poll;
-use std::any::Any;
+pub(crate) use resources::RetirementResources;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::sync::oneshot;
@@ -87,8 +91,12 @@ where
     ) -> Self {
         // Ordinary control and user ingress share service; source settlement
         // separately receives controls only and preserves its causal barrier.
-        let (control_liveness, owner, mailbox, consumer) =
-            mailbox_channel::<B::Event, M::Item>(config.with_aging_cap(1));
+        let Mailbox {
+            control: control_liveness,
+            owner,
+            actor_ref: mailbox,
+            consumer,
+        } = mailbox_channel::<B::Event, M::Item>(config.with_control_aging(NonZeroUsize::MIN));
         let control_liveness = Arc::new(control_liveness);
         let admission = Arc::new(Admission::new(owner));
         let endpoint = ActorRef::new(
@@ -279,9 +287,7 @@ where
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<B>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, B>>,
     ) {
         if received.is_some() {
             return;
@@ -363,7 +369,7 @@ where
                     retirement: None,
                     retired_ingress: None,
                     ..
-                } => *received = Some(Err((error, residual))),
+                } => *received = Some(Err(ActivationRefused { error, residual })),
                 owner => *environment = Some(owner),
             }
             return;
@@ -417,7 +423,10 @@ where
                     retired_ingress: None,
                     unread_owner_cancellation: None,
                 };
-                *received = Some(Ok((active, interpretation)));
+                *received = Some(Ok(Activated {
+                    active,
+                    interpretation,
+                }));
             }
             owner => *environment = Some(owner),
         }
@@ -513,6 +522,7 @@ where
         }
 
         installed(&mut self.interpreter).release_settled();
+        self.inbox.finish_serving();
         loop {
             let interpreter = installed(&mut self.interpreter);
             let continuation =
@@ -594,8 +604,8 @@ where
             };
             match received {
                 Received::Control(event) => return ControlFlow::Continue(Some(event)),
-                Received::User(item) => {
-                    if let Some(event) = M::into_event(item) {
+                Received::User { item, .. } => {
+                    if let Some(event) = self.inbox.serve(item) {
                         return ControlFlow::Continue(Some(event));
                     }
                 }
@@ -755,16 +765,17 @@ where
         ControlFlow::Continue(())
     }
 
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<B>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<ControlFlow<Self::RetirementRequest, Option<B::Event>>>,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, B>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some() {
             return;
         }
@@ -855,73 +866,6 @@ where
     }
 }
 
-// Field order keeps ingress, tasks, descendants, and the original failures in their
-// established drop order when a residual is abandoned.
-pub(crate) struct RetirementResources<Event, User, Descendants> {
-    pub(crate) ingress: Drained<Event, User>,
-    pub(crate) activation_tasks: ActivationTasks<Event>,
-    pub(crate) descendants: Descendants,
-    pub(crate) operation_failures: ActorFailureAssessment,
-    pub(crate) descendant_report: ActorRetirementReport,
-    pub(crate) capability_failures: Vec<JoinError>,
-    pub(crate) terminal_report: Option<Result<(), Termination<MailAddr>>>,
-    pub(crate) retirement_failures: Vec<Box<dyn Any + Send>>,
-    pub(crate) unread_owner_cancellation: Option<()>,
-}
-
-impl<Event, User, Descendants> RetirementResources<Event, User, Descendants> {
-    fn new(
-        ingress: Drained<Event, User>,
-        capabilities: CapabilityRetirement<Event, Descendants>,
-        unread_owner_cancellation: Option<()>,
-    ) -> Self {
-        let CapabilityRetirement {
-            activation_tasks,
-            descendants,
-            operation_failures,
-            descendant_report,
-            terminal_report,
-            retirement_failures,
-        } = capabilities;
-        Self {
-            ingress,
-            activation_tasks,
-            descendants,
-            operation_failures,
-            descendant_report,
-            capability_failures: Vec::new(),
-            terminal_report,
-            retirement_failures,
-            unread_owner_cancellation,
-        }
-    }
-
-    fn retirement_report(&self, progress: ActorFailureAssessment) -> ActorRetirementReport {
-        let retirement = if self.activation_tasks.is_empty() {
-            RetirementAssessment::Established
-        } else {
-            RetirementAssessment::NotEstablished
-        };
-        let native_failures = if !self.capability_failures.is_empty()
-            || !self.retirement_failures.is_empty()
-            || matches!(self.terminal_report, Some(Err(_)))
-        {
-            ActorFailureAssessment::FailuresFound
-        } else if !self.activation_tasks.is_empty() {
-            ActorFailureAssessment::Incomplete
-        } else {
-            ActorFailureAssessment::NoFailuresFound
-        };
-        ActorRetirementReport::new(
-            retirement,
-            self.operation_failures
-                .combine(progress)
-                .combine(native_failures),
-        )
-        .combine(self.descendant_report)
-    }
-}
-
 #[allow(
     dead_code,
     reason = "the task owner destroys retained actor custody after assessing it; in-crate kernel tests inspect every field"
@@ -950,12 +894,16 @@ pub(crate) enum LocalResidual<B: BehaviorSettlements, U, Descendants = ()> {
 }
 
 impl<B: BehaviorSettlements, U, Descendants> LocalResidual<B, U, Descendants> {
-    /// Take the user messages the mailbox still held when the actor retired.
+    /// Take the user messages the mailbox still held when the actor retired,
+    /// in the order it would have served them: the high lane, then the normal.
     pub(crate) fn take_unread(&mut self) -> Vec<U> {
         let (Self::Prepared { resources }
         | Self::Uncommitted { resources, .. }
         | Self::Retired { resources, .. }) = self;
-        core::mem::take(&mut resources.ingress.user)
+        in_service_order(
+            core::mem::take(&mut resources.ingress.high),
+            core::mem::take(&mut resources.ingress.normal),
+        )
     }
 
     /// These residuals cross the standard interpreter, mailbox and address retirement barrier.
@@ -1042,14 +990,12 @@ impl<B: BehaviorSettlements, U, Descendants> LocalResidual<B, U, Descendants> {
 
 /// Exact failure selected by the concrete local activation owner.
 ///
-/// The address rejection, abandoned private binding, and original native
-/// commitment panic remain distinct, including in ordered later Driver failures.
+/// The address rejection and the abandoned private binding remain distinct,
+/// including in ordered later Driver failures.
 #[derive(Debug)]
 pub enum LocalActivationRejection<A> {
     Address(ClaimError<A>),
     BindingAbandoned,
-    /// Commitment unwound; the actual original partial initialization remains in the residual.
-    HostCommitPanicked(Box<dyn Any + Send>),
 }
 
 /// One privately committed actor reference and its affine binding acknowledgement.

@@ -14,7 +14,6 @@ use crate::ports::identity::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, ready};
 use std::num::NonZeroUsize;
-use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const TWO: NonZeroUsize = NonZeroUsize::new(2).expect("valid fixture bound");
@@ -401,10 +400,8 @@ impl AuthorizationPolicy for FakeAuthority {
     }
 }
 
-impl Deref for FakeAuthorityGuard<'_> {
-    type Target = AuthoritySnapshot;
-
-    fn deref(&self) -> &Self::Target {
+impl AsRef<AuthoritySnapshot> for FakeAuthorityGuard<'_> {
+    fn as_ref(&self) -> &AuthoritySnapshot {
         &self.snapshot
     }
 }
@@ -546,7 +543,8 @@ impl FakeIdentityProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::identity::{DeploymentMode, Identity};
+    use crate::local::identity::Identity;
+    use crate::ports::identity::DeploymentMode;
 
     #[test]
     fn hosting_requires_the_controller_cesr_code_as_well_as_its_payload() {

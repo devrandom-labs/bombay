@@ -16,10 +16,10 @@ use crate::ports::identity::{
 use super::DurabilityMode;
 use super::fault_escalation::{StoreFaultEscalation, StoreFaultMonitor};
 use super::migration::NoMigration;
-use super::outbox::{FAMILY_STREAM_PREFIX, OutboxStreamAddressing};
 use super::placement::PlacementScope;
 
 const NAMESPACED_STREAM_PREFIX: &[u8] = b"bombay/durable/stream/v1\0";
+const FAMILY_STREAM_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
 
 /// Split one `len_be8 || component` frame off `cursor`.
 fn split_component(cursor: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -262,7 +262,36 @@ pub(crate) enum StreamScope {
     Namespaced(Namespace),
 }
 
-impl OutboxStreamAddressing {
+/// How a hosted aggregate maps its entity IDs onto native stream keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StreamAddressing {
+    /// One aggregate on a dedicated store: the key is the entity ID.
+    Dedicated,
+    /// A named family on a dedicated store: the key frames the family before the ID.
+    DedicatedFamily(ProtocolName),
+    /// A shared store: the key is [`Namespace::stream`].
+    Namespaced(Namespace),
+    /// An assigned store with [`AssignedKeys::Existing`]: the key is the entity ID.
+    AssignedExisting,
+}
+
+impl StreamAddressing {
+    /// The native stream key of the entity whose canonical ID is `entity_id`.
+    pub(crate) fn stream_key_for_entity_id(&self, entity_id: &[u8]) -> StreamKey {
+        match self {
+            Self::Dedicated | Self::AssignedExisting => StreamKey::from_slice(entity_id),
+            Self::DedicatedFamily(family) => {
+                let family = family.as_str().as_bytes();
+                let mut key = FAMILY_STREAM_PREFIX.to_vec();
+                key.extend_from_slice(&(family.len() as u64).to_be_bytes());
+                key.extend_from_slice(family);
+                key.extend_from_slice(entity_id);
+                StreamKey::from_bytes(key)
+            }
+            Self::Namespaced(namespace) => namespace.stream_bytes(entity_id),
+        }
+    }
+
     /// The entity ID `stream` carries, or `None` when the stream belongs to
     /// another partition of the store.
     pub(crate) fn entity_id_of<'key>(&self, stream: &'key StreamKey) -> Option<&'key [u8]> {
@@ -271,7 +300,7 @@ impl OutboxStreamAddressing {
             Self::Dedicated => (!bytes.starts_with(FAMILY_STREAM_PREFIX)
                 && !bytes.starts_with(NAMESPACED_STREAM_PREFIX))
             .then_some(bytes),
-            Self::AssignedExisting { .. } => Some(bytes),
+            Self::AssignedExisting => Some(bytes),
             Self::DedicatedFamily(family) => {
                 let (component, entity_id) =
                     split_component(bytes.strip_prefix(FAMILY_STREAM_PREFIX)?)?;

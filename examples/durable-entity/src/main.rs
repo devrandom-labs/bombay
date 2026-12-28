@@ -43,7 +43,7 @@ impl Handle<Bump> for Counter {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
     let mut args = env::args().skip(1);
     let directory = args

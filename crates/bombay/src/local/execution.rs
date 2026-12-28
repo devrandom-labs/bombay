@@ -71,6 +71,19 @@ impl<E> ActivationTasks<E> {
         }
     }
 
+    /// Refuse a task beyond as many as the actor's mailbox has slots.
+    pub(crate) fn check_task_capacity(
+        &self,
+        mailbox_capacity: MailboxCapacity,
+    ) -> Result<(), PipeRefusal> {
+        let capacity = mailbox_capacity.get();
+        if self.tasks.len() < capacity {
+            Ok(())
+        } else {
+            Err(PipeRefusal::ActorTasksFull { capacity })
+        }
+    }
+
     pub(crate) fn check_pipe_capacity(
         &mut self,
         limit: NonZeroUsize,
@@ -80,10 +93,7 @@ impl<E> ActivationTasks<E> {
         if in_flight >= limit.get() {
             return Err(PipeRefusal::LimitReached { limit });
         }
-        let capacity = mailbox_capacity.get();
-        if self.tasks.len() >= capacity {
-            return Err(PipeRefusal::ActorTasksFull { capacity });
-        }
+        self.check_task_capacity(mailbox_capacity)?;
         let pipes = self
             .pipes
             .get_or_insert_with(|| Box::new(PipedTasks::new()));

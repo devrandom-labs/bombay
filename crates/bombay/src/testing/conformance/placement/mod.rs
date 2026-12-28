@@ -6,6 +6,7 @@
 //! implement `MigrationAuthorityPort` run [`run_migration_conformance`] (`MIG-01`, `02`,
 //! `03`, `06`).
 
+mod counting_port;
 #[cfg(all(feature = "conformance", feature = "durable", not(bombay_layer_check)))]
 mod durable_handoff;
 mod faults;
@@ -14,6 +15,7 @@ mod laws_runtime;
 mod migration;
 mod reference;
 mod retained;
+mod write_store;
 
 use core::error::Error;
 use core::fmt;

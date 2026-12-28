@@ -26,7 +26,7 @@ impl Ledger {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
     let app = App::new()
         .actor(Ledger::default().supervise())
@@ -47,7 +47,7 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
         if let Ok(total) = ledger.total().await {
             break total;
         }
-        tokio::task::yield_now().await;
+        bombay::yield_now().await;
     };
     assert_eq!(restarted, 0);
     assert_eq!(ledger.deposit(1).await?, 1);

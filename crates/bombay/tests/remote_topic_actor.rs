@@ -19,15 +19,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bombay::StartupError;
 use bombay::ports::identity::{AuthorizationDenial, DeploymentId, NodeAid, PrincipalAid};
 use bombay::ports::topic::{
-    InMemoryTopicCheckpoints, SubscriberOverflowPolicy, TopicCheckpoint, TopicCheckpointAdvance,
-    TopicCheckpointError, TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort,
-    TopicCheckpointScope, TopicContract, TopicName, TopicPublisherConfig, TopicReplayCapacity,
-    TopicSequenceProvenance, TopicSubscriberConfig, TopicSubscriberGate, TopicSubscriptionEnd,
+    SubscriberOverflowPolicy, TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError,
+    TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope,
+    TopicContract, TopicName, TopicPublisherConfig, TopicReplayCapacity, TopicSequenceProvenance,
+    TopicSubscriberConfig, TopicSubscriberGate, TopicSubscriptionEnd,
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    ConfiguredIdentity, TopicCheckpointCommitError, TopicDelivery, TopicNotice, TopicPublisher,
-    TopicSubscribeError, TopicSubscriberMatch,
+    ConfiguredIdentity, InMemoryTopicCheckpoints, TopicCheckpointCommitError, TopicDelivery,
+    TopicNotice, TopicPublisher, TopicSubscribeError, TopicSubscriberMatch,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
 use network_support::network::{EndpointRole, configuration, reserve_localhost_addresses};
@@ -326,6 +326,7 @@ fn scripted<Value>(
         TopicCheckpointError::Unavailable(never) | TopicCheckpointError::Uncertain(never) => {
             match never {}
         }
+        TopicCheckpointError::TimedOut { within } => TopicCheckpointError::TimedOut { within },
     })
 }
 

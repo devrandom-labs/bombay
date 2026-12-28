@@ -14,7 +14,7 @@ use behavior::{
 };
 use behavior_actors::{ShutdownRequested, StopOnShutdown};
 use bombay_engine::Completion;
-use communication::{Config, mailbox_channel};
+use communication::{Config, Mailbox, mailbox_channel};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 
@@ -176,7 +176,7 @@ fn dependent_ledger_delivery_preserves_original_messages_across_creation_authori
         let actions = behavior::initialize(&mut creator).unwrap_or_else(|_| panic!("pure creator emits original ledger definitions"));
         assert!(creator.ledgers.is_empty());
         let mut batch = Some(actions.creates);
-        let (control, source_owner, source_mailbox, source_receiver) = mailbox_channel::<<LedgerCreator as behavior::Behavior>::Event, User<MailAddr, Never>>(Config::new(1));
+        let Mailbox { control, owner: source_owner, actor_ref: source_mailbox, consumer: source_receiver } = mailbox_channel::<<LedgerCreator as behavior::Behavior>::Event, User<MailAddr, Never>>(Config::new(1));
         let (terminal_sender, terminal_receiver) = oneshot::channel();
         let spaces = Arc::new(AppSpaces::default());
         let mut capabilities = ApplicationCapabilities::<LedgerCreator, AppSpaces, NoParent, ChildBindings<LedgerCreator>>::new_with_bindings(ApplicationCapabilityInputs {
@@ -296,7 +296,12 @@ fn pending_creation_cancellation_joins_the_raw_startup_into_the_descendant_repor
     )));
     let (pending, retirement, progress, registered, terminated) = runtime.block_on(async {
         let spaces = Arc::new(AppSpaces::default());
-        let (control, source_owner, source_mailbox, source_receiver) = mailbox_channel::<
+        let Mailbox {
+            control,
+            owner: source_owner,
+            actor_ref: source_mailbox,
+            consumer: source_receiver,
+        } = mailbox_channel::<
             <StopOnShutdown<ProjectionParent> as behavior::Behavior>::Event,
             User<MailAddr, Never>,
         >(Config::new(1));
@@ -523,6 +528,7 @@ fn quiet_startup_keeps_failure_assessment_without_a_native_failure_row() {
                 ..
             },
         additional_failures,
+        retirement_panics,
         completion,
     } = joined.expect("actual original actor join")
     else {
@@ -539,6 +545,7 @@ fn quiet_startup_keeps_failure_assessment_without_a_native_failure_row() {
     );
     assert!(capability_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(retirement_failures.is_empty());
     let parent = behavior.into_inner();
     assert_eq!((parent.first, parent.later), (first, later));
@@ -616,7 +623,12 @@ fn normal_native_startup_failure_retains_original_join_error_without_a_definitio
     let mut sequence = CreationSequence::new();
     let id = sequence.issue().expect("one actual child");
     let spaces = Arc::new(AppSpaces::default());
-    let (control, source_owner, source_mailbox, source_receiver) = mailbox_channel::<
+    let Mailbox {
+        control,
+        owner: source_owner,
+        actor_ref: source_mailbox,
+        consumer: source_receiver,
+    } = mailbox_channel::<
         <StopOnShutdown<ProjectionParent> as behavior::Behavior>::Event,
         User<MailAddr, Never>,
     >(Config::new(1));
@@ -680,15 +692,14 @@ fn normal_native_startup_failure_retains_original_join_error_without_a_definitio
             .as_mut()
             .expect("original parent binding scope remains owned"),
     );
-    let Some(CreationBinding::RetiringStartup {
-        custody:
-            StartupRetirement {
-                task: None,
-                received: Some(Err(error)),
-                termination_notification:
-                    Some(Err(RetirementNotificationError::ReceiptClosed { .. })),
-            },
-    }) = creations.get_mut(&id)
+    let Some(CreationBinding::RetiringStartup { custody }) = creations.get_mut(&id) else {
+        panic!("a native startup failure keeps its row until retirement");
+    };
+    let StartupRetirement {
+        task: None,
+        received: Some(Err(error)),
+        termination_notification: Some(Err(RetirementNotificationError::ReceiptClosed { .. })),
+    } = custody.as_ref()
     else {
         panic!(
             "native startup failure must preserve its original acquired JoinError and closed termination receipt in the outside-owned raw row"

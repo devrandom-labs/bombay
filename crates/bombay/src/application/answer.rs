@@ -3,12 +3,12 @@
 mod pipe;
 mod reply;
 
+use pipe::PipeAdmission;
 pub use pipe::PipeRefusal;
 pub use reply::{CallReply, ReplyHandle};
 
 use core::fmt;
 use core::future::{Future, poll_fn};
-use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
@@ -135,7 +135,9 @@ pub(crate) trait Publish<Actor>: Send {
         Continuity::Terminal
     }
 
-    fn pipe_limit(&self) -> Option<NonZeroUsize> {
+    /// How this step enters its actor's task table when it runs beside the
+    /// actor's turns.
+    fn pipe_admission(&self) -> Option<PipeAdmission> {
         None
     }
 
@@ -305,8 +307,8 @@ impl<Inner: 'static, Outer: 'static> Publish<Outer> for Within<Inner, Outer> {
         self.step.continuity()
     }
 
-    fn pipe_limit(&self) -> Option<NonZeroUsize> {
-        self.step.pipe_limit()
+    fn pipe_admission(&self) -> Option<PipeAdmission> {
+        self.step.pipe_admission()
     }
 
     fn refuse_pipe(mut self: Pin<&mut Self>, refusal: PipeRefusal) {
@@ -577,6 +579,12 @@ impl<Actor> ActorAnswer<Actor> {
         self.scan_turn_continuations().count
     }
 
+    /// Whether the turn that staged this answer stays open: a step awaits a
+    /// future the actor resumes from.
+    pub(crate) fn holds_turn(&self) -> bool {
+        self.scan_turn_continuations().scan == TurnScan::Paused
+    }
+
     fn scan_turn_continuations(&self) -> TurnContinuations {
         const fn continuity_scan(continuity: Continuity) -> TurnContinuations {
             match continuity {
@@ -721,6 +729,16 @@ pub struct ActorContinuation<Actor> {
 }
 
 impl<Actor> ActorContinuation<Actor> {
+    /// Whether the actor's turn stayed open for this step: a piped step ran
+    /// beside later turns instead.
+    pub(crate) fn holds_turn(&self) -> bool {
+        let continuity = match &self.ready {
+            ReadyStep::OfActor(ready) => ready.continuity(),
+            ReadyStep::Independent(ready) => ready.continuity(),
+        };
+        continuity == Continuity::Continuing
+    }
+
     /// Fold the held value into `actor`.
     ///
     /// The answer that fold returns runs before the steps staged after the

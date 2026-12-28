@@ -1,5 +1,5 @@
-//! Narrow Layer 2b placement authority, cluster membership, storm limiter,
-//! active grant table, and bounded in-memory reference authority (`ADR 0001`).
+//! Narrow Layer 2b placement authority, cluster membership, migration, restore,
+//! and storm-limit contracts with their value types (`ADR 0001`).
 
 mod membership;
 mod migration;
@@ -26,19 +26,10 @@ pub use crate::domain::placement::{
     PlacementMode, PlacementPolicy, PlacementRefusal, PlacementScope, PriorIdentity, PriorRefusal,
     QuiescenceRefusal, ReplicationMode, Resources, RestoreRefusal, VolatileRefusal, VolatileState,
 };
-pub use crate::local::active_grant::{
-    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck, ClaimStanding,
-    GrantRenewalError, ReconcileOutcome, ReservedScopeSlot, RetirementPace, SlotPromotionError,
-};
-pub use crate::local::placement_memory::{
-    AuthorityClockError, DurableAssignmentConfig, InMemoryPlacementAuthority,
-    InMemoryPlacementConfig,
-};
-pub use crate::ports::outbox::OwnedStreamScope;
 
 pub use membership::{
     MemberEligibility, MembershipCapacityError, MembershipConfig, MembershipPolicy,
-    MembershipRefusal, StaticMembership,
+    MembershipRefusal,
 };
 pub use migration::{
     AbortOutcome, AttemptEnd, HandoffRecord, MigrationAuthorityPort, MigrationPortError,
@@ -47,15 +38,14 @@ pub use migration::{
 pub use restore::{
     ManifestId, ManifestIdError, OwnedCredentialHead, OwnedCredentialScope, OwnedExternalHistory,
     OwnedRestoreCredential, OwnedRestoreHead, OwnedRestoreSnapshot, OwnedRestoreStream,
-    RestoreGateError, RestoreReadiness, RetainedRestore, RetainedRestoreAuthority, verify_restore,
+    OwnedStreamScope, RestoreGateError, RestoreReadiness, RetainedRestore,
+    RetainedRestoreAuthority,
 };
 pub use snapshot::{
     PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementReadError,
     PlacementRow, SourceFreeze,
 };
-pub use storm::{
-    PlacementStormConfig, PlacementStormLimiter, SharedStormLimiter, StormRefusal, StormReservation,
-};
+pub use storm::{PlacementStormConfig, PlacementStormLimiter, StormRefusal};
 
 /// Owned Layer 2b mirror of [`PlacementPolicy`] crossing async port boundaries.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -389,104 +379,5 @@ impl<Authority: PlacementAuthorityPort> PlacementAuthorityPort for Arc<Authority
 impl<Clock: AuthorityClock> AuthorityClock for Arc<Clock> {
     fn now(&self) -> AuthorityTime {
         (**self).now()
-    }
-}
-
-/// Unified single-node vs authoritative-cluster placement mode (`mnesis` DX pattern).
-///
-/// `Local` wraps a real fail-closed single-node [`InMemoryPlacementAuthority`]
-/// rather than bypassing placement checks.
-#[derive(Debug)]
-pub enum PlacementAuthorityMode<Authority = InMemoryPlacementAuthority> {
-    Local(InMemoryPlacementAuthority),
-    Authoritative(Authority),
-}
-
-impl PlacementAuthorityMode<InMemoryPlacementAuthority> {
-    /// Construct a fail-closed single-node placement mode for `(deployment, holder)`.
-    #[must_use]
-    pub fn local(deployment: DeploymentId, holder: Holder) -> Self {
-        Self::Local(InMemoryPlacementAuthority::local(deployment, holder))
-    }
-}
-
-impl<Authority: AuthorityClock> AuthorityClock for PlacementAuthorityMode<Authority> {
-    fn now(&self) -> AuthorityTime {
-        match self {
-            Self::Local(local) => local.now(),
-            Self::Authoritative(authority) => authority.now(),
-        }
-    }
-}
-
-impl<Authority: PlacementAuthorityPort> PlacementAuthorityPort
-    for PlacementAuthorityMode<Authority>
-{
-    type Error = Authority::Error;
-
-    async fn acquire(
-        &self,
-        request: GrantAcquisition,
-    ) -> Result<PlacementGrant, PlacementPortError<Self::Error>> {
-        match self {
-            Self::Local(local) => local
-                .acquire(request)
-                .await
-                .map_err(lift_infallible_port_error),
-            Self::Authoritative(authority) => authority.acquire(request).await,
-        }
-    }
-
-    async fn renew(
-        &self,
-        request: GrantRenewal,
-    ) -> Result<PlacementGrant, PlacementPortError<Self::Error>> {
-        match self {
-            Self::Local(local) => local
-                .renew(request)
-                .await
-                .map_err(lift_infallible_port_error),
-            Self::Authoritative(authority) => authority.renew(request).await,
-        }
-    }
-
-    async fn release(
-        &self,
-        claim: &PlacementClaim,
-    ) -> Result<OwnershipEpoch, PlacementPortError<Self::Error>> {
-        match self {
-            Self::Local(local) => local
-                .release(claim)
-                .await
-                .map_err(lift_infallible_port_error),
-            Self::Authoritative(authority) => authority.release(claim).await,
-        }
-    }
-
-    async fn observe(
-        &self,
-        scope: &PlacementScope,
-    ) -> Result<PlacementRead, PlacementPortError<Self::Error>> {
-        match self {
-            Self::Local(local) => local
-                .observe(scope)
-                .await
-                .map_err(lift_infallible_port_error),
-            Self::Authoritative(authority) => authority.observe(scope).await,
-        }
-    }
-}
-
-fn lift_infallible_port_error<Cause: Error + Send + Sync + 'static>(
-    error: PlacementPortError<Infallible>,
-) -> PlacementPortError<Cause> {
-    match error {
-        PlacementPortError::Membership(refusal) => PlacementPortError::Membership(refusal),
-        PlacementPortError::Refused(refusal) => PlacementPortError::Refused(refusal),
-        PlacementPortError::Fence(fence) => PlacementPortError::Fence(fence),
-        PlacementPortError::CapacityExhausted => PlacementPortError::CapacityExhausted,
-        PlacementPortError::Unavailable(impossible) | PlacementPortError::Uncertain(impossible) => {
-            match impossible {}
-        }
     }
 }

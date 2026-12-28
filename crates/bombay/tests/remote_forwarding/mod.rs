@@ -11,16 +11,16 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use bombay::identity::Identity;
 use bombay::ports::identity::{
     AuthoritySnapshot, AuthorityTime, AuthorizationDenial, AuthorizationPolicy,
     AuthorizationRefusal, CallerAuthority, DelegationChain, DelegationDepth, DelegationGrant,
     DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode, EvidenceClaims,
     ForwardingProvenance, ForwardingRefusal, GrantId, GrantParent, HostedActor, HostingGrant,
-    Identity, IdentityAssurance, IdentityPort, InvalidEvidence, IssuerAuthority, NodeAid,
-    Operation, OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProofSubject,
-    ProtectionInput, ProtocolName, RequestBinding, RequestScope, ScopedActorId, TenantId,
-    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
-    VerifiedEvidence,
+    IdentityAssurance, IdentityPort, InvalidEvidence, IssuerAuthority, NodeAid, Operation,
+    OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput,
+    ProtocolName, RequestBinding, RequestScope, ScopedActorId, TenantId, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 use bombay::prelude::*;
 use bombay::remote::{

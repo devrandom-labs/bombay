@@ -214,7 +214,7 @@ impl TranscriptProvider {
                     .current(&transcript.binding)
                     .map_err(TestError::Authority)?;
                 let mut proof = Vec::from([index, purpose_kind(purpose)]);
-                proof.extend(view.epoch.0.to_be_bytes());
+                proof.extend(view.as_ref().epoch.0.to_be_bytes());
                 return Ok(proof.into_boxed_slice());
             }
         }
@@ -273,15 +273,16 @@ impl TranscriptProvider {
             .open(self.role)
             .map_err(|cause| VerificationFailure::Unavailable(Some(TestError::Setup(cause))))?
             .policy;
-        let view = policy
+        let guard = policy
             .current(&transcript.binding)
             .map_err(|cause| VerificationFailure::Unavailable(Some(TestError::Authority(cause))))?;
+        let view = guard.as_ref();
         if epoch != view.epoch {
             return Err(VerificationFailure::Stale(None));
         }
         let proof = match purpose {
             ProofPurpose::Request => ProofEvidence::Request {
-                delegation: delegation(&transcript.binding, &view).map_err(|cause| {
+                delegation: delegation(&transcript.binding, view).map_err(|cause| {
                     VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
                         TestError::Delegation(cause),
                     )))

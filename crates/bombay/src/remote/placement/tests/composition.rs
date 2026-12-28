@@ -291,23 +291,23 @@ fn advertising(host: &HostingIdentity, protocols: &[&str]) -> NodeAdvertisement 
 }
 
 #[tokio::test]
-async fn an_outbox_route_advertises_without_a_binding_beside_granted_actor_protocols() {
+async fn a_job_route_advertises_without_a_binding_beside_granted_actor_protocols() {
     let host = hosting_identity(simulated(HOST_AID)).await;
     assert_eq!(
         host.identity
-            .authorize_advertisement(&advertising(&host, &["Counter", "outbox/ledger"])),
+            .authorize_advertisement(&advertising(&host, &["Counter", "job/ledger"])),
         Ok(())
     );
 }
 
 #[tokio::test]
-async fn an_outbox_route_never_exempts_an_unbound_actor_or_malformed_outbox_protocol() {
+async fn a_job_route_never_exempts_an_unbound_actor_or_malformed_job_protocol() {
     let host = hosting_identity(simulated(HOST_AID)).await;
     for protocols in [
-        ["Ledger", "outbox/ledger"],
-        ["Counter", "outbox/a/b"],
-        ["Counter", "outbox/"],
-        ["Counter", "outbox"],
+        ["Ledger", "job/ledger"],
+        ["Counter", "job/a/b"],
+        ["Counter", "job/"],
+        ["Counter", "job"],
     ] {
         assert_eq!(
             host.identity

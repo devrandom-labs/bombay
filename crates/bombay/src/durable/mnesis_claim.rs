@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use mnesis_store::StreamKey;
-use mnesis_store::inbox::{CommandKey, PolicyInbox};
+use mnesis_store::inbox::CommandKey;
 
 use crate::domain::placement::{LeaseLossRestriction, PeerHealth};
 use crate::entity::{EntityId, HostIdentity};
@@ -13,8 +13,7 @@ use super::command::record::{self, RecordedLookup};
 use super::error_cause::SharedError;
 use super::ledger::{self, Point, Window};
 use super::mnesis_port::{
-    AssignedKeys, Fresh, HorizonBounds, IdOf, Mnesis, Offer, Run, RunOf, SelectedScope, Streams,
-    WriterTarget,
+    AssignedKeys, Fresh, IdOf, Mnesis, Offer, Run, RunOf, SelectedScope, Streams, WriterTarget,
 };
 use super::mnesis_types::{
     AssignedClaim, AuthorityError, Claim, Evidence, RecordError, Resolution,
@@ -22,12 +21,13 @@ use super::mnesis_types::{
 use super::namespace::ScopeError;
 use super::placement::{AdmissionRefusal, AssignmentRequest, Assignments, PlacementScope};
 use super::{
-    DeduplicationStop, DurabilityMode, EventCodec, Hosted, HostingEpoch, RecordedEvidence,
+    DeduplicationStop, DurabilityMode, DurableStoreBackend, EventCodec, Hosted, HostingEpoch,
+    RecordedEvidence,
 };
 
 impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
@@ -113,7 +113,7 @@ where
     ) -> Result<Point<Backend::AllPosition>, Resolution<A>> {
         let read = ledger::read_policy(self.family.store.raw(), stream, Some(key))
             .await
-            .map_err(|cause| Resolution::Read(SharedError::new(cause)))?;
+            .map_err(Resolution::from)?;
         Point::keyed(read).map_err(Resolution::Inbox)
     }
 
@@ -151,17 +151,12 @@ where
                 return Err(Resolution::policy(cause, evidence));
             }
         };
-        let horizon = Some(HorizonBounds {
-            issued_through: window.current.issued_through(),
-            expired_through: window.current.expired_through(),
-        });
         if let Some(generation) = offer.command.retention_generation() {
             match window.current.classify_recorded(generation, evidence) {
                 None => Ok(Fresh {
                     epoch,
                     head,
                     revision: window.revision,
-                    horizon,
                 }),
                 Some(DeduplicationStop::DuplicateRecorded(Evidence::Matching(record))) => {
                     Err(Self::decode_record(record))
@@ -183,7 +178,6 @@ where
                     epoch,
                     head,
                     revision: window.revision,
-                    horizon,
                 }),
                 Some(RecordedEvidence::ConflictingPayload) => {
                     Err(Resolution::Retention(DeduplicationStop::ConflictingPayload))

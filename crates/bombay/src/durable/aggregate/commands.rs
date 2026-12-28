@@ -1,30 +1,19 @@
 //! Commands, recovery and lifecycle of a writable aggregate Entity reference.
 
 use mnesis::{Handle, Version};
+use mnesis_store::bytes::Bytes;
 
 use crate::entity::{EntityRetirementError, Passivation, RetirementMode};
-use crate::ports::outbox::{OutboxDraft, OwnedDeliveryToken, OwnedStreamScope};
-use crate::ports::reminder::{
-    OwnedReminderToken, ReminderDispatch, ReminderDraft, ReminderRefusal,
-};
+use crate::ports::job::{JobDelivery, JobOrigin, JobReach};
 
-use super::super::family_port::{ErasedCommand, FreshOfferKind};
+use super::super::family_port::ErasedCommand;
+use super::super::job::receipt::JobReceiptKey;
 use super::super::saga::reaction::ReactionOrigin;
 use super::super::{
     Accepted, CommandGeneration, CommandOffer, Decision, DurableRequest, Hosted, HostingEpoch,
     OrdinaryCommandId, Resolution, Typed,
 };
 use super::{EntityError, EntityRef, ReadWrite, SubmittedIdentity};
-
-/// Borrowed inbound outbox delivery envelope for recipient transactional deduplication (`OUT-05`).
-#[must_use]
-#[derive(Clone, Copy, Debug)]
-pub struct OutboxDelivery<'a> {
-    /// Immutable delivery token emitted by the origin command.
-    pub token: &'a OwnedDeliveryToken,
-    /// Canonical payload bytes carried by the outbox intent.
-    pub payload: &'a [u8],
-}
 
 /// The result of a command carrying a caller-chosen identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,40 +55,7 @@ impl<A: Hosted> EntityRef<A, ReadWrite> {
     {
         self.family
             .dispatch()
-            .execute_fresh(
-                &self.id,
-                ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
-                FreshOfferKind::Empty,
-            )
-            .await
-    }
-
-    /// Run one command and atomically persist `drafts` as outbox intents on the same stream
-    /// commit (`OUT-01`).
-    ///
-    /// Passing an empty `drafts` slice behaves identically to [`handle`](Self::handle).
-    /// `drafts` is borrowed so the caller retains it intact for [`recover_with_outbox`](Self::recover_with_outbox)
-    /// if the commit returns [`EntityError::Uncertain`].
-    ///
-    /// # Errors
-    /// As [`handle`](Self::handle), plus [`PrepareError::OutboxRequiresEvents`](crate::durable::PrepareError::OutboxRequiresEvents)
-    /// if the aggregate accepts a `NoOp` while `drafts` is non-empty.
-    pub async fn handle_with_outbox<Cmd, const EXTRA: usize>(
-        &self,
-        command: Cmd,
-        drafts: &[OutboxDraft],
-    ) -> Result<Decision<A::State, A::Error>, EntityError<A>>
-    where
-        A: Handle<Cmd, EXTRA>,
-        Cmd: Send + 'static,
-    {
-        self.family
-            .dispatch()
-            .execute_fresh(
-                &self.id,
-                ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
-                FreshOfferKind::Outbox(drafts),
-            )
+            .execute_fresh(&self.id, ErasedCommand::new(Typed::<Cmd, EXTRA>(command)))
             .await
     }
 
@@ -121,38 +77,12 @@ impl<A: Hosted> EntityRef<A, ReadWrite> {
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
     {
-        self.handle_with_id_and_outbox::<Cmd, EXTRA>(command_id, payload, command, &[])
-            .await
-    }
-
-    /// Run one command under a caller-chosen identity and atomically persist `drafts` as
-    /// outbox intents (`OUT-01`).
-    ///
-    /// When `drafts` is empty, this produces the exact same receipt and fingerprint as
-    /// [`handle_with_id`](Self::handle_with_id). When `drafts` is non-empty, the command
-    /// identity is domain-separated over `(payload, drafts)` so retrying with altered
-    /// `drafts` is refused as `ConflictingPayload`.
-    ///
-    /// # Errors
-    /// As [`handle_with_outbox`](Self::handle_with_outbox).
-    pub async fn handle_with_id_and_outbox<Cmd, const EXTRA: usize>(
-        &self,
-        command_id: OrdinaryCommandId,
-        payload: &[u8],
-        command: Cmd,
-        drafts: &[OutboxDraft],
-    ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
-    where
-        A: Handle<Cmd, EXTRA>,
-        Cmd: Send + 'static,
-    {
-        let offer = CommandOffer::with_outbox(command_id, payload, drafts);
         let request = DurableRequest::Execute {
-            offer,
+            offer: CommandOffer::new(command_id, Bytes::copy_from_slice(payload)),
             command: ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
         };
-        let submitted = SubmittedIdentity::Ordinary(command_id);
-        self.submit(request, submitted).await
+        self.submit(request, SubmittedIdentity::Ordinary(command_id))
+            .await
     }
 
     /// Read back the recorded answer of an earlier command, without running it.
@@ -167,149 +97,74 @@ impl<A: Hosted> EntityRef<A, ReadWrite> {
         command_id: OrdinaryCommandId,
         payload: &[u8],
     ) -> Result<Option<Recorded>, EntityError<A>> {
-        self.recover_with_outbox(command_id, payload, &[]).await
-    }
-
-    /// Read back the recorded answer of an earlier command submitted with `drafts`,
-    /// without running it (`OUT-01`).
-    ///
-    /// # Errors
-    /// Returns the exact refusal or store evidence.
-    pub async fn recover_with_outbox(
-        &self,
-        command_id: OrdinaryCommandId,
-        payload: &[u8],
-        drafts: &[OutboxDraft],
-    ) -> Result<Option<Recorded>, EntityError<A>> {
-        let offer = CommandOffer::with_outbox(command_id, payload, drafts);
+        let offer = CommandOffer::new(command_id, Bytes::copy_from_slice(payload));
         self.recorded(offer).await
     }
 
-    /// Execute an inbound outbox delivery inside this Entity's single-writer actor,
-    /// deduplicating transactionally by `delivery.token` in the recipient's `PolicyInbox` (`OUT-05`).
+    /// Apply a job to this Entity at most once, deduplicated by the job and its occurrence.
+    ///
+    /// A job this Entity's own events created is applied only while its queue still runs it at
+    /// this occurrence: a later command may have cancelled or replaced it. That check can hold
+    /// the Entity for up to 1.7 s while the queue catches up with the Entity's latest events.
     ///
     /// # Errors
-    /// Returns [`EntityError::UncertainDelivery`] carrying `delivery.token` when the
-    /// recipient write was submitted and its outcome is unknown, and the exact refusal otherwise.
-    pub async fn deliver_outbox<Cmd, const EXTRA: usize>(
+    /// Returns [`EntityError::UncertainJob`] when the write was submitted and its outcome is
+    /// unknown, [`Resolution::JobRefused`] inside [`EntityError::Store`] when the job must not be
+    /// applied now ([`JobRefusal::outcome`](crate::durable::JobRefusal::outcome) says what the
+    /// worker reports), and the exact refusal otherwise.
+    pub async fn handle_job<Cmd, const EXTRA: usize>(
         &self,
-        delivery: OutboxDelivery<'_>,
+        delivery: &JobDelivery,
         command: Cmd,
     ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
     where
         A: Handle<Cmd, EXTRA>,
         Cmd: Send + 'static,
     {
-        let token = delivery.token.clone();
-        let offer = CommandOffer::outbox_delivery(token.clone(), delivery.payload);
-        let request = DurableRequest::Execute {
-            offer,
-            command: ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
+        let offer = CommandOffer::job_delivery(delivery);
+        let command = ErasedCommand::new(Typed::<Cmd, EXTRA>(command));
+        let request = if self.set_for_itself(delivery) {
+            DurableRequest::ExecuteOwnJob {
+                queue: delivery.queue().clone(),
+                offer,
+                command,
+            }
+        } else {
+            DurableRequest::Execute { offer, command }
         };
-        let submitted = SubmittedIdentity::OutboxDelivery(Box::new(token));
+        let submitted = SubmittedIdentity::JobDelivery(JobReceiptKey::of(delivery));
         self.submit(request, submitted).await
     }
 
-    /// Read back the recorded answer of an earlier inbound outbox delivery without running it (`OUT-05`).
+    /// Read back the recorded answer of an earlier job delivery without running it.
     ///
-    /// Never mutates a pristine recipient stream.
-    ///
-    /// # Errors
-    /// Returns the exact refusal or store evidence.
-    pub async fn recover_outbox_delivery(
-        &self,
-        delivery: OutboxDelivery<'_>,
-    ) -> Result<Option<Recorded>, EntityError<A>> {
-        let offer = CommandOffer::outbox_delivery(delivery.token.clone(), delivery.payload);
-        self.recorded(offer).await
-    }
-
-    /// Derive the exact [`OwnedStreamScope`] matching this Entity's native `StreamKey`
-    /// for use with [`MnesisOutbox`](crate::durable::MnesisOutbox) and `OutboxRelay`.
-    pub fn outbox_scope(&self) -> OwnedStreamScope {
-        self.family
-            .dispatch()
-            .addressing()
-            .scope_for_entity_id(self.id.get().as_ref())
-    }
-
-    /// Run one command and atomically persist `drafts` as durable reminder mutations on the same
-    /// stream commit (`REM-02`).
-    ///
-    /// Passing an empty `drafts` slice behaves identically to [`handle`](Self::handle).
-    /// `drafts` is borrowed so the caller retains it intact for
-    /// [`recover_with_reminders`](Self::recover_with_reminders) if the commit returns
-    /// [`EntityError::Uncertain`].
-    ///
-    /// # Errors
-    /// As [`handle`](Self::handle), plus [`PrepareError::ReminderRequiresEvents`](crate::durable::PrepareError::ReminderRequiresEvents)
-    /// if the aggregate accepts a `NoOp` while `drafts` is non-empty.
-    pub async fn handle_with_reminders<Cmd, const EXTRA: usize>(
-        &self,
-        command: Cmd,
-        drafts: &[ReminderDraft],
-    ) -> Result<Decision<A::State, A::Error>, EntityError<A>>
-    where
-        A: Handle<Cmd, EXTRA>,
-        Cmd: Send + 'static,
-    {
-        self.family
-            .dispatch()
-            .execute_fresh(
-                &self.id,
-                ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
-                FreshOfferKind::Reminders(drafts),
-            )
-            .await
-    }
-
-    /// Run one command under a caller-chosen identity and atomically persist `drafts` as
-    /// durable reminder mutations (`REM-02`).
-    ///
-    /// When `drafts` is empty, this produces the exact same receipt and fingerprint as
-    /// [`handle_with_id`](Self::handle_with_id). When `drafts` is non-empty, the command
-    /// identity is domain-separated over `(payload, drafts)` so retrying with altered
-    /// `drafts` is refused as `ConflictingPayload`.
-    ///
-    /// # Errors
-    /// As [`handle_with_reminders`](Self::handle_with_reminders).
-    pub async fn handle_with_id_and_reminders<Cmd, const EXTRA: usize>(
-        &self,
-        command_id: OrdinaryCommandId,
-        payload: &[u8],
-        command: Cmd,
-        drafts: &[ReminderDraft],
-    ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
-    where
-        A: Handle<Cmd, EXTRA>,
-        Cmd: Send + 'static,
-    {
-        let offer = CommandOffer::with_reminders(command_id, payload, drafts);
-        let request = DurableRequest::Execute {
-            offer,
-            command: ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
-        };
-        let submitted = SubmittedIdentity::Ordinary(command_id);
-        self.submit(request, submitted).await
-    }
-
-    /// Read back the recorded answer of an earlier command submitted with reminder `drafts`,
-    /// without running it (`REM-02`).
+    /// Returns `None` when no record was seen. Never writes to a pristine stream.
     ///
     /// # Errors
     /// Returns the exact refusal or store evidence.
-    pub async fn recover_with_reminders(
+    pub async fn recover_job(
         &self,
-        command_id: OrdinaryCommandId,
-        payload: &[u8],
-        drafts: &[ReminderDraft],
+        delivery: &JobDelivery,
     ) -> Result<Option<Recorded>, EntityError<A>> {
-        let offer = CommandOffer::with_reminders(command_id, payload, drafts);
-        self.recorded(offer).await
+        self.recorded(CommandOffer::job_delivery(delivery)).await
+    }
+
+    fn set_for_itself(&self, delivery: &JobDelivery) -> bool {
+        match (delivery.reach(), delivery.origin()) {
+            (JobReach::SameStore, JobOrigin::Event(origin)) => {
+                let own = self
+                    .family
+                    .dispatch()
+                    .addressing()
+                    .stream_key_for_entity_id(self.id.get().as_ref());
+                own.as_bytes() == origin.stream()
+            }
+            (JobReach::SameStore | JobReach::OtherStore, _) => false,
+        }
     }
 
     /// Ensure this Entity holds an active writer claim and hydrated aggregate root, returning its
-    /// authoritative [`HostingEpoch`] (`REM-03`, `REM-06`).
+    /// authoritative [`HostingEpoch`].
     ///
     /// When the Entity already holds an active writer, verifies its policy, epoch, and lease
     /// without bumping the epoch. When cold or passivated, opens the initial window if pristine,
@@ -322,67 +177,6 @@ impl<A: Hosted> EntityRef<A, ReadWrite> {
             Resolution::Activated(epoch) => Ok(epoch),
             other => Err(EntityError::stopped(other, None)),
         }
-    }
-
-    /// Execute a claimed reminder occurrence inside this Entity's single-writer actor with strict
-    /// 1:1 `Writer` <-> `HostingEpoch` fencing, idempotent receipt deduplication, and pre-execution
-    /// active-claim verification (`REM-05`, `REM-06`).
-    ///
-    /// # Errors
-    /// Returns [`EntityError::ReminderRefused`] on scope/epoch/cancel/reschedule refusals,
-    /// [`EntityError::WriterNotActive`] if the Entity is cold/passivated while holding the
-    /// dispatch's epoch (wake with [`activate`](Self::activate)), [`EntityError::UncertainReminder`]
-    /// if the write was submitted and its outcome is unknown, or the exact store refusal.
-    pub async fn deliver_reminder<Cmd, const EXTRA: usize>(
-        &self,
-        dispatch: &ReminderDispatch,
-        command: Cmd,
-    ) -> Result<Handled<A::State, A::Error>, EntityError<A>>
-    where
-        A: Handle<Cmd, EXTRA>,
-        Cmd: Send + 'static,
-    {
-        if dispatch.scope() != &self.reminder_scope() {
-            return Err(EntityError::ReminderRefused(
-                ReminderRefusal::WrongAuthorityScope,
-            ));
-        }
-        let token = dispatch.token().clone();
-        let request = DurableRequest::DeliverReminder {
-            dispatch: Box::new(dispatch.clone()),
-            command: ErasedCommand::new(Typed::<Cmd, EXTRA>(command)),
-        };
-        let submitted = SubmittedIdentity::ReminderDelivery(Box::new(token));
-        self.submit(request, submitted).await
-    }
-
-    /// Read back the recorded answer of an earlier reminder delivery without running it (`REM-05`).
-    ///
-    /// Never mutates a pristine stream.
-    ///
-    /// # Errors
-    /// Returns [`EntityError::ReminderRefused`] on scope mismatch, or the exact store evidence.
-    pub async fn recover_reminder_delivery(
-        &self,
-        token: &OwnedReminderToken,
-        original: &[u8],
-    ) -> Result<Option<Recorded>, EntityError<A>> {
-        if token.key().scope() != &self.reminder_scope() {
-            return Err(EntityError::ReminderRefused(
-                ReminderRefusal::WrongAuthorityScope,
-            ));
-        }
-        let offer = CommandOffer::reminder_delivery(token.clone(), original);
-        self.recorded(offer).await
-    }
-
-    /// Derive the exact [`OwnedStreamScope`] matching this Entity's native `StreamKey`
-    /// for use with [`MnesisReminders`](crate::durable::MnesisReminders) and `ReminderDispatcher`.
-    pub fn reminder_scope(&self) -> OwnedStreamScope {
-        self.family
-            .dispatch()
-            .addressing()
-            .scope_for_entity_id(self.id.get().as_ref())
     }
 
     /// Issue a fresh command identity, opening the first command window of a

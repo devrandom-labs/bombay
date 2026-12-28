@@ -49,7 +49,7 @@ fn consuming_activation_preserves_the_explicit_initialization_and_transition_tra
     let explicit_actions = explicit.receive(MailAddr(3), 4).infallible();
     let active_actions = active.receive(MailAddr(3), 4).infallible();
 
-    assert_eq!(explicit.value, active.value);
+    assert_eq!(explicit.value, active.definition().value);
     let expected_actions: Actions<MailAddr, Never, Vec<Delivery<Marker>>, NoBirths> =
         Actions::send(vec![Delivery::new(Recipient::global(MailAddr(9)), 6)]);
     let explicit_action_markers = explicit_actions.map_sends(|sends| sends.markers);

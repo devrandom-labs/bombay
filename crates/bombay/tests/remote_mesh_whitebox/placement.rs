@@ -31,15 +31,16 @@ use super::{
     sign_advertisement_for,
 };
 use crate::domain::wire::query::ResponderGrantRefusal;
+use crate::local::placement_memory::InMemoryPlacementAuthority;
+use crate::local::static_membership::StaticMembership;
 use crate::ports::identity::{
     ActorName, AdvertisementVersion, DiscoveryEpoch, ForwardingSupport, NodeAid, PrincipalAid,
     ScopedActorId, TenantId,
 };
 use crate::ports::placement::{
     Affinity, Durability, FamilyPolicy, GrantAcquisition, GrantAcquisitionMode, Holder,
-    InMemoryPlacementAuthority, MemberEligibility, OwnedCandidate, OwnedPlacementPolicy,
-    PlacementAuthorityPort, PlacementMode, PlacementScope, ReplicationMode, Resources,
-    StaticMembership,
+    MemberEligibility, OwnedCandidate, OwnedPlacementPolicy, PlacementAuthorityPort, PlacementMode,
+    PlacementScope, ReplicationMode, Resources,
 };
 use crate::remote::{
     ControllerAuthorityFallback, PlacedMeshConfig, PlacedMeshIdentity, PlacedProtocolBinding,

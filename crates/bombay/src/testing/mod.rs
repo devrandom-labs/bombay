@@ -6,6 +6,8 @@ use behavior::Never;
 
 mod capabilities;
 pub mod conformance;
+#[cfg(test)]
+mod identity_receipts;
 #[cfg(all(feature = "remote", not(bombay_layer_check)))]
 mod mesh;
 #[cfg(all(feature = "remote", not(bombay_layer_check)))]
@@ -42,7 +44,7 @@ pub mod sim {
     //!     ClusterSimulator, HostId, HostInput, HostStep, LinkError, LinkState, PacketAction,
     //!     ScenarioError, ScenarioEvent, ScenarioInput, SimHost,
     //! };
-    //! use proptest::prelude::RngCore;
+    //! use proptest::prelude::Rng;
     //! use proptest::test_runner::{RngAlgorithm, TestRng};
     //!
     //! struct Node {

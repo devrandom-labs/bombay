@@ -1,5 +1,6 @@
 //! Typed durable writer resolutions, authority errors, and cache states (`B5`).
 
+use core::fmt;
 use std::sync::Arc;
 
 use mnesis::{AggregateRoot, Version};
@@ -9,17 +10,17 @@ use mnesis_store::{AllPosition, AppendError, StreamKey};
 use crate::domain::durable::StreamVersion;
 use crate::domain::placement::PeerHealth;
 use crate::ports::identity::{DeploymentId, ProtocolName};
-use crate::ports::reminder::ReminderRefusal;
 
 use super::command::record::{self, MalformedRecord, UnreadableRecord};
 use super::command::{PrepareError, ReceiptMismatch};
 use super::error_cause::{RecordedPosition, SharedError};
+use super::job::JobRefusal;
+use super::ledger::InboxFailure;
 use super::migration::stream_head;
 use super::namespace::ScopeError;
 use super::placement::{
     AdmissionRefusal, Assignment, FenceRefusal, Holder, PlacementClaim, PlacementScope,
 };
-use super::reminder::MnesisRemindersError;
 use super::replay::{IncompatibleEvent, Quarantine};
 use super::{
     Accepted, AdvanceError, DeduplicationStop, Hosted, HostingEpoch, InboxViolation, PolicyError,
@@ -75,6 +76,8 @@ pub enum RecordError {
 }
 
 /// Whether the command ran, recovered an original result, or stopped with typed evidence.
+#[derive(thiserror::Error)]
+#[error("the call ended with `{}`", self.reason())]
 pub enum Resolution<A: Hosted> {
     /// The guarded inbox committed the command.
     Committed {
@@ -95,14 +98,10 @@ pub enum Resolution<A: Hosted> {
     HostingEpoch(Option<HostingEpoch>),
     /// This activation acquired or verified its active writer claim at this `HostingEpoch`.
     Activated(HostingEpoch),
-    /// A claimed reminder arrived on a cold/passivated activation whose stream still holds this epoch.
-    WriterNotActive {
-        observed: HostingEpoch,
-    },
-    /// A reminder delivery or recovery failed Layer 2a authority, claim, or scope checks.
-    ReminderRefused(ReminderRefusal),
-    /// Reading or verifying reminder state failed in the native reminder store.
-    ReminderStore(MnesisRemindersError<SharedError>),
+    /// A job this Entity set for itself was not applied; nothing was written.
+    JobRefused(#[source] JobRefusal),
+    /// The store proves the call did nothing, for a passing cause. The same call may be repeated.
+    NotApplied(SharedError),
     /// The command was committed earlier; its recorded decision.
     Recovered {
         /// Whether the original command appended events.
@@ -149,6 +148,65 @@ pub enum Resolution<A: Hosted> {
     Uncertain(AppendError<SharedError>),
     /// The store family was fail-closed poisoned by an earlier fatal durability fault (`B5`).
     StorePoisoned,
+}
+
+impl<A: Hosted> From<InboxFailure> for Resolution<A> {
+    fn from(failure: InboxFailure) -> Self {
+        match failure {
+            InboxFailure::NotApplied(cause) => Self::NotApplied(cause),
+            InboxFailure::Store(cause) => Self::Read(cause),
+        }
+    }
+}
+
+impl<A: Hosted> Resolution<A> {
+    /// The name of this resolution without its evidence.
+    pub(in crate::durable) const fn reason(&self) -> &'static str {
+        match self {
+            Self::Committed { .. } => "Committed",
+            Self::Rejected(_) => "Rejected",
+            Self::Current(_) => "Current",
+            Self::Version(_) => "Version",
+            Self::HostingEpoch(_) => "HostingEpoch",
+            Self::Activated(_) => "Activated",
+            Self::JobRefused(JobRefusal::IntakeBehind) => "JobRefused(IntakeBehind)",
+            Self::JobRefused(JobRefusal::Superseded) => "JobRefused(Superseded)",
+            Self::NotApplied(_) => "NotApplied",
+            Self::Recovered { .. } => "Recovered",
+            Self::Missing => "Missing",
+            Self::Advance(_) => "Advance",
+            Self::Retention(_) => "Retention",
+            Self::Unreadable(_) => "Unreadable",
+            Self::Read(_) => "Read",
+            Self::Policy { .. } => "Policy",
+            Self::PolicyChanged { .. } => "PolicyChanged",
+            Self::Inbox(_) => "Inbox",
+            Self::Authority(_) => "Authority",
+            Self::Conflict { .. } => "Conflict",
+            Self::Regressed { .. } => "Regressed",
+            Self::ReplayRead { .. } => "ReplayRead",
+            Self::Quarantined(_) => "Quarantined",
+            Self::Prepare(_) => "Prepare",
+            Self::Uncertain(_) => "Uncertain",
+            Self::StorePoisoned => "StorePoisoned",
+        }
+    }
+}
+
+/// Names the resolution only: an aggregate's state and error need not be `Debug`.
+impl<A: Hosted> fmt::Debug for Resolution<A> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+
+impl<A: Hosted> From<AdvanceError> for Resolution<A> {
+    fn from(error: AdvanceError) -> Self {
+        match error {
+            AdvanceError::NotApplied(cause) => Self::NotApplied(cause),
+            refused => Self::Advance(refused),
+        }
+    }
 }
 
 impl<A: Hosted> Resolution<A> {
@@ -214,12 +272,6 @@ impl<A: Hosted> Resolution<A> {
             | Self::StorePoisoned => true,
             Self::Uncertain(append_error) => matches!(append_error, AppendError::Store(_)),
             Self::Advance(advance_error) => advance_error.is_fatal_store_fault(),
-            Self::ReminderStore(rem_error) => matches!(
-                rem_error,
-                MnesisRemindersError::Read(_)
-                    | MnesisRemindersError::Malformed(_)
-                    | MnesisRemindersError::HeadRegressed { .. }
-            ),
             Self::Committed {
                 receipt_check: Ok(()),
                 ..
@@ -229,8 +281,8 @@ impl<A: Hosted> Resolution<A> {
             | Self::Version(_)
             | Self::HostingEpoch(_)
             | Self::Activated(_)
-            | Self::WriterNotActive { .. }
-            | Self::ReminderRefused(_)
+            | Self::JobRefused(_)
+            | Self::NotApplied(_)
             | Self::Recovered { .. }
             | Self::Missing
             | Self::Retention(_)

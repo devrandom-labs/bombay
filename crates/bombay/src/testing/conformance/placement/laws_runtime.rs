@@ -2,30 +2,33 @@
 //! exercising [`GrantGatedEntityRuntime`], [`ActiveGrantTable`], and [`SharedStormLimiter`].
 
 use core::convert::Infallible;
-use core::future::{Future, ready};
+use core::future::Future;
 use core::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
 
 use crate::domain::auth::DiscoveryEpoch;
 use crate::entity::{
-    Activated, ActivationId, AdmissionFailure, DirectoryConfig, EntityId, EntityRuntime,
-    EntityShutdown, FenceFailure, GrantGatedActivationError, GrantGatedEntityRuntime,
-    LocalEntityRuntime, PlacementActivationObserver, PlacementScopeResolver, Refusal,
-    RetirementMode,
+    ActivationId, AdmissionFailure, DirectoryConfig, EntityId, EntityRuntime, EntityShutdown,
+    GrantGatedActivationError, GrantGatedEntityRuntime, LocalEntityRuntime,
+    PlacementActivationObserver, PlacementScopeResolver, Refusal,
 };
+use crate::local::active_grant::{
+    ActiveGrantConfig, ActiveGrantTable, AdvertisementGrantCheck, ReconcileOutcome,
+};
+use crate::local::storm_limiter::SharedStormLimiter;
 use crate::ports::placement::{
-    ActiveGrantConfig, ActiveGrantTable, AdvertisementGrantCheck, AuthorityClock, AuthorityTime,
-    DeploymentId, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder, MemberEligibility,
-    OwnershipEpoch, PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim,
-    PlacementEpochFence, PlacementGrant, PlacementPortError, PlacementRead, PlacementScope,
-    PlacementStormConfig, ProtocolName, ReconcileOutcome, SharedStormLimiter, StormRefusal,
+    AuthorityClock, AuthorityTime, DeploymentId, GrantAcquisition, GrantAcquisitionMode,
+    GrantRenewal, Holder, MemberEligibility, OwnershipEpoch, PlacementAdmissionRefusal,
+    PlacementAuthorityPort, PlacementClaim, PlacementEpochFence, PlacementGrant,
+    PlacementPortError, PlacementRead, PlacementScope, PlacementStormConfig, ProtocolName,
+    StormRefusal,
 };
 
+use super::counting_port::CountingEntityPort;
 use super::faults::{FaultyPlacementAuthority, PlacementFaultMode};
 use super::laws::{
     LawResult, NODE_A_AID, ScenarioContext, check, fixture_error, nz64, nzu, port_error,
@@ -35,99 +38,8 @@ use super::laws::{
 use super::{PlacementFixture, PlacementLaw};
 
 // =============================================================================
-// Counting LocalEntityRuntime, Observer, & CountingAuthority
+// Observer & CountingAuthority
 // =============================================================================
-
-#[derive(Debug, Default)]
-struct ProbeCounters {
-    activations: AtomicUsize,
-    deliveries: AtomicUsize,
-    retirements: AtomicUsize,
-}
-
-#[derive(Clone, Default)]
-struct CountingEntityPort {
-    counters: Arc<ProbeCounters>,
-}
-
-impl CountingEntityPort {
-    fn activations(&self) -> usize {
-        self.counters.activations.load(Ordering::Acquire)
-    }
-
-    fn deliveries(&self) -> usize {
-        self.counters.deliveries.load(Ordering::Acquire)
-    }
-}
-
-impl LocalEntityRuntime<String, String> for CountingEntityPort {
-    type Origin = ();
-    type Endpoint = String;
-    type Lease = String;
-    type ActivationError = Infallible;
-    type Task = JoinHandle<()>;
-    type TaskFailure = tokio::task::JoinError;
-    type RetirementFailure = Infallible;
-
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> Self::Task {
-        tokio::spawn(task)
-    }
-
-    async fn join(task: &mut Self::Task) -> Result<(), Self::TaskFailure> {
-        task.await
-    }
-
-    fn activate(
-        &self,
-        entity_id: EntityId<String>,
-        _activation_id: ActivationId,
-    ) -> impl Future<Output = Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError>> + Send
-    {
-        self.counters.activations.fetch_add(1, Ordering::AcqRel);
-        let key = entity_id.into_inner();
-        ready(Ok(Activated {
-            endpoint: key.clone(),
-            lease: key,
-        }))
-    }
-
-    fn activation_failed(
-        &self,
-        _entity_id: EntityId<String>,
-        _activation_id: ActivationId,
-        error: Self::ActivationError,
-    ) {
-        match error {}
-    }
-
-    fn deliver(
-        &self,
-        _endpoint: Self::Endpoint,
-        _origin: Self::Origin,
-        _command: String,
-    ) -> impl Future<Output = Result<(), String>> + Send {
-        self.counters.deliveries.fetch_add(1, Ordering::AcqRel);
-        ready(Ok(()))
-    }
-
-    fn fence(
-        &self,
-        _endpoint: Self::Endpoint,
-    ) -> impl Future<Output = Result<(), FenceFailure>> + Send {
-        ready(Ok(()))
-    }
-
-    fn retire(
-        &self,
-        _entity_id: &EntityId<String>,
-        _activation_id: ActivationId,
-        _lease: Self::Lease,
-        _retirement: RetirementMode,
-    ) -> impl Future<Output = Result<(), Self::RetirementFailure>> + Send {
-        self.counters.retirements.fetch_add(1, Ordering::AcqRel);
-        ready(Ok(()))
-    }
-}
 
 #[derive(Clone)]
 struct StaticScopeResolver {

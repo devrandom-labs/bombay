@@ -4,11 +4,10 @@
 //! subscriber's cryptographically verified [`CallerSession`] before granting
 //! topic subscription admission or returning buffered replay frames. Runs
 //! directly inside the publisher's existing monitor loop (zero extra
-//! `tokio::spawn`, zero extra locks).
+//! `tokio::spawn`), and reads the replay history its publications store into.
 
 use core::fmt::Write as _;
 use core::time::Duration;
-use std::collections::VecDeque;
 use std::sync::{Arc, PoisonError};
 
 use serde::de::DeserializeOwned;
@@ -27,6 +26,7 @@ use super::super::mesh::{
 };
 use super::super::{discovery, json};
 use super::bounded_deadline;
+use super::publisher::replay::{ReplayRing, ReplayTruncated};
 use crate::domain::wire::topic::{TopicCodecError, WireTopicPublication};
 use crate::ports::identity::{
     ActorHost, ActorName, DeploymentId, EvidenceClaims, NodeAid, Operation, OperationName,
@@ -65,6 +65,9 @@ impl TopicReplayedFrame {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TopicReplayCompleteness {
     /// Every buffered frame strictly after `after_sequence` is included in `replayed`.
+    ///
+    /// Publications still on their way out, and those after them, are not
+    /// buffered yet: a later query finds them.
     Complete,
     /// Additional buffered frames remain; issue another query with
     /// `after_sequence = Some(resume_after_sequence)` to fetch the next page.
@@ -78,6 +81,13 @@ pub enum TopicReplayCompleteness {
     OversizedFrame {
         /// Sequence number of the frame that cannot be replayed.
         sequence: u64,
+    },
+    /// Frames after `after_sequence` were published and are no longer
+    /// buffered, so `replayed` is empty. A caller that accepts losing them
+    /// resumes with `after_sequence = Some(floor - 1)`.
+    Truncated {
+        /// Every frame below this sequence has left the publisher's buffer.
+        floor: u64,
     },
 }
 
@@ -206,7 +216,7 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     mesh: &Mesh<Id>,
     session: &TopicPublicationBinding,
     gate_protocol: &ProtocolName,
-    replay_buffer: &VecDeque<TopicReplayedFrame>,
+    replay: Option<&ReplayRing>,
     retained: Charged<Query>,
 ) {
     let topic = &session.topic;
@@ -241,18 +251,21 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     if arguments.topic != topic.as_str() {
         return;
     }
-    let candidates: Vec<&TopicReplayedFrame> = replay_buffer
-        .iter()
-        .filter(|frame| {
-            arguments
-                .after_sequence
-                .is_none_or(|after| frame.sequence > after)
-        })
-        .collect();
     let publisher = TopicPublisherMeta::of(session);
-    let Some(reply_bytes) =
-        fit_paginated_admission_reply(&publisher, &binding, &candidates, limits)
-    else {
+    let page = replay.map_or(Ok(Vec::new()), |ring| {
+        ring.page(arguments.after_sequence, limits.input_bytes.get())
+    });
+    let fitted = match page {
+        Ok(candidates) => fit_paginated_admission_reply(&publisher, &binding, &candidates, limits),
+        Err(ReplayTruncated { floor }) => encode_admission_reply(
+            &publisher,
+            &binding,
+            &[],
+            TopicReplayCompleteness::Truncated { floor },
+            limits,
+        ),
+    };
+    let Some(reply_bytes) = fitted else {
         return;
     };
     let Ok(sealed) = mesh.seal(reply_bytes, ProofSubject::Reply(&binding)).await else {
@@ -269,10 +282,30 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     );
 }
 
+/// Encode one admission reply, or `None` when it breaks a limit the receiver
+/// checks.
+fn encode_admission_reply(
+    publisher: &TopicPublisherMeta,
+    binding: &RequestBinding,
+    replayed: &[TopicReplayedFrame],
+    completeness: TopicReplayCompleteness,
+    limits: &json::Limits,
+) -> Option<Vec<u8>> {
+    let reply = TopicSubscriptionAdmission {
+        topic: publisher.session.topic().to_owned(),
+        replayed: replayed.to_vec(),
+        completeness,
+        publisher: Some(publisher.clone()),
+    };
+    envelope::encode_reply(binding, &reply)
+        .ok()
+        .filter(|encoded| json::check(encoded, &[], limits).is_ok())
+}
+
 fn fit_paginated_admission_reply(
     publisher: &TopicPublisherMeta,
     binding: &RequestBinding,
-    candidates: &[&TopicReplayedFrame],
+    candidates: &[TopicReplayedFrame],
     limits: &json::Limits,
 ) -> Option<Vec<u8>> {
     // Greedily estimate how many candidate frames can fit within `input_bytes`
@@ -295,10 +328,7 @@ fn fit_paginated_admission_reply(
     }
 
     loop {
-        let replayed: Vec<TopicReplayedFrame> = candidates[..take_count]
-            .iter()
-            .map(|frame| (*frame).clone())
-            .collect();
+        let replayed = &candidates[..take_count];
         let completeness = match (replayed.last(), candidates.get(take_count)) {
             (_, None) => TopicReplayCompleteness::Complete,
             (Some(last), Some(_)) => TopicReplayCompleteness::Page {
@@ -308,16 +338,9 @@ fn fit_paginated_admission_reply(
                 sequence: oversized.sequence,
             },
         };
-        let reply = TopicSubscriptionAdmission {
-            topic: publisher.session.topic().to_owned(),
-            replayed,
-            completeness,
-            publisher: Some(publisher.clone()),
-        };
-        if let Ok(encoded) = envelope::encode_reply(binding, &reply)
-            && json::check(&encoded, &[], limits).is_ok()
-        {
-            return Some(encoded);
+        let encoded = encode_admission_reply(publisher, binding, replayed, completeness, limits);
+        if encoded.is_some() {
+            return encoded;
         }
         if take_count == 0 {
             return None;
@@ -625,9 +648,8 @@ mod tests {
 
     fn fit(frames: &[TopicReplayedFrame], limits: &json::Limits) -> TopicSubscriptionAdmission {
         let binding = subscribe_binding("subscriber-rt");
-        let candidates: Vec<&TopicReplayedFrame> = frames.iter().collect();
         let publisher = TopicPublisherMeta::of(&session());
-        let encoded = fit_paginated_admission_reply(&publisher, &binding, &candidates, limits)
+        let encoded = fit_paginated_admission_reply(&publisher, &binding, frames, limits)
             .expect("the reply envelope fits");
         json::check(&encoded, &[], limits).expect("the receiver accepts the reply");
         envelope::decode_reply(&encoded, &binding).expect("the reply decodes")
@@ -704,6 +726,31 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_history_is_reported_with_its_floor_and_no_frames() {
+        let binding = subscribe_binding("subscriber-rt");
+        let publisher = TopicPublisherMeta::of(&session());
+        let encoded = encode_admission_reply(
+            &publisher,
+            &binding,
+            &[],
+            TopicReplayCompleteness::Truncated { floor: 3 },
+            &limited(REPLY_BYTES, REPLY_BYTES),
+        )
+        .expect("the reply envelope fits");
+        let decoded: TopicSubscriptionAdmission =
+            envelope::decode_reply(&encoded, &binding).expect("the reply decodes");
+        assert_eq!(
+            decoded,
+            TopicSubscriptionAdmission {
+                topic: "events/orders".to_owned(),
+                replayed: Vec::new(),
+                completeness: TopicReplayCompleteness::Truncated { floor: 3 },
+                publisher: Some(publisher),
+            }
+        );
+    }
+
+    #[test]
     fn no_reply_is_fabricated_when_even_the_envelope_does_not_fit() {
         let binding = subscribe_binding("subscriber-rt");
         let oversized = frame(7, REPLY_BYTES);
@@ -711,7 +758,7 @@ mod tests {
             fit_paginated_admission_reply(
                 &TopicPublisherMeta::of(&session()),
                 &binding,
-                &[&oversized],
+                &[oversized],
                 &limited(64, REPLY_BYTES)
             ),
             None

@@ -24,20 +24,20 @@ use bombay::ports::identity::{
     VerificationFailure, VerificationInput,
 };
 use bombay::ports::topic::{
-    InMemoryTopicCheckpoints, PublishTopicEffect, SubscribeTopicEffect, SubscriberOverflowNotice,
-    SubscriberOverflowPolicy, TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError,
-    TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope,
-    TopicContract, TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation,
-    TopicPublicationBinding, TopicPublishReceipt, TopicPublishRefusal, TopicPublishUncertainty,
-    TopicPublisherConfig, TopicPublisherId, TopicSequenceProvenance, TopicSubscribeRefusal,
-    TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriptionEnd, TopicSubscriptionId,
-    TopicSubscriptionReceipt, TopicUnsubscribeReceipt, TopicUnsubscribeUncertainty,
-    UnsubscribeTopicEffect,
+    PublishTopicEffect, SubscribeTopicEffect, SubscriberOverflowNotice, SubscriberOverflowPolicy,
+    TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation,
+    TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope, TopicContract,
+    TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation, TopicPublicationBinding,
+    TopicPublishReceipt, TopicPublishRefusal, TopicPublishUncertainty, TopicPublisherConfig,
+    TopicPublisherId, TopicSequenceProvenance, TopicSubscribeRefusal, TopicSubscribeUncertainty,
+    TopicSubscriberConfig, TopicSubscriptionEnd, TopicSubscriptionId, TopicSubscriptionReceipt,
+    TopicUnsubscribeReceipt, TopicUnsubscribeUncertainty, UnsubscribeTopicEffect,
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    NetworkLayout, TopicCheckpointCommitError, TopicMatchError, TopicPublishError, TopicPublisher,
-    TopicRecv, TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch, topic_wire,
+    InMemoryTopicCheckpoints, NetworkLayout, TopicCheckpointCommitError, TopicMatchError,
+    TopicPublishError, TopicPublisher, TopicRecv, TopicSubscribeError, TopicSubscriber,
+    TopicSubscriberMatch, topic_wire,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
 use bombay::{MailboxCapacity, RunningApp, TrySendError};
@@ -1160,6 +1160,9 @@ fn map_infallible_err(
         TopicCheckpointError::CapacityExhausted => TopicCheckpointError::CapacityExhausted,
         TopicCheckpointError::Unavailable(never) | TopicCheckpointError::Uncertain(never) => {
             match *never {}
+        }
+        TopicCheckpointError::TimedOut { within } => {
+            TopicCheckpointError::TimedOut { within: *within }
         }
     }
 }
@@ -2323,7 +2326,7 @@ async fn a_startup_context_replayable_service_resumes_from_its_checkpoints() {
     )
     .await
     .expect("subscriber app starts");
-    let target = ActorRef::endpoint(&subscriber.actor::<StopOnShutdown<PureTopicActor>, _>())
+    let target = calls::endpoint(&subscriber.actor::<StopOnShutdown<PureTopicActor>, _>())
         .expect("a single actor has an endpoint")
         .into_recipient();
     let publisher_app = within(

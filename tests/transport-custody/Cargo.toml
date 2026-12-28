@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 bombay = { package = "bombay-rs", path = "../../crates/bombay" }
-tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "time"] }
-zenoh = { package = "bombay-zenoh", version = "=1.13.0", default-features = false, features = [
+tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "time"] }
+zenoh = { package = "bombay-zenoh", version = "=1.13.1", default-features = false, features = [
   "transport_tls",
 ] }
 
@@ -19,3 +19,15 @@ name = "protected_counter"
 path = "../../crates/bombay/tests/protected_counter/mod.rs"
 
 [workspace]
+
+[patch.crates-io]
+bombay-communication = { path = "../../../bombay-communication/crates/communication" }
+bombay-behavior = { path = "../../../bombay-behavior/crates/behavior" }
+bombay-behavior-actors = { path = "../../../bombay-behavior/crates/actors" }
+bombay-behavior-macros = { path = "../../../bombay-behavior/crates/behavior-macros" }
+mnesis = { path = "../../../mnesis/crates/mnesis" }
+mnesis-macros = { path = "../../../mnesis/crates/macros" }
+mnesis-store = { path = "../../../mnesis/crates/store" }
+mnesis-wake = { path = "../../../mnesis/crates/wake" }
+mnesis-inmemory = { path = "../../../mnesis/adapters/inmemory" }
+mnesis-fjall = { path = "../../../mnesis/adapters/fjall" }

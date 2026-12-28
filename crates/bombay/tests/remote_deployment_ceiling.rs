@@ -23,14 +23,15 @@ use bombay::ports::identity::{
 use bombay::remote::{
     CallOutput, ConfiguredIdentity, ConnectionEndpoints, CredentialSource,
     DEFAULT_MESH_WIRE_LIMITS, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
-    NetworkLayout, RemoteActor, RemoteCallError, RemoteCaller, RemoteProtocol, RemoteRef,
-    RemoteRefusal, RemoteUncertainty, TransportStartupError, json,
+    NetworkLayout, RemoteActor, RemoteCallError, RemoteCallOptions, RemoteCaller, RemoteProtocol,
+    RemoteRef, RemoteRefusal, RemoteUncertainty, TransportStartupError, json,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{
     ActorRef, App, ExternalActor, LocalCallError, LocalClient, MailAddr, MailboxCapacity,
-    RegisteredActor, RunningApp, StartupError, TrySendError,
+    RegisteredActor, RunningApp, StartupError, TrySendError, calls,
 };
+use core::fmt;
 use core::future::Future;
 use core::mem::size_of;
 use core::num::NonZeroUsize;
@@ -321,6 +322,21 @@ impl<Id: MeshIdentity> From<RemoteCaller<Id>> for HostedGatedClient<Id> {
     }
 }
 
+impl<Id: MeshIdentity> AsRef<RemoteCaller<Id>> for HostedGatedClient<Id> {
+    fn as_ref(&self) -> &RemoteCaller<Id> {
+        &self.caller
+    }
+}
+
+impl<Id: MeshIdentity> fmt::Debug for HostedGatedClient<Id> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HostedGatedClient")
+            .field("caller", &self.caller)
+            .finish()
+    }
+}
+
 impl<Id: MeshIdentity> HostedGatedClient<Id> {
     async fn hold(
         &self,
@@ -361,7 +377,7 @@ impl RemoteActor for HostedGated {
                 };
                 let reply_rx = progress.register_reply(call_id);
                 progress.record_dispatched();
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(GatedCall::Hold { call_id, amount })
                     .await?;
                 progress.record_enqueued();
@@ -1506,7 +1522,7 @@ async fn start_whole_deployment_host(
         .start()
         .await
         .expect("whole-deployment host starts");
-    let actor_recipient = ActorRef::local(&host.actor::<HostedGated, _>())
+    let actor_recipient = calls::local(&host.actor::<HostedGated, _>())
         .recipient()
         .expect("single exposed actor has an exact recipient");
     StartedWholeHost {

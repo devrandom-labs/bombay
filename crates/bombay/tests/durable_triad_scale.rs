@@ -14,20 +14,21 @@
 mod application_support;
 
 use core::convert::Infallible;
+use core::future::{Future, ready};
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
 use std::sync::Arc;
 
 use application_support::{retired_clean, within};
 use bombay::behavior::{Here, Inside};
-use bombay::durable::{ConfiguredStore, Decision};
+use bombay::durable::{ConfiguredStore, Decision, PayloadRouter, SagaJobs};
 use bombay::ports::identity::ProtocolName;
-use bombay::ports::outbox::{
-    OutboxDispatch, OutboxTransportPort, PublicationConfirmation, PublicationOutcome,
-};
 use bombay::prelude::*;
 use bombay::{
-    ActorFailureAssessment, AppSubsystem, ApplicationIdentity, DeferredProjectionApp,
+    ActorFailureAssessment, AppSubsystem, ApplicationIdentity, BuiltBy, DeferredProjectionApp,
     DeferredSagaApp, HasAggregate, HostedAggregate, HostedProjection, HostedSaga, Registrations,
+    StartupBuilder,
 };
 use bombay_durable_drivers::memory::InMemoryStore;
 use mnesis::{AggregateState, DomainEvent, Events, Handle, Message, React, Saga};
@@ -51,17 +52,26 @@ fn pname(raw: &str) -> ProtocolName {
     ProtocolName::try_from(Box::<str>::from(raw)).expect("protocol name")
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("scale outbox sink error")]
-struct ScaleSinkError;
+/// Names the queue that runs the intents of one saga.
+trait NamesIntentQueue: Send + Sync + 'static {
+    const QUEUE: &'static str;
+}
+
+/// The queue of saga `S`; its payload is the intent's weight.
+struct IntentJobs<S>(PhantomData<fn() -> S>);
+
+impl<S: NamesIntentQueue> JobQueueSchema for IntentJobs<S> {
+    const NAME: &'static str = S::QUEUE;
+    type Payload = u64;
+}
 
 #[derive(Clone, Default)]
-struct ScaleOutboxSink {
+struct ScaleJobSink {
     published_sum: Arc<AtomicU64>,
     published_count: Arc<AtomicU64>,
 }
 
-impl ScaleOutboxSink {
+impl ScaleJobSink {
     fn sum(&self) -> u64 {
         self.published_sum.load(Ordering::Acquire)
     }
@@ -71,21 +81,27 @@ impl ScaleOutboxSink {
     }
 }
 
-impl OutboxTransportPort for ScaleOutboxSink {
-    type Error = ScaleSinkError;
+impl<Q: JobQueueSchema<Payload = u64>> JobWorker<Q> for ScaleJobSink {
+    type Error = Infallible;
 
-    fn publish(
+    fn run(
         &self,
-        dispatch: &OutboxDispatch,
-    ) -> impl core::future::Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
-        let weight: u64 =
-            serde_json::from_slice(dispatch.intent().payload()).expect("valid u64 intent");
-        self.published_sum.fetch_add(weight, Ordering::AcqRel);
+        attempt: JobAttempt<u64>,
+    ) -> impl Future<Output = Result<JobOutcome, Infallible>> + Send {
+        self.published_sum
+            .fetch_add(*attempt.payload(), Ordering::AcqRel);
         self.published_count.fetch_add(1, Ordering::AcqRel);
-        core::future::ready(Ok(PublicationOutcome::Confirmed(
-            PublicationConfirmation::ExternalEffectConfirmed,
-        )))
+        ready(Ok(JobOutcome::Done))
     }
+}
+
+/// The queue of one saga. Its bounded contexts share one log, so a later queue may start
+/// on a log that already holds events.
+fn intent_queue<S: NamesIntentQueue>(
+    sink: ScaleJobSink,
+) -> JobQueueHosting<IntentJobs<S>, ScaleJobSink> {
+    let timings = JobTimings::standard(Duration::from_secs(5)).expect("a whole attempt timeout");
+    JobQueueHosting::new(sink, timings).intake_start(IntakeStart::Beginning)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -141,6 +157,12 @@ macro_rules! define_triad_domain {
         struct $Intent(u64);
 
         impl Message for $Intent {}
+
+        impl From<$Intent> for u64 {
+            fn from($Intent(weight): $Intent) -> Self {
+                weight
+            }
+        }
 
         #[mnesis::aggregate(state = $State, error = Infallible, id = String)]
         struct $Saga;
@@ -205,21 +227,55 @@ macro_rules! define_triad_domain {
             }
         }
 
-        type $SagaHost =
-            SagaHosting<$Saga, ScaleOutboxSink, (bombay::durable::SagaReactionArm<$Event>, ())>;
+        type $SagaHost = SagaHosting<
+            $Saga,
+            JobQueueHosting<
+                IntentJobs<$Saga>,
+                ScaleJobSink,
+                (FedBy<$Saga, SagaJobs<$Saga, PayloadRouter>>, ()),
+            >,
+            (SagaReactionArm<$Event>, ()),
+        >;
     };
 }
 
 macro_rules! define_triad_deferred_projection {
-    ($Subsys:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $SagaHost:ident, $agg_fam:literal, $saga_fam:literal, $proj_name:literal) => {
+    ($Subsys:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $SagaHost:ident, $Builder:ident, $agg_fam:literal, $saga_fam:literal, $proj_name:literal) => {
         define_triad_domain!($Agg, $Cmd, $Event, $State, $Saga, $Intent, $Proj, $SagaHost);
 
+        impl NamesIntentQueue for $Saga {
+            const QUEUE: &'static str = $saga_fam;
+        }
+
+        struct $Builder;
+
+        impl<Actors, Store, Identity, SagaIndex, AggregateIndex>
+            StartupBuilder<Actors, Store, Identity, (SagaIndex, AggregateIndex)> for $Builder
+        where
+            Actors: Registrations<Identity>
+                + HasSaga<$Saga, SagaIndex>
+                + HasAggregate<$Agg, AggregateIndex>,
+            Identity: ApplicationIdentity,
+        {
+            type Registration = ProjectionHosting<$Proj>;
+
+            fn build(
+                self,
+                ctx: &StartupContext<'_, Actors, Store, Identity>,
+            ) -> Self::Registration {
+                let _saga_ref: SagaRef<$Saga> = ctx.saga::<$Saga, SagaIndex>();
+                let _agg_ref: Entities<$Agg> = ctx.entities::<$Agg, AggregateIndex>();
+                ProjectionHosting::new(pname($proj_name), ProjectionOwner::SingleProcess, $Proj)
+                    .from_families([pname($agg_fam), pname($saga_fam)])
+            }
+        }
+
         struct $Subsys {
-            sink: ScaleOutboxSink,
+            sink: ScaleJobSink,
         }
 
         impl $Subsys {
-            fn new(sink: &ScaleOutboxSink) -> Self {
+            fn new(sink: &ScaleJobSink) -> Self {
                 Self { sink: sink.clone() }
             }
         }
@@ -232,6 +288,7 @@ macro_rules! define_triad_deferred_projection {
             Identity: ApplicationIdentity,
         {
             type Installed = DeferredProjectionApp<
+                BuiltBy<$Builder, (Here, Inside<Here>)>,
                 $Proj,
                 Backend,
                 JsonCodec,
@@ -249,34 +306,56 @@ macro_rules! define_triad_deferred_projection {
             ) -> Self::Installed {
                 app.actor($Agg.family(pname($agg_fam)))
                     .saga(
-                        SagaHosting::new($Saga, pname($saga_fam), self.sink)
+                        SagaHosting::new($Saga, pname($saga_fam))
+                            .on_queue(intent_queue::<$Saga>(self.sink))
                             .react_from_family::<$Event, 0>(pname($agg_fam)),
                     )
-                    .projection_with(|ctx| {
-                        let _saga_ref: SagaRef<$Saga> = ctx.saga::<$Saga, Here>();
-                        let _agg_ref: Entities<$Agg> = ctx.entities::<$Agg, Inside<Here>>();
-                        ProjectionHosting::new(
-                            pname($proj_name),
-                            ProjectionOwner::SingleProcess,
-                            $Proj,
-                        )
-                        .from_families([pname($agg_fam), pname($saga_fam)])
-                    })
+                    .projection_built($Builder)
             }
         }
     };
 }
 
 macro_rules! define_triad_deferred_saga {
-    ($Subsys:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $SagaHost:ident, $agg_fam:literal, $saga_fam:literal, $proj_name:literal) => {
+    ($Subsys:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $SagaHost:ident, $Builder:ident, $agg_fam:literal, $saga_fam:literal, $proj_name:literal) => {
         define_triad_domain!($Agg, $Cmd, $Event, $State, $Saga, $Intent, $Proj, $SagaHost);
 
+        impl NamesIntentQueue for $Saga {
+            const QUEUE: &'static str = $saga_fam;
+        }
+
+        struct $Builder {
+            sink: ScaleJobSink,
+        }
+
+        impl<Actors, Store, Identity, ProjectionIndex, AggregateIndex>
+            StartupBuilder<Actors, Store, Identity, (ProjectionIndex, AggregateIndex)> for $Builder
+        where
+            Actors: Registrations<Identity>
+                + HasProjection<$Proj, ProjectionIndex>
+                + HasAggregate<$Agg, AggregateIndex>,
+            Identity: ApplicationIdentity,
+        {
+            type Registration = $SagaHost;
+
+            fn build(
+                self,
+                ctx: &StartupContext<'_, Actors, Store, Identity>,
+            ) -> Self::Registration {
+                let _proj_ref: ProjectionRef<$Proj> = ctx.projection::<$Proj, ProjectionIndex>();
+                let _agg_ref: Entities<$Agg> = ctx.entities::<$Agg, AggregateIndex>();
+                SagaHosting::new($Saga, pname($saga_fam))
+                    .on_queue(intent_queue::<$Saga>(self.sink))
+                    .react_from_family::<$Event, 0>(pname($agg_fam))
+            }
+        }
+
         struct $Subsys {
-            sink: ScaleOutboxSink,
+            sink: ScaleJobSink,
         }
 
         impl $Subsys {
-            fn new(sink: &ScaleOutboxSink) -> Self {
+            fn new(sink: &ScaleJobSink) -> Self {
                 Self { sink: sink.clone() }
             }
         }
@@ -289,6 +368,7 @@ macro_rules! define_triad_deferred_saga {
             Identity: ApplicationIdentity,
         {
             type Installed = DeferredSagaApp<
+                BuiltBy<$Builder, (Here, Inside<Here>)>,
                 $SagaHost,
                 Backend,
                 JsonCodec,
@@ -304,7 +384,6 @@ macro_rules! define_triad_deferred_saga {
                 self,
                 app: App<Actors, ConfiguredStore<Backend, JsonCodec>, Identity>,
             ) -> Self::Installed {
-                let sink = self.sink;
                 app.actor($Agg.family(pname($agg_fam)))
                     .projection(
                         ProjectionHosting::new(
@@ -314,12 +393,7 @@ macro_rules! define_triad_deferred_saga {
                         )
                         .from_families([pname($agg_fam), pname($saga_fam)]),
                     )
-                    .saga_with(move |ctx| {
-                        let _proj_ref: ProjectionRef<$Proj> = ctx.projection::<$Proj, Here>();
-                        let _agg_ref: Entities<$Agg> = ctx.entities::<$Agg, Inside<Here>>();
-                        SagaHosting::new($Saga, pname($saga_fam), sink)
-                            .react_from_family::<$Event, 0>(pname($agg_fam))
-                    })
+                    .saga_built($Builder { sink: self.sink })
             }
         }
     };
@@ -492,6 +566,7 @@ define_triad_deferred_projection!(
     Intent01,
     Proj01,
     SagaHost01,
+    Builder01,
     "ctx01-agg",
     "ctx01-saga",
     "ctx01-proj"
@@ -506,6 +581,7 @@ define_triad_deferred_saga!(
     Intent02,
     Proj02,
     SagaHost02,
+    Builder02,
     "ctx02-agg",
     "ctx02-saga",
     "ctx02-proj"
@@ -520,6 +596,7 @@ define_triad_deferred_projection!(
     Intent03,
     Proj03,
     SagaHost03,
+    Builder03,
     "ctx03-agg",
     "ctx03-saga",
     "ctx03-proj"
@@ -534,6 +611,7 @@ define_triad_deferred_saga!(
     Intent04,
     Proj04,
     SagaHost04,
+    Builder04,
     "ctx04-agg",
     "ctx04-saga",
     "ctx04-proj"
@@ -548,6 +626,7 @@ define_triad_deferred_projection!(
     Intent05,
     Proj05,
     SagaHost05,
+    Builder05,
     "ctx05-agg",
     "ctx05-saga",
     "ctx05-proj"
@@ -562,6 +641,7 @@ define_triad_deferred_saga!(
     Intent06,
     Proj06,
     SagaHost06,
+    Builder06,
     "ctx06-agg",
     "ctx06-saga",
     "ctx06-proj"
@@ -576,6 +656,7 @@ define_triad_deferred_projection!(
     Intent07,
     Proj07,
     SagaHost07,
+    Builder07,
     "ctx07-agg",
     "ctx07-saga",
     "ctx07-proj"
@@ -590,6 +671,7 @@ define_triad_deferred_saga!(
     Intent08,
     Proj08,
     SagaHost08,
+    Builder08,
     "ctx08-agg",
     "ctx08-saga",
     "ctx08-proj"
@@ -604,6 +686,7 @@ define_triad_deferred_projection!(
     Intent09,
     Proj09,
     SagaHost09,
+    Builder09,
     "ctx09-agg",
     "ctx09-saga",
     "ctx09-proj"
@@ -618,6 +701,7 @@ define_triad_deferred_saga!(
     Intent10,
     Proj10,
     SagaHost10,
+    Builder10,
     "ctx10-agg",
     "ctx10-saga",
     "ctx10-proj"
@@ -697,7 +781,7 @@ where
 // N = 8 durable registrations: 3 Aggregates + 3 Projections + 2 Sagas.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_triad_scale_n08_executes_3_aggregates_3_projections_2_sagas() {
-    let sink = ScaleOutboxSink::default();
+    let sink = ScaleJobSink::default();
     let app = within(
         App::new()
             .store(Store::new(InMemoryStore::new()))
@@ -719,13 +803,13 @@ async fn durable_triad_scale_n08_executes_3_aggregates_3_projections_2_sagas() {
 
     await_ready!(sink.count() == 2);
     assert_eq!(sink.sum(), 30);
-    retire_scale_app(app).await;
+    Box::pin(retire_scale_app(app)).await;
 }
 
 // N = 16 durable registrations: 6 Aggregates + 5 Projections + 5 Sagas.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_triad_scale_n16_executes_6_aggregates_5_projections_5_sagas() {
-    let sink = ScaleOutboxSink::default();
+    let sink = ScaleJobSink::default();
     let app = within(
         App::new()
             .store(Store::new(InMemoryStore::new()))
@@ -749,13 +833,13 @@ async fn durable_triad_scale_n16_executes_6_aggregates_5_projections_5_sagas() {
 
     await_ready!(sink.count() == 5);
     assert_eq!(sink.sum(), 150);
-    retire_scale_app(app).await;
+    Box::pin(retire_scale_app(app)).await;
 }
 
 // N = 32 durable registrations: 12 Aggregates + 10 Projections + 10 Sagas.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_triad_scale_n32_executes_12_aggregates_10_projections_10_sagas() {
-    let sink = ScaleOutboxSink::default();
+    let sink = ScaleJobSink::default();
     let app = within(
         App::new()
             .store(Store::new(InMemoryStore::new()))
@@ -791,5 +875,5 @@ async fn durable_triad_scale_n32_executes_12_aggregates_10_projections_10_sagas(
 
     await_ready!(sink.count() == 10);
     assert_eq!(sink.sum(), 55);
-    retire_scale_app(app).await;
+    Box::pin(retire_scale_app(app)).await;
 }

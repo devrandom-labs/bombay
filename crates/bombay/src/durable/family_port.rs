@@ -10,28 +10,25 @@ use std::sync::Arc;
 
 use mnesis::{Aggregate, EventOf};
 use mnesis_store::bytes::Bytes;
-use mnesis_store::inbox::PolicyInbox;
 
 use crate::address::ApplicationAddresses;
-use crate::entity::durable::{Answer, DurableCall, DurableEntity, Interruption};
+use crate::entity::durable::{Answer, DurableCall, DurableEntity, InterruptedBy, Interruption};
 use crate::entity::{
     AdmissionFailure, Entities, EntityId, EntityRetirementError, Passivation, RetirementMode,
 };
 use crate::interface::call_target;
 use crate::local::reply::{ApplicationCallRefusal, CallError};
-use crate::ports::outbox::OutboxDraft;
 use crate::ports::placement::{QuiescedImage, SourceFreeze};
-use crate::ports::reminder::ReminderDraft;
 
 use super::aggregate::{EntityError, Handled, Recorded, SubmittedIdentity};
+use super::command::DecidedEvents;
 use super::migration::{MigrationSupport, QuiesceError};
 use super::mnesis_port::{FIRST_GENERATION, IdOf, Mnesis};
-use super::outbox::OutboxStreamAddressing;
+use super::namespace::StreamAddressing;
 use super::placement::Assignments;
-use super::reminder::SharedScopeCache;
 use super::replay::SnapshotPolicy;
 use super::{
-    CommandGeneration, CommandOffer, Decide, DecideError, DecidedTurn, Decision, DurableRequest,
+    CommandGeneration, CommandOffer, Decide, Decision, DurableRequest, DurableStoreBackend,
     EventCodec, Hosted, IssueError, OrdinaryCommandId, PolicyError, Resolution,
 };
 
@@ -46,25 +43,8 @@ impl<A: Aggregate> ErasedCommand<A> {
     pub(super) fn decide(
         self,
         state: &A::State,
-    ) -> Result<Option<DecidedTurn<EventOf<A>>>, DecideError<A::Error>> {
+    ) -> Result<Option<DecidedEvents<EventOf<A>>>, A::Error> {
         self.0.decide(state)
-    }
-}
-
-/// Attachment shape for a freshly-issued command executed inside one boxed future.
-pub(crate) enum FreshOfferKind<'a> {
-    Empty,
-    Outbox(&'a [OutboxDraft]),
-    Reminders(&'a [ReminderDraft]),
-}
-
-impl FreshOfferKind<'_> {
-    fn into_offer(self, id: OrdinaryCommandId) -> CommandOffer {
-        match self {
-            Self::Empty => CommandOffer::new(id, Bytes::new()),
-            Self::Outbox(drafts) => CommandOffer::with_outbox(id, &[], drafts),
-            Self::Reminders(drafts) => CommandOffer::with_reminders(id, &[], drafts),
-        }
     }
 }
 
@@ -78,10 +58,7 @@ pub(crate) type DecidedAnswer<A> =
 /// Every operation a public aggregate handle needs from its installed family.
 pub(crate) trait EntityFamilyDispatch<A: Hosted>: Send + Sync + 'static {
     /// How this family maps an Entity ID onto its native stream.
-    fn addressing(&self) -> &OutboxStreamAddressing;
-
-    /// The scope cache every reminder reader of this family shares.
-    fn reminder_scope_cache(&self) -> &SharedScopeCache;
+    fn addressing(&self) -> &StreamAddressing;
 
     /// Run a read/recover/activate `request` in the actor of `id`.
     fn call<'a>(
@@ -98,12 +75,11 @@ pub(crate) trait EntityFamilyDispatch<A: Hosted>: Send + Sync + 'static {
         submitted: SubmittedIdentity,
     ) -> FamilyFuture<'a, HandledAnswer<A>>;
 
-    /// Issue a fresh command ID and execute `offer_kind` + `command` inside one boxed future.
+    /// Issue a fresh command ID and execute `command` under it inside one boxed future.
     fn execute_fresh<'a>(
         &'a self,
         id: &'a EntityId<IdOf<A>>,
         command: ErasedCommand<A>,
-        offer_kind: FreshOfferKind<'a>,
     ) -> FamilyFuture<'a, DecidedAnswer<A>>;
 
     /// Issue a command identity, opening the first command window of a pristine stream.
@@ -161,7 +137,7 @@ type MnesisEntities<Backend, A, Codec, Authority, Snap, Mig> =
 /// The installed Entity family of aggregate `A` and the engine that writes its store.
 pub(crate) struct HostedFamily<Backend, A, Codec, Authority, Snap, Mig>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
@@ -171,12 +147,12 @@ where
     pub(super) entities: MnesisEntities<Backend, A, Codec, Authority, Snap, Mig>,
     pub(super) port: Mnesis<Backend, A, Codec, Authority, Snap, Mig>,
     allocations: ApplicationAddresses,
-    addressing: OutboxStreamAddressing,
+    addressing: StreamAddressing,
 }
 
 impl<Backend, A, Codec, Authority, Snap, Mig> HostedFamily<Backend, A, Codec, Authority, Snap, Mig>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
@@ -190,7 +166,7 @@ where
     ) -> Self {
         Self {
             entities,
-            addressing: port.outbox_addressing(),
+            addressing: port.addressing(),
             port,
             allocations,
         }
@@ -244,6 +220,9 @@ where
                         EntityError::ActivationIdsExhausted
                     }
                     AdmissionFailure::DispatchIdsExhausted(_) => EntityError::DispatchIdsExhausted,
+                    AdmissionFailure::Abandoned => {
+                        EntityError::lost(InterruptedBy::TaskLost, submitted)
+                    }
                 })
             }
             Err(CallError::Declined) => Err(EntityError::Declined),
@@ -284,19 +263,15 @@ where
 impl<Backend, A, Codec, Authority, Snap, Mig> EntityFamilyDispatch<A>
     for HostedFamily<Backend, A, Codec, Authority, Snap, Mig>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
     Mig: MigrationSupport<Authority>,
 {
-    fn addressing(&self) -> &OutboxStreamAddressing {
+    fn addressing(&self) -> &StreamAddressing {
         &self.addressing
-    }
-
-    fn reminder_scope_cache(&self) -> &SharedScopeCache {
-        self.port.reminder_scope_cache()
     }
 
     fn call<'a>(
@@ -323,11 +298,10 @@ where
         &'a self,
         id: &'a EntityId<IdOf<A>>,
         command: ErasedCommand<A>,
-        offer_kind: FreshOfferKind<'a>,
     ) -> FamilyFuture<'a, DecidedAnswer<A>> {
         Box::pin(async move {
             let command_id = self.issue_id_inner(id).await?;
-            let offer = offer_kind.into_offer(command_id);
+            let offer = CommandOffer::new(command_id, Bytes::new());
             let request = DurableRequest::Execute { offer, command };
             match self
                 .submit_inner(id, request, SubmittedIdentity::Ordinary(command_id))

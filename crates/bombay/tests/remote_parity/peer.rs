@@ -3,6 +3,7 @@
 //! `RegisteredActor`/`RemoteActor` + `.expose()` + `app.remote::<A>(peer)` APIs over
 //! real mutual-TLS Zenoh TCP sockets.
 
+use core::fmt;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -651,6 +652,21 @@ impl<Id: MeshIdentity> From<RemoteCaller<Id>> for GatedParityClient<Id> {
     }
 }
 
+impl<Id: MeshIdentity> AsRef<RemoteCaller<Id>> for GatedParityClient<Id> {
+    fn as_ref(&self) -> &RemoteCaller<Id> {
+        &self.caller
+    }
+}
+
+impl<Id: MeshIdentity> fmt::Debug for GatedParityClient<Id> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GatedParityClient")
+            .field("caller", &self.caller)
+            .finish()
+    }
+}
+
 impl<Id: MeshIdentity> GatedParityClient<Id> {
     async fn increment(&self, by: u64) -> Result<u64, RemoteCallError<Id::Error>> {
         self.caller.call("increment", by).await
@@ -674,7 +690,7 @@ async fn dispatch_gated_hold(
     let mut reply_rx = progress.register_reply(call_id);
     let (unread_tx, unread_rx) = oneshot::channel();
     progress.record_dispatched();
-    if let Err(local_err) = ActorRef::local(actor)
+    if let Err(local_err) = calls::local(actor)
         .send(GatedCall::Hold {
             call_id,
             by,
@@ -735,7 +751,7 @@ impl RemoteActor for HostedGatedParity {
                 let progress = peer_progress();
                 let call_id = progress.allocate_local_call_id();
                 let rx = progress.register_reply(call_id);
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(GatedCall::Increment { call_id, by })
                     .await?;
                 let value = rx
@@ -748,7 +764,7 @@ impl RemoteActor for HostedGatedParity {
                 let progress = peer_progress();
                 let call_id = progress.allocate_local_call_id();
                 let rx = progress.register_reply(call_id);
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(GatedCall::Value { call_id })
                     .await?;
                 let value = rx
@@ -1178,7 +1194,7 @@ async fn read_gated_value(actor: &ActorRef<HostedGatedParity>) -> u64 {
     let progress = peer_progress();
     let call_id = progress.allocate_local_call_id();
     let rx = progress.register_reply(call_id);
-    ActorRef::local(actor)
+    calls::local(actor)
         .send(GatedCall::Value { call_id })
         .await
         .expect("send local gated value");

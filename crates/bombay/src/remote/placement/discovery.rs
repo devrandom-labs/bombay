@@ -3,8 +3,8 @@
 use core::cmp::Ordering;
 use std::sync::PoisonError;
 
+use super::super::job::{JOB_WIRE_SCHEMA_VERSION, JobExposures};
 use super::super::mesh::{Mesh, MeshIdentity, MeshStartupError};
-use super::super::outbox::{OUTBOX_WIRE_SCHEMA_VERSION, OutboxExposures};
 use super::super::peer_discovery::{
     DiscoveryPublication, DiscoveryWithdrawnError, PreparedDiscovery,
 };
@@ -14,8 +14,8 @@ use crate::ports::identity::{
     ForwardingSupport,
 };
 
-/// Active outbox protocols and the drop epoch they were read at.
-struct OutboxProtocols {
+/// Active job protocols and the drop epoch they were read at.
+struct JobProtocols {
     drop_epoch: u64,
     protocols: Vec<AdvertisedProtocol>,
 }
@@ -91,7 +91,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
     /// Publish initial exposure discovery under `Mesh::discovery_update`, reusing
     /// `initial` when still `Unpublished` or strictly newer than the published
     /// version, or re-signing at the next strictly monotonic version (preserving
-    /// active outbox protocols) under the lock if another startup step published
+    /// active job protocols) under the lock if another startup step published
     /// concurrently (`M1`).
     pub(crate) async fn publish_initial_discovery(
         &self,
@@ -119,14 +119,14 @@ impl<Id: MeshIdentity> Mesh<Id> {
         };
         let prepared = if needs_resign {
             loop {
-                let outbox = self.outbox_protocols()?;
+                let jobs = self.job_protocols()?;
                 let version = self.republish_version()?;
                 let mut combined = protocols.clone();
-                combined.extend(outbox.protocols);
+                combined.extend(jobs.protocols);
                 let candidate = self
                     .prepare_advertisement_with_version(combined, forwarding, version)
                     .await?;
-                if self.outbox_protocols()?.drop_epoch == outbox.drop_epoch {
+                if self.job_protocols()?.drop_epoch == jobs.drop_epoch {
                     break candidate;
                 }
             }
@@ -136,7 +136,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         self.publish_discovery_locked(&guard, prepared).await
     }
 
-    /// Re-filter the declared protocols, keep active outbox routes, and publish the advertisement
+    /// Re-filter the declared protocols, keep active job routes, and publish the advertisement
     /// at the next strictly monotonic version. A node that declared nothing does nothing.
     pub(crate) async fn republish_discovery(&self) -> Result<(), MeshStartupError> {
         let guard = self.discovery_update_ref().lock().await;
@@ -144,28 +144,28 @@ impl<Id: MeshIdentity> Mesh<Id> {
             return Ok(());
         };
         loop {
-            let outbox = self.outbox_protocols()?;
+            let jobs = self.job_protocols()?;
             let version = self.republish_version()?;
             let mut protocols = self.identity_ref().advertisable_protocols(
                 DiscoveryPublishPhase::Republish,
                 declared.protocols.clone(),
             );
-            protocols.extend(outbox.protocols);
+            protocols.extend(jobs.protocols);
             let prepared = self
                 .prepare_advertisement_with_version(protocols, declared.forwarding, version)
                 .await?;
-            if self.outbox_protocols()?.drop_epoch == outbox.drop_epoch {
+            if self.job_protocols()?.drop_epoch == jobs.drop_epoch {
                 return self.publish_discovery_locked(&guard, prepared).await;
             }
         }
     }
 
-    fn outbox_protocols(&self) -> Result<OutboxProtocols, MeshStartupError> {
+    fn job_protocols(&self) -> Result<JobProtocols, MeshStartupError> {
         let exposures = self
-            .outbox_exposures_ref()
+            .job_exposures_ref()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let OutboxExposures::Open {
+        let JobExposures::Open {
             active, drop_epoch, ..
         } = &*exposures
         else {
@@ -173,13 +173,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 DiscoveryWithdrawnError,
             )));
         };
-        Ok(OutboxProtocols {
+        Ok(JobProtocols {
             drop_epoch: *drop_epoch,
             protocols: active
                 .keys()
                 .map(|protocol| AdvertisedProtocol {
                     protocol: protocol.clone(),
-                    schema_version: OUTBOX_WIRE_SCHEMA_VERSION,
+                    schema_version: JOB_WIRE_SCHEMA_VERSION,
                 })
                 .collect(),
         })

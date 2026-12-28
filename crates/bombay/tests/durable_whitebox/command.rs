@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use core::num::{NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use bombay_durable_drivers::fjall::FjallStore;
@@ -23,19 +23,14 @@ use crate::durable::family_port::ErasedCommand;
 use crate::durable::ledger;
 use crate::durable::replay::lookup;
 use crate::durable::{
-    Accepted, CommandGeneration, CommandId, CommandOffer, HostingEpoch, OrdinaryCommandId,
-    Receipts, Typed,
+    Accepted, CommandGeneration, CommandId, CommandOffer, OrdinaryCommandId, Receipts, Typed,
 };
-use crate::ports::outbox::OwnedStreamScope;
-use crate::ports::reminder::{
-    CatchUpPolicy, OwnedReminderKey, OwnedReminderToken, PersistentTimestamp, ReminderDraft,
-    ReminderGeneration, ReminderSchedule, canonical_reminder_command_bytes,
-};
+use crate::ports::job::{EventOrigin, JobDelivery, JobId, JobOrigin, JobQueueName, Occurrence};
 
 use super::record::{self, MalformedRecord, RecordedLookup};
 use super::{
-    OutboxPrepareContext, Preparation, PrepareError, PrepareInput, Prepared, PreparedWrite,
-    ReceiptMismatch, prepare as prepare_input,
+    Preparation, PrepareError, PrepareInput, Prepared, PreparedWrite, ReceiptMismatch,
+    prepare as prepare_input,
 };
 
 fn prepare<'attempt, Codec: Encode<Credit>>(
@@ -51,7 +46,6 @@ fn prepare<'attempt, Codec: Encode<Credit>>(
         offer,
         command,
         receipts,
-        outbox: None,
     })
 }
 
@@ -826,126 +820,16 @@ async fn an_old_native_receipt_cannot_apply_a_new_proposal() {
 }
 
 #[test]
-fn reminder_offer_prepares_metadata_on_last_event_and_rejects_noop_or_missing_context() {
-    let id = OrdinaryCommandId::try_from(CommandId::new(
-        CommandGeneration::new(NonZeroU64::MIN),
-        NonZeroU128::new(16).expect("ordinary discriminator"),
-    ))
-    .expect("unreserved command identity");
+fn job_delivery_command_key_namespace_is_disjoint_from_ordinary_commands() {
     let stream = StreamKey::from_slice(b"wallet");
-    let scope = OwnedStreamScope::new("local", "", b"wallet".as_slice());
-
-    // Empty reminder drafts match CommandOffer::new byte-for-byte.
-    let plain = CommandOffer::new(id, Bytes::from_static(b"payload"));
-    let empty_reminders = CommandOffer::with_reminders(id, b"payload", &[]);
-    assert_eq!(plain.record_tag(), empty_reminders.record_tag());
-    let plain_key = ledger::key(&stream, &plain);
-    let empty_key = ledger::key(&stream, &empty_reminders);
-    assert_eq!(plain_key.id, empty_key.id);
-    assert_eq!(plain_key.fingerprint, empty_key.fingerprint);
-
-    let periodic = ReminderSchedule::Periodic {
-        first: PersistentTimestamp::from_unix_millis(1_000),
-        interval_ms: NonZeroU64::new(500).expect("non-zero interval"),
-        catch_up: CatchUpPolicy::BoundedReplay {
-            max_ticks: NonZeroUsize::new(4).expect("non-zero max_ticks"),
-        },
-    };
-    let drafts = [
-        ReminderDraft::upsert(b"tick".as_slice(), periodic, b"body".as_slice())
-            .expect("valid schedule"),
-        ReminderDraft::cancel(b"old".as_slice()),
-    ];
-    let with_reminders = CommandOffer::with_reminders(id, b"payload", &drafts);
-    assert_eq!(
-        with_reminders.record_tag(),
-        "bombay.durable.command-with-reminders-result"
-    );
-    assert_ne!(
-        ledger::key(&stream, &plain).fingerprint,
-        ledger::key(&stream, &with_reminders).fingerprint
-    );
-
-    // NoOp with non-empty reminder drafts is rejected before committing.
-    let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
-    let noop_err = prepare_input(PrepareInput {
-        root: &mut root,
-        codec: &CreditCodec,
-        offer: &with_reminders,
-        command: read(),
-        receipts: Receipts::Record,
-        outbox: Some(OutboxPrepareContext {
-            origin_scope: &scope,
-            epoch: HostingEpoch::new(NonZeroU64::MIN),
-        }),
-    });
-    assert!(matches!(
-        noop_err,
-        Err(PrepareError::ReminderRequiresEvents)
-    ));
-
-    // Missing scope context is rejected explicitly.
-    let missing_ctx = prepare_input(PrepareInput {
-        root: &mut root,
-        codec: &CreditCodec,
-        offer: &with_reminders,
-        command: credit(1, 2),
-        receipts: Receipts::Record,
-        outbox: None,
-    });
-    assert!(matches!(
-        missing_ctx,
-        Err(PrepareError::ReminderContextMissing)
-    ));
-
-    // Multi-event batch attaches reminder metadata solely to the last event.
-    let prepared = written(prepare_input(PrepareInput {
-        root: &mut root,
-        codec: &CreditCodec,
-        offer: &with_reminders,
-        command: credit(1, 2),
-        receipts: Receipts::Record,
-        outbox: Some(OutboxPrepareContext {
-            origin_scope: &scope,
-            epoch: HostingEpoch::new(NonZeroU64::MIN),
-        }),
-    }));
-    let write = prepared.write();
-    let batch = write.events.expect("multi-event batch");
-    let envelopes: Vec<_> = batch.iter().collect();
-    assert_eq!(envelopes.len(), 2);
-    assert!(envelopes[0].metadata().is_none());
-    let last_meta = envelopes[1]
-        .metadata()
-        .expect("last event carries reminder-mutations frame");
-    let frame = wire::decode_frame(last_meta).expect("valid native wire frame");
-    let event_type =
-        &last_meta[frame.offsets.event_type.start as usize..frame.offsets.event_type.end as usize];
-    assert_eq!(event_type, b"bombay.durable.reminder-mutations");
-}
-
-#[test]
-fn reminder_delivery_command_key_namespace_is_disjoint_from_ordinary_commands() {
-    let stream = StreamKey::from_slice(b"wallet");
-    let scope = OwnedStreamScope::new("local", "", b"wallet".as_slice());
-    let key = OwnedReminderKey::new(scope, b"due".as_slice());
-    let token = OwnedReminderToken::new(
-        key.clone(),
-        ReminderGeneration::FIRST,
-        0,
-        CommandGeneration::new(NonZeroU64::MIN),
-    );
-    let original = canonical_reminder_command_bytes(
-        &key,
-        ReminderGeneration::FIRST,
-        0,
-        PersistentTimestamp::from_unix_millis(1_000),
-        b"body",
-    );
-    let delivery_offer = CommandOffer::reminder_delivery(token, &original);
+    let queue = JobQueueName::new("due").expect("valid queue name");
+    let origin = JobOrigin::Event(EventOrigin::new(b"wallet".as_slice(), NonZeroU64::MIN, 0));
+    let id = JobId::from_bytes([7; 32]);
+    let delivery = JobDelivery::received(queue, origin, id, Occurrence::Single, *b"body");
+    let delivery_offer = CommandOffer::job_delivery(&delivery);
     assert_eq!(
         delivery_offer.record_tag(),
-        "bombay.durable.reminder-delivery-result"
+        "bombay.durable.job-delivery-result"
     );
     let delivery_key = ledger::key(&stream, &delivery_offer);
     assert_eq!(delivery_key.id[0], 0x00);

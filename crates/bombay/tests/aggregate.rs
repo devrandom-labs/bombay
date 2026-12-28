@@ -3,6 +3,9 @@
 #![cfg(feature = "durable")]
 
 mod application_support;
+#[macro_use]
+#[path = "durable_whitebox/delegated_backend.rs"]
+mod delegated_backend;
 
 use core::convert::Infallible;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -18,11 +21,12 @@ use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId
 use bombay::prelude::*;
 use bombay::{HostedAggregate, StartupError};
 use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
+use delegated_backend::OverMemory;
 use futures_util::StreamExt;
 use mnesis::{AggregateState, DomainEvent, Events, Handle, Version};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
@@ -133,6 +137,14 @@ struct FaultyStore {
     gate: Arc<Gate>,
 }
 
+impl OverMemory for FaultyStore {
+    fn memory(&self) -> &InMemoryStore {
+        self.inner.raw()
+    }
+}
+
+delegate_durable_backend!(FaultyStore);
+
 impl RawEventStore for FaultyStore {
     type Error = InMemoryStoreError;
     type Stream = <InMemoryStore as RawEventStore>::Stream;
@@ -169,7 +181,7 @@ impl CommandInbox for FaultyStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, InMemoryStoreError> {
+    ) -> Result<AuthorityChange, InboxError<InMemoryStoreError>> {
         self.inner.raw().transfer_authority(stream, expected).await
     }
 
@@ -177,7 +189,7 @@ impl CommandInbox for FaultyStore {
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<CommandLookup<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         self.inner.raw().lookup_command(stream, key).await
     }
 
@@ -195,7 +207,7 @@ impl PolicyInbox for FaultyStore {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<PolicyRead<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         self.inner.raw().read_policy(stream, key).await
     }
 
@@ -204,7 +216,7 @@ impl PolicyInbox for FaultyStore {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, InMemoryStoreError> {
+    ) -> Result<PolicyChange, InboxError<InMemoryStoreError>> {
         self.inner
             .raw()
             .compare_policy(stream, expected, value)

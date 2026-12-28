@@ -1,32 +1,49 @@
 //! The runtime resources and lifecycle custody of one application.
 
-use core::future::Future;
+use core::future::{Future, poll_fn};
+#[cfg(feature = "durable")]
+use core::num::NonZeroUsize;
 use core::pin::Pin;
 #[cfg(feature = "durable")]
 use core::sync::atomic::AtomicBool;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+#[cfg(feature = "durable")]
+use std::sync::OnceLock;
 
 use behavior::Protocol;
 use behavior_actors::ShutdownRejection;
 use communication::UserOccupancy;
+use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinError;
+use tokio::time::{Instant, timeout_at};
 
+#[cfg(feature = "durable")]
+use super::follower::{FollowerEndSlot, StopTurn, TaskStop};
 use super::inspect::{
     ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState, EntityFamilyKind,
     EntityFamilySnapshot, GroupMemberSnapshot, MailboxSnapshot, SupervisionTreeSnapshot,
 };
+#[cfg(feature = "durable")]
+use super::job_queue::JobQueueRefusal;
 use super::lifecycle::ShutdownSignal;
 #[cfg(feature = "durable")]
 use super::projection::ProjectionRefusal;
 #[cfg(feature = "durable")]
+use super::projection_sink::HeldSinks;
+#[cfg(feature = "durable")]
 use super::registration::StartupRefusal;
 use super::root::RootHost;
+use super::shutdown_budget::ShutdownBudget;
 #[cfg(feature = "durable")]
 use super::state_table::StateTableRefusal;
 use super::vital_signs::{DynamicVitalSigns, PoolVitalSigns, RosterVitalSigns, stopped_status};
 use crate::address::MailAddr;
+#[cfg(feature = "durable")]
+use crate::durable::follow::DrainWindow;
+#[cfg(feature = "durable")]
+use crate::durable::job::JobQueueKeys;
 #[cfg(feature = "durable")]
 use crate::durable::mnesis_port::StreamScope;
 #[cfg(feature = "durable")]
@@ -37,9 +54,11 @@ use crate::local::endpoint::ActorRef as Endpoint;
 use crate::observe::Observation;
 #[cfg(feature = "durable")]
 use crate::ports::identity::ProtocolName;
+#[cfg(feature = "durable")]
+use crate::terminal::RetiredFollower;
 use crate::terminal::{
-    ActorNotificationReceipts, RetiredActor, RetiredFamily, RetirementNotificationError,
-    ShutdownReport, UnreadMail,
+    AbandonedEntry, ActorNotificationReceipts, RetiredActor, RetiredFamily,
+    RetirementNotificationError, RetirementPhase, ShutdownReport, UnreadMail,
 };
 use crate::termination::{
     ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, Termination,
@@ -48,8 +67,9 @@ use crate::termination::{
 use mnesis_store::StreamKey;
 
 pub(crate) type ShutdownRequest = Arc<dyn Fn() -> Result<(), ShutdownRejection> + Send + Sync>;
+/// Retires one family by the given instant.
 pub(crate) type FamilyRetiring =
-    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = RetiredFamily> + Send>> + Send + Sync>;
+    Box<dyn FnOnce(Instant) -> Pin<Box<dyn Future<Output = RetiredFamily> + Send>> + Send + Sync>;
 pub(super) type ActorJoin =
     Box<dyn FnOnce(JoinAfter) -> Pin<Box<dyn Future<Output = ReportedJoin> + Send>> + Send + Sync>;
 /// Samples one mailbox of any message type; `None` once it stopped admitting.
@@ -211,6 +231,32 @@ impl RunningActor {
     }
 }
 
+/// One log follower and the slot its custodian names its end in.
+#[cfg(feature = "durable")]
+pub(super) struct RunningFollower {
+    pub(super) custodian: RunningActor,
+    pub(super) stop: TaskStop,
+    pub(super) stop_turn: StopTurn,
+    pub(super) end: FollowerEndSlot,
+}
+
+/// One state table's request custodian.
+#[cfg(feature = "durable")]
+pub(super) struct RunningTable {
+    pub(super) custodian: RunningActor,
+    pub(super) stop: TaskStop,
+    /// How many started store calls the custodian left unfinished at the
+    /// deadline. Written before it stops and read after it was joined.
+    pub(super) unfinished: Arc<OnceLock<NonZeroUsize>>,
+}
+
+/// The custodian that withdraws a faulted node from the mesh.
+#[cfg(all(feature = "durable", feature = "remote"))]
+pub(super) struct RunningWithdrawal {
+    pub(super) custodian: RunningActor,
+    pub(super) stop: TaskStop,
+}
+
 /// One durable table claimed exclusively by a state table or table projector.
 #[cfg(feature = "durable")]
 pub(crate) struct ClaimedTable {
@@ -237,6 +283,11 @@ pub(crate) enum StoreClaim {
         schema: &'static str,
         key: StreamKey,
     },
+    /// The table and the intake checkpoint of a job queue.
+    JobQueue {
+        queue: &'static str,
+        keys: JobQueueKeys,
+    },
     /// One checkpoint plus every state table owned exclusively by a `TableProjector`.
     TableProjection {
         projection: &'static str,
@@ -261,7 +312,9 @@ impl StoreClaim {
                 checkpoint,
                 ..
             } => Some((projection, name, checkpoint)),
-            Self::Streams { .. } | Self::StateTable { .. } => None,
+            // An intake's checkpoint key has a prefix of its own, so only the same
+            // queue can hold it.
+            Self::Streams { .. } | Self::StateTable { .. } | Self::JobQueue { .. } => None,
         }
     }
 
@@ -271,6 +324,7 @@ impl StoreClaim {
     ) -> Result<(), StartupRefusal> {
         match self {
             Self::StateTable { schema, key } => visit(schema, key),
+            Self::JobQueue { queue, keys } => visit(queue, &keys.table),
             Self::TableProjection { tables, .. } => {
                 for claimed in tables {
                     visit(claimed.owner, &claimed.key)?;
@@ -326,19 +380,49 @@ impl StoreClaim {
                 },
             ));
         }
+        if let (Self::JobQueue { queue: first, keys }, Self::JobQueue { queue, keys: next }) =
+            (self, later)
+            && keys.name == next.name
+        {
+            return Err(StartupRefusal::JobQueue {
+                queue,
+                refusal: JobQueueRefusal::DuplicateQueue {
+                    name: next.name.clone(),
+                    first,
+                },
+            });
+        }
         self.visit_tables(|first_owner, held_key| {
             later.visit_tables(|second_owner, next_key| {
                 if held_key == next_key {
-                    return Err(StartupRefusal::StateTable(
-                        StateTableRefusal::DuplicateTable {
-                            first: first_owner,
-                            second: second_owner,
-                        },
-                    ));
+                    return Err(self.shared_table(later, first_owner, second_owner));
                 }
                 Ok(())
             })
         })
+    }
+
+    /// The refusal of `later`, one of whose tables this registration holds.
+    const fn shared_table(
+        &self,
+        later: &Self,
+        first: &'static str,
+        second: &'static str,
+    ) -> StartupRefusal {
+        let (queue, owner) = match (self, later) {
+            (_, Self::JobQueue { queue, .. }) => (*queue, first),
+            (Self::JobQueue { queue, .. }, _) => (*queue, second),
+            _ => {
+                return StartupRefusal::StateTable(StateTableRefusal::DuplicateTable {
+                    first,
+                    second,
+                });
+            }
+        };
+        StartupRefusal::JobQueue {
+            queue,
+            refusal: JobQueueRefusal::TableClaimed { owner },
+        }
     }
 }
 
@@ -350,10 +434,31 @@ pub(crate) struct Custody {
     entities: EntityHost,
     /// Every started root in start order; retirement walks it backwards.
     actors: Vec<RunningActor>,
-    /// Supervised runtime custodians that retire after user actors and before aggregate families.
-    internal_pre_family: Vec<RunningActor>,
-    /// Supervised runtime custodians that retire after aggregate families.
-    internal_post_family: Vec<RunningActor>,
+    /// Every log follower. They produce work for the families, so they retire
+    /// after the actors and before the families.
+    #[cfg(feature = "durable")]
+    internal_pre_family: Vec<RunningFollower>,
+    /// The followers among them that wait for the mesh routes.
+    #[cfg(feature = "durable")]
+    held_sinks: HeldSinks,
+    /// When the followers must have finished what they started; `None` until
+    /// retirement begins.
+    #[cfg(feature = "durable")]
+    drain_deadline: watch::Sender<Option<Instant>>,
+    /// Every state table's request custodian. A draining family still writes
+    /// its tables, so they retire after the families.
+    #[cfg(feature = "durable")]
+    internal_post_family: Vec<RunningTable>,
+    /// When the state tables must have answered every request; `None` until
+    /// retirement begins.
+    #[cfg(feature = "durable")]
+    tables_deadline: watch::Sender<Option<Instant>>,
+    /// The mesh fault-withdrawal custodian. It outlives the tables, so a fault
+    /// while they drain still withdraws the node.
+    #[cfg(all(feature = "durable", feature = "remote"))]
+    mesh_withdraw: Option<RunningWithdrawal>,
+    /// How long the retirement of all of these may take.
+    budget: ShutdownBudget,
     /// Every hosted entity or aggregate family in start order; retires after every actor.
     families: Vec<HostedFamily>,
     /// Exclusive store claims across eager and deferred registrations.
@@ -373,15 +478,26 @@ pub(crate) struct Custody {
 
 impl Custody {
     /// Custody of an application that has started nothing yet.
-    pub(super) fn new(host: RootHost, entities: EntityHost) -> Self {
+    pub(super) fn new(host: RootHost, entities: EntityHost, budget: ShutdownBudget) -> Self {
         let (stop, _unobserved) = watch::channel(false);
         let (terminations, _unobserved) = watch::channel(Vec::new());
         Self {
             host,
             entities,
             actors: Vec::new(),
+            #[cfg(feature = "durable")]
             internal_pre_family: Vec::new(),
+            #[cfg(feature = "durable")]
+            held_sinks: HeldSinks::new(),
+            #[cfg(feature = "durable")]
+            drain_deadline: watch::channel(None).0,
+            #[cfg(feature = "durable")]
             internal_post_family: Vec::new(),
+            #[cfg(feature = "durable")]
+            tables_deadline: watch::channel(None).0,
+            #[cfg(all(feature = "durable", feature = "remote"))]
+            mesh_withdraw: None,
+            budget,
             families: Vec::new(),
             #[cfg(feature = "durable")]
             store_claims: Vec::new(),
@@ -439,16 +555,51 @@ impl Custody {
         }
     }
 
-    /// Own one internal runtime custodian retiring before aggregate families.
+    /// Own one log follower, which retires before the families.
     #[cfg(feature = "durable")]
-    pub(crate) fn track_internal_pre_family(&mut self, actor: RunningActor) {
-        self.internal_pre_family.push(actor);
+    pub(super) fn track_follower(&mut self, follower: RunningFollower) {
+        self.internal_pre_family.push(follower);
     }
 
-    /// Own one internal runtime custodian retiring after aggregate families.
+    #[cfg(feature = "durable")]
+    pub(super) const fn held_sinks(&mut self) -> &mut HeldSinks {
+        &mut self.held_sinks
+    }
+
+    /// Let the sinks that waited for the mesh routes catch up, unless the
+    /// application is asked to stop meanwhile.
+    #[cfg(feature = "durable")]
+    pub(super) async fn release_held_sinks(&mut self) -> Result<(), StartupRefusal> {
+        let stopped = self.shutdown_signal();
+        tokio::select! {
+            released = self.held_sinks.release() => released,
+            () = stopped.resolved() => Err(StartupRefusal::Stopped { actor: "App" }),
+        }
+    }
+
+    /// How long a follower may finish what it started once it is stopped.
+    #[cfg(feature = "durable")]
+    pub(super) fn drain_window(&self) -> DrainWindow {
+        DrainWindow::new(self.drain_deadline.subscribe())
+    }
+
+    /// Own one state table's custodian, which retires after the families.
+    #[cfg(feature = "durable")]
+    pub(super) fn track_table(&mut self, table: RunningTable) {
+        self.internal_post_family.push(table);
+    }
+
+    /// Observe the instant every state table must have answered by.
+    #[cfg(feature = "durable")]
+    pub(super) fn tables_deadline(&self) -> watch::Receiver<Option<Instant>> {
+        self.tables_deadline.subscribe()
+    }
+
+    /// Own the mesh fault-withdrawal custodian and its trigger. The
+    /// application starts it at most once.
     #[cfg(all(feature = "durable", feature = "remote"))]
-    pub(crate) fn track_internal_post_family(&mut self, actor: RunningActor) {
-        self.internal_post_family.push(actor);
+    pub(super) fn track_mesh_withdraw(&mut self, withdrawal: RunningWithdrawal) {
+        self.mesh_withdraw = Some(withdrawal);
     }
 
     #[cfg(feature = "durable")]
@@ -492,6 +643,7 @@ impl Custody {
                         hydration_failures: metrics.hydration_failures,
                         launch_failures: metrics.launch_failures,
                         capacity_refusals: metrics.capacity_refusals,
+                        evicted_idle: metrics.evicted_idle,
                         forced_retirements: metrics.forced_retirements,
                         peak_hydrations: metrics.peak_hydrations,
                     }
@@ -510,52 +662,225 @@ impl Custody {
         Ok(())
     }
 
+    /// The runtime this application was started on.
+    pub(super) fn runtime(&self) -> Handle {
+        self.entities.executor.clone()
+    }
+
+    /// Retire everything in phases, each in reverse start order, within the
+    /// shutdown budget. Any thread may poll it.
     pub(super) async fn retire(self) -> Retired {
+        on_runtime(self.runtime(), self.retire_in_phases()).await
+    }
+
+    async fn retire_in_phases(self) -> Retired {
+        let deadlines = self.budget.deadlines(Instant::now());
+        let mut pass = RetirementPass::default();
         let mut rows = Vec::with_capacity(self.actors.len());
-        let mut unjoined = None;
-        let mut internal_failures = ActorFailureAssessment::NoFailuresFound;
         for running in self.actors.into_iter().rev() {
-            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
-            rows.push(retired_row);
+            rows.extend(
+                pass.retire_by(deadlines.before_reserve, RetirementPhase::Actors, running)
+                    .await,
+            );
         }
         rows.reverse();
-        for running in self.internal_pre_family.into_iter().rev() {
-            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
-            internal_failures = internal_failures.combine(retired_row.retirement().failures());
-        }
         let report = ShutdownReport::new(rows);
-        // Families retire after every actor that could still address them.
+        #[cfg(feature = "durable")]
         let report = {
-            let mut families = Vec::with_capacity(self.families.len());
-            for HostedFamily { retire, .. } in self.families.into_iter().rev() {
-                families.push(retire().await);
-            }
-            families.reverse();
-            report.with_families(families)
+            self.drain_deadline.send_replace(Some(deadlines.drain));
+            let followers = pass
+                .retire_followers(deadlines.before_reserve, self.internal_pre_family)
+                .await;
+            report.with_followers(followers)
         };
-        for running in self.internal_post_family.into_iter().rev() {
-            let retired_row = Self::retire_one_actor(running, &mut unjoined).await;
-            internal_failures = internal_failures.combine(retired_row.retirement().failures());
+        let mut families = Vec::with_capacity(self.families.len());
+        for HostedFamily { node, retire } in self.families.into_iter().rev() {
+            let family = retire(deadlines.total).await;
+            if let Some(aborted) = family.abandoned_tasks() {
+                pass.abandoned.push(AbandonedEntry::new(
+                    node.name,
+                    RetirementPhase::Families,
+                    aborted,
+                ));
+            }
+            families.push(family);
+        }
+        families.reverse();
+        let report = report.with_families(families);
+        #[cfg(feature = "durable")]
+        {
+            // The custodians own the replies of their started requests, so each
+            // is told the instant instead of being dropped at it.
+            self.tables_deadline.send_replace(Some(deadlines.total));
+            for RunningTable {
+                custodian,
+                stop: _until_joined,
+                unfinished,
+            } in self.internal_post_family.into_iter().rev()
+            {
+                let label = custodian.actor;
+                pass.retire_internal(custodian).await;
+                if let Some(unfinished) = unfinished.get() {
+                    pass.abandoned.push(AbandonedEntry::new(
+                        label,
+                        RetirementPhase::StateTables,
+                        unfinished.get(),
+                    ));
+                }
+            }
+        }
+        #[cfg(all(feature = "durable", feature = "remote"))]
+        if let Some(RunningWithdrawal {
+            custodian,
+            stop: _until_joined,
+        }) = self.mesh_withdraw
+        {
+            let _joined_or_abandoned = pass
+                .retire_internal_by(deadlines.total, RetirementPhase::MeshWithdrawal, custodian)
+                .await;
         }
         #[cfg(feature = "durable")]
         if self
             .store_faulted
             .load(core::sync::atomic::Ordering::Acquire)
         {
-            internal_failures = internal_failures.combine(ActorFailureAssessment::FailuresFound);
+            pass.fail_internally(ActorFailureAssessment::FailuresFound);
         }
-        let report = report.with_internal_failures(internal_failures);
+        let RetirementPass {
+            unjoined,
+            internal_failures,
+            abandoned,
+        } = pass;
         Retired {
-            report,
+            report: report
+                .with_internal_failures(internal_failures)
+                .with_abandoned(abandoned),
             unjoined,
             internal_failures,
         }
     }
+}
 
-    async fn retire_one_actor(
+/// Poll `work` inside `runtime`, whose timers and I/O it needs, whatever
+/// thread polls the returned future.
+pub(super) fn on_runtime<Work: Future>(
+    runtime: Handle,
+    work: Work,
+) -> impl Future<Output = Work::Output> {
+    // Boxed because every shutdown future embeds this one, and a retirement is large.
+    let mut work = Box::pin(work);
+    poll_fn(move |context| {
+        let _entered = runtime.enter();
+        work.as_mut().poll(context)
+    })
+}
+
+/// What one retirement pass found beside the joined rows.
+struct RetirementPass {
+    unjoined: Option<Unjoined>,
+    internal_failures: ActorFailureAssessment,
+    abandoned: Vec<AbandonedEntry>,
+}
+
+impl Default for RetirementPass {
+    fn default() -> Self {
+        Self {
+            unjoined: None,
+            internal_failures: ActorFailureAssessment::NoFailuresFound,
+            abandoned: Vec::new(),
+        }
+    }
+}
+
+/// Whether an internal custodian was joined in time.
+#[cfg(feature = "durable")]
+enum InternalRetirement {
+    Joined,
+    Abandoned,
+}
+
+impl RetirementPass {
+    /// Retire one actor, or stop waiting for it at `deadline`. An actor that is
+    /// ready to retire still does after the instant has passed: the timeout
+    /// polls the join before it looks at the clock.
+    async fn retire_by(
+        &mut self,
+        deadline: Instant,
+        phase: RetirementPhase,
         running: RunningActor,
-        unjoined: &mut Option<Unjoined>,
-    ) -> RetiredActor {
+    ) -> Option<RetiredActor> {
+        let entry = AbandonedEntry::new(running.actor, phase, 0);
+        match timeout_at(deadline, self.retire_one_actor(running)).await {
+            Ok(retired) => Some(retired),
+            Err(_elapsed) => {
+                self.abandoned.push(entry);
+                None
+            }
+        }
+    }
+
+    /// Retire the followers in reverse start order, and report those that joined in
+    /// start order.
+    #[cfg(feature = "durable")]
+    async fn retire_followers(
+        &mut self,
+        deadline: Instant,
+        running: Vec<RunningFollower>,
+    ) -> Vec<RetiredFollower> {
+        for follower in &running {
+            if follower.stop_turn == StopTurn::Together {
+                follower.stop.request();
+            }
+        }
+        let mut followers = Vec::with_capacity(running.len());
+        for RunningFollower {
+            custodian,
+            stop: _until_joined,
+            stop_turn: _,
+            end,
+        } in running.into_iter().rev()
+        {
+            let label = custodian.actor;
+            let retired = self
+                .retire_internal_by(deadline, RetirementPhase::Followers, custodian)
+                .await;
+            if let InternalRetirement::Joined = retired {
+                followers.push(RetiredFollower::new(label, end.get().copied()));
+            }
+        }
+        followers.reverse();
+        followers
+    }
+
+    #[cfg(feature = "durable")]
+    async fn retire_internal_by(
+        &mut self,
+        deadline: Instant,
+        phase: RetirementPhase,
+        custodian: RunningActor,
+    ) -> InternalRetirement {
+        match self.retire_by(deadline, phase, custodian).await {
+            Some(retired) => {
+                self.fail_internally(retired.retirement().failures());
+                InternalRetirement::Joined
+            }
+            None => InternalRetirement::Abandoned,
+        }
+    }
+
+    /// Retire a custodian that bounds its own retirement.
+    #[cfg(feature = "durable")]
+    async fn retire_internal(&mut self, custodian: RunningActor) {
+        let retired = self.retire_one_actor(custodian).await;
+        self.fail_internally(retired.retirement().failures());
+    }
+
+    #[cfg(feature = "durable")]
+    const fn fail_internally(&mut self, failures: ActorFailureAssessment) {
+        self.internal_failures = self.internal_failures.combine(failures);
+    }
+
+    async fn retire_one_actor(&mut self, running: RunningActor) -> RetiredActor {
         // A registered mailbox waker can unwind the request; the actor is
         // still joined and every earlier actor still retires.
         let (request, after) = match catch_unwind(AssertUnwindSafe(|| (running.request_shutdown)()))
@@ -579,8 +904,8 @@ impl Custody {
         let (disposal, join_error) = match joined {
             Ok(Ok(())) => (ActorFailureAssessment::NoFailuresFound, None),
             Ok(Err(actor_task)) => (ActorFailureAssessment::FailuresFound, Some(actor_task)),
-            Err(error) if published.is_none() && unjoined.is_none() => {
-                *unjoined = Some(Unjoined {
+            Err(error) if published.is_none() && self.unjoined.is_none() => {
+                self.unjoined = Some(Unjoined {
                     actor: running.actor,
                     address: running.address,
                     error,

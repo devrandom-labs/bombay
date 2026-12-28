@@ -24,14 +24,16 @@ use network_support::certificates::{Holder, deployment_roots, endpoints};
 
 use super::{ConfiguredIdentity, MeshNode};
 use crate::application::identity::AppIdentity;
+use crate::local::placement_memory::InMemoryPlacementAuthority;
+use crate::local::static_membership::StaticMembership;
 use crate::ports::identity::{
     ActorName, AdvertisedProtocol, DeploymentId, DeploymentMode, NodeAid, PrincipalAid,
     ProtocolName, ScopedActorId, TenantId,
 };
 use crate::ports::placement::{
-    Affinity, Durability, FamilyPolicy, GrantAcquisitionMode, InMemoryPlacementAuthority,
-    MemberEligibility, OwnedPlacementPolicy, Ownership, OwnershipEpoch, PlacementAuthorityPort,
-    PlacementMode, PlacementScope, ReplicationMode, Resources, StaticMembership,
+    Affinity, Durability, FamilyPolicy, GrantAcquisitionMode, MemberEligibility,
+    OwnedPlacementPolicy, Ownership, OwnershipEpoch, PlacementAuthorityPort, PlacementMode,
+    PlacementScope, ReplicationMode, Resources,
 };
 use crate::remote::{
     AuthorizationRefusal, ForwardingConfig, MeshCloseError, MeshStartupError, Network,

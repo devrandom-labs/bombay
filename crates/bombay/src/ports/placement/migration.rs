@@ -11,9 +11,7 @@ use crate::domain::placement::{
 };
 
 use super::snapshot::SourceFreeze;
-use super::{
-    PlacementAuthorityMode, PlacementAuthorityPort, PlacementPortError, lift_infallible_port_error,
-};
+use super::{PlacementAuthorityPort, PlacementPortError};
 
 /// The settled final durable image of one entity under one attempt. `recovery` is a lower
 /// bound: an uncertain write may still land until the store epoch moves.
@@ -239,70 +237,5 @@ impl<Authority: MigrationAuthorityPort> MigrationAuthorityPort for Arc<Authority
     ) -> impl Future<Output = Result<MigrationRead, PlacementPortError<Self::Error>>> + Send + 'a
     {
         (**self).migration(scope)
-    }
-}
-
-impl<Authority: MigrationAuthorityPort> MigrationAuthorityPort
-    for PlacementAuthorityMode<Authority>
-{
-    async fn freeze(&self, freeze: SourceFreeze) -> Result<(), MigrationPortError<Self::Error>> {
-        match self {
-            Self::Local(local) => local
-                .freeze(freeze)
-                .await
-                .map_err(lift_infallible_migration_error),
-            Self::Authoritative(authority) => authority.freeze(freeze).await,
-        }
-    }
-
-    async fn record_quiescence(
-        &self,
-        freeze: &SourceFreeze,
-        recovery: StreamVersion,
-    ) -> Result<QuiescedImage, MigrationPortError<Self::Error>> {
-        match self {
-            Self::Local(local) => local
-                .record_quiescence(freeze, recovery)
-                .await
-                .map_err(lift_infallible_migration_error),
-            Self::Authoritative(authority) => authority.record_quiescence(freeze, recovery).await,
-        }
-    }
-
-    async fn abort(
-        &self,
-        freeze: &SourceFreeze,
-    ) -> Result<AbortOutcome, MigrationPortError<Self::Error>> {
-        match self {
-            Self::Local(local) => local
-                .abort(freeze)
-                .await
-                .map_err(lift_infallible_migration_error),
-            Self::Authoritative(authority) => authority.abort(freeze).await,
-        }
-    }
-
-    async fn migration(
-        &self,
-        scope: &PlacementScope,
-    ) -> Result<MigrationRead, PlacementPortError<Self::Error>> {
-        match self {
-            Self::Local(local) => local
-                .migration(scope)
-                .await
-                .map_err(lift_infallible_port_error),
-            Self::Authoritative(authority) => authority.migration(scope).await,
-        }
-    }
-}
-
-fn lift_infallible_migration_error<Cause: Error + Send + Sync + 'static>(
-    error: MigrationPortError<Infallible>,
-) -> MigrationPortError<Cause> {
-    match error {
-        MigrationPortError::Refused(refusal) => MigrationPortError::Refused(refusal),
-        MigrationPortError::Placement(placement) => {
-            MigrationPortError::Placement(lift_infallible_port_error(placement))
-        }
     }
 }

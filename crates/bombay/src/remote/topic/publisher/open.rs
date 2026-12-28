@@ -2,12 +2,11 @@
 
 use core::future::IntoFuture as _;
 use core::marker::PhantomData;
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 
-use parking_lot::Mutex;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use zenoh::qos::CongestionControl;
@@ -17,12 +16,13 @@ use super::super::super::mesh::{
     Mesh, MeshCloseError, MeshIdentity, MeshStartupError, Retaining, RouteCompleteness, retaining,
 };
 use super::super::admission::{
-    TopicReplayedFrame, answer_topic_admission_query, topic_admission_key, topic_admission_protocol,
+    answer_topic_admission_query, topic_admission_key, topic_admission_protocol,
 };
 use super::super::{
     RejectedTopicTask, TopicRegistrationError, TopicRevocationTarget, TopicTaskOwner,
     bounded_deadline, build_topic_authority_request, join_topic_entry,
 };
+use super::replay::ReplayRing;
 use super::{
     TopicPublishError, TopicPublisher, TopicPublisherInner, TopicPublisherLifecycle,
     TopicPublisherState,
@@ -58,9 +58,6 @@ enum PublisherGateRoute {
 struct PublisherAdmissionGate {
     route: PublisherGateRoute,
     gate_protocol: ProtocolName,
-    replay_rx: Option<mpsc::Receiver<TopicReplayedFrame>>,
-    replay_capacity: usize,
-    replay_buffer: VecDeque<TopicReplayedFrame>,
 }
 
 /// Handle returned when a declarative [`App::topic_publisher`](crate::App::topic_publisher)
@@ -117,23 +114,13 @@ enum GateActivationMode {
 
 struct OpenedPublisherGate {
     gate: Option<PublisherAdmissionGate>,
-    replay_tx: Option<mpsc::Sender<TopicReplayedFrame>>,
+    replay: Option<ReplayRing>,
     deferred: Option<DeferredTopicGate>,
 }
 
 enum PublisherGateEvent {
-    Replay(TopicReplayedFrame),
     Activated(Retaining),
     Query(Charged<zenoh::query::Query>),
-}
-
-async fn recv_optional_replay(
-    rx: &mut Option<mpsc::Receiver<TopicReplayedFrame>>,
-) -> Option<TopicReplayedFrame> {
-    match rx.as_mut() {
-        Some(receiver) => receiver.recv().await,
-        None => core::future::pending().await,
-    }
 }
 
 async fn next_publisher_gate_event(
@@ -144,54 +131,11 @@ async fn next_publisher_gate_event(
     };
     match &mut active.route {
         PublisherGateRoute::Pending(activate_rx) => {
-            tokio::select! {
-                Some(frame) = recv_optional_replay(&mut active.replay_rx) => Some(PublisherGateEvent::Replay(frame)),
-                Some(retained) = activate_rx.recv() => Some(PublisherGateEvent::Activated(retained)),
-                else => None,
-            }
+            activate_rx.recv().await.map(PublisherGateEvent::Activated)
         }
         PublisherGateRoute::Active(retaining) => {
-            tokio::select! {
-                Some(frame) = recv_optional_replay(&mut active.replay_rx) => Some(PublisherGateEvent::Replay(frame)),
-                Some(retained) = retaining.queue.recv() => Some(PublisherGateEvent::Query(retained)),
-                else => None,
-            }
+            retaining.queue.recv().await.map(PublisherGateEvent::Query)
         }
-    }
-}
-
-/// Retain `frame` in the bounded replay ring, ordered by sequence.
-///
-/// Concurrent `publish(&self)` calls finish protecting their payloads in any
-/// order, so frames arrive out of sequence. A replay answer carries a prefix
-/// of this ring, and a subscriber resumes after the last sequence it read: a
-/// ring in arrival order would let that prefix skip an earlier sequence for
-/// good. A full ring keeps its highest sequences.
-fn push_replay_frame(
-    replay_buffer: &mut VecDeque<TopicReplayedFrame>,
-    replay_capacity: usize,
-    frame: TopicReplayedFrame,
-) {
-    if replay_capacity == 0 {
-        return;
-    }
-    if replay_buffer.len() >= replay_capacity {
-        let older_than_all_retained = replay_buffer
-            .front()
-            .is_some_and(|oldest| frame.sequence < oldest.sequence);
-        if older_than_all_retained {
-            return;
-        }
-        let _evicted = replay_buffer.pop_front();
-    }
-    let in_arrival_order = replay_buffer
-        .back()
-        .is_none_or(|newest| newest.sequence < frame.sequence);
-    if in_arrival_order {
-        replay_buffer.push_back(frame);
-    } else {
-        let position = replay_buffer.partition_point(|held| held.sequence < frame.sequence);
-        replay_buffer.insert(position, frame);
     }
 }
 
@@ -228,24 +172,16 @@ async fn handle_publisher_gate_event<Id: MeshIdentity>(
         return;
     };
     match event {
-        PublisherGateEvent::Replay(frame) => {
-            push_replay_frame(&mut active.replay_buffer, active.replay_capacity, frame);
-        }
         PublisherGateEvent::Activated(retained) => {
             active.route = PublisherGateRoute::Active(retained);
         }
         PublisherGateEvent::Query(retained) => {
-            if let Some(rx) = active.replay_rx.as_mut() {
-                while let Ok(frame) = rx.try_recv() {
-                    push_replay_frame(&mut active.replay_buffer, active.replay_capacity, frame);
-                }
-            }
             if let Some(live_mesh) = mesh.upgrade() {
                 answer_topic_admission_query(
                     &live_mesh,
                     &inner.binding(&live_mesh, SESSION_SEQUENCE),
                     &active.gate_protocol,
-                    &active.replay_buffer,
+                    inner.replay.as_ref(),
                     retained,
                 )
                 .await;
@@ -339,7 +275,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let TopicSubscriberGate::Verified { replay_capacity } = gate else {
             return Ok(OpenedPublisherGate {
                 gate: None,
-                replay_tx: None,
+                replay: None,
                 deferred: None,
             });
         };
@@ -384,22 +320,15 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 )
             }
         };
-        let max_frames = replay_capacity.map_or(0, crate::ports::topic::TopicReplayCapacity::get);
-        let (replay_tx, replay_rx) = if max_frames > 0 {
-            let (tx, rx) = mpsc::channel(max_frames.clamp(16, 1024));
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
+        let replay = replay_capacity
+            .and_then(|capacity| NonZeroUsize::new(capacity.get()))
+            .map(ReplayRing::new);
         Ok(OpenedPublisherGate {
             gate: Some(PublisherAdmissionGate {
                 route,
                 gate_protocol,
-                replay_rx,
-                replay_capacity: max_frames,
-                replay_buffer: VecDeque::with_capacity(max_frames.min(256)),
             }),
-            replay_tx,
+            replay,
             deferred,
         })
     }
@@ -476,7 +405,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
         let OpenedPublisherGate {
             gate,
-            replay_tx,
+            replay,
             deferred,
         } = self
             .open_publisher_admission_gate(&topic, config.subscriber_gate(), activation)
@@ -509,7 +438,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
             owner_termination: owner_termination.clone(),
             lifecycle_tx,
             state: RwLock::new(TopicPublisherState::Active(publisher)),
-            teardown_error: Mutex::new(None),
+            put_within: config.put_within(),
+            replay,
         });
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(run_publisher_monitor(
@@ -540,60 +470,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 mesh: Arc::clone(self),
                 registration_id: Some(registration_id),
                 inner,
-                replay_tx,
                 _payload: PhantomData,
             },
             gate: deferred,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-
-    use super::{TopicReplayedFrame, push_replay_frame};
-
-    fn frame(sequence: u64) -> TopicReplayedFrame {
-        TopicReplayedFrame {
-            sequence,
-            payload_json: Box::from("null"),
-        }
-    }
-
-    fn retained(capacity: usize, arrivals: &[u64]) -> Vec<u64> {
-        let mut ring = VecDeque::new();
-        for sequence in arrivals {
-            push_replay_frame(&mut ring, capacity, frame(*sequence));
-        }
-        ring.iter().map(|held| held.sequence).collect()
-    }
-
-    #[test]
-    fn frames_completing_out_of_order_are_retained_in_sequence_order() {
-        assert_eq!(retained(8, &[6, 5]), [5, 6]);
-        assert_eq!(retained(8, &[3, 1, 2]), [1, 2, 3]);
-        assert_eq!(retained(8, &[1, 4, 2, 5, 3]), [1, 2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn frames_arriving_in_order_keep_their_order() {
-        assert_eq!(retained(8, &[1, 2, 3]), [1, 2, 3]);
-    }
-
-    #[test]
-    fn a_full_ring_keeps_its_highest_sequences_in_order() {
-        assert_eq!(retained(2, &[5, 7, 6]), [6, 7]);
-        assert_eq!(retained(3, &[1, 2, 3, 4]), [2, 3, 4]);
-    }
-
-    #[test]
-    fn a_frame_older_than_a_full_ring_is_not_retained() {
-        assert_eq!(retained(2, &[6, 7, 5]), [6, 7]);
-    }
-
-    #[test]
-    fn a_ring_without_capacity_retains_nothing() {
-        assert_eq!(retained(0, &[1, 2]), Vec::<u64>::new());
     }
 }

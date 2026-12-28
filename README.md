@@ -104,13 +104,21 @@ residency without locking or messaging any actor. Async work off-turn uses
 `Answer::then(future, on_ready)` for non-reentrant turn continuations (holding
 the mailbox until the future settles) or
 `Answer::pipe(limit, future, on_outcome)` for bounded, cooperatively cancelled
-non-blocking background continuations. Every template of
+non-blocking background continuations. `#[bombay(priority = "high")]` lets a
+method's calls overtake normal ones, and `#[bombay(stash_unless = ..)]` with
+`#[bombay(unstash_all)]` holds calls until the actor is ready, except those
+marked `#[bombay(bypass_stash)]`. Under load,
+`.max_queue_dwell(..)`, `.fair()`, `.batch_workers(..)` and
+`.rate_limited(..)` bound how long calls wait, whose turn it is, how many
+calls one turn serves and how often one flow may call; `#[bombay(flow_key)]`
+marks the argument that names the flow. `App::pubsub` hosts a
+bounded in-process hub whose publishers never wait for a subscriber. Every template of
 [`bombay-behavior-actors`](https://crates.io/crates/bombay-behavior-actors)
 (`Machine`, `Stash`, `KeyedPool`, `DynamicSupervisor`, timers, workflows, ...)
 and any `#[bombay::actor]` with a raw `fn receive(&mut self, ..)` registers as
 `behavior.stop_on_shutdown()` or starts later with `app.launch(behavior)`.
 
-### 2. Durable entities, projections, sagas and state tables (`feature = "durable"`)
+### 2. Durable entities, jobs, projections, sagas and state (`feature = "durable"`)
 
 ```rust,ignore
 #[mnesis::aggregate(state = Balance, error = Infallible, id = String)]
@@ -159,12 +167,25 @@ store backend so domain crates stay completely driver-free:
   drives idempotent external indexes with `SinkRef<S>::catch_up(timeout)`
   read-your-own-writes barriers.
 - **Sagas (`App::saga`):** Event-sourced process managers react at most once per
-  upstream event through `0x05`-tagged receipts, stage external commands
-  atomically in `MnesisOutbox`, and fence cursor ownership across takeovers.
+  upstream event through `0x05`-tagged receipts, run their commands as jobs of
+  the queue given to `SagaHosting::on_queue`, and fence cursor ownership across
+  takeovers.
+- **Job queues (`App::job_queue`):** Work that must survive a restart, including
+  timers and repeating jobs. A `JobSource` derives jobs from committed events, a
+  `JobWorker` runs each at least once, and `EntityRef::handle_job` applies one to
+  an aggregate at most once. Several processes may host one queue.
+- **Durable state (`App::durable_state`):** Entities stored whole, one row per ID,
+  with no event history. A pure `StateCommand` decides a `StateEffect`, which can
+  enqueue a job in the same atomic write (`StateEffect::with_job`).
 - **Operational state tables (`App::state_table`):** Mutable, ephemeral,
   range-indexed or TTL-expiring records (`StateTable<T>` / `ReadOnlyStateTable<T>`)
   share the same store through optimistic compare-and-set (`TableBatchBuilder`)
-  and `scan_expired` without append-only stream growth.
+  and `scan_expired` without append-only stream growth. `get_live` and
+  `scan_live` leave out expired rows, and `App::commit_tables` changes several
+  tables in one atomic write.
+
+A store written by Bombay 0.27 cannot be used by 0.28. Nothing detects or
+converts one, so start 0.28 on a new store.
 
 ### 3. Cryptographic mesh (`feature = "remote"`)
 
@@ -237,9 +258,11 @@ down and reports both results.
 
 | Boundary | "Did not commit / run" is proven by | "May have run" is reported as |
 | --- | --- | --- |
-| Local call | `Allocation`, `Closed`, `Refused`, `Returned`, `KeyedRefused`, `KeyedReturned`, `Unread` | `LocalCallError::Unanswered` |
-| Entity command | Pre-commit `EntityError` variants (`Allocation`, `Refused`, `Declined`, `Busy`, `Interrupted`, ...) and domain `Decision::Rejected` (commits nothing) | `EntityError::Uncertain { command, cause }` |
-| State table batch | `StateTableError::Rejected(TableRejection)` (`Conflict`, `EntryTooLarge`, ...) and `StateTableError::Stopped` | `StateTableError::Uncertain` |
+| Local call | `Allocation`, `Closed`, `Full`, `Refused`, `Returned`, `KeyedRefused`, `KeyedReturned`, `BatchRefused`, `Throttled`, `RatePartitionsExhausted`, `StashFull`, `Unread` | `LocalCallError::Unanswered` |
+| Entity command | Pre-commit `EntityError` variants (`Allocation`, `Refused`, `Declined`, `Busy`, `Interrupted`, `NotApplied`, ...) and domain `Decision::Rejected` (commits nothing) | `EntityError::Uncertain { command, cause }`; for a job, `EntityError::UncertainJob` |
+| State table batch | `StateTableError::Rejected(TableRejection)` (`Conflict`, `EntryTooLarge`, ...), `NotApplied` and `Stopped`; the same for `CommitTablesError` | `StateTableError::Uncertain`, `CommitTablesError::Uncertain` |
+| Job queue call | `JobQueueError::{Encode, Rejected, Contended, NotApplied, Read, Stopped}` | `JobQueueError::Uncertain` |
+| Durable state command | `DurableStateError::{Rejected, Superseded, NotApplied, NotRun, Stopped, ...}` | `DurableStateError::Uncertain` |
 | Remote call | `Protection`, `Refused`, `Denied`, `Overloaded` | `RemoteCallError::Uncertain` |
 
 A call has no deadline of its own; an expired `bombay::time::timeout` around
@@ -305,6 +328,7 @@ describes them and how to run them.
 | [`actor-templates`](examples/actor-templates/src/main.rs) | `app.launch` with `Machine` and `ActorExt` policies | none |
 | [`axum`](examples/axum/src/main.rs) | `App::serve` | `axum` |
 | [`durable-entity`](examples/durable-entity/src/main.rs) | An `mnesis` aggregate over embedded Fjall, surviving `SIGKILL` | `durable` |
+| [`durable-jobs`](examples/durable-jobs/src/main.rs) | A job queue that credits an aggregate once, a whole-stored state and a live hub | `durable` |
 | [`remote-counter`](examples/remote-counter/README.md) | Two processes over the mTLS mesh | `remote` |
 | [`remote-topic`](examples/remote-topic/README.md) | Verified pub/sub readings between two processes | `remote` |
 
@@ -312,8 +336,8 @@ describes them and how to run them.
 
 | Feature | Adds |
 | --- | --- |
-| `durable` | `bombay::durable`: `App::store`, backend-erased `Entities<A>` / `EntityRef<A>`, `App::projection`, `App::table_projection`, `App::projection_sink`, `App::saga`, and `App::state_table` (`StateTable<T>`) |
-| `remote` | `bombay::remote`: `App::identity`, `#[bombay::actor(remote)]`, `.expose()`, `app.remote` |
+| `durable` | `bombay::durable`: `App::store`, backend-erased `Entities<A>` / `EntityRef<A>`, `App::projection`, `App::table_projection`, `App::projection_sink`, `App::saga`, `App::job_queue`, `App::durable_state`, and `App::state_table` (`StateTable<T>`) |
+| `remote` | `bombay::remote`: `App::identity`, `#[bombay::actor(remote)]`, `.expose()`, `app.remote`; with `durable`, `TopicProducer` |
 | `axum` | `bombay::http` and `App::serve` |
 | `conformance` | Portable conformance suites for identity-port implementations |
 
@@ -356,8 +380,9 @@ impl lists `rustc` prints:
 - **Workspace feature set (without `durable`):** authoritative for every
   non-durable compile-fail suite (`cargo test --workspace`, which unifies
   `remote` and `axum`, as well as default features and the Rust 1.99 MSRV
-  checks in `flake.nix`). `examples/durable-entity` stays in its own workspace
-  so `durable` does not unify into the root graph. Five targets
+  checks in `flake.nix`). `examples/durable-jobs` enables `durable`, so run this
+  set with `--exclude bombay-example-durable-jobs`; `examples/durable-entity`
+  stays in its own workspace. Five targets
   (`application_client_authoring`, `application_shutdown`,
   `infallible_testing`, `interpreter_selection`, `worker_factory`) ignore their
   compile-fail tests when `durable` is enabled because `durable` adds

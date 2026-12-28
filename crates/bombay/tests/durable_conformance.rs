@@ -1,6 +1,6 @@
 //! Portable conformance verification for Bombay's native durable storage and
 //! runtime laws (`#510`) across `InMemoryStore` and disk-backed `FjallStore`
-//! (both positive runs and all 15 single-defect fault inversions) in debug and
+//! (both positive runs and all 17 single-defect fault inversions) in debug and
 //! `--release` builds.
 #![cfg(all(feature = "conformance", feature = "durable"))]
 
@@ -13,8 +13,7 @@ use std::sync::Arc;
 
 use bombay::testing::conformance::durable::{
     DurableConformanceFailure, DurableFixture, DurableInstance, DurableLaw, FaultMode,
-    FaultyDurableFixture, FaultyPolicyInbox, SharedPolicyInbox, run_durable_conformance,
-    run_durable_law,
+    FaultyDurableFixture, FaultyPolicyInbox, run_durable_conformance, run_durable_law,
 };
 use bombay_durable_drivers::fjall::{FjallError, FjallStore};
 use bombay_durable_drivers::memory::InMemoryStore;
@@ -24,22 +23,22 @@ use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandOutcome, GuardedCommit,
     GuardedWrite, PolicyInbox,
 };
-use mnesis_store::{Payload, PendingBatch, SchemaVersion, StreamKey, pending_envelope};
+use mnesis_store::{Payload, PendingBatch, SchemaVersion, Store, StreamKey, pending_envelope};
 use parking_lot::Mutex;
 
 // =============================================================================
-// In-Memory Reference Fixture (SharedPolicyInbox<InMemoryStore>)
+// In-Memory Reference Fixture (one shared InMemoryStore)
 // =============================================================================
 
 struct InMemoryInstance {
-    store: SharedPolicyInbox<InMemoryStore>,
+    store: Store<InMemoryStore>,
 }
 
 impl DurableInstance for InMemoryInstance {
-    type Backend = SharedPolicyInbox<InMemoryStore>;
+    type Backend = InMemoryStore;
     type Error = Infallible;
 
-    fn open(&self) -> impl Future<Output = Result<Self::Backend, Self::Error>> + Send {
+    fn open(&self) -> impl Future<Output = Result<Store<Self::Backend>, Self::Error>> + Send {
         ready(Ok(self.store.clone()))
     }
 }
@@ -52,7 +51,7 @@ impl DurableFixture for InMemoryFixture {
 
     fn instance(&self) -> impl Future<Output = Result<Self::Instance, Self::Error>> + Send {
         ready(Ok(InMemoryInstance {
-            store: SharedPolicyInbox::new(InMemoryStore::new()),
+            store: Store::new(InMemoryStore::new()),
         }))
     }
 }
@@ -80,7 +79,7 @@ impl DurableInstance for FjallInstance {
     type Backend = FjallStore;
     type Error = FjallFixtureError;
 
-    fn open(&self) -> impl Future<Output = Result<Self::Backend, Self::Error>> + Send {
+    fn open(&self) -> impl Future<Output = Result<Store<Self::Backend>, Self::Error>> + Send {
         let result = (|| {
             let mut active = self.active.lock();
             if active.is_some() {
@@ -91,7 +90,7 @@ impl DurableInstance for FjallInstance {
                 .map_err(|err| FjallFixtureError::Fjall(Box::new(err)))?;
             let handle = store.clone();
             *active = Some(store);
-            Ok(handle)
+            Ok(Store::new(handle))
         })();
         ready(result)
     }
@@ -130,20 +129,20 @@ impl DurableFixture for FjallFixture {
 // =============================================================================
 
 #[tokio::test]
-async fn in_memory_store_passes_all_twelve_durable_conformance_laws() {
+async fn in_memory_store_passes_all_sixteen_durable_conformance_laws() {
     let report = run_durable_conformance(&InMemoryFixture)
         .await
-        .expect("InMemoryStore must pass all 12 durable conformance laws");
+        .expect("InMemoryStore must pass all 16 durable conformance laws");
     assert_eq!(report.len(), DurableLaw::ALL.len());
     assert!(!report.is_empty());
     assert_eq!(report.verified(), &DurableLaw::ALL);
 }
 
 #[tokio::test]
-async fn fjall_disk_store_passes_all_twelve_durable_conformance_laws() {
+async fn fjall_disk_store_passes_all_sixteen_durable_conformance_laws() {
     let report = run_durable_conformance(&FjallFixture)
         .await
-        .expect("FjallStore must pass all 12 durable conformance laws");
+        .expect("FjallStore must pass all 16 durable conformance laws");
     assert_eq!(report.len(), DurableLaw::ALL.len());
     assert!(!report.is_empty());
     assert_eq!(report.verified(), &DurableLaw::ALL);
@@ -167,8 +166,8 @@ fn durable_law_codes_are_unique_and_match_canonical_identifiers() {
     assert_eq!(
         codes,
         vec![
-            "DUR-05", "DUR-07", "DUR-09", "DUR-10", "DUR-13", "DUR-17", "DUR-18", "OUT-01",
-            "OUT-04", "OUT-05", "REM-02", "PLACE-07",
+            "DUR-05", "DUR-07", "DUR-09", "DUR-10", "DUR-13", "DUR-17", "DUR-18", "JOB-01",
+            "JOB-02", "JOB-03", "JOB-04", "JOB-05", "JOB-06", "JOB-07", "JOB-08", "PLACE-07",
         ]
     );
     for law in DurableLaw::ALL {
@@ -177,7 +176,7 @@ fn durable_law_codes_are_unique_and_match_canonical_identifiers() {
 }
 
 // =============================================================================
-// Fault-Injected Negative Conformance Suite (15 FaultModes x 2 Backends)
+// Fault-Injected Negative Conformance Suite (17 FaultModes x 2 Backends)
 // =============================================================================
 
 enum ExpectedRejection {
@@ -190,6 +189,10 @@ enum ExpectedRejection {
     },
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row for each fault and the law that must catch it"
+)]
 fn expected_rejection(fault: FaultMode, law: DurableLaw) -> ExpectedRejection {
     match (fault, law) {
         (FaultMode::SplitReceiptDropEvents, DurableLaw::Dur05AtomicBatch) => {
@@ -256,26 +259,46 @@ fn expected_rejection(fault: FaultMode, law: DurableLaw) -> ExpectedRejection {
                 detail_substr: "DUR-18 read_all(None) omitted committed event",
             }
         }
-        (FaultMode::StripOutboxMetadata, DurableLaw::Out01AtomicOutboxIntents) => {
+        (FaultMode::DropJobRowsFromCheckpointCommit, DurableLaw::Job01AtomicEnqueue) => {
             ExpectedRejection::InvariantViolated {
-                detail_substr: "OUT-01 expected 2 outbox intents",
+                detail_substr: "JOB-01 expected 2 job rows, observed 0",
             }
         }
-        (FaultMode::DropOutboxCheckpoint, DurableLaw::Out04CrashSafeOutboxCheckpoints) => {
+        (FaultMode::DropJobRowsFromCheckpointCommit, DurableLaw::Job02AtomicScheduleAndCancel) => {
+            ExpectedRejection::InvariantViolated {
+                detail_substr: "JOB-02 expected 1 job rows, observed 0",
+            }
+        }
+        (FaultMode::DropJobClaimWrite, DurableLaw::Job04CrashSafeClaims) => {
             ExpectedRejection::UnexpectedOutcome {
-                expected_substr: "Publishing",
-                observed_substr: "Ready",
+                expected_substr: "JobPhase::Running under the claim that started the attempt",
+                observed_substr: "Scheduled",
             }
         }
-        (FaultMode::SkipRecipientOutboxDedup, DurableLaw::Out05RecipientOutboxDeduplication) => {
+        (FaultMode::SkipJobDeliveryDedup, DurableLaw::Job05RecipientDeduplication) => {
             ExpectedRejection::UnexpectedOutcome {
                 expected_substr: "Handled::Recorded on warm duplicate",
                 observed_substr: "Decided",
             }
         }
-        (FaultMode::StripReminderMetadata, DurableLaw::Rem02AtomicReminderMutations) => {
+        (
+            FaultMode::IgnoreRowRevision,
+            DurableLaw::Job03LapsedClaimIsRunOnce
+            | DurableLaw::Job04CrashSafeClaims
+            | DurableLaw::Job06RetryBudgetAndDiscard,
+        ) => ExpectedRejection::UnexpectedOutcome {
+            expected_substr: "TableRejection::Conflict for a superseded job row revision",
+            observed_substr: "Committed at revision",
+        },
+        (FaultMode::ReportIntakeCaughtUp, DurableLaw::Job07SupersededSelfJobRefused) => {
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr: "JobRefusal::IntakeBehind",
+                observed_substr: "Decided",
+            }
+        }
+        (FaultMode::ExpiryExclusive, DurableLaw::Job08MissedOccurrences) => {
             ExpectedRejection::InvariantViolated {
-                detail_substr: "REM-02 expected 1 reminder",
+                detail_substr: "JOB-08 expected 2 rows due at their own instant, observed 0",
             }
         }
         other => panic!("unexpected (FaultMode, DurableLaw) pair: {other:?}"),
@@ -338,7 +361,7 @@ fn assert_semantic_conformance_rejection<
 }
 
 #[test]
-fn fault_modes_are_distinct_and_cover_all_twelve_durable_laws() {
+fn fault_modes_are_distinct_and_cover_all_sixteen_durable_laws() {
     let mut covered_laws = BTreeSet::new();
     let mut seen_faults = BTreeSet::new();
     for fault in FaultMode::ALL {
@@ -364,7 +387,10 @@ fn fault_modes_are_distinct_and_cover_all_twelve_durable_laws() {
 
 #[tokio::test]
 async fn duplicate_write_on_retry_rekeys_ordinary_command_and_preserves_fingerprint_check() {
-    let faulty = FaultyPolicyInbox::new(InMemoryStore::new(), FaultMode::DuplicateWriteOnRetry);
+    let faulty = FaultyPolicyInbox::new(
+        Store::new(InMemoryStore::new()),
+        FaultMode::DuplicateWriteOnRetry,
+    );
     let stream = StreamKey::from_slice(b"direct-dup-rekey-test");
     let AuthorityChange::Advanced(epoch) = faulty
         .transfer_authority(&stream, None)
@@ -471,9 +497,9 @@ async fn every_fault_mode_fails_its_targeted_laws_on_in_memory_store() {
         let faulty = FaultyDurableFixture::new(Arc::clone(&base), fault);
         assert_eq!(faulty.fault(), fault);
         for &law in fault.targeted_laws() {
-            let err = run_durable_law(&faulty, law)
-                .await
-                .expect_err("fault-injected InMemoryStore must fail its targeted law");
+            let Err(err) = run_durable_law(&faulty, law).await else {
+                panic!("InMemoryStore with {fault:?} must fail {law:?}");
+            };
             assert_eq!(
                 err.law, law,
                 "InMemoryStore fault {fault:?} tagged wrong law"
@@ -499,9 +525,9 @@ async fn every_fault_mode_fails_its_targeted_laws_on_fjall_disk_store() {
         let faulty = FaultyDurableFixture::new(Arc::clone(&base), fault);
         assert_eq!(faulty.fault(), fault);
         for &law in fault.targeted_laws() {
-            let err = run_durable_law(&faulty, law)
-                .await
-                .expect_err("fault-injected FjallStore must fail its targeted law");
+            let Err(err) = run_durable_law(&faulty, law).await else {
+                panic!("FjallStore with {fault:?} must fail {law:?}");
+            };
             assert_eq!(err.law, law, "FjallStore fault {fault:?} tagged wrong law");
             assert_targeted_conformance_rejection("FjallStore", fault, law, err.failure.as_ref());
         }

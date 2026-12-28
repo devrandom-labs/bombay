@@ -3,6 +3,7 @@
 use core::any::type_name;
 use core::convert::Infallible;
 use core::fmt;
+use core::future::ready;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use core::time::Duration;
@@ -10,13 +11,8 @@ use std::sync::Arc;
 
 use behavior::{Here, Inside};
 use mnesis_store::JsonCodec;
-use mnesis_store::inbox::PolicyInbox;
 
 use super::custody::{FamilyNode, StoreClaim};
-use super::durable_drivers::{
-    ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,
-    StartOutboxDriver, StartReminderDriver,
-};
 use super::identity::ApplicationIdentity;
 use super::inspect::EntityFamilyKind;
 use super::registration::{
@@ -25,6 +21,7 @@ use super::registration::{
 use super::{App, AppIdentity, Custody, RunningApp};
 use crate::domain::auth::ProtocolName;
 use crate::durable::family_port::{FamilyHandle, HostedFamily};
+use crate::durable::fault_escalation::needs_fault_withdrawal;
 use crate::durable::migration::MigrationSupport;
 use crate::durable::mnesis_port::{
     FamilyPort, IdOf, Mnesis, Streams, compute_stream_scope, resolve_aggregate_partition,
@@ -33,16 +30,11 @@ use crate::durable::placement::Assignments;
 use crate::durable::replay::SnapshotPolicy;
 pub use crate::durable::replay::{BackendSnapshots, CustomSnapshots, NoSnapshots};
 use crate::durable::{
-    ConfiguredStore, Entities, EntityRef, EventCodec, Hosted, IntoEventStore, MnesisOutbox,
-    MnesisReminders, Namespace, NoMigration, ReadOnlyEntities, ReadOnlyEntityRef,
-    StoreFaultEscalation, StoreOf,
+    ConfiguredStore, DurableStoreBackend, Entities, EntityRef, EventCodec, Hosted, IntoEventStore,
+    Namespace, NoMigration, ReadOnlyEntities, ReadOnlyEntityRef, StoreOf,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, EntityCapacity, InstalledEntityFamily};
-use crate::local::outbox_relay::OutboxRelayConfig;
-use crate::local::reminder_dispatcher::ReminderDispatcherConfig;
-use crate::ports::outbox::SystemOutboxClock;
-use crate::ports::reminder::SystemPersistentClock;
 use crate::terminal::RetiredFamily;
 
 impl<Actors, Identity> App<Actors, (), Identity> {
@@ -65,6 +57,7 @@ impl<Actors, Identity> App<Actors, (), Identity> {
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 }
@@ -75,21 +68,14 @@ pub enum AggregateRegistration {}
 
 /// Per-aggregate hosting overrides for [`App::actor`](crate::App::actor):
 /// family isolation, namespace, resident capacity, directory shards, snapshot
-/// cadence, idle passivation, and event-driven outbox/reminder drivers.
-pub struct AggregateHosting<
-    A,
-    Snap = NoSnapshots,
-    OutboxDrv = NoOutboxDriver,
-    ReminderDrv = NoReminderDriver,
-> {
+/// cadence and idle passivation.
+pub struct AggregateHosting<A, Snap = NoSnapshots> {
     family: Option<ProtocolName>,
     namespace: Option<Namespace>,
     directory: Option<DirectoryConfig>,
     capacity: Option<EntityCapacity>,
     idle_passivate_after: Option<Duration>,
     snapshots: Snap,
-    outbox_driver: OutboxDrv,
-    reminder_driver: ReminderDrv,
     aggregate: PhantomData<fn() -> A>,
 }
 
@@ -104,14 +90,12 @@ impl<A> AggregateHosting<A> {
             capacity: None,
             idle_passivate_after: None,
             snapshots: NoSnapshots,
-            outbox_driver: NoOutboxDriver,
-            reminder_driver: NoReminderDriver,
             aggregate: PhantomData,
         }
     }
 }
 
-impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, ReminderDrv> {
+impl<A, Snap> AggregateHosting<A, Snap> {
     /// Isolate this aggregate's stream keys and placement scope under `family`.
     #[must_use]
     pub fn family(mut self, family: ProtocolName) -> Self {
@@ -151,10 +135,7 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
     /// Persist aggregate state snapshots every `cadence` events using the store
     /// backend's native [`SnapshotStore`](mnesis_store::SnapshotStore) (`B14`).
     #[must_use]
-    pub fn snapshot_every(
-        self,
-        cadence: NonZeroU64,
-    ) -> AggregateHosting<A, BackendSnapshots, OutboxDrv, ReminderDrv> {
+    pub fn snapshot_every(self, cadence: NonZeroU64) -> AggregateHosting<A, BackendSnapshots> {
         AggregateHosting {
             family: self.family,
             namespace: self.namespace,
@@ -162,8 +143,6 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
             capacity: self.capacity,
             idle_passivate_after: self.idle_passivate_after,
             snapshots: BackendSnapshots { cadence },
-            outbox_driver: self.outbox_driver,
-            reminder_driver: self.reminder_driver,
             aggregate: PhantomData,
         }
     }
@@ -175,7 +154,7 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
         self,
         cadence: NonZeroU64,
         snapshot_store: SS,
-    ) -> AggregateHosting<A, CustomSnapshots<SS>, OutboxDrv, ReminderDrv> {
+    ) -> AggregateHosting<A, CustomSnapshots<SS>> {
         AggregateHosting {
             family: self.family,
             namespace: self.namespace,
@@ -186,61 +165,6 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
                 cadence,
                 store: Arc::new(snapshot_store),
             },
-            outbox_driver: self.outbox_driver,
-            reminder_driver: self.reminder_driver,
-            aggregate: PhantomData,
-        }
-    }
-
-    /// Start a supervised event-driven outbox dispatcher (`WakeSource` + `TimerQueue`)
-    /// delivering committed outbox intents to `transport` (`B8`).
-    #[must_use]
-    pub fn with_outbox_target<Transport>(
-        self,
-        transport: Transport,
-    ) -> AggregateHosting<A, Snap, ConfiguredOutboxDriver<Transport, SystemOutboxClock>, ReminderDrv>
-    {
-        AggregateHosting {
-            family: self.family,
-            namespace: self.namespace,
-            directory: self.directory,
-            capacity: self.capacity,
-            idle_passivate_after: self.idle_passivate_after,
-            snapshots: self.snapshots,
-            outbox_driver: ConfiguredOutboxDriver::standard(transport),
-            reminder_driver: self.reminder_driver,
-            aggregate: PhantomData,
-        }
-    }
-
-    /// Start a supervised event-driven outbox dispatcher with an explicit clock and
-    /// [`OutboxRelayConfig`] (`B8`).
-    #[must_use]
-    pub fn with_outbox_driver<Transport, Clock>(
-        self,
-        transport: Transport,
-        clock: Clock,
-        config: OutboxRelayConfig,
-    ) -> AggregateHosting<A, Snap, ConfiguredOutboxDriver<Transport, Clock>, ReminderDrv> {
-        self.with_configured_outbox_driver(ConfiguredOutboxDriver::with_config(
-            transport, clock, config,
-        ))
-    }
-
-    /// Start the supervised outbox dispatcher `driver` describes.
-    pub(super) fn with_configured_outbox_driver<Transport, Clock>(
-        self,
-        driver: ConfiguredOutboxDriver<Transport, Clock>,
-    ) -> AggregateHosting<A, Snap, ConfiguredOutboxDriver<Transport, Clock>, ReminderDrv> {
-        AggregateHosting {
-            family: self.family,
-            namespace: self.namespace,
-            directory: self.directory,
-            capacity: self.capacity,
-            idle_passivate_after: self.idle_passivate_after,
-            snapshots: self.snapshots,
-            outbox_driver: driver,
-            reminder_driver: self.reminder_driver,
             aggregate: PhantomData,
         }
     }
@@ -249,7 +173,7 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
     pub(super) fn with_snapshot_policy<NextSnap>(
         self,
         snapshots: NextSnap,
-    ) -> AggregateHosting<A, NextSnap, OutboxDrv, ReminderDrv> {
+    ) -> AggregateHosting<A, NextSnap> {
         AggregateHosting {
             family: self.family,
             namespace: self.namespace,
@@ -257,8 +181,6 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
             capacity: self.capacity,
             idle_passivate_after: self.idle_passivate_after,
             snapshots,
-            outbox_driver: self.outbox_driver,
-            reminder_driver: self.reminder_driver,
             aggregate: PhantomData,
         }
     }
@@ -268,7 +190,7 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
     pub(super) fn hosted_on<Backend, Codec, Authority, Mig>(
         self,
         store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-    ) -> HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig> {
+    ) -> HostedAggregate<A, Backend, Codec, Authority, Snap, Mig> {
         HostedAggregate {
             store_family: Arc::clone(&store.family),
             family_override: self.family,
@@ -277,63 +199,12 @@ impl<A, Snap, OutboxDrv, ReminderDrv> AggregateHosting<A, Snap, OutboxDrv, Remin
             capacity: self.capacity.unwrap_or(store.capacity),
             idle_passivate_after: self.idle_passivate_after,
             snapshots: self.snapshots,
-            outbox_driver: self.outbox_driver,
-            reminder_driver: self.reminder_driver,
-            aggregate: PhantomData,
-        }
-    }
-
-    /// Start a supervised event-driven reminder scheduler (`WakeSource` + `TimerQueue`)
-    /// delivering due reminders to `delivery` (`B8`).
-    #[must_use]
-    pub fn with_reminder_target<Delivery>(
-        self,
-        delivery: Delivery,
-    ) -> AggregateHosting<
-        A,
-        Snap,
-        OutboxDrv,
-        ConfiguredReminderDriver<Delivery, SystemPersistentClock>,
-    > {
-        AggregateHosting {
-            family: self.family,
-            namespace: self.namespace,
-            directory: self.directory,
-            capacity: self.capacity,
-            idle_passivate_after: self.idle_passivate_after,
-            snapshots: self.snapshots,
-            outbox_driver: self.outbox_driver,
-            reminder_driver: ConfiguredReminderDriver::standard(delivery),
-            aggregate: PhantomData,
-        }
-    }
-
-    /// Start a supervised event-driven reminder scheduler with an explicit clock and
-    /// [`ReminderDispatcherConfig`] (`B8`).
-    #[must_use]
-    pub fn with_reminder_driver<Delivery, Clock>(
-        self,
-        delivery: Delivery,
-        clock: Clock,
-        config: ReminderDispatcherConfig,
-    ) -> AggregateHosting<A, Snap, OutboxDrv, ConfiguredReminderDriver<Delivery, Clock>> {
-        AggregateHosting {
-            family: self.family,
-            namespace: self.namespace,
-            directory: self.directory,
-            capacity: self.capacity,
-            idle_passivate_after: self.idle_passivate_after,
-            snapshots: self.snapshots,
-            outbox_driver: self.outbox_driver,
-            reminder_driver: ConfiguredReminderDriver::with_config(delivery, clock, config),
             aggregate: PhantomData,
         }
     }
 }
 
-impl<A, Snap, OutboxDrv, ReminderDrv> fmt::Debug
-    for AggregateHosting<A, Snap, OutboxDrv, ReminderDrv>
-{
+impl<A, Snap> fmt::Debug for AggregateHosting<A, Snap> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AggregateHosting")
@@ -363,8 +234,6 @@ pub struct HostedAggregate<
     Codec = JsonCodec,
     Authority = Infallible,
     Snap = NoSnapshots,
-    OutboxDrv = NoOutboxDriver,
-    ReminderDrv = NoReminderDriver,
     Mig = NoMigration,
 > {
     store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
@@ -374,8 +243,6 @@ pub struct HostedAggregate<
     capacity: EntityCapacity,
     idle_passivate_after: Option<Duration>,
     snapshots: Snap,
-    outbox_driver: OutboxDrv,
-    reminder_driver: ReminderDrv,
     aggregate: PhantomData<fn() -> A>,
 }
 
@@ -384,22 +251,13 @@ impl<A, Backend, Codec, Authority, Mig, Identity>
     for A
 where
     A: Hosted,
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Mig: MigrationSupport<Authority>,
     Identity: ApplicationIdentity,
 {
-    type Entry = HostedAggregate<
-        A,
-        Backend,
-        Codec,
-        Authority,
-        NoSnapshots,
-        NoOutboxDriver,
-        NoReminderDriver,
-        Mig,
-    >;
+    type Entry = HostedAggregate<A, Backend, Codec, Authority, NoSnapshots, Mig>;
 
     fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority, Mig>) -> Self::Entry {
         HostedAggregate {
@@ -410,44 +268,38 @@ where
             capacity: store.capacity,
             idle_passivate_after: None,
             snapshots: NoSnapshots,
-            outbox_driver: NoOutboxDriver,
-            reminder_driver: NoReminderDriver,
             aggregate: PhantomData,
         }
     }
 }
 
-impl<A, Backend, Codec, Authority, Mig, Identity, Snap, OutboxDrv, ReminderDrv>
+impl<A, Backend, Codec, Authority, Mig, Identity, Snap>
     Registration<ConfiguredStore<Backend, Codec, Authority, Mig>, Identity, AggregateRegistration>
-    for AggregateHosting<A, Snap, OutboxDrv, ReminderDrv>
+    for AggregateHosting<A, Snap>
 where
     A: Hosted,
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    OutboxDrv: StartOutboxDriver<Backend>,
-    ReminderDrv: StartReminderDriver<Backend>,
     Mig: MigrationSupport<Authority>,
     Identity: ApplicationIdentity,
 {
-    type Entry = HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>;
+    type Entry = HostedAggregate<A, Backend, Codec, Authority, Snap, Mig>;
 
     fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority, Mig>) -> Self::Entry {
         self.hosted_on(store)
     }
 }
 
-impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig> RegistrationSlot
-    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>
+impl<A, Backend, Codec, Authority, Snap, Mig> RegistrationSlot
+    for HostedAggregate<A, Backend, Codec, Authority, Snap, Mig>
 where
     A: Hosted,
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    OutboxDrv: StartOutboxDriver<Backend>,
-    ReminderDrv: StartReminderDriver<Backend>,
     Mig: MigrationSupport<Authority>,
 {
     type Key = A;
@@ -455,16 +307,14 @@ where
     type Start = Standalone;
 }
 
-impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig, Identity> StartEntry<Identity>
-    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>
+impl<A, Backend, Codec, Authority, Snap, Mig, Identity> StartEntry<Identity>
+    for HostedAggregate<A, Backend, Codec, Authority, Snap, Mig>
 where
     A: Hosted,
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    OutboxDrv: StartOutboxDriver<Backend>,
-    ReminderDrv: StartReminderDriver<Backend>,
     Mig: MigrationSupport<Authority>,
     Identity: AppIdentity,
 {
@@ -473,23 +323,25 @@ where
     }
 
     fn needs_fault_withdrawal(&self) -> bool {
-        self.store_family.fault_monitor.policy() == StoreFaultEscalation::FailClosedShutdown
+        needs_fault_withdrawal(self.store_family.fault_monitor.default_policy())
     }
 
-    fn store_claim(&self) -> Option<StoreClaim> {
+    fn store_claims(&self) -> Vec<StoreClaim> {
         family_claim(
             &self.store_family.streams,
             type_name::<A>(),
             self.family_override.clone(),
             self.namespace_override.clone(),
         )
+        .into_iter()
+        .collect()
     }
 
-    async fn start(
+    fn start<'a>(
         self,
-        custody: &mut Custody,
-        _identity: &Identity::Running,
-    ) -> Result<Self::Started, StartupRefusal> {
+        custody: &'a mut Custody,
+        _identity: &'a Identity::Running,
+    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + 'a {
         custody.attach_store_fault_monitor(&self.store_family.fault_monitor);
         let port = Mnesis::hosted_with(
             self.store_family,
@@ -513,35 +365,21 @@ where
         };
         custody.retire_family(
             family,
-            Box::new(move || {
+            Box::new(move |deadline| {
                 Box::pin(async move {
-                    RetiredFamily::new::<A, IdOf<A>>(type_name::<A>(), installed.retire().await)
+                    RetiredFamily::new::<A, IdOf<A>>(
+                        type_name::<A>(),
+                        installed.retire(deadline).await,
+                    )
                 })
             }),
         );
 
-        self.outbox_driver
-            .start_outbox_driver(
-                port.family.store.clone(),
-                port.outbox_addressing(),
-                port.outbox(),
-                custody,
-            )
-            .await?;
-        self.reminder_driver
-            .start_reminder_driver(
-                port.family.store.clone(),
-                port.outbox_addressing(),
-                port.reminders(),
-                custody,
-            )
-            .await?;
-
-        Ok(FamilyHandle::new(HostedFamily::new(
+        ready(Ok(FamilyHandle::new(HostedFamily::new(
             entities,
             port,
             custody.host().allocations.clone(),
-        )))
+        ))))
     }
 }
 
@@ -647,38 +485,5 @@ where
         Actors: HasAggregate<A, Index>,
     {
         self.entity::<A, Index>(id).read_only()
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Backend, Codec, Authority, Mig, Identity>
-    RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
-where
-    Actors: StartRegistrations,
-    Backend: PolicyInbox + 'static,
-    Identity: AppIdentity,
-{
-    /// Obtain a [`MnesisOutbox`] bound to aggregate `A`'s exact store and stream addressing.
-    #[must_use]
-    pub fn outbox_for<A, Index>(&self) -> MnesisOutbox<Backend>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.store.outbox_of(Actors::family(&self.actors))
-    }
-
-    /// Obtain a [`MnesisReminders`] bound to aggregate `A`'s exact store, stream addressing,
-    /// and shared bounded scope cache.
-    #[must_use]
-    pub fn reminders_for<A, Index>(&self) -> MnesisReminders<Backend>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.store.reminders_of(Actors::family(&self.actors))
     }
 }

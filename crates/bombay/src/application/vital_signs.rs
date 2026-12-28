@@ -424,9 +424,11 @@ impl<Role: 'static> ObserveLifecycle<PoolLifecycle<Role>> for Arc<PoolVitalSigns
         let change = match message.event() {
             PoolLifecycleEvent::Restarted { .. } => PoolChange::Restarted,
             PoolLifecycleEvent::RoleRetired { .. } => PoolChange::RoleRetired,
-            // An admitted replacement can still fail before it is ready;
-            // only the ready replacement counts as a restart.
-            PoolLifecycleEvent::RestartAdmitted { .. } => PoolChange::Unrecorded,
+            // An admitted replacement can still fail before it is ready; only
+            // the ready replacement counts as a restart. An evicted binding
+            // held no call; its key binds again on its next one.
+            PoolLifecycleEvent::RestartAdmitted { .. }
+            | PoolLifecycleEvent::BindingEvicted { .. } => PoolChange::Unrecorded,
         };
         PoolObservation {
             signs: Arc::clone(self),

@@ -7,6 +7,61 @@ use behavior::{Behavior, ClassifySettlement, Interpretation, Never, SourceCustod
 
 use crate::ActionsOf;
 
+/// A Behavior made live by its environment, with the interpretation of its
+/// complete initialization actions.
+pub struct Activated<Env, B>
+where
+    B: Behavior<Ph = Never>,
+    Env: Environment<B>,
+{
+    /// The unpublished live environment.
+    pub active: Env::Active,
+    /// Exact interpretation of the initialization actions.
+    pub interpretation: Interpretation<Env::Settlement>,
+}
+
+/// An activation the environment refused, with everything it handed back.
+pub struct ActivationRefused<Env, B>
+where
+    B: Behavior<Ph = Never>,
+    Env: Environment<B>,
+{
+    /// Why the environment refused.
+    pub error: Env::Error,
+    /// Exact runtime-owned state returned by the refusal.
+    pub residual: Env::Residual,
+}
+
+/// The exact result of one activation.
+pub type Activation<Env, B> = Result<Activated<Env, B>, ActivationRefused<Env, B>>;
+
+/// Every original owner one retirement may discharge, on loan from the Driver.
+///
+/// Each loan preserves an independently acquired value. A field left occupied
+/// after retirement remains factual incomplete custody of the Driver.
+pub struct RetirementLoans<'turn, Env, B>
+where
+    B: Behavior<Ph = Never>,
+    Env: ActiveEnvironment<B>,
+{
+    /// The live environment being retired.
+    pub environment: &'turn mut Option<Env>,
+    /// Actions that were not committed.
+    pub actions: &'turn mut Option<ActionsOf<B>>,
+    /// An acquired interpretation that was not settled.
+    pub interpretation: &'turn mut Option<Interpretation<Env::Settlement>>,
+    /// An acquired source reply that was not restored to its row.
+    pub source: &'turn mut Option<SourceCustody<Env::Settlement>>,
+    /// Original position of the current source among the remaining settlements.
+    pub source_index: &'turn mut Option<usize>,
+    /// Acquired ingress that was not folded.
+    pub ingress: &'turn mut Option<ControlFlow<Env::RetirementRequest, Option<B::Event>>>,
+    /// Remaining settlements, from the next to progress to the oldest residual.
+    pub settlements: &'turn mut Option<Vec<Env::Settlement>>,
+    /// Where the complete original residual is acquired.
+    pub received: &'turn mut Option<Env::Residual>,
+}
+
 /// A prepared runtime environment that has not exposed its event source.
 ///
 /// Activation loans the original environment and complete initialization action
@@ -42,16 +97,10 @@ pub trait Environment<B: Behavior<Ph = Never>> {
     /// with no result or remaining input is incomplete, not successful cleanup.
     /// The Driver resolves initialization settlement
     /// custody before calling [`ActiveEnvironment::publish`].
-    #[allow(
-        clippy::type_complexity,
-        reason = "the exact active environment, settlement, activation error, and residual form one public ownership contract"
-    )]
     fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<B>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, B>>,
     ) -> impl Future<Output = ()>
     where
         Self: Sized;
@@ -151,31 +200,18 @@ pub trait ActiveEnvironment<B: Behavior<Ph = Never>> {
     /// Uncommitted actions, acquired interpretation/source replies, and acquired
     /// ingress are independent original facts. The host receives them without
     /// changing their typed provenance, together with its own partial progress.
-    /// `source_index` is the original current source position among the remaining
-    /// settlements when a lower owner acquired input before producing its reply.
+    /// [`RetirementLoans::source_index`] is the original current source position
+    /// among the remaining settlements when a lower owner acquired input before
+    /// producing its reply.
     /// Preserve that position with the partial source; never infer it after the
     /// Driver has removed its original ordered row.
     /// Once retirement begins there is no next Driver turn and no retry,
-    /// rollback, or alternate terminal result. `settlements` is ordered from
-    /// the next product that would have progressed to the oldest residual.
+    /// rollback, or alternate terminal result.
     /// Native construction, poll or disposal failure does not imply completed
     /// retirement. Dropping this borrowing future retains surviving input and
     /// received facts; dropping their whole owner is a separate discharge.
     /// User values destroyed inside consuming user work cannot be reconstructed.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each loan preserves an independently acquired original value and its ownership"
-    )]
-    fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<B>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<ControlFlow<Self::RetirementRequest, Option<B::Event>>>,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) -> impl Future<Output = ()>
+    fn retire(loans: RetirementLoans<'_, Self, B>) -> impl Future<Output = ()>
     where
         Self: Sized;
 }

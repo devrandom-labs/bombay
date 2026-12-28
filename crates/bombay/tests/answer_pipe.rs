@@ -20,14 +20,13 @@ use application_support::{
 use bombay::ports::identity::DeploymentId;
 #[cfg(feature = "remote")]
 use bombay::ports::topic::{
-    InMemoryTopicCheckpoints, TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError,
-    TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope,
-    TopicContract, TopicName, TopicPublisherConfig, TopicReplayCapacity, TopicSubscriberConfig,
-    TopicSubscriberGate,
+    TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation,
+    TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope, TopicContract, TopicName,
+    TopicPublisherConfig, TopicReplayCapacity, TopicSubscriberConfig, TopicSubscriberGate,
 };
 use bombay::prelude::*;
 #[cfg(feature = "remote")]
-use bombay::remote::{TopicDelivery, TopicNotice, TopicSubscriberMatch};
+use bombay::remote::{InMemoryTopicCheckpoints, TopicDelivery, TopicNotice, TopicSubscriberMatch};
 #[cfg(feature = "remote")]
 use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
 use bombay::{ActorFailureAssessment, MailboxCapacity};

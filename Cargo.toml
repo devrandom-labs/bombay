@@ -5,6 +5,7 @@ members = [
     "examples/actor-templates",
     "examples/axum",
     "examples/counter",
+    "examples/durable-jobs",
     "examples/keyed-pool",
     "examples/remote-counter",
     "examples/remote-topic",
@@ -24,6 +25,7 @@ members = [
     "tests/layers/runtime",
     "tests/observe-tests",
     "tests/observe-perf",
+    "tests/test-support",
     "tools/mutants-gate",
 ]
 exclude = [
@@ -38,47 +40,62 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/devrandom-labs/bombay"
 
 [workspace.dependencies]
-tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread"] }
-tokio-util = { version = "0.7.19", default-features = false, features = ["codec"] }
+tokio = { version = "1.55.1", default-features = false, features = ["rt-multi-thread"] }
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 # The pure Behavior algebra (Actions/Envelope/Create/the capability stack) —
 # depended on, never copied.
-behavior = { package = "bombay-behavior", version = "0.36.0" }
-behavior-actors = { package = "bombay-behavior-actors", version = "0.36.0" }
+behavior = { package = "bombay-behavior", version = "0.37.0" }
+behavior-actors = { package = "bombay-behavior-actors", version = "0.37.0" }
 behavior-macros = { package = "bombay-behavior-macros", version = "=0.17.0" }
-bombay-engine = { version = "0.5.2", path = "crates/bombay-engine" }
+bombay-engine = { version = "0.6.0", path = "crates/bombay-engine" }
 bombay-address = "0.3.0"
-bytes = { version = "1.12", default-features = false, features = ["std"] }
-ciborium = "0.2"
-communication = { package = "bombay-communication", version = "0.1.8" }
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+ciborium = "0.2.2"
+communication = { package = "bombay-communication", version = "0.2.0" }
 timers = { package = "bombay-timers", version = "0.2.0" }
-arc-swap = { version = "1.9.2", default-features = false }
-parking_lot = "0.12"
-triomphe = { version = "0.1", default-features = false, features = ["std"] }
-proptest = "1.11"
-criterion = { version = "0.7", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-json-event-parser = { version = "=0.2.3", default-features = false }
-thiserror = "2.0.20"
-proc-macro2 = "1"
-quote = "1"
-syn = { version = "3", features = ["full"] }
-proc-macro-crate = "3"
+arc-swap = { version = "1.9.5", default-features = false }
+parking_lot = "0.13.0"
+triomphe = { version = "0.1.17", default-features = false, features = ["std"] }
+proptest = "1.12.0"
+criterion = { version = "0.8.2", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+json-event-parser = { version = "=0.3.0", default-features = false }
+thiserror = "2.0.25"
+proc-macro2 = "1.0.113"
+quote = "1.0.47"
+syn = { version = "3.0.12", features = ["full"] }
+proc-macro-crate = "3.5.0"
 axum = { version = "0.8.9", features = ["ws"] }
 http-body = "1.1.0"
-zenoh = { package = "bombay-zenoh", version = "=1.13.0", default-features = false, features = ["transport_tls", "unstable"] }
-zenoh_config = { package = "bombay-zenoh-config", version = "=1.10.6", default-features = false }
+zenoh = { package = "bombay-zenoh", version = "=1.13.1", default-features = false, features = ["transport_tls", "unstable"] }
+zenoh_config = { package = "bombay-zenoh-config", version = "=1.10.7", default-features = false }
 zenoh_protocol = { package = "zenoh-protocol", version = "=1.10.1", default-features = false }
 cesr = { package = "cesr-rs", version = "0.14.0", default-features = false, features = ["std", "core"] }
 keri-events = { version = "0.8.0", default-features = false, features = ["std"] }
-mnesis = { version = "0.8.3", default-features = false, features = ["std"] }
-mnesis-store = { version = "0.8.3", default-features = false, features = ["std"] }
-mnesis-inmemory = { version = "0.8.3" }
-mnesis-fjall = { version = "0.8.3" }
-sha2 = { version = "0.10.9", default-features = false }
-getrandom = { version = "0.4.3", default-features = false }
-libc = "0.2"
+mnesis = { version = "0.9.0", default-features = false, features = ["std"] }
+mnesis-store = { version = "0.9.0", default-features = false, features = ["std"] }
+mnesis-inmemory = { version = "0.9.0" }
+mnesis-fjall = { version = "0.9.0" }
+sha2 = { version = "0.11.3", default-features = false }
+getrandom = { version = "0.4.4", default-features = false }
+libc = "0.2.192"
+backon = { version = "1.7.1", default-features = false }
+hashlink = { version = "0.12.3", default-features = false }
+foldhash = { version = "0.2.0", default-features = false, features = ["std"] }
+
+[patch.crates-io]
+bombay-communication = { path = "../bombay-communication/crates/communication" }
+bombay-behavior = { path = "../bombay-behavior/crates/behavior" }
+bombay-behavior-actors = { path = "../bombay-behavior/crates/actors" }
+bombay-behavior-macros = { path = "../bombay-behavior/crates/behavior-macros" }
+mnesis = { path = "../mnesis/crates/mnesis" }
+mnesis-macros = { path = "../mnesis/crates/macros" }
+mnesis-store = { path = "../mnesis/crates/store" }
+mnesis-wake = { path = "../mnesis/crates/wake" }
+mnesis-inmemory = { path = "../mnesis/adapters/inmemory" }
+mnesis-fjall = { path = "../mnesis/adapters/fjall" }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

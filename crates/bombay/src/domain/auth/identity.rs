@@ -1,6 +1,7 @@
 use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use core::str::FromStr;
 use std::sync::Arc;
 
@@ -266,6 +267,13 @@ impl PrincipalAid {
     #[must_use]
     pub fn to_qb64(&self) -> String {
         identifier_qb64(&self.0)
+    }
+}
+
+/// Hashes what the ordering compares, so equal principals hash alike.
+impl Hash for PrincipalAid {
+    fn hash<State: Hasher>(&self, state: &mut State) {
+        identifier_order(&self.0).hash(state);
     }
 }
 

@@ -13,17 +13,17 @@ use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use bombay::placement::{InMemoryPlacementAuthority, PlacementAuthorityMode, StaticMembership};
 use bombay::ports::identity::{ActorName, PrincipalAid};
 use bombay::ports::placement::{
     AbortOutcome, Affinity, AttemptEnd, AuthorityClock, AuthorityTime, DeploymentId, Durability,
     FamilyPolicy, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, HandoffRecord, Holder,
-    InMemoryPlacementAuthority, MemberEligibility, MigrationAuthorityPort, MigrationId,
-    MigrationPortError, MigrationRead, MigrationRefusal, MigrationStanding, NodeAid,
-    OwnedCandidate, OwnedPlacementPolicy, OwnedPlacementRefusal, Ownership, OwnershipEpoch,
-    PlacementAuthorityMode, PlacementAuthorityPort, PlacementClaim, PlacementGrant, PlacementMode,
-    PlacementPortError, PlacementRead, PlacementReadError, PlacementScope, PlannedHandoff,
-    ProtocolName, QuiescedImage, ReplicationMode, Resources, RuntimeSessionId, ScopedActorId,
-    SourceFreeze, StaticMembership, StreamVersion, TenantId,
+    MemberEligibility, MigrationAuthorityPort, MigrationId, MigrationPortError, MigrationRead,
+    MigrationRefusal, MigrationStanding, NodeAid, OwnedCandidate, OwnedPlacementPolicy,
+    OwnedPlacementRefusal, Ownership, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim,
+    PlacementGrant, PlacementMode, PlacementPortError, PlacementRead, PlacementReadError,
+    PlacementScope, PlannedHandoff, ProtocolName, QuiescedImage, ReplicationMode, Resources,
+    RuntimeSessionId, ScopedActorId, SourceFreeze, StreamVersion, TenantId,
 };
 use bombay::testing::conformance::placement::{
     MigrationConformanceFailure, MigrationLaw, PlacementFaultError, PlacementFaultMode,

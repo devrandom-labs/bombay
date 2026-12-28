@@ -40,7 +40,7 @@ async fn startup_signal_observes_a_later_registered_actor_and_a_dropped_applicat
         .expect("start");
     let startup_signal: ShutdownSignal = startup_signal.await.expect("taken at startup");
     assert!(!startup_signal.is_triggered());
-    let late: ActorRef<Late> = app.actor();
+    let late = app.actor::<Late, _>();
     assert!(late.fail().await.is_err());
     within(startup_signal.wait()).await;
     assert!(startup_signal.is_triggered());

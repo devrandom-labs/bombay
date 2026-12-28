@@ -20,19 +20,22 @@ use bombay::entity::{
     GrantGatedRetirementFailure, LocalEntityRuntime, OwnershipEnforcement, Passivation,
     PlacementScopeResolver, RetirementMode, Revocation,
 };
+use bombay::placement::{
+    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck,
+    AuthorityClockError, ClaimStanding, GrantRenewalError, InMemoryPlacementAuthority,
+    InMemoryPlacementConfig, ReconcileOutcome, RetirementPace, SharedStormLimiter,
+    StaticMembership,
+};
 use bombay::ports::identity::{ActorName, PrincipalAid};
 use bombay::ports::placement::{
-    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck, Affinity,
-    AuthorityClock, AuthorityClockError, AuthorityTime, ClaimStanding, DeploymentId,
-    DiscoveryEpoch, Durability, FamilyPolicy, FenceRefusal, GrantAcquisition, GrantAcquisitionMode,
-    GrantRenewal, GrantRenewalError, Holder, InMemoryPlacementAuthority, InMemoryPlacementConfig,
+    Affinity, AuthorityClock, AuthorityTime, DeploymentId, DiscoveryEpoch, Durability,
+    FamilyPolicy, FenceRefusal, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder,
     Lease, MemberEligibility, MigrationId, OwnedCandidate, OwnedPlacementPolicy,
     OwnedPlacementRefusal, Ownership, OwnershipEpoch, PlacementAdmissionRefusal,
     PlacementAuthorityPort, PlacementClaim, PlacementEpochFence, PlacementGrant, PlacementMode,
     PlacementPortError, PlacementRead, PlacementReadError, PlacementRefusal, PlacementRow,
-    PlacementScope, PlacementStormConfig, PlacementStormLimiter, ProtocolName, ReconcileOutcome,
-    ReplicationMode, Resources, RetirementPace, RuntimeSessionId, ScopedActorId,
-    SharedStormLimiter, SourceFreeze, StaticMembership, StormRefusal, TenantId,
+    PlacementScope, PlacementStormConfig, PlacementStormLimiter, ProtocolName, ReplicationMode,
+    Resources, RuntimeSessionId, ScopedActorId, SourceFreeze, StormRefusal, TenantId,
 };
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
@@ -737,6 +740,10 @@ impl LocalEntityRuntime<String, String> for ScriptedInnerRuntime {
         task.await
     }
 
+    fn abort(task: &Self::Task) {
+        task.abort();
+    }
+
     fn activate(
         &self,
         entity_id: EntityId<String>,
@@ -1198,6 +1205,10 @@ impl LocalEntityRuntime<String, String> for SupersedingInnerRuntime {
 
     async fn join(task: &mut Self::Task) -> Result<(), Self::TaskFailure> {
         task.await
+    }
+
+    fn abort(task: &Self::Task) {
+        task.abort();
     }
 
     fn activate(

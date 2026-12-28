@@ -5,8 +5,8 @@ use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::super::job::is_job_protocol;
 use super::super::mesh::MeshIdentity;
-use super::super::outbox::is_outbox_protocol;
 use super::super::{Network, json};
 use super::control::{PlacedMeshControl, PlacedSessionEnd, PlacedState};
 use super::{
@@ -16,6 +16,7 @@ use super::{
 use crate::domain::wire::query::{
     ExpectedEpoch, OwnedResponderAuthority, OwnershipEpoch, QueryLimits, ResponderGrantRefusal,
 };
+use crate::local::active_grant::{ActiveGrantTable, AdvertisementGrantCheck};
 use crate::ports::identity::{
     ActorHost, AdvertisedProtocol, AdvertisementRoute, AuthorityTime, AuthorizationDenial,
     AuthorizationRefusal, CallerSession, DeploymentId, DiscoveryEpoch, EvidenceClaims,
@@ -24,9 +25,8 @@ use crate::ports::identity::{
     RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use crate::ports::placement::{
-    ActiveGrantTable, AdvertisementGrantCheck, AuthorityClock, Holder, Ownership,
-    PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementEpochFence, PlacementGrant,
-    PlacementRead, PlacementScope,
+    AuthorityClock, Holder, Ownership, PlacementAdmissionRefusal, PlacementAuthorityPort,
+    PlacementEpochFence, PlacementGrant, PlacementRead, PlacementScope,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 
@@ -389,7 +389,7 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
     }
 
     /// Every advertised actor protocol needs a live grant on its bound scope. An
-    /// `outbox/<family>` route needs none: its actor is controlled by this node's own AID and
+    /// `job/<queue>` route needs none: its actor is controlled by this node's own AID and
     /// its key names this node, so no other node can contend for it (card #902).
     fn authorize_advertisement(
         &self,
@@ -403,7 +403,7 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         let scopes = direct
             .protocols()
             .iter()
-            .filter(|entry| !is_outbox_protocol(&entry.protocol))
+            .filter(|entry| !is_job_protocol(&entry.protocol))
             .map(|entry| {
                 self.state
                     .scope(&entry.protocol)

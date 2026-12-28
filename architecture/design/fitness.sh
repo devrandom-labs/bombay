@@ -30,6 +30,15 @@ git --literal-pathspecs ls-files --stage -z -- "${scopes[@]}" |
 if [ ! -s "$work/files" ]; then exit 0; fi
 git -c core.autocrlf=false checkout-index --prefix="$work/tree/" --stdin -z < "$work/files"
 
+# Files that only test builds include are not production, wherever they stand.
+(cd "$work/tree" && bash "$here/test-files.sh" < "$work/files") > "$work/test-files"
+awk -v RS='\0' -v ORS='\0' '
+  FILENAME == ARGV[1] { test[$0] = 1; next }
+  !($0 in test) { print }
+' "$work/test-files" "$work/files" > "$work/production"
+mv "$work/production" "$work/files"
+if [ ! -s "$work/files" ]; then exit 0; fi
+
 files=()
 while IFS= read -r -d '' f; do files+=("$work/tree/$f"); done < "$work/files"
 
@@ -89,16 +98,21 @@ seqcst=$(count_re 'Ordering::SeqCst')
 deref=$(count_re 'impl(<[^>]*>)?[[:space:]]+(std::ops::|core::ops::)?Deref[[:space:]]+for\b')
 
 # Actor-purity & thin-ports downward-only ratchets (Replace, Don't Wrap):
-# - dyn-erasure: Box<dyn ...> / Arc<dyn ...> excluding standard Error #[source] causes.
-# - raw-lock: Mutex<...> / RwLock<...> in non-test production code.
-# - raw-tokio-spawn: raw tokio::spawn / tokio::task::spawn outside Driver custody.
+# - dyn-erasure: Box<dyn ...> / Arc<dyn ...> excluding Error #[source] causes,
+#   by their std or core path or by the bare name.
+# - raw-lock: every type named *Mutex<...> / *RwLock<...>, aliases included.
+# - raw-tokio-spawn: a task started outside the driver: tokio::spawn,
+#   spawn_blocking, and .spawn(..) on a JoinSet or an executor handle. The two
+#   files that own a JoinSet by design are the driver's task set and the state
+#   table custodian; a tokio::spawn or spawn_blocking in them still counts.
+#   .spawn() without an argument starts a process, not a task.
 # - ports-impl-lines: non-comment production lines inside crates/bombay/src/ports/
 #   so narrow hexagonal ports only shrink toward pure traits and value objects.
 dyn_erasure=$(awk '
   /^[[:space:]]*\/\// { next }
   /(Box|Arc)<[[:space:]]*dyn[[:space:]]+/ {
     line = $0
-    gsub(/(Box|Arc)<[[:space:]]*dyn[[:space:]]+(::)?(std|core)::error::Error([^>]*)/, "", line)
+    gsub(/(Box|Arc)<[[:space:]]*dyn[[:space:]]+((::)?(std|core)::error::)?Error([^[:alnum:]_>][^>]*)?(>|$)/, "", line)
     if (line ~ /(Box|Arc)<[[:space:]]*dyn[[:space:]]+/) c++
   }
   END { print c + 0 }
@@ -106,13 +120,17 @@ dyn_erasure=$(awk '
 
 raw_lock=$(awk '
   /^[[:space:]]*\/\// { next }
-  /(^|[^[:alnum:]_])(Mutex|RwLock)</ { c++ }
+  /(Mutex|RwLock)</ { c++ }
   END { print c + 0 }
 ' "${files[@]}")
 
 raw_spawn=$(awk '
   /^[[:space:]]*\/\// { next }
-  /(^|[^[:alnum:]_])tokio::(task::)?spawn([^[:alnum:]_]|$)/ { c++ }
+  /(^|[^[:alnum:]_])tokio::(task::)?spawn([^[:alnum:]_]|$)/ { c++; next }
+  /(^|[^[:alnum:]_])spawn_blocking[[:space:]]*(\(|::<)/ { c++; next }
+  FILENAME ~ /\/crates\/bombay\/src\/(local\/execution|application\/state_table\/custodian)[.]rs$/ { next }
+  /(^|[^[:alnum:]_])JoinSet(::<[^>]*>)?::spawn([^[:alnum:]_]|$)/ { c++; next }
+  /[.]spawn(_on)?(::<[^>]*>)?\(([^)]|$)/ { c++ }
   END { print c + 0 }
 ' "${files[@]}")
 

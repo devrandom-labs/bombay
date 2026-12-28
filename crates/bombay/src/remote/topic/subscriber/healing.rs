@@ -362,18 +362,31 @@ impl<Payload: DeserializeOwned> GapHealing<Payload> {
                 resume_after_sequence: resume,
             }
             | TopicReplayCompleteness::OversizedFrame { sequence: resume } => {
-                let reached = after.map_or(resume, |after| after.max(resume));
-                *after = Some(reached);
-                let unfetched = reached
-                    .checked_add(1)
-                    .is_some_and(|next| until.is_none_or(|until| next < until));
-                if unfetched {
-                    PageProgress::More
-                } else {
-                    PageProgress::Finished
-                }
+                resume_past(resume, after, until)
             }
+            // The frames below the floor are gone: the tracker reports the
+            // first one still held as the gap they leave.
+            TopicReplayCompleteness::Truncated { floor } => floor
+                .checked_sub(1)
+                .map_or(PageProgress::Finished, |evicted| {
+                    resume_past(evicted, after, until)
+                }),
         }
+    }
+}
+
+/// Move `after` to at least `resume`, and say whether a frame before `until`
+/// may follow it.
+fn resume_past(resume: u64, after: &mut Option<u64>, until: Option<u64>) -> PageProgress {
+    let reached = after.map_or(resume, |after| after.max(resume));
+    *after = Some(reached);
+    let unfetched = reached
+        .checked_add(1)
+        .is_some_and(|next| until.is_none_or(|until| next < until));
+    if unfetched {
+        PageProgress::More
+    } else {
+        PageProgress::Finished
     }
 }
 
@@ -859,6 +872,30 @@ mod tests {
         replay_after(&mut healing, 7);
         healing.take_page(page(8..=9, TopicReplayCompleteness::Complete));
         observed(&mut healing, 8..=10);
+    }
+
+    #[test]
+    fn a_truncated_history_resumes_at_its_floor_and_leaves_the_evicted_frames_missing() {
+        let mut healing = healing(64);
+        healing.admit(Some(5..10), live(10));
+        replay_after(&mut healing, 4);
+        healing.take_page(page([], TopicReplayCompleteness::Truncated { floor: 8 }));
+        replay_after(&mut healing, 7);
+        healing.take_page(page(8..=9, TopicReplayCompleteness::Complete));
+        observed(&mut healing, 8..=10);
+        asked(&mut healing, &Asked::Receive);
+    }
+
+    #[test]
+    fn a_history_truncated_past_the_held_publication_ends_the_fetch() {
+        for floor in [0, 10, 42] {
+            let mut healing = healing(64);
+            healing.admit(Some(5..10), live(10));
+            replay_after(&mut healing, 4);
+            healing.take_page(page([], TopicReplayCompleteness::Truncated { floor }));
+            observed(&mut healing, [10]);
+            asked(&mut healing, &Asked::Receive);
+        }
     }
 
     #[test]

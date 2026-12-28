@@ -259,6 +259,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             shared,
             tracker,
             checkpoints,
+            checkpoint_commit_within: request.config.checkpoint_commit_within(),
             _payload: PhantomData,
         })
     }

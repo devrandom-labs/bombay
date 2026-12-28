@@ -1,6 +1,6 @@
 use crate::MailboxCapacity;
 use crate::local::endpoint::request_actor_shutdown;
-use crate::local::ingress::{EndpointMailbox, EntityIngress, LocalIngress};
+use crate::local::ingress::{EndpointMailbox, EntityIngress, LocalIngress, ResidentActivity};
 use behavior::InjectEvent;
 use core::task::{Context, Waker};
 use std::convert::Infallible;
@@ -21,7 +21,7 @@ use behavior_actors::{
     Crash, Exit, PeerStopped, ScheduleAt, ShutdownRejection, ShutdownRequested, StopOnShutdown,
     TimerElapsed, TimerGeneration, TimerId,
 };
-use communication::{Config, mailbox_channel};
+use communication::{Config, Mailbox, mailbox_channel};
 
 use crate::address::ApplicationAddresses;
 use crate::capabilities::ActionInterpreter;
@@ -29,10 +29,11 @@ use crate::capabilities::children::NoChildBindings;
 use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs};
 use crate::local::endpoint::ActorSpace;
 use crate::local::endpoint::InstalledActor;
+use crate::local::execution::ActivationTasks;
 use crate::local::reports::LocalTerminalReports;
 use crate::observe::{self, pair};
-use crate::{ActorExecutionOutcome, MailAddr};
-use bombay_engine::{Completion, Driver, DriverRetirement};
+use crate::{ActorExecutionOutcome, MailAddr, RetirementAssessment};
+use bombay_engine::{Activated, Completion, Driver, DriverRetirement, RetirementLoans};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::task;
 
@@ -60,24 +61,38 @@ impl Behavior for FenceProbe {
 #[test]
 fn standard_and_entity_ingress_preserve_exact_user_and_retired_payload() {
     let address = MailAddr(7);
-    let standard = <StandardIngress as IngressMode<FenceProbe>>::into_event(User::new(address, ()));
+    let mut serving = ResidentActivity::begin_work(None);
+    let standard = <StandardIngress as IngressMode<FenceProbe>>::into_event(
+        User::new(address, ()),
+        &mut serving,
+    );
     assert_eq!(standard, Some(User::new(address, ())));
 
-    let entity = <EntityIngress as IngressMode<FenceProbe>>::into_event(LocalIngress::Message(
-        User::new(address, ()),
-    ));
+    let entity = <EntityIngress as IngressMode<FenceProbe>>::into_event(
+        LocalIngress::Message {
+            user: User::new(address, ()),
+            work: ResidentActivity::begin_work(None),
+        },
+        &mut serving,
+    );
     assert_eq!(entity, Some(User::new(address, ())));
 
-    let retired = <EntityIngress as IngressMode<FenceProbe>>::retain_at_retirement(
-        LocalIngress::Message(User::new(address, ())),
-    );
+    let retired =
+        <EntityIngress as IngressMode<FenceProbe>>::retain_at_retirement(LocalIngress::Message {
+            user: User::new(address, ()),
+            work: ResidentActivity::begin_work(None),
+        });
     assert_eq!(retired, Some(User::new(address, ())));
 }
 
 #[test]
 fn exact_actor_and_installed_authority_debug_identify_their_address() {
-    let (control, mailbox_owner, mailbox, receiver) =
-        mailbox_channel::<User<MailAddr, ()>, User<MailAddr, ()>>(Config::new(1));
+    let Mailbox {
+        control,
+        owner: mailbox_owner,
+        actor_ref: mailbox,
+        consumer: receiver,
+    } = mailbox_channel::<User<MailAddr, ()>, User<MailAddr, ()>>(Config::new(1));
     let admission = Arc::new(Admission::new(mailbox_owner));
     let (publisher, observation) = pair();
     let actor = ActorRef::<MessageProtocol<MailAddr, ()>>::external(
@@ -566,6 +581,10 @@ async fn dropped_finish_waiter_settles_actor_owned_activation_task() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the gated activation, the retirement and the whole typed residual oracle together"
+)]
 async fn owner_retirement_preserves_later_activation_task_panic() {
     let (commit_entered, mut entered_commitment) = oneshot::channel();
     let (release_commitment, commit_release) = oneshot::channel();
@@ -637,6 +656,7 @@ async fn owner_retirement_preserves_later_activation_task_panic() {
             },
         behavior: ActivationProbe,
         additional_failures,
+        retirement_panics,
     }) = outcome
     else {
         panic!("the acquired owner request remains the primary cause");
@@ -650,9 +670,11 @@ async fn owner_retirement_preserves_later_activation_task_panic() {
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!(settlements.len(), 0);
     assert_eq!(ingress.control.len(), 0);
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert!(activation_tasks.is_empty());
     assert_eq!(descendants.0, 23);
     assert!(unread_owner_cancellation.is_none());
@@ -714,6 +736,7 @@ async fn ready_owner_request_prevents_actual_address_publication() {
         disposition,
         residual,
         additional_failures,
+        retirement_panics,
     } = execution
         .await
         .expect("the original Driver remains independently joined")
@@ -754,6 +777,7 @@ async fn ready_owner_request_prevents_actual_address_publication() {
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     let publication = published.try_recv();
     let after_retirement = addresses.resolve(&address);
     let Ok(()) = admitted else {
@@ -767,7 +791,7 @@ async fn ready_owner_request_prevents_actual_address_publication() {
         ))
     ));
     assert_eq!(settlements.len(), 0);
-    assert!(ingress.control.is_empty() && ingress.user.is_empty());
+    assert!(ingress.control.is_empty() && ingress.high.is_empty() && ingress.normal.is_empty());
     assert!(activation_tasks.is_empty());
     assert_eq!(descendants, RetirementCustody(23));
     assert!(capability_failures.is_empty());
@@ -848,7 +872,11 @@ async fn disarmed_owner_sender_still_allows_actual_publication() {
     let activated = activation
         .await
         .expect("the exact activation task is joined");
-    let Ok((mut active, interpretation)) = activated else {
+    let Ok(Activated {
+        mut active,
+        interpretation,
+    }) = activated
+    else {
         panic!("the actual accepted initialization returns its local owner");
     };
     let status = interpretation.settlement_status();
@@ -870,16 +898,16 @@ async fn disarmed_owner_sender_still_allows_actual_publication() {
     let mut acquired_ingress = None;
     let mut settlements = Some(vec![settlement]);
     let mut received_retirement = None;
-    <_ as ActiveEnvironment<ActivationProbe>>::retire(
-        &mut retirement_environment,
-        &mut retirement_actions,
-        &mut received_interpretation,
-        &mut received_source,
-        &mut source_index,
-        &mut acquired_ingress,
-        &mut settlements,
-        &mut received_retirement,
-    )
+    <_ as ActiveEnvironment<ActivationProbe>>::retire(RetirementLoans {
+        environment: &mut retirement_environment,
+        actions: &mut retirement_actions,
+        interpretation: &mut received_interpretation,
+        source: &mut received_source,
+        source_index: &mut source_index,
+        ingress: &mut acquired_ingress,
+        settlements: &mut settlements,
+        received: &mut received_retirement,
+    })
     .await;
     assert!(retirement_environment.is_none());
     assert!(retirement_actions.is_none());
@@ -967,7 +995,11 @@ async fn request_after_actual_publication_remains_admissible() {
     let activated = activation
         .await
         .expect("the exact activation task is joined");
-    let Ok((mut active, interpretation)) = activated else {
+    let Ok(Activated {
+        mut active,
+        interpretation,
+    }) = activated
+    else {
         panic!("the actual accepted initialization returns its local owner");
     };
     let status = interpretation.settlement_status();
@@ -991,16 +1023,16 @@ async fn request_after_actual_publication_remains_admissible() {
     let mut acquired_ingress = None;
     let mut settlements = Some(vec![settlement]);
     let mut received_retirement = None;
-    <_ as ActiveEnvironment<ActivationProbe>>::retire(
-        &mut retirement_environment,
-        &mut retirement_actions,
-        &mut received_interpretation,
-        &mut received_source,
-        &mut source_index,
-        &mut acquired_ingress,
-        &mut settlements,
-        &mut received_retirement,
-    )
+    <_ as ActiveEnvironment<ActivationProbe>>::retire(RetirementLoans {
+        environment: &mut retirement_environment,
+        actions: &mut retirement_actions,
+        interpretation: &mut received_interpretation,
+        source: &mut received_source,
+        source_index: &mut source_index,
+        ingress: &mut acquired_ingress,
+        settlements: &mut settlements,
+        received: &mut received_retirement,
+    })
     .await;
     assert!(retirement_environment.is_none());
     assert!(retirement_actions.is_none());
@@ -1098,7 +1130,11 @@ async fn owner_request_during_publication_remains_available_to_local_environment
     let activated = activation
         .await
         .expect("the exact activation task is joined");
-    let Ok((mut active, interpretation)) = activated else {
+    let Ok(Activated {
+        mut active,
+        interpretation,
+    }) = activated
+    else {
         panic!("the actual accepted initialization returns its local owner");
     };
     let status = interpretation.settlement_status();
@@ -1128,16 +1164,16 @@ async fn owner_request_during_publication_remains_available_to_local_environment
     let mut acquired_ingress = None;
     let mut settlements = Some(vec![settlement]);
     let mut received_retirement = None;
-    <_ as ActiveEnvironment<ActivationProbe>>::retire(
-        &mut retirement_environment,
-        &mut retirement_actions,
-        &mut received_interpretation,
-        &mut received_source,
-        &mut source_index,
-        &mut acquired_ingress,
-        &mut settlements,
-        &mut received_retirement,
-    )
+    <_ as ActiveEnvironment<ActivationProbe>>::retire(RetirementLoans {
+        environment: &mut retirement_environment,
+        actions: &mut retirement_actions,
+        interpretation: &mut received_interpretation,
+        source: &mut received_source,
+        source_index: &mut source_index,
+        ingress: &mut acquired_ingress,
+        settlements: &mut settlements,
+        received: &mut received_retirement,
+    })
     .await;
     assert!(retirement_environment.is_none());
     assert!(retirement_actions.is_none());
@@ -1227,7 +1263,8 @@ fn assert_retired_initialization(
     assert_eq!(settlements[0].creations.len(), 0);
     assert!(matches!(settlements[0].become_, behavior::Step::Continue));
     assert_eq!(ingress.control.len(), 0);
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert!(activation_tasks.is_empty());
     assert_eq!(descendants, RetirementCustody(23));
 }
@@ -1264,7 +1301,11 @@ async fn address_is_absent_until_accepted_initialization_commit_completes() {
     let activation_result = activation
         .await
         .expect("the activation task must retain ownership");
-    let Ok((mut active, interpretation)) = activation_result else {
+    let Ok(Activated {
+        mut active,
+        interpretation,
+    }) = activation_result
+    else {
         panic!("accepted initialization was rejected")
     };
     let committed_visibility = address_visibility(&addresses, address);
@@ -1280,16 +1321,16 @@ async fn address_is_absent_until_accepted_initialization_commit_completes() {
     let mut acquired_ingress = None;
     let mut settlements = Some(vec![settlement]);
     let mut received_retirement = None;
-    <_ as ActiveEnvironment<ActivationProbe>>::retire(
-        &mut retirement_environment,
-        &mut retirement_actions,
-        &mut received_interpretation,
-        &mut received_source,
-        &mut source_index,
-        &mut acquired_ingress,
-        &mut settlements,
-        &mut received_retirement,
-    )
+    <_ as ActiveEnvironment<ActivationProbe>>::retire(RetirementLoans {
+        environment: &mut retirement_environment,
+        actions: &mut retirement_actions,
+        interpretation: &mut received_interpretation,
+        source: &mut received_source,
+        source_index: &mut source_index,
+        ingress: &mut acquired_ingress,
+        settlements: &mut settlements,
+        received: &mut received_retirement,
+    })
     .await;
     assert!(retirement_environment.is_none());
     assert!(retirement_actions.is_none());
@@ -1339,7 +1380,11 @@ async fn panicking_publication_notice_keeps_address_until_retirement() {
     commit_entered
         .await
         .expect("initialization reached the commit gate");
-    let Some(Ok((mut active, interpretation))) = activated else {
+    let Some(Ok(Activated {
+        mut active,
+        interpretation,
+    })) = activated
+    else {
         panic!("accepted initialization must return its active owner");
     };
 
@@ -1348,16 +1393,16 @@ async fn panicking_publication_notice_keeps_address_until_retirement() {
     let mut retiring = Some(active);
     let mut settlements = Some(vec![interpretation.into_settlement()]);
     let mut retired = None;
-    <_ as ActiveEnvironment<ActivationProbe>>::retire(
-        &mut retiring,
-        &mut None,
-        &mut None,
-        &mut None,
-        &mut None,
-        &mut None,
-        &mut settlements,
-        &mut retired,
-    )
+    <_ as ActiveEnvironment<ActivationProbe>>::retire(RetirementLoans {
+        environment: &mut retiring,
+        actions: &mut None,
+        interpretation: &mut None,
+        source: &mut None,
+        source_index: &mut None,
+        ingress: &mut None,
+        settlements: &mut settlements,
+        received: &mut retired,
+    })
     .await;
 
     let Err(payload) = publication else {
@@ -1415,7 +1460,11 @@ async fn assert_failed_initialization_never_claims(
         .await
         .expect("the activation task must retain ownership");
     let committed_visibility = address_visibility(&addresses, address);
-    let Ok((active, interpretation)) = activation_result else {
+    let Ok(Activated {
+        active,
+        interpretation,
+    }) = activation_result
+    else {
         panic!("settlement failure lost its unpublished retirement owner")
     };
     let status = interpretation.settlement_status();
@@ -1428,16 +1477,16 @@ async fn assert_failed_initialization_never_claims(
     let mut acquired_ingress = None;
     let mut settlements = Some(vec![settlement]);
     let mut received_retirement = None;
-    <_ as ActiveEnvironment<ActivationProbe>>::retire(
-        &mut retirement_environment,
-        &mut retirement_actions,
-        &mut received_interpretation,
-        &mut received_source,
-        &mut source_index,
-        &mut acquired_ingress,
-        &mut settlements,
-        &mut received_retirement,
-    )
+    <_ as ActiveEnvironment<ActivationProbe>>::retire(RetirementLoans {
+        environment: &mut retirement_environment,
+        actions: &mut retirement_actions,
+        interpretation: &mut received_interpretation,
+        source: &mut received_source,
+        source_index: &mut source_index,
+        ingress: &mut acquired_ingress,
+        settlements: &mut settlements,
+        received: &mut received_retirement,
+    })
     .await;
     assert!(retirement_environment.is_none());
     assert!(retirement_actions.is_none());
@@ -1505,8 +1554,12 @@ fn ordinary_ingress_retains_the_exact_user_item_layout() {
 
 #[tokio::test]
 async fn retirement_returns_every_queued_ingress_item_in_fifo_order() {
-    let (control, admission_owner, user_mailbox, consumer) =
-        mailbox_channel::<User<MailAddr, ()>, User<MailAddr, ()>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner: admission_owner,
+        actor_ref: user_mailbox,
+        consumer,
+    } = mailbox_channel::<User<MailAddr, ()>, User<MailAddr, ()>>(Config::new(2));
     control.send(User::new(MailAddr(71), ())).unwrap();
     control.send(User::new(MailAddr(73), ())).unwrap();
     user_mailbox
@@ -1523,8 +1576,9 @@ async fn retirement_returns_every_queued_ingress_item_in_fifo_order() {
         .into_iter()
         .map(|event| event.from)
         .collect::<Vec<_>>();
+    assert_eq!(retired.high.len(), 0);
     let user_origins = retired
-        .user
+        .normal
         .into_iter()
         .map(|event| event.from)
         .collect::<Vec<_>>();
@@ -1536,7 +1590,12 @@ async fn retirement_returns_every_queued_ingress_item_in_fifo_order() {
 
 #[test]
 fn admission_closure_names_first_and_repeated_dispositions() {
-    let (_control, owner, _mailbox, _consumer) = mailbox_channel::<(), ()>(Config::new(2));
+    let Mailbox {
+        control: _control,
+        owner,
+        actor_ref: _mailbox,
+        consumer: _consumer,
+    } = mailbox_channel::<(), ()>(Config::new(2));
     let admission = Admission::new(owner);
 
     let first = admission.close();
@@ -1551,8 +1610,12 @@ async fn exact_shutdown_classifies_repeated_and_stopped_requests_without_resendi
     type ProbeProtocol = MessageProtocol<MailAddr, ()>;
     type ShutdownEvent = <StopOnShutdown<FenceProbe> as Behavior>::Event;
 
-    let (control, owner, mailbox, mut consumer) =
-        mailbox_channel::<ShutdownEvent, User<MailAddr, ()>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        mut consumer,
+    } = mailbox_channel::<ShutdownEvent, User<MailAddr, ()>>(Config::new(2));
     let admission = Arc::new(Admission::new(owner));
     let (termination_publisher, termination) = crate::observe::pair();
     let actor = ActorRef::<ProbeProtocol>::new(
@@ -1830,7 +1893,11 @@ async fn fairness_environment(
     let mut actions = Some(Actions::cont());
     let mut activated = None;
     <_ as Environment<ReadyActor>>::activate(&mut prepared, &mut actions, &mut activated).await;
-    let Some(Ok((mut active, interpretation))) = activated else {
+    let Some(Ok(Activated {
+        mut active,
+        interpretation,
+    })) = activated
+    else {
         panic!("native activation must succeed")
     };
     assert!(matches!(interpretation, Interpretation::Complete(_)));
@@ -2059,7 +2126,8 @@ async fn fairness_source_settlement_rotates_without_admitting_users_or_timers() 
     ));
     let retained = active.inbox.drain().unwrap();
     assert_eq!(retained.control, [ReadyEvent::SourceInput(257)]);
-    assert_eq!(retained.user, []);
+    assert_eq!(retained.high, []);
+    assert_eq!(retained.normal, []);
     drop(endpoint);
 }
 
@@ -2154,7 +2222,8 @@ async fn fairness_idle_cancellation_and_notifications_preserve_selection() {
         ControlFlow::Break(LocalRetirementRequest::OwnerCancellation(_))
     ));
     let retained = active.inbox.drain().unwrap();
-    assert_eq!(retained.user, [User::new(MailAddr(7), 91)]);
+    assert_eq!(retained.high, []);
+    assert_eq!(retained.normal, [User::new(MailAddr(7), 91)]);
     assert_eq!(retained.control, []);
 }
 
@@ -2256,7 +2325,11 @@ async fn acquire_ready_campaign(mailbox_inputs: Vec<u64>) {
         &mut received_activation,
     )
     .await;
-    let Some(Ok((mut active, interpretation))) = received_activation else {
+    let Some(Ok(Activated {
+        mut active,
+        interpretation,
+    })) = received_activation
+    else {
         panic!("the original native environment must install this closed actor");
     };
     assert!(prepared.is_none());
@@ -2283,16 +2356,16 @@ async fn acquire_ready_campaign(mailbox_inputs: Vec<u64>) {
     let mut acquired_ingress = None;
     let mut original_settlements = Some(vec![initialization]);
     let mut received_retirement = None;
-    <_ as ActiveEnvironment<ReadyActor>>::retire(
-        &mut retiring,
-        &mut uncommitted_actions,
-        &mut received_interpretation,
-        &mut received_source,
-        &mut source_index,
-        &mut acquired_ingress,
-        &mut original_settlements,
-        &mut received_retirement,
-    )
+    <_ as ActiveEnvironment<ReadyActor>>::retire(RetirementLoans {
+        environment: &mut retiring,
+        actions: &mut uncommitted_actions,
+        interpretation: &mut received_interpretation,
+        source: &mut received_source,
+        source_index: &mut source_index,
+        ingress: &mut acquired_ingress,
+        settlements: &mut original_settlements,
+        received: &mut received_retirement,
+    })
     .await;
     let retired = received_retirement
         .expect("native retirement receives the original complete residual outside its producer");
@@ -2354,7 +2427,8 @@ async fn acquire_ready_campaign(mailbox_inputs: Vec<u64>) {
     assert_eq!(*sends, NoSends);
     assert!(matches!(become_, Step::Continue));
     assert_eq!(ingress.control, []);
-    assert_eq!(ingress.user, []);
+    assert_eq!(ingress.high, []);
+    assert_eq!(ingress.normal, []);
     assert!(activation_tasks.is_empty());
     assert_eq!(
         descendant_report,

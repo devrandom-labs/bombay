@@ -9,9 +9,9 @@ mod envelope;
 mod exposure;
 mod forwarding;
 mod ingress;
+mod job;
 mod mesh;
 pub(crate) mod network;
-mod outbox;
 mod peer_discovery;
 mod peer_subscriptions;
 mod placement;
@@ -24,6 +24,11 @@ pub use binary_envelope::{BinaryWireError, WireEncoding};
 pub use envelope::{EnvelopeError, request_binding};
 pub(crate) use forwarding::ForwardingMode;
 pub use forwarding::{DEFAULT_DISCOVERY_TIMEOUT, ForwardingConfig, ForwardingConfigError};
+pub use job::{
+    InboundJobDelivery, JOB_WIRE_SCHEMA_VERSION, JobDeliveryOutcome, JobExposure, JobPeerResolver,
+    JobResponder, JobRouteError, JobTransportConfigError, ResolvedJobPeer, ZenohJobError,
+    ZenohJobTransport, job_key, job_protocol_name,
+};
 pub use mesh::{
     CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, EndpointSelectionReport,
     EvictionReport, HIGH_ASSURANCE_MESH_WIRE_LIMITS, InboundCall, MeshCloseError, MeshControl,
@@ -36,11 +41,6 @@ pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 pub use network::{
     ConnectEndpoints, ConnectStrategy, ConnectionEndpoints, CredentialSource, LinkKeepAlive,
     LinkKeepAliveError, Network, NetworkLayout, NetworkLayoutKind, WireProfile,
-};
-pub use outbox::{
-    InboundOutboxDelivery, OUTBOX_WIRE_SCHEMA_VERSION, OutboxDeliveryOutcome, OutboxExposure,
-    OutboxPeerResolver, OutboxResponder, OutboxRouteError, OutboxTransportConfigError,
-    ResolvedOutboxPeer, ZenohOutboxError, ZenohOutboxTransport, outbox_key, outbox_protocol_name,
 };
 pub use peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
 #[cfg(all(test, not(bombay_layer_check)))]
@@ -94,15 +94,15 @@ pub use crate::ports::identity::{
     RouteTime, RouteUpdate, WithdrawalUpdate,
 };
 pub use crate::ports::topic::{
-    InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig, MAX_TOPIC_NAME_BYTES,
-    MAX_TOPIC_REPLAY_CAPACITY, PublishTopicEffect, PublisherKey, SubscribeTopicEffect,
-    SubscriberOverflowNotice, SubscriberOverflowPolicy, TopicAuthorityRequest, TopicCheckpoint,
-    TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation, TopicCheckpointKey,
-    TopicCheckpointPort, TopicCheckpointRevisionState, TopicCheckpointScope, TopicConfigError,
-    TopicContract, TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation,
-    TopicProvenanceConfig, TopicProvenanceTracker, TopicPublicationBinding, TopicPublishReceipt,
-    TopicPublishRefusal, TopicPublishUncertainty, TopicPublisherConfig, TopicPublisherId,
-    TopicReplayCapacity, TopicReplayCapacityError, TopicSequenceProvenance, TopicSubscribeRefusal,
+    MAX_TOPIC_NAME_BYTES, MAX_TOPIC_REPLAY_CAPACITY, PublishTopicEffect, PublisherKey,
+    SubscribeTopicEffect, SubscriberOverflowNotice, SubscriberOverflowPolicy,
+    TopicAuthorityRequest, TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError,
+    TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort,
+    TopicCheckpointRevisionState, TopicCheckpointScope, TopicConfigError, TopicContract,
+    TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation, TopicProvenanceConfig,
+    TopicProvenanceTracker, TopicPublicationBinding, TopicPublishReceipt, TopicPublishRefusal,
+    TopicPublishUncertainty, TopicPublisherConfig, TopicPublisherId, TopicReplayCapacity,
+    TopicReplayCapacityError, TopicSequenceProvenance, TopicSubscribeRefusal,
     TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriberGate, TopicSubscriptionEnd,
     TopicSubscriptionId, TopicSubscriptionReceipt, TopicUnsubscribeReceipt,
     TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty, UnsubscribeTopicEffect,

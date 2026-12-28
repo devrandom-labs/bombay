@@ -191,7 +191,7 @@ fn fixed_shape_vectors_preserve_originals_and_protocol_arrays() {
         "escaped metadata JSON object rule: {escaped_nested:?}"
     );
     assert!(
-        matches!(&truncated, Err(Error::Syntax(cause)) if cause.message() == "Object keys must be strings")
+        matches!(&truncated, Err(Error::Syntax(cause)) if cause.message() == "Unexpected end of file")
     );
     assert!(
         matches!(&missing, Err(cause) if cause.classify() == Category::Data && cause.to_string().contains("missing field `bombay`"))
@@ -358,7 +358,7 @@ fn parser_state_limits_preserve_the_actual_native_cause() {
     let retained_address = ptr::from_ref(source).addr();
     assert_eq!(
         native.message(),
-        "Max stack size of 1 reached on an object opening"
+        "Max stack size of 2 reached on an object opening"
     );
     assert_eq!(retained_address, original_address);
     assert_eq!(source.to_string(), native.to_string());

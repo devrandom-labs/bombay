@@ -8,19 +8,23 @@
 //!    quarantined codec decode errors.
 //! 3. Sealed `Mig` (`NoMigration` vs `WithMigration`) typestate on `StoreConfig`
 //!    and `EntityRef::quiesce`.
-//! 4. Retained-store `outbox_for` and `reminders_for` construction on `StartupContext`
-//!    and `RunningApp` after `Entities<A>` erases `<Backend, Codec, Authority, Snap>`.
+//! 4. One `JobQueue<Q>` handle type from `StartupContext` and `RunningApp` across
+//!    backends and namespaces, with no storage type parameter.
 #![cfg(feature = "durable")]
 
 mod application_support;
 #[cfg(feature = "remote")]
 mod network_support;
+#[macro_use]
+#[path = "durable_whitebox/delegated_backend.rs"]
+mod delegated_backend;
 
 use core::error::Error as CoreError;
 use core::fmt;
 use core::future::{Future, ready};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use std::sync::Arc;
 
 use application_support::within;
@@ -29,46 +33,43 @@ use bombay::durable::placement::{
     Assignment, AssignmentRequest, Assignments, Holder, PlacementClaim, PlacementScope,
 };
 use bombay::durable::{
-    Accepted, AdvanceError, AssignedKeys, CommandGeneration, Decision, Entities, EntityError,
-    EntityRef, Handled, HostingEpoch, IncompatibleEvent, MnesisOutbox, MnesisReminders, Namespace,
-    NoMigration, OrdinaryCommandId, OutboxStreamAddressing, QuiesceError, ReadOnlyEntities,
-    ReadOnlyEntityRef, Recorded, Resolution, SharedError, StoreConfig, Uncertainty, VersionedState,
-    WithMigration,
+    Accepted, AdvanceError, AssignedKeys, CommandGeneration, Decision, Enqueued, Entities,
+    EntityError, EntityRef, Handled, HostingEpoch, IncompatibleEvent, Namespace, NoMigration,
+    OrdinaryCommandId, QuiesceError, ReadOnlyEntities, ReadOnlyEntityRef, Recorded, Resolution,
+    SharedError, StoreConfig, Uncertainty, VersionedState, WithMigration,
 };
-use bombay::entity::{EntityRetirementError, Passivation, RetirementMode};
+use bombay::entity::{EntityId, EntityRetirementError, Passivation, RetirementMode};
+use bombay::placement::{InMemoryPlacementAuthority, StaticMembership};
 use bombay::ports::identity::{
     DeploymentId, NodeAid, PrincipalAid, ProtocolName, RuntimeSessionId, TenantId,
 };
-use bombay::ports::outbox::{
-    ExternalEffectContract, OutboxDraft, OutboxPort, OutboxTime, OwnedOutboxRoute,
-};
-use bombay::ports::placement::{
-    InMemoryPlacementAuthority, MemberEligibility, PlacementRead, SourceFreeze, StaticMembership,
-};
-use bombay::ports::reminder::{PersistentTimestamp, ReminderDraft, ReminderPort, ReminderSchedule};
+use bombay::ports::job::{EventOrigin, JobId, JobOrigin, JobPhase, ManualPersistentClock};
+use bombay::ports::placement::{MemberEligibility, PlacementRead, SourceFreeze};
 use bombay::prelude::*;
 use bombay::{
-    ActorRegistration, AggregateRegistration, AppSubsystem, ApplicationIdentity, DeferredApp,
-    HasAggregate, Registration,
+    ActorRegistration, AggregateRegistration, AppSubsystem, ApplicationIdentity, BuiltApp,
+    HasAggregate, Registration, StartupBuilder,
 };
 use bombay_durable_drivers::fjall::FjallStore;
 use bombay_durable_drivers::memory::{
     InMemoryAllPos, InMemorySnapshotStore, InMemoryStore, InMemoryStoreError,
 };
 use bombay_durable_drivers::tempdir;
+use delegated_backend::OverMemory;
 use futures_util::{TryStreamExt, stream};
 use mnesis::{AggregateState, DomainEvent, Events, Handle, Version};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::{
-    AppendError, JsonCodec, PendingBatch, RawEventStore, SchemaVersion, Store, StreamKey,
-    pending_envelope,
+    AppendError, ErrorProvenance, JsonCodec, PendingBatch, RawEventStore, SchemaVersion, Store,
+    StoreError, StreamKey, pending_envelope,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 // =============================================================================
 // 1. Domain Aggregate (`LedgerAccount` intentionally omits `Clone` and `Debug`)
@@ -325,6 +326,25 @@ impl AccountClerk {
     }
 }
 
+/// Builds an `AccountClerk` on any application that registered `LedgerAccount`.
+struct AccountClerkBuilder;
+
+impl<Actors, Store, Identity, LedgerIndex> StartupBuilder<Actors, Store, Identity, LedgerIndex>
+    for AccountClerkBuilder
+where
+    Actors: Registrations<Identity> + HasAggregate<LedgerAccount, LedgerIndex>,
+    Identity: ApplicationIdentity,
+{
+    type Registration = AccountClerk;
+
+    fn build(self, ctx: &StartupContext<'_, Actors, Store, Identity>) -> Self::Registration {
+        AccountClerk {
+            accounts: ctx.entities::<LedgerAccount, LedgerIndex>(),
+            observer: ctx.entities::<LedgerAccount, LedgerIndex>().read_only(),
+        }
+    }
+}
+
 /// Concrete non-generic `AppSubsystem` wiring `AccountClerk` onto any application
 /// that registered `LedgerAccount` (whether with `NoSnapshots`, `BackendSnapshots`,
 /// or `CustomSnapshots`, and across any backend/namespace/codec/authority).
@@ -333,18 +353,16 @@ struct LedgerSubsystem;
 impl<Actors, Store, Identity, LedgerIndex> AppSubsystem<Actors, Store, Identity, LedgerIndex>
     for LedgerSubsystem
 where
-    Actors: Registrations<Identity>,
-    Actors::Entries: HasAggregate<LedgerAccount, LedgerIndex>,
+    Actors: Registrations<Identity> + HasAggregate<LedgerAccount, LedgerIndex>,
     Store: Clone + Send + 'static,
     Identity: ApplicationIdentity,
+    LedgerIndex: 'static,
 {
-    type Installed = DeferredApp<AccountClerk, ActorRegistration, Actors, Store, Identity>;
+    type Installed =
+        BuiltApp<AccountClerkBuilder, LedgerIndex, ActorRegistration, Actors, Store, Identity>;
 
     fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
-        app.actor_with(|ctx| AccountClerk {
-            accounts: ctx.entities::<LedgerAccount, LedgerIndex>(),
-            observer: ctx.entities::<LedgerAccount, LedgerIndex>().read_only(),
-        })
+        app.actor_built(AccountClerkBuilder)
     }
 }
 
@@ -360,11 +378,12 @@ where
     LedgerAccount: Registration<Store, Identity, AggregateRegistration>,
     (
         <LedgerAccount as Registration<Store, Identity, AggregateRegistration>>::Entry,
-        Actors::Entries,
+        Actors,
     ): HasAggregate<LedgerAccount, Here>,
 {
-    type Installed = DeferredApp<
-        AccountClerk,
+    type Installed = BuiltApp<
+        AccountClerkBuilder,
+        Here,
         ActorRegistration,
         (
             <LedgerAccount as Registration<Store, Identity, AggregateRegistration>>::Entry,
@@ -375,10 +394,7 @@ where
     >;
 
     fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
-        app.actor(LedgerAccount).actor_with(|ctx| AccountClerk {
-            accounts: ctx.entities::<LedgerAccount, Here>(),
-            observer: ctx.entities::<LedgerAccount, Here>().read_only(),
-        })
+        app.actor(LedgerAccount).actor_built(AccountClerkBuilder)
     }
 }
 
@@ -807,6 +823,15 @@ enum JournalFault {
     Backing(#[from] InMemoryStoreError),
 }
 
+impl StoreError for JournalFault {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::SectorWrite { .. } => ErrorProvenance::Store,
+            Self::Backing(cause) => cause.provenance(),
+        }
+    }
+}
+
 struct FaultInjectingStore {
     inner: Store<InMemoryStore>,
     fail_commits: Arc<AtomicBool>,
@@ -839,10 +864,27 @@ fn lift_append_fault(error: AppendError<InMemoryStoreError>) -> AppendError<Jour
             expected,
             actual,
         },
+        AppendError::NotApplied(cause) => AppendError::NotApplied(JournalFault::Backing(cause)),
         AppendError::Store(cause) => AppendError::Store(JournalFault::Backing(cause)),
         _ => panic!("unexpected append error variant from pinned InMemoryStore"),
     }
 }
+
+fn lift_inbox_fault(error: InboxError<InMemoryStoreError>) -> InboxError<JournalFault> {
+    match error {
+        InboxError::NotApplied(cause) => InboxError::NotApplied(JournalFault::Backing(cause)),
+        InboxError::Store(cause) => InboxError::Store(JournalFault::Backing(cause)),
+        _ => panic!("unexpected inbox error variant from pinned InMemoryStore"),
+    }
+}
+
+impl OverMemory for FaultInjectingStore {
+    fn memory(&self) -> &InMemoryStore {
+        self.inner.raw()
+    }
+}
+
+delegate_durable_backend!(FaultInjectingStore);
 
 impl RawEventStore for FaultInjectingStore {
     type Error = JournalFault;
@@ -891,20 +933,24 @@ impl CommandInbox for FaultInjectingStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, JournalFault> {
-        Ok(self
-            .inner
+    ) -> Result<AuthorityChange, InboxError<JournalFault>> {
+        self.inner
             .raw()
             .transfer_authority(stream, expected)
-            .await?)
+            .await
+            .map_err(lift_inbox_fault)
     }
 
     async fn lookup_command(
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<InMemoryAllPos>, JournalFault> {
-        Ok(self.inner.raw().lookup_command(stream, key).await?)
+    ) -> Result<CommandLookup<InMemoryAllPos>, InboxError<JournalFault>> {
+        self.inner
+            .raw()
+            .lookup_command(stream, key)
+            .await
+            .map_err(lift_inbox_fault)
     }
 
     async fn commit_command(
@@ -925,8 +971,12 @@ impl PolicyInbox for FaultInjectingStore {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<InMemoryAllPos>, JournalFault> {
-        Ok(self.inner.raw().read_policy(stream, key).await?)
+    ) -> Result<PolicyRead<InMemoryAllPos>, InboxError<JournalFault>> {
+        self.inner
+            .raw()
+            .read_policy(stream, key)
+            .await
+            .map_err(lift_inbox_fault)
     }
 
     async fn compare_policy(
@@ -934,12 +984,12 @@ impl PolicyInbox for FaultInjectingStore {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, JournalFault> {
-        Ok(self
-            .inner
+    ) -> Result<PolicyChange, InboxError<JournalFault>> {
+        self.inner
             .raw()
             .compare_policy(stream, expected, value)
-            .await?)
+            .await
+            .map_err(lift_inbox_fault)
     }
 
     async fn commit_guarded(
@@ -1265,10 +1315,10 @@ mod live_migration_quiescence {
 
     use bombay::durable::{AssignedKeys, QuiesceError, StoreConfig};
     use bombay::entity::EntityId;
+    use bombay::placement::{InMemoryPlacementAuthority, StaticMembership};
     use bombay::ports::placement::{
-        Holder, InMemoryPlacementAuthority, MemberEligibility, MigrationAuthorityPort,
-        PlacementAuthorityPort, QuiescedImage, RuntimeSessionId, SourceFreeze, StaticMembership,
-        StreamVersion,
+        Holder, MemberEligibility, MigrationAuthorityPort, PlacementAuthorityPort, QuiescedImage,
+        RuntimeSessionId, SourceFreeze, StreamVersion,
     };
     use bombay::prelude::*;
     use bombay::remote::{Network, NodeAid};
@@ -1383,142 +1433,237 @@ mod live_migration_quiescence {
 }
 
 // =============================================================================
-// 4. `outbox_for` and `reminders_for` Retained-Store Construction
+// 4. One `JobQueue` Handle Type Across Backends
 // =============================================================================
 
+struct LedgerJobs;
+
+impl JobQueueSchema for LedgerJobs {
+    const NAME: &'static str = "ledger-jobs";
+    type Payload = LedgerJob;
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum LedgerJob {
+    AuditCredit { amount: u64 },
+    SendStatement(String),
+}
+
+/// Asks for one audit of every credit.
+struct CreditAudits;
+
+impl JobSource<LedgerJobs> for CreditAudits {
+    type Event = LedgerEvent;
+
+    fn changes(
+        &self,
+        event: &ProjectedEvent<LedgerEvent>,
+    ) -> impl IntoIterator<Item = JobChange<LedgerJobs>> {
+        match event.event {
+            LedgerEvent::Credited(amount) => {
+                Some(JobChange::Enqueue(JobDraft::new(LedgerJob::AuditCredit {
+                    amount,
+                })))
+            }
+            LedgerEvent::Debited(_) => None,
+        }
+    }
+}
+
+/// One run of a job, as its worker received it.
+#[derive(Debug, PartialEq, Eq)]
+struct RanJob {
+    origin: JobOrigin,
+    id: JobId,
+    payload: LedgerJob,
+}
+
+/// Reports every job it runs to the test.
+struct ReportingWorker {
+    ran: mpsc::Sender<RanJob>,
+}
+
+impl JobWorker<LedgerJobs> for ReportingWorker {
+    type Error = mpsc::error::SendError<RanJob>;
+
+    async fn run(&self, attempt: JobAttempt<LedgerJob>) -> Result<JobOutcome, Self::Error> {
+        let delivery = attempt.delivery();
+        let ran = RanJob {
+            origin: delivery.origin().clone(),
+            id: *delivery.id(),
+            payload: attempt.payload().clone(),
+        };
+        self.ran.send(ran).await?;
+        Ok(JobOutcome::Done)
+    }
+}
+
+/// Holds the queue handle it was given while the application started.
 #[derive(Clone)]
-struct StartupDriversProbe {
-    outbox: Arc<MnesisOutbox<InMemoryStore>>,
-    reminders: Arc<MnesisReminders<InMemoryStore>>,
+struct StartupQueueProbe {
+    queue: JobQueue<LedgerJobs>,
 }
 
 #[bombay::actor]
-impl StartupDriversProbe {
-    fn addressing(&self) -> OutboxStreamAddressing {
-        self.outbox.addressing().clone()
+impl StartupQueueProbe {
+    async fn schedule_statement(
+        &self,
+        text: String,
+        due: PersistentTimestamp,
+    ) -> Result<Enqueued, JobQueueError> {
+        self.queue.enqueue(statement(text, due)).await
     }
 
-    async fn count_due_reminders(&self, scope: bombay::ports::outbox::OwnedStreamScope) -> usize {
-        self.reminders
-            .load_actionable(
-                &scope,
-                PersistentTimestamp::from_unix_millis(50_000),
-                None,
-                NonZeroUsize::new(10).expect("batch limit"),
-            )
-            .await
-            .expect("startup reminders handle loads actionable items")
-            .records()
-            .len()
+    async fn phase(&self, job: JobId) -> Result<Option<JobPhase>, JobQueueError> {
+        let status = self.queue.status(&job).await?;
+        Ok(status.map(|status| status.row().fields().phase.clone()))
     }
 }
 
+/// The one monthly statement: a later draft takes the place of an earlier one.
+fn statement(text: String, due: PersistentTimestamp) -> JobDraft<LedgerJobs> {
+    let slot = UniqueKey::new(b"monthly-statement".as_slice()).expect("a valid unique key");
+    JobDraft::new(LedgerJob::SendStatement(text))
+        .scheduled(JobSchedule::At(due))
+        .unique(slot)
+}
+
+/// The job of the credit that is event `version` of `acct-retained`.
+fn audit_origin(ns: &Namespace, version: u64) -> JobOrigin {
+    let stream = ns.stream(&EntityId::new("acct-retained".to_owned()));
+    let version = NonZeroU64::new(version).expect("versions start at one");
+    JobOrigin::Event(EventOrigin::new(stream.as_bytes(), version, 0))
+}
+
 #[tokio::test]
-async fn outbox_for_and_reminders_for_construct_working_handles_from_retained_store() {
+async fn job_queue_handle_works_across_backends() {
     let ns = ledger_namespace("drivers-dep", "tenant-d", "ledger");
-    let config = StoreConfig::new(Store::new(InMemoryStore::new())).namespace(ns.clone());
+    verify_job_queue_handles(Store::new(InMemoryStore::new()), &ns).await;
+
+    let dir = tempdir().expect("tempdir");
+    let fjall = FjallStore::builder(dir.path()).open().expect("open fjall");
+    verify_job_queue_handles(Store::new(fjall), &ns).await;
+}
+
+async fn verify_job_queue_handles<Backend: DurableStoreBackend>(
+    store: Store<Backend>,
+    ns: &Namespace,
+) {
+    let clock = ManualPersistentClock::starting_at(PersistentTimestamp::from_unix_millis(1_000));
+    let due = PersistentTimestamp::from_unix_millis(5_000);
+    let (ran, mut runs) = mpsc::channel(8);
+    let timings = JobTimings::standard(Duration::from_secs(30)).expect("a whole attempt timeout");
+    let hosting = JobQueueHosting::<LedgerJobs, _>::new(ReportingWorker { ran }, timings)
+        .fed_by::<LedgerAccount, _>(CreditAudits)
+        .clock(clock.clock());
 
     let running = within(
         App::new()
-            .store(config)
-            .install(FullLedgerSubsystem)
-            .actor_with(|ctx| StartupDriversProbe {
-                outbox: Arc::new(ctx.outbox_for::<LedgerAccount, _>()),
-                reminders: Arc::new(ctx.reminders_for::<LedgerAccount, _>()),
+            .store(StoreConfig::new(store).namespace(ns.clone()))
+            .actor(LedgerAccount)
+            .job_queue(hosting)
+            .actor_with(|ctx| StartupQueueProbe {
+                queue: ctx.job_queue::<LedgerJobs, _>(),
             })
             .start(),
     )
     .await
-    .expect("app with retained store starts");
-
-    let probe: ActorRef<StartupDriversProbe> = running.actor();
-    assert_eq!(
-        within(probe.addressing()).await.expect("probe addressing"),
-        OutboxStreamAddressing::Namespaced(ns.clone())
-    );
-
+    .expect("app with a job queue starts");
+    let probe: ActorRef<StartupQueueProbe> = running.actor();
     let entity: EntityRef<LedgerAccount> = running.entity::<LedgerAccount, _>("acct-retained");
-    let outbox_scope = entity.outbox_scope();
-    let reminder_scope = entity.reminder_scope();
-    assert_eq!(outbox_scope, reminder_scope);
 
-    let outbox_draft = OutboxDraft::new(
-        OwnedOutboxRoute::External {
-            destination: Arc::from(&b"ledger-audit-sink"[..]),
-            contract: ExternalEffectContract::Idempotent,
-        },
-        &b"ledger-credited-100"[..],
-    );
-    let outbox_decision = within(entity.handle_with_outbox(Credit(100), &[outbox_draft]))
-        .await
-        .expect("commit with outbox draft");
-    assert_eq!(
-        outbox_decision,
-        Decision::Changed(LedgerBalance {
-            total: 100,
-            movements: 1,
-        })
-    );
+    credit_and_audit(&entity, &mut runs, ns).await;
 
-    let reminder_draft = ReminderDraft::upsert(
-        &b"monthly-statement"[..],
-        ReminderSchedule::Once {
-            due: PersistentTimestamp::from_unix_millis(5_000),
-        },
-        &b"statement-due"[..],
-    )
-    .expect("valid reminder draft");
-    let reminder_decision = within(entity.handle_with_reminders(Credit(25), &[reminder_draft]))
-        .await
-        .expect("commit with reminder draft");
-    assert_eq!(
-        reminder_decision,
-        Decision::Changed(LedgerBalance {
-            total: 125,
-            movements: 2,
-        })
-    );
+    let queue: JobQueue<LedgerJobs> = running.job_queue::<LedgerJobs, _>();
+    let created = replace_scheduled_statement(&queue, &probe, due).await;
 
-    let outbox: MnesisOutbox<InMemoryStore> = running.outbox_for::<LedgerAccount, _>();
-    assert_eq!(outbox.addressing(), &OutboxStreamAddressing::Namespaced(ns));
-    let actionable_outbox = within(outbox.load_actionable(
-        &outbox_scope,
-        OutboxTime::from_unix_millis(50_000),
-        None,
-        NonZeroUsize::new(10).expect("batch limit"),
-    ))
-    .await
-    .expect("load actionable outbox records");
-    assert_eq!(actionable_outbox.records().len(), 1);
+    let now = clock
+        .advance(Duration::from_secs(4))
+        .expect("the clock moves on");
+    assert_eq!(now, due);
+    let sent = within(runs.recv()).await.expect("the statement runs");
+    assert_eq!(sent.id, created);
     assert_eq!(
-        actionable_outbox.records()[0].intent().payload(),
-        b"ledger-credited-100"
+        sent.payload,
+        LedgerJob::SendStatement("statement-due".to_owned())
     );
-
-    let reminders: MnesisReminders<InMemoryStore> = running.reminders_for::<LedgerAccount, _>();
-    let actionable_reminders = within(reminders.load_actionable(
-        &reminder_scope,
-        PersistentTimestamp::from_unix_millis(50_000),
-        None,
-        NonZeroUsize::new(10).expect("batch limit"),
-    ))
-    .await
-    .expect("load actionable reminder records");
-    assert_eq!(actionable_reminders.records().len(), 1);
-    assert_eq!(
-        actionable_reminders.records()[0].payload(),
-        b"statement-due"
-    );
-
-    // StartupContext-constructed `MnesisReminders` shares the same store and addressing.
-    assert_eq!(
-        within(probe.count_due_reminders(reminder_scope))
-            .await
-            .expect("probe reminder count"),
-        1
-    );
+    within(async {
+        while phase_of(&probe, created).await != Some(JobPhase::Done) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(matches!(
+        runs.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 
     within(running.shutdown())
         .await
-        .expect("retained-store app retires");
+        .expect("job queue app retires");
+}
+
+/// Each committed credit runs one audit, which names the event it came from.
+async fn credit_and_audit(
+    entity: &EntityRef<LedgerAccount>,
+    runs: &mut mpsc::Receiver<RanJob>,
+    ns: &Namespace,
+) {
+    for (amount, balance) in [
+        (
+            100,
+            LedgerBalance {
+                total: 100,
+                movements: 1,
+            },
+        ),
+        (
+            25,
+            LedgerBalance {
+                total: 125,
+                movements: 2,
+            },
+        ),
+    ] {
+        let version = balance.movements;
+        let credited = within(entity.handle(Credit(amount)))
+            .await
+            .expect("commit the credit");
+        assert_eq!(credited, Decision::Changed(balance));
+        let audited = within(runs.recv()).await.expect("the audit runs");
+        assert_eq!(audited.origin, audit_origin(ns, version));
+        assert_eq!(audited.payload, LedgerJob::AuditCredit { amount });
+    }
+}
+
+/// The handle of the running application and the one wired at startup write one queue.
+async fn replace_scheduled_statement(
+    queue: &JobQueue<LedgerJobs>,
+    probe: &ActorRef<StartupQueueProbe>,
+    due: PersistentTimestamp,
+) -> JobId {
+    let first = within(queue.enqueue(statement("draft".to_owned(), due)))
+        .await
+        .expect("schedule the statement");
+    let Enqueued::Created(draft) = first else {
+        panic!("expected a new job, got {first:?}");
+    };
+    let second = within(probe.schedule_statement("statement-due".to_owned(), due))
+        .await
+        .expect("probe answers")
+        .expect("reschedule the statement");
+    let Enqueued::Replaced { created, replaced } = second else {
+        panic!("expected the draft to be replaced, got {second:?}");
+    };
+    assert_eq!(replaced, draft);
+    assert_eq!(phase_of(probe, draft).await, None);
+    assert_eq!(phase_of(probe, created).await, Some(JobPhase::Scheduled));
+    created
+}
+
+async fn phase_of(probe: &ActorRef<StartupQueueProbe>, job: JobId) -> Option<JobPhase> {
+    within(probe.phase(job))
+        .await
+        .expect("probe answers")
+        .expect("read the job")
 }

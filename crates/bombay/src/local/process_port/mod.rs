@@ -18,15 +18,14 @@ use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
-use std::io;
 use std::sync::Arc;
 
 use behavior::{InjectEvent, ItemSettlement};
 use bytes::Bytes;
 use communication::ControlSender;
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{ChildStderr as StderrPipe, ChildStdin, ChildStdout};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::timeout;
 use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
@@ -52,6 +51,7 @@ struct ChildControlHandle {
     /// Dropped by `CloseStdin`: the custodian then drains the queue and sends EOF.
     stdin_tx: Option<mpsc::Sender<Bytes>>,
     credit: Arc<Semaphore>,
+    stderr_credit: Arc<Semaphore>,
     terminate_tx: watch::Sender<Option<TerminationSignal>>,
     finished: Arc<AtomicBool>,
 }
@@ -59,6 +59,25 @@ struct ChildControlHandle {
 impl ChildControlHandle {
     fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+}
+
+/// The parts of one [`ProcessPortCommand::Spawn`], kept whole so a refusal returns them.
+struct SpawnRequest<Id> {
+    id: Id,
+    spec: ProcessSpawnSpec,
+    initial_read_credit: NonZeroU32,
+    initial_stderr_credit: u32,
+}
+
+impl<Id> SpawnRequest<Id> {
+    fn into_command(self) -> ProcessPortCommand<Id> {
+        ProcessPortCommand::Spawn {
+            id: self.id,
+            spec: self.spec,
+            initial_read_credit: self.initial_read_credit,
+            initial_stderr_credit: self.initial_stderr_credit,
+        }
     }
 }
 
@@ -151,10 +170,14 @@ where
                 id,
                 spec,
                 initial_read_credit,
+                initial_stderr_credit,
             } => self.spawn_child::<Event, Path>(
-                id,
-                spec,
-                initial_read_credit,
+                SpawnRequest {
+                    id,
+                    spec,
+                    initial_read_credit,
+                    initial_stderr_credit,
+                },
                 control,
                 tasks,
                 mailbox_capacity,
@@ -188,7 +211,17 @@ where
                         reason: ProcessCommandRejection::UnknownId,
                     };
                 };
-                grant_credit(&child.credit, frames);
+                grant_credit(&child.credit, frames.get());
+                ItemSettlement::Accepted(())
+            }
+            ProcessPortCommand::GrantStderrCredit { id, chunks } => {
+                let Some(child) = self.children.get(&id) else {
+                    return ItemSettlement::Rejected {
+                        item: ProcessPortCommand::GrantStderrCredit { id, chunks },
+                        reason: ProcessCommandRejection::UnknownId,
+                    };
+                };
+                grant_credit(&child.stderr_credit, chunks);
                 ItemSettlement::Accepted(())
             }
             ProcessPortCommand::CloseStdin { id } => {
@@ -218,9 +251,7 @@ where
 
     fn spawn_child<Event, Path>(
         &mut self,
-        id: Id,
-        spec: ProcessSpawnSpec,
-        initial_read_credit: NonZeroU32,
+        request: SpawnRequest<Id>,
         control: &ControlSender<Event>,
         tasks: &mut ActivationTasks<Event>,
         mailbox_capacity: MailboxCapacity,
@@ -228,10 +259,10 @@ where
     where
         Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,
     {
-        let refusal = if self.children.contains_key(&id) {
+        let refusal = if self.children.contains_key(&request.id) {
             Some(ProcessCommandRejection::DuplicateId)
         } else if cfg!(not(target_os = "linux"))
-            && spec.parent_death == ParentDeathSignal::SigKillOnHostExit
+            && request.spec.parent_death == ParentDeathSignal::SigKillOnHostExit
         {
             Some(ProcessCommandRejection::IsolationUnsupported)
         } else if tasks.len() >= mailbox_capacity.get() {
@@ -241,17 +272,21 @@ where
         };
         if let Some(reason) = refusal {
             return ItemSettlement::Rejected {
-                item: ProcessPortCommand::Spawn {
-                    id,
-                    spec,
-                    initial_read_credit,
-                },
+                item: request.into_command(),
                 reason,
             };
         }
+        let SpawnRequest {
+            id,
+            spec,
+            initial_read_credit,
+            initial_stderr_credit,
+        } = request;
         let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_QUEUE_CAPACITY);
         let credit = Arc::new(Semaphore::new(0));
-        grant_credit(&credit, initial_read_credit);
+        grant_credit(&credit, initial_read_credit.get());
+        let stderr_credit = Arc::new(Semaphore::new(0));
+        grant_credit(&stderr_credit, initial_stderr_credit);
         let (terminate_tx, terminate_rx) = watch::channel(None);
         let finished = Arc::new(AtomicBool::new(false));
         let retire_rx = self.retire_tx.subscribe();
@@ -260,6 +295,7 @@ where
             ChildControlHandle {
                 stdin_tx: Some(stdin_tx),
                 credit: Arc::clone(&credit),
+                stderr_credit: Arc::clone(&stderr_credit),
                 terminate_tx,
                 finished: Arc::clone(&finished),
             },
@@ -273,6 +309,7 @@ where
                 spec,
                 stdin_rx,
                 credit,
+                stderr_credit,
                 terminate_rx,
                 retire_rx,
                 control,
@@ -285,10 +322,10 @@ where
     }
 }
 
-/// Add read credit up to the semaphore's limit, leaving room for one permit in flight.
-fn grant_credit(credit: &Semaphore, frames: NonZeroU32) {
+/// Add credit up to the semaphore's limit, leaving room for one permit in flight.
+fn grant_credit(credit: &Semaphore, items: u32) {
     let room = (Semaphore::MAX_PERMITS - 1).saturating_sub(credit.available_permits());
-    credit.add_permits(room.min(frames.get() as usize));
+    credit.add_permits(room.min(items as usize));
 }
 
 enum StdoutReadOutcome {
@@ -305,6 +342,11 @@ impl From<Result<Option<Bytes>, FrameDecodeError>> for StdoutReadOutcome {
             Err(FrameDecodeError::Io) | Ok(None) => Self::Eof,
         }
     }
+}
+
+enum StderrReadOutcome {
+    Chunk(Bytes),
+    Eof,
 }
 
 async fn wait_retire(retire_rx: &mut watch::Receiver<bool>) {
@@ -342,6 +384,7 @@ async fn stop_requested(
 }
 
 type FramedStdin = FramedWrite<ChildStdin, ProcessFrameCodec>;
+type BufferedStderr = BufReader<StderrPipe>;
 type FramedStdout = FramedRead<BufReader<ChildStdout>, ProcessFrameCodec>;
 
 struct ChildCustodianInputs<Id, Event> {
@@ -349,6 +392,7 @@ struct ChildCustodianInputs<Id, Event> {
     spec: ProcessSpawnSpec,
     stdin_rx: mpsc::Receiver<Bytes>,
     credit: Arc<Semaphore>,
+    stderr_credit: Arc<Semaphore>,
     terminate_rx: watch::Receiver<Option<TerminationSignal>>,
     retire_rx: watch::Receiver<bool>,
     control: ControlSender<Event>,
@@ -365,6 +409,7 @@ where
         spec,
         mut stdin_rx,
         credit,
+        stderr_credit,
         mut terminate_rx,
         mut retire_rx,
         control,
@@ -380,7 +425,7 @@ where
         os_pid,
         stdin,
         stdout,
-        mut stderr,
+        stderr,
     } = match spawned {
         Ok(spawned) => spawned,
         Err(error) => {
@@ -400,7 +445,7 @@ where
 
     let mut stdin = stdin.map(|writer| FramedWrite::new(writer, codec));
     let mut stdout = stdout.map(|reader| FramedRead::new(BufReader::new(reader), codec));
-    let mut stderr_buf = vec![0u8; STDERR_CHUNK_BYTES];
+    let mut stderr = stderr.map(|reader| BufReader::with_capacity(STDERR_CHUNK_BYTES, reader));
     let mut exited = None;
     // Set once the leader is dead.
     let mut silence = None;
@@ -434,8 +479,8 @@ where
             outcome = read_stdout(&credit, &mut stdout, silence), if stdout.is_some() => {
                 apply_stdout_outcome(&id, &control, outcome, &mut stdout);
             }
-            read_res = read_stderr_chunk(&mut stderr, &mut stderr_buf, silence), if stderr.is_some() => {
-                apply_stderr_read(&id, &control, &stderr_buf, &read_res, &mut stderr);
+            outcome = read_stderr(&stderr_credit, &mut stderr, silence), if stderr.is_some() => {
+                apply_stderr_outcome(&id, &control, outcome, &mut stderr);
             }
         }
     };
@@ -573,36 +618,61 @@ fn apply_stdout_outcome<Id, Event, Path>(
     }
 }
 
-async fn read_stderr_chunk(
-    stderr: &mut Option<ChildStderr>,
-    buf: &mut [u8],
+/// Read the next chunk, under the rules for a running or for a dead child.
+///
+/// A dead child's pipe that yields nothing within `silence`, for want of bytes
+/// or of credit, counts as ended: `Exited` never waits for stderr credit.
+async fn read_stderr(
+    credit: &Semaphore,
+    stderr: &mut Option<BufferedStderr>,
     silence: Option<Duration>,
-) -> io::Result<usize> {
+) -> StderrReadOutcome {
     match (stderr, silence) {
-        (None, _) => Ok(0),
-        (Some(reader), None) => reader.read(buf).await,
-        (Some(reader), Some(silence)) => timeout(silence, reader.read(buf)).await?,
+        (None, _) => StderrReadOutcome::Eof,
+        (Some(reader), None) => read_credited_stderr(credit, reader).await,
+        (Some(reader), Some(silence)) => timeout(silence, read_credited_stderr(credit, reader))
+            .await
+            .unwrap_or(StderrReadOutcome::Eof),
     }
 }
 
-fn apply_stderr_read<Id, Event, Path>(
+/// Read one chunk under one credit. The end of the pipe costs none.
+///
+/// Cancel safe: read bytes stay in `reader` until their credit is spent, and
+/// nothing waits after that.
+async fn read_credited_stderr(
+    credit: &Semaphore,
+    reader: &mut BufferedStderr,
+) -> StderrReadOutcome {
+    match reader.fill_buf().await {
+        Ok([]) | Err(_) => return StderrReadOutcome::Eof,
+        Ok(_buffered) => {}
+    }
+    let Ok(permit) = credit.acquire().await else {
+        return StderrReadOutcome::Eof;
+    };
+    permit.forget();
+    let chunk = Bytes::copy_from_slice(reader.buffer());
+    reader.consume(chunk.len());
+    StderrReadOutcome::Chunk(chunk)
+}
+
+fn apply_stderr_outcome<Id, Event, Path>(
     id: &Id,
     control: &ControlSender<Event>,
-    stderr_buf: &[u8],
-    read_res: &io::Result<usize>,
-    stderr: &mut Option<ChildStderr>,
+    outcome: StderrReadOutcome,
+    stderr: &mut Option<BufferedStderr>,
 ) where
     Id: Clone + Send + 'static,
     Event: InjectEvent<ProcessPortEvent<Id>, Path> + Send + 'static,
 {
-    match read_res {
-        Ok(0) | Err(_) => *stderr = None,
-        Ok(n) => {
-            let bytes = Bytes::copy_from_slice(&stderr_buf[..*n]);
+    match outcome {
+        StderrReadOutcome::Chunk(bytes) => {
             let _closed = control.send(Event::inject_at(ProcessPortEvent::StderrChunk {
                 id: id.clone(),
                 bytes,
             }));
         }
+        StderrReadOutcome::Eof => *stderr = None,
     }
 }

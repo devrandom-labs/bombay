@@ -59,7 +59,7 @@ struct RouterActor {
 impl RouterActor {
     fn add_via_context(&self, key: String, delta: u64, reply: ReplyHandle<u64>) -> Answer {
         let target = self.sessions.for_key(&key);
-        ActorRef::forward(&target).add(delta, reply)
+        calls::forward(&target).add(delta, reply)
     }
 }
 
@@ -237,12 +237,12 @@ async fn b15_stashed_message_in_key_x_never_delays_key_y() {
     .await
     .expect("app starts");
 
-    let actors: VirtualActors<StashingVirtualActor, String> = app.virtual_actors();
+    let actors = app.virtual_actors::<StashingVirtualActor, String, _>();
     let x_ref = actors.for_key("X");
     let y_ref = actors.for_key("Y");
 
     // Start a call to locked key X: it will be stashed inside X's private WithStash buffer.
-    let x_local = ActorRef::local(&x_ref).clone();
+    let x_local = calls::local(&x_ref).clone();
     let x_pending = tokio::spawn(async move {
         x_local
             .call(|reply| GateCommand::Work { tag: 7, reply })
@@ -258,7 +258,7 @@ async fn b15_stashed_message_in_key_x_never_delays_key_y() {
 
     // Defect inversion: 10 calls to key Y complete immediately without waiting on X's stash!
     for i in 1..=10 {
-        let out = within(ActorRef::local(&y_ref).call(|reply| GateCommand::Work { tag: i, reply }))
+        let out = within(calls::local(&y_ref).call(|reply| GateCommand::Work { tag: i, reply }))
             .await
             .expect("key Y responds immediately while key X is stashed");
         assert_eq!(out, i * 10);
@@ -269,7 +269,7 @@ async fn b15_stashed_message_in_key_x_never_delays_key_y() {
     );
 
     // Unlock X -> its stashed Work message immediately unstashes and settles with 70!
-    within(ActorRef::local(&x_ref).send(GateCommand::Unlock))
+    within(calls::local(&x_ref).send(GateCommand::Unlock))
         .await
         .expect("unlock X");
     let x_out = within(x_pending)

@@ -14,7 +14,7 @@ use mnesis_store::checkpoint::{CheckpointError, CheckpointRejection, CheckpointS
 use mnesis_store::projection::{Projection, ProjectionError, Projector};
 use mnesis_store::{
     AfterEventTypes, CodecSnapshotStore, CodecSnapshotStoreError, Decode, Decoded, Encode,
-    PersistedEnvelope, RawEventStore, Step, Store, StreamKey, Subscription,
+    PersistedEnvelope, RawEventStore, Step, Store, StoreError, StreamKey, Subscription,
 };
 use tokio::task::yield_now;
 
@@ -22,8 +22,9 @@ use super::{
     CheckpointId, ProjectionBackend, ProjectionCodec, ProjectionHosting, ProjectionRef,
     ProjectionSchemaPolicy, ProjectionStatus, ProjectionView, StreamSelection,
 };
-use crate::durable::SharedError;
-use crate::local::outbox_relay::OutboxRetryPolicy;
+use crate::durable::error_cause::SharedError;
+use crate::durable::follow::{Paused, Setback, load_until_answered, pause, store_backoff};
+use crate::durable::retry::Backoff;
 use crate::local::snapshot::{Snapshot, SnapshotWriter};
 
 /// How many ready log items one publication may cover.
@@ -193,7 +194,7 @@ where
     async fn load(
         &self,
         policy: ProjectionSchemaPolicy,
-    ) -> Result<LoadedProjection<P, Backend, Codec>, ProjectionFailure> {
+    ) -> Result<LoadedProjection<P, Backend, Codec>, Setback> {
         let loaded = match (policy, self.load_stored().await) {
             (
                 ProjectionSchemaPolicy::RebuildOnMismatch,
@@ -207,7 +208,7 @@ where
             },
             (_, stored) => stored,
         };
-        loaded.map_err(checkpoint_failure)
+        loaded.map_err(checkpoint_setback)
     }
 
     fn state_store(&self) -> StateStore<Backend, Codec> {
@@ -313,17 +314,31 @@ impl ProjectionFailure {
         }
     }
 
-    fn store<Cause: core::error::Error + Send + Sync + 'static>(cause: Cause) -> Self {
+    /// Storage failed, or broke its ordering contract.
+    pub(crate) fn store<Cause: core::error::Error + Send + Sync + 'static>(cause: Cause) -> Self {
+        Self::shared_store(SharedError::new(cause))
+    }
+
+    /// Keep a storage fault that is shared already, without wrapping it again.
+    pub(crate) const fn shared_store(cause: SharedError) -> Self {
         Self {
             origin: FailureOrigin::Store,
-            cause: SharedError::new(cause),
+            cause,
         }
     }
 
-    fn read_side<Cause: core::error::Error + Send + Sync + 'static>(cause: Cause) -> Self {
+    /// The projector, its codec or its checkpoint schema returned an error.
+    pub(crate) fn read_side<Cause: core::error::Error + Send + Sync + 'static>(
+        cause: Cause,
+    ) -> Self {
+        Self::shared_read_side(SharedError::new(cause))
+    }
+
+    /// Keep a read-side error that is shared already, without wrapping it again.
+    pub(crate) const fn shared_read_side(cause: SharedError) -> Self {
         Self {
             origin: FailureOrigin::ReadSideError,
-            cause: SharedError::new(cause),
+            cause,
         }
     }
 }
@@ -364,69 +379,39 @@ impl fmt::Display for FollowError {
 
 impl core::error::Error for FollowError {}
 
-/// Why one pass over the log ended early.
-enum Interruption {
-    /// Another writer replaced the checkpoint; the state must be reloaded.
-    Conflict,
-    Failed(ProjectionFailure),
-}
-
-impl From<ProjectionFailure> for Interruption {
-    fn from(failure: ProjectionFailure) -> Self {
-        Self::Failed(failure)
-    }
-}
-
-fn checkpoint_failure<StoreError, EncodeError, DecodeError>(
-    error: CheckpointError<CodecSnapshotStoreError<StoreError, EncodeError, DecodeError>>,
-) -> ProjectionFailure
+fn checkpoint_setback<Cause, EncodeError, DecodeError>(
+    error: CheckpointError<CodecSnapshotStoreError<Cause, EncodeError, DecodeError>>,
+) -> Setback
 where
-    StoreError: core::error::Error + Send + Sync + 'static,
+    Cause: StoreError,
     EncodeError: core::error::Error + Send + Sync + 'static,
     DecodeError: core::error::Error + Send + Sync + 'static,
 {
     match error {
-        CheckpointError::Store(CodecSnapshotStoreError::Store(cause)) => {
-            ProjectionFailure::store(cause)
-        }
-        CheckpointError::Store(CodecSnapshotStoreError::Encode(cause)) => {
-            ProjectionFailure::read_side(cause)
-        }
-        CheckpointError::Store(CodecSnapshotStoreError::Decode(cause)) => {
-            ProjectionFailure::read_side(cause)
-        }
-        CheckpointError::Rejected(
-            rejection @ (CheckpointRejection::NonIncreasingPosition
-            | CheckpointRejection::RevisionOverflow),
-        ) => ProjectionFailure::store(rejection),
-        CheckpointError::Rejected(rejection) => ProjectionFailure::read_side(rejection),
-        other => ProjectionFailure::read_side(other),
+        CheckpointError::Store(CodecSnapshotStoreError::Store(cause)) => Setback::of_store(cause),
+        // The stored bytes or the state itself: the store answered correctly.
+        CheckpointError::Store(coding) => ProjectionFailure::read_side(coding).into(),
+        other => Setback::of_checkpoint(other),
     }
 }
 
-fn interruption<ApplyError, StoreError, EncodeError, DecodeError>(
-    error: ProjectionError<
-        ApplyError,
-        CodecSnapshotStoreError<StoreError, EncodeError, DecodeError>,
-    >,
-) -> Interruption
+fn projection_setback<ApplyError, Cause, EncodeError, DecodeError>(
+    error: ProjectionError<ApplyError, CodecSnapshotStoreError<Cause, EncodeError, DecodeError>>,
+) -> Setback
 where
     ApplyError: core::error::Error + Send + Sync + 'static,
-    StoreError: core::error::Error + Send + Sync + 'static,
+    Cause: StoreError,
     EncodeError: core::error::Error + Send + Sync + 'static,
     DecodeError: core::error::Error + Send + Sync + 'static,
 {
-    Interruption::Failed(match error {
-        ProjectionError::Commit(CheckpointError::Rejected(CheckpointRejection::Conflict {
-            ..
-        })) => return Interruption::Conflict,
-        ProjectionError::Commit(cause) => checkpoint_failure(cause),
-        ProjectionError::Apply(cause) => ProjectionFailure::read_side(cause),
+    match error {
+        ProjectionError::Commit(cause) => checkpoint_setback(cause),
+        ProjectionError::Apply(cause) => ProjectionFailure::read_side(cause).into(),
         ProjectionError::NonIncreasingPosition => {
-            ProjectionFailure::store(FollowError::PositionRegressed)
+            ProjectionFailure::store(FollowError::PositionRegressed).into()
         }
-        other => ProjectionFailure::read_side(other),
-    })
+        other => ProjectionFailure::read_side(other).into(),
+    }
 }
 
 /// Shares what a projection publishes with its [`ProjectionRef`]s.
@@ -487,8 +472,8 @@ where
     unpublished: bool,
     /// Events left, folded or skipped, before the next cadence checkpoint.
     until_checkpoint: NonZeroU64,
-    /// Conflicts since the last checkpoint this worker wrote.
-    conflicts: u32,
+    /// Grows until this worker writes a checkpoint again.
+    backoff: Backoff,
 }
 
 impl<P, Backend, Codec> ProjectionWorker<P, Backend, Codec>
@@ -501,18 +486,22 @@ where
     /// `stop` resolves first.
     pub(crate) async fn open<Stop: Future<Output = ()> + Send>(
         source: ProjectionSource<P, Backend, Codec>,
-        mut stop: Pin<&mut Stop>,
+        stop: Pin<&mut Stop>,
     ) -> Result<Option<Self>, ProjectionFailure> {
         let initial = catch_unwind(AssertUnwindSafe(|| source.projector.initial()))
             .map_err(|payload| ProjectionFailure::panicked(&*payload))?;
-        let loaded = tokio::select! {
-            biased;
-            () = stop.as_mut() => return Ok(None),
-            loaded = AssertUnwindSafe(source.load(source.schema_policy)).catch_unwind() => {
-                loaded.map_err(|payload| ProjectionFailure::worker_panicked(&*payload))?
-            }
+        let mut backoff = store_backoff();
+        let loaded = AssertUnwindSafe(load_until_answered(
+            || source.load(source.schema_policy),
+            &mut backoff,
+            stop,
+        ))
+        .catch_unwind()
+        .await
+        .map_err(|payload| ProjectionFailure::worker_panicked(&*payload))??;
+        let Some(projection) = loaded else {
+            return Ok(None);
         };
-        let projection = loaded?;
         let Snapshot { writer, .. } = Snapshot::new(ProjectionView {
             state: Arc::new(initial),
             status: ProjectionStatus::CatchingUp,
@@ -529,7 +518,7 @@ where
             status: ProjectionStatus::CatchingUp,
             folded_count: 0,
             unpublished: false,
-            conflicts: 0,
+            backoff,
         }))
     }
 
@@ -547,7 +536,7 @@ where
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
     ) -> Result<FollowEnd, ProjectionFailure> {
-        let followed = AssertUnwindSafe(self.follow_through_conflicts(goal, stop.as_mut()))
+        let followed = AssertUnwindSafe(self.follow_through_setbacks(goal, stop.as_mut()))
             .catch_unwind()
             .await
             .unwrap_or_else(|payload| Err(ProjectionFailure::worker_panicked(&*payload)));
@@ -562,7 +551,7 @@ where
         followed
     }
 
-    async fn follow_through_conflicts<Stop: Future<Output = ()> + Send>(
+    async fn follow_through_setbacks<Stop: Future<Output = ()> + Send>(
         &mut self,
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
@@ -576,26 +565,26 @@ where
         loop {
             match self.follow_once(goal, stop.as_mut()).await {
                 Ok(end) => return Ok(end),
-                Err(Interruption::Failed(failure)) => return Err(failure),
-                Err(Interruption::Conflict) => {}
+                Err(Setback::Failed(failure)) => return Err(failure),
+                // A refused checkpoint leaves the loaded projection unusable too, so
+                // both ways lead through a reload.
+                Err(Setback::Conflict | Setback::Refused) => {}
             }
-            self.conflicts = self.conflicts.saturating_add(1);
             if self.status == ProjectionStatus::Live {
                 self.status = ProjectionStatus::Reloading;
                 self.publication.mark(self.status);
             }
-            let backoff = OutboxRetryPolicy::standard().backoff_for_attempt(self.conflicts);
-            tokio::select! {
-                biased;
-                () = stop.as_mut() => return Ok(FollowEnd::StopRequested),
-                () = tokio::time::sleep(backoff) => {}
+            if pause(&mut self.backoff, stop.as_mut()).await == Paused::StopRequested {
+                return Ok(FollowEnd::StopRequested);
             }
-            let reloaded = tokio::select! {
-                biased;
-                () = stop.as_mut() => return Ok(FollowEnd::StopRequested),
-                loaded = self.source.load(policy) => loaded,
+            let source = &self.source;
+            let reloaded =
+                load_until_answered(|| source.load(policy), &mut self.backoff, stop.as_mut())
+                    .await?;
+            let Some(projection) = reloaded else {
+                return Ok(FollowEnd::StopRequested);
             };
-            self.projection = reloaded?;
+            self.projection = projection;
             self.until_checkpoint = self.source.checkpoint_every;
         }
     }
@@ -605,7 +594,7 @@ where
         &mut self,
         goal: FollowGoal,
         stop: Pin<&mut Stop>,
-    ) -> Result<FollowEnd, Interruption> {
+    ) -> Result<FollowEnd, Setback> {
         match self.follow_log(goal, stop).await? {
             // The subscription is closed by now: a read it left pending could otherwise be
             // handed the store's lock while the final checkpoint waits behind it.
@@ -619,10 +608,10 @@ where
         &mut self,
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
-    ) -> Result<FollowEnd, Interruption> {
+    ) -> Result<FollowEnd, Setback> {
         let log = Subscription::new(&self.source.store)
             .subscribe_all(self.projection.observed())
-            .map_err(ProjectionFailure::store)?;
+            .map_err(Setback::of_store)?;
         let mut log = pin!(log);
         loop {
             let first = tokio::select! {
@@ -649,11 +638,11 @@ where
         }
     }
 
-    async fn step_log_item(&mut self, item: NextLogItem<Backend>) -> Result<(), Interruption> {
+    async fn step_log_item(&mut self, item: NextLogItem<Backend>) -> Result<(), Setback> {
         let Some(delivered) = item else {
             return Err(ProjectionFailure::store(FollowError::SubscriptionEnded).into());
         };
-        match delivered.map_err(ProjectionFailure::store)? {
+        match delivered.map_err(Setback::of_store)? {
             Step::Event((position, stream, envelope)) => {
                 self.observe(position, stream, envelope).await
             }
@@ -667,7 +656,7 @@ where
         position: PositionOf<Backend>,
         stream: StreamKey,
         envelope: PersistedEnvelope,
-    ) -> Result<(), Interruption> {
+    ) -> Result<(), Setback> {
         if self.source.folds(&stream, &envelope)? {
             let decoded = self.source.decode(&envelope)?;
             // `AfterEventTypes::new(&[])` never triggers persistence inside
@@ -676,8 +665,8 @@ where
             let advanced = AssertUnwindSafe(self.projection.advance((position, stream, decoded)))
                 .catch_unwind()
                 .await
-                .map_err(|payload| Interruption::from(ProjectionFailure::panicked(&*payload)))?;
-            advanced.map_err(interruption)?;
+                .map_err(|payload| Setback::from(ProjectionFailure::panicked(&*payload)))?;
+            advanced.map_err(projection_setback)?;
             self.folded_count = self
                 .folded_count
                 .checked_add(1)
@@ -686,7 +675,7 @@ where
         } else {
             self.projection
                 .record_skipped(position)
-                .map_err(interruption)?;
+                .map_err(projection_setback)?;
         }
         match self
             .until_checkpoint
@@ -703,7 +692,7 @@ where
     }
 
     /// The backlog is drained: checkpoint it before anyone reads it as live.
-    async fn catch_up(&mut self) -> Result<(), Interruption> {
+    async fn catch_up(&mut self) -> Result<(), Setback> {
         if self.status != ProjectionStatus::Live {
             self.write_checkpoint().await?;
             self.status = ProjectionStatus::Live;
@@ -712,19 +701,19 @@ where
         Ok(())
     }
 
-    async fn write_checkpoint(&mut self) -> Result<(), Interruption> {
-        self.projection.flush().await.map_err(interruption)?;
+    async fn write_checkpoint(&mut self) -> Result<(), Setback> {
+        self.projection.flush().await.map_err(projection_setback)?;
         self.until_checkpoint = self.source.checkpoint_every;
-        self.conflicts = 0;
+        self.backoff.succeeded();
         Ok(())
     }
 
-    /// Write the final checkpoint. When another writer replaced it, that
-    /// writer's checkpoint stands and the next start resumes from it.
-    async fn stop(&mut self) -> Result<FollowEnd, Interruption> {
+    /// Write the final checkpoint. When another writer replaced it, or the store
+    /// applies nothing, the next start resumes from the checkpoint that stands.
+    async fn stop(&mut self) -> Result<FollowEnd, Setback> {
         match self.write_checkpoint().await {
-            Ok(()) | Err(Interruption::Conflict) => Ok(FollowEnd::StopRequested),
-            Err(failed) => Err(failed),
+            Ok(()) | Err(Setback::Conflict | Setback::Refused) => Ok(FollowEnd::StopRequested),
+            Err(failed @ Setback::Failed(_)) => Err(failed),
         }
     }
 

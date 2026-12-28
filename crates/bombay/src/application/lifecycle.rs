@@ -10,16 +10,15 @@ use core::task::Poll;
 #[cfg(feature = "remote")]
 use std::sync::Arc;
 
-#[cfg(feature = "durable")]
-use mnesis_store::inbox::PolicyInbox;
 #[cfg(feature = "remote")]
 use serde::Serialize;
 
 use super::actor::{ActorRef, BehaviorOf, MethodCalls, ProtocolOf, RegisteredActor};
 #[cfg(feature = "durable")]
 use super::aggregate::HasAggregate;
+use super::custody::on_runtime;
 use super::dynamic_supervisor::{DynamicSupervisorRef, HasDynamicSupervisor};
-use super::identity::{AppIdentity, exposure_refused};
+use super::identity::{AppIdentity, CloseFailure, exposure_refused};
 use super::inspect::SupervisionTreeSnapshot;
 use super::keyed_pool::{HasKeyedPool, KeyedPoolRef};
 use super::registration::{HasActor, StartRegistrations, StartupError};
@@ -33,10 +32,7 @@ use super::virtual_actors::{HasVirtualActors, VirtualActors, VirtualEntityBehavi
 use super::{Custody, Retired, RunningApp, ShutdownError, StopHandle, Unjoined};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
-use crate::durable::{
-    ConfiguredStore, Entities, EntityRef, Hosted, MnesisOutbox, MnesisReminders, ReadOnlyEntities,
-    ReadOnlyEntityRef,
-};
+use crate::durable::{Entities, EntityRef, Hosted, ReadOnlyEntities, ReadOnlyEntityRef};
 use crate::observe::Observation;
 #[cfg(feature = "remote")]
 use crate::ports::identity::NodeAid;
@@ -45,7 +41,6 @@ use crate::remote_adapter::{MeshControl, RemoteRefusal, TopicPublisher};
 use crate::terminal::ShutdownReport;
 use crate::termination::{ActorFailureAssessment, RetirementAssessment, Termination};
 use behavior::Protocol;
-use behavior_actors::StopOnShutdown;
 use tokio::sync::watch;
 
 /// Nameable lifecycle handle for a running application, independent of its
@@ -110,7 +105,8 @@ impl<Identity: AppIdentity> AppLifecycle<Identity> {
     /// each before requesting the next.
     ///
     /// With an identity, every exposed route is withdrawn and its accepted calls
-    /// answered, and the mesh session closed, before any actor retires.
+    /// answered before any actor retires. The mesh session closes after the last
+    /// one did, so an actor still reaches its peers while it retires.
     ///
     /// # Errors
     /// Returns [`ShutdownError::Unjoined`] or [`ShutdownError::Unclean`].
@@ -173,33 +169,22 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
     /// Returns [`StartupError::Stopped`] if the application was stopped or an
     /// actor terminated before exposure, or, with the `remote` feature,
     /// `StartupError::Mesh` if route exposure or discovery fails.
-    pub async fn expose_mesh(
-        mut self,
-    ) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
-        if *self.inner.custody.stop.borrow() {
+    pub async fn expose_mesh(self) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
+        let stopped = if *self.inner.custody.stop.borrow() {
+            Some("PreparedApp")
+        } else {
+            self.inner.custody.first_terminated()
+        };
+        if let Some(actor) = stopped {
             let RunningApp { custody, mesh, .. } = self.inner;
-            let _closed = Identity::close(mesh).await;
+            let RetiredApplication { retired, .. } =
+                retire_application::<Identity>(custody, mesh).await;
             return Err(StartupError::Stopped {
-                actor: "PreparedApp",
-                started: custody.retire().await.into_report(),
+                actor,
+                started: retired.into_report(),
             });
         }
-        if let Some(terminated) = self.inner.custody.first_terminated() {
-            let RunningApp { custody, mesh, .. } = self.inner;
-            let _closed = Identity::close(mesh).await;
-            return Err(StartupError::Stopped {
-                actor: terminated,
-                started: custody.retire().await.into_report(),
-            });
-        }
-        if let Err(refusal) =
-            Identity::expose::<Actors>(&mut self.inner.mesh, &self.inner.actors).await
-        {
-            let RunningApp { custody, mesh, .. } = self.inner;
-            let _closed = Identity::close(mesh).await;
-            return Err(exposure_refused(refusal, custody.retire().await));
-        }
-        Ok(self.inner)
+        expose_started(self.inner).await
     }
 
     /// Wait until a [`StopHandle`] requests a stop or any registered actor
@@ -261,12 +246,14 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
         reason = "virtual actor behaviors must be launchable on the application runtime"
     )]
     #[must_use]
-    pub fn virtual_actors<A, Key, Index>(&self) -> VirtualActors<A, Key>
+    pub fn virtual_actors<A, Key, Index>(
+        &self,
+    ) -> VirtualActors<A, Key, <Actors as HasVirtualActors<A, Key, Index>>::Factory>
     where
         A: RegisteredActor,
         ProtocolOf<A>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
         Key: Clone + Eq + core::hash::Hash + Send + Sync + 'static,
-        StopOnShutdown<BehaviorOf<A>>: VirtualEntityBehavior<ProtocolOf<A>>,
+        BehaviorOf<A>: VirtualEntityBehavior,
         Actors: HasVirtualActors<A, Key, Index>,
     {
         self.inner.virtual_actors::<A, Key, Index>()
@@ -397,39 +384,6 @@ where
     }
 }
 
-#[cfg(feature = "durable")]
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Backend, Codec, Authority, Mig, Identity>
-    PreparedApp<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
-where
-    Actors: StartRegistrations,
-    Backend: PolicyInbox + 'static,
-    Identity: AppIdentity,
-{
-    /// Obtain a [`MnesisOutbox`] bound to aggregate `A`.
-    #[must_use]
-    pub fn outbox_for<A, Index>(&self) -> MnesisOutbox<Backend>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.inner.outbox_for::<A, Index>()
-    }
-
-    /// Obtain a [`MnesisReminders`] bound to aggregate `A`.
-    #[must_use]
-    pub fn reminders_for<A, Index>(&self) -> MnesisReminders<Backend>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.inner.reminders_for::<A, Index>()
-    }
-}
-
 impl<Actors: StartRegistrations, Store, Identity: AppIdentity> fmt::Debug
     for PreparedApp<Actors, Store, Identity>
 {
@@ -526,6 +480,52 @@ async fn any_terminated(mut published: watch::Receiver<Vec<Observation<Terminati
     }
 }
 
+/// What a retired application left: its actors' evidence, and whether its mesh
+/// closed.
+struct RetiredApplication {
+    retired: Retired,
+    closed: Result<(), CloseFailure>,
+}
+
+/// Withdraw every route, retire everything that was started, then close the
+/// mesh: a follower still publishes, and an attempt still calls its peer, until
+/// it has retired.
+async fn retire_application<Identity: AppIdentity>(
+    custody: Custody,
+    mut mesh: Identity::Running,
+) -> RetiredApplication {
+    let runtime = custody.runtime();
+    on_runtime(runtime.clone(), Identity::withdraw(&mut mesh)).await;
+    let retired = custody.retire().await;
+    let closed = on_runtime(runtime, Identity::close(mesh)).await;
+    RetiredApplication { retired, closed }
+}
+
+/// Declare every route of a started application, then let the sinks that wait
+/// for the routes catch up. A refusal retires the application.
+pub(crate) async fn expose_started<Actors, Store, Identity>(
+    mut app: RunningApp<Actors, Store, Identity>,
+) -> Result<RunningApp<Actors, Store, Identity>, StartupError>
+where
+    Actors: StartRegistrations,
+    Identity: AppIdentity,
+{
+    if let Err(refusal) = Identity::expose::<Actors>(&mut app.mesh, &app.actors).await {
+        // The startup error reports the refusal; a close failure after it
+        // changes nothing the caller can act on.
+        let RetiredApplication { retired, .. } =
+            retire_application::<Identity>(app.custody, app.mesh).await;
+        return Err(exposure_refused(refusal, retired));
+    }
+    #[cfg(feature = "durable")]
+    if let Err(refusal) = app.custody.release_held_sinks().await {
+        let RetiredApplication { retired, .. } =
+            retire_application::<Identity>(app.custody, app.mesh).await;
+        return Err(refusal.after_retiring(retired));
+    }
+    Ok(app)
+}
+
 pub(crate) async fn shutdown_parts<Identity: AppIdentity>(
     custody: Custody,
     mesh: Identity::Running,
@@ -534,12 +534,13 @@ pub(crate) async fn shutdown_parts<Identity: AppIdentity>(
     let store_faulted = custody.store_faulted.load(AtomicOrdering::Acquire);
     #[cfg(not(feature = "durable"))]
     let store_faulted = false;
-    let closed = Identity::close(mesh).await;
+    let RetiredApplication { retired, closed } =
+        retire_application::<Identity>(custody, mesh).await;
     let Retired {
         report,
         unjoined,
         internal_failures,
-    } = custody.retire().await;
+    } = retired;
     if let Some(Unjoined { actor, error, .. }) = unjoined {
         return Err(ShutdownError::Unjoined {
             actor,
@@ -552,6 +553,7 @@ pub(crate) async fn shutdown_parts<Identity: AppIdentity>(
     }
     let assessment = report.assessment();
     if !store_faulted
+        && report.abandoned().is_empty()
         && internal_failures == ActorFailureAssessment::NoFailuresFound
         && assessment.retirement() == RetirementAssessment::Established
         && assessment.failures() == ActorFailureAssessment::NoFailuresFound
@@ -566,12 +568,13 @@ pub(crate) async fn shutdown_parts_with_report<Identity: AppIdentity>(
     custody: Custody,
     mesh: Identity::Running,
 ) -> Result<ShutdownReport, ShutdownError> {
-    let closed = Identity::close(mesh).await;
+    let RetiredApplication { retired, closed } =
+        retire_application::<Identity>(custody, mesh).await;
     let Retired {
         report,
         unjoined,
         internal_failures: _,
-    } = custody.retire().await;
+    } = retired;
     match (unjoined, closed) {
         (Some(Unjoined { actor, error, .. }), _) => Err(ShutdownError::Unjoined {
             actor,

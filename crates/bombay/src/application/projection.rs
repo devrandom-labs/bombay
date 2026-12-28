@@ -3,43 +3,34 @@
 use core::any::type_name;
 use core::convert::Infallible;
 use core::fmt;
+use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
 use std::sync::Arc;
 
-use behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, Here,
-    InitializationTurn, Inside, InterpreterRequests, MessageProtocol, Never, NoBirths, User,
-};
-use behavior_actors::ShutdownRequested;
-use communication::ControlSender;
+use behavior::{Here, Inside};
 use mnesis_store::JsonCodec;
 use mnesis_store::projection::Projector;
-use tokio::sync::watch;
 
 use super::custody::StoreClaim;
-use super::durable_drivers::wait_stopped;
+use super::follower::{FaultReporting, FollowerEnd, LogFollower, start_follower};
 use super::identity::{AppIdentity, ApplicationIdentity};
 use super::registration::{
     RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
-use super::root::start_root;
-use super::startup_context::{DeferredEntryApp, StartupContext};
-use super::subsystem::StartupBuilder;
+use super::startup_context::{DeferredEntryApp, HostedOn, StartupContext, StoreHosting};
+use super::subsystem::{BuiltBy, StartupBuilder};
 use super::{App, Custody, PreparedApp, RunningApp, StartupError};
-use crate::address::MailAddr;
-use crate::capabilities::interpreters::{CustodyRunnable, CustodyTask};
-use crate::durable::fault_escalation::StoreFaultMonitor;
+use crate::durable::fault_escalation::needs_fault_withdrawal;
 use crate::durable::mnesis_port::FamilyPort;
 use crate::durable::projection::worker::{
-    FailureOrigin, FollowEnd, FollowGoal, ProjectionFailure, ProjectionSource, ProjectionWorker,
+    FollowEnd, FollowGoal, ProjectionSource, ProjectionWorker,
 };
 use crate::durable::projection::{CheckpointId, StreamSelection};
 use crate::durable::{
     ConfiguredStore, NoMigration, ProjectionBackend, ProjectionCodec, ProjectionHosting,
-    ProjectionRef, SharedError, StoreFaultEscalation,
+    ProjectionRef, SharedError,
 };
-use crate::launch::keep_unread;
 use crate::ports::identity::ProtocolName;
 use crate::terminal::ShutdownReport;
 
@@ -181,15 +172,15 @@ where
     }
 
     fn needs_fault_withdrawal(&self) -> bool {
-        self.store_family.fault_monitor.policy() == StoreFaultEscalation::FailClosedShutdown
+        needs_fault_withdrawal(self.store_family.fault_monitor.default_policy())
     }
 
-    fn store_claim(&self) -> Option<StoreClaim> {
-        Some(StoreClaim::Checkpoint {
+    fn store_claims(&self) -> Vec<StoreClaim> {
+        vec![StoreClaim::Checkpoint {
             projection: type_name::<P>(),
             name: self.hosting.name().clone(),
             checkpoint: self.checkpoint.clone(),
-        })
+        }]
     }
 
     /// Fold the whole backlog before any later registration starts, then hand
@@ -239,144 +230,25 @@ where
             }
         }
         let reader = worker.reader();
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let custodian = ProjectionCustodian {
-            job: Some(ProjectionJob {
-                worker,
-                fault_monitor,
-                stop_rx,
-            }),
-            stop_tx,
+        let faults = FaultReporting {
+            policy: fault_monitor.default_policy(),
+            monitor: fault_monitor,
         };
-        let root = start_root(projection, custodian, Box::new(keep_unread), custody)
-            .await
-            .map_err(|refusal| refusal.of(projection))?;
-        custody.track_internal_pre_family(root.running);
+        start_follower(projection, worker, faults, custody).await?;
         Ok(reader)
     }
 }
 
-/// Reported by the job when it stopped following the log.
-struct ProjectionEnded {
-    outcome: Result<FollowEnd, ProjectionFailure>,
-}
-
-type ProjectionEvent =
-    EventLayer<ShutdownRequested, EventLayer<ProjectionEnded, User<MailAddr, Never>>>;
-
-struct ProjectionJob<P, Backend, Codec>
+impl<P, Backend, Codec> LogFollower for ProjectionWorker<P, Backend, Codec>
 where
     P: Projector<State: Clone>,
     Backend: ProjectionBackend,
     Codec: ProjectionCodec<P>,
 {
-    worker: ProjectionWorker<P, Backend, Codec>,
-    fault_monitor: Arc<StoreFaultMonitor>,
-    stop_rx: watch::Receiver<bool>,
-}
-
-impl<P, Backend, Codec> CustodyRunnable<ProjectionEvent> for ProjectionJob<P, Backend, Codec>
-where
-    P: Projector<State: Clone>,
-    Backend: ProjectionBackend,
-    Codec: ProjectionCodec<P>,
-{
-    async fn run(self, control: ControlSender<ProjectionEvent>) {
-        let Self {
-            mut worker,
-            fault_monitor,
-            mut stop_rx,
-        } = self;
-        let stopped = pin!(wait_stopped(&mut stop_rx));
-        let outcome = worker.follow(FollowGoal::StopRequest, stopped).await;
-        if let Err(ProjectionFailure {
-            origin: FailureOrigin::Store,
-            ..
-        }) = &outcome
-        {
-            fault_monitor.escalate_fatal_fault();
-        }
-        let ended = EventLayer::Owned(ProjectionEnded { outcome });
-        let _custodian_already_retired = control.send(EventLayer::Inner(ended));
-    }
-}
-
-/// Owns one live projection and joins its final checkpoint before retiring.
-struct ProjectionCustodian<P, Backend, Codec>
-where
-    P: Projector<State: Clone>,
-    Backend: ProjectionBackend,
-    Codec: ProjectionCodec<P>,
-{
-    job: Option<ProjectionJob<P, Backend, Codec>>,
-    stop_tx: watch::Sender<bool>,
-}
-
-impl<P, Backend, Codec> Drop for ProjectionCustodian<P, Backend, Codec>
-where
-    P: Projector<State: Clone>,
-    Backend: ProjectionBackend,
-    Codec: ProjectionCodec<P>,
-{
-    fn drop(&mut self) {
-        self.stop_tx.send_replace(true);
-    }
-}
-
-impl<P, Backend, Codec> BehaviorBase for ProjectionCustodian<P, Backend, Codec>
-where
-    P: Projector<State: Clone>,
-    Backend: ProjectionBackend,
-    Codec: ProjectionCodec<P>,
-{
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl<P, Backend, Codec> Behavior for ProjectionCustodian<P, Backend, Codec>
-where
-    P: Projector<State: Clone>,
-    Backend: ProjectionBackend,
-    Codec: ProjectionCodec<P>,
-{
-    type Protocol = MessageProtocol<MailAddr, Never>;
-    type Event = ProjectionEvent;
-    type Sends = InterpreterRequests<CustodyTask<ProjectionJob<P, Backend, Codec>>>;
-    type Ph = Never;
-    type Error = SharedError;
-    type Birth = NoBirths;
-
-    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        Ok(match self.job.take() {
-            Some(job) => Actions::send(InterpreterRequests::one(CustodyTask::new(job))),
-            None => Actions::cont(),
-        })
-    }
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event {
-            // Retire only once the job reports its final checkpoint, so a
-            // failed one is not lost.
-            EventLayer::Owned(ShutdownRequested) => {
-                self.stop_tx.send_replace(true);
-                Ok(Actions::cont())
-            }
-            EventLayer::Inner(EventLayer::Owned(ProjectionEnded { outcome })) => match outcome {
-                Err(ProjectionFailure {
-                    origin: FailureOrigin::Store | FailureOrigin::ReadSidePanic,
-                    cause,
-                }) => Err(cause),
-                Ok(_)
-                | Err(ProjectionFailure {
-                    origin: FailureOrigin::ReadSideError,
-                    ..
-                }) => Ok(Actions::stop()),
-            },
-            EventLayer::Inner(EventLayer::Inner(user)) => match user.message {},
-        }
+    async fn follow_until(mut self, stopped: impl Future<Output = ()> + Send) -> FollowerEnd {
+        self.follow(FollowGoal::StopRequest, pin!(stopped))
+            .await
+            .into()
     }
 }
 
@@ -484,9 +356,24 @@ impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
     }
 }
 
+impl<P, Backend, Codec, Authority, Mig>
+    HostedOn<ConfiguredStore<Backend, Codec, Authority, Mig>, ProjectionHosting<P>>
+    for HostedProjection<P, Backend, Codec, Authority, Mig>
+where
+    P: Projector<State: Clone>,
+{
+    fn hosted(
+        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
+        hosting: ProjectionHosting<P>,
+    ) -> Self {
+        Self::new(store, hosting)
+    }
+}
+
 /// Application builder extended with one deferred [`App::projection_with`] or
 /// [`App::projection_built`] registration.
 pub type DeferredProjectionApp<
+    Build,
     P,
     Backend,
     Codec,
@@ -495,7 +382,14 @@ pub type DeferredProjectionApp<
     Identity,
     Authority = Infallible,
     Mig = NoMigration,
-> = DeferredEntryApp<HostedProjection<P, Backend, Codec, Authority, Mig>, Actors, Store, Identity>;
+> = DeferredEntryApp<
+    Build,
+    StoreHosting,
+    HostedProjection<P, Backend, Codec, Authority, Mig>,
+    Actors,
+    Store,
+    Identity,
+>;
 
 /// An application extended with one projection on the store it was configured with.
 type HostedOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity> = App<
@@ -505,16 +399,18 @@ type HostedOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity> = App<
 >;
 
 /// A deferred projection on the store `App` was configured with.
-type DeferredOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity> = DeferredProjectionApp<
-    P,
-    Backend,
-    Codec,
-    Actors,
-    ConfiguredStore<Backend, Codec, Authority, Mig>,
-    Identity,
-    Authority,
-    Mig,
->;
+type DeferredOnStore<Build, P, Backend, Codec, Authority, Mig, Actors, Identity> =
+    DeferredProjectionApp<
+        Build,
+        P,
+        Backend,
+        Codec,
+        Actors,
+        ConfiguredStore<Backend, Codec, Authority, Mig>,
+        Identity,
+        Authority,
+        Mig,
+    >;
 
 impl<Actors, Backend, Codec, Authority, Mig, Identity>
     App<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
@@ -537,7 +433,7 @@ where
     /// codec panic also leaves writes unaffected and records the panic message
     /// on [`ProjectionRef::failure`], while reporting the crash as an internal
     /// failure at shutdown. A store error follows the store's
-    /// [`StoreFaultEscalation`] and makes shutdown unclean.
+    /// [`StoreFaultEscalation`](crate::durable::StoreFaultEscalation) and makes shutdown unclean.
     pub fn projection<P>(
         self,
         hosting: ProjectionHosting<P>,
@@ -552,6 +448,7 @@ where
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 
@@ -560,7 +457,7 @@ where
     pub fn projection_with<P, Build>(
         self,
         build: Build,
-    ) -> DeferredOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> DeferredOnStore<Build, P, Backend, Codec, Authority, Mig, Actors, Identity>
     where
         P: Projector<State: Clone>,
         Codec: ProjectionCodec<P>,
@@ -577,21 +474,7 @@ where
             + Send
             + 'static,
     {
-        let store = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<
-                '_,
-                <Actors as Registrations<Identity>>::Entries,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-            > = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store,
-            };
-            HostedProjection::new(&store, build(&context))
-        }))
+        self.deferred_entry(build)
     }
 
     /// [`Self::projection`], built by a named [`StartupBuilder`].
@@ -601,7 +484,16 @@ where
     pub fn projection_built<P, Builder, Indices>(
         self,
         builder: Builder,
-    ) -> DeferredOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> DeferredOnStore<
+        BuiltBy<Builder, Indices>,
+        P,
+        Backend,
+        Codec,
+        Authority,
+        Mig,
+        Actors,
+        Identity,
+    >
     where
         P: Projector<State: Clone>,
         Codec: ProjectionCodec<P>,
@@ -616,20 +508,6 @@ where
             >,
         Indices: 'static,
     {
-        let store = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<
-                '_,
-                Actors,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-            > = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store,
-            };
-            HostedProjection::new(&store, builder.build(&context))
-        }))
+        self.deferred_entry(BuiltBy::new(builder))
     }
 }

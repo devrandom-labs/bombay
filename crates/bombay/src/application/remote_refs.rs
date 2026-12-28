@@ -3,7 +3,6 @@
 
 use core::fmt;
 use core::num::NonZeroU64;
-use core::ops::Deref;
 use core::time::Duration;
 
 use crate::ports::identity::{NodeAid, OperationPermission};
@@ -26,8 +25,14 @@ pub trait RemoteProtocol {
     /// The non-zero wire schema version advertised for this actor protocol (`DISC-03`).
     const SCHEMA_VERSION: NonZeroU64 = NonZeroU64::MIN;
 
-    /// The typed client projected by [`RemoteRef`].
-    type RemoteClient<Id: MeshIdentity>: From<RemoteCaller<Id>> + Clone + Send + Sync + 'static;
+    /// The typed client [`RemoteRef`] names.
+    type RemoteClient<Id: MeshIdentity>: From<RemoteCaller<Id>>
+        + AsRef<RemoteCaller<Id>>
+        + Clone
+        + fmt::Debug
+        + Send
+        + Sync
+        + 'static;
 
     /// The native operation permission required by `method`, or `None` when
     /// `method` is not exposed by this protocol.
@@ -50,117 +55,114 @@ pub trait RemoteProtocol {
 pub trait RemoteFanOutProtocol: RemoteProtocol {
     /// Typed fan-out client containing only `ReadOnly` methods.
     type RemoteFanOutClient<Id: MeshIdentity>: From<FanOutCaller<Id>>
+        + AsRef<FanOutCaller<Id>>
         + Clone
+        + fmt::Debug
         + Send
         + Sync
         + 'static;
 }
 
-/// Live typed authority over one actor protocol on one peer node.
+/// Live typed authority over one actor protocol on one peer node: the actor's
+/// generated remote client, whose methods mirror the actor's own and return
+/// `Result<Output, RemoteCallError<_>>`.
 ///
-/// Dereferences to the actor's generated remote client, whose methods mirror
-/// the actor's own and return `Result<Output, RemoteCallError<_>>`. Clones
-/// share the node's mesh and the target's discovered runtime.
-pub struct RemoteRef<A: RemoteProtocol, Id: MeshIdentity> {
-    caller: RemoteCaller<Id>,
-    client: A::RemoteClient<Id>,
-}
+/// Clones share the node's mesh and the target's discovered runtime. Options
+/// such as a call timeout are the methods of [`RemoteCallOptions`].
+pub type RemoteRef<A, Id> = <A as RemoteProtocol>::RemoteClient<Id>;
 
-impl<A: RemoteProtocol, Id: MeshIdentity> RemoteRef<A, Id> {
-    fn new(caller: RemoteCaller<Id>) -> Self {
-        Self {
-            client: caller.clone().into(),
-            caller,
-        }
-    }
-
-    pub(crate) fn from_caller(caller: RemoteCaller<Id>) -> Self {
-        Self::new(caller)
-    }
-
-    /// This reference with every call waiting at most `timeout` for its reply.
+/// Options of a remote client, each returning the client with one changed.
+///
+/// `#[bombay::actor(remote)]` also gives each generated client these methods
+/// directly, so only code generic over the client imports this trait.
+pub trait RemoteCallOptions<Id: MeshIdentity>:
+    From<RemoteCaller<Id>> + AsRef<RemoteCaller<Id>> + Sized
+{
+    /// This client with every call waiting at most `timeout` for its reply.
     ///
     /// An expired wait leaves the call uncertain, never refused.
     #[must_use]
-    pub fn with_timeout(self, timeout: Duration) -> Self {
-        Self::new(self.caller.with_timeout(timeout))
+    fn with_timeout(self, timeout: Duration) -> Self {
+        Self::from(self.as_ref().clone().with_timeout(timeout))
     }
 
     /// Require `schema_version` when validating the peer's discovery advertisement (`DISC-03`).
     #[must_use]
-    pub fn with_schema_version(self, schema_version: NonZeroU64) -> Self {
-        Self::new(self.caller.with_schema_version(schema_version))
+    fn with_schema_version(self, schema_version: NonZeroU64) -> Self {
+        Self::from(self.as_ref().clone().with_schema_version(schema_version))
     }
 
-    /// Route every call on this reference through the authenticated forwarding
+    /// Route every call of this client through the authenticated forwarding
     /// gateway `gateway` (`C -> G -> T`).
     #[must_use]
-    pub fn via(self, gateway: NodeAid) -> Self {
-        Self::new(self.caller.via(gateway))
+    fn via(self, gateway: NodeAid) -> Self {
+        Self::from(self.as_ref().clone().via(gateway))
     }
 
     /// Require the responder's authoritative ownership epoch to satisfy `epoch` (`QUERY-06`).
     #[must_use]
-    pub fn with_expected_epoch(self, epoch: ExpectedEpoch) -> Self {
-        Self::new(self.caller.with_expected_epoch(epoch))
+    fn with_expected_epoch(self, epoch: ExpectedEpoch) -> Self {
+        Self::from(self.as_ref().clone().with_expected_epoch(epoch))
     }
 
     /// Configure duplicate responder handling for single-target commands (`QUERY-02`).
     #[must_use]
-    pub fn with_duplicate_responder_policy(self, policy: DuplicateResponderPolicy) -> Self {
-        Self::new(self.caller.with_duplicate_responder_policy(policy))
+    fn with_duplicate_responder_policy(self, policy: DuplicateResponderPolicy) -> Self {
+        Self::from(
+            self.as_ref()
+                .clone()
+                .with_duplicate_responder_policy(policy),
+        )
     }
 
     /// Configure `Accepted -> Committed` milestone streaming for single-target commands (`QUERY-03`).
     #[must_use]
-    pub fn with_milestones(self, mode: MilestoneMode) -> Self {
-        Self::new(self.caller.with_milestones(mode))
+    fn with_milestones(self, mode: MilestoneMode) -> Self {
+        Self::from(self.as_ref().clone().with_milestones(mode))
     }
 
     /// Configure Bombay-owned post-verification consolidation for `&self` reads (`QUERY-03`).
     #[must_use]
-    pub fn with_read_consolidation(self, consolidation: ReadConsolidation) -> Self {
-        Self::new(self.caller.with_read_consolidation(consolidation))
+    fn with_read_consolidation(self, consolidation: ReadConsolidation) -> Self {
+        Self::from(self.as_ref().clone().with_read_consolidation(consolidation))
     }
 
     /// Borrow the underlying [`RemoteCaller`] for explicit milestone commands
     /// (`call_command_with_milestones`) or full read collection (`query_read`).
     #[must_use]
-    pub const fn remote_caller(&self) -> &RemoteCaller<Id> {
-        &self.caller
+    fn remote_caller(&self) -> &RemoteCaller<Id> {
+        self.as_ref()
     }
 }
 
-impl<A: RemoteProtocol, Id: MeshIdentity> Deref for RemoteRef<A, Id> {
-    type Target = A::RemoteClient<Id>;
+impl<Id, Client> RemoteCallOptions<Id> for Client
+where
+    Id: MeshIdentity,
+    Client: From<RemoteCaller<Id>> + AsRef<RemoteCaller<Id>>,
+{
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.client
+/// Options of a fan-out client.
+pub trait FanOutCallOptions<Id: MeshIdentity>:
+    From<FanOutCaller<Id>> + AsRef<FanOutCaller<Id>> + Sized
+{
+    /// Apply explicit fan-out target, consolidation, responder bound, epoch, and timeout options.
+    #[must_use]
+    fn with_options(self, options: FanOutReadOptions) -> Self {
+        Self::from(self.as_ref().clone().with_options(options))
     }
 }
 
-impl<A: RemoteProtocol, Id: MeshIdentity> Clone for RemoteRef<A, Id> {
-    fn clone(&self) -> Self {
-        Self {
-            caller: self.caller.clone(),
-            client: self.client.clone(),
-        }
-    }
-}
-
-impl<A: RemoteProtocol, Id: MeshIdentity> fmt::Debug for RemoteRef<A, Id> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteRef")
-            .field("actor", &core::any::type_name::<A>())
-            .field("caller", &self.caller)
-            .finish_non_exhaustive()
-    }
+impl<Id, Client> FanOutCallOptions<Id> for Client
+where
+    Id: MeshIdentity,
+    Client: From<FanOutCaller<Id>> + AsRef<FanOutCaller<Id>>,
+{
 }
 
 /// Live typed fan-out read handle across a validated bounded set of peer nodes (`QUERY-01..04`).
 ///
-/// Dereferences to `A::RemoteFanOutClient<Id>`, which projects only `ReadOnly`
+/// The generated `A::RemoteFanOutClient<Id>` projects only `ReadOnly`
 /// methods with `OperationPermission::Send`: a synchronous `&self` method, or an
 /// `async fn(&self)` marked `#[bombay(read_only)]`. Mutating (`&mut self`,
 /// unmarked `async fn(&self)` or `#[bombay(mutating)]`) and lifecycle (`stop` /
@@ -264,56 +266,7 @@ impl<A: RemoteProtocol, Id: MeshIdentity> fmt::Debug for RemoteRef<A, Id> {
 ///     let _ = fan_out.touch().await;
 /// }
 /// ```
-pub struct RemoteFanOutRef<A: RemoteFanOutProtocol, Id: MeshIdentity> {
-    caller: FanOutCaller<Id>,
-    client: A::RemoteFanOutClient<Id>,
-}
-
-impl<A: RemoteFanOutProtocol, Id: MeshIdentity> RemoteFanOutRef<A, Id> {
-    fn new(caller: FanOutCaller<Id>) -> Self {
-        Self {
-            client: caller.clone().into(),
-            caller,
-        }
-    }
-
-    pub(crate) fn from_caller(caller: FanOutCaller<Id>) -> Self {
-        Self::new(caller)
-    }
-
-    /// Apply explicit fan-out target, consolidation, responder bound, epoch, and timeout options.
-    #[must_use]
-    pub fn with_options(self, options: FanOutReadOptions) -> Self {
-        Self::new(self.caller.with_options(options))
-    }
-}
-
-impl<A: RemoteFanOutProtocol, Id: MeshIdentity> Deref for RemoteFanOutRef<A, Id> {
-    type Target = A::RemoteFanOutClient<Id>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.client
-    }
-}
-
-impl<A: RemoteFanOutProtocol, Id: MeshIdentity> Clone for RemoteFanOutRef<A, Id> {
-    fn clone(&self) -> Self {
-        Self {
-            caller: self.caller.clone(),
-            client: self.client.clone(),
-        }
-    }
-}
-
-impl<A: RemoteFanOutProtocol, Id: MeshIdentity> fmt::Debug for RemoteFanOutRef<A, Id> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteFanOutRef")
-            .field("actor", &core::any::type_name::<A>())
-            .field("caller", &self.caller)
-            .finish_non_exhaustive()
-    }
-}
+pub type RemoteFanOutRef<A, Id> = <A as RemoteFanOutProtocol>::RemoteFanOutClient<Id>;
 
 pub(crate) fn actor_operation_policy<A: RemoteProtocol>(method: &str) -> Option<OperationPolicy> {
     Some(OperationPolicy {

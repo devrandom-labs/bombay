@@ -1,0 +1,22 @@
+id: no-weak-proptest-config
+language: Rust
+severity: error
+message: Proptest suites must run at least 48 cases (256+ for state-machine reference models); lowering `with_cases` to hide slowness or edge-case failures is forbidden (`G5`).
+note: |-
+  Source: Formal Verification & Zero-Gaming Spec v1.5, §2 G5 & §4.2.
+  Fix: Use `ProptestConfig::with_cases(256)` (or the default 256 cases) instead of shrinking the sample size.
+files:
+  - crates/**/*.rs
+  - tests/**/*.rs
+rule:
+  any:
+    - kind: call_expression
+      regex: 'ProptestConfig::with_cases\(\s*([0-9]|[1-3][0-9]|4[0-7])(_u32|_usize)?\s*\)'
+    - kind: field_initializer
+      regex: '^cases\s*:\s*([0-9]|[1-3][0-9]|4[0-7])(_u32|_usize)?$'
+      inside:
+        kind: struct_expression
+        stopBy: end
+        has:
+          field: name
+          regex: 'ProptestConfig$'

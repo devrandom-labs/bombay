@@ -30,7 +30,7 @@ async fn two_threads_borrow_one_client_and_the_actor_processes_both_commands() {
     // Neither thread enters the runtime: each admission completes on its
     // first poll because the mailbox has capacity.
     let (first, second) = thread::scope(|scope| {
-        let client = &*counter;
+        let client = &counter;
         let first = scope.spawn(move || client.send(CounterMessage::Increment).now_or_never());
         let second = scope.spawn(move || client.send(CounterMessage::Increment).now_or_never());
         (

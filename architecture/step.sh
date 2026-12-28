@@ -481,6 +481,34 @@ design_findings() {
   )
 }
 
+ports_findings() (
+  # src/ports/ holds trait contracts and value types only, so its limits are
+  # zero and read the whole layer, not the branch's changed files.
+  set -eo pipefail
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  while IFS= read -rd '' entry; do
+    path=${entry#*$'\t'}
+    read -r mode _ blob <<< "${entry%%$'\t'*}"
+    if [[ $mode != 100* ]] || ! production_path "$path"; then continue; fi
+    [[ -f $work/mask.yml ]] || jq -n --arg dir "$here/design" '{ruleDirs: [$dir]}' > "$work/mask.yml"
+    hook_source "$blob" > "$work/source.rs"
+    mask_test_modules "$work/source.rs"
+    ast-grep scan --rule "$here/step-rules/ports.yml" --json=stream -- "$work/source.rs" |
+      jq -rs --arg file "$path" -f "$here/step-rules/ports.jq"
+  done < <(git ls-tree -r -z HEAD -- crates/bombay/src/ports)
+)
+
+ports=$(ports_findings)
+if [[ -n $ports ]]; then
+  echo 'error[thin-ports]: crates/bombay/src/ports/ holds more than contracts (zero Design: bypass):'
+  printf '%s\n' "$ports"
+  echo "note: Source: AGENTS.md, Replace, Don't Wrap & Thin-Ports Law."
+  echo '      Fix: move locks, tokio and async bodies to local/, remote/ or testing/, and re-export an'
+  echo '           implementation from its own layer. ports/ re-exports only ports/ and domain/ paths.'
+  failed=1
+fi
+
 design=$(design_findings)
 if [[ -n $design ]]; then
   printf '%s\n' "$design"

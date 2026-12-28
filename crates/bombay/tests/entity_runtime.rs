@@ -125,6 +125,9 @@ impl<I: Send + 'static> LocalEntityRuntime<I, u64> for TestRuntime {
             .join()
     }
 
+    /// A thread cannot be stopped from outside, so its task runs to its end.
+    fn abort(_: &Self::Task) {}
+
     async fn activate(
         &self,
         _: EntityId<I>,
@@ -243,6 +246,9 @@ impl LocalEntityRuntime<u64, MoveOnlyCommand> for RejectingMoveOnlyRuntime {
             .expect("the exact lifecycle task is joined once")
             .join()
     }
+
+    /// A thread cannot be stopped from outside, so its task runs to its end.
+    fn abort(_: &Self::Task) {}
 
     #[expect(
         clippy::unused_async_trait_impl,

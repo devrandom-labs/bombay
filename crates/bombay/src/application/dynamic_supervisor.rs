@@ -375,7 +375,7 @@ where
         };
         let supervisor: SettledDynamicSupervisor<Child, Key> =
             StopOnShutdown::new(SettledSupervisor::new(inner, started));
-        let root = start_root(name, supervisor, Box::new(keep_unread), custody)
+        let root = start_root(name, supervisor, keep_unread, custody)
             .await
             .map_err(|refusal| refusal.of(name))?;
         let directory = root.endpoint.established_recipient();
@@ -419,6 +419,7 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 }
@@ -763,7 +764,7 @@ where
                     return Ok(StartedChild {
                         key,
                         cancel,
-                        actor: ActorRef::new(client.into()),
+                        actor: client.into(),
                         endpoint,
                     });
                 }

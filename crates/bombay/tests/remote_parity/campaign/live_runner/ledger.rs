@@ -1,9 +1,9 @@
 //! C-05 over separate OS binaries: the caller crashes between its durable commit on `FjallStore`
-//! and the relay of the outbox intent, and a later caller generation relays it.
+//! and the relay of its job, and a later caller generation relays it.
 
 use std::collections::BTreeMap;
 
-use super::super::durable_evidence::{Credit, DrainedOutbox, DurableEvidence, RelayBacklog};
+use super::super::durable_evidence::{Credit, DrainedJobs, DurableEvidence, RelayBacklog};
 use super::super::fault::{Fault, FaultPlan, Peer, for_live};
 use super::super::law::{
     Attempt, AttemptOrigin, CallId, CallerOutcome, CampaignMethod, CampaignTranscript,
@@ -37,7 +37,7 @@ struct OpenCall {
 struct LedgerRun {
     cluster: LiveCluster,
     open: BTreeMap<CallId, OpenCall>,
-    drains: Vec<DrainedOutbox>,
+    drains: Vec<DrainedJobs>,
     now_ms: u64,
 }
 
@@ -68,7 +68,7 @@ impl LedgerRun {
         next_line(caller)
     }
 
-    /// Commit one credit and its outbox intent on the caller; nothing is relayed yet.
+    /// Commit one credit, whose event is its job, on the caller; nothing is relayed yet.
     fn commit(&mut self, by: u64) -> CallId {
         let call = self.cluster.alloc_call();
         self.cluster.schedule.push(LiveStep::Call(call));
@@ -95,11 +95,11 @@ impl LedgerRun {
             .now_ms
             .checked_add(DRAIN_STEP_MS)
             .expect("campaign authority time fits in u64");
-        let command = LiveCallerCommand::DrainOutbox {
+        let command = LiveCallerCommand::DrainJobs {
             now_ms: self.now_ms,
         };
-        let CampaignLine::OutboxDrained(drain) = self.caller_line(&command) else {
-            panic!("the caller must answer DrainOutbox with OutboxDrained");
+        let CampaignLine::JobsDrained(drain) = self.caller_line(&command) else {
+            panic!("the caller must answer DrainJobs with JobsDrained");
         };
         self.drains.push(drain.drained);
         for (call, open) in &mut self.open {
@@ -138,8 +138,8 @@ impl LedgerRun {
         }
     }
 
-    /// The host advertises its outbox again. A discovery push is `CongestionControl::Drop`, and
-    /// a caller that kept the advertisement published before `expose_outbox` refuses every relay
+    /// The host advertises its queue again. A discovery push is `CongestionControl::Drop`, and
+    /// a caller that kept the advertisement published before `expose_jobs` refuses every relay
     /// as `ProtocolNotAdvertised` without pulling a fresh one.
     fn republish(&mut self) {
         self.cluster
@@ -147,7 +147,7 @@ impl LedgerRun {
         self.cluster.schedule.push(LiveStep::DiscoveryRepublished);
     }
 
-    /// Relay after the heal until no row and no read is open, advertising the outbox again
+    /// Relay after the heal until no row and no read is open, advertising the queue again
     /// before each cycle that follows a backlog.
     fn drain_backlog(&mut self) {
         for _ in 0..BACKLOG_CYCLES {

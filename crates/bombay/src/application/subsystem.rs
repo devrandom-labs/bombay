@@ -1,10 +1,13 @@
 //! Named startup builders and reusable groups of registrations
 //! ([`App::actor_built`] and [`App::install`]).
 
-use super::App;
-use super::identity::ApplicationIdentity;
-use super::registration::{Registration, Registrations};
-use super::startup_context::{DeferredApp, StartupContext};
+use core::fmt;
+use core::marker::PhantomData;
+
+use super::identity::{AppIdentity, ApplicationIdentity};
+use super::registration::{Registration, Registrations, StartRegistrations};
+use super::startup_context::{BuildFrom, DeferredApp, StartupContext};
+use super::{App, Custody};
 
 /// A named type that builds one registration from every earlier registration.
 ///
@@ -88,8 +91,57 @@ where
     fn build(self, context: &StartupContext<'_, Actors, Store, Identity>) -> Self::Registration;
 }
 
+/// The build of a deferred registration made by a named [`StartupBuilder`].
+///
+/// The `Build` parameter of [`DeferredApp`] and of the other deferred application
+/// types for every method whose name ends in `_built`.
+pub struct BuiltBy<Builder, Indices> {
+    builder: Builder,
+    indices: PhantomData<fn() -> Indices>,
+}
+
+impl<Builder, Indices> BuiltBy<Builder, Indices> {
+    pub(crate) const fn new(builder: Builder) -> Self {
+        Self {
+            builder,
+            indices: PhantomData,
+        }
+    }
+}
+
+impl<Builder, Indices> fmt::Debug for BuiltBy<Builder, Indices> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BuiltBy")
+            .field("builder", &core::any::type_name::<Builder>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<Builder, Indices, Older, Store, Identity> BuildFrom<Older, Store, Identity>
+    for BuiltBy<Builder, Indices>
+where
+    Builder: StartupBuilder<Older, Store, Identity, Indices>,
+    Indices: 'static,
+    Older: Registrations<Identity>,
+    Identity: ApplicationIdentity,
+{
+    type Product = Builder::Registration;
+
+    fn build_from(
+        self,
+        older: &<Older as StartRegistrations>::Running,
+        custody: &Custody,
+        mesh: &<Identity as AppIdentity>::Running,
+    ) -> Builder::Registration {
+        self.builder
+            .build(&StartupContext::new(older, custody, mesh))
+    }
+}
+
 /// The application [`App::actor_built`] returns for `Builder`.
 pub type BuiltApp<Builder, Indices, Kind, Actors, Store, Identity> = DeferredApp<
+    BuiltBy<Builder, Indices>,
     <Builder as StartupBuilder<Actors, Store, Identity, Indices>>::Registration,
     Kind,
     Actors,
@@ -182,16 +234,7 @@ where
         Indices: 'static,
         Kind: 'static,
     {
-        let store_copy = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<'_, Actors, Store, Identity> = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store_copy,
-            };
-            builder.build(&context).entry(&store_copy)
-        }))
+        self.deferred_entry(BuiltBy::new(builder))
     }
 }
 

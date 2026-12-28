@@ -4,7 +4,6 @@ use core::any::Any;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::{Pin, pin};
-use core::time::Duration;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock};
@@ -16,21 +15,24 @@ use mnesis_store::checkpoint::{
     CheckpointWrite,
 };
 use mnesis_store::inbox::AuthorityChange;
-use mnesis_store::{PersistedEnvelope, RawEventStore, Step, Store, StreamKey, Subscription};
+use mnesis_store::{
+    PersistedEnvelope, RawEventStore, Step, Store, StoreError, StreamKey, Subscription,
+};
 use tokio::task::yield_now;
-use tokio::time::timeout;
 
 use crate::entity::Refusal;
 use crate::entity::durable::InterruptedBy;
-use crate::local::outbox_relay::OutboxRetryPolicy;
 use crate::local::snapshot::{Snapshot, SnapshotWriter};
 
 use super::super::aggregate::{EntityError, Handled, Uncertainty};
 use super::super::entities::Entities;
 use super::super::error_cause::SharedError;
-use super::super::ledger::{self, TransferError};
-use super::super::outbox::OutboxStreamAddressing;
+use super::super::fault_escalation::{StoreAnswer, classify};
+use super::super::follow::{DrainWindow, Paused, pause, store_backoff};
+use super::super::ledger::{self, AdvanceError, InboxFailure, TransferError};
+use super::super::namespace::StreamAddressing;
 use super::super::projection::worker::panic_detail;
+use super::super::retry::Backoff;
 use super::super::{AuthorityError, Decision, Hosted, HostingEpoch, PrepareError, Resolution};
 use super::cursor::{CURSOR_SCHEMA, CursorCounts, CursorKeys};
 use super::reaction::{ReactionContext, ReactionList, ReactionOrigin, Routed, Upstream};
@@ -40,9 +42,6 @@ use super::{DurableStoreBackend, SagaCursorStatus, SagaCursorView, SagaRef, Saga
 const MAX_READY_BATCH: usize = 256;
 /// How often a claim retries after another owner advanced the epoch underneath it.
 const MAX_CLAIM_ATTEMPTS: usize = 8;
-/// How long a stop request waits for a store that has not answered yet, once for the log
-/// item in flight and once for the final checkpoint.
-const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// The store position a cursor over `Backend` resumes from.
 type PositionOf<Backend> = <Backend as RawEventStore>::AllPosition;
@@ -61,15 +60,14 @@ pub(crate) enum CursorFailureOrigin {
     /// The store failed to read, wake or commit, or broke its ordering, ownership or
     /// receipt contract. The store family's fault policy applies.
     Store,
-    /// An upstream event, the cursor's own checkpoint, or an event or intent the saga
-    /// decided could not be decoded or encoded. The store is healthy and shutdown stays
-    /// clean.
+    /// An upstream event, the cursor's own checkpoint, or an event the saga decided could
+    /// not be decoded or encoded. The store is healthy and shutdown stays clean.
     Codec,
     /// This process cannot drive the saga any further, although the store is healthy: an
     /// exhausted identity, a permanent misconfiguration, or a refusal no retry resolves.
     /// Shutdown is unclean.
     Local,
-    /// A saga, correlator, router or codec callback panicked. The store is healthy and
+    /// A saga, correlator or codec callback panicked. The store is healthy and
     /// shutdown is unclean.
     Panic,
 }
@@ -143,7 +141,8 @@ pub(crate) enum CursorError {
 
 /// Why one pass over the log ended early.
 enum Interruption {
-    /// Another writer replaced the checkpoint under the same ownership epoch.
+    /// Another writer replaced the checkpoint under the same ownership epoch, or the store
+    /// proved that it applied nothing.
     Reload,
     /// A later owner claimed the cursor.
     Superseded,
@@ -156,6 +155,25 @@ impl From<CursorFailure> for Interruption {
     fn from(failure: CursorFailure) -> Self {
         Self::Failed(failure)
     }
+}
+
+impl Interruption {
+    /// Judge a bare store error by its provenance.
+    fn of_store(cause: impl StoreError) -> Self {
+        match classify(&cause) {
+            StoreAnswer::Repeat => Self::Reload,
+            StoreAnswer::Fault => CursorFailure::store(cause).into(),
+        }
+    }
+}
+
+/// What the store answered to one read of the checkpoint.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Loaded {
+    Resumed,
+    /// The store read nothing, for a passing cause.
+    Refused,
 }
 
 /// How far [`SagaWorker::follow`] follows the log.
@@ -245,19 +263,20 @@ impl<Id: Eq> SettledInstances<Id> {
 }
 
 /// Everything a saga cursor needs to claim, load and follow its log.
-pub(crate) struct SagaSource<S: Saga + Hosted, Backend, Codec, Reactions, Correlator, Router> {
+pub(crate) struct SagaSource<S: Saga + Hosted, Backend, Codec, Reactions, Correlator> {
     pub(crate) store: Store<Backend>,
     pub(crate) codec: Arc<Codec>,
     pub(crate) entities: Entities<S>,
     pub(crate) reactions: Reactions,
     /// Each reaction arm's resolved stream partition, in the arms' own order.
-    pub(crate) partitions: Vec<OutboxStreamAddressing>,
+    pub(crate) partitions: Vec<StreamAddressing>,
     pub(crate) correlator: Correlator,
-    pub(crate) router: Arc<Router>,
     pub(crate) keys: CursorKeys,
     pub(crate) checkpoint_every: NonZeroU64,
     /// How many instances the saga's Entity family hosts at once.
     pub(crate) residents: NonZeroUsize,
+    /// How long the item in flight and the final checkpoint may take after a stop request.
+    pub(crate) drain: DrainWindow,
 }
 
 /// Shares what a cursor publishes with its [`SagaRef`]s.
@@ -267,11 +286,11 @@ struct Publication {
 }
 
 /// One saga cursor: its ownership epoch, its checkpoint and what it published.
-pub(crate) struct SagaWorker<S: Saga + Hosted, Backend, Codec, Reactions, Correlator, Router>
+pub(crate) struct SagaWorker<S: Saga + Hosted, Backend, Codec, Reactions, Correlator>
 where
     Backend: DurableStoreBackend,
 {
-    source: SagaSource<S, Backend, Codec, Reactions, Correlator, Router>,
+    source: SagaSource<S, Backend, Codec, Reactions, Correlator>,
     settled: SettledInstances<S::Id>,
     /// The ownership epoch this cursor claimed at startup.
     epoch: HostingEpoch,
@@ -288,25 +307,23 @@ where
     unpublished: bool,
     /// Events left before the next cadence checkpoint.
     until_checkpoint: NonZeroU64,
-    /// Reloads since the last checkpoint this worker wrote.
-    reloads: u32,
+    /// The pause before the next reload; a written checkpoint resets it.
+    backoff: Backoff,
     publication: Publication,
 }
 
-impl<S, Backend, Codec, Reactions, Correlator, Router>
-    SagaWorker<S, Backend, Codec, Reactions, Correlator, Router>
+impl<S, Backend, Codec, Reactions, Correlator> SagaWorker<S, Backend, Codec, Reactions, Correlator>
 where
     S: Saga + Hosted,
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Reactions: ReactionList<S, Codec, Correlator, Router>,
+    Reactions: ReactionList<S, Codec, Correlator>,
     Correlator: Send + Sync + 'static,
-    Router: Send + Sync + 'static,
 {
     /// Load the checkpoint of the cursor claimed at `epoch`, cancelling promptly if `stop`
     /// resolves first.
     pub(crate) async fn open<Stop: Future<Output = ()> + Send>(
-        source: SagaSource<S, Backend, Codec, Reactions, Correlator, Router>,
+        source: SagaSource<S, Backend, Codec, Reactions, Correlator>,
         epoch: HostingEpoch,
         mut stop: Pin<&mut Stop>,
     ) -> Result<Option<Self>, CursorFailure> {
@@ -329,16 +346,19 @@ where
             last_refusal: None,
             status: SagaCursorStatus::CatchingUp,
             unpublished: false,
-            reloads: 0,
+            backoff: store_backoff(),
             publication: Publication {
                 writer,
                 failure: Arc::new(OnceLock::new()),
             },
         };
-        tokio::select! {
+        let loaded = tokio::select! {
             biased;
             () = stop.as_mut() => return Ok(None),
             loaded = worker.load() => loaded?,
+        };
+        if loaded == Loaded::Refused && worker.reload(stop).await? == Paused::StopRequested {
+            return Ok(None);
         }
         worker.publish();
         Ok(Some(worker))
@@ -397,19 +417,30 @@ where
                 Err(Interruption::Stopped) => return self.stop().await,
                 Err(Interruption::Reload) => {}
             }
-            self.reloads = self.reloads.saturating_add(1);
-            let backoff = OutboxRetryPolicy::standard().backoff_for_attempt(self.reloads);
-            tokio::select! {
-                biased;
-                () = stop.as_mut() => return Ok(FollowEnd::StopRequested),
-                () = tokio::time::sleep(backoff) => {}
-            }
-            tokio::select! {
-                biased;
-                () = stop.as_mut() => return Ok(FollowEnd::StopRequested),
-                loaded = self.load() => loaded?,
+            if self.reload(stop.as_mut()).await? == Paused::StopRequested {
+                return Ok(FollowEnd::StopRequested);
             }
             self.publish();
+        }
+    }
+
+    /// Pause, then load the checkpoint, until the store answers or `stop` resolves.
+    async fn reload<Stop: Future<Output = ()> + Send>(
+        &mut self,
+        mut stop: Pin<&mut Stop>,
+    ) -> Result<Paused, CursorFailure> {
+        loop {
+            if pause(&mut self.backoff, stop.as_mut()).await == Paused::StopRequested {
+                return Ok(Paused::StopRequested);
+            }
+            let loaded = tokio::select! {
+                biased;
+                () = stop.as_mut() => return Ok(Paused::StopRequested),
+                loaded = self.load() => loaded?,
+            };
+            if loaded == Loaded::Resumed {
+                return Ok(Paused::Elapsed);
+            }
         }
     }
 
@@ -421,7 +452,7 @@ where
     ) -> Result<FollowEnd, Interruption> {
         let log = Subscription::new(&self.source.store)
             .subscribe_all(self.position)
-            .map_err(CursorFailure::store)?;
+            .map_err(Interruption::of_store)?;
         let mut log = pin!(log);
         loop {
             let first = tokio::select! {
@@ -447,10 +478,10 @@ where
         }
     }
 
-    /// Step through one log item, giving an unanswered store [`STOP_GRACE`] once `stop`
+    /// Step through one log item, giving an unanswered store the drain window once `stop`
     /// resolves.
     ///
-    /// The grace keeps the cause of a store fault that itself requested the stop. The step
+    /// The window keeps the cause of a store fault that itself requested the stop. The step
     /// may be dropped at any await: a reaction still in flight is answered from its receipt
     /// by the next owner, and a checkpoint still in flight conflicts with the final one.
     async fn step_until_stopped<Stop: Future<Output = ()> + Send>(
@@ -458,15 +489,17 @@ where
         item: NextLogItem<Backend>,
         stop: Pin<&mut Stop>,
     ) -> Result<(), Interruption> {
+        let drain = self.source.drain.clone();
         let mut in_flight = pin!(self.step_log_item(item));
         tokio::select! {
             biased;
             stepped = in_flight.as_mut() => return stepped,
             () = stop => {}
         }
-        match timeout(STOP_GRACE, in_flight).await {
-            Ok(Err(interrupted)) => Err(interrupted),
-            Ok(Ok(())) | Err(_) => Err(Interruption::Stopped),
+        match drain.finish(in_flight).await {
+            // `stop` has resolved, so nothing may wait on it again, as a reload would.
+            Some(Ok(()) | Err(Interruption::Reload)) | None => Err(Interruption::Stopped),
+            Some(Err(interrupted)) => Err(interrupted),
         }
     }
 
@@ -474,7 +507,7 @@ where
         let Some(delivered) = item else {
             return Err(CursorFailure::store(CursorError::SubscriptionEnded).into());
         };
-        match delivered.map_err(CursorFailure::store)? {
+        match delivered.map_err(Interruption::of_store)? {
             Step::Event((position, stream, envelope)) => {
                 self.observe(position, &stream, &envelope).await
             }
@@ -527,7 +560,7 @@ where
         stream: &StreamKey,
         envelope: &PersistedEnvelope,
     ) -> Result<Disposition, Interruption> {
-        let mut resubmissions = 0_u32;
+        let mut backoff = store_backoff();
         loop {
             match self.attempt(stream, envelope).await? {
                 Attempt::Settled(disposition) => return Ok(disposition),
@@ -536,9 +569,7 @@ where
                 Attempt::Resubmit => {}
                 Attempt::Fenced => self.verify_ownership().await?,
             }
-            resubmissions = resubmissions.saturating_add(1);
-            let backoff = OutboxRetryPolicy::standard().backoff_for_attempt(resubmissions);
-            tokio::time::sleep(backoff).await;
+            tokio::time::sleep(backoff.failed()).await;
         }
     }
 
@@ -548,9 +579,8 @@ where
         envelope: &PersistedEnvelope,
     ) -> Result<Attempt, Interruption> {
         let context = ReactionContext {
-            codec: &self.source.codec,
+            codec: &*self.source.codec,
             correlator: &self.source.correlator,
-            router: &self.source.router,
         };
         let upstream = Upstream { stream, envelope };
         let routed = self
@@ -659,14 +689,15 @@ where
             Ok(revision) => {
                 self.revision = Some(revision);
                 self.flushed = Some(position);
-                self.reloads = 0;
+                self.backoff.succeeded();
                 Ok(())
             }
             Err(CheckpointError::Rejected(CheckpointRejection::Conflict { .. })) => {
                 self.verify_ownership().await?;
                 Err(Interruption::Reload)
             }
-            Err(CheckpointError::Store(cause)) => Err(CursorFailure::store(cause).into()),
+            Err(CheckpointError::NotApplied(_)) => Err(Interruption::Reload),
+            Err(CheckpointError::Store(cause)) => Err(Interruption::of_store(cause)),
             Err(other) => Err(CursorFailure::store(other).into()),
         }
     }
@@ -675,7 +706,14 @@ where
     async fn verify_ownership(&self) -> Result<(), Interruption> {
         let read = ledger::read_policy(self.source.store.raw(), &self.source.keys.lock, None)
             .await
-            .map_err(CursorFailure::store)?;
+            .map_err(|failure| match failure {
+                InboxFailure::NotApplied(_) => Interruption::Reload,
+                InboxFailure::Store(cause) => CursorFailure {
+                    origin: CursorFailureOrigin::Store,
+                    cause,
+                }
+                .into(),
+            })?;
         let claimed = self.epoch.get();
         match read.epoch {
             Some(current) if current == claimed => Ok(()),
@@ -685,14 +723,22 @@ where
     }
 
     /// Load the stored checkpoint and resume from it.
-    async fn load(&mut self) -> Result<(), CursorFailure> {
+    async fn load(&mut self) -> Result<Loaded, CursorFailure> {
         let hydrated = CheckpointStore::<Vec<u8>, PositionOf<Backend>>::hydrate_checkpoint(
             self.source.store.raw(),
             &self.source.keys.checkpoint,
             CURSOR_SCHEMA,
         )
-        .await
-        .map_err(CursorFailure::store)?;
+        .await;
+        let hydrated = match hydrated {
+            Ok(hydrated) => hydrated,
+            Err(cause) => {
+                return match classify(&cause) {
+                    StoreAnswer::Repeat => Ok(Loaded::Refused),
+                    StoreAnswer::Fault => Err(CursorFailure::store(cause)),
+                };
+            }
+        };
         match hydrated {
             CheckpointHydrated::Absent => {
                 self.revision = None;
@@ -716,21 +762,22 @@ where
         }
         self.flushed = self.position;
         self.until_checkpoint = self.source.checkpoint_every;
-        Ok(())
+        Ok(Loaded::Resumed)
     }
 
     /// Write the final checkpoint. When another writer replaced it, that writer's
     /// checkpoint stands and the next start resumes from it. When the store does not
-    /// answer within [`STOP_GRACE`], the next start resumes from the last checkpoint and
+    /// answer within the drain window, the next start resumes from the last checkpoint and
     /// answers the events after it from their receipts.
     async fn stop(&mut self) -> Result<FollowEnd, CursorFailure> {
         self.publish_settled();
-        match timeout(STOP_GRACE, self.write_checkpoint()).await {
-            Ok(Ok(()) | Err(Interruption::Reload | Interruption::Stopped)) | Err(_) => {
+        let drain = self.source.drain.clone();
+        match drain.finish(self.write_checkpoint()).await {
+            Some(Ok(()) | Err(Interruption::Reload | Interruption::Stopped)) | None => {
                 Ok(FollowEnd::StopRequested)
             }
-            Ok(Err(Interruption::Superseded)) => Ok(FollowEnd::Superseded),
-            Ok(Err(Interruption::Failed(failure))) => Err(failure),
+            Some(Err(Interruption::Superseded)) => Ok(FollowEnd::Superseded),
+            Some(Err(Interruption::Failed(failure))) => Err(failure),
         }
     }
 
@@ -763,11 +810,18 @@ pub(crate) async fn claim_cursor<Backend: DurableStoreBackend>(
     store: &Store<Backend>,
     lock: &StreamKey,
 ) -> Result<HostingEpoch, CursorFailure> {
+    let mut backoff = store_backoff();
     let mut prior = None;
-    for _ in 0..MAX_CLAIM_ATTEMPTS {
+    let mut lost = 0;
+    while lost < MAX_CLAIM_ATTEMPTS {
         match ledger::transfer(store.raw(), lock, prior).await {
             Ok(epoch) => return Ok(epoch),
-            Err(TransferError::Mismatch { current }) => prior = current,
+            // The epoch is unchanged, so the same claim is still the right one.
+            Err(TransferError::NotApplied(_)) => tokio::time::sleep(backoff.failed()).await,
+            Err(TransferError::Mismatch { current }) => {
+                prior = current;
+                lost += 1;
+            }
             Err(TransferError::Uncertain(cause)) => {
                 return Err(CursorFailure {
                     origin: CursorFailureOrigin::Store,
@@ -813,7 +867,9 @@ fn answered<S: Saga + Hosted>(
             | EntityError::Busy
             | EntityError::Refused(_)
             | EntityError::Declined
-            | EntityError::Interrupted(_),
+            | EntityError::Interrupted(_)
+            | EntityError::NotApplied(_)
+            | EntityError::Advance(AdvanceError::NotApplied(_)),
         ) => Ok(Attempt::Resubmit),
         Err(EntityError::Store(resolution)) => stopped(*resolution),
         Err(fault @ (EntityError::ReceiptMismatch { .. } | EntityError::StorePoisoned)) => {
@@ -829,10 +885,12 @@ fn answered<S: Saga + Hosted>(
 /// Classify the store evidence that stopped one submitted reaction.
 fn stopped<S: Saga + Hosted>(resolution: Resolution<S>) -> Result<Attempt, CursorFailure> {
     let origin = match resolution {
-        Resolution::Conflict { .. } | Resolution::PolicyChanged { .. } => {
+        Resolution::Conflict { .. }
+        | Resolution::PolicyChanged { .. }
+        | Resolution::NotApplied(_) => {
             return Ok(Attempt::Resubmit);
         }
-        Resolution::Prepare(PrepareError::Event(cause) | PrepareError::IntentEncode(cause)) => {
+        Resolution::Prepare(PrepareError::Event(cause)) => {
             return Err(CursorFailure::shared_codec(cause));
         }
         Resolution::Authority(ref refusal) => match permanent_refusal(refusal) {
@@ -858,7 +916,10 @@ const fn permanent_refusal(refusal: &AuthorityError) -> Option<CursorFailureOrig
         | AuthorityError::Observe(_)
         | AuthorityError::PlacementMap(_)
         | AuthorityError::Transfer {
-            cause: TransferError::Mismatch { .. } | TransferError::Uncertain(_),
+            cause:
+                TransferError::NotApplied(_)
+                | TransferError::Mismatch { .. }
+                | TransferError::Uncertain(_),
             ..
         } => None,
         AuthorityError::EpochRegressed { .. }

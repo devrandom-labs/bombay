@@ -1,4 +1,4 @@
-//! Distributed topic publishers, subscribers, capability services, and outbox
+//! Distributed topic publishers, subscribers, capability services, and job
 //! mesh exposure on [`App`], [`RunningApp`], and [`StartupContext`] (`feature = "remote"`).
 
 use core::fmt;
@@ -21,14 +21,15 @@ use super::{App, Custody, RunningApp, StartupContext};
 use crate::address::MailAddr;
 use crate::observe;
 use crate::ports::identity::{ActorName, IdentityNameError, NodeAid, ScopedActorId};
+use crate::ports::job::JobQueueName;
 use crate::ports::topic::{
     TopicCheckpointPort, TopicEffectEvent, TopicName, TopicPublisherConfig, TopicSubscriberConfig,
 };
 use crate::remote_adapter::{
-    DeferredTopicGate, Exposure, Mesh, MeshIdentity, MeshStartupError, OutboxExposure,
-    OutboxPeerResolver, OutboxResponder, RemoteCallError, TopicCapabilityService,
-    TopicPublishError, TopicPublisher, TopicSubscribeError, TopicSubscriber,
-    TopicSubscriberOpenRequest, TopicSubscriptionAdmission, ZenohOutboxTransport,
+    DeferredTopicGate, Exposure, JobExposure, JobResponder, Mesh, MeshIdentity, MeshStartupError,
+    RemoteCallError, TopicCapabilityService, TopicPublishError, TopicPublisher,
+    TopicSubscribeError, TopicSubscriber, TopicSubscriberOpenRequest, TopicSubscriptionAdmission,
+    ZenohJobTransport,
 };
 use crate::termination::Termination;
 
@@ -246,6 +247,7 @@ where
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 }
@@ -462,33 +464,34 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         ))
     }
 
-    /// Build a Layer 3 [`ZenohOutboxTransport`] backed by this application's live mTLS mesh.
+    /// The worker that sends each job to the peer `resolver` names, over this
+    /// application's mesh.
     #[must_use]
-    pub fn outbox_transport<Resolver: OutboxPeerResolver>(
+    pub fn job_transport<Resolver>(
         &self,
         resolver: Resolver,
-    ) -> ZenohOutboxTransport<<Identity as Meshed>::Id, Resolver>
+    ) -> ZenohJobTransport<<Identity as Meshed>::Id, Resolver>
     where
         Identity: Meshed,
     {
-        ZenohOutboxTransport::new(Arc::clone(Identity::mesh(&self.mesh)), resolver)
+        ZenohJobTransport::new(Arc::clone(Identity::mesh(&self.mesh)), resolver)
     }
 
-    /// Expose an inbound outbox delivery route on this application's live mTLS mesh.
+    /// Let peers send jobs of `queue` to `responder` over this application's mesh.
     ///
     /// # Errors
     ///
     /// Returns [`MeshStartupError`] if the route key or Zenoh queryable declaration fails.
-    pub async fn expose_outbox<R: OutboxResponder>(
+    pub async fn expose_jobs<R: JobResponder>(
         &self,
-        family: &str,
+        queue: &JobQueueName,
         responder: R,
-    ) -> Result<OutboxExposure<<Identity as Meshed>::Id>, MeshStartupError>
+    ) -> Result<JobExposure<<Identity as Meshed>::Id>, MeshStartupError>
     where
         Identity: Meshed,
     {
         Identity::mesh(&self.mesh)
-            .expose_outbox(family, responder)
+            .expose_jobs(queue, responder)
             .await
     }
 
@@ -591,15 +594,16 @@ impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
         ))
     }
 
-    /// Build a Layer 3 [`ZenohOutboxTransport`] backed by this application's live mTLS mesh (`B1`).
+    /// The worker that sends each job to the peer `resolver` names, over this
+    /// application's mesh. Give it to a queue registered with `App::job_queue_with`.
     #[must_use]
-    pub fn outbox_transport<Resolver: OutboxPeerResolver>(
+    pub fn job_transport<Resolver>(
         &self,
         resolver: Resolver,
-    ) -> ZenohOutboxTransport<<Identity as Meshed>::Id, Resolver>
+    ) -> ZenohJobTransport<<Identity as Meshed>::Id, Resolver>
     where
         Identity: Meshed,
     {
-        ZenohOutboxTransport::new(Arc::clone(Identity::mesh(self.mesh)), resolver)
+        ZenohJobTransport::new(Arc::clone(Identity::mesh(self.mesh)), resolver)
     }
 }

@@ -1,46 +1,42 @@
 //! Disk-backed table projections hosted on an application's store ([`App::table_projection`]).
 
-use core::any::{TypeId, type_name};
+use core::any::type_name;
 use core::convert::Infallible;
 use core::fmt;
+use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
 use std::sync::Arc;
 
-use behavior::{EventLayer, Here, Inside};
-use communication::ControlSender;
+use behavior::{Here, Inside};
 use mnesis_store::JsonCodec;
-use tokio::sync::watch;
 
 use super::custody::{ClaimedTable, StoreClaim};
-use super::durable_drivers::wait_stopped;
+use super::follower::{FaultReporting, FollowerEnd, LogFollower, start_follower};
 use super::identity::{AppIdentity, ApplicationIdentity};
 use super::projection::ProjectionRefusal;
-use super::projection_sink::{FollowerCustodian, FollowerCustodianEvent, FollowerEnded};
 use super::registration::{
     RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
-use super::root::start_root;
-use super::startup_context::{DeferredEntryApp, StartupContext};
-use super::state_table::{StateTableRefusal, spawn_state_table_custodian};
-use super::subsystem::StartupBuilder;
+use super::startup_context::{DeferredEntryApp, HostedOn, StartupContext, StoreHosting};
+use super::state_table::{StateTableRefusal, TableOpening};
+use super::subsystem::{BuiltBy, StartupBuilder};
 use super::{App, Custody, PreparedApp, RunningApp};
-use crate::capabilities::interpreters::CustodyRunnable;
-use crate::durable::ReadOnly;
-use crate::durable::fault_escalation::StoreFaultMonitor;
+use crate::durable::fault_escalation::needs_fault_withdrawal;
 use crate::durable::mnesis_port::FamilyPort;
-use crate::durable::projection::worker::{FailureOrigin, FollowEnd, FollowGoal, ProjectionFailure};
+use crate::durable::projection::worker::{FollowEnd, FollowGoal};
 use crate::durable::projection::{CheckpointId, StreamSelection};
 use crate::durable::projection_sink::SinkRef;
-use crate::durable::state_table::{ReadOnlyStateTable, StateTable, StateTableSchema};
+use crate::durable::state_table::{
+    ReadOnlyStateTable, StateTable, StateTableSchema, TableCapacity,
+};
 use crate::durable::table_projection::worker::TableProjectionWorker;
 use crate::durable::table_projection::{
     DeclaredTableChannel, DeclaredTableSpec, HasDeclaredTable, InvalidDeclaredTables,
     TableProjectionBackend, TableProjectionCodec, TableProjectionHosting, TableProjector,
     resolve_declared_tables,
 };
-use crate::durable::{ConfiguredStore, NoMigration, SharedError, StoreFaultEscalation};
-use crate::launch::keep_unread;
+use crate::durable::{ConfiguredStore, NoMigration, SharedError};
 
 /// Compile-time lookup key for a hosted [`TableProjector`] `P`.
 pub struct TableProjectionSlotKey<P>(PhantomData<fn() -> P>);
@@ -52,14 +48,15 @@ pub struct StartedTableProjection<P> {
 }
 
 impl<P> StartedTableProjection<P> {
-    fn projected_table<T: StateTableSchema>(&self) -> ReadOnlyStateTable<T> {
-        let wanted = TypeId::of::<T>();
-        let channel = self
-            .channels
-            .iter()
-            .find(|entry| entry.type_id == wanted)
-            .expect("compile-time HasDeclaredTable witness guarantees declared table channel");
-        StateTable::<T, ReadOnly>::new(channel.requests.clone(), channel.key.clone())
+    fn projected_table<T, TableIdx>(&self) -> ReadOnlyStateTable<T>
+    where
+        T: StateTableSchema,
+        P: TableProjector,
+        P::Tables: HasDeclaredTable<T, TableIdx>,
+    {
+        // The channels were opened from the declaration `POSITION` counts in.
+        let channel = &self.channels[<P::Tables as HasDeclaredTable<T, TableIdx>>::POSITION];
+        StateTable::new(channel.route.clone())
     }
 }
 
@@ -169,11 +166,14 @@ where
     }
 
     fn needs_fault_withdrawal(&self) -> bool {
-        self.store_family.fault_monitor.policy() == StoreFaultEscalation::FailClosedShutdown
+        needs_fault_withdrawal(self.store_family.fault_monitor.default_policy())
     }
 
-    fn store_claim(&self) -> Option<StoreClaim> {
-        let specs = self.declared_tables.as_ref().ok()?;
+    fn store_claims(&self) -> Vec<StoreClaim> {
+        let Ok(specs) = self.declared_tables.as_ref() else {
+            // `check` refuses an invalid table before anything starts.
+            return Vec::new();
+        };
         let tables = specs
             .iter()
             .map(|spec| ClaimedTable {
@@ -181,12 +181,12 @@ where
                 key: spec.key.clone(),
             })
             .collect();
-        Some(StoreClaim::TableProjection {
+        vec![StoreClaim::TableProjection {
             projection: type_name::<P>(),
             name: self.hosting.name().clone(),
             checkpoint: self.checkpoint.clone(),
             tables,
-        })
+        }]
     }
 
     async fn start(
@@ -198,23 +198,23 @@ where
         let specs = self.valid_tables()?.to_vec();
         let fault_monitor = Arc::clone(&self.store_family.fault_monitor);
         custody.attach_store_fault_monitor(&fault_monitor);
-        let in_flight = custody.host().mailbox_capacity;
+        let policy = fault_monitor.default_policy();
+        let capacity = TableCapacity::callers_only(custody.host().mailbox_capacity);
         let mut channels = Vec::with_capacity(specs.len());
         for spec in specs {
-            let requests = spawn_state_table_custodian(
-                spec.schema_name,
-                self.store_family.store.clone(),
-                spec.key.clone(),
-                Arc::clone(&fault_monitor),
-                in_flight,
-                custody,
-            )
+            let served = TableOpening {
+                label: spec.schema_name,
+                store: self.store_family.store.clone(),
+                table: spec.key,
+                policy,
+                monitor: Arc::clone(&fault_monitor),
+                capacity,
+            }
+            .serve(custody)
             .await?;
             channels.push(DeclaredTableChannel {
-                type_id: spec.type_id,
                 schema_name: spec.schema_name,
-                key: spec.key,
-                requests,
+                route: served.callers,
             });
         }
         let label = type_name::<P>();
@@ -255,56 +255,25 @@ where
             }
         }
         let sink_ref = worker.reader();
-        let custodian = FollowerCustodian::build(|stop_rx| TableProjectionJob {
-            worker,
-            fault_monitor,
-            stop_rx,
-        });
-        let root = start_root(label, custodian, Box::new(keep_unread), custody)
-            .await
-            .map_err(|refusal| refusal.of(label))?;
-        // Tracked after its `StateTableCustodian`s so `internal_pre_family`
-        // retires this worker first while its read custodians are still live.
-        custody.track_internal_pre_family(root.running);
+        let faults = FaultReporting {
+            policy: fault_monitor.default_policy(),
+            monitor: fault_monitor,
+        };
+        start_follower(label, worker, faults, custody).await?;
         Ok(StartedTableProjection { sink_ref, channels })
     }
 }
 
-struct TableProjectionJob<P, Backend, Codec>
+impl<P, Backend, Codec> LogFollower for TableProjectionWorker<P, Backend, Codec>
 where
     P: TableProjector,
     Backend: TableProjectionBackend,
     Codec: TableProjectionCodec<P>,
 {
-    worker: TableProjectionWorker<P, Backend, Codec>,
-    fault_monitor: Arc<StoreFaultMonitor>,
-    stop_rx: watch::Receiver<bool>,
-}
-
-impl<P, Backend, Codec> CustodyRunnable<FollowerCustodianEvent>
-    for TableProjectionJob<P, Backend, Codec>
-where
-    P: TableProjector,
-    Backend: TableProjectionBackend,
-    Codec: TableProjectionCodec<P>,
-{
-    async fn run(self, control: ControlSender<FollowerCustodianEvent>) {
-        let Self {
-            mut worker,
-            fault_monitor,
-            mut stop_rx,
-        } = self;
-        let stopped = pin!(wait_stopped(&mut stop_rx));
-        let outcome = worker.follow(FollowGoal::StopRequest, stopped).await;
-        if let Err(ProjectionFailure {
-            origin: FailureOrigin::Store,
-            ..
-        }) = &outcome
-        {
-            fault_monitor.escalate_fatal_fault();
-        }
-        let ended = EventLayer::Owned(FollowerEnded { outcome });
-        let _retired = control.send(EventLayer::Inner(ended));
+    async fn follow_until(mut self, stopped: impl Future<Output = ()> + Send) -> FollowerEnd {
+        self.follow(FollowGoal::StopRequest, pin!(stopped))
+            .await
+            .into()
     }
 }
 
@@ -404,7 +373,7 @@ where
     Older: StartRegistrations,
 {
     fn projected_table(running: &Self::Running) -> ReadOnlyStateTable<T> {
-        running.0.projected_table::<T>()
+        running.0.projected_table::<T, TableIdx>()
     }
 }
 
@@ -506,9 +475,24 @@ impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
     }
 }
 
+impl<P, Backend, Codec, Authority, Mig>
+    HostedOn<ConfiguredStore<Backend, Codec, Authority, Mig>, TableProjectionHosting<P>>
+    for HostedTableProjection<P, Backend, Codec, Authority, Mig>
+where
+    P: TableProjector,
+{
+    fn hosted(
+        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
+        hosting: TableProjectionHosting<P>,
+    ) -> Self {
+        Self::new(store, hosting)
+    }
+}
+
 /// Application builder extended with one deferred [`App::table_projection_with`]
 /// or [`App::table_projection_built`] registration.
 pub type DeferredTableProjectionApp<
+    Build,
     P,
     Backend,
     Codec,
@@ -518,6 +502,8 @@ pub type DeferredTableProjectionApp<
     Authority = Infallible,
     Mig = NoMigration,
 > = DeferredEntryApp<
+    Build,
+    StoreHosting,
     HostedTableProjection<P, Backend, Codec, Authority, Mig>,
     Actors,
     Store,
@@ -533,8 +519,9 @@ type HostedTableProjOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity>
     Identity,
 >;
 
-type DeferredTableProjOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity> =
+type DeferredTableProjOnStore<Build, P, Backend, Codec, Authority, Mig, Actors, Identity> =
     DeferredTableProjectionApp<
+        Build,
         P,
         Backend,
         Codec,
@@ -571,6 +558,7 @@ where
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 
@@ -578,7 +566,7 @@ where
     pub fn table_projection_with<P, Build>(
         self,
         build: Build,
-    ) -> DeferredTableProjOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> DeferredTableProjOnStore<Build, P, Backend, Codec, Authority, Mig, Actors, Identity>
     where
         P: TableProjector,
         Codec: TableProjectionCodec<P>,
@@ -595,28 +583,23 @@ where
             + Send
             + 'static,
     {
-        let store = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<
-                '_,
-                <Actors as Registrations<Identity>>::Entries,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-            > = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store,
-            };
-            HostedTableProjection::new(&store, build(&context))
-        }))
+        self.deferred_entry(build)
     }
 
     /// [`Self::table_projection`], built by a named [`StartupBuilder`].
     pub fn table_projection_built<P, Builder, Indices>(
         self,
         builder: Builder,
-    ) -> DeferredTableProjOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> DeferredTableProjOnStore<
+        BuiltBy<Builder, Indices>,
+        P,
+        Backend,
+        Codec,
+        Authority,
+        Mig,
+        Actors,
+        Identity,
+    >
     where
         P: TableProjector,
         Codec: TableProjectionCodec<P>,
@@ -631,20 +614,6 @@ where
             >,
         Indices: 'static,
     {
-        let store = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<
-                '_,
-                Actors,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-            > = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store,
-            };
-            HostedTableProjection::new(&store, builder.build(&context))
-        }))
+        self.deferred_entry(BuiltBy::new(builder))
     }
 }

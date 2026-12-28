@@ -13,7 +13,7 @@ use behavior::{
     AllocationRejection, EstablishedRecipient, Ingress, InjectEvent, Never, Protocol, User,
 };
 use behavior_actors::{Exit, ShutdownRejection, ShutdownRequested};
-use communication::{Consumer, ControlSender, Received, TrySendError, mailbox_channel};
+use communication::{Consumer, ControlSender, Mailbox, Received, TrySendError, mailbox_channel};
 use core::fmt;
 use core::future::Future;
 use std::sync::{Arc, Weak};
@@ -519,10 +519,15 @@ pub(crate) fn try_send_from<Target>(
 where
     Target: Protocol<Addr = MailAddr>,
 {
-    recipient
-        .clone()
-        .interpret(&mut ExtractLocalEndpoint)
-        .try_send_from(origin, message)
+    exact_endpoint(recipient).try_send_from(origin, message)
+}
+
+/// The live endpoint one exact recipient names, for a send on a chosen lane.
+pub(crate) fn exact_endpoint<Target>(recipient: &EstablishedRecipient<Target>) -> ActorRef<Target>
+where
+    Target: Protocol<Addr = MailAddr>,
+{
+    recipient.clone().interpret(&mut ExtractLocalEndpoint)
 }
 
 impl<Target> target_sealed::Sealed for EstablishedRecipient<Target> where
@@ -543,8 +548,7 @@ where
         origin: MailAddr,
         message: Self::Message,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        let mut interpreter = ExtractLocalEndpoint;
-        let endpoint = self.clone().interpret(&mut interpreter);
+        let endpoint = exact_endpoint(self);
         async move { endpoint.send_from(origin, message).await }
     }
 }
@@ -683,10 +687,12 @@ where
         let address = allocations
             .allocate()
             .map_err(ExternalActorError::Allocation)?;
-        let (control_liveness, owner, mailbox, receiver) =
-            mailbox_channel::<Never, User<MailAddr, P::Msg>>(communication::Config::new(
-                capacity.get(),
-            ));
+        let Mailbox {
+            control: control_liveness,
+            owner,
+            actor_ref: mailbox,
+            consumer: receiver,
+        } = mailbox_channel::<Never, User<MailAddr, P::Msg>>(capacity.config());
         let admission = Arc::new(Admission::new(owner));
         let (termination, observation) = pair();
         let endpoint =
@@ -767,7 +773,7 @@ where
     /// `None`. Receiving again can wait while the control lane remains open.
     pub async fn receive(&mut self) -> Option<User<MailAddr, P::Msg>> {
         match self.receiver.recv().await? {
-            Received::User(message) => Some(message),
+            Received::User { item, .. } => Some(item),
             Received::UserLaneClosed => None,
             Received::Control(never) => match never {},
         }

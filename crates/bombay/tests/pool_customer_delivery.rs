@@ -7,8 +7,8 @@ use behavior_actors::pool::router::{
     KeyedPool,
 };
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction,
+    PoolRecovery, SubmissionId, pool_worker,
 };
 use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
 use behavior_actors::{Exit, ReplyRoute};
@@ -27,6 +27,7 @@ use bombay::{
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{Notify, mpsc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,7 +36,7 @@ enum ShardRole {
     Unknown,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 struct ShardKey(&'static str);
 
 fn select_shard(key: &ShardKey) -> ShardRole {
@@ -274,6 +275,7 @@ fn build_immediate_keyed_pool(
     ShardKey,
     String,
     usize,
+    FailOnInterruption,
 > {
     router::new(
         |_: &ShardRole| WorkerSubmission::immediate(ImmediateShardWorker),
@@ -283,8 +285,9 @@ fn build_immediate_keyed_pool(
             startup: StartupLimit::new(1).expect("one activation"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
+            dwell: None,
             bindings: BindingCapacity::new(16).expect("positive binding capacity"),
-            interruption: Interruption::Fail,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         },
@@ -304,6 +307,7 @@ fn build_hold_keyed_pool(
     ShardKey,
     String,
     usize,
+    FailOnInterruption,
 > {
     router::new(
         |_: &ShardRole| WorkerSubmission::immediate(HoldShardWorker::new()),
@@ -313,8 +317,9 @@ fn build_hold_keyed_pool(
             startup: StartupLimit::new(1).expect("one activation"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
+            dwell: None,
             bindings: BindingCapacity::new(16).expect("positive binding capacity"),
-            interruption: Interruption::Fail,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         },
@@ -338,6 +343,7 @@ async fn submit_keyed(
                 ShardKey(key),
                 String::from(payload),
                 route,
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -456,8 +462,10 @@ fn assert_batch_outcomes(
                 let inserted = rejected_subs.insert(submission.get());
                 assert!(inserted, "duplicate Rejected submission {submission:?}");
             }
-            KeyedOutcome::ReturnedQueued { .. } | KeyedOutcome::ReturnedAssigned { .. } => {
-                panic!("unexpected returned outcome during slow-customer backpressure")
+            KeyedOutcome::ReturnedQueued { .. }
+            | KeyedOutcome::ReturnedAssigned { .. }
+            | KeyedOutcome::AssignedFailed { .. } => {
+                panic!("unexpected returned or failed outcome during slow-customer backpressure")
             }
         }
     }
@@ -494,6 +502,7 @@ fn spawn_backpressure_batch(
                         ShardKey("acct-slow"),
                         String::from(payload),
                         route.clone(),
+                        Admission::at(Instant::now()),
                     ),
                 )
                 .await
@@ -511,6 +520,7 @@ fn spawn_backpressure_batch(
                         ShardKey("unknown-slow"),
                         String::from("reject-me"),
                         route.clone(),
+                        Admission::at(Instant::now()),
                     ),
                 )
                 .await

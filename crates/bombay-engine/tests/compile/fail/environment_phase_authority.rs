@@ -5,7 +5,9 @@ use behavior::{
     Actions, Behavior, BehaviorActed, ClassifySettlement, Interpretation, MailAddr, Never,
     NoBirths, SettlementStatus, SourceCustody, User,
 };
-use bombay_engine::{ActionsOf, ActiveEnvironment, Environment};
+use bombay_engine::{
+    ActionsOf, Activated, Activation, ActiveEnvironment, Environment, RetirementLoans,
+};
 
 struct Definition;
 
@@ -46,9 +48,7 @@ impl Environment<Definition> for Prepared {
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<Definition>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, Definition>>,
     ) {
         if received.is_some() || actions.is_none() {
             return;
@@ -58,7 +58,10 @@ impl Environment<Definition> for Prepared {
         };
         drop(actions.take());
         drop(owner);
-        *received = Some(Ok((Active, Interpretation::Complete(Settlement))));
+        *received = Some(Ok(Activated {
+            active: Active,
+            interpretation: Interpretation::Complete(Settlement),
+        }));
     }
 
     async fn retire(
@@ -116,18 +119,17 @@ impl ActiveEnvironment<Definition> for Active {
         ControlFlow::Continue(())
     }
 
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<Definition>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<
-            ControlFlow<Self::RetirementRequest, Option<<Definition as Behavior>::Event>>,
-        >,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, Definition>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some() || environment.is_none() {
             return;
         }

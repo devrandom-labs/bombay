@@ -4,25 +4,35 @@ mod actor;
 #[cfg(feature = "durable")]
 mod aggregate;
 mod answer;
+mod batch_pool;
 pub mod blocking;
+mod call_error;
+pub mod calls;
 mod custody;
 #[cfg(feature = "durable")]
-mod durable_drivers;
+pub(crate) mod durable_state;
 mod dynamic_supervisor;
 mod endpoint;
+#[cfg(feature = "durable")]
+pub(crate) mod follower;
 #[cfg(feature = "axum")]
 mod http;
 mod identity;
 mod inspect;
+#[cfg(feature = "durable")]
+pub(crate) mod job_queue;
 mod keyed_pool;
 mod lifecycle;
 mod periodic;
 mod pool;
+mod pool_job;
 mod pool_lifecycle;
 #[cfg(feature = "durable")]
 pub(crate) mod projection;
 #[cfg(feature = "durable")]
 pub(crate) mod projection_sink;
+mod pubsub;
+mod rate_limited;
 mod registration;
 #[cfg(feature = "remote")]
 mod remote;
@@ -39,10 +49,12 @@ mod routed;
 pub(crate) mod runtime;
 #[cfg(feature = "durable")]
 pub(crate) mod saga;
+mod shutdown_budget;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) mod signal;
 pub(crate) mod snapshot;
 mod startup_context;
+mod stash;
 #[cfg(feature = "durable")]
 pub(crate) mod state_table;
 mod subsystem;
@@ -51,6 +63,8 @@ mod supervisor_group;
 #[cfg(feature = "durable")]
 pub(crate) mod table_projection;
 pub mod time;
+#[cfg(all(feature = "remote", feature = "durable"))]
+mod topic_producer;
 mod virtual_actors;
 mod vital_signs;
 
@@ -60,18 +74,16 @@ pub use crate::interface::{
 };
 pub use crate::local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use actor::{
-    ActorRef, BehaviorOf, CastCalls, ForwardCalls, LocalCallError, LocalClient, LocalTrySendError,
-    MessageOf, MethodActor, MethodCalls, MethodEvent, ProtocolOf, RegisteredActor, TryTellCalls,
+    ActorRef, BehaviorOf, CallLanes, CastCalls, FlowCalls, ForwardCalls, LocalCallError,
+    LocalClient, LocalTrySendError, MessageOf, MethodActor, MethodCalls, MethodEvent, ProtocolOf,
+    RegisteredActor, TryTellCalls,
 };
 #[cfg(feature = "durable")]
 pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
 pub use answer::{
     ActorAnswer, ActorContinuation, Answer, CallReply, IntoMethodAnswer, PipeRefusal, ReplyHandle,
 };
-#[cfg(feature = "durable")]
-pub use durable_drivers::{
-    ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver, NoReminderDriver,
-};
+pub use batch_pool::{BatchCalls, BatchPooled, BatchedCall};
 pub use dynamic_supervisor::{
     DynamicStopError, DynamicSupervisorEntry, DynamicSupervisorError, DynamicSupervisorKey,
     DynamicSupervisorPolicy, DynamicSupervisorRef, HasDynamicSupervisor, StartedChild,
@@ -91,7 +103,11 @@ pub use keyed_pool::{
 };
 pub use lifecycle::{AppLifecycle, PreparedApp, ShutdownSignal};
 pub use periodic::{InitialTick, PeriodicActor, TickAction};
-pub use pool::{OverloadPolicy, Pooled};
+pub use pool::{FairPooled, OverloadPolicy, Pooled};
+pub use pubsub::{
+    HasPubSub, HostedPubSub, PubSubError, PubSubHosting, PubSubRef, PubSubSubscription, Published,
+};
+pub use rate_limited::{FlowOf, RateLimited};
 pub use registration::{ActorRegistration, HasActor, Registration, Registrations, StartupError};
 #[cfg(feature = "remote")]
 pub use remote::{
@@ -99,7 +115,10 @@ pub use remote::{
     KeyedActorTarget, KeyedRemoteActor, Meshed, RemoteActor, RemoteFanOutActor,
 };
 #[cfg(feature = "remote")]
-pub use remote_refs::{RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef};
+pub use remote_refs::{
+    FanOutCallOptions, RemoteCallOptions, RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol,
+    RemoteRef,
+};
 #[cfg(feature = "remote")]
 pub use remote_topic::{
     HasTopicPublisher, TopicPublisherApp, TopicPublisherKey, TopicPublisherRegistration,
@@ -109,25 +128,30 @@ pub use remote_topic_actor::{
     IgnoredNotices, TopicAction, TopicActor, TopicActorRegistration, TopicNotice,
 };
 pub use root::LaunchError;
+pub use shutdown_budget::{ShutdownBudget, ShutdownBudgetError};
 pub use startup_context::{DeferredApp, DeferredRegistration, StartupContext};
-pub use subsystem::{AppSubsystem, BuiltApp, StartupBuilder};
+pub use stash::{StashingActor, UnstashedCalls};
+pub use subsystem::{AppSubsystem, BuiltApp, BuiltBy, StartupBuilder};
 pub use supervision::Supervised;
 pub use supervisor_group::{
     Declared, EmptySupervisorGroup, FirstMember, FromFactory, FromGroup, GroupContext, GroupMember,
     GroupRoster, HasPeer, InGroup, MorePeers, NextMember, NoMembers, OnePeer, SupervisionStrategy,
     SupervisorGroup, SupervisorGroupRegistration,
 };
+#[cfg(all(feature = "remote", feature = "durable"))]
+pub use topic_producer::{TopicEvent, TopicProducer};
 #[cfg(feature = "remote")]
 pub use virtual_actors::ExposedVirtualActors;
 pub use virtual_actors::{
-    DefaultVirtualFactory, HasVirtualActors, VirtualActorFactory, VirtualActorPolicy,
-    VirtualActorRecovery, VirtualActors, VirtualActorsKey, VirtualActorsRegistration,
-    VirtualActorsSpec,
+    DefaultVirtualFactory, HasVirtualActors, LedgerOverflow, VirtualActorFactory,
+    VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsKey,
+    VirtualActorsRegistration, VirtualActorsSpec,
 };
 
 use core::any::type_name;
 use core::fmt;
 use core::future::Future;
+use core::marker::PhantomData;
 use std::sync::Arc;
 
 use behavior::Protocol;
@@ -142,9 +166,9 @@ use crate::local::endpoint::ActorRef as Endpoint;
 use crate::local::reply::{ApplicationCallResult, Reply};
 use crate::terminal::ShutdownReport;
 use crate::topology::AppSpaces;
-pub(crate) use custody::{Custody, JoinAfter, Retired, RunningActor, ShutdownRequest};
+pub(crate) use custody::{Custody, JoinAfter, Retired, RunningActor};
 use custody::{NodeVitalSigns, Unjoined};
-use identity::{AppIdentity, CloseFailure, exposure_refused};
+use identity::{AppIdentity, CloseFailure};
 use registration::{Launch, SelectActor, StartRegistrations};
 use root::{RootBehavior, RootHost};
 
@@ -171,6 +195,7 @@ pub struct App<Actors = (), Store = (), Identity = ()> {
     identity: Identity,
     allocations: ApplicationAddresses,
     mailbox_capacity: MailboxCapacity,
+    shutdown_budget: ShutdownBudget,
 }
 
 impl App {
@@ -182,6 +207,7 @@ impl App {
             identity: (),
             allocations: ApplicationAddresses::new(),
             mailbox_capacity: MailboxCapacity::default(),
+            shutdown_budget: ShutdownBudget::default(),
         }
     }
 }
@@ -190,6 +216,16 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
     /// Bound every actor mailbox this application creates.
     pub const fn mailbox_capacity(mut self, capacity: MailboxCapacity) -> Self {
         self.mailbox_capacity = capacity;
+        self
+    }
+
+    /// Bound how long retirement may take, instead of
+    /// [`ShutdownBudget::standard`].
+    ///
+    /// What has not retired by then is abandoned and named by
+    /// [`ShutdownReport::abandoned`], which makes the shutdown unclean.
+    pub const fn shutdown_budget(mut self, budget: ShutdownBudget) -> Self {
+        self.shutdown_budget = budget;
         self
     }
 
@@ -227,6 +263,7 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 
@@ -263,18 +300,22 @@ where
     Identity: AppIdentity,
 {
     async fn start_with_exposure(
-        actors: Actors,
-        store: Store,
-        identity: Identity,
-        allocations: ApplicationAddresses,
-        mailbox_capacity: MailboxCapacity,
+        self,
         exposure: StartupExposure,
     ) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
+        let Self {
+            actors,
+            store: _,
+            identity,
+            allocations,
+            mailbox_capacity,
+            shutdown_budget,
+        } = self;
         let executor = Handle::try_current().map_err(StartupError::NoRuntime)?;
         if let Err(refusal) = actors.check_entries() {
             return Err(refusal.after_retiring(Retired::empty()));
         }
-        let mut mesh = identity.open().await?;
+        let mesh = identity.open().await?;
         if matches!(exposure, StartupExposure::Defer) {
             Identity::set_exposure_deferred(&mesh, true);
         }
@@ -291,6 +332,7 @@ where
                 #[cfg(feature = "durable")]
                 identity: Identity::host_identity(&mesh),
             },
+            shutdown_budget,
         );
         #[cfg(feature = "durable")]
         if actors.needs_fault_withdrawal() {
@@ -312,22 +354,16 @@ where
                 return Err(refusal.after_retiring(custody.retire().await));
             }
         };
-        if matches!(exposure, StartupExposure::Immediate)
-            && let Err(refusal) = Identity::expose::<Actors>(&mut mesh, &actors).await
-        {
-            // Every route declared so far is withdrawn and its accepted calls
-            // answered before any actor retires. The startup error reports
-            // the refusal; a close failure after it changes nothing the
-            // caller can act on.
-            let _closed = Identity::close(mesh).await;
-            return Err(exposure_refused(refusal, custody.retire().await));
-        }
-        Ok(RunningApp {
+        let app = RunningApp {
             custody,
             actors,
             mesh,
-            store,
-        })
+            _store: PhantomData,
+        };
+        match exposure {
+            StartupExposure::Immediate => lifecycle::expose_started(app).await,
+            StartupExposure::Defer => Ok(app),
+        }
     }
 
     /// Start every registration in order on the current Tokio runtime without
@@ -347,25 +383,8 @@ where
         self,
     ) -> impl Future<Output = Result<PreparedApp<Actors, Store, Identity>, StartupError>> + Send
     {
-        let Self {
-            actors,
-            store,
-            identity,
-            allocations,
-            mailbox_capacity,
-        } = self;
-        async move {
-            let inner = Box::pin(Self::start_with_exposure(
-                actors,
-                store,
-                identity,
-                allocations,
-                mailbox_capacity,
-                StartupExposure::Defer,
-            ))
-            .await?;
-            Ok(PreparedApp { inner })
-        }
+        let starting = Box::pin(self.start_with_exposure(StartupExposure::Defer));
+        async move { starting.await.map(|inner| PreparedApp { inner }) }
     }
 
     /// Start every registration in order on the current Tokio runtime.
@@ -383,21 +402,7 @@ where
         self,
     ) -> impl Future<Output = Result<RunningApp<Actors, Store, Identity>, StartupError>> + Send
     {
-        let Self {
-            actors,
-            store,
-            identity,
-            allocations,
-            mailbox_capacity,
-        } = self;
-        Box::pin(Self::start_with_exposure(
-            actors,
-            store,
-            identity,
-            allocations,
-            mailbox_capacity,
-            StartupExposure::Immediate,
-        ))
+        Box::pin(self.start_with_exposure(StartupExposure::Immediate))
     }
 }
 
@@ -421,6 +426,7 @@ impl<Actors, Store, Identity> fmt::Debug for App<Actors, Store, Identity> {
             .field("store", &type_name::<Store>())
             .field("identity", &type_name::<Identity>())
             .field("mailbox_capacity", &self.mailbox_capacity)
+            .field("shutdown_budget", &self.shutdown_budget)
             .finish_non_exhaustive()
     }
 }
@@ -428,7 +434,8 @@ impl<Actors, Store, Identity> fmt::Debug for App<Actors, Store, Identity> {
 /// A started application: typed access to its actors and its shutdown.
 ///
 /// Dropping this value without [`shutdown`](Self::shutdown) cancels every
-/// actor without waiting for retirement.
+/// actor without waiting for retirement. Its job queues, projections and sagas
+/// stop too; a job attempt that already runs still ends first.
 #[must_use = "a running application retires its actors only through shutdown"]
 #[allow(
     private_bounds,
@@ -438,14 +445,12 @@ pub struct RunningApp<Actors: StartRegistrations = (), Store = (), Identity: App
     custody: Custody,
     actors: <Actors as StartRegistrations>::Running,
     /// [`shutdown`](RunningApp::shutdown) withdraws every route, answering
-    /// accepted calls, and closes the mesh session before any actor retires.
+    /// accepted calls, before any actor retires, and closes the mesh session
+    /// once all of them have.
     mesh: Identity::Running,
-    /// The configured store, read by the durable outbox and reminder getters.
-    #[cfg_attr(
-        not(feature = "durable"),
-        allow(dead_code, reason = "only durable getters read the store")
-    )]
-    store: Store,
+    /// The configured store. Only its type is read: it names the store a
+    /// registration is looked up on.
+    _store: PhantomData<fn() -> Store>,
 }
 
 /// A cloneable request to stop a running application's serving loop.
@@ -489,7 +494,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let app = App::new().actor(Counter::default()).start().await?;
-    /// let counter: ActorRef<Counter> = app.actor();
+    /// let counter = app.actor::<Counter, _>();
     /// assert_eq!(counter.value().await?, 0);
     /// # app.shutdown().await?;
     /// # Ok(())
@@ -505,11 +510,9 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         A: RegisteredActor,
         Actors: HasActor<A, Index>,
     {
-        ActorRef::new(
-            <Actors as SelectActor<A, Index>>::started(&self.actors)
-                .client
-                .clone(),
-        )
+        <Actors as SelectActor<A, Index>>::started(&self.actors)
+            .client
+            .clone()
     }
 
     /// Call one actor recipient and wait for its
@@ -610,13 +613,15 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// join each before requesting the next.
     ///
     /// With an identity, every exposed route is withdrawn and its accepted
-    /// calls answered, and the mesh session closed, before any actor retires.
+    /// calls answered before any actor retires. The mesh session closes after
+    /// the last one did, so an actor still reaches its peers while it retires.
     ///
     /// # Errors
     /// Returns [`ShutdownError::Unjoined`] when the runtime lost an actor's
     /// join before any retirement evidence existed, or
     /// [`ShutdownError::Unclean`] when any actor retired with failures or
-    /// without established retirement. Both carry the complete report.
+    /// without established retirement, or the [`ShutdownBudget`] ran out on an
+    /// entry. Both carry the complete report.
     pub async fn shutdown(self) -> Result<(), ShutdownError> {
         lifecycle::shutdown_parts::<Identity>(self.custody, self.mesh).await
     }
@@ -762,7 +767,7 @@ mod tests {
 
     use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
     use super::registration::StartRegistrations;
-    use super::{App, ApplicationAddresses, MailboxCapacity, StartupError};
+    use super::{App, ApplicationAddresses, MailboxCapacity, ShutdownBudget, StartupError};
 
     type EventLog = Arc<Mutex<Vec<&'static str>>>;
 
@@ -861,6 +866,7 @@ mod tests {
             },
             allocations: ApplicationAddresses::new(),
             mailbox_capacity: MailboxCapacity::default(),
+            shutdown_budget: ShutdownBudget::default(),
         };
         let refused = app
             .actor(StartedActor {
@@ -1013,6 +1019,7 @@ mod tests {
             identity: (),
             allocations: ApplicationAddresses::from_next(u64::MAX - consumed),
             mailbox_capacity: MailboxCapacity::default(),
+            shutdown_budget: ShutdownBudget::default(),
         };
         let refused = app
             .actor(StartedActor {

@@ -10,8 +10,8 @@ use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
 use bombay::pool::queue::{self, FifoCommand, FifoOutcome, FifoPool};
 use bombay::pool::{
-    Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
-    SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
+    RetryOnInterruption, SubmissionId, pool_worker,
 };
 use bombay::prelude::{Exit, MailAddr};
 use bombay::worker::{
@@ -23,6 +23,7 @@ use bombay::{
     WorkerPreparationStart,
 };
 use std::collections::VecDeque;
+use std::time::Instant;
 use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,6 +134,7 @@ type Pool = FifoPool<
     u8,
     u16,
     ExactReplies,
+    RetryOnInterruption,
 >;
 
 type Outcomes = MessageProtocol<MailAddr, FifoOutcome<WorkerRole, u8, u16>>;
@@ -168,7 +170,8 @@ async fn closed_replacement_source_stops_the_pool_after_its_original_worker_comp
                 },
             ),
             backlog: BacklogCapacity::new(8),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -181,7 +184,12 @@ async fn closed_replacement_source_stops_the_pool_after_its_original_worker_comp
     caller
         .send(
             &root.established_recipient(),
-            FifoCommand::submit(SubmissionId::new(41), 8, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(41),
+                8,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("job admitted");

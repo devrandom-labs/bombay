@@ -14,7 +14,7 @@ use super::custody::StoreClaim;
 use super::identity::{AppIdentity, ApplicationIdentity};
 use super::root::{
     InterpretedHost, LaunchError, LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot,
-    start_root_on,
+    start_root_on, start_root_with_host,
 };
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
@@ -109,13 +109,6 @@ where
 /// One registered actor's started client and termination observation.
 pub(crate) struct Started<A: RegisteredActor> {
     pub(crate) client: A::Client,
-    #[cfg_attr(
-        not(feature = "remote"),
-        expect(
-            dead_code,
-            reason = "topic handles observe registered actor termination under the remote feature"
-        )
-    )]
     pub(crate) termination: Observation<Termination<MailAddr>>,
 }
 
@@ -141,10 +134,10 @@ pub(crate) trait StartEntry<Identity: AppIdentity = ()>: RegistrationSlot {
     /// Refuse an entry that cannot start, before anything starts.
     fn check(&self) -> Result<(), StartupRefusal>;
 
-    /// What this entry holds exclusively in the application's store.
+    /// Everything this entry holds exclusively in the application's store.
     #[cfg(feature = "durable")]
-    fn store_claim(&self) -> Option<StoreClaim> {
-        None
+    fn store_claims(&self) -> Vec<StoreClaim> {
+        Vec::new()
     }
 
     #[cfg(feature = "durable")]
@@ -432,8 +425,9 @@ where
         let (newest, older) = self;
         older.admit_store_claim(claim)?;
         newest
-            .store_claim()
-            .map_or(Ok(()), |held| held.admit(claim))
+            .store_claims()
+            .iter()
+            .try_for_each(|held| held.admit(claim))
     }
 
     #[cfg(feature = "durable")]
@@ -447,9 +441,10 @@ where
         older.check_entries()?;
         Self::check_slot_static()?;
         #[cfg(feature = "durable")]
-        if let Some(claim) = newest.store_claim() {
-            older.admit_store_claim(&claim)?;
-        }
+        newest
+            .store_claims()
+            .iter()
+            .try_for_each(|claim| older.admit_store_claim(claim))?;
         newest.check()
     }
 
@@ -461,9 +456,10 @@ where
         let (newest, older) = self;
         let older = Box::pin(older.start_with_identity(custody, mesh)).await?;
         #[cfg(feature = "durable")]
-        if let Some(claim) = newest.store_claim() {
-            custody.claim_store(claim)?;
-        }
+        newest
+            .store_claims()
+            .into_iter()
+            .try_for_each(|claim| custody.claim_store(claim))?;
         let newest = newest.start(custody, mesh).await?;
         Ok((newest, older))
     }
@@ -582,20 +578,14 @@ where
     A::Behavior: LaunchOn<Host> + ShutdownLane<Outermost>,
     Host: Send + Sync + 'static,
 {
-    register_behavior::<A, _, _>(
-        registered.into_behavior(),
-        Box::new(A::settle_unread),
-        host,
-        custody,
-    )
-    .await
+    register_behavior::<A, _, _>(registered.into_behavior(), A::settle_unread, host, custody).await
 }
 
 /// Start `behavior` as the one root of actor `A` on `host`, settling its unread
 /// mailbox with `settle`, and keep its client and export root.
 pub(crate) async fn register_behavior<A, B, Host>(
     behavior: B,
-    settle: SettleUnread<B>,
+    settle: impl SettleUnread<B>,
     host: Arc<Host>,
     custody: &mut Custody,
 ) -> Result<Started<A>, StartupRefusal>
@@ -605,7 +595,8 @@ where
     Host: Send + Sync + 'static,
 {
     let actor = actor_name::<A>();
-    let root = start_root_on::<_, _, Outermost>(actor, behavior, host, settle, custody)
+    let root_host = custody.host().with_lanes(A::MAILBOX_LANES);
+    let root = start_root_with_host::<_, _, Outermost>(actor, behavior, host, settle, &root_host)
         .await
         .map_err(|refusal| refusal.of(actor))?;
     let client = LocalClient::<A>::new(
@@ -639,13 +630,7 @@ where
         custody: &Custody,
     ) -> impl Future<Output = Result<StartedRoot<Self>, LaunchError>> + Send {
         let host = Arc::clone(&custody.host().spaces);
-        start_root_on::<_, _, Path>(
-            actor_name::<Self>(),
-            self,
-            host,
-            Box::new(keep_unread),
-            custody,
-        )
+        start_root_on::<_, _, Path>(actor_name::<Self>(), self, host, keep_unread, custody)
     }
 }
 
@@ -659,12 +644,6 @@ where
         custody: &Custody,
     ) -> impl Future<Output = Result<StartedRoot<B>, LaunchError>> + Send {
         let (behavior, host) = hosted(self, custody);
-        start_root_on::<_, _, Path>(
-            actor_name::<B>(),
-            behavior,
-            host,
-            Box::new(keep_unread),
-            custody,
-        )
+        start_root_on::<_, _, Path>(actor_name::<B>(), behavior, host, keep_unread, custody)
     }
 }

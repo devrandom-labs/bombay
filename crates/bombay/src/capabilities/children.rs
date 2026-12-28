@@ -7,12 +7,14 @@ use crate::local::environment::{LocalActivationRejection, PrivateCommitment};
 use crate::observe::Observation;
 use crate::terminal::{LocalOutcome, RetirementNotificationError};
 use crate::termination::Termination;
+use crate::topology::{FindSpace, ResolveSpaces, TargetProtocols};
 use crate::{
     ActorFailureAssessment, ActorNotificationReceipts, ActorRetirementReport, RetirementAssessment,
 };
 use behavior::{
-    Behavior, BehaviorSettlements, BirthMode, ChildHead, ChildOccurrenceMember,
-    ChildOccurrenceShape, ChildOccurrences, ChildTail, CreationId, CreationKind, Never, Protocol,
+    Behavior, BehaviorSettlements, BirthMode, BirthProtocol, ChildHead, ChildOccurrenceMember,
+    ChildOccurrenceProduct, ChildOccurrenceShape, ChildOccurrences, ChildTail, CreationId,
+    CreationKind, LogicalDeliveryProtocols, Never, Protocol,
 };
 use bombay_engine::DriverError;
 use communication::ControlSender;
@@ -25,11 +27,13 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
 use tokio::task::JoinError;
 
-impl ChildOccurrenceShape for RuntimeChildBindings {
-    type Empty = NoChildBindings;
+impl<Targets: TargetProtocols> ChildOccurrenceShape for RuntimeChildBindings<Targets> {
+    type Empty = LogicalTargets<Targets>;
 }
-impl<Position, Child, Tail> ChildOccurrenceMember<Position, Child, Tail> for RuntimeChildBindings
+impl<Position, Child, Tail, Targets> ChildOccurrenceMember<Position, Child, Tail>
+    for RuntimeChildBindings<Targets>
 where
+    Targets: TargetProtocols,
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     type Member = ChildBinding<Position, Child, Tail>;
@@ -42,6 +46,48 @@ pub(crate) trait ChildBindingsIn<Creator, Scope> {
 impl<Creator, Scope> ChildBindingsIn<Creator, Scope> for NoChildBindings {
     fn new_in(_: &Scope) -> Self {
         Self
+    }
+}
+
+impl<Creator, Scope, Targets> ChildBindingsIn<Creator, Scope> for LogicalTargets<Targets>
+where
+    Targets: ResolveSpaces<Scope>,
+{
+    fn new_in(spaces: &Scope) -> Self {
+        Self {
+            spaces: Targets::resolve(spaces),
+        }
+    }
+}
+
+impl FindSpace for NoChildBindings {
+    fn find<P>(&self) -> Option<&ActorSpace<P>>
+    where
+        P: Protocol + 'static,
+    {
+        None
+    }
+}
+
+impl<Targets: TargetProtocols> FindSpace for LogicalTargets<Targets> {
+    fn find<P>(&self) -> Option<&ActorSpace<P>>
+    where
+        P: Protocol + 'static,
+    {
+        self.spaces.find()
+    }
+}
+
+impl<Position, Child, Tail> FindSpace for ChildBinding<Position, Child, Tail>
+where
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+    Tail: FindSpace,
+{
+    fn find<P>(&self) -> Option<&ActorSpace<P>>
+    where
+        P: Protocol + 'static,
+    {
+        self.tail.as_ref()?.find()
     }
 }
 
@@ -294,6 +340,33 @@ impl RetireChildTasks for NoChildBindings {
     }
 }
 
+impl<Targets> RetireChildTasks for LogicalTargets<Targets>
+where
+    Targets: TargetProtocols<Spaces: Send>,
+{
+    fn request_retirement(&mut self) {}
+
+    async fn receive_retirement(
+        bindings: &mut Option<Self>,
+        _descendant_report: &mut ActorRetirementReport,
+        _retirement_failures: &mut Vec<Box<dyn Any + Send>>,
+    ) {
+        *bindings = None;
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Defer trait-port work and owned inputs until the future is polled."
+    )]
+    #[cfg(test)]
+    async fn retire_child_tasks(self) -> ActorRetirementReport {
+        ActorRetirementReport::new(
+            RetirementAssessment::Established,
+            ActorFailureAssessment::NoFailuresFound,
+        )
+    }
+}
+
 impl<Position, Child, Tail> RetireChildTasks for ChildBinding<Position, Child, Tail>
 where
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
@@ -317,11 +390,13 @@ where
                 .get_mut(id)
                 .expect("ordered child creation retains its owned binding");
             match binding {
-                CreationBinding::Starting { task, .. }
-                | CreationBinding::RetiringStartup {
-                    custody: StartupRetirement { task, .. },
-                } => {
+                CreationBinding::Starting { task, .. } => {
                     if let Some(task) = task {
+                        task.request_retirement();
+                    }
+                }
+                CreationBinding::RetiringStartup { custody } => {
+                    if let Some(task) = &mut custody.task {
                         task.request_retirement();
                     }
                 }
@@ -462,11 +537,11 @@ where
             self.creations.insert(
                 id,
                 CreationBinding::RetiringStartup {
-                    custody: StartupRetirement {
+                    custody: Box::new(StartupRetirement {
                         task,
                         received: None,
                         termination_notification: None,
-                    },
+                    }),
                 },
             );
         }
@@ -510,14 +585,12 @@ where
                         descendant_report.with_failures(ActorFailureAssessment::FailuresFound);
                 }
             }
-            CreationBinding::RetiringStartup {
-                custody:
-                    StartupRetirement {
-                        task,
-                        received,
-                        termination_notification,
-                    },
-            } => {
+            CreationBinding::RetiringStartup { custody } => {
+                let StartupRetirement {
+                    task,
+                    received,
+                    termination_notification,
+                } = &mut **custody;
                 OwnedTask::receive_retirement(task, received, termination_notification).await;
                 if task.is_some() || received.is_none() || termination_notification.is_none() {
                     return None;
@@ -549,11 +622,43 @@ where
 
 type ChildNode<Owner> = <<Owner as Behavior>::Birth as BirthMode>::Child;
 
-/// Bombay's runtime binding representation for one direct-child birth node.
-pub(crate) struct RuntimeChildBindings;
+/// The owner's own protocol, in which it observes peers, then the protocols
+/// its sends name logically.
+type TargetsOf<Owner> = BirthProtocol<
+    <Owner as Behavior>::Protocol,
+    <<Owner as Behavior>::Sends as LogicalDeliveryProtocols>::Protocols,
+>;
 
-/// Exact binding product for the direct children of `Owner`.
-pub(crate) type ChildBindings<Owner> = ChildOccurrences<ChildNode<Owner>, RuntimeChildBindings>;
+/// Bombay's runtime binding representation for one direct-child birth node,
+/// ending in the owner's logical `Targets`.
+pub(crate) struct RuntimeChildBindings<Targets> {
+    targets: PhantomData<fn() -> Targets>,
+}
+
+/// A behavior whose direct children and logical targets the runtime can bind.
+pub(crate) trait BindActor: Behavior {
+    /// One binding per direct child, then the resolved logical targets.
+    type Bindings;
+}
+
+impl<Owner> BindActor for Owner
+where
+    Owner: Behavior<Sends: LogicalDeliveryProtocols>,
+    TargetsOf<Owner>: TargetProtocols,
+    ChildNode<Owner>: ChildOccurrenceProduct<RuntimeChildBindings<TargetsOf<Owner>>>,
+{
+    type Bindings = ChildOccurrences<ChildNode<Owner>, RuntimeChildBindings<TargetsOf<Owner>>>;
+}
+
+/// Exact binding product of `Owner`: its direct children, then the namespaces
+/// its logical sends resolve in.
+pub(crate) type ChildBindings<Owner> = <Owner as BindActor>::Bindings;
+
+/// The namespaces one actor's logical sends resolve in, found once when the
+/// actor is constructed. It ends the actor's direct-child binding product.
+pub(crate) struct LogicalTargets<Targets: TargetProtocols> {
+    spaces: Targets::Spaces,
+}
 
 /// End of one creator's direct-child binding product.
 #[derive(Default)]
@@ -591,7 +696,7 @@ where
         task: Option<OwnedTask<Child, ()>>,
     },
     RetiringStartup {
-        custody: StartupRetirement<Child>,
+        custody: Box<StartupRetirement<Child>>,
     },
     Established {
         kind: CreationKind,
@@ -611,6 +716,22 @@ where
         termination_notification: Result<(), RetirementNotificationError>,
         retirement_report: ActorRetirementReport,
     },
+}
+
+impl<Child> CreationBinding<Child>
+where
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+{
+    /// The raw startup retirement this binding holds, if it holds one.
+    pub(crate) fn into_startup_retirement(self) -> Option<StartupRetirement<Child>> {
+        match self {
+            Self::RetiringStartup { custody } => Some(*custody),
+            Self::Starting { .. }
+            | Self::Established { .. }
+            | Self::Rejected
+            | Self::StartupRejected { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -697,11 +818,11 @@ mod tests {
             &mut bindings.creation_order,
             second,
             CreationBinding::RetiringStartup {
-                custody: StartupRetirement {
+                custody: Box::new(StartupRetirement {
                     task: Some(later.task),
                     received: None,
                     termination_notification: None,
-                },
+                }),
             },
         );
         assert_eq!(bindings.creation_order, [first, second]);

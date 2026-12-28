@@ -1,10 +1,11 @@
-use super::super::super::outbox_protocol_name;
+use super::super::super::job_protocol_name;
 use super::super::control::startup_refusal;
 use super::*;
+use crate::local::active_grant::{ActiveGrantError, ReconcileOutcome};
+use crate::ports::job::JobQueueName;
 use crate::ports::placement::{
-    ActiveGrantError, AuthorityClock, FenceRefusal, GrantRenewal, MembershipRefusal,
-    OwnedEligibilityRefusal, OwnedPlacementRefusal, PlacementClaim, PlacementPortError,
-    ReconcileOutcome,
+    AuthorityClock, FenceRefusal, GrantRenewal, MembershipRefusal, OwnedEligibilityRefusal,
+    OwnedPlacementRefusal, PlacementClaim, PlacementPortError,
 };
 use core::time::Duration;
 use tokio::sync::Notify;
@@ -579,16 +580,17 @@ fn advertisable_protocols_narrow_the_inner_selection() {
 }
 
 #[tokio::test]
-async fn an_outbox_binding_refuses_the_session() {
+async fn a_job_binding_refuses_the_session() {
     let authority = open_authority();
-    let mut outbox = counter_binding();
-    outbox.protocol = outbox_protocol_name("ledger").expect("valid outbox protocol");
+    let mut job = counter_binding();
+    job.protocol = job_protocol_name(&JobQueueName::new("ledger").expect("valid queue name"))
+        .expect("valid job protocol");
     let identity = PlacedMeshIdentity::new(
         simulated(HOST_AID),
         Arc::clone(&authority),
         PlacedMeshConfig::standard()
             .with_startup_mode(StartupPlacementMode::Standby)
-            .with_binding(outbox),
+            .with_binding(job),
     );
     assert_eq!(
         start(&identity, &[]).await,
@@ -600,7 +602,7 @@ async fn an_outbox_binding_refuses_the_session() {
 #[tokio::test]
 async fn a_binding_on_any_slash_protocol_refuses_the_session() {
     let authority = open_authority();
-    for name in ["outbox/a/b", "outbox/", "a/b"] {
+    for name in ["job/a/b", "job/", "a/b"] {
         let mut slashed = counter_binding();
         slashed.protocol = protocol(name);
         let identity = PlacedMeshIdentity::new(
@@ -925,14 +927,15 @@ async fn a_refused_outer_session_abandons_the_prepared_inner_session() {
         PlacedMeshConfig::standard(),
     );
     let inner_control = inner.control();
-    let mut outbox = counter_binding();
-    outbox.protocol = outbox_protocol_name("ledger").expect("valid outbox protocol");
+    let mut job = counter_binding();
+    job.protocol = job_protocol_name(&JobQueueName::new("ledger").expect("valid queue name"))
+        .expect("valid job protocol");
     let outer = PlacedMeshIdentity::new(
         inner,
         Arc::clone(&authority),
         PlacedMeshConfig::standard()
             .with_startup_mode(StartupPlacementMode::Standby)
-            .with_binding(outbox),
+            .with_binding(job),
     );
     let refused = start(&outer, &["Counter"]).await;
     assert_eq!(refused, Err(AuthorizationRefusal::Hosting));

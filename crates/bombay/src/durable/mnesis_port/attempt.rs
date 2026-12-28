@@ -2,17 +2,15 @@
 
 use mnesis::Version;
 use mnesis_store::StreamKey;
-use mnesis_store::inbox::{CommandLookup, PolicyInbox, PolicyRevision};
-
-use crate::entity::EntityId;
+use mnesis_store::inbox::{CommandLookup, PolicyRevision};
 
 use super::super::command::record::{self, RecordedLookup};
-use super::super::command::{self, OutboxPrepareContext, PrepareInput};
+use super::super::command::{self, PrepareInput};
 use super::super::family_port::ErasedCommand;
 use super::super::ledger::{self, Fence, Submission};
 use super::super::placement::Assignments;
 use super::super::replay::SnapshotPolicy;
-use super::super::{CommandOffer, DeduplicationStop, EventCodec, Hosted};
+use super::super::{CommandOffer, DeduplicationStop, DurableStoreBackend, EventCodec, Hosted};
 use super::{
     Cache, Claim, Execution, IdOf, Mnesis, ProgressOf, RecordError, Resolution, Run, RunOf, Writer,
 };
@@ -27,7 +25,7 @@ struct SubmitFence<'a> {
 
 impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
@@ -43,7 +41,7 @@ where
     ) -> Result<Submission<Backend::AllPosition>, RunOf<A>> {
         let epoch = fence_state.claim.epoch();
         let expected = prepared.write().expected;
-        let mut stale_policy_retries = 0usize;
+        let mut stale_policy_retries = 0..MAX_STALE_POLICY_RETRIES;
         loop {
             let write = prepared.write();
             let fence = Fence {
@@ -58,7 +56,7 @@ where
                 return Ok(submission);
             };
             if execution.offer.command.retention_generation().is_some()
-                || stale_policy_retries >= MAX_STALE_POLICY_RETRIES
+                || stale_policy_retries.next().is_none()
             {
                 return Ok(Submission::StalePolicy(point));
             }
@@ -70,25 +68,17 @@ where
                 return Ok(Submission::Conflict { actual: fresh.head });
             }
             execution.revision = fresh.revision;
-            stale_policy_retries += 1;
             self.admit(fence_state.claim).await?;
         }
     }
 
     pub(in crate::durable) async fn attempt(
         &self,
-        id: &EntityId<IdOf<A>>,
         writer: &mut Writer<A>,
         mut execution: Execution<'_, '_>,
         command: ErasedCommand<A>,
         progress: &mut ProgressOf<A>,
     ) -> RunOf<A> {
-        let epoch = writer.claim.epoch();
-        let origin_scope = execution
-            .offer
-            .command
-            .has_event_metadata()
-            .then(|| self.outbox_scope(id));
         let Writer {
             claim,
             floor,
@@ -104,10 +94,6 @@ where
             offer: execution.offer.command,
             command,
             receipts: self.receipts,
-            outbox: origin_scope.as_ref().map(|scope| OutboxPrepareContext {
-                origin_scope: scope,
-                epoch,
-            }),
         }) {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(cause)) => return Run::Done(Resolution::Rejected(cause)),
@@ -139,7 +125,7 @@ where
             let command::Confirmed { answer, cache } = prepared.confirm(receipt);
             let receipt_check = cache.as_ref().map(drop).map_err(|cause| *cause);
             if receipt_check.is_err() {
-                self.escalate_fatal_fault();
+                self.report_store_fault();
             }
             let version = answer.receipt.version;
             progress.settle(Resolution::Committed {
@@ -181,7 +167,9 @@ where
         progress: &mut ProgressOf<A>,
     ) -> RunOf<A> {
         let replacement = match &result {
-            Submission::StaleAuthority { .. } | Submission::StalePolicy(_) => None,
+            Submission::StaleAuthority { .. }
+            | Submission::StalePolicy(_)
+            | Submission::NotApplied(_) => None,
             _ => Some(Cache::Reload),
         };
         // The saga cursor resubmits an uncertain reaction under the same receipt key until the
@@ -243,14 +231,14 @@ where
         match run {
             Run::Done(result) => {
                 if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 progress.settle(result);
                 Run::Settled
             }
             Run::Drain(result) => {
                 if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 progress.settle(result);
                 Run::SettledDrain
@@ -287,6 +275,7 @@ where
             Submission::Invalid(cause) => {
                 return Run::Drain(Resolution::Inbox(cause));
             }
+            Submission::NotApplied(cause) => Resolution::NotApplied(cause),
             Submission::Uncertain(cause) => Resolution::Uncertain(cause),
             Submission::StalePolicy(point) => {
                 if let Err(run) = Self::check_writer(writer, point.epoch, point.head) {

@@ -18,7 +18,7 @@ use application_support::{retired, retired_clean, within};
 use bombay::NoExposedActors;
 use bombay::durable::{
     CommittedBatch, Decision, DurableStoreBackend, EntityRef, ExpectedEntry, ExpiredCursor,
-    ExpiredPage, ExpiryTick, MAX_TABLE_BATCH_MUTATIONS, Namespace, ProjectedEvent,
+    ExpiredPage, ExpiryTick, KeyConflict, MAX_TABLE_BATCH_MUTATIONS, Namespace, ProjectedEvent,
     ProjectionHosting, ProjectionOwner, ProjectionProgress, ProjectionRef, ProjectionSchemaPolicy,
     ProjectionSink, ProjectionSinkHosting, ProjectionStatus, ProjectionTables, ReadOnlyStateTable,
     ScanLimit, SingleTable, SinkCatchUpError, SinkRef, StateTable, StateTableError,
@@ -44,12 +44,14 @@ use mnesis_store::checkpoint::{
 };
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::projection::Projector;
+use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::table::{
-    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, StateTableStore, TableError,
+    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, StateTableStore,
+    TableBatchesError, TableError,
 };
 use mnesis_store::{
     AllWatermarkStore, AppendError, PendingBatch, RawEventStore, Store, StreamKey, WakeSource,
@@ -341,10 +343,28 @@ impl FaultyTableStore {
             release_rx,
         }
     }
+
+    /// Fail, unwind or hold a table commit before it reaches the inner store.
+    async fn disturb_commit(&self) -> Result<(), InMemoryStoreError> {
+        match self.mode.load(Ordering::Acquire) {
+            TABLE_FAULT_COMMIT_STORE => return Err(InMemoryStoreError::CorruptVersion),
+            TABLE_FAULT_PANIC_COMMIT => {
+                panic!("deliberate state table commit_table_batch adapter panic");
+            }
+            TABLE_FAULT_PAUSE_COMMIT => {
+                self.entered_commits.fetch_add(1, Ordering::AcqRel);
+                let mut rx = self.release_rx.clone();
+                let _opened = rx.wait_for(|open| *open).await;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 type MemPos = InMemoryAllPos;
 type MemRes<Val> = Result<Val, InMemoryStoreError>;
+type MemInbox<Val> = Result<Val, InboxError<InMemoryStoreError>>;
 type MemApp<Val> = Result<Val, AppendError<InMemoryStoreError>>;
 
 impl RawEventStore for FaultyTableStore {
@@ -395,7 +415,7 @@ impl CommandInbox for FaultyTableStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> MemRes<AuthorityChange> {
+    ) -> MemInbox<AuthorityChange> {
         self.inner.transfer_authority(stream, expected).await
     }
 
@@ -403,7 +423,7 @@ impl CommandInbox for FaultyTableStore {
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> MemRes<CommandLookup<MemPos>> {
+    ) -> MemInbox<CommandLookup<MemPos>> {
         self.inner.lookup_command(stream, key).await
     }
 
@@ -421,7 +441,7 @@ impl PolicyInbox for FaultyTableStore {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> MemRes<PolicyRead<MemPos>> {
+    ) -> MemInbox<PolicyRead<MemPos>> {
         self.inner.read_policy(stream, key).await
     }
 
@@ -430,7 +450,7 @@ impl PolicyInbox for FaultyTableStore {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> MemRes<PolicyChange> {
+    ) -> MemInbox<PolicyChange> {
         self.inner.compare_policy(stream, expected, value).await
     }
 
@@ -441,6 +461,29 @@ impl PolicyInbox for FaultyTableStore {
         write: GuardedWrite<'_>,
     ) -> MemApp<GuardedCommit<MemPos>> {
         self.inner.commit_guarded(stream, expected, write).await
+    }
+}
+
+impl SnapshotStore<Vec<u8>, Version> for FaultyTableStore {
+    type Error = InMemoryStoreError;
+
+    async fn hydrate(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> MemRes<Hydrated<Vec<u8>, Version>> {
+        SnapshotStore::<Vec<u8>, Version>::hydrate(&self.inner, id, schema_version).await
+    }
+
+    async fn commit(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+        position: Version,
+        state: &Vec<u8>,
+    ) -> MemRes<()> {
+        SnapshotStore::<Vec<u8>, Version>::commit(&self.inner, id, schema_version, position, state)
+            .await
     }
 }
 
@@ -523,21 +566,22 @@ impl StateTableStore for FaultyTableStore {
         table: &impl Id,
         batch: &TableBatch,
     ) -> Result<CommittedBatch, TableError<Self::Error>> {
-        match self.mode.load(Ordering::Acquire) {
-            TABLE_FAULT_COMMIT_STORE => {
-                return Err(TableError::Store(InMemoryStoreError::CorruptVersion));
-            }
-            TABLE_FAULT_PANIC_COMMIT => {
-                panic!("deliberate state table commit_table_batch adapter panic");
-            }
-            TABLE_FAULT_PAUSE_COMMIT => {
-                self.entered_commits.fetch_add(1, Ordering::AcqRel);
-                let mut rx = self.release_rx.clone();
-                let _opened = rx.wait_for(|open| *open).await;
-            }
-            _ => {}
-        }
+        self.disturb_commit().await.map_err(TableError::Store)?;
         self.inner.commit_table_batch(table, batch).await
+    }
+
+    async fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<Vec<CommittedBatch>, TableBatchesError<Self::Error>> {
+        self.disturb_commit()
+            .await
+            .map_err(TableBatchesError::Store)?;
+        self.inner.commit_table_batches(tables).await
+    }
+
+    fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        self.inner.point_lock_keys()
     }
 }
 
@@ -569,14 +613,19 @@ impl AtomicProjectionStore<MemPos> for FaultyTableStore {
             }
             TABLE_FAULT_ATOMIC_TABLE_CONFLICT => {
                 self.entered_commits.fetch_add(1, Ordering::AcqRel);
-                return Err(AtomicCheckpointError::TableRejected {
-                    table: StreamKey::from_bytes(b"conflict".to_vec()),
-                    rejection: TableRejection::Conflict {
-                        key: tkey(b"row"),
-                        expected: ExpectedEntry::Absent,
-                        actual: Some(NonZeroU64::MIN),
+                return Err(AtomicCheckpointError::Tables(
+                    TableBatchesError::TableRejected {
+                        table: StreamKey::from_bytes(b"conflict".to_vec()),
+                        rejection: TableRejection::Conflict {
+                            first: KeyConflict {
+                                key: tkey(b"row"),
+                                expected: ExpectedEntry::Absent,
+                                actual: Some(NonZeroU64::MIN),
+                            },
+                            rest: Vec::new(),
+                        },
                     },
-                });
+                ));
             }
             _ => {}
         }
@@ -598,7 +647,7 @@ async fn exercise_state_table_crud<Backend: StateTableStore + PolicyInbox + 'sta
         .store(store)
         .state_table(StateTableHosting::<LeaseTable>::new().max_in_flight(cap));
     let with_built = base.state_table_built(SecondaryLeaseTableBuilder);
-    let deferred: DeferredStateTableApp<_, _, _, _, _, _> = with_built.state_table_with(|ctx| {
+    let deferred: DeferredStateTableApp<_, _, _, _, _, _, _> = with_built.state_table_with(|ctx| {
         let _check: StateTable<LeaseTable> = ctx.state_table();
         StateTableHosting::<CustomerTotalsTable>::new()
     });
@@ -920,10 +969,7 @@ async fn verify_pre_family_shutdown_drain() {
 // 2. Fault Escalation vs Non-Mutating Rejection (Bombay Law 2)
 // =============================================================================
 
-async fn verify_conflict_does_not_escalate<Backend>(store: Store<Backend>)
-where
-    Backend: StateTableStore + PolicyInbox + 'static,
-{
+async fn verify_conflict_does_not_escalate<Backend: DurableStoreBackend>(store: Store<Backend>) {
     let app = start_ok(
         App::new()
             .store(fail_closed_cfg(store))
@@ -963,8 +1009,11 @@ async fn seed_and_check_present_conflict(table: &StateTable<LeaseTable>) -> NonZ
     assert!(matches!(
         err_absent,
         StateTableError::Rejected(TableRejection::Conflict {
-            expected: ExpectedEntry::Present,
-            actual: None,
+            first: KeyConflict {
+                expected: ExpectedEntry::Present,
+                actual: None,
+                ..
+            },
             ..
         })
     ));
@@ -993,8 +1042,7 @@ async fn check_absent_and_revision_conflicts(table: &StateTable<LeaseTable>, rev
     assert!(matches!(
         err_dup,
         StateTableError::Rejected(TableRejection::Conflict {
-            expected: ExpectedEntry::Absent,
-            actual: Some(actual),
+            first: KeyConflict { expected: ExpectedEntry::Absent, actual: Some(actual), .. },
             ..
         }) if actual == rev1
     ));
@@ -1010,8 +1058,7 @@ async fn check_absent_and_revision_conflicts(table: &StateTable<LeaseTable>, rev
     assert!(matches!(
         err_stale,
         StateTableError::Rejected(TableRejection::Conflict {
-            expected: ExpectedEntry::Revision(exp),
-            actual: Some(actual),
+            first: KeyConflict { expected: ExpectedEntry::Revision(exp), actual: Some(actual), .. },
             ..
         }) if exp == wrong_rev && actual == rev1
     ));
@@ -1095,11 +1142,11 @@ impl TableProjector for LeaseClaimProjector {
     type Tables = LeaseTable;
     type Error = Infallible;
 
-    fn plan_batch<'a>(
-        &'a self,
-        _tables: &'a ProjectionTables<'a, Self::Tables>,
-        _batch: &'a [ProjectedEvent<Self::Event>],
-    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send + 'a {
+    fn plan_batch(
+        &self,
+        _tables: &ProjectionTables<'_, Self::Tables>,
+        _batch: &[ProjectedEvent<Self::Event>],
+    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send {
         ready(Ok(TableChangeset::new()))
     }
 }
@@ -1110,11 +1157,11 @@ impl TableProjector for SecondLeaseClaimProjector {
     type Tables = LeaseTable;
     type Error = Infallible;
 
-    fn plan_batch<'a>(
-        &'a self,
-        _tables: &'a ProjectionTables<'a, Self::Tables>,
-        _batch: &'a [ProjectedEvent<Self::Event>],
-    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send + 'a {
+    fn plan_batch(
+        &self,
+        _tables: &ProjectionTables<'_, Self::Tables>,
+        _batch: &[ProjectedEvent<Self::Event>],
+    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send {
         ready(Ok(TableChangeset::new()))
     }
 }
@@ -1125,11 +1172,11 @@ impl TableProjector for EmptyTableProjector {
     type Tables = EmptyNameTable;
     type Error = Infallible;
 
-    fn plan_batch<'a>(
-        &'a self,
-        _tables: &'a ProjectionTables<'a, Self::Tables>,
-        _batch: &'a [ProjectedEvent<Self::Event>],
-    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send + 'a {
+    fn plan_batch(
+        &self,
+        _tables: &ProjectionTables<'_, Self::Tables>,
+        _batch: &[ProjectedEvent<Self::Event>],
+    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send {
         ready(Ok(TableChangeset::new()))
     }
 }
@@ -1140,11 +1187,11 @@ impl TableProjector for DuplicateTupleProjector {
     type Tables = (LeaseTable, LeaseTable);
     type Error = Infallible;
 
-    fn plan_batch<'a>(
-        &'a self,
-        _tables: &'a ProjectionTables<'a, Self::Tables>,
-        _batch: &'a [ProjectedEvent<Self::Event>],
-    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send + 'a {
+    fn plan_batch(
+        &self,
+        _tables: &ProjectionTables<'_, Self::Tables>,
+        _batch: &[ProjectedEvent<Self::Event>],
+    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send {
         ready(Ok(TableChangeset::new()))
     }
 }
@@ -1155,11 +1202,11 @@ impl TableProjector for DuplicateNameTupleProjector {
     type Tables = (LeaseTable, LeaseCollisionTable);
     type Error = Infallible;
 
-    fn plan_batch<'a>(
-        &'a self,
-        _tables: &'a ProjectionTables<'a, Self::Tables>,
-        _batch: &'a [ProjectedEvent<Self::Event>],
-    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send + 'a {
+    fn plan_batch(
+        &self,
+        _tables: &ProjectionTables<'_, Self::Tables>,
+        _batch: &[ProjectedEvent<Self::Event>],
+    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send {
         ready(Ok(TableChangeset::new()))
     }
 }
@@ -1432,10 +1479,10 @@ impl TableProjector for SingleCustomerProjector {
         event_type == "OrderPlaced"
     }
 
-    async fn plan_batch<'a>(
-        &'a self,
-        tables: &'a ProjectionTables<'a, Self::Tables>,
-        batch: &'a [ProjectedEvent<Self::Event>],
+    async fn plan_batch(
+        &self,
+        tables: &ProjectionTables<'_, Self::Tables>,
+        batch: &[ProjectedEvent<Self::Event>],
     ) -> Result<TableChangeset<Self::Tables>, Self::Error> {
         self.batches_seen.fetch_add(1, Ordering::AcqRel);
         let mut deltas = BTreeMap::<String, u64>::new();
@@ -1480,10 +1527,10 @@ impl TableProjector for MultiCommerceProjector {
         event_type == "OrderPlaced"
     }
 
-    async fn plan_batch<'a>(
-        &'a self,
-        tables: &'a ProjectionTables<'a, Self::Tables>,
-        batch: &'a [ProjectedEvent<Self::Event>],
+    async fn plan_batch(
+        &self,
+        tables: &ProjectionTables<'_, Self::Tables>,
+        batch: &[ProjectedEvent<Self::Event>],
     ) -> Result<TableChangeset<Self::Tables>, Self::Error> {
         let mut changeset = TableChangeset::new();
         let mut per_customer = BTreeMap::<String, u64>::new();
@@ -1550,7 +1597,7 @@ impl TableProjector for MultiCommerceProjector {
     }
 }
 
-async fn verify_table_projections_and_replicas<Backend: TableProjectionBackend>(
+async fn verify_table_projections_and_replicas<Backend: DurableStoreBackend>(
     store: Store<Backend>,
 ) {
     let single_calls = Arc::new(AtomicUsize::new(0));
@@ -1574,7 +1621,7 @@ async fn verify_table_projections_and_replicas<Backend: TableProjectionBackend>(
             let _ro: ReadOnlyStateTable<CustomerTotalsTable> = ctx.projected_table();
             multi_hosting
         });
-    let _: &DeferredTableProjectionApp<_, _, _, _, _, _> = &builder;
+    let _: &DeferredTableProjectionApp<_, _, _, _, _, _, _> = &builder;
 
     let prepared = within(builder.start_unexposed()).await.expect("prepared");
     assert_eq!(
@@ -1859,10 +1906,10 @@ impl TableProjector for SchemaEvolutionTableProjector {
         }
     }
 
-    async fn plan_batch<'a>(
-        &'a self,
-        tables: &'a ProjectionTables<'a, Self::Tables>,
-        batch: &'a [ProjectedEvent<Self::Event>],
+    async fn plan_batch(
+        &self,
+        tables: &ProjectionTables<'_, Self::Tables>,
+        batch: &[ProjectedEvent<Self::Event>],
     ) -> Result<TableChangeset<Self::Tables>, Self::Error> {
         let mut changeset = TableChangeset::new();
         match self.phase {
@@ -1944,7 +1991,7 @@ impl TableProjector for SchemaEvolutionTableProjector {
     }
 }
 
-async fn verify_rebuild_masking_and_skipped_clear<Backend: TableProjectionBackend>(
+async fn verify_rebuild_masking_and_skipped_clear<Backend: DurableStoreBackend>(
     store: Store<Backend>,
 ) {
     seed_v1_legacy_projection(store.clone()).await;
@@ -1952,7 +1999,7 @@ async fn verify_rebuild_masking_and_skipped_clear<Backend: TableProjectionBacken
     verify_v3_skipped_only_rebuild_clears_and_upgrades_checkpoint(store).await;
 }
 
-async fn seed_v1_legacy_projection<Backend: TableProjectionBackend>(store: Store<Backend>) {
+async fn seed_v1_legacy_projection<Backend: DurableStoreBackend>(store: Store<Backend>) {
     let v1 = NonZeroU32::MIN;
     let app_v1 = start_ok(
         App::new().store(store).actor(OrderLedger).table_projection(
@@ -1994,7 +2041,7 @@ async fn seed_v1_legacy_projection<Backend: TableProjectionBackend>(store: Store
     retire_ok(app_v1).await;
 }
 
-async fn verify_v2_fail_closed_and_masked_rebuild<Backend: TableProjectionBackend>(
+async fn verify_v2_fail_closed_and_masked_rebuild<Backend: DurableStoreBackend>(
     store: Store<Backend>,
 ) {
     let v2 = NonZeroU32::new(2).expect("v2");
@@ -2161,11 +2208,11 @@ impl TableProjector for BurstFanoutProjector {
         event_type == "BurstRecorded"
     }
 
-    fn plan_batch<'a>(
-        &'a self,
-        _tables: &'a ProjectionTables<'a, Self::Tables>,
-        batch: &'a [ProjectedEvent<Self::Event>],
-    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send + 'a {
+    fn plan_batch(
+        &self,
+        _tables: &ProjectionTables<'_, Self::Tables>,
+        batch: &[ProjectedEvent<Self::Event>],
+    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send {
         self.observed_slice_sizes.lock().push(batch.len());
         let mut changeset = TableChangeset::new();
         for item in batch {
@@ -2202,10 +2249,10 @@ impl TableProjector for HotCounterProjector {
         event_type == "OrderPlaced"
     }
 
-    async fn plan_batch<'a>(
-        &'a self,
-        tables: &'a ProjectionTables<'a, Self::Tables>,
-        batch: &'a [ProjectedEvent<Self::Event>],
+    async fn plan_batch(
+        &self,
+        tables: &ProjectionTables<'_, Self::Tables>,
+        batch: &[ProjectedEvent<Self::Event>],
     ) -> Result<TableChangeset<Self::Tables>, Self::Error> {
         self.observed_slice_sizes.lock().push(batch.len());
         let hot_key = tkey(b"global/orders");
@@ -2236,7 +2283,7 @@ impl TableProjector for HotCounterProjector {
     }
 }
 
-async fn seed_halving_backlog<Backend: TableProjectionBackend>(store: Store<Backend>) {
+async fn seed_halving_backlog<Backend: DurableStoreBackend>(store: Store<Backend>) {
     let seed_app = start_ok(App::new().store(store).actor(OrderLedger)).await;
     for idx in 0..4_u64 {
         append_event(
@@ -2256,7 +2303,7 @@ async fn seed_halving_backlog<Backend: TableProjectionBackend>(store: Store<Back
     retire_ok(seed_app).await;
 }
 
-async fn verify_batch_halving_and_single_overshoot<Backend: TableProjectionBackend>(
+async fn verify_batch_halving_and_single_overshoot<Backend: DurableStoreBackend>(
     store: Store<Backend>,
 ) {
     seed_halving_backlog(store.clone()).await;
@@ -2539,7 +2586,7 @@ where
             let _proj: ProjectionRef<BoundedCatalogProjector> = ctx.projection();
             sink_hosting
         });
-    let _: &DeferredProjectionSinkApp<_, _, _, _, _, _> = &builder;
+    let _: &DeferredProjectionSinkApp<_, _, _, _, _, _, _> = &builder;
 
     let app = start_ok(builder).await;
     let sink_ref: SinkRef<ExternalAuditSink> = app.projection_sink();
@@ -2857,10 +2904,10 @@ impl TableProjector for SwallowingReadFaultProjector {
     type Tables = LeaseTable;
     type Error = Infallible;
 
-    async fn plan_batch<'a>(
-        &'a self,
-        tables: &'a ProjectionTables<'a, Self::Tables>,
-        _batch: &'a [ProjectedEvent<Self::Event>],
+    async fn plan_batch(
+        &self,
+        tables: &ProjectionTables<'_, Self::Tables>,
+        _batch: &[ProjectedEvent<Self::Event>],
     ) -> Result<TableChangeset<Self::Tables>, Self::Error> {
         // Deliberately swallow the store read error with `.ok()` to prove
         // `TableProjectionWorker` still conserves `FailureOrigin::Store` (Law 2).

@@ -27,7 +27,7 @@ fn initialization_and_increment_preserve_the_complete_actions() {
         .receive(MailAddr(1), CounterMessage::Increment)
         .expect("increment below the limit succeeds");
 
-    assert_eq!(counter.value(), 1);
+    assert_eq!(counter.definition().value(), 1);
     assert!(matches!(initialization_actions.become_, Step::Continue));
     assert_eq!(initialization_actions.sends.values.len(), 0);
     assert!(matches!(increment.become_, Step::Continue));
@@ -44,7 +44,7 @@ fn overflow_preserves_state_and_returns_the_exact_domain_error() {
     let result = counter.receive(MailAddr(1), CounterMessage::Increment);
 
     assert!(matches!(result, Err(CounterError::Overflow)));
-    assert_eq!(counter.value(), u64::MAX);
+    assert_eq!(counter.definition().value(), u64::MAX);
 }
 
 #[allow(
@@ -99,11 +99,11 @@ fn assert_increment_processing_actions(
             CounterIncremented { request_sequence },
         );
     }
-    assert_eq!(counter.value(), 2);
+    assert_eq!(counter.definition().value(), 2);
     let increment = counter
         .receive(MailAddr(1), CounterMessage::Increment)
         .expect("increment below the limit succeeds");
-    assert_eq!(counter.value(), 3);
+    assert_eq!(counter.definition().value(), 3);
     let Actions {
         sends: CounterSends {
             values,
@@ -144,7 +144,7 @@ fn assert_increment_processing_actions(
         },
     );
     assert!(matches!(overflow, Err(CounterError::Overflow)));
-    assert_eq!(exhausted.value(), u64::MAX);
+    assert_eq!(exhausted.definition().value(), u64::MAX);
 }
 
 async fn running() -> RunningApp {

@@ -3,19 +3,21 @@
 use core::convert::Infallible;
 use core::future::{Future, ready};
 
-use bombay::ports::placement::{
-    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, IssuerAuthority, ManifestId,
-    ManifestIdError, OwnedCredentialHead, OwnedCredentialScope, OwnedExternalHistory,
-    OwnedRestoreCredential, OwnedRestoreHead, OwnedRestoreSnapshot, OwnedRestoreStream,
-    OwnedStreamScope, Ownership, PlacementScope, PrincipalAid, ReconcileOutcome, RestoreGateError,
-    RestoreReadiness, RestoreRefusal, RetainedRestore, RetainedRestoreAuthority, StreamHead,
-    StreamVersion, verify_restore,
+use bombay::placement::{
+    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, ReconcileOutcome, verify_restore,
 };
 #[cfg(feature = "conformance")]
+use bombay::placement::{InMemoryPlacementAuthority, InMemoryPlacementConfig, StaticMembership};
 use bombay::ports::placement::{
-    GrantAcquisition, GrantAcquisitionMode, GrantRenewal, InMemoryPlacementAuthority,
-    InMemoryPlacementConfig, MemberEligibility, OwnershipEpoch, PlacementAuthorityPort,
-    PlacementClaim, PlacementGrant, PlacementPortError, PlacementRead, StaticMembership,
+    GrantAcquisition, GrantAcquisitionMode, GrantRenewal, MemberEligibility, OwnershipEpoch,
+    PlacementAuthorityPort, PlacementClaim, PlacementGrant, PlacementPortError, PlacementRead,
+};
+use bombay::ports::placement::{
+    IssuerAuthority, ManifestId, ManifestIdError, OwnedCredentialHead, OwnedCredentialScope,
+    OwnedExternalHistory, OwnedRestoreCredential, OwnedRestoreHead, OwnedRestoreSnapshot,
+    OwnedRestoreStream, OwnedStreamScope, Ownership, PlacementScope, PrincipalAid,
+    RestoreGateError, RestoreReadiness, RestoreRefusal, RetainedRestore, RetainedRestoreAuthority,
+    StreamHead, StreamVersion,
 };
 #[cfg(feature = "conformance")]
 use bombay::testing::conformance::placement::{

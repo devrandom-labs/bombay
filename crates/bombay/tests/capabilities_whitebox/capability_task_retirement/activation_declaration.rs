@@ -1,6 +1,7 @@
 use core::marker::PhantomData;
 use std::panic::panic_any;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::local::execution::ActivationTasks;
 use behavior::{
@@ -16,7 +17,7 @@ use behavior_actors::worker::{
     StartupPlan, WorkerInitializationOutcome, WorkerInitializationReport, WorkerStartup,
 };
 use behavior_actors::{Activate as _, Active};
-use communication::{Config, ControlClosed, mailbox_channel};
+use communication::{Config, ControlClosed, Mailbox, mailbox_channel};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ActivationMailAddr(u64);
@@ -59,6 +60,13 @@ impl EndpointAddress for ActivationMailAddr {
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.0.clone()
+    }
+
+    fn address<P>(_: &Self::Established<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        Self(0)
     }
 }
 
@@ -210,7 +218,12 @@ async fn ordinary_public_activation_returns_original_ready_policy() {
         .on(request.started())
         .unwrap_or_else(|_| panic!("actual private activation grant is accepted"));
     assert_proxy_actions(&started, 0, &[], 0, 0, 0);
-    let (control, owner, mailbox, receiver) = mailbox_channel::<
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: receiver,
+    } = mailbox_channel::<
         WorkerStartup<ActivationWorker, ActivationWork>,
         User<ActivationMailAddr, Never>,
     >(Config::new(2));
@@ -218,7 +231,7 @@ async fn ordinary_public_activation_returns_original_ready_policy() {
     let mut tasks = ActivationTasks::new();
     tasks.spawn(async move {
         control
-            .send(request.start().await)
+            .send(request.start(Instant::now).await)
             .map_err(|ControlClosed(event)| event)
     });
     let (mut closed, failures) = tasks.settle().await;

@@ -84,7 +84,6 @@ impl<A: behavior::Address> TerminationPublication<A> {
             | ActorExecutionOutcome::TransitionPanicked { .. }
             | ActorExecutionOutcome::HostExecutionPanicked { .. }
             | ActorExecutionOutcome::ActivationPanicked { .. }
-            | ActorExecutionOutcome::RetirementPanicked { .. }
             | ActorExecutionOutcome::Panicked => Err(Crash::Panicked),
             ActorExecutionOutcome::ActivationFailed { .. }
             | ActorExecutionOutcome::InterpreterContractFailed { .. }
@@ -111,7 +110,6 @@ impl<A: behavior::Address> TerminationPublication<A> {
             | ActorExecutionOutcome::TransitionPanicked { .. }
             | ActorExecutionOutcome::HostExecutionPanicked { .. }
             | ActorExecutionOutcome::ActivationPanicked { .. }
-            | ActorExecutionOutcome::RetirementPanicked { .. }
             | ActorExecutionOutcome::ActivationFailed { .. }
             | ActorExecutionOutcome::InterpreterContractFailed { .. }
             | ActorExecutionOutcome::SettlementFailed { .. }
@@ -119,10 +117,6 @@ impl<A: behavior::Address> TerminationPublication<A> {
             | ActorExecutionOutcome::Cancelled => termination,
         };
         self.publisher.complete(termination);
-    }
-
-    pub(crate) fn publish_host_panic(self) {
-        self.publisher.complete(Err(Crash::Panicked));
     }
 
     pub(crate) fn publish_capability_failure(self) {
@@ -243,6 +237,7 @@ mod tests {
             behavior: (),
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             completion: Completion::Stopped,
         });
         assert_eq!(termination, Ok(Exit::LinkDied(MailAddr(19))));
@@ -250,6 +245,7 @@ mod tests {
             behavior: (),
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             completion: Completion::Exhausted,
         });
         assert_eq!(termination, Ok(Exit::Collected));
@@ -257,6 +253,7 @@ mod tests {
             behavior: (),
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             error: (),
         });
         assert_eq!(termination, Err(Crash::EnvironmentFailed));
@@ -298,6 +295,7 @@ mod tests {
             behavior: (),
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             completion: Completion::Stopped,
         });
 

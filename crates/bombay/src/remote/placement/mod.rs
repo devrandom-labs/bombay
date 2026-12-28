@@ -18,13 +18,13 @@ pub(super) use discovery::next_advertisement_version;
 pub use identity::PlacedMeshIdentity;
 
 use crate::domain::wire::query::{ExpectedEpoch, ResponderGrantRefusal};
+use crate::local::active_grant::ActiveGrantConfig;
 use crate::ports::identity::{
     AdvertisedProtocol, AuthorityTime, DeploymentId, ForwardingSupport, ProtocolName, TenantId,
 };
 use crate::ports::placement::{
-    ActiveGrantConfig, Durability, GrantAcquisitionMode, OwnedPlacementPolicy, Ownership,
-    OwnershipEpoch, PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementScope,
-    Resources,
+    Durability, GrantAcquisitionMode, OwnedPlacementPolicy, Ownership, OwnershipEpoch,
+    PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementScope, Resources,
 };
 
 /// Whether discovery is running initial startup publication or a later runtime republish.

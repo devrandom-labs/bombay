@@ -5,6 +5,7 @@ use core::num::{NonZeroU64, NonZeroUsize};
 
 mod effects;
 mod inactive;
+mod reservation;
 mod retiring;
 #[cfg(test)]
 mod tests;
@@ -12,9 +13,11 @@ mod transition;
 
 use super::EntityShutdownDisposition;
 use inactive::decide_inactive;
+use reservation::ReservationResolution;
 use retiring::decide_retiring;
 
 pub use effects::SlotEffectBatch;
+pub use reservation::ReservationCount;
 pub use transition::{LifecycleEdge, LifecyclePhase, TransitionEvidence};
 
 /// Globally unique identity of one activation attempt and incarnation.
@@ -145,6 +148,15 @@ impl<E, L> ActiveSlot<E, L> {
         &self.endpoint
     }
 
+    pub(crate) const fn activation_id(&self) -> ActivationId {
+        self.activation_id
+    }
+
+    /// The retirement capability of this incarnation, which stays in the slot.
+    pub(crate) const fn lease(&self) -> &L {
+        &self.lease
+    }
+
     /// Dispatched deliveries that have not reached the mailbox yet.
     pub(crate) const fn reservations(&self) -> ReservationCount {
         self.reservations
@@ -158,58 +170,6 @@ pub struct DrainingSlot<E, L> {
     endpoint: E,
     lease: L,
     progress: DrainProgress,
-}
-
-/// Number of delivery operations that reserved admission but have not resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReservationCount {
-    /// Every reserved delivery has either enqueued or recovered its command.
-    Drained,
-    /// One or more delivery operations remain unresolved.
-    Pending(NonZeroUsize),
-}
-
-impl ReservationCount {
-    fn from_len(value: usize) -> Self {
-        match NonZeroUsize::new(value) {
-            Some(pending) => Self::Pending(pending),
-            None => Self::Drained,
-        }
-    }
-
-    fn reserve(self) -> Self {
-        match self {
-            Self::Drained => Self::Pending(NonZeroUsize::MIN),
-            // Overflow is structurally unreachable: every reservation is held by
-            // one live dispatch operation, and that many live operations cannot
-            // fit in the address space.
-            Self::Pending(value) => Self::Pending(
-                NonZeroUsize::new(
-                    value
-                        .get()
-                        .checked_add(1)
-                        .expect("reservations bounded by live dispatches"),
-                )
-                .expect("non-zero count remains non-zero"),
-            ),
-        }
-    }
-
-    fn resolve(self) -> ReservationResolution {
-        match self {
-            Self::Drained => ReservationResolution::Unexpected,
-            Self::Pending(value) => match value.get().checked_sub(1).and_then(NonZeroUsize::new) {
-                Some(remaining) => ReservationResolution::Pending(Self::Pending(remaining)),
-                None => ReservationResolution::Drained,
-            },
-        }
-    }
-}
-
-enum ReservationResolution {
-    Unexpected,
-    Pending(ReservationCount),
-    Drained,
 }
 
 /// Progress of the ordered processing-fence protocol.

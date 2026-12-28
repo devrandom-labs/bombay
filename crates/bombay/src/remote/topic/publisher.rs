@@ -1,6 +1,7 @@
 //! Authorized, actor-scoped Zenoh topic publisher (`TOPIC-01`, `TOPIC-02`, `TOPIC-04`).
 
 mod open;
+pub(super) mod replay;
 
 pub(crate) use open::DeferredTopicGate;
 
@@ -12,14 +13,14 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, watch};
+use tokio::time::timeout;
 use zenoh::pubsub::Publisher;
 
+use self::replay::{IssuedSequence, ReplayRing};
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
-use super::admission::TopicReplayedFrame;
-use super::{bounded_deadline, build_topic_authority_request, join_topic_entry};
+use super::{TopicSequenceTurn, bounded_deadline, build_topic_authority_request, join_topic_entry};
 use crate::address::MailAddr;
 use crate::domain::wire::json;
 use crate::domain::wire::topic as wire_topic;
@@ -43,7 +44,27 @@ enum TopicPublisherLifecycle {
 
 enum TopicPublisherState {
     Active(Publisher<'static>),
-    Closed,
+    Closed {
+        /// Why the transport publisher was not undeclared cleanly, until a
+        /// caller that reports it takes it.
+        undeclared: Option<MeshCloseError>,
+    },
+}
+
+/// The sequence one publication goes out under, and the replay slot its frame
+/// is due in.
+enum PublicationSequence {
+    Replayable(IssuedSequence),
+    Unbuffered(u64),
+}
+
+impl PublicationSequence {
+    const fn get(&self) -> u64 {
+        match self {
+            Self::Replayable(issued) => issued.sequence(),
+            Self::Unbuffered(sequence) => *sequence,
+        }
+    }
 }
 
 enum MatchingAcquisition {
@@ -120,7 +141,8 @@ pub enum TopicPublishError<ProviderError: Error + 'static> {
     /// Transport refused to declare the Zenoh publisher.
     #[error("transport refused topic publisher declaration")]
     Declaration(#[source] Box<dyn Error + Send + Sync>),
-    /// Transport `put` failed after sequence allocation; remote delivery is uncertain (Law 2).
+    /// Transport `put` failed or was still pending at its bound after sequence
+    /// allocation; remote delivery is uncertain (Law 2).
     #[error("topic publication transport submission outcome is uncertain")]
     Uncertain(#[source] TopicPublishUncertainty),
 }
@@ -133,7 +155,8 @@ pub(super) struct TopicPublisherInner {
     owner_termination: Observation<Termination<MailAddr>>,
     lifecycle_tx: watch::Sender<TopicPublisherLifecycle>,
     state: RwLock<TopicPublisherState>,
-    teardown_error: Mutex<Option<MeshCloseError>>,
+    put_within: Duration,
+    replay: Option<ReplayRing>,
 }
 
 impl TopicPublisherInner {
@@ -186,14 +209,12 @@ impl TopicPublisherInner {
         *self.lifecycle_tx.borrow()
     }
 
-    fn record_teardown_error(&self, error: MeshCloseError) {
-        let mut slot = self.teardown_error.lock();
-        MeshCloseError::combine(&mut slot, error);
-    }
-
-    fn take_teardown_error(&self) -> Option<MeshCloseError> {
-        let mut slot = self.teardown_error.lock();
-        slot.take()
+    async fn take_teardown_error(&self) -> Option<MeshCloseError> {
+        let mut state = self.state.write().await;
+        match &mut *state {
+            TopicPublisherState::Active(_) => None,
+            TopicPublisherState::Closed { undeclared } => undeclared.take(),
+        }
     }
 
     /// Deterministically latch the first terminal lifecycle reason, drain any
@@ -204,22 +225,27 @@ impl TopicPublisherInner {
     async fn perform_teardown(&self, reason: TopicPublisherLifecycle) {
         let _latched = self.latch_lifecycle(reason);
         let mut guard = self.state.write().await;
-        let previous = core::mem::replace(&mut *guard, TopicPublisherState::Closed);
-        if let TopicPublisherState::Active(publisher) = previous
+        if matches!(*guard, TopicPublisherState::Closed { .. }) {
+            return;
+        }
+        let closed = TopicPublisherState::Closed { undeclared: None };
+        if let TopicPublisherState::Active(publisher) = core::mem::replace(&mut *guard, closed)
             && let Err(cause) = publisher.undeclare().await
         {
-            self.record_teardown_error(MeshCloseError::Withdraw(cause));
+            *guard = TopicPublisherState::Closed {
+                undeclared: Some(MeshCloseError::Withdraw(cause)),
+            };
         }
     }
 
     async fn teardown_with(&self, reason: TopicPublisherLifecycle) -> Result<(), MeshCloseError> {
         self.perform_teardown(reason).await;
-        self.take_teardown_error().map_or(Ok(()), Err)
+        self.take_teardown_error().await.map_or(Ok(()), Err)
     }
 
     /// Synchronous teardown helper called from `publish()` / `recheck_authority()`,
-    /// preserving any `undeclare()` error inside `teardown_error` for the monitor
-    /// or `close()` to surface.
+    /// preserving any `undeclare()` error in the closed state for the monitor or
+    /// `close()` to surface.
     async fn teardown_preserving_error(&self, reason: TopicPublisherLifecycle) {
         self.perform_teardown(reason).await;
     }
@@ -230,7 +256,6 @@ pub struct TopicPublisher<Payload, Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
     registration_id: Option<u64>,
     inner: Arc<TopicPublisherInner>,
-    replay_tx: Option<mpsc::Sender<TopicReplayedFrame>>,
     _payload: PhantomData<fn(&Payload)>,
 }
 
@@ -394,7 +419,7 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
         {
             MeshCloseError::combine(&mut failure, error);
         }
-        if let Some(error) = self.inner.take_teardown_error() {
+        if let Some(error) = self.inner.take_teardown_error().await {
             MeshCloseError::combine(&mut failure, error);
         }
         failure.map_or(Ok(()), Err)
@@ -449,6 +474,19 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
                     TopicPublishError::MeshClosed
                 }
             }
+        }
+    }
+
+    /// Issue the sequence of `turn`, reserving its place in the replay history
+    /// when there is one.
+    fn issue_sequence(
+        &self,
+        turn: TopicSequenceTurn,
+    ) -> Result<PublicationSequence, SequenceExhausted> {
+        let issue = || self.mesh.issue_topic_sequence(turn);
+        match &self.inner.replay {
+            Some(ring) => ring.issue(issue).map(PublicationSequence::Replayable),
+            None => issue().map(PublicationSequence::Unbuffered),
         }
     }
 
@@ -518,20 +556,26 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     /// Returns a definitive pre-submission refusal (`Revoked`, `OwnerRetired`,
     /// `MeshClosed`, `Assurance`, `Encode`, `WireLimits`, `SequenceExhausted`,
     /// `Protection`) or [`TopicPublishError::Uncertain`] if transport `put()`
-    /// failed after sequence allocation.
+    /// failed, or was still pending at the configured bound, after sequence
+    /// allocation. A publication refused before submission consumes no sequence:
+    /// the next one goes out under it, so subscribers see no gap.
+    ///
+    /// Publications of one `(topic, actor)` are signed one after another.
     pub async fn publish(
         &self,
         payload: &Payload,
     ) -> Result<TopicPublishReceipt, TopicPublishError<Id::Error>> {
         self.check_live_authority().await?;
-        let sequence = self
+        let payload_json = serde_json::to_string(payload).map_err(TopicPublishError::Encode)?;
+        let turn = self
             .mesh
-            .issue_topic_sequence(&self.inner.topic, &self.inner.actor)
+            .topic_sequence_turn(&self.inner.topic, &self.inner.actor)
+            .await
             .map_err(|SequenceExhausted| TopicPublishError::SequenceExhausted)?;
         let identity = self.mesh.identity_ref();
-        let binding = self.inner.binding(&self.mesh, sequence);
+        let binding = self.inner.binding(&self.mesh, turn.next());
         let epoch = binding.epoch;
-        let protected = wire_topic::encode_topic_publication(&binding, payload)
+        let protected = wire_topic::frame_topic_publication(&binding, &payload_json)
             .map_err(TopicPublishError::Encode)?;
         let limits = self.mesh.limits_ref();
         if protected.len() > limits.input_bytes.get() {
@@ -555,24 +599,26 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
             drop(guard);
             return Err(self.lifecycle_publish_error());
         };
+        let issued = self
+            .issue_sequence(turn)
+            .map_err(|SequenceExhausted| TopicPublishError::SequenceExhausted)?;
+        let sequence = issued.get();
         // Buffered before it is sent: a replay page answered once this
-        // publication went out always holds it. One whose transport handoff
-        // then fails stays buffered, as uncertain as its error says.
-        if let Some(replay_tx) = &self.replay_tx
-            && let Ok(payload_json) = serde_json::to_string(payload)
-        {
-            let _buffered = replay_tx.try_send(TopicReplayedFrame {
-                sequence,
-                payload_json: payload_json.into_boxed_str(),
-            });
+        // publication went out and those before it settled holds it. One whose
+        // transport handoff then fails stays buffered, as uncertain as its
+        // error says.
+        if let PublicationSequence::Replayable(slot) = issued {
+            slot.store(payload_json.into_boxed_str());
         }
-        publisher
-            .put(protected)
-            .attachment(proof.into_vec())
-            .await
-            .map_err(|cause| {
-                TopicPublishError::Uncertain(TopicPublishUncertainty::Transport(cause))
-            })?;
+        hand_over(
+            publisher
+                .put(protected)
+                .attachment(proof.into_vec())
+                .into_future(),
+            self.inner.put_within,
+        )
+        .await
+        .map_err(TopicPublishError::Uncertain)?;
         Ok(TopicPublishReceipt {
             topic: self.inner.topic.clone(),
             epoch,
@@ -581,10 +627,47 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     }
 }
 
+/// Wait at most `within` for the transport to take one publication.
+async fn hand_over<Put>(put: Put, within: Duration) -> Result<(), TopicPublishUncertainty>
+where
+    Put: Future<Output = Result<(), Box<dyn Error + Send + Sync>>>,
+{
+    match timeout(within, put).await {
+        Ok(taken) => taken.map_err(TopicPublishUncertainty::Transport),
+        Err(_elapsed) => Err(TopicPublishUncertainty::PutTimedOut { within }),
+    }
+}
+
 impl<Payload, Id: MeshIdentity> Drop for TopicPublisher<Payload, Id> {
     fn drop(&mut self) {
         if let Some(id) = self.registration_id.take() {
             self.mesh.retire_topic_task_nonblocking(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::future::{pending, ready};
+
+    use super::*;
+
+    const WITHIN: Duration = Duration::from_millis(10);
+
+    #[tokio::test]
+    async fn a_transport_that_never_takes_a_publication_leaves_it_uncertain_at_the_bound() {
+        assert!(matches!(
+            hand_over(pending(), WITHIN).await,
+            Err(TopicPublishUncertainty::PutTimedOut { within }) if within == WITHIN
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_transport_answer_within_the_bound_is_kept() {
+        assert!(matches!(hand_over(ready(Ok(())), WITHIN).await, Ok(())));
+        assert!(matches!(
+            hand_over(ready(Err(Box::from("refused"))), WITHIN).await,
+            Err(TopicPublishUncertainty::Transport(cause)) if cause.to_string() == "refused"
+        ));
     }
 }

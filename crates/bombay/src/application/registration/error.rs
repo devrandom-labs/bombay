@@ -4,9 +4,13 @@
 use core::num::NonZeroUsize;
 
 use behavior::AllocationRejection;
+#[cfg(feature = "durable")]
+use mnesis_store::table::ScanLimitError;
 use tokio::runtime::TryCurrentError;
 
 use super::super::Retired;
+#[cfg(feature = "durable")]
+use super::super::job_queue::JobQueueRefusal;
 #[cfg(feature = "durable")]
 use super::super::projection::ProjectionRefusal;
 #[cfg(feature = "durable")]
@@ -15,7 +19,9 @@ use super::super::saga::SagaRefusal;
 use super::super::state_table::StateTableRefusal;
 #[cfg(feature = "durable")]
 use crate::durable::SharedError;
+use crate::entity::EntityCapacityError;
 use crate::launch::LaunchPhase;
+use crate::local::mailbox::MailboxCapacityError;
 #[cfg(feature = "durable")]
 use crate::ports::identity::ProtocolName;
 #[cfg(feature = "remote")]
@@ -41,6 +47,11 @@ pub(crate) enum StartupRefusal {
     Saga(SagaRefusal),
     #[cfg(feature = "durable")]
     StateTable(StateTableRefusal),
+    #[cfg(feature = "durable")]
+    JobQueue {
+        queue: &'static str,
+        refusal: JobQueueRefusal,
+    },
     #[cfg(feature = "remote")]
     DuplicateProtocol {
         protocol: &'static str,
@@ -58,6 +69,21 @@ pub(crate) enum StartupRefusal {
     },
     NoWorkers {
         actor: &'static str,
+    },
+    ZeroQueueDwell {
+        actor: &'static str,
+    },
+    TooManyWorkers {
+        actor: &'static str,
+        workers: NonZeroUsize,
+    },
+    BatchPartitions {
+        actor: &'static str,
+        cause: MailboxCapacityError,
+    },
+    EntityCapacity {
+        entity: &'static str,
+        error: EntityCapacityError,
     },
     UncountableRestarts {
         actor: &'static str,
@@ -95,6 +121,12 @@ impl StartupRefusal {
             Self::Saga(refusal) => refusal.after_retiring(started),
             #[cfg(feature = "durable")]
             Self::StateTable(refusal) => refusal.after_retiring(started),
+            #[cfg(feature = "durable")]
+            Self::JobQueue { queue, refusal } => StartupError::JobQueue {
+                queue,
+                refusal,
+                started,
+            },
             #[cfg(feature = "remote")]
             Self::DuplicateProtocol {
                 protocol,
@@ -122,6 +154,22 @@ impl StartupRefusal {
                 started,
             },
             Self::NoWorkers { actor } => StartupError::NoWorkers { actor, started },
+            Self::ZeroQueueDwell { actor } => StartupError::ZeroQueueDwell { actor, started },
+            Self::TooManyWorkers { actor, workers } => StartupError::TooManyWorkers {
+                actor,
+                workers,
+                started,
+            },
+            Self::BatchPartitions { actor, cause } => StartupError::BatchPartitions {
+                actor,
+                cause,
+                started,
+            },
+            Self::EntityCapacity { entity, error } => StartupError::EntityCapacity {
+                entity,
+                error,
+                started,
+            },
             Self::UncountableRestarts {
                 actor,
                 max_restarts,
@@ -246,6 +294,31 @@ pub enum StartupError {
         /// Joined evidence of registrations started before this refusal.
         started: ShutdownReport,
     },
+    /// The store's batch limit is no usable page for the sweep of a durable state's
+    /// expired rows.
+    #[cfg(feature = "durable")]
+    #[error("durable state `{state}` cannot sweep its expired rows")]
+    DurableStateSweep {
+        /// The state's type name.
+        state: &'static str,
+        /// The refused page size.
+        #[source]
+        error: ScanLimitError,
+        /// Joined evidence of the registrations started before this one.
+        started: ShutdownReport,
+    },
+    /// A job queue was refused, or did not turn the log's backlog into jobs.
+    #[cfg(feature = "durable")]
+    #[error("job queue `{queue}` did not start: {refusal}")]
+    JobQueue {
+        /// The queue's schema type name.
+        queue: &'static str,
+        /// Why it did not start.
+        #[source]
+        refusal: JobQueueRefusal,
+        /// Joined evidence of the registrations started before this one.
+        started: ShutdownReport,
+    },
     /// A saga was registered without any reaction, so its cursor would react to nothing.
     #[cfg(feature = "durable")]
     #[error("saga `{saga}` (family `{}`) declares no reaction", family.as_str())]
@@ -351,6 +424,49 @@ pub enum StartupError {
         /// The registered actor's type name.
         actor: &'static str,
         /// Empty: the registrations are checked before anything starts.
+        started: ShutdownReport,
+    },
+    /// A pool was registered with a queue dwell of zero, which would return
+    /// every queued call; nothing was started.
+    #[error("the pool of actor `{actor}` was registered with a queue dwell of zero")]
+    ZeroQueueDwell {
+        /// The registered actor's type name.
+        actor: &'static str,
+        /// As [`Self::NoWorkers::started`].
+        started: ShutdownReport,
+    },
+    /// A keyed pool was registered with more workers than a key's hash can
+    /// select among; nothing was started.
+    #[error("the keyed pool of actor `{actor}` cannot select among {workers} workers")]
+    TooManyWorkers {
+        /// The registered actor's type name.
+        actor: &'static str,
+        /// The registered worker count.
+        workers: NonZeroUsize,
+        /// As [`Self::NoWorkers::started`].
+        started: ShutdownReport,
+    },
+    /// A batching pool was registered with more partitions than its batcher's
+    /// mailbox can have slots; nothing was started.
+    #[error("the batching pool of actor `{actor}` cannot track that many partitions")]
+    BatchPartitions {
+        /// The registered actor's type name.
+        actor: &'static str,
+        /// The refused mailbox size.
+        #[source]
+        cause: MailboxCapacityError,
+        /// As [`Self::NoWorkers::started`].
+        started: ShutdownReport,
+    },
+    /// A virtual actor family was registered with a capacity it cannot hold.
+    #[error("the family of virtual actor `{entity}` cannot hold its configured capacity")]
+    EntityCapacity {
+        /// The virtual actor's type name.
+        entity: &'static str,
+        /// Which limit was refused.
+        #[source]
+        error: EntityCapacityError,
+        /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
     /// A supervisor group's declared or group-scaled replacement limit exceeds

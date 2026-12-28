@@ -52,7 +52,7 @@ use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, FifoCommand, FifoEvent, FifoPool};
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction, PoolRecovery,
+    Assignment, BacklogCapacity, Completion, FailOnInterruption, PoolFailureReaction, PoolRecovery,
     RecoveryPolicy,
 };
 use behavior_actors::worker::{
@@ -113,6 +113,13 @@ impl EndpointAddress for PoolMailAddr {
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.0
+    }
+
+    fn address<P>(endpoint: &Self::Established<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        Self(endpoint.0)
     }
 }
 
@@ -297,8 +304,17 @@ impl SearchWorkshop {
     }
 }
 
-type SearchPool<Source = WorkshopSelection> =
-    FifoPool<SearchRole, SearchWorker, ImmediateStartup, Source, Infallible, u8, u16, ExactReplies>;
+type SearchPool<Source = WorkshopSelection> = FifoPool<
+    SearchRole,
+    SearchWorker,
+    ImmediateStartup,
+    Source,
+    Infallible,
+    u8,
+    u16,
+    ExactReplies,
+    FailOnInterruption,
+>;
 
 #[expect(
     clippy::too_many_lines,
@@ -334,7 +350,8 @@ where
                 },
             ),
             backlog: BacklogCapacity::new(0),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::<Infallible>::terminate(),
         },
@@ -451,7 +468,7 @@ where
     assert!(activated.sends.diagnostics.is_empty());
     assert!(activated.creates.is_empty());
     assert!(matches!(activated.become_, Step::Continue));
-    let ready = activation.start().await;
+    let ready = activation.start(Instant::now).await;
     let activated = pool
         .on(ready)
         .unwrap_or_else(|_| panic!("the worker becomes ready"));
@@ -2751,6 +2768,7 @@ fn index_actor_retirement_joins_running_and_queued_original_work() {
             mut started,
         },
         additional_failures,
+        retirement_panics,
         completion:
             EngineCompletion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
                 OwnerCancellation,
@@ -2827,6 +2845,7 @@ fn index_actor_retirement_joins_running_and_queued_original_work() {
     assert!(admission.is_closed());
     assert!(requests.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(interpretation.is_none());
     assert!(source.is_none());
     assert!(settlements.is_empty());
@@ -2864,7 +2883,8 @@ fn index_actor_retirement_joins_running_and_queued_original_work() {
         (4, 0, 0) | (3, 1, 0) | (3, 0, 1)
     ));
     assert_eq!(started.len(), 4);
-    assert_eq!(ingress.user, [] as [User<MailAddr, Never>; 0]);
+    assert_eq!(ingress.high, [] as [User<MailAddr, Never>; 0]);
+    assert_eq!(ingress.normal, [] as [User<MailAddr, Never>; 0]);
     assert!(activation_tasks.is_empty());
     assert!(operations.is_empty());
     assert_eq!(work_controls, [] as [Never; 0]);

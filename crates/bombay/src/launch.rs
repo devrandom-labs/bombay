@@ -140,8 +140,17 @@ pub(crate) struct ReportedJoin {
 
 /// Settles the user messages an actor's mailbox held unread at retirement,
 /// outside every transition, before they are kept as evidence.
-pub(crate) type SettleUnread<B> =
-    Box<dyn FnOnce(&mut Vec<User<MailAddr, BehaviorMessage<B>>>) + Send>;
+pub(crate) trait SettleUnread<B: Behavior>:
+    FnOnce(&mut Vec<User<MailAddr, BehaviorMessage<B>>>) + Send + 'static
+{
+}
+
+impl<B, Settle> SettleUnread<B> for Settle
+where
+    B: Behavior,
+    Settle: FnOnce(&mut Vec<User<MailAddr, BehaviorMessage<B>>>) + Send + 'static,
+{
+}
 
 /// Keep every unread message untouched.
 pub(crate) const fn keep_unread<Message>(_unread: &mut Vec<User<MailAddr, Message>>) {}
@@ -294,7 +303,6 @@ where
         | ActorExecutionOutcome::TransitionPanicked { residual, .. }
         | ActorExecutionOutcome::HostExecutionPanicked { residual, .. }
         | ActorExecutionOutcome::ActivationPanicked { residual, .. }
-        | ActorExecutionOutcome::RetirementPanicked { residual, .. }
         | ActorExecutionOutcome::InterpreterContractFailed { residual, .. } => Some(residual),
         ActorExecutionOutcome::Panicked | ActorExecutionOutcome::Cancelled => None,
     }
@@ -356,7 +364,7 @@ where
     pub(crate) fn report(
         task: OwnedTask<B, ()>,
         retirement_publisher: observe::Publisher<ActorRetirementReport>,
-        settle: SettleUnread<B>,
+        settle: impl SettleUnread<B>,
     ) -> Self {
         let OwnedTask {
             task: actor_task,
@@ -941,10 +949,6 @@ where
                     Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(_)),
                 ..
             } => self.termination.publish_capability_failure(),
-            ActorExecutionOutcome::ActivationFailed {
-                error: LocalActivationRejection::HostCommitPanicked(_),
-                ..
-            } => self.termination.publish_host_panic(),
             _ => self.termination.publish(&outcome),
         }));
         let notification =

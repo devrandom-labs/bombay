@@ -210,10 +210,7 @@ struct Relay {
 #[bombay::actor]
 impl Relay {
     fn relay(&mut self, value: u64, reply: ReplyHandle<()>) -> Answer {
-        Answer::batch(vec![
-            ActorRef::cast(&self.target).note(value),
-            reply.stage(()),
-        ])
+        Answer::batch(vec![calls::cast(&self.target).note(value), reply.stage(())])
     }
 }
 

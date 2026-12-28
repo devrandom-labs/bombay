@@ -1,12 +1,16 @@
-//! Method-actor call extraction, method and parameter attribute validation, and the call enum (`B2`, `B3`, `B4`).
+//! Method-actor call extraction and the call enum (`B2`, `B3`, `B4`).
 
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{ToTokens, quote};
 use syn::{
-    Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, Pat, PathArguments,
-    ReceiverKind, Result, ReturnType, Safety, Type, parse_quote,
+    Attribute, Error, FnArg, GenericArgument, Ident, ImplItemFn, Pat, PathArguments, ReceiverKind,
+    Result, ReturnType, Safety, Type, TypeGenerics, parse_quote,
 };
 
+use crate::attributes::{
+    CallPriority, DeclaredMutability, ExtractedMethodMeta, FlowKeyAttr, ParsedParamAttr, StashRole,
+};
+use crate::batch::{BatchCall, batch_arms, batch_items, batch_method};
 use crate::generics::{ActorGenerics, never_binding};
 
 /// Native operation permission declared for one remote actor method.
@@ -50,11 +54,13 @@ pub(crate) enum ParamRole {
     Context,
 }
 
-pub(crate) struct MethodParam<'a> {
-    pub(crate) ident: &'a Ident,
+pub(crate) struct MethodParam {
+    pub(crate) ident: Ident,
     pub(crate) ty: Type,
     pub(crate) role: ParamRole,
     pub(crate) span_attr: Option<Span>,
+    /// Where `#[bombay(flow_key)]` marks this argument as the call's flow.
+    pub(crate) flow_key: Option<Span>,
 }
 
 /// One `&self` or `&mut self` method projected into a call.
@@ -63,13 +69,19 @@ pub(crate) struct CallMethod<'a> {
     /// The `#[cfg]` attributes that gate the method and everything generated for it.
     pub(crate) conditions: Vec<&'a Attribute>,
     /// Parameters passed on local calls (`WireArgument`, `RouteKey`, and `Context`).
-    pub(crate) params: Vec<MethodParam<'a>>,
+    pub(crate) params: Vec<MethodParam>,
     /// How the authored method answers its caller.
     pub(crate) shape: AnswerShape,
     /// Caller-visible output type (`T` for both `-> T` and `(..., ReplyHandle<T>)`).
     pub(crate) output: Type,
     pub(crate) permission: MethodPermission,
     pub(crate) mutability: MethodMutability,
+    pub(crate) priority: CallPriority,
+    pub(crate) stash: StashRole,
+    /// The method-level `flow_key = path`.
+    pub(crate) flow_key: Option<FlowKeyAttr>,
+    /// The batch types of the actor's one `#[bombay(batch)]` method.
+    pub(crate) batch: Option<BatchCall>,
 }
 
 /// How one actor method answers its caller.
@@ -77,31 +89,75 @@ pub(crate) struct CallMethod<'a> {
 pub(crate) enum AnswerShape {
     /// `fn(...) -> T`: the turn stages `T` itself.
     Immediate,
-    /// `fn(..., reply: ReplyHandle<T>)`: the method decides when to answer (`B2`).
+    /// `fn(..., reply: ReplyHandle<T>)`: the method decides when to answer
+    /// (`B2`). A `#[bombay(batch)]` method answers through each `BatchedCall`.
     Deferred,
     /// `fn(...) -> ActorAnswer<Self>`: the call answers `()` once the staged
     /// answer, its continuations included, ran to its end.
     Staged,
-    /// `async fn(&self, ...) -> T`: an effect computes `T` after the turn.
+    /// `async fn(&self, ...) -> T`: an effect computes `T` after the turn, on
+    /// a clone of the actor.
     Effect,
 }
 
-impl<'a> CallMethod<'a> {
-    pub(crate) fn wire_params(&self) -> impl Iterator<Item = &MethodParam<'a>> {
+impl CallMethod<'_> {
+    pub(crate) fn wire_params(&self) -> impl Iterator<Item = &MethodParam> {
         self.params
             .iter()
             .filter(|param| matches!(param.role, ParamRole::WireArgument | ParamRole::RouteKey))
     }
 
-    pub(crate) fn route_key_param(&self) -> Option<&MethodParam<'a>> {
+    pub(crate) fn route_key_param(&self) -> Option<&MethodParam> {
         self.params
             .iter()
             .find(|param| param.role == ParamRole::RouteKey)
     }
 
     pub(crate) fn is_unit_output(&self) -> bool {
-        matches!(&self.output, Type::Tuple(tuple) if tuple.elems.is_empty())
+        is_unit(&self.output)
     }
+
+    /// The value of the call enum that carries `arguments` and `reply`.
+    pub(crate) fn call_value(
+        &self,
+        arguments: &[&Ident],
+        reply: &TokenStream2,
+        bombay: &TokenStream2,
+    ) -> TokenStream2 {
+        let name = &self.method.sig.ident;
+        self.batch.as_ref().map_or_else(
+            || quote!(__BombayCall::#name(#(#arguments,)* #reply)),
+            |BatchCall { item, .. }| {
+                quote! {
+                    __BombayCall::#name(
+                        <#item>::new(#(#arguments,)* #bombay::ReplyHandle::from(#reply))
+                    )
+                }
+            },
+        )
+    }
+
+    /// One `match` arm over the call enum that maps this method's calls to
+    /// `value`, whatever they carry.
+    pub(crate) fn arm(&self, value: &TokenStream2) -> TokenStream2 {
+        let name = &self.method.sig.ident;
+        let conditions = &self.conditions;
+        let batch = self.batch.as_ref().map(|_| {
+            quote! {
+                #(#conditions)*
+                __BombayCall::__BombayBatch(..) => #value,
+            }
+        });
+        quote! {
+            #(#conditions)*
+            __BombayCall::#name(..) => #value,
+            #batch
+        }
+    }
+}
+
+pub(crate) fn is_unit(ty: &Type) -> bool {
+    matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty())
 }
 
 const NOT_OWNED: &str = "actor call arguments and return values must be owned concrete types";
@@ -215,147 +271,6 @@ pub(crate) fn without_self(ty: &Type, actor: &Type) -> Type {
     }
 }
 
-pub(crate) fn item_attrs(item: &ImplItem) -> Option<&[Attribute]> {
-    match item {
-        ImplItem::Const(item) => Some(&item.attrs),
-        ImplItem::Fn(item) => Some(&item.attrs),
-        ImplItem::Type(item) => Some(&item.attrs),
-        ImplItem::Macro(item) => Some(&item.attrs),
-        _ => None,
-    }
-}
-
-pub(crate) fn reject_bombay_attrs(items: &[ImplItem], message: &str) -> Result<()> {
-    for item in items {
-        if let Some(attrs) = item_attrs(item)
-            && let Some(attr) = attrs.iter().find(|attr| attr.path().is_ident("bombay"))
-        {
-            return Err(Error::new_spanned(attr, message));
-        }
-        if let ImplItem::Fn(method) = item {
-            for input in &method.sig.inputs {
-                if let FnArg::Typed(typed) = input
-                    && let Some(attr) = typed
-                        .attrs
-                        .iter()
-                        .find(|attr| attr.path().is_ident("bombay"))
-                {
-                    return Err(Error::new_spanned(attr, message));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-const METHOD_ATTR_EXPECTED: &str =
-    "expected `permission = \"send\" | \"stop\" | \"administer\"`, `read_only`, or `mutating`";
-
-/// The method-level `#[bombay(...)]` entries of one remote actor method.
-#[derive(Default)]
-pub(crate) struct MethodAttrs {
-    permission: Option<MethodPermission>,
-    mutability: Option<DeclaredMutability>,
-}
-
-/// A `read_only` or `mutating` entry and where it was written.
-#[derive(Clone, Copy)]
-pub(crate) struct DeclaredMutability {
-    mutability: MethodMutability,
-    span: Span,
-}
-
-fn parse_method_attr(attr: &Attribute, parsed: &mut MethodAttrs) -> Result<()> {
-    let mut entries = 0_usize;
-    attr.parse_nested_meta(|meta| {
-        entries += 1;
-        let span = syn::spanned::Spanned::span(&meta.path);
-        let declared = if meta.path.is_ident("read_only") {
-            MethodMutability::ReadOnly
-        } else if meta.path.is_ident("mutating") {
-            MethodMutability::Mutating
-        } else if meta.path.is_ident("permission") {
-            if parsed.permission.is_some() {
-                return Err(Error::new_spanned(
-                    attr,
-                    "duplicate `#[bombay(permission = ...)]` attribute on this method",
-                ));
-            }
-            let literal: syn::LitStr = meta.value()?.parse()?;
-            parsed.permission = Some(match literal.value().as_str() {
-                "send" => MethodPermission::Send,
-                "stop" => MethodPermission::Stop,
-                "administer" => MethodPermission::Administer,
-                _ => {
-                    return Err(Error::new_spanned(
-                        literal,
-                        "unknown operation permission; expected `\"send\"`, `\"stop\"`, or `\"administer\"`",
-                    ));
-                }
-            });
-            return Ok(());
-        } else {
-            return Err(meta.error(format!(
-                "unknown `#[bombay(...)]` attribute; {METHOD_ATTR_EXPECTED}"
-            )));
-        };
-        match parsed.mutability {
-            Some(existing) if existing.mutability == declared => Err(meta.error(
-                "duplicate `read_only` or `mutating` entry in `#[bombay(...)]`",
-            )),
-            Some(_) => Err(meta.error(
-                "a remote actor method is either `read_only` or `mutating`, not both",
-            )),
-            None => {
-                parsed.mutability = Some(DeclaredMutability {
-                    mutability: declared,
-                    span,
-                });
-                Ok(())
-            }
-        }
-    })?;
-    if entries == 0 {
-        return Err(Error::new_spanned(
-            attr,
-            format!("empty `#[bombay(...)]` attribute; {METHOD_ATTR_EXPECTED}"),
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ParsedParamAttr {
-    Context(Span),
-    RouteKey(Span),
-}
-
-fn parse_param_bombay_attr(attr: &Attribute) -> Result<ParsedParamAttr> {
-    let mut parsed = None;
-    attr.parse_nested_meta(|meta| {
-        let next = if meta.path.is_ident("context") {
-            ParsedParamAttr::Context(syn::spanned::Spanned::span(&meta.path))
-        } else if meta.path.is_ident("route_key") {
-            ParsedParamAttr::RouteKey(syn::spanned::Spanned::span(&meta.path))
-        } else {
-            return Err(meta.error(
-                "unknown parameter `#[bombay(...)]` attribute; expected `context` or `route_key`",
-            ));
-        };
-        if parsed.is_some() {
-            return Err(meta.error("duplicate entry in parameter `#[bombay(...)]`"));
-        }
-        parsed = Some(next);
-        Ok(())
-    })?;
-    parsed.ok_or_else(|| {
-        Error::new_spanned(
-            attr,
-            "empty parameter `#[bombay(...)]` attribute; expected `context` or `route_key`",
-        )
-    })
-}
-
 pub(crate) fn is_call_method(method: &ImplItemFn) -> bool {
     method
         .sig
@@ -363,128 +278,11 @@ pub(crate) fn is_call_method(method: &ImplItemFn) -> bool {
         .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(..)))
 }
 
-fn is_shared_receiver(method: &ImplItemFn) -> bool {
+pub(crate) fn is_shared_receiver(method: &ImplItemFn) -> bool {
     method
         .sig
         .receiver()
         .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(_, _, None)))
-}
-
-pub(crate) struct ExtractedMethodMeta {
-    pub(crate) attrs: MethodAttrs,
-    pub(crate) param_attrs: Vec<Option<ParsedParamAttr>>,
-}
-
-fn reject_non_call_bombay_attrs(method: &ImplItemFn) -> Result<()> {
-    if let Some(attr) = method
-        .attrs
-        .iter()
-        .find(|attr| attr.path().is_ident("bombay"))
-    {
-        return Err(Error::new_spanned(
-            attr,
-            "`#[bombay(...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
-        ));
-    }
-    for input in &method.sig.inputs {
-        if let FnArg::Typed(typed) = input
-            && let Some(attr) = typed
-                .attrs
-                .iter()
-                .find(|attr| attr.path().is_ident("bombay"))
-        {
-            return Err(Error::new_spanned(
-                attr,
-                "`#[bombay(...)]` parameter attributes apply only to `&self` or `&mut self` methods",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn extract_param_attrs(
-    method: &mut ImplItemFn,
-    is_remote: bool,
-) -> Result<Vec<Option<ParsedParamAttr>>> {
-    let mut param_attrs = Vec::new();
-    for input in method.sig.inputs.iter_mut().skip(1) {
-        let FnArg::Typed(typed) = input else {
-            param_attrs.push(None);
-            continue;
-        };
-        let mut found = None;
-        for attr in &typed.attrs {
-            if !attr.path().is_ident("bombay") {
-                continue;
-            }
-            if !is_remote {
-                return Err(Error::new_spanned(
-                    attr,
-                    "parameter `#[bombay(...)]` attributes require `#[bombay::actor(remote)]`",
-                ));
-            }
-            let parsed = parse_param_bombay_attr(attr)?;
-            if found.is_some() {
-                return Err(Error::new_spanned(
-                    attr,
-                    "duplicate `#[bombay(...)]` attribute on this parameter",
-                ));
-            }
-            found = Some(parsed);
-        }
-        typed.attrs.retain(|attr| !attr.path().is_ident("bombay"));
-        param_attrs.push(found);
-    }
-    Ok(param_attrs)
-}
-
-pub(crate) fn extract_method_meta(
-    items: &mut [ImplItem],
-    is_remote: bool,
-) -> Result<Vec<Option<ExtractedMethodMeta>>> {
-    let mut metas = Vec::with_capacity(items.len());
-    for item in items {
-        let ImplItem::Fn(method) = item else {
-            if let Some(attrs) = item_attrs(item)
-                && let Some(attr) = attrs.iter().find(|attr| attr.path().is_ident("bombay"))
-            {
-                return Err(Error::new_spanned(
-                    attr,
-                    "`#[bombay(...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
-                ));
-            }
-            metas.push(None);
-            continue;
-        };
-        if !is_call_method(method) {
-            reject_non_call_bombay_attrs(method)?;
-            metas.push(None);
-            continue;
-        }
-        if !is_remote
-            && let Some(attr) = method
-                .attrs
-                .iter()
-                .find(|attr| attr.path().is_ident("bombay"))
-        {
-            return Err(Error::new_spanned(
-                attr,
-                "`#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`",
-            ));
-        }
-        let mut attrs = MethodAttrs::default();
-        for attr in method
-            .attrs
-            .iter()
-            .filter(|attr| attr.path().is_ident("bombay"))
-        {
-            parse_method_attr(attr, &mut attrs)?;
-        }
-        method.attrs.retain(|attr| !attr.path().is_ident("bombay"));
-        let param_attrs = extract_param_attrs(method, is_remote)?;
-        metas.push(Some(ExtractedMethodMeta { attrs, param_attrs }));
-    }
-    Ok(metas)
 }
 
 fn reply_handle_inner(ty: &Type) -> Option<&Type> {
@@ -551,8 +349,8 @@ fn is_call_context_type(ty: &Type) -> bool {
         .is_some_and(|segment| segment.ident == "CallContext" && segment.arguments.is_none())
 }
 
-struct ParsedMethodParams<'a> {
-    params: Vec<MethodParam<'a>>,
+struct ParsedMethodParams {
+    params: Vec<MethodParam>,
     deferred_reply_output: Option<Type>,
 }
 
@@ -581,12 +379,12 @@ fn validate_call_signature(signature: &syn::Signature) -> Result<()> {
     Ok(())
 }
 
-fn parse_call_params<'a>(
-    signature: &'a syn::Signature,
+fn parse_call_params(
+    signature: &syn::Signature,
     actor: &Type,
     meta: &ExtractedMethodMeta,
     is_remote: bool,
-) -> Result<ParsedMethodParams<'a>> {
+) -> Result<ParsedMethodParams> {
     let raw_inputs: Vec<&FnArg> = signature.inputs.iter().skip(1).collect();
     let total_params = raw_inputs.len();
     let mut params = Vec::new();
@@ -610,7 +408,7 @@ fn parse_call_params<'a>(
                 "name each actor method argument with a plain identifier",
             ));
         }
-        let attr_role = meta.param_attrs.get(index).copied().flatten();
+        let attrs = meta.param_attrs.get(index).copied().unwrap_or_default();
         if let Some(inner) = reply_handle_inner(&argument.ty) {
             if index + 1 != total_params {
                 return Err(Error::new_spanned(
@@ -618,10 +416,7 @@ fn parse_call_params<'a>(
                     "`ReplyHandle<T>` must be the trailing parameter of an actor method",
                 ));
             }
-            if let Some(parsed) = attr_role {
-                let span = match parsed {
-                    ParsedParamAttr::Context(span) | ParsedParamAttr::RouteKey(span) => span,
-                };
+            if let Some(span) = attrs.span() {
                 return Err(Error::new(
                     span,
                     "`#[bombay(...)]` parameter attributes cannot be applied to `ReplyHandle<T>`",
@@ -634,7 +429,7 @@ fn parse_call_params<'a>(
 
         owned(&argument.ty)?;
         let cleaned_ty = without_self(&argument.ty, actor);
-        let (role, span_attr) = match attr_role {
+        let (role, span_attr) = match attrs.role {
             Some(ParsedParamAttr::Context(span)) => (ParamRole::Context, Some(span)),
             Some(ParsedParamAttr::RouteKey(span)) => {
                 if is_call_context_type(&cleaned_ty) {
@@ -648,6 +443,12 @@ fn parse_call_params<'a>(
             None if is_remote && is_call_context_type(&cleaned_ty) => (ParamRole::Context, None),
             None => (ParamRole::WireArgument, None),
         };
+        if let (ParamRole::Context, Some(span)) = (role, attrs.flow_key) {
+            return Err(Error::new(
+                span,
+                "a `CallContext` is no flow key; a remote actor keys its calls by their verified caller unless you mark another argument",
+            ));
+        }
         match role {
             ParamRole::Context => {
                 context_count += 1;
@@ -670,16 +471,28 @@ fn parse_call_params<'a>(
             ParamRole::WireArgument => {}
         }
         params.push(MethodParam {
-            ident: &name.ident,
+            ident: name.ident.clone(),
             ty: cleaned_ty,
             role,
             span_attr,
+            flow_key: attrs.flow_key,
         });
     }
     Ok(ParsedMethodParams {
         params,
         deferred_reply_output,
     })
+}
+
+/// Why an `async fn(&mut self, ...)` is no actor method.
+pub(crate) const ASYNC_RECEIVER: &str = "async actor methods require &self (with Self: Clone + Sync) so the synchronous actor fold never borrows &mut self across .await; take a trailing ReplyHandle<T> and return reply.respond_async(...) to mutate &mut self first";
+
+pub(crate) fn conditions(method: &ImplItemFn) -> Vec<&Attribute> {
+    method
+        .attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("cfg"))
+        .collect()
 }
 
 pub(crate) fn call_method<'a>(
@@ -692,6 +505,9 @@ pub(crate) fn call_method<'a>(
         return Ok(None);
     }
     validate_call_signature(&method.sig)?;
+    if let Some(batch) = &meta.attrs.batch {
+        return batch_method(method, actor, meta, batch).map(Some);
+    }
     let ParsedMethodParams {
         params,
         deferred_reply_output,
@@ -724,10 +540,7 @@ pub(crate) fn call_method<'a>(
             ));
         }
         if !is_shared_receiver(method) {
-            return Err(Error::new_spanned(
-                asyncness,
-                "async actor methods require &self (with Self: Clone + Sync) so the synchronous actor fold never borrows &mut self across .await; take a trailing ReplyHandle<T> and return reply.respond_async(...) to mutate &mut self first",
-            ));
+            return Err(Error::new_spanned(asyncness, ASYNC_RECEIVER));
         }
         if deferred_reply {
             return Err(Error::new_spanned(
@@ -740,16 +553,16 @@ pub(crate) fn call_method<'a>(
     let mutability = method_mutability(method, permission, meta.attrs.mutability)?;
     Ok(Some(CallMethod {
         method,
-        conditions: method
-            .attrs
-            .iter()
-            .filter(|attribute| attribute.path().is_ident("cfg"))
-            .collect(),
+        conditions: conditions(method),
         params,
         shape,
         output,
         permission,
         mutability,
+        priority: meta.attrs.priority.unwrap_or_default(),
+        stash: meta.attrs.stash,
+        flow_key: meta.attrs.flow_key.clone(),
+        batch: None,
     }))
 }
 
@@ -757,7 +570,7 @@ pub(crate) fn call_method<'a>(
 /// reads unless declared `mutating`; an `async fn(&self, ...)` send mutates
 /// (fail-closed) unless declared `read_only`; a method whose return type
 /// names `ActorAnswer` at any depth always mutates.
-fn method_mutability(
+pub(crate) fn method_mutability(
     method: &ImplItemFn,
     permission: MethodPermission,
     declared: Option<DeclaredMutability>,
@@ -806,9 +619,9 @@ pub(crate) fn local_positions(call: &CallMethod<'_>) -> Vec<Ident> {
         .collect()
 }
 
-/// The answer `staged`, the call of a method that takes a `ReplyHandle`,
-/// converts into.
-fn deferred_answer(
+/// The answer that `staged` converts into: the call of a method that answers
+/// through a `ReplyHandle` or through each `BatchedCall`.
+pub(crate) fn deferred_answer(
     staged: &TokenStream2,
     mutability: MethodMutability,
     bombay: &TokenStream2,
@@ -834,6 +647,9 @@ fn answer_arm(
     bombay: &TokenStream2,
     reply: &Ident,
 ) -> TokenStream2 {
+    if call.batch.is_some() {
+        return batch_arms(call, actor, bombay);
+    }
     let name = &call.method.sig.ident;
     let conditions = &call.conditions;
     let positions = local_positions(call);
@@ -871,6 +687,93 @@ fn answer_arm(
     }
 }
 
+/// The call enum variants of one method.
+fn call_variants(call: &CallMethod<'_>, bombay: &TokenStream2) -> TokenStream2 {
+    let name = &call.method.sig.ident;
+    let conditions = &call.conditions;
+    if let Some(BatchCall { batch, item, .. }) = &call.batch {
+        return quote! {
+            #(#conditions)*
+            #name(#item),
+            #(#conditions)*
+            __BombayBatch(#batch),
+        };
+    }
+    let argument_types = call.params.iter().map(|param| &param.ty);
+    let output = &call.output;
+    quote! {
+        #(#conditions)*
+        #name(#(#argument_types,)* #bombay::CallReply<#output>),
+    }
+}
+
+/// The arms of one method that answer its unserved call by calling `settle` on
+/// the reply.
+fn settlement_arms(call: &CallMethod<'_>, reply: &Ident, settle: &Ident) -> TokenStream2 {
+    let name = &call.method.sig.ident;
+    let conditions = &call.conditions;
+    let batch = call.batch.as_ref().map(|_| {
+        quote! {
+            #(#conditions)*
+            __BombayCall::__BombayBatch(batch) => {
+                for #reply in &mut batch.items {
+                    #reply.#settle();
+                }
+            }
+        }
+    });
+    quote! {
+        #(#conditions)*
+        __BombayCall::#name(.., #reply) => #reply.#settle(),
+        #batch
+    }
+}
+
+/// The `MethodCalls` lane items of an actor with a high-priority method.
+///
+/// Every other actor keeps the trait's single lane.
+fn lane_items(
+    calls: &[CallMethod<'_>],
+    bombay: &TokenStream2,
+    phantom: Option<&TokenStream2>,
+    ty_generics: &TypeGenerics<'_>,
+) -> Option<TokenStream2> {
+    if calls
+        .iter()
+        .all(|call| call.priority == CallPriority::Normal)
+    {
+        return None;
+    }
+    let lanes = calls.iter().map(|call| {
+        call.arm(&match call.priority {
+            CallPriority::High => quote!(#bombay::UserPriority::High),
+            CallPriority::Normal => quote!(#bombay::UserPriority::Normal),
+        })
+    });
+    Some(quote! {
+        const LANES: #bombay::CallLanes = #bombay::CallLanes::Prioritized;
+
+        #[allow(
+            clippy::match_same_arms,
+            reason = "one generated arm per actor method names its lane"
+        )]
+        fn priority(call: &__BombayCall #ty_generics) -> #bombay::UserPriority {
+            match call {
+                #(#lanes)*
+                #phantom
+            }
+        }
+    })
+}
+
+/// The arm of the hidden generic variant in a `match` on a borrowed call.
+pub(crate) fn borrowed_phantom_arm(generics: &ActorGenerics) -> Option<TokenStream2> {
+    let never = never_binding();
+    generics
+        .phantom_variant()
+        .map(|_| quote!(__BombayCall::__BombayPhantom(#never, _) => match *#never {},))
+}
+
 /// The call enum and the `MethodCalls` dispatch that runs each method.
 pub(crate) fn call_type(
     calls: &[CallMethod<'_>],
@@ -880,38 +783,51 @@ pub(crate) fn call_type(
     generics: &ActorGenerics,
 ) -> TokenStream2 {
     let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
-    let variants = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let conditions = &call.conditions;
-        let argument_types = call.params.iter().map(|param| &param.ty);
-        let output = &call.output;
-        quote! {
-            #(#conditions)*
-            #name(#(#argument_types,)* #bombay::CallReply<#output>)
-        }
-    });
+    let variants = calls.iter().map(|call| call_variants(call, bombay));
     let answers = calls
         .iter()
         .map(|call| answer_arm(call, actor, bombay, reply));
-    let unread = calls.iter().map(|call| {
-        let name = &call.method.sig.ident;
-        let conditions = &call.conditions;
-        quote! {
-            #(#conditions)*
-            __BombayCall::#name(.., #reply) => #reply.settle_unread(),
-        }
-    });
+    let settle_unread = Ident::new("settle_unread", Span::call_site());
+    let unread = calls
+        .iter()
+        .map(|call| settlement_arms(call, reply, &settle_unread));
     let phantom = generics.phantom_variant();
     let never = never_binding();
-    let (phantom_answer, phantom_unread) = phantom
+    let phantom_answer = phantom
         .as_ref()
-        .map(|_| {
-            (
-                quote!(__BombayCall::__BombayPhantom(#never, _) => match #never {}),
-                quote!(__BombayCall::__BombayPhantom(#never, _) => match *#never {}),
-            )
-        })
-        .unzip();
+        .map(|_| quote!(__BombayCall::__BombayPhantom(#never, _) => match #never {}));
+    let phantom_borrowed = borrowed_phantom_arm(generics);
+    let lanes = lane_items(calls, bombay, phantom_borrowed.as_ref(), &ty_generics);
+    // Only a stashing actor holds calls, or refuses one for a full stash.
+    let is_stashing = calls.iter().any(|call| call.stash == StashRole::Release);
+    let stash_items = is_stashing.then(|| {
+        let settle = Ident::new("settle_stash_full", Span::call_site());
+        let arms = calls
+            .iter()
+            .map(|call| settlement_arms(call, reply, &settle));
+        quote! {
+            fn behind_stash(self) -> #bombay::StashingActor<Self> {
+                #bombay::prelude::StopOnShutdown::into_inner(
+                    <Self as #bombay::RegisteredActor>::into_behavior(self),
+                )
+            }
+
+            fn #settle(call: &mut __BombayCall #ty_generics) {
+                match call {
+                    #(#arms)*
+                    #phantom_borrowed
+                }
+            }
+        }
+    });
+    let unstashed_impl = (!is_stashing).then(|| {
+        quote! {
+            impl #impl_generics #bombay::UnstashedCalls for #actor #where_clause {}
+        }
+    });
+    let batches = calls
+        .iter()
+        .filter_map(|call| batch_items(call, actor, bombay, generics));
     quote! {
         #[doc(hidden)]
         #[allow(
@@ -920,12 +836,14 @@ pub(crate) fn call_type(
             reason = "one generated call per actor method, named after it"
         )]
         pub enum __BombayCall #impl_generics #where_clause {
-            #(#variants,)*
+            #(#variants)*
             #phantom
         }
 
         impl #impl_generics #bombay::MethodCalls for #actor #where_clause {
             type Call = __BombayCall #ty_generics;
+
+            #lanes
 
             fn answer(
                 &mut self,
@@ -940,9 +858,15 @@ pub(crate) fn call_type(
             fn settle_unread(call: &mut __BombayCall #ty_generics) {
                 match call {
                     #(#unread)*
-                    #phantom_unread
+                    #phantom_borrowed
                 }
             }
+
+            #stash_items
         }
+
+        #unstashed_impl
+
+        #(#batches)*
     }
 }

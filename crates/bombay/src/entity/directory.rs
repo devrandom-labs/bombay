@@ -23,6 +23,9 @@ use super::{
     SlotEffect, SlotEvent, TransitionEvidence,
 };
 
+mod residency;
+pub(super) use residency::SlotResidency;
+
 /// Validated fixed sizing and admission limits for a local directory.
 ///
 /// The shard count is a power of two with a mask representable by the

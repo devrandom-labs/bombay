@@ -22,8 +22,9 @@ use bombay::remote::Network;
 #[cfg(feature = "remote")]
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{
-    ActorFailureAssessment, KeyedPooled, LaunchPhase, LocalClient, MailboxCapacity, MessageOf,
-    MethodActor, Pooled, RetiredActor, RetirementAssessment, Supervised,
+    ActorFailureAssessment, KeyRetentionPolicy, KeyedPooled, LaunchPhase, LocalClient,
+    MailboxCapacity, MessageOf, MethodActor, Pooled, RetiredActor, RetirementAssessment,
+    Supervised, UnstashedCalls,
 };
 use core::any::type_name;
 use core::cmp::Ordering;
@@ -37,7 +38,6 @@ use core::time::Duration;
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 #[cfg(feature = "remote")]
 use network_support::network::reserve_listener;
-use std::collections::hash_map::DefaultHasher;
 use tokio::sync::mpsc::{Receiver as AsyncReceiver, Sender as AsyncSender, channel};
 use tokio::task::JoinError;
 use tokio::time::timeout;
@@ -331,7 +331,7 @@ async fn a_pool_refuses_a_call_its_backlog_cannot_hold() {
         .await
         .expect("the application starts");
     let pool = app.actor::<Gate, _>();
-    assert!(ActorRef::local(&pool).recipient().is_none());
+    assert!(calls::local(&pool).recipient().is_none());
 
     let held = tokio::spawn({
         let pool = pool.clone();
@@ -786,7 +786,7 @@ async fn a_supervised_actor_restarts_from_its_registered_state() {
         .await
         .expect("the application starts");
     let counter = app.actor::<Counter, _>();
-    assert!(ActorRef::local(&counter).recipient().is_some());
+    assert!(calls::local(&counter).recipient().is_some());
 
     assert_eq!(counter.increment(1).await.expect("increment"), 8);
     assert!(matches!(
@@ -1235,28 +1235,18 @@ impl MethodCalls for RetiringGate {
     }
 }
 
+impl UnstashedCalls for RetiringGate {}
+
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct OpaqueKey(u64);
 
 fn assert_boundary_traits<T: Send + Sync + Unpin>() {}
 
-fn hash_shard(key: &str, workers: usize) -> usize {
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    let workers_u64 = u64::try_from(workers).expect("worker count fits in u64");
-    usize::try_from(hasher.finish() % workers_u64).expect("shard index fits in usize")
-}
-
-fn distinct_shard_keys(workers: usize) -> (String, String) {
-    let first = String::from("shard-0");
-    let first_shard = hash_shard(&first, workers);
-    for index in 1..1024_u64 {
-        let candidate = format!("shard-{index}");
-        if hash_shard(&candidate, workers) != first_shard {
-            return (first, candidate);
-        }
-    }
-    panic!("two distinct shards must exist for {workers} workers");
+/// Keys to try until one reaches another worker than an earlier key did. Each
+/// pool seeds its own hasher, so only asking the pool tells which worker a key
+/// reaches.
+fn candidate_keys() -> impl Iterator<Item = String> {
+    (0..1024_u64).map(|index| format!("shard-{index}"))
 }
 
 #[test]
@@ -1428,21 +1418,22 @@ async fn a_keyed_pool_routes_each_key_with_affinity_and_enforces_binding_capacit
         .actor(
             Counter::default()
                 .keyed_workers::<String>(2)
-                .bindings(NonZeroUsize::new(1).expect("non-zero")),
+                .bindings(NonZeroUsize::new(1).expect("non-zero"))
+                .retention(KeyRetentionPolicy::RejectWhenFull),
         )
         .actor(Echo::default())
         .start()
         .await
         .expect("the application starts");
-    let first: ActorRef<First> = app.actor();
-    let echo: ActorRef<Echo> = app.actor();
+    let first = app.actor::<First, _>();
+    let echo = app.actor::<Echo, _>();
     let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
     assert_eq!(first.logged().await.expect("first answers"), 0);
     assert_eq!(echo.echo(2).await.expect("echo answers"), Echo { last: 2 });
     assert!(format!("{shards:?}").contains("KeyedPoolRef"));
 
     let alpha = shards.for_key("alpha");
-    assert!(ActorRef::local(&alpha).recipient().is_none());
+    assert!(calls::local(&alpha).recipient().is_none());
     assert_eq!(alpha.increment(3).await.expect("first alpha call"), 3);
     assert_eq!(
         shards
@@ -1476,17 +1467,23 @@ async fn a_keyed_pool_routes_each_key_with_affinity_and_enforces_binding_capacit
 
 #[tokio::test]
 async fn a_temporary_keyed_pool_retires_a_panicking_shard_and_refuses_its_key() {
-    let (failing_key, healthy_key) = distinct_shard_keys(2);
     let app = App::new()
         .actor(Counter::default().keyed_workers::<String>(2).unsupervised())
         .start()
         .await
         .expect("the application starts");
     let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
-    let doomed = shards.for_key(failing_key);
-    let healthy = shards.for_key(healthy_key);
-
+    let healthy = shards.for_key("healthy");
     assert_eq!(healthy.increment(2).await.expect("healthy shard"), 2);
+    let mut apart = None;
+    for key in candidate_keys() {
+        let shard = shards.for_key(key);
+        if shard.value().await.expect("each shard answers") == 0 {
+            apart = Some(shard);
+            break;
+        }
+    }
+    let doomed = apart.expect("some key reaches the other worker");
     assert!(matches!(
         doomed.fail().await,
         Err(LocalCallError::Unanswered)
@@ -1680,6 +1677,25 @@ async fn shutting_a_keyed_pool_down_returns_its_queued_call_and_finishes_in_flig
     );
 }
 
+/// Panic a shard other than the held one, whose full backlog refuses the call.
+async fn fail_another_shard(shards: &KeyedPoolRef<RetiringGate, TrackedKey>) {
+    let mut failure = None;
+    for key in candidate_keys() {
+        let shard = shards.for_key(TrackedKey::plain(key));
+        match shard.call_method(RetiringGateCall::Fail).await {
+            Err(LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleBacklogFull)) => {}
+            other => {
+                failure = Some(other);
+                break;
+            }
+        }
+    }
+    assert!(
+        matches!(failure, Some(Err(LocalCallError::Unanswered))),
+        "expected shard B to fail its call, got {failure:?}"
+    );
+}
+
 async fn send_retiring_probes(shard: &ActorRef<RetiringGate>) {
     for step in [
         "first Retiring probe admits into 2-slot mailbox",
@@ -1697,7 +1713,7 @@ async fn send_retiring_probes(shard: &ActorRef<RetiringGate>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
-    let (held_key, fail_key) = distinct_shard_keys(2);
+    let held_key = String::from("held");
     let Gates {
         gate,
         mut entered,
@@ -1719,7 +1735,6 @@ async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
         .expect("the application starts");
     let shards: KeyedPoolRef<RetiringGate, TrackedKey> = app.keyed_pool();
     let held_shard = shards.for_key(TrackedKey::plain(held_key.clone()));
-    let failing_shard = shards.for_key(TrackedKey::plain(fail_key));
 
     let held = tokio::spawn({
         let held_shard = held_shard.clone();
@@ -1743,11 +1758,9 @@ async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
     ));
 
     // Panic shard B with restart_limit(0): KeyedPool enters Retiring while shard A
-    // is still held, returning queued call 2 as PoolShutdown.
-    assert!(matches!(
-        failing_shard.call_method(RetiringGateCall::Fail).await,
-        Err(LocalCallError::Unanswered)
-    ));
+    // is still held, returning queued call 2 as PoolShutdown. A key that reaches
+    // shard A too meets its full backlog and runs nothing.
+    fail_another_shard(&shards).await;
     let returned = timeout(Duration::from_secs(5), queued)
         .await
         .expect("queued call returns when early StopPool begins retiring")
@@ -1780,7 +1793,10 @@ async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
         .await
         .expect("early KeyedPool stop settles unadmitted submissions promptly before app.shutdown")
         .expect_err("unadmitted call was never executed");
-    assert!(matches!(settled, LocalCallError::Unread));
+    assert!(
+        matches!(settled, LocalCallError::Unread),
+        "expected Unread, got {settled:?}"
+    );
     timeout(Duration::from_secs(5), diagnosed_rx.recv())
         .await
         .expect("KeyedPool disposed its Retiring diagnostic before app.shutdown")

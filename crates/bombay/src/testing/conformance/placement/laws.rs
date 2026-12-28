@@ -13,18 +13,20 @@ use crate::domain::auth::{
     ForwardingSupport, NodeAdvertisement, NodeAdvertisementInput, PrincipalAid, RouteCache,
     RouteCacheConfig, RouteResolution, RouteTime, RouteUpdateOutcome,
 };
+use crate::local::active_grant::{ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck};
 use crate::ports::placement::{
-    ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck, Affinity, AuthorityClock,
-    AuthorityTime, DeploymentId, Durability, FamilyPolicy, FenceRefusal, GrantAcquisition,
-    GrantAcquisitionMode, GrantRenewal, Holder, MemberEligibility, MembershipRefusal, NodeAid,
-    OwnedCandidate, OwnedPlacementPolicy, OwnedPlacementRefusal, Ownership, OwnershipEpoch,
-    PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim, PlacementEpochFence,
-    PlacementGrant, PlacementMode, PlacementPortError, PlacementRead, PlacementScope, ProtocolName,
-    ReplicationMode, Resources, RuntimeSessionId, ScopedActorId, TenantId,
+    Affinity, AuthorityClock, AuthorityTime, DeploymentId, Durability, FamilyPolicy, FenceRefusal,
+    GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder, MemberEligibility,
+    MembershipRefusal, NodeAid, OwnedCandidate, OwnedPlacementPolicy, OwnedPlacementRefusal,
+    Ownership, OwnershipEpoch, PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim,
+    PlacementEpochFence, PlacementGrant, PlacementMode, PlacementPortError, PlacementRead,
+    PlacementScope, ProtocolName, ReplicationMode, Resources, RuntimeSessionId, ScopedActorId,
+    TenantId,
 };
 
 use super::faults::{FaultyPlacementAuthority, PlacementFaultMode};
 use super::laws_runtime::{verify_place05, verify_place06, verify_place10};
+use super::write_store::{EpochFencedWriteStore, WriteFenceRejection};
 use super::{PlacementConformanceFailure, PlacementFixture, PlacementLaw};
 
 pub(super) type LawResult<Fixture, T = ()> = Result<
@@ -201,58 +203,6 @@ where
             .close(unwrapped)
             .await
             .map_err(fixture_error::<Fixture>)
-    }
-}
-
-// =============================================================================
-// Layer 2b Epoch-Fenced Write Store (mirrors PolicyInbox for portable PLACE-07)
-// =============================================================================
-
-#[derive(Debug, Default)]
-struct EpochFencedWriteStore {
-    current_epoch: Option<OwnershipEpoch>,
-    applied_values: Vec<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WriteFenceRejection {
-    NonMonotonicTransfer {
-        current: Option<OwnershipEpoch>,
-        offered: OwnershipEpoch,
-    },
-    StaleEpoch {
-        current: Option<OwnershipEpoch>,
-        offered: OwnershipEpoch,
-    },
-}
-
-impl EpochFencedWriteStore {
-    fn transfer_authority(&mut self, next: OwnershipEpoch) -> Result<(), WriteFenceRejection> {
-        if let Some(current) = self.current_epoch
-            && next <= current
-        {
-            return Err(WriteFenceRejection::NonMonotonicTransfer {
-                current: Some(current),
-                offered: next,
-            });
-        }
-        self.current_epoch = Some(next);
-        Ok(())
-    }
-
-    fn commit_guarded(
-        &mut self,
-        epoch: OwnershipEpoch,
-        value: u64,
-    ) -> Result<(), WriteFenceRejection> {
-        if self.current_epoch != Some(epoch) {
-            return Err(WriteFenceRejection::StaleEpoch {
-                current: self.current_epoch,
-                offered: epoch,
-            });
-        }
-        self.applied_values.push(value);
-        Ok(())
     }
 }
 

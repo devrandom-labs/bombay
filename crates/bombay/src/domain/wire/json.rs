@@ -76,7 +76,6 @@ pub enum Error {
     MetadataObject,
     TokenBytes,
     Nesting,
-    NoEvent,
     Syntax(JsonSyntaxError),
 }
 
@@ -89,9 +88,6 @@ impl fmt::Display for Error {
             Self::MetadataObject => formatter.write_str("Bombay metadata must be an object"),
             Self::TokenBytes => formatter.write_str("decoded JSON token exceeds its byte limit"),
             Self::Nesting => formatter.write_str("JSON exceeds its logical nesting limit"),
-            Self::NoEvent => {
-                formatter.write_str("JSON parser produced no event for the complete input")
-            }
             Self::Syntax(cause) => write!(formatter, "JSON syntax was refused: {cause}"),
         }
     }
@@ -106,8 +102,7 @@ impl StdError for Error {
             | Self::OuterObject
             | Self::MetadataObject
             | Self::TokenBytes
-            | Self::Nesting
-            | Self::NoEvent => None,
+            | Self::Nesting => None,
         }
     }
 }
@@ -117,7 +112,7 @@ impl StdError for Error {
 /// Require one outer object and an object value for each decoded top-level
 /// `bombay` key. Other protocol fields may contain arrays. Escaped spellings of
 /// the metadata key receive the same check. Parsing must reach the native end
-/// event, so malformed or trailing input cannot pass.
+/// of input, so malformed or trailing input cannot pass.
 ///
 /// Decode the concrete protocol with Serde after this check. Its required
 /// `bombay` envelope binding object owns presence, uniqueness and strict
@@ -132,7 +127,7 @@ impl StdError for Error {
 ///
 /// # Errors
 /// Returns the exact size, object or nesting refusal, or the actual native
-/// syntax error. An absent native event is retained as a distinct refusal.
+/// syntax error.
 pub fn check(protected: &[u8], proof: &[u8], limits: &Limits) -> Result<(), Error> {
     if protected.len() > limits.input_bytes.get() {
         return Err(Error::InputBytes);
@@ -140,27 +135,27 @@ pub fn check(protected: &[u8], proof: &[u8], limits: &Limits) -> Result<(), Erro
     if proof.len() > limits.proof_bytes.get() {
         return Err(Error::ProofBytes);
     }
-    // The selected parser checks > max before pushing its next state.
-    let mut parser = LowLevelJsonParser::new().with_max_stack_size(limits.parser_states.get() - 1);
+    let mut parser = LowLevelJsonParser::new().with_max_stack_size(limits.parser_states.get());
     let mut remaining = protected;
     let first = next_event(&mut parser, &mut remaining, limits.token_bytes)?;
-    if !matches!(first, JsonEvent::StartObject) {
+    if !matches!(first, Some(JsonEvent::StartObject)) {
         return Err(Error::OuterObject);
     }
     let mut depth = 1;
     loop {
-        let event = next_event(&mut parser, &mut remaining, limits.token_bytes)?;
+        let Some(event) = next_event(&mut parser, &mut remaining, limits.token_bytes)? else {
+            return Ok(());
+        };
         match event {
             JsonEvent::ObjectKey(key) if depth == 1 && key == "bombay" => {
                 let value = next_event(&mut parser, &mut remaining, limits.token_bytes)?;
-                if !matches!(value, JsonEvent::StartObject) {
+                if !matches!(value, Some(JsonEvent::StartObject)) {
                     return Err(Error::MetadataObject);
                 }
                 depth += 1;
             }
             JsonEvent::StartObject | JsonEvent::StartArray => depth += 1,
             JsonEvent::EndObject | JsonEvent::EndArray => depth -= 1,
-            JsonEvent::Eof => return Ok(()),
             _ => {}
         }
         if depth > limits.nesting.get() {
@@ -177,8 +172,7 @@ pub fn check(protected: &[u8], proof: &[u8], limits: &Limits) -> Result<(), Erro
 /// or trailing input is rejected.
 ///
 /// # Errors
-/// Returns the exact size, token, nesting, missing-event, or native syntax
-/// refusal.
+/// Returns the exact size, token, nesting, or native syntax refusal.
 #[allow(
     dead_code,
     reason = "TopicCapabilityService wires arbitrary JSON value checks in #477 step 2"
@@ -187,16 +181,16 @@ pub fn check_value(input: &[u8], limits: &Limits) -> Result<(), Error> {
     if input.len() > limits.input_bytes.get() {
         return Err(Error::InputBytes);
     }
-    // The selected parser checks > max before pushing its next state.
-    let mut parser = LowLevelJsonParser::new().with_max_stack_size(limits.parser_states.get() - 1);
+    let mut parser = LowLevelJsonParser::new().with_max_stack_size(limits.parser_states.get());
     let mut remaining = input;
     let mut depth = 0_usize;
     loop {
-        let event = next_event(&mut parser, &mut remaining, limits.token_bytes)?;
+        let Some(event) = next_event(&mut parser, &mut remaining, limits.token_bytes)? else {
+            return Ok(());
+        };
         match event {
             JsonEvent::StartObject | JsonEvent::StartArray => depth += 1,
             JsonEvent::EndObject | JsonEvent::EndArray => depth -= 1,
-            JsonEvent::Eof => return Ok(()),
             _ => {}
         }
         if depth > limits.nesting.get() {
@@ -205,17 +199,18 @@ pub fn check_value(input: &[u8], limits: &Limits) -> Result<(), Error> {
     }
 }
 
+/// The next event, or `None` once the whole value and nothing after it was read.
 fn next_event<'input>(
     parser: &mut LowLevelJsonParser,
     remaining: &mut &'input [u8],
     token_bytes: NonZeroUsize,
-) -> Result<JsonEvent<'input>, Error> {
+) -> Result<Option<JsonEvent<'input>>, Error> {
     let original = *remaining;
     let next = parser.parse_next(original, true);
     *remaining = &original[next.consumed_bytes..];
-    let event = next.event.ok_or(Error::NoEvent)?.map_err(Error::Syntax)?;
+    let event = next.event.transpose().map_err(Error::Syntax)?;
     match &event {
-        JsonEvent::String(token) | JsonEvent::ObjectKey(token) | JsonEvent::Number(token)
+        Some(JsonEvent::String(token) | JsonEvent::ObjectKey(token) | JsonEvent::Number(token))
             if token.len() > token_bytes.get() =>
         {
             Err(Error::TokenBytes)

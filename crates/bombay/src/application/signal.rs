@@ -114,11 +114,27 @@ impl OsSignalListener {
     }
 
     /// Wait for the first of `stopped` and a signal, preferring `stopped`.
-    pub(super) async fn trigger(&mut self, stopped: impl Future<Output = ()>) -> ShutdownTrigger {
+    pub async fn trigger(&mut self, stopped: impl Future<Output = ()>) -> ShutdownTrigger {
         select! {
             biased;
             () = stopped => ShutdownTrigger::ApplicationStopped,
             signal = self.recv() => ShutdownTrigger::Signal(signal),
+        }
+    }
+
+    /// Run `future` until it resolves or an [`OsSignal`] arrives first.
+    ///
+    /// Bind the listener before opening storage or starting the application so
+    /// signals arriving during startup cancel `future` cleanly instead of
+    /// terminating the process abruptly.
+    ///
+    /// # Errors
+    /// Returns the [`OsSignal`] that arrived before `future` completed.
+    pub async fn run_until_signal<F: Future>(&mut self, future: F) -> Result<F::Output, OsSignal> {
+        select! {
+            biased;
+            signal = self.recv() => Err(signal),
+            output = future => Ok(output),
         }
     }
 }
@@ -234,6 +250,38 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         self.stop_handle().stop();
         SignalShutdown::settle(waited, self.shutdown_with_report().await)
     }
+
+    /// Run using an already-bound [`OsSignalListener`] until a signal arrives
+    /// or [`stopped`](Self::stopped) resolves, latch
+    /// [`StopHandle::stop`](super::StopHandle::stop), and shut down like
+    /// [`shutdown`](Self::shutdown).
+    ///
+    /// # Errors
+    /// Returns [`ShutdownError`] when the application does not retire cleanly.
+    pub async fn run_until_signal(
+        self,
+        signals: &mut OsSignalListener,
+    ) -> Result<ShutdownTrigger, ShutdownError> {
+        let trigger = signals.trigger(self.stopped()).await;
+        self.stop_handle().stop();
+        self.shutdown().await?;
+        Ok(trigger)
+    }
+
+    /// Run like [`run_until_signal`](Self::run_until_signal) and shut down like
+    /// [`shutdown_with_report`](Self::shutdown_with_report).
+    ///
+    /// # Errors
+    /// Returns [`ShutdownError`] when the application does not retire cleanly.
+    pub async fn run_until_signal_with_report(
+        self,
+        signals: &mut OsSignalListener,
+    ) -> Result<SignalShutdown<ShutdownReport>, ShutdownError> {
+        let trigger = signals.trigger(self.stopped()).await;
+        self.stop_handle().stop();
+        let report = self.shutdown_with_report().await?;
+        Ok(SignalShutdown { trigger, report })
+    }
 }
 
 #[allow(
@@ -272,6 +320,34 @@ impl<Identity: AppIdentity> AppLifecycle<Identity> {
         let waited = self.wait_for_shutdown_signal().await;
         self.stop_handle().stop();
         SignalShutdown::settle(waited, self.shutdown_with_report().await)
+    }
+
+    /// Run like [`RunningApp::run_until_signal`].
+    ///
+    /// # Errors
+    /// Returns [`ShutdownError`] when the application does not retire cleanly.
+    pub async fn run_until_signal(
+        self,
+        signals: &mut OsSignalListener,
+    ) -> Result<ShutdownTrigger, ShutdownError> {
+        let trigger = signals.trigger(self.stopped()).await;
+        self.stop_handle().stop();
+        self.shutdown().await?;
+        Ok(trigger)
+    }
+
+    /// Run like [`RunningApp::run_until_signal_with_report`].
+    ///
+    /// # Errors
+    /// Returns [`ShutdownError`] when the application does not retire cleanly.
+    pub async fn run_until_signal_with_report(
+        self,
+        signals: &mut OsSignalListener,
+    ) -> Result<SignalShutdown<ShutdownReport>, ShutdownError> {
+        let trigger = signals.trigger(self.stopped()).await;
+        self.stop_handle().stop();
+        let report = self.shutdown_with_report().await?;
+        Ok(SignalShutdown { trigger, report })
     }
 }
 

@@ -214,6 +214,29 @@ where
             .check_pipe_capacity(limit, self.mailbox_capacity)
     }
 
+    #[cfg(feature = "remote")]
+    pub(crate) fn check_task_capacity(&self) -> Result<(), PipeRefusal> {
+        self.activation_tasks
+            .as_ref()
+            .expect("live activation tasks remain installed")
+            .check_task_capacity(self.mailbox_capacity)
+    }
+
+    /// Run one step of the runtime's own beside the actor's turns. Retirement
+    /// waits for it.
+    #[cfg(feature = "remote")]
+    pub(crate) fn record_spawned_step(
+        &mut self,
+        step: impl Future<Output = C::Event> + Send + 'static,
+    ) where
+        C::Event: Send + 'static,
+    {
+        self.activation_tasks
+            .as_mut()
+            .expect("live activation tasks remain installed")
+            .spawn_event(step);
+    }
+
     pub(crate) fn record_spawned_pipe(
         &mut self,
         task: impl Future<Output = Result<(), C::Event>> + Send + 'static,

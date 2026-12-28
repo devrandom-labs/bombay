@@ -5,10 +5,9 @@ use core::error::Error;
 use core::future::{Future, ready};
 
 use crate::domain::placement::{PeerHealth, SourceGate};
+use crate::local::placement_memory::InMemoryPlacementAuthority;
 use crate::ports::identity::ProtocolName;
-use crate::ports::placement::{
-    InMemoryPlacementAuthority, MembershipPolicy, MembershipRefusal, OwnershipEpoch,
-};
+use crate::ports::placement::{MembershipPolicy, MembershipRefusal, OwnershipEpoch};
 
 use super::HostingEpoch;
 

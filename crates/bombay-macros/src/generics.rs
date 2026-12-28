@@ -206,6 +206,7 @@ impl ActorGenerics {
                 .iter()
                 .map(|param| &param.ty)
                 .chain(core::iter::once(&call.output))
+                .chain(call.batch.as_ref().map(|batch| &batch.partition))
                 .filter(|ty| self.mentions(ty))
             {
                 predicates.push(quote!(#ty: ::core::marker::Send + 'static));

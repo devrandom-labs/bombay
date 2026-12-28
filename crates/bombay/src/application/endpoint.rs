@@ -8,10 +8,9 @@ use core::fmt;
 
 use behavior::{EstablishedRecipient, Never, Protocol};
 
-use super::actor::{
-    ActorRef, LocalCallError, LocalTrySendError, ProtocolOf, RegisteredActor, closed,
-};
+use super::actor::{LocalCallError, LocalTrySendError, ProtocolOf, RegisteredActor, closed};
 use super::answer::CallReply;
+use super::calls;
 use super::registration::{HasActor, StartRegistrations};
 use super::{AppIdentity, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -124,7 +123,8 @@ where
     ///
     /// # Errors
     /// Returns [`LocalCallError::Allocation`], [`LocalCallError::Closed`],
-    /// [`LocalCallError::Unread`], or [`LocalCallError::Unanswered`].
+    /// [`LocalCallError::Unread`], [`LocalCallError::StashFull`], or
+    /// [`LocalCallError::Unanswered`].
     pub async fn call_method<Value, Build>(&self, build: Build) -> Result<Value, LocalCallError>
     where
         Value: Send,
@@ -152,20 +152,6 @@ impl<Proto: Protocol<Addr = MailAddr>> fmt::Debug for EndpointRef<Proto> {
     }
 }
 
-impl<Actor: RegisteredActor> ActorRef<Actor> {
-    /// Project a flat [`EndpointRef`] for a single or supervised actor, erasing
-    /// its internal behavior wrapper stack.
-    ///
-    /// Returns `None` for pooled or keyed-pool actors, whose workers are
-    /// reached exclusively through their pool router.
-    #[must_use]
-    pub fn endpoint(actor: &Self) -> Option<EndpointRef<ProtocolOf<Actor>>> {
-        let local = Self::local(actor);
-        let recipient = local.recipient()?;
-        Some(EndpointRef::new(recipient, local.allocations().clone()))
-    }
-}
-
 #[allow(
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
@@ -182,6 +168,6 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         Actors: HasActor<Actor, Index>,
     {
         let actor = self.actor::<Actor, Index>();
-        ActorRef::endpoint(&actor)
+        calls::endpoint::<Actor>(&actor)
     }
 }

@@ -1,13 +1,15 @@
-//! Fail-closed store fault escalation policy and latch monitor (`B5`).
+//! Store fault classification, escalation policy and the per-family latch.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use mnesis_store::{ErrorProvenance, StoreError};
 use tokio::sync::{mpsc, watch};
 
-/// Node-wide reaction when a hosted durable store encounters a fatal corruption
-/// or persistence fault (distinct from normal optimistic `VersionConflict` or
-/// domain `Decision::Rejected`, `B5`).
+/// What a hosted store's entry does when the store reports a storage fault.
+///
+/// A rejected write, a version conflict, and a call the store proves it did not
+/// apply are answers, not faults: none of them escalates.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StoreFaultEscalation {
     /// Return the typed error only to the caller that observed it (default).
@@ -19,10 +21,59 @@ pub enum StoreFaultEscalation {
     FailClosedShutdown,
 }
 
-/// Lock-free fault monitor shared by all aggregates on one [`ConfiguredStore`](super::ConfiguredStore).
+impl StoreFaultEscalation {
+    /// The rule for one request that touches entries under both policies:
+    /// [`Self::FailClosedShutdown`] if either is.
+    #[must_use]
+    pub const fn strictest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ReturnErrorOnly, Self::ReturnErrorOnly) => Self::ReturnErrorOnly,
+            _ => Self::FailClosedShutdown,
+        }
+    }
+}
+
+/// What reporting a storage fault did.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaultReaction {
+    /// The error is returned to its caller; the family keeps serving.
+    Returned,
+    /// The family is poisoned and the application is stopping.
+    Escalated,
+}
+
+/// What a caller does about a bare store error.
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StoreAnswer {
+    /// The store proves nothing was applied. The same call may be repeated.
+    Repeat,
+    /// Storage failed, or it is unknown what the call did.
+    Fault,
+}
+
+/// Judge a store error by its own provenance.
+///
+/// Every call that returns the bare store error is classified here and nowhere else.
+pub(crate) fn classify(cause: &impl StoreError) -> StoreAnswer {
+    match cause.provenance() {
+        ErrorProvenance::NotApplied => StoreAnswer::Repeat,
+        ErrorProvenance::Store => StoreAnswer::Fault,
+    }
+}
+
+/// Whether an entry under `policy` needs the mesh withdrawal custodian running.
+pub(crate) const fn needs_fault_withdrawal(policy: StoreFaultEscalation) -> bool {
+    matches!(policy, StoreFaultEscalation::FailClosedShutdown)
+}
+
+/// Lock-free fault latch shared by every entry on one [`ConfiguredStore`](super::ConfiguredStore).
+///
+/// The policy belongs to each report; the latch belongs to the store family.
 #[derive(Debug)]
 pub(crate) struct StoreFaultMonitor {
-    policy: StoreFaultEscalation,
+    default: StoreFaultEscalation,
     poisoned: AtomicBool,
     stop_tx: OnceLock<watch::Sender<bool>>,
     app_fault_flag: OnceLock<Arc<AtomicBool>>,
@@ -30,9 +81,9 @@ pub(crate) struct StoreFaultMonitor {
 }
 
 impl StoreFaultMonitor {
-    pub(crate) const fn new(policy: StoreFaultEscalation) -> Self {
+    pub(crate) const fn new(default: StoreFaultEscalation) -> Self {
         Self {
-            policy,
+            default,
             poisoned: AtomicBool::new(false),
             stop_tx: OnceLock::new(),
             app_fault_flag: OnceLock::new(),
@@ -40,8 +91,9 @@ impl StoreFaultMonitor {
         }
     }
 
-    pub(crate) const fn policy(&self) -> StoreFaultEscalation {
-        self.policy
+    /// The policy of an entry that sets none of its own.
+    pub(crate) const fn default_policy(&self) -> StoreFaultEscalation {
+        self.default
     }
 
     pub(crate) fn attach_app_custody(
@@ -57,20 +109,24 @@ impl StoreFaultMonitor {
         }
     }
 
+    /// Whether any entry of this family has escalated.
     pub(crate) fn is_poisoned(&self) -> bool {
-        self.policy == StoreFaultEscalation::FailClosedShutdown
-            && self.poisoned.load(Ordering::Acquire)
+        self.poisoned.load(Ordering::Acquire)
     }
 
-    /// Escalate a fatal persistence or corruption fault according to [`Self::policy`].
-    pub(crate) fn escalate_fatal_fault(&self) {
-        if self.policy != StoreFaultEscalation::FailClosedShutdown {
-            return;
+    /// Report a storage fault seen under `policy`.
+    pub(crate) fn report(&self, policy: StoreFaultEscalation) -> FaultReaction {
+        if policy == StoreFaultEscalation::ReturnErrorOnly {
+            return FaultReaction::Returned;
         }
-        let was_poisoned = self.poisoned.swap(true, Ordering::AcqRel);
-        if was_poisoned {
-            return;
+        let first = !self.poisoned.swap(true, Ordering::AcqRel);
+        if first {
+            self.stop_application();
         }
+        FaultReaction::Escalated
+    }
+
+    fn stop_application(&self) {
         if let Some(flag) = self.app_fault_flag.get() {
             flag.store(true, Ordering::Release);
         }

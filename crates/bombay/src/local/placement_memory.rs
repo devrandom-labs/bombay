@@ -1,14 +1,17 @@
 //! Bounded in-memory [`PlacementAuthorityPort`] + [`AuthorityClock`] reference implementation.
 
+mod config;
+
 use core::convert::Infallible;
 use core::fmt;
 use core::future::{Future, ready};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+pub use config::{AuthorityClockError, DurableAssignmentConfig, InMemoryPlacementConfig};
 use parking_lot::Mutex;
 
 use crate::domain::auth::{AuthorityTime, DeploymentId};
@@ -20,128 +23,19 @@ use crate::domain::placement::{
 };
 use crate::domain::placement::{
     AuthorityView, FenceRefusal, Holder, MigrationId, Ownership, OwnershipEpoch, PlacementClaim,
-    PlacementGrant, PlacementRefusal, PlacementRequest, PlacementScope, Resources,
+    PlacementGrant, PlacementRefusal, PlacementRequest, PlacementScope,
 };
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 use crate::durable::placement::{Assignment, AssignmentRequest, InMemoryAssignmentError};
 
+use crate::local::static_membership::StaticMembership;
 use crate::ports::placement::{
     AbortOutcome, AttemptEnd, AuthorityClock, GrantAcquisition, GrantAcquisitionMode, GrantRenewal,
     HandoffRecord, MemberEligibility, MembershipPolicy, MigrationAuthorityPort, MigrationPortError,
     MigrationRead, MigrationRefusal, MigrationStanding, OwnedPlacementRefusal,
     PlacementAuthorityPort, PlacementPortError, PlacementRead, PlacementReadError, PlacementRow,
-    PlannedHandoff, QuiescedImage, SourceFreeze, StaticMembership,
+    PlannedHandoff, QuiescedImage, SourceFreeze,
 };
-
-/// Validated bounds for [`InMemoryPlacementAuthority`].
-#[must_use]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InMemoryPlacementConfig {
-    max_scopes: NonZeroUsize,
-}
-
-impl InMemoryPlacementConfig {
-    /// Default ceiling on tracked placement scopes (tombstones are never evicted).
-    pub const DEFAULT_MAX_SCOPES: NonZeroUsize =
-        const { NonZeroUsize::new(1_024).expect("positive default scope limit") };
-
-    /// Standard in-memory placement authority bounds.
-    pub const fn standard() -> Self {
-        Self {
-            max_scopes: Self::DEFAULT_MAX_SCOPES,
-        }
-    }
-
-    /// Override the maximum tracked scope count.
-    pub const fn with_max_scopes(mut self, max_scopes: NonZeroUsize) -> Self {
-        self.max_scopes = max_scopes;
-        self
-    }
-
-    /// Maximum tracked scope count (including `Vacant` epoch tombstones).
-    #[must_use]
-    pub const fn max_scopes(self) -> NonZeroUsize {
-        self.max_scopes
-    }
-}
-
-impl Default for InMemoryPlacementConfig {
-    fn default() -> Self {
-        Self::standard()
-    }
-}
-
-/// Validated default family policy used when [`InMemoryPlacementAuthority`] serves
-/// durable `Assignments::reserve` (`PLACE-07`).
-#[must_use]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DurableAssignmentConfig {
-    lease_term: NonZeroU64,
-    resources: Resources,
-}
-
-impl DurableAssignmentConfig {
-    /// Default durable lease term in authority-clock ticks.
-    pub const DEFAULT_LEASE_TERM: NonZeroU64 =
-        const { NonZeroU64::new(10).expect("positive default durable lease term") };
-
-    /// Standard durable assignment configuration.
-    pub const fn standard() -> Self {
-        Self {
-            lease_term: Self::DEFAULT_LEASE_TERM,
-            resources: Resources {
-                cpu_millis: 1,
-                memory_bytes: 1,
-            },
-        }
-    }
-
-    /// Override the lease term granted for durable assignments.
-    pub const fn with_lease_term(mut self, lease_term: NonZeroU64) -> Self {
-        self.lease_term = lease_term;
-        self
-    }
-
-    /// Override the resource budget advertised for durable assignments.
-    pub const fn with_resources(mut self, resources: Resources) -> Self {
-        self.resources = resources;
-        self
-    }
-
-    /// Configured durable lease term.
-    #[must_use]
-    pub const fn lease_term(&self) -> NonZeroU64 {
-        self.lease_term
-    }
-
-    /// Configured durable candidate resource budget.
-    #[must_use]
-    pub const fn resources(&self) -> Resources {
-        self.resources
-    }
-}
-
-impl Default for DurableAssignmentConfig {
-    fn default() -> Self {
-        Self::standard()
-    }
-}
-
-/// Failure advancing the monotonic authority clock on [`InMemoryPlacementAuthority`].
-#[must_use]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum AuthorityClockError {
-    #[error("authority clock cannot regress from {current:?} to {proposed:?}")]
-    Regressed {
-        current: AuthorityTime,
-        proposed: AuthorityTime,
-    },
-    #[error("authority clock overflowed advancing {current:?} by {delta}")]
-    Overflow {
-        current: AuthorityTime,
-        delta: NonZeroU64,
-    },
-}
 
 #[derive(Debug)]
 enum TransferSlotState {
@@ -601,52 +495,32 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
     ///
     /// Returns `true` if a matching pending transfer was cleared, `false` otherwise. A planned
     /// transfer is never cleared: its store epoch move may already have landed.
+    #[cfg(all(feature = "durable", not(bombay_layer_check)))]
     #[must_use]
     pub fn abort_pending_transfer(
         &self,
-        #[cfg_attr(
-            not(all(feature = "durable", not(bombay_layer_check))),
-            expect(
-                unused_variables,
-                reason = "two-phase durable transfer tracking is compiled only under durable"
-            )
-        )]
         scope: &PlacementScope,
-        #[cfg_attr(
-            not(all(feature = "durable", not(bombay_layer_check))),
-            expect(
-                unused_variables,
-                reason = "two-phase durable transfer tracking is compiled only under durable"
-            )
-        )]
         expected_epoch: OwnershipEpoch,
     ) -> bool {
-        #[cfg(all(feature = "durable", not(bombay_layer_check)))]
-        {
-            let mut state = self.state.lock();
-            let mut remove_unassigned = false;
-            let cleared = if let Some(slot) = state.scopes.get_mut(scope)
-                && matches!(
-                    &slot.transfer,
-                    TransferSlotState::Pending { target, handoff: None, .. }
-                        if target.epoch == expected_epoch
-                ) {
-                slot.transfer = TransferSlotState::Idle;
-                remove_unassigned = matches!(slot.ownership, Ownership::Unassigned)
-                    && slot.migration == MigrationSlot::default();
-                true
-            } else {
-                false
-            };
-            if remove_unassigned {
-                state.scopes.remove(scope);
-            }
-            cleared
-        }
-        #[cfg(not(all(feature = "durable", not(bombay_layer_check))))]
-        {
+        let mut state = self.state.lock();
+        let mut remove_unassigned = false;
+        let cleared = if let Some(slot) = state.scopes.get_mut(scope)
+            && matches!(
+                &slot.transfer,
+                TransferSlotState::Pending { target, handoff: None, .. }
+                    if target.epoch == expected_epoch
+            ) {
+            slot.transfer = TransferSlotState::Idle;
+            remove_unassigned = matches!(slot.ownership, Ownership::Unassigned)
+                && slot.migration == MigrationSlot::default();
+            true
+        } else {
             false
+        };
+        if remove_unassigned {
+            state.scopes.remove(scope);
         }
+        cleared
     }
 
     fn freeze_sync(&self, freeze: SourceFreeze) -> Result<(), MigrationPortError> {
@@ -793,7 +667,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
 
         let mut state = self.state.lock();
         if !state.scopes.contains_key(&request.scope)
-            && state.scopes.len() >= state.config.max_scopes.get()
+            && state.scopes.len() >= state.config.max_scopes().get()
         {
             return Err(PlacementPortError::CapacityExhausted);
         }
@@ -1008,7 +882,7 @@ impl<Membership: MembershipPolicy> InMemoryPlacementAuthority<Membership> {
         }
         let mut state = self.state.lock();
         if !state.scopes.contains_key(request.scope)
-            && state.scopes.len() >= state.config.max_scopes.get()
+            && state.scopes.len() >= state.config.max_scopes().get()
         {
             return Err(InMemoryAssignmentError::CapacityExhausted);
         }

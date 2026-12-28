@@ -3,42 +3,35 @@
 use core::any::type_name;
 use core::convert::Infallible;
 use core::fmt;
+use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
 use std::sync::Arc;
 
-use behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, Here,
-    InitializationTurn, Inside, InterpreterRequests, MessageProtocol, Never, NoBirths, User,
-};
-use behavior_actors::ShutdownRequested;
-use communication::ControlSender;
+use behavior::{Here, Inside};
 use mnesis_store::JsonCodec;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::custody::StoreClaim;
-use super::durable_drivers::wait_stopped;
+use super::follower::{FaultReporting, FollowerEnd, LogFollower, start_follower};
 use super::identity::{AppIdentity, ApplicationIdentity};
 use super::projection::ProjectionRefusal;
 use super::registration::{
     RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
-use super::root::start_root;
-use super::startup_context::{DeferredEntryApp, StartupContext};
-use super::subsystem::StartupBuilder;
+use super::startup_context::{DeferredEntryApp, HostedOn, StartupContext, StoreHosting};
+use super::subsystem::{BuiltBy, StartupBuilder};
 use super::{App, Custody, PreparedApp, RunningApp};
-use crate::address::MailAddr;
-use crate::capabilities::interpreters::{CustodyRunnable, CustodyTask};
-use crate::durable::fault_escalation::StoreFaultMonitor;
+use crate::durable::fault_escalation::needs_fault_withdrawal;
 use crate::durable::mnesis_port::FamilyPort;
-use crate::durable::projection::worker::{FailureOrigin, FollowEnd, FollowGoal, ProjectionFailure};
+use crate::durable::projection::worker::{FollowEnd, FollowGoal};
 use crate::durable::projection::{CheckpointId, StreamSelection};
 use crate::durable::projection_sink::{
     ProjectionSink, ProjectionSinkBackend, ProjectionSinkCodec, ProjectionSinkHosting,
-    ProjectionSinkWorker, SinkRef,
+    ProjectionSinkWorker, SinkCatchUp, SinkRef,
 };
-use crate::durable::{ConfiguredStore, NoMigration, SharedError, StoreFaultEscalation};
-use crate::launch::keep_unread;
+use crate::durable::{ConfiguredStore, NoMigration, SharedError};
+use crate::ports::identity::ProtocolName;
 
 /// Compile-time lookup key for a hosted [`ProjectionSink`] `S`.
 pub struct ProjectionSinkSlotKey<S>(PhantomData<fn() -> S>);
@@ -126,15 +119,15 @@ where
     }
 
     fn needs_fault_withdrawal(&self) -> bool {
-        self.store_family.fault_monitor.policy() == StoreFaultEscalation::FailClosedShutdown
+        needs_fault_withdrawal(self.store_family.fault_monitor.default_policy())
     }
 
-    fn store_claim(&self) -> Option<StoreClaim> {
-        Some(StoreClaim::Checkpoint {
+    fn store_claims(&self) -> Vec<StoreClaim> {
+        vec![StoreClaim::Checkpoint {
             projection: type_name::<S>(),
             name: self.hosting.name().clone(),
             checkpoint: self.checkpoint.clone(),
-        })
+        }]
     }
 
     async fn start(
@@ -168,6 +161,16 @@ where
         else {
             return Err(StartupRefusal::Stopped { actor: label });
         };
+        if S::CATCH_UP == SinkCatchUp::AfterExposure {
+            let reader = worker.reader();
+            let faults = FaultReporting {
+                policy: fault_monitor.default_policy(),
+                monitor: fault_monitor,
+            };
+            let held = custody.held_sinks().hold(label, name, worker);
+            start_follower(label, held, faults, custody).await?;
+            return Ok(reader);
+        }
         match worker.follow(FollowGoal::LiveTail, stop.as_mut()).await {
             Ok(FollowEnd::ReachedLiveTail) => {}
             Ok(FollowEnd::StopRequested) => {
@@ -182,126 +185,140 @@ where
             }
         }
         let reader = worker.reader();
-        let custodian = FollowerCustodian::build(|stop_rx| ProjectionSinkJob {
-            worker,
-            fault_monitor,
-            stop_rx,
-        });
-        let root = start_root(label, custodian, Box::new(keep_unread), custody)
-            .await
-            .map_err(|refusal| refusal.of(label))?;
-        custody.track_internal_pre_family(root.running);
+        let faults = FaultReporting {
+            policy: fault_monitor.default_policy(),
+            monitor: fault_monitor,
+        };
+        start_follower(label, worker, faults, custody).await?;
         Ok(reader)
     }
 }
 
-pub(super) struct FollowerEnded {
-    pub(super) outcome: Result<FollowEnd, ProjectionFailure>,
-}
-
-pub(super) type FollowerCustodianEvent =
-    EventLayer<ShutdownRequested, EventLayer<FollowerEnded, User<MailAddr, Never>>>;
-
-struct ProjectionSinkJob<S, Backend, Codec>
+impl<S, Backend, Codec> LogFollower for ProjectionSinkWorker<S, Backend, Codec>
 where
     S: ProjectionSink,
     Backend: ProjectionSinkBackend,
     Codec: ProjectionSinkCodec<S>,
 {
-    worker: ProjectionSinkWorker<S, Backend, Codec>,
-    fault_monitor: Arc<StoreFaultMonitor>,
-    stop_rx: watch::Receiver<bool>,
+    async fn follow_until(mut self, stopped: impl Future<Output = ()> + Send) -> FollowerEnd {
+        self.follow(FollowGoal::StopRequest, pin!(stopped))
+            .await
+            .into()
+    }
 }
 
-impl<S, Backend, Codec> CustodyRunnable<FollowerCustodianEvent>
-    for ProjectionSinkJob<S, Backend, Codec>
+/// Whether the application declared its mesh routes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Routes {
+    Undeclared,
+    Declared,
+}
+
+/// One sink that [`HeldSinks::release`] waits for.
+struct HeldSink {
+    projection: &'static str,
+    name: ProtocolName,
+    caught_up: oneshot::Receiver<Result<(), SharedError>>,
+}
+
+/// The started sinks that apply nothing until every mesh route is declared.
+pub(super) struct HeldSinks {
+    routes: watch::Sender<Routes>,
+    waiting: Vec<HeldSink>,
+}
+
+impl HeldSinks {
+    pub(super) fn new() -> Self {
+        Self {
+            routes: watch::channel(Routes::Undeclared).0,
+            waiting: Vec::new(),
+        }
+    }
+
+    fn hold<Worker>(
+        &mut self,
+        projection: &'static str,
+        name: ProtocolName,
+        worker: Worker,
+    ) -> SinkAfterExposure<Worker> {
+        let (caught_up, waiting) = oneshot::channel();
+        self.waiting.push(HeldSink {
+            projection,
+            name,
+            caught_up: waiting,
+        });
+        SinkAfterExposure {
+            worker,
+            routes: self.routes.subscribe(),
+            caught_up,
+        }
+    }
+
+    /// Let every held sink follow the log, and wait until each reached its
+    /// live tail.
+    pub(super) async fn release(&mut self) -> Result<(), StartupRefusal> {
+        self.routes.send_replace(Routes::Declared);
+        for HeldSink {
+            projection,
+            name,
+            caught_up,
+        } in self.waiting.drain(..)
+        {
+            match caught_up.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    return Err(StartupRefusal::Projection(ProjectionRefusal::CatchUp {
+                        projection,
+                        name,
+                        error,
+                    }));
+                }
+                Err(_ended_before) => return Err(StartupRefusal::Stopped { actor: projection }),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A sink that catches up once the application's mesh routes are declared.
+struct SinkAfterExposure<Worker> {
+    worker: Worker,
+    routes: watch::Receiver<Routes>,
+    caught_up: oneshot::Sender<Result<(), SharedError>>,
+}
+
+impl<S, Backend, Codec> LogFollower for SinkAfterExposure<ProjectionSinkWorker<S, Backend, Codec>>
 where
     S: ProjectionSink,
     Backend: ProjectionSinkBackend,
     Codec: ProjectionSinkCodec<S>,
 {
-    async fn run(self, control: ControlSender<FollowerCustodianEvent>) {
+    async fn follow_until(self, stopped: impl Future<Output = ()> + Send) -> FollowerEnd {
         let Self {
             mut worker,
-            fault_monitor,
-            mut stop_rx,
+            mut routes,
+            caught_up,
         } = self;
-        let stopped = pin!(wait_stopped(&mut stop_rx));
-        let outcome = worker.follow(FollowGoal::StopRequest, stopped).await;
-        if let Err(ProjectionFailure {
-            origin: FailureOrigin::Store,
-            ..
-        }) = &outcome
-        {
-            fault_monitor.escalate_fatal_fault();
+        let mut stopped = pin!(stopped);
+        let declared = tokio::select! {
+            biased;
+            () = stopped.as_mut() => return FollowerEnd::StopRequested,
+            declared = routes.wait_for(|routes| *routes == Routes::Declared) => declared.is_ok(),
+        };
+        if !declared {
+            // The application is gone before it declared a route.
+            return FollowerEnd::StopRequested;
         }
-        let ended = EventLayer::Owned(FollowerEnded { outcome });
-        let _retired = control.send(EventLayer::Inner(ended));
-    }
-}
-
-pub(super) struct FollowerCustodian<Job> {
-    job: Option<Job>,
-    stop_tx: watch::Sender<bool>,
-}
-
-impl<Job> FollowerCustodian<Job> {
-    pub(super) fn build(make_job: impl FnOnce(watch::Receiver<bool>) -> Job) -> Self {
-        let (stop_tx, stop_rx) = watch::channel(false);
-        Self {
-            job: Some(make_job(stop_rx)),
-            stop_tx,
-        }
-    }
-}
-
-impl<Job> Drop for FollowerCustodian<Job> {
-    fn drop(&mut self) {
-        self.stop_tx.send_replace(true);
-    }
-}
-
-impl<Job> BehaviorBase for FollowerCustodian<Job> {
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl<Job: CustodyRunnable<FollowerCustodianEvent>> Behavior for FollowerCustodian<Job> {
-    type Protocol = MessageProtocol<MailAddr, Never>;
-    type Event = FollowerCustodianEvent;
-    type Sends = InterpreterRequests<CustodyTask<Job>>;
-    type Ph = Never;
-    type Error = SharedError;
-    type Birth = NoBirths;
-
-    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        Ok(match self.job.take() {
-            Some(job) => Actions::send(InterpreterRequests::one(CustodyTask::new(job))),
-            None => Actions::cont(),
-        })
-    }
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event {
-            EventLayer::Owned(ShutdownRequested) => {
-                self.stop_tx.send_replace(true);
-                Ok(Actions::cont())
+        match worker.follow(FollowGoal::LiveTail, stopped.as_mut()).await {
+            Ok(FollowEnd::ReachedLiveTail) => {
+                let _startup_gone = caught_up.send(Ok(()));
+                worker.follow(FollowGoal::StopRequest, stopped).await.into()
             }
-            EventLayer::Inner(EventLayer::Owned(FollowerEnded { outcome })) => match outcome {
-                Err(ProjectionFailure {
-                    origin: FailureOrigin::Store | FailureOrigin::ReadSidePanic,
-                    cause,
-                }) => Err(cause),
-                Ok(_)
-                | Err(ProjectionFailure {
-                    origin: FailureOrigin::ReadSideError,
-                    ..
-                }) => Ok(Actions::stop()),
-            },
-            EventLayer::Inner(EventLayer::Inner(user)) => match user.message {},
+            Ok(FollowEnd::StopRequested) => FollowerEnd::StopRequested,
+            Err(failure) => {
+                let _startup_gone = caught_up.send(Err(failure.cause.clone()));
+                Err(failure).into()
+            }
         }
     }
 }
@@ -383,7 +400,8 @@ where
     Actors: StartRegistrations,
     Identity: AppIdentity,
 {
-    /// Obtain the [`SinkRef<S>`] handle for registered projection sink `S`, already caught up.
+    /// Obtain the [`SinkRef<S>`] handle for registered projection sink `S`, already caught up
+    /// unless it catches up [`SinkCatchUp::AfterExposure`].
     #[must_use]
     pub fn projection_sink<S, Index>(&self) -> SinkRef<S>
     where
@@ -408,9 +426,24 @@ impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
     }
 }
 
+impl<S, Backend, Codec, Authority, Mig>
+    HostedOn<ConfiguredStore<Backend, Codec, Authority, Mig>, ProjectionSinkHosting<S>>
+    for HostedProjectionSink<S, Backend, Codec, Authority, Mig>
+where
+    S: ProjectionSink,
+{
+    fn hosted(
+        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
+        hosting: ProjectionSinkHosting<S>,
+    ) -> Self {
+        Self::new(store, hosting)
+    }
+}
+
 /// Application builder extended with one deferred [`App::projection_sink_with`]
 /// or [`App::projection_sink_built`] registration.
 pub type DeferredProjectionSinkApp<
+    Build,
     S,
     Backend,
     Codec,
@@ -420,6 +453,8 @@ pub type DeferredProjectionSinkApp<
     Authority = Infallible,
     Mig = NoMigration,
 > = DeferredEntryApp<
+    Build,
+    StoreHosting,
     HostedProjectionSink<S, Backend, Codec, Authority, Mig>,
     Actors,
     Store,
@@ -435,8 +470,9 @@ type HostedSinkOnStore<S, Backend, Codec, Authority, Mig, Actors, Identity> = Ap
     Identity,
 >;
 
-type DeferredSinkOnStore<S, Backend, Codec, Authority, Mig, Actors, Identity> =
+type DeferredSinkOnStore<Build, S, Backend, Codec, Authority, Mig, Actors, Identity> =
     DeferredProjectionSinkApp<
+        Build,
         S,
         Backend,
         Codec,
@@ -470,6 +506,7 @@ where
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 
@@ -477,7 +514,7 @@ where
     pub fn projection_sink_with<S, Build>(
         self,
         build: Build,
-    ) -> DeferredSinkOnStore<S, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> DeferredSinkOnStore<Build, S, Backend, Codec, Authority, Mig, Actors, Identity>
     where
         S: ProjectionSink,
         Codec: ProjectionSinkCodec<S>,
@@ -494,28 +531,23 @@ where
             + Send
             + 'static,
     {
-        let store = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<
-                '_,
-                <Actors as Registrations<Identity>>::Entries,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-            > = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store,
-            };
-            HostedProjectionSink::new(&store, build(&context))
-        }))
+        self.deferred_entry(build)
     }
 
     /// [`Self::projection_sink`], built by a named [`StartupBuilder`].
     pub fn projection_sink_built<S, Builder, Indices>(
         self,
         builder: Builder,
-    ) -> DeferredSinkOnStore<S, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> DeferredSinkOnStore<
+        BuiltBy<Builder, Indices>,
+        S,
+        Backend,
+        Codec,
+        Authority,
+        Mig,
+        Actors,
+        Identity,
+    >
     where
         S: ProjectionSink,
         Codec: ProjectionSinkCodec<S>,
@@ -530,20 +562,6 @@ where
             >,
         Indices: 'static,
     {
-        let store = self.store.clone();
-        self.deferred_entry(Box::new(move |older_running, custody, mesh| {
-            let context: StartupContext<
-                '_,
-                Actors,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-            > = StartupContext {
-                actors: older_running,
-                custody,
-                mesh,
-                store: &store,
-            };
-            HostedProjectionSink::new(&store, builder.build(&context))
-        }))
+        self.deferred_entry(BuiltBy::new(builder))
     }
 }

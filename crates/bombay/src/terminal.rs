@@ -35,6 +35,7 @@ impl ActorRetirementReport {
             Ok(ActorExecutionOutcome::Completed {
                 residual,
                 additional_failures,
+                retirement_panics,
                 completion,
                 ..
             }) => {
@@ -49,12 +50,13 @@ impl ActorRetirementReport {
                         _,
                     )) => ActorFailureAssessment::NoFailuresFound,
                 };
-                let additional_failures = if additional_failures.is_empty() {
-                    ActorFailureAssessment::NoFailuresFound
-                } else {
-                    ActorFailureAssessment::FailuresFound
-                };
-                report.with_failures(completion_failures.combine(additional_failures))
+                let later_failures =
+                    if additional_failures.is_empty() && retirement_panics.is_empty() {
+                        ActorFailureAssessment::NoFailuresFound
+                    } else {
+                        ActorFailureAssessment::FailuresFound
+                    };
+                report.with_failures(completion_failures.combine(later_failures))
             }
             Ok(
                 ActorExecutionOutcome::BehaviorFailed { residual, .. }
@@ -62,7 +64,6 @@ impl ActorRetirementReport {
                 | ActorExecutionOutcome::TransitionPanicked { residual, .. }
                 | ActorExecutionOutcome::HostExecutionPanicked { residual, .. }
                 | ActorExecutionOutcome::ActivationPanicked { residual, .. }
-                | ActorExecutionOutcome::RetirementPanicked { residual, .. }
                 | ActorExecutionOutcome::InterpreterContractFailed { residual, .. }
                 | ActorExecutionOutcome::ActivationFailed { residual, .. }
                 | ActorExecutionOutcome::SettlementFailed { residual, .. },
@@ -299,6 +300,7 @@ pub struct RetiredFamily {
     definition: TypeId,
     metrics: EntityMetrics,
     retirement: ActorRetirementReport,
+    abandoned_tasks: Option<usize>,
     evidence: Box<dyn Any + Send>,
 }
 
@@ -307,18 +309,22 @@ impl RetiredFamily {
         family: &'static str,
         evidence: FamilyRetirement<Id>,
     ) -> Self {
-        let settled = match evidence.shutdown() {
-            EntityShutdown::Settled { .. } => ActorRetirementReport::new(
-                RetirementAssessment::Established,
-                ActorFailureAssessment::NoFailuresFound,
+        let (settled, abandoned_tasks) = match evidence.shutdown() {
+            EntityShutdown::Settled { .. } => (
+                ActorRetirementReport::new(
+                    RetirementAssessment::Established,
+                    ActorFailureAssessment::NoFailuresFound,
+                ),
+                None,
             ),
-            EntityShutdown::AlreadyClaimed => ActorRetirementReport::new(
-                RetirementAssessment::NotEstablished,
-                ActorFailureAssessment::Incomplete,
-            ),
-            EntityShutdown::Unsettled { .. } => ActorRetirementReport::new(
-                RetirementAssessment::NotEstablished,
-                ActorFailureAssessment::FailuresFound,
+            EntityShutdown::AlreadyClaimed => (UNFINISHED, None),
+            EntityShutdown::Abandoned { aborted } => (UNFINISHED, Some(*aborted)),
+            EntityShutdown::Unsettled { .. } => (
+                ActorRetirementReport::new(
+                    RetirementAssessment::NotEstablished,
+                    ActorFailureAssessment::FailuresFound,
+                ),
+                None,
             ),
         };
         let disposal = match evidence.disposal_failure() {
@@ -330,6 +336,7 @@ impl RetiredFamily {
             definition: TypeId::of::<Key>(),
             metrics: *evidence.metrics(),
             retirement: settled.with_failures(disposal),
+            abandoned_tasks,
             evidence: Box::new(evidence),
         }
     }
@@ -349,6 +356,14 @@ impl RetiredFamily {
     /// Whether every incarnation settled, and whether any failure was found.
     pub const fn retirement(&self) -> ActorRetirementReport {
         self.retirement
+    }
+
+    /// How many lifecycle tasks were aborted without being joined, when the
+    /// family was abandoned at the shutdown deadline. What they had finished
+    /// is not known.
+    #[must_use]
+    pub const fn abandoned_tasks(&self) -> Option<usize> {
+        self.abandoned_tasks
     }
 
     /// The complete typed shutdown evidence, when `Key` is this family's key type.
@@ -378,9 +393,121 @@ impl fmt::Debug for RetiredFamily {
             .field("family", &self.family)
             .field("metrics", &self.metrics)
             .field("retirement", &self.retirement)
+            .field("abandoned_tasks", &self.abandoned_tasks)
             .finish_non_exhaustive()
     }
 }
+
+/// Why a projection, sink, saga or job queue stopped following the log.
+#[cfg(feature = "durable")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum FollowerEndKind {
+    /// Shutdown asked it to stop.
+    StopRequested,
+    /// Another process took over its checkpoint.
+    Superseded,
+    /// Its store failed.
+    StoreFault,
+    /// Its projector, sink, codec or source returned an error.
+    ReadSide,
+    /// Its projector, sink or source panicked.
+    Panicked,
+}
+
+/// One retired log follower.
+#[cfg(feature = "durable")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetiredFollower {
+    label: &'static str,
+    end: Option<FollowerEndKind>,
+}
+
+#[cfg(feature = "durable")]
+impl RetiredFollower {
+    pub(crate) const fn new(label: &'static str, end: Option<FollowerEndKind>) -> Self {
+        Self { label, end }
+    }
+
+    /// The type name the follower was registered by.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// Why it ended. `None` when it ended without recording a reason.
+    #[must_use]
+    pub const fn end(&self) -> Option<FollowerEndKind> {
+        self.end
+    }
+}
+
+/// The phases an application retires in, first to last.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RetirementPhase {
+    /// The registered and launched actors.
+    Actors,
+    /// Projections, sinks, sagas and job queues reading the log.
+    Followers,
+    /// Virtual actor, aggregate and durable state families.
+    Families,
+    /// State tables, once every writer has retired.
+    StateTables,
+    /// The task that withdraws the node from the mesh after a store fault.
+    MeshWithdrawal,
+}
+
+/// One entry the [`ShutdownBudget`](crate::ShutdownBudget) ran out on.
+///
+/// The application stopped waiting for it. An actor that never yields keeps
+/// running, detached, until its runtime ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AbandonedEntry {
+    label: &'static str,
+    phase: RetirementPhase,
+    unanswered: usize,
+}
+
+impl AbandonedEntry {
+    pub(crate) const fn new(
+        label: &'static str,
+        phase: RetirementPhase,
+        unanswered: usize,
+    ) -> Self {
+        Self {
+            label,
+            phase,
+            unanswered,
+        }
+    }
+
+    /// The registered type's name.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// The phase the entry was retiring in.
+    #[must_use]
+    pub const fn phase(&self) -> RetirementPhase {
+        self.phase
+    }
+
+    /// The operations it had started and could not finish: a state table's
+    /// store calls or a family's lifecycle tasks. Zero for an actor or a
+    /// follower, which count none.
+    #[must_use]
+    pub const fn unanswered(&self) -> usize {
+        self.unanswered
+    }
+}
+
+/// Retirement that ended before its evidence was complete.
+const UNFINISHED: ActorRetirementReport = ActorRetirementReport::new(
+    RetirementAssessment::NotEstablished,
+    ActorFailureAssessment::Incomplete,
+);
 
 /// Joined retirement evidence of everything one running application owned.
 ///
@@ -390,9 +517,18 @@ impl fmt::Debug for RetiredFamily {
 #[must_use = "the application shutdown evidence must be inspected or explicitly discharged"]
 #[derive(Debug)]
 pub struct ShutdownReport {
+    // Behind one pointer, so the errors that carry a report stay small.
+    joined: Box<JoinedEvidence>,
+    internal_failures: ActorFailureAssessment,
+}
+
+#[derive(Debug, Default)]
+struct JoinedEvidence {
     actors: Vec<RetiredActor>,
     families: Box<[RetiredFamily]>,
-    internal_failures: ActorFailureAssessment,
+    #[cfg(feature = "durable")]
+    followers: Box<[RetiredFollower]>,
+    abandoned: Box<[AbandonedEntry]>,
 }
 
 impl Default for ShutdownReport {
@@ -404,18 +540,31 @@ impl Default for ShutdownReport {
 impl ShutdownReport {
     pub(crate) fn new(actors: Vec<RetiredActor>) -> Self {
         Self {
-            actors,
-            families: Box::default(),
+            joined: Box::new(JoinedEvidence {
+                actors,
+                ..JoinedEvidence::default()
+            }),
             internal_failures: ActorFailureAssessment::NoFailuresFound,
         }
     }
 
     /// Attach every hosted entity or aggregate family's joined evidence.
-    pub(crate) fn with_families(self, families: Vec<RetiredFamily>) -> Self {
-        Self {
-            families: families.into_boxed_slice(),
-            ..self
-        }
+    pub(crate) fn with_families(mut self, families: Vec<RetiredFamily>) -> Self {
+        self.joined.families = families.into_boxed_slice();
+        self
+    }
+
+    /// Attach every joined log follower and why it ended.
+    #[cfg(feature = "durable")]
+    pub(crate) fn with_followers(mut self, followers: Vec<RetiredFollower>) -> Self {
+        self.joined.followers = followers.into_boxed_slice();
+        self
+    }
+
+    /// Name every entry that had not retired when its deadline passed.
+    pub(crate) fn with_abandoned(mut self, abandoned: Vec<AbandonedEntry>) -> Self {
+        self.joined.abandoned = abandoned.into_boxed_slice();
+        self
     }
 
     /// Record failures from internal runtime custodians or store fault monitors.
@@ -429,6 +578,7 @@ impl ShutdownReport {
     /// Return a join failure to the row of the actor at `address`.
     pub(crate) fn restore_join_error(&mut self, address: MailAddr, error: JoinError) {
         if let Some(row) = self
+            .joined
             .actors
             .iter_mut()
             .find(|actor| actor.address == address)
@@ -440,13 +590,27 @@ impl ShutdownReport {
     /// Every registered actor's joined evidence, in registration order.
     #[must_use]
     pub fn actors(&self) -> &[RetiredActor] {
-        &self.actors
+        &self.joined.actors
     }
 
     /// Every hosted entity or aggregate family's joined evidence, in registration order.
     #[must_use]
     pub fn families(&self) -> &[RetiredFamily] {
-        &self.families
+        &self.joined.families
+    }
+
+    /// Every joined log follower and why it ended, in registration order.
+    #[cfg(feature = "durable")]
+    #[must_use]
+    pub fn followers(&self) -> &[RetiredFollower] {
+        &self.joined.followers
+    }
+
+    /// Every entry that had not retired when its deadline passed. Such an entry
+    /// makes the shutdown unclean: nothing here says that it stopped.
+    #[must_use]
+    pub fn abandoned(&self) -> &[AbandonedEntry] {
+        &self.joined.abandoned
     }
 
     /// Failure assessment recorded across internal runtime custodians and store
@@ -457,9 +621,9 @@ impl ShutdownReport {
     }
 
     /// Combine every actor's, family's, and internal custodian's assessment and
-    /// notification results.
+    /// notification results. An abandoned entry leaves retirement unestablished.
     pub fn assessment(&self) -> ActorRetirementReport {
-        let actors = self.actors.iter().map(|actor| {
+        let actors = self.joined.actors.iter().map(|actor| {
             let notifications = if actor.notifications.has_failures() {
                 ActorFailureAssessment::FailuresFound
             } else {
@@ -467,8 +631,9 @@ impl ShutdownReport {
             };
             actor.retirement.with_failures(notifications)
         });
-        let actors = actors.chain(self.families.iter().map(|family| family.retirement));
-        actors.fold(
+        let families = self.joined.families.iter().map(|family| family.retirement);
+        let abandoned = self.joined.abandoned.iter().map(|_unjoined| UNFINISHED);
+        actors.chain(families).chain(abandoned).fold(
             ActorRetirementReport::new(RetirementAssessment::Established, self.internal_failures),
             ActorRetirementReport::combine,
         )
@@ -476,162 +641,5 @@ impl ShutdownReport {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::panic::panic_any;
-
-    use behavior::{ActiveTurn, BehaviorActed, MessageProtocol, Never, NoBirths, NoSends, User};
-    use bombay_engine::Completion;
-    use communication::Drained;
-
-    use super::{
-        ActorNotificationReceipts, LocalOutcome, RetiredActor, RetirementNotificationError,
-        ShutdownReport, UnreadMail,
-    };
-    use crate::ActorExecutionOutcome;
-    use crate::MailAddr;
-    use crate::local::environment::{LocalResidual, RetirementResources};
-    use crate::local::execution::{ActivationTasks, LocalRetirementRequest};
-    use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
-
-    struct RetiringActor;
-
-    impl behavior::Behavior for RetiringActor {
-        type Protocol = MessageProtocol<MailAddr, Never>;
-        type Event = User<MailAddr, Never>;
-        type Sends = NoSends;
-        type Ph = Never;
-        type Error = Never;
-        type Birth = NoBirths;
-
-        fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-            match event.message {}
-        }
-    }
-
-    #[tokio::test]
-    async fn joined_report_preserves_primary_capability_failure_without_later_failures() {
-        let task = tokio::spawn(async { panic_any(Box::new(vec![191_u64, 193])) });
-        let error = task.await.expect_err("the actual capability task panics");
-        let joined: Result<LocalOutcome<RetiringActor, ()>, _> =
-            Ok(ActorExecutionOutcome::Completed {
-                behavior: RetiringActor,
-                completion: Completion::RetirementRequested(
-                    LocalRetirementRequest::CapabilityFailed(error),
-                ),
-                additional_failures: Vec::new(),
-                residual: LocalResidual::Retired {
-                    interpretation: None,
-                    source: None,
-                    settlements: Vec::new(),
-                    received_interpretation: None,
-                    received_source: None,
-                    source_index: None,
-                    acquired_ingress: None,
-                    resources: RetirementResources {
-                        operation_failures: ActorFailureAssessment::Incomplete,
-                        descendant_report: ActorRetirementReport::new(
-                            RetirementAssessment::NotEstablished,
-                            ActorFailureAssessment::Incomplete,
-                        ),
-                        ingress: Drained {
-                            control: Vec::new(),
-                            user: Vec::new(),
-                        },
-                        activation_tasks: ActivationTasks::new(),
-                        descendants: (),
-                        capability_failures: Vec::new(),
-                        terminal_report: None,
-                        retirement_failures: Vec::new(),
-                        unread_owner_cancellation: None,
-                    },
-                },
-            });
-        let report = ActorRetirementReport::from_joined(&joined, &Ok(()));
-        assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
-        // This synthetic native fixture cannot certify standard-owner retirement.
-        assert_eq!(report.retirement(), RetirementAssessment::NotEstablished);
-    }
-
-    fn retired(
-        retirement: ActorRetirementReport,
-        notifications: ActorNotificationReceipts,
-    ) -> RetiredActor {
-        RetiredActor::new(
-            "actor",
-            MailAddr(7),
-            retirement,
-            notifications,
-            UnreadMail::lost(),
-            None,
-        )
-    }
-
-    #[test]
-    fn empty_shutdown_report_establishes_clean_retirement() {
-        assert_eq!(
-            ShutdownReport::default().assessment(),
-            ActorRetirementReport::new(
-                RetirementAssessment::Established,
-                ActorFailureAssessment::NoFailuresFound,
-            )
-        );
-    }
-
-    #[test]
-    fn shutdown_report_combines_actor_and_notification_failures() {
-        let clean = ActorRetirementReport::new(
-            RetirementAssessment::Established,
-            ActorFailureAssessment::NoFailuresFound,
-        );
-        let mut actors = vec![retired(
-            clean,
-            ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            },
-        )];
-        let report = ShutdownReport::new(actors);
-        assert_eq!(report.assessment(), clean);
-        actors = report.actors;
-
-        actors.push(retired(
-            clean,
-            ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Err(RetirementNotificationError::Panicked {
-                    payload: Box::new(()),
-                }),
-            },
-        ));
-        let report = ShutdownReport::new(actors);
-        assert_eq!(
-            report.assessment(),
-            ActorRetirementReport::new(
-                RetirementAssessment::Established,
-                ActorFailureAssessment::FailuresFound,
-            )
-        );
-        actors = report.actors;
-
-        actors.push(retired(
-            ActorRetirementReport::new(
-                RetirementAssessment::NotEstablished,
-                ActorFailureAssessment::Incomplete,
-            ),
-            ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            },
-        ));
-        let report = ShutdownReport::new(actors);
-        assert_eq!(
-            report.assessment(),
-            ActorRetirementReport::new(
-                RetirementAssessment::NotEstablished,
-                ActorFailureAssessment::FailuresFound,
-            )
-        );
-        assert_eq!(report.actors().len(), 3);
-        assert_eq!(report.actors()[0].address(), MailAddr(7));
-    }
-}
+#[path = "../tests/terminal_whitebox/mod.rs"]
+mod tests;

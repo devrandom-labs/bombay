@@ -720,7 +720,8 @@ fn verify_retirement(
     assert_eq!(behavior.base().initialization_count, 1);
     assert_eq!(behavior.base().commands, origins);
     assert!(ingress.control.is_empty());
-    assert!(ingress.user.is_empty());
+    assert!(ingress.high.is_empty());
+    assert!(ingress.normal.is_empty());
     assert!(activation_tasks.is_empty());
     assert_eq!(descendants, ());
     assert_eq!(settlements.len(), 2);
@@ -1233,7 +1234,7 @@ fn measure_actor_work(allocation: WorkAllocation, requests: usize) -> (usize, us
             vec![MailAddr(1031); requests]
         );
         assert_eq!(behavior.base().commands[requests], MailAddr(1033));
-        assert!(ingress.control.is_empty() && ingress.user.is_empty());
+        assert!(ingress.control.is_empty() && ingress.high.is_empty() && ingress.normal.is_empty());
         assert!(activation_tasks.is_empty());
         assert_eq!(descendants.len(), requests);
         for &(before, after) in &descendants {

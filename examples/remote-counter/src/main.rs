@@ -1,14 +1,15 @@
 //! A Counter served on one node and called from another over the mTLS mesh.
-use bombay::StartupError;
+use bombay::blocking::{self, BlockingError};
 use bombay::prelude::*;
 use bombay::remote::{ConnectionEndpoints, CredentialSource, DeploymentId, Network};
 use bombay::testing::SimulatedMeshIdentity;
 use std::env;
+use std::error::Error;
 use std::fmt::Display;
+use std::io::{self, Read, stdin};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, stdin};
 
 const SERVER: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CUSTOMER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -57,19 +58,23 @@ fn identity(role: &Role, address: &str, directory: &Path, secret: u64) -> Simula
     )
 }
 
-async fn serve(identity: SimulatedMeshIdentity) -> Result<ExitCode, StartupError> {
+/// Wait until the operator closes standard input.
+async fn closed_input() -> Result<io::Result<usize>, BlockingError> {
+    blocking::run(|| stdin().lock().read_to_end(&mut Vec::new())).await
+}
+
+async fn serve(identity: SimulatedMeshIdentity) -> Result<ExitCode, Box<dyn Error>> {
     let app = App::new()
         .test_identity(identity)
         .actor(Counter::default().expose());
     let app = app.start().await?;
     eprintln!("counter serving");
-    // Serve until the operator closes standard input.
-    drop(stdin().read_to_end(&mut Vec::new()).await);
+    closed_input().await??;
     let stopped = app.shutdown().await;
     Ok(stopped.map_or_else(|failed| refused_with(&failed), |()| ExitCode::SUCCESS))
 }
 
-async fn call(identity: SimulatedMeshIdentity, wait: Duration) -> Result<ExitCode, StartupError> {
+async fn call(identity: SimulatedMeshIdentity, wait: Duration) -> Result<ExitCode, Box<dyn Error>> {
     let app = App::new().test_identity(identity).start().await?;
     let counter = app.remote::<Counter>(SERVER.parse().expect("a server AID"));
     let outcome = counter.with_timeout(wait).increment().await;
@@ -101,7 +106,7 @@ fn refused_with(cause: &dyn Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-#[tokio::main]
+#[bombay::main]
 async fn main() -> ExitCode {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
     let role = match arguments.as_slice() {

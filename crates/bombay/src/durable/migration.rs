@@ -4,7 +4,6 @@ use core::error::Error;
 use core::future::{Future, ready};
 
 use mnesis::Version;
-use mnesis_store::inbox::PolicyInbox;
 
 use crate::domain::durable::StreamVersion;
 use crate::domain::placement::{
@@ -25,7 +24,7 @@ use super::mnesis_port::{IdOf, Streams};
 use super::namespace::ScopeError;
 use super::placement::Assignments;
 use super::replay::SnapshotPolicy;
-use super::{DurabilityMode, EventCodec, Hosted, ledger};
+use super::{DurabilityMode, DurableStoreBackend, EventCodec, Hosted, ledger};
 
 /// The [`StoreConfig`](super::StoreConfig) migration mode of a store whose authority cannot
 /// migrate Entities. The default: [`EntityRef::quiesce`] returns
@@ -48,7 +47,7 @@ pub(crate) trait MigrationSupport<Authority>: Sized + Send + Sync + 'static {
         freeze: &SourceFreeze,
     ) -> impl Future<Output = Result<QuiescedImage, QuiesceError>> + Send
     where
-        Backend: PolicyInbox + 'static,
+        Backend: DurableStoreBackend,
         A: Hosted,
         Codec: EventCodec<A>,
         Authority: Assignments<IdOf<A>>,
@@ -62,7 +61,7 @@ impl<Authority> MigrationSupport<Authority> for NoMigration {
         _freeze: &SourceFreeze,
     ) -> impl Future<Output = Result<QuiescedImage, QuiesceError>> + Send
     where
-        Backend: PolicyInbox + 'static,
+        Backend: DurableStoreBackend,
         A: Hosted,
         Codec: EventCodec<A>,
         Authority: Assignments<IdOf<A>>,
@@ -79,7 +78,7 @@ impl<Authority: MigrationAuthorityPort> MigrationSupport<Authority> for WithMigr
         freeze: &SourceFreeze,
     ) -> impl Future<Output = Result<QuiescedImage, QuiesceError>> + Send
     where
-        Backend: PolicyInbox + 'static,
+        Backend: DurableStoreBackend,
         A: Hosted,
         Codec: EventCodec<A>,
         Authority: Assignments<IdOf<A>>,
@@ -191,7 +190,7 @@ async fn quiesce<Backend, A, Codec, Authority, Snap>(
     freeze: &SourceFreeze,
 ) -> Result<QuiescedImage, QuiesceError>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>> + MigrationAuthorityPort,
@@ -235,7 +234,7 @@ where
     let stream = port.stream_key(id);
     let head = ledger::read_policy(port.family.store.raw(), &stream, None)
         .await
-        .map_err(|cause| QuiesceError::Head(SharedError::new(cause)))?
+        .map_err(|failure| QuiesceError::Head(failure.into_cause()))?
         .head;
     let recovery = stream_version(head);
 
@@ -247,8 +246,8 @@ where
             attempt: freeze.attempt(),
             gate: read.source_gate(),
             commands: QuiescenceProgress::Settled,
-            // A durable actor owns no observations; its relay and dispatcher checkpoints
-            // run outside the mailbox and stay fenced by the store epoch (Decision 6).
+            // A durable actor owns no observations; the jobs its events create run outside
+            // the mailbox, and the recipient's store epoch fences each delivery (Decision 6).
             observations: QuiescenceProgress::Settled,
             image: MigrationImage::Durable { version: recovery },
         })

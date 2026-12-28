@@ -167,7 +167,7 @@ async fn startup_context_wires_entities_pools_dynamic_supervisor_and_flat_endpoi
         .await
         .expect("app starts cleanly");
 
-    let coordinator: ActorRef<Coordinator> = app.actor();
+    let coordinator = app.actor::<Coordinator, _>();
     assert_eq!(within(coordinator.ready()).await.expect("ready"), 1);
     let handles = within(coordinator.handles()).await.expect("handles");
 

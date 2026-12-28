@@ -69,6 +69,11 @@ pub enum EntityShutdown<TaskFailure, RetirementFailure, Id> {
         /// Retained lifecycle and durable task join failures.
         failures: Vec<TaskFailure>,
     },
+    /// The shutdown deadline passed. What the aborted tasks had finished is not known.
+    Abandoned {
+        /// Lifecycle and durable tasks aborted without being joined.
+        aborted: usize,
+    },
 }
 
 /// Complete shutdown, metrics and original disposal failure of one Entity family.

@@ -1,5 +1,7 @@
-//! Generic, stream-agnostic fault-injected `PolicyInbox` negative store wrappers
-//! proving every durable conformance law catches its guarded storage defect.
+//! Generic, stream-agnostic fault-injected store decorator proving every durable
+//! conformance law catches its guarded storage defect.
+
+mod tables;
 
 use core::fmt;
 use core::num::NonZeroU64;
@@ -11,23 +13,17 @@ use std::sync::Arc;
 
 use futures_util::{Stream, TryStreamExt};
 use mnesis::Version;
-use mnesis_store::envelope::{EnvelopeError, ForDecodeError};
+use mnesis_store::envelope::ForDecodeError;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
-    CommandReceipt, CommandWrite, GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox,
-    PolicyRead, PolicyRevision, PolicyValue, Recording,
+    CommandWrite, GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead,
+    PolicyRevision, PolicyValue, Recording,
 };
-use mnesis_store::wire;
 use mnesis_store::{
-    AppendError, PendingBatch, PendingEnvelope, PersistedEnvelope, RawEventStore, SchemaVersion,
-    StreamKey, pending_envelope,
+    AppendError, ErrorProvenance, PendingBatch, PersistedEnvelope, RawEventStore, SchemaVersion,
+    Store, StoreError, StreamKey,
 };
 use parking_lot::Mutex;
-
-use crate::durable::outbox::{
-    OUTBOX_DELIVERY_NAMESPACE_TAG, OUTBOX_HEAD_NAMESPACE_TAG, OUTBOX_INTENTS_EVENT_TYPE,
-};
-use crate::durable::reminder::REMINDER_MUTATIONS_EVENT_TYPE;
 
 use super::{DurableFixture, DurableInstance, DurableLaw};
 
@@ -63,20 +59,25 @@ pub enum FaultMode {
     LaggingReadAfterCommit,
     /// Omits the most recently appended event from `read_all`, violating the `$all` RYW barrier (`DUR-18`).
     OmitLatestFromReadAll,
-    /// Rebuilds `PendingEnvelope`s stripping `"bombay.durable.outbox-intents"` metadata via `wire::decode_frame` (`OUT-01`).
-    StripOutboxMetadata,
-    /// Silently drops `0x02` (`events: None`) outbox checkpoint slot writes while returning `Committed` (`OUT-04`).
-    DropOutboxCheckpoint,
-    /// Intercepts both `read_policy` (returning `Missing` for seen `0x03` keys) and `commit_guarded`
-    /// (re-keying `write.key.id` preserving `id[0] == 0x03`) so duplicate recipient deliveries re-apply (`OUT-05`).
-    SkipRecipientOutboxDedup,
-    /// Rebuilds `PendingEnvelope`s stripping `"bombay.durable.reminder-mutations"` metadata via `wire::decode_frame` (`REM-02`).
-    StripReminderMetadata,
+    /// Commits an intake checkpoint without the job rows of the same call (`JOB-01`, `JOB-02`).
+    DropJobRowsFromCheckpointCommit,
+    /// Reports a revision-conditioned row write as committed and writes nothing (`JOB-04`).
+    DropJobClaimWrite,
+    /// Hides the receipt of a job delivery from `read_policy` and re-keys its repeated
+    /// `commit_guarded` inside the reserved job namespace, so a duplicate applies again (`JOB-05`).
+    SkipJobDeliveryDedup,
+    /// Treats every `ExpectedEntry::Revision` precondition as satisfied (`JOB-03`, `JOB-04`,
+    /// `JOB-06`).
+    IgnoreRowRevision,
+    /// Answers a checkpoint read with the log's readable head as its position (`JOB-07`).
+    ReportIntakeCaughtUp,
+    /// Leaves out of an expiry scan the rows that expire exactly at `as_of` (`JOB-08`).
+    ExpiryExclusive,
 }
 
 impl FaultMode {
     /// Every supported single-defect fault mode.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::SplitReceiptDropEvents,
         Self::PartialBatchDropTailEvent,
         Self::SplitEventsDropReceipt,
@@ -88,10 +89,12 @@ impl FaultMode {
         Self::DropLatestEventOnRehydrate,
         Self::LaggingReadAfterCommit,
         Self::OmitLatestFromReadAll,
-        Self::StripOutboxMetadata,
-        Self::DropOutboxCheckpoint,
-        Self::SkipRecipientOutboxDedup,
-        Self::StripReminderMetadata,
+        Self::DropJobRowsFromCheckpointCommit,
+        Self::DropJobClaimWrite,
+        Self::SkipJobDeliveryDedup,
+        Self::IgnoreRowRevision,
+        Self::ReportIntakeCaughtUp,
+        Self::ExpiryExclusive,
     ];
 
     /// The exact conformance law(s) guaranteed to reject a store exhibiting this fault.
@@ -116,43 +119,67 @@ impl FaultMode {
             Self::LaggingReadAfterCommit | Self::OmitLatestFromReadAll => {
                 &[DurableLaw::Dur18PostCommitReadYourWrites]
             }
-            Self::StripOutboxMetadata => &[DurableLaw::Out01AtomicOutboxIntents],
-            Self::DropOutboxCheckpoint => &[DurableLaw::Out04CrashSafeOutboxCheckpoints],
-            Self::SkipRecipientOutboxDedup => &[DurableLaw::Out05RecipientOutboxDeduplication],
-            Self::StripReminderMetadata => &[DurableLaw::Rem02AtomicReminderMutations],
+            Self::DropJobRowsFromCheckpointCommit => &[
+                DurableLaw::Job01AtomicEnqueue,
+                DurableLaw::Job02AtomicScheduleAndCancel,
+            ],
+            Self::DropJobClaimWrite => &[DurableLaw::Job04CrashSafeClaims],
+            Self::SkipJobDeliveryDedup => &[DurableLaw::Job05RecipientDeduplication],
+            Self::IgnoreRowRevision => &[
+                DurableLaw::Job03LapsedClaimIsRunOnce,
+                DurableLaw::Job04CrashSafeClaims,
+                DurableLaw::Job06RetryBudgetAndDiscard,
+            ],
+            Self::ReportIntakeCaughtUp => &[DurableLaw::Job07SupersededSelfJobRefused],
+            Self::ExpiryExclusive => &[DurableLaw::Job08MissedOccurrences],
         }
     }
 }
 
 /// Preserved typed error returned by [`FaultyPolicyInbox`].
 ///
-/// Boxing `Inner` keeps `Result<_, FaultyStoreError<StoreError>>` compact on the stack
+/// Boxing `Inner` keeps `Result<_, FaultyStoreError<Cause>>` compact on the stack
 /// even when the wrapped backend error is large (such as `FjallError`).
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
-pub enum FaultyStoreError<StoreError> {
+pub enum FaultyStoreError<Cause> {
     /// Underlying backend store operation failed (cause preserved without erasure).
     #[error("inner store failed: {0}")]
-    Inner(#[source] Box<StoreError>),
-    /// Fault wrapper failed to rebuild a pending event envelope.
-    #[error("fault wrapper failed to rebuild event envelope")]
-    Envelope(#[source] EnvelopeError),
+    Inner(#[source] Box<Cause>),
     /// Fault wrapper failed to transform a persisted envelope.
     #[error("fault wrapper failed to transform persisted envelope")]
     Transform(#[source] ForDecodeError),
     /// Inner store returned an unrecognized `AppendError` variant (preserved without erasure).
     #[error("unexpected append error from inner store: {0}")]
-    OtherAppend(#[source] Box<AppendError<StoreError>>),
+    OtherAppend(#[source] Box<AppendError<Cause>>),
+    /// Inner store returned an unrecognized `InboxError` variant (preserved without erasure).
+    #[error("unexpected inbox error from inner store: {0}")]
+    OtherInbox(#[source] Box<InboxError<Cause>>),
+}
+
+impl<Cause: StoreError> StoreError for FaultyStoreError<Cause> {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Inner(cause) => cause.provenance(),
+            Self::Transform(_) | Self::OtherAppend(_) | Self::OtherInbox(_) => {
+                ErrorProvenance::Store
+            }
+        }
+    }
+}
+
+fn inner_failure<Cause>(cause: Cause) -> FaultyStoreError<Cause> {
+    FaultyStoreError::Inner(Box::new(cause))
 }
 
 /// Concrete `Send + Sync + Unpin + 'static` stream returned by [`FaultyPolicyInbox::read_stream`].
-pub struct FaultyEventStream<StoreError> {
-    items: VecDeque<Result<PersistedEnvelope, FaultyStoreError<StoreError>>>,
+pub struct FaultyEventStream<Cause> {
+    items: VecDeque<Result<PersistedEnvelope, FaultyStoreError<Cause>>>,
 }
 
-impl<StoreError> Unpin for FaultyEventStream<StoreError> {}
+impl<Cause> Unpin for FaultyEventStream<Cause> {}
 
-impl<StoreError> fmt::Debug for FaultyEventStream<StoreError> {
+impl<Cause> fmt::Debug for FaultyEventStream<Cause> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FaultyEventStream")
@@ -161,8 +188,8 @@ impl<StoreError> fmt::Debug for FaultyEventStream<StoreError> {
     }
 }
 
-impl<StoreError> Stream for FaultyEventStream<StoreError> {
-    type Item = Result<PersistedEnvelope, FaultyStoreError<StoreError>>;
+impl<Cause> Stream for FaultyEventStream<Cause> {
+    type Item = Result<PersistedEnvelope, FaultyStoreError<Cause>>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Poll::Ready(self.items.pop_front())
@@ -177,13 +204,13 @@ struct FaultyAllItem<Position> {
 }
 
 /// Concrete `Send + Sync + Unpin + 'static` stream returned by [`FaultyPolicyInbox::read_all`].
-pub struct FaultyAllStream<Position, StoreError> {
-    items: VecDeque<Result<FaultyAllItem<Position>, FaultyStoreError<StoreError>>>,
+pub struct FaultyAllStream<Position, Cause> {
+    items: VecDeque<Result<FaultyAllItem<Position>, FaultyStoreError<Cause>>>,
 }
 
-impl<Position, StoreError> Unpin for FaultyAllStream<Position, StoreError> {}
+impl<Position, Cause> Unpin for FaultyAllStream<Position, Cause> {}
 
-impl<Position, StoreError> fmt::Debug for FaultyAllStream<Position, StoreError> {
+impl<Position, Cause> fmt::Debug for FaultyAllStream<Position, Cause> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FaultyAllStream")
@@ -192,8 +219,8 @@ impl<Position, StoreError> fmt::Debug for FaultyAllStream<Position, StoreError> 
     }
 }
 
-impl<Position, StoreError> Stream for FaultyAllStream<Position, StoreError> {
-    type Item = Result<(Position, StreamKey, PersistedEnvelope), FaultyStoreError<StoreError>>;
+impl<Position, Cause> Stream for FaultyAllStream<Position, Cause> {
+    type Item = Result<(Position, StreamKey, PersistedEnvelope), FaultyStoreError<Cause>>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Poll::Ready(
@@ -278,22 +305,12 @@ impl FaultLedger {
     }
 }
 
-/// Generic `PolicyInbox` decorator injecting one deterministic [`FaultMode`] over
+/// Generic store decorator injecting one deterministic [`FaultMode`] over
 /// any underlying backend without hard-coding entity IDs or duplicating store logic.
 pub struct FaultyPolicyInbox<Backend> {
-    inner: Backend,
+    inner: Store<Backend>,
     fault: FaultMode,
     ledger: Arc<FaultLedger>,
-}
-
-impl<Backend: Clone> Clone for FaultyPolicyInbox<Backend> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            fault: self.fault,
-            ledger: Arc::clone(&self.ledger),
-        }
-    }
 }
 
 impl<Backend> fmt::Debug for FaultyPolicyInbox<Backend> {
@@ -306,9 +323,9 @@ impl<Backend> fmt::Debug for FaultyPolicyInbox<Backend> {
 }
 
 impl<Backend> FaultyPolicyInbox<Backend> {
-    /// Wrap a backend with a standalone [`FaultMode`] decorator.
+    /// Wrap a store with a standalone [`FaultMode`] decorator.
     #[must_use]
-    pub fn new(inner: Backend, fault: FaultMode) -> Self {
+    pub fn new(inner: Store<Backend>, fault: FaultMode) -> Self {
         Self {
             inner,
             fault,
@@ -316,7 +333,11 @@ impl<Backend> FaultyPolicyInbox<Backend> {
         }
     }
 
-    fn with_ledger(inner: Backend, fault: FaultMode, ledger: Arc<FaultLedger>) -> Self {
+    const fn with_ledger(
+        inner: Store<Backend>,
+        fault: FaultMode,
+        ledger: Arc<FaultLedger>,
+    ) -> Self {
         Self {
             inner,
             fault,
@@ -331,8 +352,8 @@ impl<Backend> FaultyPolicyInbox<Backend> {
 
     /// Borrow the underlying backend.
     #[must_use]
-    pub const fn inner(&self) -> &Backend {
-        &self.inner
+    pub fn inner(&self) -> &Backend {
+        self.inner.raw()
     }
 }
 
@@ -345,29 +366,20 @@ const fn is_ordinary_command_id(id: &[u8; 32]) -> bool {
     id[0] == 0x00 && (id[31] & 1) == 0
 }
 
-const fn is_recipient_outbox_delivery_id(id: &[u8; 32]) -> bool {
-    id[0] == OUTBOX_DELIVERY_NAMESPACE_TAG
+/// The namespace the command ledger reserves for job deliveries.
+const fn is_job_delivery_id(id: &[u8; 32]) -> bool {
+    id[0] == 0x00 && (id[31] & 1) == 1
 }
 
 const fn matches_dedup_fault(fault: FaultMode, id: &[u8; 32]) -> bool {
     match fault {
         FaultMode::DuplicateWriteOnRetry => is_ordinary_command_id(id),
-        FaultMode::SkipRecipientOutboxDedup => is_recipient_outbox_delivery_id(id),
+        FaultMode::SkipJobDeliveryDedup => is_job_delivery_id(id),
         _ => false,
     }
 }
 
-const fn metadata_tag_to_strip(fault: FaultMode) -> Option<&'static str> {
-    match fault {
-        FaultMode::StripOutboxMetadata => Some(OUTBOX_INTENTS_EVENT_TYPE),
-        FaultMode::StripReminderMetadata => Some(REMINDER_MUTATIONS_EVENT_TYPE),
-        _ => None,
-    }
-}
-
-fn map_append_error<StoreError>(
-    err: AppendError<StoreError>,
-) -> AppendError<FaultyStoreError<StoreError>> {
+fn map_append_error<Cause>(err: AppendError<Cause>) -> AppendError<FaultyStoreError<Cause>> {
     match err {
         AppendError::Conflict {
             stream_id,
@@ -378,66 +390,18 @@ fn map_append_error<StoreError>(
             expected,
             actual,
         },
-        AppendError::Store(cause) => AppendError::Store(FaultyStoreError::Inner(Box::new(cause))),
+        AppendError::NotApplied(cause) => AppendError::NotApplied(inner_failure(cause)),
+        AppendError::Store(cause) => AppendError::Store(inner_failure(cause)),
         other => AppendError::Store(FaultyStoreError::OtherAppend(Box::new(other))),
     }
 }
 
-fn should_strip_metadata_frame(meta: &[u8], target_tag: &'static str) -> bool {
-    let Ok(frame) = wire::decode_frame(meta) else {
-        return false;
-    };
-    let Ok(start) = usize::try_from(frame.offsets.event_type.start) else {
-        return false;
-    };
-    let Ok(end) = usize::try_from(frame.offsets.event_type.end) else {
-        return false;
-    };
-    meta.get(start..end)
-        .is_some_and(|tag| tag == target_tag.as_bytes())
-}
-
-struct RebuiltBatch {
-    first: PendingEnvelope,
-    rest: Vec<PendingEnvelope>,
-}
-
-impl RebuiltBatch {
-    fn as_batch(&self) -> PendingBatch<'_> {
-        PendingBatch::from_parts(&self.first, &self.rest)
+fn map_inbox_error<Cause>(err: InboxError<Cause>) -> InboxError<FaultyStoreError<Cause>> {
+    match err {
+        InboxError::NotApplied(cause) => InboxError::NotApplied(inner_failure(cause)),
+        InboxError::Store(cause) => InboxError::Store(inner_failure(cause)),
+        other => InboxError::Store(FaultyStoreError::OtherInbox(Box::new(other))),
     }
-}
-
-fn rebuild_envelope_without_tag(
-    envelope: &PendingEnvelope,
-    target_tag: &'static str,
-) -> Result<PendingEnvelope, EnvelopeError> {
-    let strip = envelope
-        .metadata()
-        .is_some_and(|meta| should_strip_metadata_frame(meta, target_tag));
-    let builder = pending_envelope(envelope.version())
-        .event_type_bytes(envelope.event_type_value().into_bytes())?
-        .payload(envelope.payload_bytes())
-        .schema_version(envelope.schema_version_value());
-    if strip {
-        builder.build()
-    } else if let Some(metadata) = envelope.metadata_bytes() {
-        builder.metadata(metadata).build()
-    } else {
-        builder.build()
-    }
-}
-
-fn rebuild_batch_without_tag(
-    batch: PendingBatch<'_>,
-    target_tag: &'static str,
-) -> Result<RebuiltBatch, EnvelopeError> {
-    let first = rebuild_envelope_without_tag(batch.first(), target_tag)?;
-    let mut rest = Vec::with_capacity(batch.len().get().saturating_sub(1));
-    for envelope in batch.iter().skip(1) {
-        rest.push(rebuild_envelope_without_tag(envelope, target_tag)?);
-    }
-    Ok(RebuiltBatch { first, rest })
 }
 
 impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backend> {
@@ -452,16 +416,8 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
         expected_version: Option<Version>,
         batch: PendingBatch<'_>,
     ) -> Result<Self::AllPosition, AppendError<Self::Error>> {
-        if let Some(target_tag) = metadata_tag_to_strip(self.fault) {
-            let rebuilt = rebuild_batch_without_tag(batch, target_tag)
-                .map_err(|err| AppendError::Store(FaultyStoreError::Envelope(err)))?;
-            return self
-                .inner
-                .append(id, expected_version, rebuilt.as_batch())
-                .await
-                .map_err(map_append_error);
-        }
         self.inner
+            .raw()
             .append(id, expected_version, batch)
             .await
             .map_err(map_append_error)
@@ -474,9 +430,10 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
     ) -> Result<Self::Stream, Self::Error> {
         let stream = self
             .inner
+            .raw()
             .read_stream(id, from)
             .await
-            .map_err(|err| FaultyStoreError::Inner(Box::new(err)))?;
+            .map_err(inner_failure)?;
         let mut stream = pin!(stream);
         let mut items = Vec::new();
         loop {
@@ -504,7 +461,7 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    items.push(Err(FaultyStoreError::Inner(Box::new(err))));
+                    items.push(Err(inner_failure(err)));
                     break;
                 }
             }
@@ -535,9 +492,10 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
     ) -> Result<Self::AllStream, Self::Error> {
         let stream = self
             .inner
+            .raw()
             .read_all(from)
             .await
-            .map_err(|err| FaultyStoreError::Inner(Box::new(err)))?;
+            .map_err(inner_failure)?;
         let mut stream = pin!(stream);
         let mut items = Vec::new();
         loop {
@@ -549,7 +507,7 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
                 })),
                 Ok(None) => break,
                 Err(err) => {
-                    items.push(Err(FaultyStoreError::Inner(Box::new(err))));
+                    items.push(Err(inner_failure(err)));
                     break;
                 }
             }
@@ -568,27 +526,29 @@ impl<Backend: CommandInbox + 'static> CommandInbox for FaultyPolicyInbox<Backend
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, Self::Error> {
+    ) -> Result<AuthorityChange, InboxError<Self::Error>> {
         self.inner
+            .raw()
             .transfer_authority(stream, expected)
             .await
-            .map_err(|err| FaultyStoreError::Inner(Box::new(err)))
+            .map_err(map_inbox_error)
     }
 
     async fn lookup_command(
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<Self::AllPosition>, Self::Error> {
+    ) -> Result<CommandLookup<Self::AllPosition>, InboxError<Self::Error>> {
         let lookup_key = if self.fault == FaultMode::IgnoreFingerprintMismatch {
             zero_fingerprint(key)
         } else {
             key
         };
         self.inner
+            .raw()
             .lookup_command(stream, lookup_key)
             .await
-            .map_err(|err| FaultyStoreError::Inner(Box::new(err)))
+            .map_err(map_inbox_error)
     }
 
     async fn commit_command(
@@ -600,17 +560,6 @@ impl<Backend: CommandInbox + 'static> CommandInbox for FaultyPolicyInbox<Backend
             && let Recording::Record { key, .. } = &mut write.recording
         {
             *key = zero_fingerprint(*key);
-        }
-
-        let rebuilt_storage = match (metadata_tag_to_strip(self.fault), write.events) {
-            (Some(target_tag), Some(batch)) => Some(
-                rebuild_batch_without_tag(batch, target_tag)
-                    .map_err(|err| AppendError::Store(FaultyStoreError::Envelope(err)))?,
-            ),
-            _ => None,
-        };
-        if let Some(rebuilt) = &rebuilt_storage {
-            write.events = Some(rebuilt.as_batch());
         }
 
         let retry_backup = if self.fault == FaultMode::AcceptStaleEpoch {
@@ -625,6 +574,7 @@ impl<Backend: CommandInbox + 'static> CommandInbox for FaultyPolicyInbox<Backend
 
         let result = self
             .inner
+            .raw()
             .commit_command(stream, write)
             .await
             .map_err(map_append_error)?;
@@ -635,6 +585,7 @@ impl<Backend: CommandInbox + 'static> CommandInbox for FaultyPolicyInbox<Backend
         {
             return self
                 .inner
+                .raw()
                 .commit_command(
                     stream,
                     CommandWrite {
@@ -695,6 +646,7 @@ impl<Backend: PolicyInbox + 'static> FaultyPolicyInbox<Backend> {
     ) -> Result<GuardedCommit<Backend::AllPosition>, AppendError<FaultyStoreError<Backend::Error>>>
     {
         self.inner
+            .raw()
             .commit_guarded(
                 stream,
                 expected_policy,
@@ -716,7 +668,7 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for FaultyPolicyInbox<Backend> 
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<Self::AllPosition>, Self::Error> {
+    ) -> Result<PolicyRead<Self::AllPosition>, InboxError<Self::Error>> {
         let forwarded_key = if self.fault == FaultMode::IgnoreFingerprintMismatch {
             key.map(zero_fingerprint)
         } else {
@@ -724,13 +676,14 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for FaultyPolicyInbox<Backend> 
         };
         let mut read = self
             .inner
+            .raw()
             .read_policy(stream, forwarded_key)
             .await
-            .map_err(|err| FaultyStoreError::Inner(Box::new(err)))?;
+            .map_err(map_inbox_error)?;
 
         if let Some(requested) = key
-            && self.fault == FaultMode::SkipRecipientOutboxDedup
-            && is_recipient_outbox_delivery_id(&requested.id)
+            && self.fault == FaultMode::SkipJobDeliveryDedup
+            && is_job_delivery_id(&requested.id)
             && matches!(read.command, Some(CommandLookup::Recorded(_)))
             && self.ledger.contains(stream, requested)
         {
@@ -752,11 +705,12 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for FaultyPolicyInbox<Backend> 
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, Self::Error> {
+    ) -> Result<PolicyChange, InboxError<Self::Error>> {
         self.inner
+            .raw()
             .compare_policy(stream, expected, value)
             .await
-            .map_err(|err| FaultyStoreError::Inner(Box::new(err)))
+            .map_err(map_inbox_error)
     }
 
     async fn commit_guarded(
@@ -765,30 +719,7 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for FaultyPolicyInbox<Backend> 
         expected_policy: Option<PolicyRevision>,
         mut write: GuardedWrite<'_>,
     ) -> Result<GuardedCommit<Self::AllPosition>, AppendError<Self::Error>> {
-        if self.fault == FaultMode::DropOutboxCheckpoint
-            && write.key.id[0] == OUTBOX_HEAD_NAMESPACE_TAG
-            && write.events.is_none()
-        {
-            return Ok(GuardedCommit::Checked(CommandCommit::Committed(
-                CommandReceipt {
-                    version: write.expected,
-                    position: None,
-                },
-            )));
-        }
-
         let plan = self.apply_guarded_write_faults(stream, &mut write);
-        let rebuilt_storage = match (metadata_tag_to_strip(self.fault), write.events) {
-            (Some(target_tag), Some(batch)) => Some(
-                rebuild_batch_without_tag(batch, target_tag)
-                    .map_err(|err| AppendError::Store(FaultyStoreError::Envelope(err)))?,
-            ),
-            _ => None,
-        };
-        if let Some(rebuilt) = &rebuilt_storage {
-            write.events = Some(rebuilt.as_batch());
-        }
-
         let stale_retry = (self.fault == FaultMode::AcceptStaleEpoch).then(|| StaleRetryDraft {
             key: write.key,
             expected: write.expected,
@@ -798,6 +729,7 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for FaultyPolicyInbox<Backend> 
 
         let mut result = self
             .inner
+            .raw()
             .commit_guarded(stream, expected_policy, write)
             .await
             .map_err(map_append_error)?;
@@ -882,7 +814,7 @@ impl<Fixture: DurableFixture> DurableInstance for FaultyDurableInstance<Fixture>
     type Backend = FaultyPolicyInbox<<Fixture::Instance as DurableInstance>::Backend>;
     type Error = Fixture::Error;
 
-    async fn open(&self) -> Result<Self::Backend, Self::Error> {
+    async fn open(&self) -> Result<Store<Self::Backend>, Self::Error> {
         let is_volatile_reopen = if self.fault == FaultMode::VolatileReopen {
             let tracker = self.reopens.lock();
             tracker.opens > 0
@@ -890,7 +822,7 @@ impl<Fixture: DurableFixture> DurableInstance for FaultyDurableInstance<Fixture>
             false
         };
 
-        let backend = if is_volatile_reopen {
+        let store = if is_volatile_reopen {
             let fresh = self.fixture.instance().await?;
             let opened = fresh.open().await?;
             let mut tracker = self.reopens.lock();
@@ -905,11 +837,11 @@ impl<Fixture: DurableFixture> DurableInstance for FaultyDurableInstance<Fixture>
             opened
         };
 
-        Ok(FaultyPolicyInbox::with_ledger(
-            backend,
+        Ok(Store::new(FaultyPolicyInbox::with_ledger(
+            store,
             self.fault,
             Arc::clone(&self.ledger),
-        ))
+        )))
     }
 
     async fn close(&self) -> Result<(), Self::Error> {

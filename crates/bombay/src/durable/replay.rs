@@ -10,18 +10,19 @@ use std::sync::Arc;
 use futures_util::TryStreamExt;
 use mnesis::{Aggregate, AggregateRoot, EventOf, KernelError, Version};
 #[cfg(test)]
-use mnesis_store::inbox::{CommandInbox, CommandKey, CommandLookup};
+use mnesis_store::inbox::{CommandInbox, CommandKey, CommandLookup, InboxError};
 use mnesis_store::state::{
     CodecSnapshotStore, EveryNEvents, Hydrated, PersistTrigger, SnapshotStore,
 };
 use mnesis_store::{
-    Decode, Encode, PersistedEnvelope, RawEventStore, SchemaVersion, Store, StreamKey,
+    Decode, Encode, PersistedEnvelope, RawEventStore, SchemaVersion, Store, StoreError, StreamKey,
 };
 
 use crate::entity::Scans;
 
 use super::Hosted;
 use super::error_cause::SharedError;
+use super::fault_escalation::{StoreAnswer, classify};
 
 const SNAPSHOT_SCHEMA_V1: NonZeroU32 = NonZeroU32::MIN;
 
@@ -217,11 +218,25 @@ pub enum IncompatibleEvent<DecodeError> {
 }
 
 pub(super) enum ReplayError {
+    /// The history was not read, for a passing cause. The same replay may be repeated.
+    NotApplied(SharedError),
     Read {
         stream: StreamKey,
         cause: SharedError,
     },
     Quarantined(Quarantine<IncompatibleEvent<SharedError>>),
+}
+
+impl ReplayError {
+    fn read(stream: &StreamKey, cause: impl StoreError) -> Self {
+        match classify(&cause) {
+            StoreAnswer::Repeat => Self::NotApplied(SharedError::new(cause)),
+            StoreAnswer::Fault => Self::Read {
+                stream: stream.clone(),
+                cause: SharedError::new(cause),
+            },
+        }
+    }
 }
 
 /// A raw index observation. Its eligibility still needs the coherent window read.
@@ -230,7 +245,7 @@ pub(super) async fn lookup<Backend: CommandInbox>(
     store: &Store<Backend>,
     stream: &StreamKey,
     key: CommandKey,
-) -> Result<CommandLookup<Backend::AllPosition>, Backend::Error> {
+) -> Result<CommandLookup<Backend::AllPosition>, InboxError<Backend::Error>> {
     store.raw().lookup_command(stream, key).await
 }
 
@@ -304,10 +319,7 @@ where
         let Some(from_version) = snap_version.next() else {
             return Ok(root);
         };
-        let read_error = |cause| ReplayError::Read {
-            stream: stream.clone(),
-            cause: SharedError::new(cause),
-        };
+        let read_error = |cause| ReplayError::read(stream, cause);
         let history = store
             .raw()
             .read_stream(stream, from_version)
@@ -335,10 +347,7 @@ where
     A: Aggregate,
     Codec: for<'event> Decode<EventOf<A>, Output<'event>: Borrow<EventOf<A>>>,
 {
-    let read_error = |cause| ReplayError::Read {
-        stream: stream.clone(),
-        cause: SharedError::new(cause),
-    };
+    let read_error = |cause| ReplayError::read(stream, cause);
     let history = store
         .raw()
         .read_stream(stream, Version::INITIAL)

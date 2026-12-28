@@ -241,7 +241,7 @@
               pnameSuffix = "-test-${toString partition}";
               nativeBuildInputs = [ pkgs.cargo-nextest ];
               buildPhaseCargoCommand = ''
-                cargo nextest run --locked --workspace --all-targets --no-fail-fast --cargo-profile "$CARGO_PROFILE" \
+                cargo nextest run --locked --workspace --exclude bombay-example-durable-jobs --all-targets --no-fail-fast --cargo-profile "$CARGO_PROFILE" \
                   --partition hash:${toString partition}/3 \
                   -E 'not kind(bench) and not test(/${campaignLiveFilter}/)'
               ''
@@ -745,6 +745,13 @@
                 cargo test --locked -p bombay-example-supervision
                 cargo run --locked -p bombay-example-supervision
               '';
+            }
+          );
+          bombay-example-durable-jobs = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              buildPhaseCargoCommand = "cargo run --locked -p bombay-example-durable-jobs";
             }
           );
           bombay-example-worker-pool = craneLib.mkCargoDerivation (

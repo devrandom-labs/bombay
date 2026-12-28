@@ -20,8 +20,8 @@ pub struct CallReply<Value> {
 
 impl<Value> CallReply<Value> {
     /// Detached one-way token used by fire-and-forget
-    /// [`ActorRef::cast`](crate::ActorRef::cast) and
-    /// [`ActorRef::try_tell`](crate::ActorRef::try_tell) sends (`B2`).
+    /// [`calls::cast`](crate::calls::cast) and
+    /// [`calls::try_tell`](crate::calls::try_tell) sends (`B2`).
     #[must_use]
     pub const fn detached() -> Self {
         Self { reply: None }
@@ -95,6 +95,16 @@ impl<Value: Send + 'static> ReplyHandle<Value> {
         }
     }
 
+    /// Answer the call as [`LocalCallError::Unread`].
+    pub(crate) fn settle_unread(&mut self) {
+        self.inner.settle_unread();
+    }
+
+    /// Answer the call as [`LocalCallError::StashFull`].
+    pub(crate) fn settle_stash_full(&mut self) {
+        self.inner.settle_stash_full();
+    }
+
     pub(crate) fn into_call_reply(self) -> CallReply<Value> {
         self.inner
     }
@@ -121,9 +131,20 @@ impl<Value> CallReply<Value> {
     /// The runtime calls this once the actor stopped, outside every
     /// transition. A caller's panicking waker does not unwind it.
     pub fn settle_unread(&mut self) {
+        self.refuse(LocalCallError::Unread);
+    }
+
+    /// Answer this call as [`LocalCallError::StashFull`]: the actor could not
+    /// hold it until it was ready.
+    pub fn settle_stash_full(&mut self) {
+        self.refuse(LocalCallError::StashFull);
+    }
+
+    /// Answer this call with `error`.
+    pub(crate) fn refuse(&mut self, error: LocalCallError) {
         if let Some(reply) = self.reply.take() {
             let publication = catch_unwind(AssertUnwindSafe(|| {
-                reply.respond(Err(LocalCallError::Unread)).publish();
+                reply.respond(Err(error)).publish();
             }));
             drop(publication);
         }

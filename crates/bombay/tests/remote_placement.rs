@@ -15,15 +15,16 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 use std::sync::{Arc, mpsc as std_mpsc};
 
+use bombay::placement::{InMemoryPlacementAuthority, ReconcileOutcome, StaticMembership};
 use bombay::ports::identity::{
     ActorName, DeploymentId, DiscoveryEpoch, NodeAid, PrincipalAid, ProtocolName, ScopedActorId,
     TenantId,
 };
+use bombay::ports::job::JobQueueName;
 use bombay::ports::placement::{
-    Affinity, Durability, FamilyPolicy, GrantAcquisitionMode, InMemoryPlacementAuthority,
-    MemberEligibility, OwnedPlacementPolicy, Ownership, OwnershipEpoch, PlacementAuthorityPort,
-    PlacementEpochFence, PlacementGrant, PlacementMode, PlacementScope, ReconcileOutcome,
-    ReplicationMode, Resources, StaticMembership,
+    Affinity, Durability, FamilyPolicy, GrantAcquisitionMode, MemberEligibility,
+    OwnedPlacementPolicy, Ownership, OwnershipEpoch, PlacementAuthorityPort, PlacementEpochFence,
+    PlacementGrant, PlacementMode, PlacementScope, ReplicationMode, Resources,
 };
 use bombay::ports::topic::{
     TopicName, TopicPublisherConfig, TopicSequenceProvenance, TopicSubscriberConfig,
@@ -31,9 +32,9 @@ use bombay::ports::topic::{
 use bombay::prelude::*;
 use bombay::remote::{
     AuthorizationRefusal, ConfiguredIdentity, ControllerAuthorityFallback, ExpectedEpoch, Exposed,
-    InboundOutboxDelivery, MeshStartupError, Meshed, Network, OutboxDeliveryOutcome,
-    OutboxResponder, PlacedMeshConfig, PlacedMeshControl, PlacedMeshControlError,
-    PlacedMeshIdentity, PlacedProtocolBinding, PlacedSessionEnd, RemoteRefusal, RemoteUncertainty,
+    InboundJobDelivery, JobDeliveryOutcome, JobResponder, MeshStartupError, Meshed, Network,
+    PlacedMeshConfig, PlacedMeshControl, PlacedMeshControlError, PlacedMeshIdentity,
+    PlacedProtocolBinding, PlacedSessionEnd, RemoteRefusal, RemoteUncertainty,
     ResponderGrantRefusal, StartupPlacementMode, TopicRecv, TopicSubscriberMatch,
 };
 use bombay::testing::SimulatedMeshIdentity;
@@ -964,24 +965,28 @@ async fn a_rising_placement_epoch_keeps_topic_publications_in_one_epoch() {
 }
 
 // ---------------------------------------------------------------------------
-// Witness 3b (`PLACE-05`, card #902): an outbox route is node-pinned, so a placed node
+// Witness 3b (`PLACE-05`, card #902): a job route is node-pinned, so a placed node
 // exposes and withdraws it without a grant, and a lapsed actor grant never blocks it.
 // ---------------------------------------------------------------------------
 
 /// Answers every delivery `Uncertain`; the witness only exposes and advertises routes.
-struct UnusedOutbox;
+struct UnusedJobs;
 
-impl OutboxResponder for UnusedOutbox {
+impl JobResponder for UnusedJobs {
     fn deliver(
         &self,
-        _delivery: InboundOutboxDelivery,
-    ) -> impl Future<Output = OutboxDeliveryOutcome> + Send + '_ {
-        ready(OutboxDeliveryOutcome::Uncertain)
+        _delivery: InboundJobDelivery,
+    ) -> impl Future<Output = JobDeliveryOutcome> + Send + '_ {
+        ready(JobDeliveryOutcome::Uncertain)
     }
 }
 
+fn job_queue(name: &str) -> JobQueueName {
+    JobQueueName::new(name).expect("a valid queue name")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_placed_node_exposes_outbox_routes_without_a_grant_and_past_a_lapsed_actor_grant() {
+async fn a_placed_node_exposes_job_routes_without_a_grant_and_past_a_lapsed_actor_grant() {
     timeout(BOUND, async {
         let (router, address) = start_router().await;
         let authority = open_authority();
@@ -995,9 +1000,9 @@ async fn a_placed_node_exposes_outbox_routes_without_a_grant_and_past_a_lapsed_a
         .await;
 
         let ledger = host
-            .expose_outbox("ledger", UnusedOutbox)
+            .expose_jobs(&job_queue("ledger"), UnusedJobs)
             .await
-            .expect("an outbox route needs no grant");
+            .expect("a job route needs no grant");
 
         // The first grant raises the fenced discovery epoch before any republish.
         let grant = control
@@ -1006,42 +1011,42 @@ async fn a_placed_node_exposes_outbox_routes_without_a_grant_and_past_a_lapsed_a
             .expect("host A acquires the counter scope");
         assert_eq!(grant.claim().epoch, epoch(1));
         let audit = host
-            .expose_outbox("audit", UnusedOutbox)
+            .expose_jobs(&job_queue("audit"), UnusedJobs)
             .await
-            .expect("an outbox route advertises at the newly fenced epoch");
+            .expect("a job route advertises at the newly fenced epoch");
         host.republish_discovery()
             .await
-            .expect("host A republishes its granted protocol beside both outbox routes");
+            .expect("host A republishes its granted protocol beside both job routes");
         audit
             .withdraw()
             .await
-            .expect("a placed node withdraws an outbox route beside its granted protocol");
+            .expect("a placed node withdraws a job route beside its granted protocol");
 
-        // The lapsed counter grant drops the counter protocol instead of failing the outbox.
+        // The lapsed counter grant drops the counter protocol instead of failing the job route.
         authority
             .advance_clock(grant.expires_at())
             .expect("the authority clock advances");
         let late = host
-            .expose_outbox("late", UnusedOutbox)
+            .expose_jobs(&job_queue("late"), UnusedJobs)
             .await
-            .expect("a lapsed actor grant never blocks an outbox route");
+            .expect("a lapsed actor grant never blocks a job route");
         late.withdraw()
             .await
-            .expect("a lapsed actor grant never blocks an outbox withdrawal");
+            .expect("a lapsed actor grant never blocks a job withdrawal");
         ledger
             .withdraw()
             .await
-            .expect("the first outbox route withdraws");
+            .expect("the first job route withdraws");
 
         host.shutdown().await.expect("host A retires");
         router.shutdown().await.expect("the router retires");
     })
     .await
-    .expect("the outbox witness finishes in bound");
+    .expect("the job route witness finishes in bound");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_acquire_on_start_node_withdraws_and_exposes_outbox_routes_past_a_lapsed_grant() {
+async fn an_acquire_on_start_node_withdraws_and_exposes_job_routes_past_a_lapsed_grant() {
     timeout(BOUND, async {
         let (router, address) = start_router().await;
         let authority = open_authority();
@@ -1054,9 +1059,9 @@ async fn an_acquire_on_start_node_withdraws_and_exposes_outbox_routes_past_a_lap
         )
         .await;
         let ledger = host
-            .expose_outbox("ledger", UnusedOutbox)
+            .expose_jobs(&job_queue("ledger"), UnusedJobs)
             .await
-            .expect("an outbox route advertises beside the granted counter protocol");
+            .expect("a job route advertises beside the granted counter protocol");
 
         authority
             .advance_clock(local_grant(&control).expires_at())
@@ -1064,20 +1069,18 @@ async fn an_acquire_on_start_node_withdraws_and_exposes_outbox_routes_past_a_lap
         ledger
             .withdraw()
             .await
-            .expect("a lapsed counter grant never blocks an outbox withdrawal");
+            .expect("a lapsed counter grant never blocks a job withdrawal");
         let late = host
-            .expose_outbox("late", UnusedOutbox)
+            .expose_jobs(&job_queue("late"), UnusedJobs)
             .await
-            .expect("a lapsed counter grant never blocks an outbox route");
-        late.withdraw()
-            .await
-            .expect("the late outbox route withdraws");
+            .expect("a lapsed counter grant never blocks a job route");
+        late.withdraw().await.expect("the late job route withdraws");
 
         host.shutdown().await.expect("host A retires");
         router.shutdown().await.expect("the router retires");
     })
     .await
-    .expect("the acquire-on-start outbox witness finishes in bound");
+    .expect("the acquire-on-start job route witness finishes in bound");
 }
 
 /// An `AcquireOnStart` node refused by a later startup stage releases its grant, so another
@@ -1144,19 +1147,21 @@ async fn a_startup_refused_after_acquire_on_start_releases_its_grant() {
 #[cfg(feature = "durable")]
 mod durable_handoff {
     use core::convert::Infallible;
-    use core::num::{NonZeroU64, NonZeroU128};
+    use core::num::NonZeroU64;
     use std::sync::Arc;
 
     use bombay::durable::{
-        AssignedKeys, AuthorityError, CommandGeneration, Decision, EntityError, EntityRef, Handled,
-        Namespace, OutboxDelivery, Resolution, StoreConfig,
+        AssignedKeys, AuthorityError, Decision, EntityError, EntityRef, Handled, Namespace,
+        Resolution, StoreConfig,
     };
     use bombay::entity::EntityId;
+    use bombay::placement::InMemoryPlacementAuthority;
     use bombay::ports::identity::{PrincipalAid, ProtocolName, TenantId};
-    use bombay::ports::outbox::{CommandId, OwnedDeliveryToken, OwnedStreamScope};
+    use bombay::ports::job::{
+        EventOrigin, JobDelivery, JobId, JobOrigin, JobQueueName, Occurrence,
+    };
     use bombay::ports::placement::{
-        Holder, InMemoryPlacementAuthority, Ownership, OwnershipEpoch, PlacementAuthorityPort,
-        PlacementScope,
+        Holder, Ownership, OwnershipEpoch, PlacementAuthorityPort, PlacementScope,
     };
     use bombay::prelude::*;
     use bombay::remote::StartupPlacementMode;
@@ -1283,12 +1288,9 @@ mod durable_handoff {
             .expect("a written account has a hosting epoch")
     }
 
-    fn outbox_token() -> OwnedDeliveryToken {
-        OwnedDeliveryToken::new(
-            OwnedStreamScope::new(deployment().as_str(), "Orders", b"order-1".as_slice()),
-            CommandId::new(CommandGeneration::new(NonZeroU64::MIN), NonZeroU128::MIN),
-            0,
-        )
+    /// The first job that an order's first event sets.
+    fn order_origin() -> JobOrigin {
+        JobOrigin::Event(EventOrigin::new(*b"order-1", NonZeroU64::MIN, 0))
     }
 
     fn holder(control: &Control) -> Holder {
@@ -1397,13 +1399,13 @@ mod durable_handoff {
         .expect("the durable handoff witness finishes in bound");
     }
 
-    /// `PLACE-11` / `PLACE-06`: the recipient-side fence the `OutboxPeerResolver` contract rests
+    /// `PLACE-11` / `PLACE-06`: the recipient-side fence the `JobPeerResolver` contract rests
     /// on. A delivery that reaches evicted host A, as one routed by a resolver backed by discovery
-    /// alone would, is refused by A's fenced writer with no receipt recorded, so the same token
-    /// commits once at the authority's holder B. `remote_outbox` covers the Zenoh send leg, which
+    /// alone would, is refused by A's fenced writer with no receipt recorded, so the same job
+    /// commits once at the authority's holder B. `remote_job` covers the Zenoh send leg, which
     /// adds no fence.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_evicted_host_refuses_an_outbox_delivery_its_successor_commits() {
+    async fn an_evicted_host_refuses_a_job_delivery_its_successor_commits() {
         timeout(BOUND, async {
             let (router, address) = start_router().await;
             let authority = open_authority();
@@ -1439,12 +1441,12 @@ mod durable_handoff {
             credit(&account_b, 20).await;
             let epoch_b = writer_epoch(&account_b).await;
 
-            let token = outbox_token();
-            let delivery = OutboxDelivery {
-                token: &token,
-                payload: b"credit:5",
-            };
-            let evicted = account_a.deliver_outbox(delivery, Credit(5)).await;
+            let queue = JobQueueName::new("orders").expect("a valid queue name");
+            let origin = order_origin();
+            let id = JobId::from_bytes([7; 32]);
+            let delivery =
+                JobDelivery::received(queue, origin, id, Occurrence::Single, *b"credit:5");
+            let evicted = account_a.handle_job(&delivery, Credit(5)).await;
             assert!(
                 matches!(
                     &evicted,
@@ -1455,10 +1457,10 @@ mod durable_handoff {
                                 if *offered == epoch_a && *current == Some(epoch_b)
                         )
                 ),
-                "the evicted host refuses the outbox delivery: {evicted:?}"
+                "the evicted host refuses the job delivery: {evicted:?}"
             );
             let committed = account_b
-                .deliver_outbox(delivery, Credit(5))
+                .handle_job(&delivery, Credit(5))
                 .await
                 .expect("the authority's holder takes the delivery");
             assert_eq!(
@@ -1476,6 +1478,6 @@ mod durable_handoff {
             router.shutdown().await.expect("the router retires");
         })
         .await
-        .expect("the evicted outbox witness finishes in bound");
+        .expect("the evicted job witness finishes in bound");
     }
 }

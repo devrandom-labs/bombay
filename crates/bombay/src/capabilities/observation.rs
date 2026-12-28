@@ -4,7 +4,7 @@ use crate::capabilities::ApplicationCapabilities;
 use crate::capabilities::children::{ChildAuthority, ChildBindingAt};
 use crate::local::endpoint::{ActorRef, ActorSpace, InstalledActor, request_actor_shutdown};
 use crate::local::observation::TerminationObservations;
-use crate::topology::Hosts;
+use crate::topology::{FindSpace, Hosts};
 use behavior::{
     ActionItem, Behavior, BehaviorMessage, CommittedChild, CreationCorrelation, EstablishedActor,
     EstablishedCreation, Here, InjectEvent, InterpretItem, InterpreterFault, ItemSettlement,
@@ -16,7 +16,7 @@ use behavior_actors::{
     InterpretEstablishedShutdown, ObservationAuthority, ObservationId, ObservationRejection,
     ObserveChild, ObserveCreation, ObserveEstablished, ObserveEstablishedCreation, ObservePeer,
     PeerObservationRejection, PeerStopped, ShutdownChild, ShutdownEstablished, ShutdownId,
-    ShutdownRejection, ShutdownRequested,
+    ShutdownRejection, ShutdownRequested, UnwatchPeer,
 };
 use communication::ControlClosed;
 use core::future::{Future, poll_fn};
@@ -167,10 +167,11 @@ where
 impl<C, N, P, Bindings, Path, Services> InterpretItem<ObservePeer<MailAddr>, C::Event, Path>
     for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
-    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    C: Behavior<Protocol: Protocol<Addr = MailAddr> + 'static>,
     C::Event: InjectEvent<PeerStopped<MailAddr>, Path> + Send + 'static,
     BehaviorMessage<C>: Send,
     N: Hosts<C::Protocol>,
+    Bindings: FindSpace,
     Self: Send,
 {
     #[expect(
@@ -193,8 +194,14 @@ where
                 return;
             };
             let settlement = {
+                let peers = self
+                    .child_bindings
+                    .as_ref()
+                    .and_then(FindSpace::find::<C::Protocol>)
+                    .cloned()
+                    .unwrap_or_else(|| Hosts::<C::Protocol>::space(self.actor_spaces.as_ref()));
                 let result = observe_peer::<C::Protocol, C::Event, Path>(
-                    &self.actor_spaces.space(),
+                    &peers,
                     request,
                     &mut self.observations,
                 );
@@ -207,6 +214,37 @@ where
                 }
             };
             *received = Some(settlement);
+        }
+    }
+}
+
+impl<C, N, P, Bindings, Path, Services> InterpretItem<UnwatchPeer<MailAddr>, C::Event, Path>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
+where
+    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the original receiving-loan opaque future; an async function captures unused route tags and would require new lifetime bounds"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <UnwatchPeer<MailAddr> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<UnwatchPeer<MailAddr> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        UnwatchPeer<MailAddr>: 'a,
+    {
+        async move {
+            if received.is_some() {
+                return;
+            }
+            let Some(UnwatchPeer { peer }) = input.take() else {
+                return;
+            };
+            self.observations.remove_peer(peer);
+            *received = Some(ItemSettlement::Accepted(()));
         }
     }
 }
@@ -450,8 +488,6 @@ where
                 // Application conversion occurs outside the owner guard. A
                 // consuming panic preserves only available outside values and
                 // the original task failure, not destroyed application inputs.
-                #[cfg(test)]
-                super::atomic_interpretation_contract::hold_acquired_completion(id, at);
                 let event = C::Event::inject_at(EstablishedObservation::<Target>::stopped(
                     relationship,
                     outcome,
@@ -905,7 +941,7 @@ mod installed_shutdown_contract {
         EstablishedShutdownResolved, Exit, ShutdownEstablished, ShutdownId, ShutdownRejection,
         ShutdownRequested, StopOnShutdown,
     };
-    use communication::{Config, mailbox_channel};
+    use communication::{Config, Mailbox, mailbox_channel};
 
     use std::sync::Arc;
     use tokio::sync::oneshot;
@@ -963,10 +999,14 @@ mod installed_shutdown_contract {
     async fn committed_distinct_event_targets_transfer_to_unrelated_shutdown_interpreter() {
         let allocations = ApplicationAddresses::new();
         let spaces = Arc::new(AppSpaces::default());
-        let (direct_control, direct_owner, direct_mailbox, direct_receiver) =
-            mailbox_channel::<<ShutdownObserver as Behavior>::Event, User<MailAddr, Never>>(
-                Config::new(1),
-            );
+        let Mailbox {
+            control: direct_control,
+            owner: direct_owner,
+            actor_ref: direct_mailbox,
+            consumer: direct_receiver,
+        } = mailbox_channel::<<ShutdownObserver as Behavior>::Event, User<MailAddr, Never>>(
+            Config::new(1),
+        );
         let (direct_terminal, direct_report) = oneshot::channel();
         let mut direct_creator = ApplicationCapabilities::<
             ShutdownObserver,
@@ -986,10 +1026,14 @@ mod installed_shutdown_contract {
             },
             ChildBindingsIn::<ShutdownObserver, AppSpaces>::new_in(spaces.as_ref()),
         );
-        let (nested_control, nested_owner, nested_mailbox, nested_receiver) =
-            mailbox_channel::<<ShutdownObserver as Behavior>::Event, User<MailAddr, Never>>(
-                Config::new(1),
-            );
+        let Mailbox {
+            control: nested_control,
+            owner: nested_owner,
+            actor_ref: nested_mailbox,
+            consumer: nested_receiver,
+        } = mailbox_channel::<<ShutdownObserver as Behavior>::Event, User<MailAddr, Never>>(
+            Config::new(1),
+        );
         let (nested_terminal, nested_report) = oneshot::channel();
         let mut nested_creator = ApplicationCapabilities::<
             ShutdownObserver,
@@ -1066,10 +1110,14 @@ mod installed_shutdown_contract {
             .unwrap_or_else(|_| panic!("original nested installed authority"));
         let direct_endpoint = direct.recipient().interpret(&mut ExtractLocalEndpoint);
         let nested_endpoint = nested.recipient().interpret(&mut ExtractLocalEndpoint);
-        let (observer_control, observer_owner, observer_mailbox, mut observer_receiver) =
-            mailbox_channel::<<ShutdownObserver as Behavior>::Event, User<MailAddr, Never>>(
-                Config::new(1),
-            );
+        let Mailbox {
+            control: observer_control,
+            owner: observer_owner,
+            actor_ref: observer_mailbox,
+            consumer: mut observer_receiver,
+        } = mailbox_channel::<<ShutdownObserver as Behavior>::Event, User<MailAddr, Never>>(
+            Config::new(1),
+        );
         let (observer_terminal, observer_report) = oneshot::channel();
         let mut observer = ApplicationCapabilities::<
             ShutdownObserver,

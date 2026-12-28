@@ -14,6 +14,7 @@ use bombay::remote::{
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{ActorFailureAssessment, ActorRef, App, RetirementAssessment, StartupError};
 use core::cell::{Cell, RefCell};
+use core::fmt;
 use core::future::{Future, ready};
 use core::mem;
 use core::time::Duration;
@@ -104,18 +105,42 @@ impl InvalidRouteActor {
     }
 }
 
-#[derive(Clone)]
-struct InvalidRouteClient;
+struct InvalidRouteClient<Id: MeshIdentity> {
+    caller: RemoteCaller<Id>,
+}
 
-impl<Id: MeshIdentity> From<RemoteCaller<Id>> for InvalidRouteClient {
-    fn from(_caller: RemoteCaller<Id>) -> Self {
-        Self
+impl<Id: MeshIdentity> Clone for InvalidRouteClient<Id> {
+    fn clone(&self) -> Self {
+        Self {
+            caller: self.caller.clone(),
+        }
+    }
+}
+
+impl<Id: MeshIdentity> From<RemoteCaller<Id>> for InvalidRouteClient<Id> {
+    fn from(caller: RemoteCaller<Id>) -> Self {
+        Self { caller }
+    }
+}
+
+impl<Id: MeshIdentity> AsRef<RemoteCaller<Id>> for InvalidRouteClient<Id> {
+    fn as_ref(&self) -> &RemoteCaller<Id> {
+        &self.caller
+    }
+}
+
+impl<Id: MeshIdentity> fmt::Debug for InvalidRouteClient<Id> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InvalidRouteClient")
+            .field("caller", &self.caller)
+            .finish()
     }
 }
 
 impl RemoteProtocol for InvalidRouteActor {
     const PROTOCOL: &'static str = "bad//route";
-    type RemoteClient<Id: MeshIdentity> = InvalidRouteClient;
+    type RemoteClient<Id: MeshIdentity> = InvalidRouteClient<Id>;
 
     fn operation_permission(_method: &str) -> Option<OperationPermission> {
         None

@@ -1,20 +1,19 @@
 //! Point, state and version reads of one hosted aggregate. Nothing here
-//! writes, except opening the first window for an inbound outbox delivery.
+//! writes, except opening the first window for a job delivery or a saga reaction.
 
 use std::sync::Arc;
 
 use mnesis::AggregateRoot;
 use mnesis_store::StreamKey;
-use mnesis_store::inbox::{CommandLookup, PolicyInbox, PolicyRead};
+use mnesis_store::inbox::{CommandLookup, PolicyRead};
 
 use crate::entity::{EntityId, Scans};
 
 use super::super::command::PrepareError;
-use super::super::error_cause::SharedError;
 use super::super::ledger::{self, Point};
 use super::super::placement::Assignments;
 use super::super::replay::{self, ReplayError, SnapshotPolicy};
-use super::super::{EventCodec, Hosted, HostingEpoch, VersionedState};
+use super::super::{DurableStoreBackend, EventCodec, Hosted, HostingEpoch, VersionedState};
 use super::{
     Cache, FIRST_GENERATION, Fresh, IdOf, Mnesis, Offer, ProgressOf, Resolution, Run, RunOf,
     RunPointMode, Session, Writer,
@@ -22,7 +21,7 @@ use super::{
 
 impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
     Authority: Assignments<IdOf<A>>,
@@ -50,14 +49,11 @@ where
                 RunPointMode::ExecuteUnloaded => {
                     ledger::open_initial(self.family.store.raw(), stream, FIRST_GENERATION)
                         .await
-                        .map_err(Resolution::Advance)?;
+                        .map_err(Resolution::from)?;
                     self.point(stream, offer.key).await
                 }
                 RunPointMode::Loaded => Ok(point),
             };
-        }
-        if offer.command.is_reminder_delivery() && matches!(mode, RunPointMode::InspectUnloaded) {
-            return Err(Resolution::Missing);
         }
         Ok(point)
     }
@@ -95,6 +91,7 @@ where
         .await
         {
             Ok(root) => Self::versioned_state(&root),
+            Err(ReplayError::NotApplied(cause)) => Run::Done(Resolution::NotApplied(cause)),
             Err(ReplayError::Read { stream, cause }) => {
                 Run::Done(Resolution::ReplayRead { stream, cause })
             }
@@ -140,7 +137,7 @@ where
             .map_err(Resolution::Authority)?;
         ledger::read_policy(self.family.store.raw(), stream, None)
             .await
-            .map_err(|cause| Resolution::Read(SharedError::new(cause)))
+            .map_err(Resolution::from)
     }
 
     /// The writer's verified root, admitted and caught up to `observed`.
@@ -156,7 +153,6 @@ where
             epoch: observed.epoch.map(HostingEpoch::new),
             head: observed.head,
             revision: writer.revision,
-            horizon: None,
         };
         self.load(writer, id, stream, &fresh, scans).await?;
         let Cache::Ready(root) = &writer.cache else {
@@ -205,6 +201,9 @@ where
         .await
         {
             Ok(root) => root,
+            Err(ReplayError::NotApplied(cause)) => {
+                return Err(Run::Done(Resolution::NotApplied(cause)));
+            }
             Err(ReplayError::Read { stream, cause }) => {
                 return Err(Run::Done(Resolution::ReplayRead { stream, cause }));
             }

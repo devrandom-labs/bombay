@@ -7,6 +7,7 @@
 
 mod network_support;
 
+use core::fmt;
 use core::future::{Future, ready};
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -604,6 +605,21 @@ impl<Id: MeshIdentity> From<RemoteCaller<Id>> for InitTrackedClient<Id> {
     }
 }
 
+impl<Id: MeshIdentity> AsRef<RemoteCaller<Id>> for InitTrackedClient<Id> {
+    fn as_ref(&self) -> &RemoteCaller<Id> {
+        &self.caller
+    }
+}
+
+impl<Id: MeshIdentity> fmt::Debug for InitTrackedClient<Id> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InitTrackedClient")
+            .field("caller", &self.caller)
+            .finish()
+    }
+}
+
 impl<Id: MeshIdentity> InitTrackedClient<Id> {
     async fn increment(&self, by: u64) -> Result<u64, RemoteCallError<Id::Error>> {
         self.caller.call("increment", (by,)).await
@@ -635,7 +651,7 @@ impl RemoteActor for HostedInitTracked {
             "increment" => {
                 let (by,): (u64,) = call.arguments().map_err(DispatchError::Arguments)?;
                 let (reply_tx, reply_rx) = oneshot::channel();
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(TrackedCall::Increment {
                         by,
                         reply: reply_tx,
@@ -648,7 +664,7 @@ impl RemoteActor for HostedInitTracked {
             }
             "value" => {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(TrackedCall::Value { reply: reply_tx })
                     .await?;
                 let out = reply_rx
@@ -1330,6 +1346,21 @@ impl<Id: MeshIdentity> From<RemoteCaller<Id>> for C04Client<Id> {
     }
 }
 
+impl<Id: MeshIdentity> AsRef<RemoteCaller<Id>> for C04Client<Id> {
+    fn as_ref(&self) -> &RemoteCaller<Id> {
+        &self.caller
+    }
+}
+
+impl<Id: MeshIdentity> fmt::Debug for C04Client<Id> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("C04Client")
+            .field("caller", &self.caller)
+            .finish()
+    }
+}
+
 impl<Id: MeshIdentity> C04Client<Id> {
     async fn hold(
         &self,
@@ -1373,7 +1404,7 @@ impl RemoteActor for C04HostedGated {
                 let mut reply_rx = progress.register_reply(call_id);
                 let (unread_tx, unread_rx) = oneshot::channel();
                 progress.record_dispatched();
-                if let Err(local_err) = ActorRef::local(actor)
+                if let Err(local_err) = calls::local(actor)
                     .send(C04Call::Hold {
                         call_id,
                         amount,
@@ -1412,7 +1443,7 @@ impl RemoteActor for C04HostedGated {
             }
             "value" => {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(C04Call::Value { reply: reply_tx })
                     .await?;
                 let value = reply_rx

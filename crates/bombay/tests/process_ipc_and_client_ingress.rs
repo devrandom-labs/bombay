@@ -33,9 +33,9 @@ use behavior::{
     MessageProtocol, Never, NoBirths, User,
 };
 use bombay::ports::process::{
-    EnvOverride, FrameCodecKind, InheritedDescriptor, InheritedDescriptors, InvalidDescriptorError,
-    ParentDeathSignal, ProcessExitDisposition, ProcessIsolationSession, ProcessPortCommand,
-    ProcessPortEvent, ProcessSpawnSpec, TerminationSignal,
+    ChildStderr, EnvOverride, FrameCodecKind, InheritedDescriptor, InheritedDescriptors,
+    InvalidDescriptorError, ParentDeathSignal, ProcessExitDisposition, ProcessIsolationSession,
+    ProcessPortCommand, ProcessPortEvent, ProcessSpawnSpec, TerminationSignal,
 };
 use bombay::prelude::*;
 use tokio::sync::mpsc;
@@ -100,6 +100,7 @@ impl Behavior for ProcessHarnessActor {
                         id,
                         spec,
                         initial_read_credit: credit,
+                        initial_stderr_credit: u32::MAX,
                     }),
                 )),
                 PortActorCommand::Write { id, bytes } => Ok(Actions::send(
@@ -122,23 +123,10 @@ impl Behavior for ProcessHarnessActor {
     }
 }
 
+/// A shell that prints its environment, then answers the two lines it reads.
 #[cfg(unix)]
-#[tokio::test]
-async fn b7_framed_process_port_credit_pacing_env_clear_and_oversize_rejection() {
-    let (tx, mut rx) = mpsc::channel(32);
-    let actor = ProcessHarnessActor { observed: tx }
-        .stop_on_shutdown()
-        .with_interpreter(FramedProcessPort::<u64>::factory());
-
-    let app = within(App::new().actor(actor).start())
-        .await
-        .expect("app starts");
-    let port_actor = app.actor::<StopOnShutdown<ProcessHarnessActor>, _>();
-    let local = ActorRef::local(&port_actor);
-
-    // 1. Spawn `sh -c 'echo "$ALLOWED:$HOST_SECRET"; read l1; echo "got:$l1"; read l2; echo "got:$l2"'`
-    // with `env_clear()` + explicit `ALLOWED=yes` + `initial_read_credit = 1`.
-    let spec = ProcessSpawnSpec {
+fn line_reader() -> ProcessSpawnSpec {
+    ProcessSpawnSpec {
         program: PathBuf::from("/bin/sh"),
         args: vec![
             OsString::from("-c"),
@@ -151,11 +139,31 @@ async fn b7_framed_process_port_credit_pacing_env_clear_and_oversize_rejection()
         framing: FrameCodecKind::LineDelimited {
             max_frame_bytes: NonZeroUsize::new(128).expect("max"),
         },
+        stderr: ChildStderr::Credited,
         group_termination: ProcessIsolationSession::standard(),
         parent_death: ParentDeathSignal::Detached,
         sandbox_wrapper: None,
         inherited_descriptors: InheritedDescriptors::default(),
-    };
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b7_framed_process_port_credit_pacing_env_clear_and_oversize_rejection() {
+    let (tx, mut rx) = mpsc::channel(32);
+    let actor = ProcessHarnessActor { observed: tx }
+        .stop_on_shutdown()
+        .with_interpreter(FramedProcessPort::<u64>::factory());
+
+    let app = within(App::new().actor(actor).start())
+        .await
+        .expect("app starts");
+    let port_actor = app.actor::<StopOnShutdown<ProcessHarnessActor>, _>();
+    let local = calls::local(&port_actor);
+
+    // 1. Spawn `sh -c 'echo "$ALLOWED:$HOST_SECRET"; read l1; echo "got:$l1"; read l2; echo "got:$l2"'`
+    // with `env_clear()` + explicit `ALLOWED=yes` + `initial_read_credit = 1`.
+    let spec = line_reader();
 
     within(local.send(PortActorCommand::Spawn {
         id: 1,
@@ -261,6 +269,7 @@ async fn verify_oversize_length_prefixed_rejection(
         framing: FrameCodecKind::LengthPrefixed {
             max_frame_bytes: NonZeroUsize::new(8).expect("8"),
         },
+        stderr: ChildStderr::Credited,
         group_termination: ProcessIsolationSession::standard(),
         parent_death: ParentDeathSignal::Detached,
         sandbox_wrapper: None,
@@ -306,6 +315,7 @@ async fn verify_zero_credit_exit_and_id_reuse(
         framing: FrameCodecKind::LineDelimited {
             max_frame_bytes: NonZeroUsize::new(64).expect("64"),
         },
+        stderr: ChildStderr::Credited,
         group_termination: ProcessIsolationSession::NewProcessGroupKillOnRetire {
             grace_period: Duration::from_millis(50),
         },
@@ -400,7 +410,7 @@ async fn fold_panic_reaps_the_group(isolation: ProcessIsolationSession) -> Obser
         .await
         .expect("app starts");
     let port_actor = app.actor::<StopOnShutdown<ProcessHarnessActor>, _>();
-    let local = ActorRef::local(&port_actor);
+    let local = calls::local(&port_actor);
 
     // Child spawns a background grandchild (`sleep 60`), prints the grandchild PID, and waits.
     let spec = ProcessSpawnSpec {
@@ -414,6 +424,7 @@ async fn fold_panic_reaps_the_group(isolation: ProcessIsolationSession) -> Obser
         framing: FrameCodecKind::LineDelimited {
             max_frame_bytes: NonZeroUsize::new(64).expect("64"),
         },
+        stderr: ChildStderr::Credited,
         group_termination: isolation,
         parent_death: ParentDeathSignal::Detached,
         sandbox_wrapper: None,
@@ -558,6 +569,7 @@ fn b16_spec(program: PathBuf, args: &[&str]) -> ProcessSpawnSpec {
         framing: FrameCodecKind::LineDelimited {
             max_frame_bytes: NonZeroUsize::new(512).expect("512"),
         },
+        stderr: ChildStderr::Credited,
         group_termination: ProcessIsolationSession::standard(),
         parent_death: ParentDeathSignal::Detached,
         sandbox_wrapper: None,
@@ -604,7 +616,7 @@ async fn with_child(
         .await
         .expect("app starts");
     let port_actor = app.actor::<StopOnShutdown<ProcessHarnessActor>, _>();
-    let local = ActorRef::local(&port_actor);
+    let local = calls::local(&port_actor);
     within(local.send(PortActorCommand::Spawn {
         id: 1,
         spec,

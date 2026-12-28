@@ -3,9 +3,10 @@
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::ext::IdentExt;
-use syn::{Error, Ident, LitStr, Result, Type, Visibility};
+use syn::{Error, Ident, ItemImpl, LitStr, Result, Type, Visibility};
 
 use crate::RemoteArg;
+use crate::client::ClientNames;
 use crate::generics::ActorGenerics;
 use crate::method::{CallMethod, MethodMutability, ParamRole, documentation};
 
@@ -67,21 +68,169 @@ fn protocol_name(actor: &Type, remote: &RemoteArg) -> Result<LitStr> {
     Ok(protocol)
 }
 
+fn mesh_identity() -> Ident {
+    Ident::new("__BombayMeshIdentity", Span::mixed_site())
+}
+
+/// The options of `RemoteCallOptions`, as methods that need no import.
+///
+/// `validate_remote_methods` refuses an actor method of the same name.
+fn remote_options(bombay: &TokenStream2, identity: &Ident) -> TokenStream2 {
+    let options = quote!(<Self as #bombay::remote::RemoteCallOptions<#identity>>);
+    let builders = [
+        (
+            "with_timeout",
+            quote!(::core::time::Duration),
+            "This client with every call waiting at most `value` for its reply. An expired wait leaves the call uncertain, never refused.",
+        ),
+        (
+            "with_schema_version",
+            quote!(::core::num::NonZeroU64),
+            "Require schema version `value` in the peer's discovery advertisement.",
+        ),
+        (
+            "via",
+            quote!(#bombay::remote::NodeAid),
+            "Route every call through the authenticated forwarding gateway `value`.",
+        ),
+        (
+            "with_expected_epoch",
+            quote!(#bombay::remote::ExpectedEpoch),
+            "Require the responder's ownership epoch to satisfy `value`.",
+        ),
+        (
+            "with_duplicate_responder_policy",
+            quote!(#bombay::remote::DuplicateResponderPolicy),
+            "Handle duplicate responders to a command as `value` states.",
+        ),
+        (
+            "with_milestones",
+            quote!(#bombay::remote::MilestoneMode),
+            "Stream the milestones `value` states for commands.",
+        ),
+        (
+            "with_read_consolidation",
+            quote!(#bombay::remote::ReadConsolidation),
+            "Consolidate the verified replies to reads as `value` states.",
+        ),
+    ]
+    .map(|(name, ty, docs)| {
+        let name = Ident::new(name, Span::call_site());
+        quote! {
+            #[doc = #docs]
+            #[must_use]
+            #[allow(dead_code, reason = "every remote client offers every call option")]
+            pub fn #name(self, value: #ty) -> Self {
+                #options::#name(self, value)
+            }
+        }
+    });
+    quote! {
+        #(#builders)*
+
+        #[doc = "Borrow the `RemoteCaller` for milestone commands or full read collection."]
+        #[must_use]
+        #[allow(dead_code, reason = "every remote client offers every call option")]
+        pub fn remote_caller(&self) -> &#bombay::remote::RemoteCaller<#identity> {
+            #options::remote_caller(self)
+        }
+    }
+}
+
+/// One generated client over `caller`: the struct, the conversions
+/// `RemoteCallOptions` and `FanOutCallOptions` need, and `items`.
+fn caller_client(
+    client: &Ident,
+    caller: &CallerField,
+    bombay: &TokenStream2,
+    wire_mode: RemoteWireMode,
+    items: &TokenStream2,
+) -> TokenStream2 {
+    let CallerField { ident: field, ty } = caller;
+    let identity = mesh_identity();
+    let name = client.to_string();
+    let wire_encoding = wire_mode.encoding_tokens(bombay);
+    let mesh = quote!(#bombay::remote::MeshIdentity);
+    quote! {
+        #[doc(hidden)]
+        #[allow(
+            missing_docs,
+            non_camel_case_types,
+            reason = "generated client named after its actor and reached through `RemoteRef` or `RemoteFanOutRef`"
+        )]
+        pub struct #client<#identity: #mesh> {
+            #field: #ty,
+        }
+
+        impl<#identity: #mesh> ::core::clone::Clone for #client<#identity> {
+            fn clone(&self) -> Self {
+                Self {
+                    #field: ::core::clone::Clone::clone(&self.#field),
+                }
+            }
+        }
+
+        impl<#identity: #mesh> ::core::convert::AsRef<#ty> for #client<#identity> {
+            fn as_ref(&self) -> &#ty {
+                &self.#field
+            }
+        }
+
+        impl<#identity: #mesh> ::core::fmt::Debug for #client<#identity> {
+            fn fmt(&self, formatter: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                formatter
+                    .debug_struct(#name)
+                    .field("caller", &self.#field)
+                    .finish_non_exhaustive()
+            }
+        }
+
+        impl<#identity: #mesh> ::core::convert::From<#ty> for #client<#identity> {
+            fn from(#field: #ty) -> Self {
+                Self {
+                    #field: #field.with_wire_encoding(#wire_encoding),
+                }
+            }
+        }
+
+        impl<#identity: #mesh> #client<#identity> {
+            #items
+        }
+    }
+}
+
+/// The one field of a generated remote client.
+struct CallerField {
+    ident: Ident,
+    ty: TokenStream2,
+}
+
+impl CallerField {
+    fn new(ty: TokenStream2) -> Self {
+        Self {
+            ident: Ident::new("__bombay_caller", Span::mixed_site()),
+            ty,
+        }
+    }
+}
+
 fn remote_client(
     calls: &[CallMethod<'_>],
     bombay: &TokenStream2,
-    identity: &Ident,
-    caller: &Ident,
+    client: &Ident,
     wire_mode: RemoteWireMode,
 ) -> TokenStream2 {
-    let wire_encoding = wire_mode.encoding_tokens(bombay);
+    let identity = mesh_identity();
+    let field = CallerField::new(quote!(#bombay::remote::RemoteCaller<#identity>));
+    let caller = &field.ident;
+    let options = remote_options(bombay, &identity);
     let methods = calls.iter().map(|call| {
         let name = &call.method.sig.ident;
         let method = wire_name(call);
         let visibility = &call.method.vis;
         let conditions = &call.conditions;
         let docs = documentation(&call.method.attrs);
-        let arguments: Vec<&Ident> = call.wire_params().map(|p| p.ident).collect();
+        let arguments: Vec<&Ident> = call.wire_params().map(|p| &p.ident).collect();
         let argument_types: Vec<&Type> = call.wire_params().map(|p| &p.ty).collect();
         let output = &call.output;
         let invoke = match call.mutability {
@@ -120,48 +269,23 @@ fn remote_client(
             }
         }
     });
-    quote! {
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated remote client reached through `RemoteRef`")]
-        pub struct __BombayRemoteClient<#identity: #bombay::remote::MeshIdentity> {
-            #caller: #bombay::remote::RemoteCaller<#identity>,
-        }
+    let items = quote! {
+        #options
 
-        impl<#identity: #bombay::remote::MeshIdentity> ::core::clone::Clone
-            for __BombayRemoteClient<#identity>
-        {
-            fn clone(&self) -> Self {
-                Self {
-                    #caller: ::core::clone::Clone::clone(&self.#caller),
-                }
-            }
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity>
-            ::core::convert::From<#bombay::remote::RemoteCaller<#identity>>
-            for __BombayRemoteClient<#identity>
-        {
-            fn from(#caller: #bombay::remote::RemoteCaller<#identity>) -> Self {
-                Self {
-                    #caller: #caller.with_wire_encoding(#wire_encoding),
-                }
-            }
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity> __BombayRemoteClient<#identity> {
-            #(#methods)*
-        }
-    }
+        #(#methods)*
+    };
+    caller_client(client, &field, bombay, wire_mode, &items)
 }
 
 fn remote_fan_out_client(
     calls: &[CallMethod<'_>],
     bombay: &TokenStream2,
-    identity: &Ident,
-    caller: &Ident,
+    client: &Ident,
     wire_mode: RemoteWireMode,
 ) -> TokenStream2 {
-    let wire_encoding = wire_mode.encoding_tokens(bombay);
+    let identity = mesh_identity();
+    let field = CallerField::new(quote!(#bombay::remote::FanOutCaller<#identity>));
+    let caller = &field.ident;
     let methods = calls
         .iter()
         .filter(|call| call.mutability == MethodMutability::ReadOnly)
@@ -171,7 +295,7 @@ fn remote_fan_out_client(
             let visibility = &call.method.vis;
             let conditions = &call.conditions;
             let docs = documentation(&call.method.attrs);
-            let arguments: Vec<&Ident> = call.wire_params().map(|p| p.ident).collect();
+            let arguments: Vec<&Ident> = call.wire_params().map(|p| &p.ident).collect();
             let argument_types: Vec<&Type> = call.wire_params().map(|p| &p.ty).collect();
             let output = &call.output;
             quote! {
@@ -197,42 +321,17 @@ fn remote_fan_out_client(
                 }
             }
         });
-    quote! {
-        #[doc(hidden)]
-        #[allow(missing_docs, reason = "generated read-only fan-out client reached through `RemoteFanOutRef`")]
-        pub struct __BombayRemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> {
-            #[allow(
-                dead_code,
-                reason = "write-only remote actors project a zero-method fan-out client"
-            )]
-            #caller: #bombay::remote::FanOutCaller<#identity>,
+    let items = quote! {
+        #[doc = "Apply fan-out target, consolidation, responder bound, epoch and timeout options."]
+        #[must_use]
+        #[allow(dead_code, reason = "every fan-out client offers its options")]
+        pub fn with_options(self, options: #bombay::remote::FanOutReadOptions) -> Self {
+            <Self as #bombay::remote::FanOutCallOptions<#identity>>::with_options(self, options)
         }
 
-        impl<#identity: #bombay::remote::MeshIdentity> ::core::clone::Clone
-            for __BombayRemoteFanOutClient<#identity>
-        {
-            fn clone(&self) -> Self {
-                Self {
-                    #caller: ::core::clone::Clone::clone(&self.#caller),
-                }
-            }
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity>
-            ::core::convert::From<#bombay::remote::FanOutCaller<#identity>>
-            for __BombayRemoteFanOutClient<#identity>
-        {
-            fn from(#caller: #bombay::remote::FanOutCaller<#identity>) -> Self {
-                Self {
-                    #caller: #caller.with_wire_encoding(#wire_encoding),
-                }
-            }
-        }
-
-        impl<#identity: #bombay::remote::MeshIdentity> __BombayRemoteFanOutClient<#identity> {
-            #(#methods)*
-        }
-    }
+        #(#methods)*
+    };
+    caller_client(client, &field, bombay, wire_mode, &items)
 }
 
 fn validate_remote_methods<'a>(calls: &'a [CallMethod<'a>]) -> Result<Option<Type>> {
@@ -405,11 +504,11 @@ fn dispatch_method_arm(
         let key_ident = route_key_ident.expect("validated route_key exists on every keyed method");
         quote! {
             let __bombay_shard = pool.for_key(::core::clone::Clone::clone(&#key_ident));
-            let output = <#client>::#name(::core::ops::Deref::deref(&__bombay_shard) #(, #client_args)*).await?;
+            let output = <#client>::#name(&__bombay_shard #(, #client_args)*).await?;
         }
     } else {
         quote! {
-            let output = <#client>::#name(::core::ops::Deref::deref(actor) #(, #client_args)*).await?;
+            let output = <#client>::#name(actor #(, #client_args)*).await?;
         }
     };
 
@@ -433,16 +532,16 @@ fn keyed_remote_actor(
     calls: &[CallMethod<'_>],
     actor: &Type,
     bombay: &TokenStream2,
+    local_client: &TokenStream2,
     generics: &ActorGenerics,
     route: &KeyedRoute,
 ) -> TokenStream2 {
-    let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
-    let local_client = quote!(__BombayClient #ty_generics);
+    let (impl_generics, _, where_clause) = generics.generics.split_for_impl();
     let KeyedRoute { key_ty, wire_mode } = route;
     let wire_mode = *wire_mode;
     let keyed_dispatched = calls
         .iter()
-        .map(|call| dispatch_method_arm(call, bombay, wire_mode, true, &local_client));
+        .map(|call| dispatch_method_arm(call, bombay, wire_mode, true, local_client));
     quote! {
         impl #impl_generics #bombay::remote::KeyedRemoteActor for #actor #where_clause {
             type RouteKey = #key_ty;
@@ -470,19 +569,21 @@ fn keyed_remote_actor(
 
 pub(crate) fn remote_actor(
     calls: &[CallMethod<'_>],
-    actor: &Type,
+    implementation: &ItemImpl,
     remote: &RemoteArg,
     bombay: &TokenStream2,
+    names: &ClientNames,
     generics: &ActorGenerics,
 ) -> Result<TokenStream2> {
+    let actor: &Type = &implementation.self_ty;
     let route_key_ty = validate_remote_methods(calls)?;
     generics.require_concrete_wire(calls)?;
     let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
     let (protocol_generics, _, _) = generics.unbounded.split_for_impl();
-    let local_client = quote!(__BombayClient #ty_generics);
+    let local = names.local();
+    let local_client = quote!(#local #ty_generics);
     let protocol = protocol_name(actor, remote)?;
-    let identity = Ident::new("__BombayMeshIdentity", Span::mixed_site());
-    let caller = Ident::new("__bombay_caller", Span::mixed_site());
+    let identity = mesh_identity();
     let wire_mode = remote.wire;
     let dispatched = calls
         .iter()
@@ -505,14 +606,20 @@ pub(crate) fn remote_actor(
             #method => ::core::option::Option::Some(#mutability),
         }
     });
-    let client = remote_client(calls, bombay, &identity, &caller, wire_mode);
-    let fan_out_client = remote_fan_out_client(calls, bombay, &identity, &caller, wire_mode);
+    let ClientNames {
+        remote: remote_name,
+        remote_fan_out: fan_out_name,
+        ..
+    } = names;
+    let client = remote_client(calls, bombay, remote_name, wire_mode);
+    let fan_out_client = remote_fan_out_client(calls, bombay, fan_out_name, wire_mode);
 
     let keyed_impl = route_key_ty.map(|key_ty| {
         keyed_remote_actor(
             calls,
             actor,
             bombay,
+            &local_client,
             generics,
             &KeyedRoute { key_ty, wire_mode },
         )
@@ -524,7 +631,7 @@ pub(crate) fn remote_actor(
 
         impl #protocol_generics #bombay::remote::RemoteProtocol for #actor {
             const PROTOCOL: &'static str = #protocol;
-            type RemoteClient<#identity: #bombay::remote::MeshIdentity> = __BombayRemoteClient<#identity>;
+            type RemoteClient<#identity: #bombay::remote::MeshIdentity> = #remote_name<#identity>;
 
             fn operation_permission(
                 method: &str,
@@ -548,7 +655,7 @@ pub(crate) fn remote_actor(
 
         impl #protocol_generics #bombay::remote::RemoteFanOutProtocol for #actor {
             type RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> =
-                __BombayRemoteFanOutClient<#identity>;
+                #fan_out_name<#identity>;
         }
 
         impl #impl_generics #bombay::remote::RemoteActor for #actor #where_clause {

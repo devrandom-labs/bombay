@@ -12,7 +12,7 @@ use tokio::sync::Mutex as DispatchGate;
 
 use crate::durable::StoreConfig;
 use crate::ports::identity::OperationPermission;
-use crate::ports::reminder::PersistentTimestamp;
+use crate::ports::job::PersistentTimestamp;
 use crate::prelude::Hosted;
 use crate::remote::{
     CallOutput, DispatchError, InboundCall, OperationMutability, RemoteActor, RemoteProtocol,
@@ -29,7 +29,7 @@ use super::super::durable_evidence::{DirectCredit, StoppedCredit};
 use super::super::durable_ledger::{CampaignCodec, CodecRelease, RecipientLedger};
 use super::super::durable_sim::{LedgerReply, RECIPIENT_FAMILY, ledger_namespace};
 use super::super::law::{WakeSubject, classify_remote_call};
-use super::super::wake_subjects::{SubjectEntity, credit_subject, drain_subject, subject_id};
+use super::super::wake_subjects::{SubjectEntity, WakeHost, credit_subject, subject_id};
 use super::ledger::{
     LedgerHostLaunch, call_timeout, caller_identity, open_store, recording_identity, warm_route,
 };
@@ -187,15 +187,20 @@ pub(in super::super) fn subject_host_routes() -> Vec<String> {
 pub(super) async fn run_host(addr: &str, certs: &Path, launch: &SubjectHostLaunch) {
     let LedgerHostLaunch { generation, store } = &launch.ledger;
     let observed = Arc::new(Mutex::new(Vec::new()));
-    let codec = CampaignCodec::new(launch.codec);
+    let namespace = ledger_namespace(parity_deployment(), RECIPIENT_FAMILY, &parse_aid(HOST_AID));
+    let wakes = WakeHost {
+        store: open_store(store),
+        namespace: namespace.clone(),
+        release: launch.codec,
+    };
     let app = App::new()
-        .store(StoreConfig::new(open_store(store)).codec(codec))
+        .store(
+            StoreConfig::new(wakes.store.clone())
+                .codec(CampaignCodec::new(launch.codec))
+                .namespace(namespace.clone()),
+        )
         .test_identity(recording_identity(addr, certs, *generation, &observed))
-        .actor(RecipientLedger.namespace(ledger_namespace(
-            parity_deployment(),
-            RECIPIENT_FAMILY,
-            &parse_aid(HOST_AID),
-        )))
+        .actor(RecipientLedger.namespace(namespace))
         .actor(HostedDirectLedger(DirectLedger::default()).expose())
         .start()
         .await
@@ -216,15 +221,10 @@ pub(super) async fn run_host(addr: &str, certs: &Path, launch: &SubjectHostLaunc
                 drain_observed(&observed);
                 emit(&CampaignLine::Synced);
             }
-            LiveHostCommand::DrainReminders { subject, now_ms } => {
-                let drain = drain_subject(
-                    ledger(subject),
-                    app.reminders_for::<RecipientLedger, _>(),
-                    subject,
-                    PersistentTimestamp::from_unix_millis(now_ms),
-                )
-                .await;
-                emit(&CampaignLine::RemindersDrained(drain));
+            LiveHostCommand::DrainWakes { subject, now_ms } => {
+                let now = PersistentTimestamp::from_unix_millis(now_ms);
+                let drain = wakes.drain(ledger(subject), subject, now).await;
+                emit(&CampaignLine::WakesDrained(drain));
             }
             other @ (LiveHostCommand::Revoke
             | LiveHostCommand::RestoreGrant
@@ -280,7 +280,7 @@ pub(super) async fn run_caller(addr: &str, certs: &Path) {
             other @ (LiveCallerCommand::Call(_)
             | LiveCallerCommand::CallBatch(_)
             | LiveCallerCommand::CommitDurable(_)
-            | LiveCallerCommand::DrainOutbox { .. }
+            | LiveCallerCommand::DrainJobs { .. }
             | LiveCallerCommand::ReadSettled { .. }) => {
                 panic!("the C-06 caller does not serve {other:?}")
             }

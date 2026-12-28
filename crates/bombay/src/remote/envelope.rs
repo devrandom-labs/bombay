@@ -530,7 +530,7 @@ pub(crate) fn encode_committed_reply(
     Ok(serde_json::to_vec(&frame)?)
 }
 
-/// Encode one method or outbox reply output as an unframed legacy reply.
+/// Encode one method or job reply output as an unframed legacy reply.
 pub(crate) fn encode_reply<Output: Serialize + ?Sized>(
     binding: &RequestBinding,
     output: &Output,

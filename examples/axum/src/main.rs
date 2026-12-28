@@ -8,7 +8,7 @@ mod orders;
 
 use orders::OrderBook;
 
-#[tokio::main(flavor = "current_thread")]
+#[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000);
     println!("orders: http://{address}/orders; shutdown: DELETE /admin/shutdown");

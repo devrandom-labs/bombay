@@ -6,7 +6,7 @@ use behavior::{
     User, UserEvent,
 };
 use behavior_actors::{ChildStopped, Exit, PeerStopped};
-use communication::{Config, mailbox_channel};
+use communication::{Config, Mailbox, mailbox_channel};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use tokio::sync::oneshot;
@@ -58,8 +58,12 @@ impl Behavior for CompletionActor {
 #[tokio::test]
 async fn fairness_ready_observations_and_startup_results_alternate_without_loss() {
     let mailbox_capacity = MailboxCapacity::new(2).expect("the actual two-slot test mailbox");
-    let (control, owner, mailbox, consumer) =
-        mailbox_channel::<CompletionEvent, ()>(Config::new(mailbox_capacity.get()));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer,
+    } = mailbox_channel::<CompletionEvent, ()>(Config::new(mailbox_capacity.get()));
     let (terminal, terminal_receiver) = oneshot::channel();
     let mut capabilities = ApplicationCapabilities::<CompletionActor, ()>::new_with_bindings(
         ApplicationCapabilityInputs {
@@ -121,8 +125,12 @@ async fn fairness_ready_observations_and_startup_results_alternate_without_loss(
 #[tokio::test]
 async fn fairness_delayed_startup_survives_losing_selection_and_pending_cancellation() {
     let mailbox_capacity = MailboxCapacity::new(2).expect("the actual two-slot test mailbox");
-    let (control, owner, mailbox, consumer) =
-        mailbox_channel::<CompletionEvent, ()>(Config::new(mailbox_capacity.get()));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer,
+    } = mailbox_channel::<CompletionEvent, ()>(Config::new(mailbox_capacity.get()));
     let (terminal, terminal_receiver) = oneshot::channel();
     let mut capabilities = ApplicationCapabilities::<CompletionActor, ()>::new_with_bindings(
         ApplicationCapabilityInputs {
@@ -191,8 +199,12 @@ async fn fairness_delayed_startup_survives_losing_selection_and_pending_cancella
 #[tokio::test]
 async fn fairness_observation_flood_yields_to_the_executor() {
     let mailbox_capacity = MailboxCapacity::new(2).expect("the actual two-slot test mailbox");
-    let (control, owner, mailbox, consumer) =
-        mailbox_channel::<CompletionEvent, ()>(Config::new(mailbox_capacity.get()));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer,
+    } = mailbox_channel::<CompletionEvent, ()>(Config::new(mailbox_capacity.get()));
     let (terminal, terminal_receiver) = oneshot::channel();
     let mut capabilities = ApplicationCapabilities::<CompletionActor, ()>::new_with_bindings(
         ApplicationCapabilityInputs {
@@ -241,8 +253,12 @@ async fn fairness_observation_flood_yields_to_the_executor() {
 #[tokio::test]
 async fn fairness_child_stop_follows_admitted_reports() {
     let mailbox_capacity = MailboxCapacity::new(2).expect("the actual two-slot test mailbox");
-    let (control, owner, mailbox, mut consumer) =
-        mailbox_channel::<CompletionEvent, ()>(Config::new(mailbox_capacity.get()));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        mut consumer,
+    } = mailbox_channel::<CompletionEvent, ()>(Config::new(mailbox_capacity.get()));
     let (terminal, terminal_receiver) = oneshot::channel();
     let mut capabilities = ApplicationCapabilities::<CompletionActor, ()>::new_with_bindings(
         ApplicationCapabilityInputs {
@@ -301,7 +317,12 @@ async fn fairness_child_stop_follows_admitted_reports() {
 
 #[test]
 fn fairness_closed_child_destination_retains_the_original_fact() {
-    let (control, owner, mailbox, consumer) = mailbox_channel::<Box<[u8; 3]>, ()>(Config::new(1));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer,
+    } = mailbox_channel::<Box<[u8; 3]>, ()>(Config::new(1));
     drop(consumer);
     let original = Box::new([3, 7, 11]);
     let allocation = (&raw const *original) as usize;

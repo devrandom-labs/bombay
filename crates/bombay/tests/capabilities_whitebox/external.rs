@@ -25,7 +25,7 @@ use behavior::{
 };
 use behavior_actors::{Crash, Exit, StopOnShutdown};
 use bombay_engine::Completion;
-use communication::{Config, mailbox_channel};
+use communication::{Config, Mailbox, mailbox_channel};
 use core::{future::Future, time::Duration};
 use std::panic::panic_any;
 use std::sync::Arc;
@@ -532,8 +532,12 @@ async fn fill_admission_slots(tasks: &mut ActivationTasks<RecorderEvent>) -> one
 async fn startup_and_completed_unreaped_work_both_occupy_admission_slots() {
     let scenario = async {
         let provider = Provider::default();
-        let (control, _owner, _endpoint, _consumer) =
-            mailbox_channel::<RecorderEvent, Command>(Config::new(mailbox().get()));
+        let Mailbox {
+            control,
+            owner: _owner,
+            actor_ref: _endpoint,
+            consumer: _consumer,
+        } = mailbox_channel::<RecorderEvent, Command>(Config::new(mailbox().get()));
         let inputs = ApplicationCapabilityInputs::<RecorderActor, ()> {
             actor_spaces: Arc::new(()),
             address: MailAddr(107),
@@ -728,7 +732,8 @@ async fn late_external_completion_stays_with_retired_occurrence() {
         assert_eq!(receipt.bytes.as_ref(), [29, 31]);
         assert_eq!(receipt.bytes.as_ptr() as usize, fresh_ticket.allocation);
         assert!(ingress.control.is_empty());
-        assert!(ingress.user.is_empty());
+        assert!(ingress.high.is_empty());
+        assert!(ingress.normal.is_empty());
         assert!(capability_failures.is_empty());
 
         let Ok(ActorExecutionOutcome::Completed {
@@ -757,7 +762,8 @@ async fn late_external_completion_stays_with_retired_occurrence() {
         assert!(behavior.base().outcomes.is_empty());
         assert!(activation_tasks.is_empty());
         assert!(capability_failures.is_empty());
-        assert!(ingress.user.is_empty());
+        assert!(ingress.high.is_empty());
+        assert!(ingress.normal.is_empty());
         let receipt = joined_receipt(&ingress.control);
         assert_eq!(receipt.correlation, 71);
         assert_eq!(receipt.bytes.as_ref(), [11, 13]);
@@ -769,6 +775,10 @@ async fn late_external_completion_stays_with_retired_occurrence() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep both actors and the settlement each must receive in one ordered scenario"
+)]
 async fn shared_test_host_keeps_equal_correlations_with_their_own_actor() {
     timeout(Duration::from_secs(10), async {
         let space = ActorSpace::<Commands>::new();
@@ -831,7 +841,8 @@ async fn shared_test_host_keeps_equal_correlations_with_their_own_actor() {
         assert!(behavior.base().outcomes.is_empty());
         assert!(resources.activation_tasks.is_empty());
         assert!(resources.capability_failures.is_empty());
-        assert!(resources.ingress.user.is_empty());
+        assert!(resources.ingress.high.is_empty());
+        assert!(resources.ingress.normal.is_empty());
         expect_retired_rejection(&resources.ingress.control, original_gate.allocation);
 
         let sent = replacement.uncertain(Uncertainty::Disconnected);
@@ -867,7 +878,8 @@ async fn shared_test_host_keeps_equal_correlations_with_their_own_actor() {
             replacement_gate.allocation
         );
         assert!(resources.ingress.control.is_empty());
-        assert!(resources.ingress.user.is_empty());
+        assert!(resources.ingress.high.is_empty());
+        assert!(resources.ingress.normal.is_empty());
         assert!(resources.capability_failures.is_empty());
     })
     .await
@@ -1033,7 +1045,8 @@ async fn external_admission_retains_full_requests_and_reuses_reaped_slots() {
         assert_eq!(uncertain.bytes.as_ref(), [41, 43]);
         assert_eq!(uncertain.bytes.as_ptr() as usize, allocations[4]);
         assert!(resources.ingress.control.is_empty());
-        assert!(resources.ingress.user.is_empty());
+        assert!(resources.ingress.high.is_empty());
+        assert!(resources.ingress.normal.is_empty());
         assert!(resources.capability_failures.is_empty());
 
         let mut refusals = settlements

@@ -8,9 +8,10 @@ use crate::capabilities::ApplicationCapabilities;
 use crate::interface::ExternalActorError;
 use crate::observe::{AffineObservation, Publisher, affine_pair};
 use behavior::{
-    ActionItem, Behavior, InterpretItem, InterpreterRequest, ItemSettlement, Never,
-    NoBirthProtocols, NoReturnToEmitter, OwnedItem, Protocol,
+    ActionItem, Behavior, InterpretItem, InterpreterRequest, InterpreterRequests, ItemSettlement,
+    Never, NoBirthProtocols, NoReturnToEmitter, OwnedItem, Protocol,
 };
+use behavior_actors::ReplySink;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
@@ -66,6 +67,14 @@ impl<Value> fmt::Debug for ReplyToCaller<Value> {
         formatter
             .debug_struct("ReplyToCaller")
             .finish_non_exhaustive()
+    }
+}
+
+impl<Value> ReplySink<Value> for Reply<Value> {
+    type Sends = InterpreterRequests<ReplyToCaller<Value>>;
+
+    fn settle(self, outcome: Value) -> Self::Sends {
+        InterpreterRequests::one(self.respond(outcome))
     }
 }
 

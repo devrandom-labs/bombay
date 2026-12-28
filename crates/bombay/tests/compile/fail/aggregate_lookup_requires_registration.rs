@@ -1,10 +1,9 @@
 use core::convert::Infallible;
 
 use bombay::HostedAggregate;
-use bombay::durable::ConfiguredStore;
+use bombay::durable::{ConfiguredStore, DurableStoreBackend};
 use bombay::prelude::RunningApp;
 use mnesis::{AggregateState, DomainEvent};
-use mnesis_store::inbox::PolicyInbox;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, DomainEvent)]
@@ -36,11 +35,11 @@ struct Unregistered;
 type Running<Backend> =
     RunningApp<(HostedAggregate<Counter, Backend>, ()), ConfiguredStore<Backend>>;
 
-fn registered<Backend: PolicyInbox + 'static>(app: &Running<Backend>) {
+fn registered<Backend: DurableStoreBackend>(app: &Running<Backend>) {
     let _counter = app.entity::<Counter, _>("counter");
 }
 
-fn unregistered<Backend: PolicyInbox + 'static>(app: &Running<Backend>) {
+fn unregistered<Backend: DurableStoreBackend>(app: &Running<Backend>) {
     let _missing = app.entity::<Unregistered, _>("missing");
 }
 

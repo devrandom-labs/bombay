@@ -1,6 +1,6 @@
 //! Integration and defect-inversion suite for Wave 1C:
 //! - `B5`: `StoreFaultEscalation::FailClosedShutdown` (and defect inversion on domain rejections & conflicts)
-//! - `B8`: Supervised event-driven `MnesisOutbox` and `MnesisReminders` drivers (`WakeSource` + `TimerQueue`)
+//! - `B8`: Supervised event-driven job queue (`WakeSource` intake, due timers, resume on reopen)
 //! - `B14`: Declarative `.snapshot_every(NonZeroU64)` (0-event cold rehydration after 1,000 events)
 //!   and `.idle_passivate_after(Duration)` (with active-traffic defect inversion).
 //! - `B19`: `ReadOnlyEntities`, cold `version()` without replay and atomic `read()`.
@@ -9,11 +9,14 @@
 mod application_support;
 #[cfg(feature = "remote")]
 mod network_support;
+#[macro_use]
+#[path = "durable_whitebox/delegated_backend.rs"]
+mod delegated_backend;
 
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use application_support::within;
@@ -21,25 +24,18 @@ use bombay::durable::{
     AuthorityError, Decision, Entities, EntityError, Hosted, Resolution, StoreConfig,
     StoreFaultEscalation,
 };
-use bombay::entity::EntityCapacity;
-use bombay::ports::outbox::{
-    ExternalEffectContract, OutboxDispatch, OutboxDraft, OutboxTransportPort, OwnedOutboxRoute,
-    PublicationConfirmation, PublicationOutcome,
-};
-use bombay::ports::reminder::{
-    PersistentTimestamp, ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch,
-    ReminderDraft, ReminderSchedule,
-};
+use bombay::entity::{EntityCapacity, ResidentRetention};
 use bombay::prelude::*;
 use bombay_durable_drivers::fjall::FjallStore;
 use bombay_durable_drivers::memory::{
     InMemoryAllPos, InMemorySnapshotStore, InMemoryStore, InMemoryStoreError,
 };
 use bombay_durable_drivers::tempdir;
+use delegated_backend::OverMemory;
 use mnesis::{AggregateState, DomainEvent, ErrorId, Events, Handle, Version};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
@@ -54,6 +50,17 @@ use tokio::sync::{Barrier, Notify, RwLock};
 enum CounterEvent {
     Added(u64),
     ReminderFired(String),
+    /// The counter grew, and `payload` is to be published once.
+    PublicationAsked {
+        delta: u64,
+        payload: String,
+    },
+    /// The counter grew, and is to be reminded of `tag` at `due_ms`.
+    ReminderSet {
+        delta: u64,
+        tag: String,
+        due_ms: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -72,7 +79,9 @@ impl AggregateState for CounterState {
 
     fn apply(mut self, event: &CounterEvent) -> Self {
         match event {
-            CounterEvent::Added(delta) => {
+            CounterEvent::Added(delta)
+            | CounterEvent::PublicationAsked { delta, .. }
+            | CounterEvent::ReminderSet { delta, .. } => {
                 self.total = self.total.saturating_add(*delta);
                 self.events_applied = self.events_applied.saturating_add(1);
             }
@@ -94,6 +103,15 @@ struct DurableCounter;
 
 struct Add(u64);
 struct FireReminder(String);
+struct AddAndPublish {
+    delta: u64,
+    payload: &'static str,
+}
+struct AddAndRemind {
+    delta: u64,
+    tag: &'static str,
+    due: PersistentTimestamp,
+}
 
 impl Handle<Add> for DurableCounter {
     fn handle(
@@ -113,6 +131,31 @@ impl Handle<FireReminder> for DurableCounter {
         FireReminder(tag): FireReminder,
     ) -> Result<Option<Events<CounterEvent>>, InvalidIncrement> {
         Ok(Some(Events::new(CounterEvent::ReminderFired(tag))))
+    }
+}
+
+impl Handle<AddAndPublish> for DurableCounter {
+    fn handle(
+        _: &CounterState,
+        AddAndPublish { delta, payload }: AddAndPublish,
+    ) -> Result<Option<Events<CounterEvent>>, InvalidIncrement> {
+        Ok(Some(Events::new(CounterEvent::PublicationAsked {
+            delta,
+            payload: payload.to_owned(),
+        })))
+    }
+}
+
+impl Handle<AddAndRemind> for DurableCounter {
+    fn handle(
+        _: &CounterState,
+        AddAndRemind { delta, tag, due }: AddAndRemind,
+    ) -> Result<Option<Events<CounterEvent>>, InvalidIncrement> {
+        Ok(Some(Events::new(CounterEvent::ReminderSet {
+            delta,
+            tag: tag.to_owned(),
+            due_ms: due.unix_millis(),
+        })))
     }
 }
 
@@ -172,6 +215,14 @@ impl InstrumentedStore {
     }
 }
 
+impl OverMemory for InstrumentedStore {
+    fn memory(&self) -> &InMemoryStore {
+        self.inner.raw()
+    }
+}
+
+delegate_durable_backend!(InstrumentedStore);
+
 impl RawEventStore for InstrumentedStore {
     type Error = InMemoryStoreError;
     type Stream = <InMemoryStore as RawEventStore>::Stream;
@@ -211,7 +262,7 @@ impl CommandInbox for InstrumentedStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, InMemoryStoreError> {
+    ) -> Result<AuthorityChange, InboxError<InMemoryStoreError>> {
         self.inner.raw().transfer_authority(stream, expected).await
     }
 
@@ -219,7 +270,7 @@ impl CommandInbox for InstrumentedStore {
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<CommandLookup<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         self.inner.raw().lookup_command(stream, key).await
     }
 
@@ -237,7 +288,7 @@ impl PolicyInbox for InstrumentedStore {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<PolicyRead<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         self.inner.raw().read_policy(stream, key).await
     }
 
@@ -246,7 +297,7 @@ impl PolicyInbox for InstrumentedStore {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, InMemoryStoreError> {
+    ) -> Result<PolicyChange, InboxError<InMemoryStoreError>> {
         self.inner
             .raw()
             .compare_policy(stream, expected, value)
@@ -511,7 +562,8 @@ async fn b14_idle_passivate_after_evicts_dormant_entity_and_skips_active_entity(
         NonZeroUsize::new(1).expect("hydrations"),
         NonZeroUsize::new(1).expect("single resident slot"),
     )
-    .expect("valid capacity");
+    .expect("valid capacity")
+    .with_retention(ResidentRetention::RefuseWhenFull);
 
     let app = within(
         App::new()
@@ -657,150 +709,163 @@ async fn b14_multi_resident_in_flight_slow_commit_is_not_passivated_until_quiesc
 }
 
 // =============================================================================
-// B8 Test: Supervised Event-Driven Outbox & Reminder Drivers + Reopen Catch-Up
+// B8 Test: Supervised Event-Driven Job Queue + Resume on Reopen
 // =============================================================================
 
-#[derive(Debug, thiserror::Error)]
-#[error("test driver adapter failure")]
-struct AdapterError;
+struct CounterJobs;
 
-#[derive(Clone)]
-struct RecordingOutboxTarget {
-    published_payloads: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
-    notified: Arc<Notify>,
+impl JobQueueSchema for CounterJobs {
+    const NAME: &'static str = "counter-jobs";
+    type Payload = CounterJob;
 }
 
-impl OutboxTransportPort for RecordingOutboxTarget {
-    type Error = AdapterError;
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum CounterJob {
+    Publish(String),
+    Remind { counter: String, tag: String },
+}
 
-    fn publish(
-        &self,
-        dispatch: &OutboxDispatch,
-    ) -> impl core::future::Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
-        self.published_payloads
-            .lock()
-            .push(dispatch.intent().payload().to_vec());
-        self.notified.notify_waiters();
-        core::future::ready(Ok(PublicationOutcome::Confirmed(
-            PublicationConfirmation::ExternalEffectConfirmed,
-        )))
+/// Turns what a counter asked for into jobs.
+struct CounterRequests;
+
+impl JobSource<CounterJobs> for CounterRequests {
+    type Event = CounterEvent;
+
+    fn accepts(&self, _stream: &StreamKey, event_type: &str) -> bool {
+        matches!(event_type, "PublicationAsked" | "ReminderSet")
     }
-}
 
-#[derive(Clone)]
-struct EntityReminderTarget {
-    entities: Arc<OnceLock<Entities<DurableCounter>>>,
-    fired_notify: Arc<Notify>,
-}
-
-impl ReminderDeliveryPort for EntityReminderTarget {
-    type Error = AdapterError;
-
-    async fn deliver(
+    fn changes(
         &self,
-        dispatch: &ReminderDispatch,
-    ) -> Result<ReminderDeliveryOutcome, Self::Error> {
-        let Some(entities) = self.entities.get() else {
-            return Ok(ReminderDeliveryOutcome::Deferred);
-        };
-        let entity_id = String::from_utf8_lossy(dispatch.scope().entity_id()).into_owned();
-        let tag = String::from_utf8_lossy(dispatch.payload()).into_owned();
-        let entity = entities.get(entity_id);
-        match entity
-            .deliver_reminder(dispatch, FireReminder(tag.clone()))
-            .await
-        {
-            Ok(_) => {
-                self.fired_notify.notify_waiters();
-                Ok(ReminderDeliveryOutcome::Consumed)
+        event: &ProjectedEvent<CounterEvent>,
+    ) -> impl IntoIterator<Item = JobChange<CounterJobs>> {
+        match &event.event {
+            CounterEvent::Added(_) | CounterEvent::ReminderFired(_) => None,
+            CounterEvent::PublicationAsked { payload, .. } => {
+                Some(JobDraft::new(CounterJob::Publish(payload.clone())))
             }
-            Err(EntityError::WriterNotActive { .. }) => {
-                let epoch = entity.activate().await.map_err(|_err| AdapterError)?;
-                Ok(ReminderDeliveryOutcome::EpochFenced {
-                    observed: Some(epoch),
-                })
+            CounterEvent::ReminderSet { tag, due_ms, .. } => {
+                // A counter without a family is stored under its own identity.
+                let counter = String::from_utf8_lossy(event.stream.as_bytes()).into_owned();
+                let slot = UniqueKey::new(event.stream.as_bytes()).expect("a valid unique key");
+                let remind = CounterJob::Remind {
+                    counter,
+                    tag: tag.clone(),
+                };
+                let due = PersistentTimestamp::from_unix_millis(*due_ms);
+                Some(
+                    JobDraft::new(remind)
+                        .scheduled(JobSchedule::At(due))
+                        .unique(slot),
+                )
             }
-            Err(EntityError::Busy) => Ok(ReminderDeliveryOutcome::Deferred),
-            Err(_) => Ok(ReminderDeliveryOutcome::Uncertain),
         }
+        .map(JobChange::Enqueue)
     }
 }
 
-fn now_unix_ms() -> u64 {
-    u64::try_from(
+/// What the worker did, shared with the test.
+#[derive(Clone, Default)]
+struct WorkLog {
+    published_payloads: Arc<parking_lot::Mutex<Vec<String>>>,
+    published: Arc<Notify>,
+    reminded: Arc<Notify>,
+}
+
+/// Publishes payloads and delivers reminders to the counters that set them.
+struct CounterWorker {
+    counters: Entities<DurableCounter>,
+    log: WorkLog,
+}
+
+impl JobWorker<CounterJobs> for CounterWorker {
+    type Error = EntityError<DurableCounter>;
+
+    async fn run(&self, attempt: JobAttempt<CounterJob>) -> Result<JobOutcome, Self::Error> {
+        match attempt.payload() {
+            CounterJob::Publish(payload) => {
+                self.log.published_payloads.lock().push(payload.clone());
+                self.log.published.notify_waiters();
+            }
+            CounterJob::Remind { counter, tag } => {
+                let _applied = self
+                    .counters
+                    .get(counter.clone())
+                    .handle_job(attempt.delivery(), FireReminder(tag.clone()))
+                    .await?;
+                self.log.reminded.notify_waiters();
+            }
+        }
+        Ok(JobOutcome::Done)
+    }
+}
+
+fn due_in(delay_ms: u64) -> PersistentTimestamp {
+    let now = u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("after unix epoch")
             .as_millis(),
     )
-    .expect("fits u64")
+    .expect("fits u64");
+    PersistentTimestamp::from_unix_millis(now + delay_ms)
+}
+
+/// The queue that does what counters ask for, and logs it in `log`.
+fn counter_queue(
+    counters: Entities<DurableCounter>,
+    log: WorkLog,
+) -> JobQueueHosting<CounterJobs, CounterWorker, (FedBy<DurableCounter, CounterRequests>, ())> {
+    let timings = JobTimings::standard(Duration::from_secs(30)).expect("a whole attempt timeout");
+    JobQueueHosting::new(CounterWorker { counters, log }, timings)
+        .fed_by::<DurableCounter, _>(CounterRequests)
 }
 
 #[tokio::test]
-async fn b8_event_driven_outbox_and_reminder_drivers_fire_on_wakesource_and_rehydrate_on_reopen() {
+async fn b8_job_queue_runs_on_wake_and_resumes_on_reopen() {
     let dir = tempdir().expect("tempdir");
-    verify_live_wakesource_drivers(dir.path()).await;
-    verify_reopen_catchup_drivers(dir.path()).await;
+    verify_live_queue_runs_on_wake(dir.path()).await;
+    verify_queue_resumes_on_reopen(dir.path()).await;
 }
 
-async fn verify_live_wakesource_drivers(path: &std::path::Path) {
-    let payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let outbox_notify = Arc::new(Notify::new());
-    let reminder_notify = Arc::new(Notify::new());
-    let entities_slot = Arc::new(OnceLock::new());
-
-    let outbox_target = RecordingOutboxTarget {
-        published_payloads: Arc::clone(&payloads),
-        notified: Arc::clone(&outbox_notify),
-    };
-    let reminder_target = EntityReminderTarget {
-        entities: Arc::clone(&entities_slot),
-        fired_notify: Arc::clone(&reminder_notify),
-    };
-
+async fn verify_live_queue_runs_on_wake(path: &std::path::Path) {
+    let log = WorkLog::default();
+    let hosted_log = log.clone();
     let fjall = FjallStore::builder(path).open().expect("open fjall");
     let app = within(
         App::new()
             .store(fjall)
-            .actor(
-                DurableCounter
-                    .hosting()
-                    .with_outbox_target(outbox_target)
-                    .with_reminder_target(reminder_target),
-            )
+            .actor(DurableCounter)
+            .job_queue_with(move |ctx| {
+                counter_queue(ctx.entities::<DurableCounter, _>(), hosted_log)
+            })
             .start(),
     )
     .await
-    .expect("app starts with drivers");
-    drop(entities_slot.set(app.entities::<DurableCounter, _>()));
+    .expect("app starts with its queue");
 
     let acct = app.entity::<DurableCounter, _>("acct-live");
-    let draft = OutboxDraft::new(
-        OwnedOutboxRoute::External {
-            destination: Arc::from(&b"webhook"[..]),
-            contract: ExternalEffectContract::Idempotent,
-        },
-        &b"hello-outbox"[..],
-    );
-    let outbox_wait = outbox_notify.notified();
-    let _decision = within(acct.handle_with_outbox(Add(10), &[draft]))
-        .await
-        .expect("commit with outbox");
-    within(outbox_wait).await;
-    assert_eq!(payloads.lock().as_slice(), [b"hello-outbox".to_vec()]);
+    let published = log.published.notified();
+    let decided = within(acct.handle(AddAndPublish {
+        delta: 10,
+        payload: "hello-outbox",
+    }))
+    .await
+    .expect("commit with a publication");
+    assert!(matches!(decided, Decision::Changed(_)));
+    within(published).await;
+    assert_eq!(log.published_payloads.lock().as_slice(), ["hello-outbox"]);
 
-    let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 35);
-    let rem_draft = ReminderDraft::upsert(
-        &b"rem-1"[..],
-        ReminderSchedule::Once { due },
-        &b"live-tick"[..],
-    )
-    .expect("valid reminder draft");
-    let rem_wait = reminder_notify.notified();
-    let _rem_decision = within(acct.handle_with_reminders(Add(5), &[rem_draft]))
-        .await
-        .expect("commit with reminder");
-    within(rem_wait).await;
+    let reminded = log.reminded.notified();
+    let decided = within(acct.handle(AddAndRemind {
+        delta: 5,
+        tag: "live-tick",
+        due: due_in(35),
+    }))
+    .await
+    .expect("commit with a reminder");
+    assert!(matches!(decided, Decision::Changed(_)));
+    within(reminded).await;
 
     let state = within(acct.state()).await.expect("state after reminder");
     assert_eq!(state.total, 15);
@@ -809,78 +874,61 @@ async fn verify_live_wakesource_drivers(path: &std::path::Path) {
     within(app.shutdown()).await.expect("clean shutdown");
 }
 
-async fn verify_reopen_catchup_drivers(path: &std::path::Path) {
+async fn verify_queue_resumes_on_reopen(path: &std::path::Path) {
     {
+        // This process hosts the counters alone, so nothing takes up what they ask for.
         let fjall_seed = FjallStore::builder(path).open().expect("open seed");
         let seed_app = within(App::new().store(fjall_seed).actor(DurableCounter).start())
             .await
             .expect("seed app starts");
         let acct = seed_app.entity::<DurableCounter, _>("acct-reopen");
-        let draft = OutboxDraft::new(
-            OwnedOutboxRoute::External {
-                destination: Arc::from(&b"webhook"[..]),
-                contract: ExternalEffectContract::Idempotent,
-            },
-            &b"reopen-outbox"[..],
-        );
-        let _seed_outbox = within(acct.handle_with_outbox(Add(20), &[draft]))
-            .await
-            .expect("seed outbox");
-        let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 20);
-        let rem_draft = ReminderDraft::upsert(
-            &b"rem-reopen"[..],
-            ReminderSchedule::Once { due },
-            &b"reopen-tick"[..],
-        )
-        .expect("valid reopen reminder");
-        let _seed_rem = within(acct.handle_with_reminders(Add(1), &[rem_draft]))
-            .await
-            .expect("seed reminder");
+        let _published = within(acct.handle(AddAndPublish {
+            delta: 20,
+            payload: "reopen-outbox",
+        }))
+        .await
+        .expect("seed publication");
+        let _reminded = within(acct.handle(AddAndRemind {
+            delta: 1,
+            tag: "reopen-tick",
+            due: due_in(20),
+        }))
+        .await
+        .expect("seed reminder");
         within(seed_app.shutdown()).await.expect("seed shutdown");
     }
 
-    let reopen_payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let reopen_outbox_notify = Arc::new(Notify::new());
-    let reopen_rem_notify = Arc::new(Notify::new());
-    let reopen_entities_slot = Arc::new(OnceLock::new());
-
+    let log = WorkLog::default();
+    let hosted_log = log.clone();
+    let published = log.published.notified();
+    let reminded = log.reminded.notified();
     let fjall_reopened = FjallStore::builder(path).open().expect("reopen");
-    let outbox_wait = reopen_outbox_notify.notified();
-    let rem_wait = reopen_rem_notify.notified();
-
     let app = within(
         App::new()
             .store(fjall_reopened)
-            .actor(
-                DurableCounter
-                    .hosting()
-                    .with_outbox_target(RecordingOutboxTarget {
-                        published_payloads: Arc::clone(&reopen_payloads),
-                        notified: Arc::clone(&reopen_outbox_notify),
-                    })
-                    .with_reminder_target(EntityReminderTarget {
-                        entities: Arc::clone(&reopen_entities_slot),
-                        fired_notify: Arc::clone(&reopen_rem_notify),
-                    }),
-            )
+            .actor(DurableCounter)
+            .job_queue_with(move |ctx| {
+                counter_queue(ctx.entities::<DurableCounter, _>(), hosted_log)
+            })
             .start(),
     )
     .await
     .expect("reopened app starts");
-    drop(reopen_entities_slot.set(app.entities::<DurableCounter, _>()));
 
-    within(outbox_wait).await;
-    within(rem_wait).await;
+    within(published).await;
+    within(reminded).await;
 
-    assert_eq!(
-        reopen_payloads.lock().as_slice(),
-        [b"reopen-outbox".to_vec()]
-    );
+    // The jobs the first process finished do not run again.
+    assert_eq!(log.published_payloads.lock().as_slice(), ["reopen-outbox"]);
     let state = within(app.entity::<DurableCounter, _>("acct-reopen").state())
         .await
         .expect("reopened entity state");
     assert_eq!(state.total, 21);
     assert_eq!(state.reminders, vec!["reopen-tick".to_string()]);
+    let live = within(app.entity::<DurableCounter, _>("acct-live").state())
+        .await
+        .expect("entity of the first process");
+    assert_eq!(live.reminders, vec!["live-tick".to_string()]);
 
     within(app.shutdown())
         .await

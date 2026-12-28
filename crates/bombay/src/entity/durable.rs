@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use behavior::{
     ActionItem, ActionItemResult, Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase,
     ComposedEvent, EventIngress, Inside, InterpretItem, InterpreterRequests, ItemSettlement,
-    MessageProtocol, Never, NoBirths, Own, OwnedItem, Protocol, SendLayer, SettledItem,
-    SourceAction, SourceActions, User, UserEvent,
+    MessageProtocol, Never, NoBirthProtocols, NoBirths, Own, OwnedItem, Protocol, SendLayer,
+    SettledItem, SourceAction, SourceActions, User, UserEvent,
 };
 use behavior_actors::StopOnShutdown;
 use bombay_engine::ActionsOf;
@@ -409,6 +409,7 @@ impl<Port: DurablePort> OwnedItem for DurableEffect<Port> {
 
 impl<Port: DurablePort> SourceAction for DurableEffect<Port> {
     type Source = DurableSource;
+    type LogicalProtocols = NoBirthProtocols;
 }
 
 enum Submission<Outcome> {
@@ -432,6 +433,11 @@ impl<Outcome> Progress<Outcome> {
 
     pub(crate) fn submitted(&mut self) {
         self.submission = Submission::Submitted;
+    }
+
+    /// The store proved that it did not apply what was submitted.
+    pub(crate) fn not_applied(&mut self) {
+        self.submission = Submission::Unsubmitted;
     }
 
     pub(crate) fn settle(&mut self, outcome: Outcome) {
@@ -604,7 +610,7 @@ where
                     });
                     if returned.activation == activation {
                         if matches!(returned.update, SessionUpdate::Drain) {
-                            work.drain();
+                            work.drain().await;
                         }
                         *received = Some(ItemSettlement::Accepted(returned));
                     }

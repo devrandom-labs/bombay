@@ -20,8 +20,7 @@ use sha2::{Digest, Sha256};
 use super::DurabilityMode;
 use super::error_cause::SharedError;
 use super::mnesis_port::{Assigned, AssignedKeys, Streams, resolve_aggregate_partition};
-use super::namespace::Namespace;
-use super::outbox::OutboxStreamAddressing;
+use super::namespace::{Namespace, StreamAddressing};
 use crate::local::snapshot::SnapshotReader;
 use crate::ports::identity::ProtocolName;
 
@@ -429,7 +428,7 @@ impl UnsupportedFilter {
 pub(crate) enum StreamSelection {
     Every,
     StoreScope(Namespace),
-    Partitions(Vec<OutboxStreamAddressing>),
+    Partitions(Vec<StreamAddressing>),
 }
 
 impl StreamSelection {
@@ -462,7 +461,7 @@ impl ProjectionStreamFilter {
             (Self::Namespaces(namespaces), _) => namespaces
                 .iter()
                 .cloned()
-                .map(OutboxStreamAddressing::Namespaced)
+                .map(StreamAddressing::Namespaced)
                 .collect(),
         };
         if partitions.is_empty() {
@@ -528,7 +527,7 @@ pub(crate) fn store_scoped_key<Authority>(prefix: &[u8], streams: &Streams<Autho
 pub(crate) fn store_scoped_key_with_namespace<Authority>(
     prefix: &[u8],
     streams: &Streams<Authority>,
-    override_namespace: Option<&super::namespace::Namespace>,
+    override_namespace: Option<&Namespace>,
 ) -> Vec<u8> {
     let mut key = prefix.to_vec();
     match (override_namespace, streams) {
@@ -550,10 +549,10 @@ pub(crate) fn store_scoped_key_with_namespace<Authority>(
 pub(crate) fn family_partition<Authority>(
     streams: &Streams<Authority>,
     family: &ProtocolName,
-) -> OutboxStreamAddressing {
+) -> StreamAddressing {
     match resolve_aggregate_partition(streams, Some(family.clone()), None) {
-        (Some(namespace), _) => OutboxStreamAddressing::Namespaced(namespace),
-        (None, _) => OutboxStreamAddressing::DedicatedFamily(family.clone()),
+        (Some(namespace), _) => StreamAddressing::Namespaced(namespace),
+        (None, _) => StreamAddressing::DedicatedFamily(family.clone()),
     }
 }
 

@@ -1,7 +1,7 @@
 //! Recovery and schema-evolution durable conformance laws:
 //! `DUR-09` (crash/reopen durability) and `DUR-10` (schema upcasting and quarantine).
 
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64};
 
 use mnesis::Version;
 use mnesis_store::bytes::Bytes;
@@ -13,24 +13,25 @@ use crate::durable::{
     Accepted, CommandGeneration, Decision, EntityError, Handled, HostingEpoch, IncompatibleEvent,
     OrdinaryCommandId, Recorded, Resolution,
 };
-use crate::ports::outbox::{
-    OutboxDraft, OutboxPort, OutboxTime, OwnedOutboxRoute, OwnedStreamScope, PublicationAck,
-};
-use crate::ports::reminder::{PersistentTimestamp, ReminderDraft, ReminderPort, ReminderSchedule};
+use crate::ports::job::{JobId, JobOutcome, ManualPersistentClock};
 
+use super::jobs::{
+    CLOCK_START, QueueScene, QueueSetup, WorkerScript, await_jobs, conformance_clock, job_status,
+    with_queue,
+};
 use super::laws_core::encode_credit_bytes;
 use super::model::{
-    AccountState, Credit, LedgerAccount, LegacyAccount, LegacyDeposit, NoOpCommand, V2UpcastCodec,
+    AccountState, Credit, LedgerAccount, LegacyAccount, LegacyDeposit, NoOpCommand, SetTimer,
+    TimerPlan, V2UpcastCodec,
 };
 use super::{
-    DurableConformanceFailure, DurableInstance, LawResult, check_invariant, check_outcome_eq,
-    extract_entity_error, invariant_violated, map_outbox_error, map_reminder_error, store_failure,
-    unexpected_outcome, with_aggregate_codec, with_app,
+    DurableConformanceFailure, DurableInstance, DurableLaw, LawResult, check_invariant,
+    check_outcome_eq, extract_entity_error, invariant_violated, store_failure, unexpected_outcome,
+    with_aggregate_codec, with_app,
 };
 
 const FIRST_GENERATION: CommandGeneration = CommandGeneration::new(NonZeroU64::MIN);
 const SCHEMA_V2: SchemaVersion = SchemaVersion::new(const { NonZeroU32::MIN.saturating_add(1) });
-const BATCH_LIMIT: NonZeroUsize = const { NonZeroUsize::MIN.saturating_add(7) };
 
 // =============================================================================
 // DUR-09: Crash/Fsync Durability Across Full Store Close & Reopen
@@ -40,32 +41,42 @@ struct Dur09PhaseOne {
     cmd_id: OrdinaryCommandId,
     noop_id: OrdinaryCommandId,
     epoch_one: HostingEpoch,
-    outbox_scope: OwnedStreamScope,
-    reminder_scope: OwnedStreamScope,
+    job: Dur09Job,
+}
+
+/// The timer job the account's event asked for.
+#[derive(Debug, Eq, PartialEq)]
+struct Dur09Job {
+    id: JobId,
+    payload: Vec<u8>,
 }
 
 const DUR09_CMD_PAYLOAD: &[u8] = b"dur-09-primary-credit";
 const DUR09_NOOP_PAYLOAD: &[u8] = b"dur-09-noop-receipt";
-const DUR09_OUTBOX_PAYLOAD: &[u8] = b"dur-09-outbox-body";
-const DUR09_REMINDER_ID: &[u8] = b"dur-09-rem";
-const DUR09_REMINDER_BODY: &[u8] = b"dur-09-rem-body";
 
 pub(super) async fn verify_dur09<Instance: DurableInstance>(
     instance: &Instance,
 ) -> LawResult<Instance> {
     let entity_id = String::from("dur-09-account");
-    let due_time = PersistentTimestamp::from_unix_millis(1_000);
-    let phase_one = dur09_seed_phase(instance, &entity_id, due_time).await?;
-    dur09_verify_reopen(instance, &entity_id, due_time, &phase_one).await
+    let clock = conformance_clock();
+    let phase_one = dur09_seed_phase(instance, &entity_id, &clock).await?;
+    dur09_verify_reopen(instance, &entity_id, &clock, &phase_one).await
+}
+
+fn dur09_queue(clock: &ManualPersistentClock) -> QueueSetup {
+    QueueSetup {
+        clock: clock.clone(),
+        script: WorkerScript::Report(JobOutcome::Done),
+    }
 }
 
 async fn dur09_seed_phase<Instance: DurableInstance>(
     instance: &Instance,
     entity_id: &str,
-    due_time: PersistentTimestamp,
+    clock: &ManualPersistentClock,
 ) -> LawResult<Instance, Dur09PhaseOne> {
-    with_app(instance, async |app, _store| {
-        let entity = app.entity::<LedgerAccount, _>(entity_id.to_owned());
+    with_queue(instance, dur09_queue(clock), async |scene| {
+        let entity = scene.ledger.get(entity_id.to_owned());
         let cmd_id = entity
             .issue_command_id()
             .await
@@ -105,52 +116,29 @@ async fn dur09_seed_phase<Instance: DurableInstance>(
             "Handled::Decided(Decision::NoOp(40, 1))",
         )?;
 
-        let recipient = OwnedStreamScope::new("local", "", b"dur-09-recipient".as_slice());
-        let draft = OutboxDraft::new(
-            OwnedOutboxRoute::Durable {
-                recipient,
-                acknowledgement: PublicationAck::RecipientCommitted,
-            },
-            DUR09_OUTBOX_PAYLOAD,
-        );
-        let outbox_res = entity
-            .handle_with_outbox(Credit(10), &[draft])
+        let timer = entity
+            .handle(SetTimer {
+                amount: 5,
+                plan: TimerPlan::Once {
+                    due: CLOCK_START + 60_000,
+                },
+            })
             .await
-            .map_err(|err| extract_entity_error("DUR-09 commit outbox credit", err))?;
+            .map_err(|err| extract_entity_error("DUR-09 set timer", err))?;
         check_outcome_eq(
-            &outbox_res,
+            &timer,
             &Decision::Changed(AccountState {
-                balance: 50,
+                balance: 40,
                 applied: 2,
             }),
-            "Decision::Changed(50, 2)",
-        )?;
-
-        let reminder_draft = ReminderDraft::upsert(
-            DUR09_REMINDER_ID,
-            ReminderSchedule::Once { due: due_time },
-            DUR09_REMINDER_BODY,
-        )
-        .map_err(|err| invariant_violated(format!("DUR-09 reminder draft invalid: {err:?}")))?;
-        let rem_res = entity
-            .handle_with_reminders(Credit(5), &[reminder_draft])
-            .await
-            .map_err(|err| extract_entity_error("DUR-09 commit reminder credit", err))?;
-        check_outcome_eq(
-            &rem_res,
-            &Decision::Changed(AccountState {
-                balance: 55,
-                applied: 3,
-            }),
-            "Decision::Changed(55, 3)",
+            "Decision::Changed(40, 2)",
         )?;
 
         Ok(Dur09PhaseOne {
             cmd_id,
             noop_id,
             epoch_one,
-            outbox_scope: entity.outbox_scope(),
-            reminder_scope: entity.reminder_scope(),
+            job: dur09_expect_job::<Instance>(&scene).await?,
         })
     })
     .await
@@ -159,14 +147,14 @@ async fn dur09_seed_phase<Instance: DurableInstance>(
 async fn dur09_verify_reopen<Instance: DurableInstance>(
     instance: &Instance,
     entity_id: &str,
-    due_time: PersistentTimestamp,
+    clock: &ManualPersistentClock,
     phase_one: &Dur09PhaseOne,
 ) -> LawResult<Instance> {
-    with_app(instance, async |app, _store| {
-        let entity = app.entity::<LedgerAccount, _>(entity_id.to_owned());
+    with_queue(instance, dur09_queue(clock), async |scene| {
+        let entity = scene.ledger.get(entity_id.to_owned());
         let expected_state = AccountState {
-            balance: 55,
-            applied: 3,
+            balance: 40,
+            applied: 2,
         };
         let cold_state = entity
             .state()
@@ -233,53 +221,31 @@ async fn dur09_verify_reopen<Instance: DurableInstance>(
             )
         })?;
 
-        let outbox = app.outbox_for::<LedgerAccount, _>();
-        let reminders = app.reminders_for::<LedgerAccount, _>();
-        dur09_verify_survived_effects::<Instance>(&outbox, &reminders, phase_one, due_time).await
+        let job = dur09_expect_job::<Instance>(&scene).await?;
+        check_invariant(job == phase_one.job, || {
+            format!(
+                "DUR-09 job did not survive reopen: expected {:?}, observed {job:?}",
+                phase_one.job
+            )
+        })
     })
     .await
 }
 
-async fn dur09_verify_survived_effects<Instance: DurableInstance>(
-    outbox: &crate::durable::MnesisOutbox<Instance::Backend>,
-    reminders: &crate::durable::MnesisReminders<Instance::Backend>,
-    phase_one: &Dur09PhaseOne,
-    due_time: PersistentTimestamp,
-) -> LawResult<Instance> {
-    let outbox_page = outbox
-        .load_actionable(
-            &phase_one.outbox_scope,
-            OutboxTime::from_unix_millis(10_000),
-            None,
-            BATCH_LIMIT,
-        )
-        .await
-        .map_err(|err| map_outbox_error("DUR-09 load outbox failed", err))?;
-    check_invariant(
-        outbox_page.records().len() == 1
-            && outbox_page.records()[0].intent().payload() == DUR09_OUTBOX_PAYLOAD,
-        || {
-            format!(
-                "DUR-09 outbox intent did not survive reopen: count={}",
-                outbox_page.records().len()
-            )
-        },
-    )?;
-
-    let reminder_page = reminders
-        .load_actionable(&phase_one.reminder_scope, due_time, None, BATCH_LIMIT)
-        .await
-        .map_err(|err| map_reminder_error("DUR-09 load reminders failed", err))?;
-    check_invariant(
-        reminder_page.records().len() == 1
-            && reminder_page.records()[0].payload() == DUR09_REMINDER_BODY,
-        || {
-            format!(
-                "DUR-09 reminder did not survive reopen: count={}",
-                reminder_page.records().len()
-            )
-        },
-    )
+async fn dur09_expect_job<Instance: DurableInstance>(
+    scene: &QueueScene<Instance::Backend>,
+) -> LawResult<Instance, Dur09Job> {
+    let ids =
+        await_jobs::<Instance, _>(&scene.store, DurableLaw::Dur09CrashReopenRecovery, 1).await?;
+    let [id] = <[JobId; 1]>::try_from(ids)
+        .map_err(|ids| invariant_violated(format!("DUR-09 expected one job, observed {ids:?}")))?;
+    let status =
+        job_status::<Instance>(&scene.queue, DurableLaw::Dur09CrashReopenRecovery, &id).await?;
+    let payload = status
+        .payload()
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| invariant_violated("DUR-09 scheduled job has no payload"))?;
+    Ok(Dur09Job { id, payload })
 }
 
 // =============================================================================
@@ -378,7 +344,9 @@ async fn dur10_verify_quarantines<Instance: DurableInstance>(
             .ok_or_else(|| invariant_violated("DUR-10 non-empty future batch"))?;
         match store.raw().append(&future_stream, None, future_batch).await {
             Ok(_) => {}
-            Err(AppendError::Store(err)) => return Err(store_failure(err)),
+            Err(AppendError::NotApplied(err) | AppendError::Store(err)) => {
+                return Err(store_failure(err));
+            }
             Err(other) => return Err(unexpected_outcome("Ok(position) on future append", other)),
         }
         assert_quarantined_future_schema(
@@ -413,7 +381,9 @@ async fn dur10_verify_quarantines<Instance: DurableInstance>(
             .await
         {
             Ok(_) => {}
-            Err(AppendError::Store(err)) => return Err(store_failure(err)),
+            Err(AppendError::NotApplied(err) | AppendError::Store(err)) => {
+                return Err(store_failure(err));
+            }
             Err(other) => return Err(unexpected_outcome("Ok(position) on corrupt append", other)),
         }
         assert_quarantined_decode(corrupt_entity.state().await, corrupt_bytes)?;

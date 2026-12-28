@@ -1,5 +1,5 @@
 //! C-06: the recipient holds persisted state that its codec cannot replay. A corrected release
-//! recovers one ledger and the reminder ticks that it missed; the other stays quarantined. This
+//! recovers one ledger and the wakes that it missed; the other stays quarantined. This
 //! module runs the case on SIM.
 
 use core::time::Duration;
@@ -12,8 +12,8 @@ use crate::sim::{PacketId, ScenarioEvent};
 
 use super::super::sim_runner::CALL_DEADLINE;
 use super::durable_evidence::{
-    Credit, DirectCredit, DrainedReminders, QuarantineEvidence, RECOVERY_CYCLES, RefusedCredit,
-    ReminderCycle, SUBJECTS,
+    Credit, DirectCredit, DrainedWakes, QuarantineEvidence, RECOVERY_CYCLES, RefusedCredit,
+    SUBJECTS, WakeCycle,
 };
 use super::durable_ledger::{CodecRelease, Wake};
 use super::durable_sim::{
@@ -46,7 +46,7 @@ impl QuarantineEvidence {
 
     pub(super) const fn fired(&self, subject: WakeSubject, wake: Wake) -> WakeFired {
         WakeFired {
-            reminder: wake.reminder,
+            timer: wake.timer,
             due: wake.due,
             fired_at: C06_RECOVERED_AT_MS,
             subject,
@@ -84,12 +84,12 @@ impl QuarantineCluster {
     fn boot(seed: CampaignSeed, release: CodecRelease) -> Self {
         let codec = Arc::new(Mutex::new(release));
         let recipient = DurableSimConfig::new(DurableSimRole::Recipient {
-            dedup: RecipientDedup::Token,
+            dedup: RecipientDedup::Job,
             codec: Arc::clone(&codec),
         });
         let store = recipient.store();
         let topology = SimTopology::boot(DurableSimConfig::new(DurableSimRole::Origin), recipient);
-        // The host reads a ledger only when a call or a reminder cycle names it.
+        // The host reads a ledger only when a call or a wake cycle names it.
         seed_sim_subjects(store, topology.endpoint(Peer::Host))
             .expect("the seeding runtime starts");
         Self {
@@ -163,8 +163,8 @@ impl QuarantineCluster {
             &DurableSimObservation::Woke { subject, wake } => {
                 self.wakes.push(self.evidence.fired(subject, wake));
             }
-            DurableSimObservation::RemindersDrained(drained) => {
-                self.evidence.cycles.push(ReminderCycle {
+            DurableSimObservation::WakesDrained(drained) => {
+                self.evidence.cycles.push(WakeCycle {
                     barrier: self.barrier,
                     drained: drained.clone(),
                 });
@@ -182,8 +182,8 @@ impl QuarantineCluster {
             | DurableSimObservation::Settled { .. }
             | DurableSimObservation::Ledger(_)
             | DurableSimObservation::ReceiptLost
-            | DurableSimObservation::OutboxDrained(_) => {
-                panic!("C-06 uses no outbox and loses no receipt, got {observation:?}")
+            | DurableSimObservation::JobsDrained(_) => {
+                panic!("C-06 relays no credit and loses no receipt, got {observation:?}")
             }
         }
     }
@@ -251,25 +251,25 @@ impl QuarantineCluster {
         let _delivered = self.settle(&sent);
     }
 
-    fn drain_reminders(&mut self, subject: WakeSubject) -> DrainedReminders {
+    fn drain_wakes(&mut self, subject: WakeSubject) -> DrainedWakes {
         let events = self
             .topology
-            .local(Peer::Host, DurableSimInput::DrainReminders(subject));
+            .local(Peer::Host, DurableSimInput::DrainWakes(subject));
         self.record(&events);
         self.evidence
             .cycles
             .last()
-            .expect("a reminder cycle reports its result")
+            .expect("a wake cycle reports its result")
             .drained
             .clone()
     }
 
-    /// Prove that both ledgers are quarantined before any fault. The cycle claims the ticks that
-    /// the recovery must deliver, because the dispatcher commits a claim before it delivers.
+    /// Prove that both ledgers are quarantined before any fault. The cycle spends the first
+    /// attempt of each wake, which the recovery must continue and not repeat.
     fn refuse_both_subjects(&mut self, by: u64) {
         for subject in SUBJECTS {
             self.credit(subject, by);
-            let _drained = self.drain_reminders(subject);
+            let _drained = self.drain_wakes(subject);
         }
     }
 
@@ -331,10 +331,10 @@ impl QuarantineCluster {
         }
     }
 
-    /// Run reminder cycles until nothing is due. A subject that stays quarantined uses every cycle.
-    fn recover_reminders(&mut self, subject: WakeSubject) {
+    /// Run wake cycles until nothing is due. A subject that stays quarantined uses every cycle.
+    fn recover_wakes(&mut self, subject: WakeSubject) {
         for _ in 0..RECOVERY_CYCLES {
-            if self.drain_reminders(subject).settlement.is_none() {
+            if self.drain_wakes(subject).runs.is_empty() {
                 return;
             }
         }
@@ -342,7 +342,7 @@ impl QuarantineCluster {
 
     fn finish(mut self) -> C06Report {
         for subject in SUBJECTS {
-            self.recover_reminders(subject);
+            self.recover_wakes(subject);
         }
         self.next_barrier();
         self.credit(WakeSubject::CorruptRecovered, 1 + (self.seed.value % 7));
@@ -365,6 +365,7 @@ impl QuarantineCluster {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct C06Report {
     pub(super) transcript: CampaignTranscript,
     pub(super) evidence: QuarantineEvidence,
@@ -392,10 +393,10 @@ pub(super) fn run_c06_sim(
 
 #[cfg(test)]
 mod tests {
+    use core::num::{NonZeroU32, NonZeroU64};
+
     use super::super::CampaignCase;
-    use super::super::durable_evidence::{
-        CommittedClaim, QuarantineCause, ReminderSettlement, StoppedCredit,
-    };
+    use super::super::durable_evidence::{QuarantineCause, StoppedCredit, WakeRun, WakeSettlement};
     use super::super::fault::plan_for;
     use super::super::law::{ExpectedSubstrate, judge};
     use super::*;
@@ -656,39 +657,83 @@ mod tests {
         }
     }
 
+    /// Any settlement other than `settlement`.
+    fn other_settlement(settlement: &WakeSettlement) -> WakeSettlement {
+        match settlement {
+            WakeSettlement::Refused(QuarantineCause::Decode) => {
+                WakeSettlement::Refused(QuarantineCause::FutureSchema)
+            }
+            WakeSettlement::Refused(QuarantineCause::FutureSchema) => {
+                WakeSettlement::Refused(QuarantineCause::Decode)
+            }
+            WakeSettlement::Consumed => WakeSettlement::Refused(QuarantineCause::Decode),
+            WakeSettlement::Unexpected(_) => WakeSettlement::Consumed,
+        }
+    }
+
+    /// Every single change of `runs`: one run fewer, another occurrence, another attempt and
+    /// another settlement of each run, and one run more.
+    fn changed_runs(runs: &[WakeRun]) -> Vec<Vec<WakeRun>> {
+        let edited = |index: usize, edit: &dyn Fn(&mut WakeRun)| {
+            let mut changed = runs.to_vec();
+            edit(&mut changed[index]);
+            changed
+        };
+        let mut changes: Vec<Vec<WakeRun>> = (0..runs.len())
+            .flat_map(|index| {
+                let mut fewer = runs.to_vec();
+                fewer.remove(index);
+                [
+                    fewer,
+                    edited(index, &|run| {
+                        run.occurrence = run.occurrence.checked_add(1).expect("few occurrences");
+                    }),
+                    edited(index, &|run| {
+                        run.attempt = run.attempt.checked_add(1).expect("few attempts");
+                    }),
+                    edited(index, &|run| {
+                        run.settlement = other_settlement(&run.settlement);
+                    }),
+                    edited(index, &|run| {
+                        run.settlement = WakeSettlement::Unexpected("a store failure".to_owned());
+                    }),
+                ]
+            })
+            .collect();
+        let mut more = runs.to_vec();
+        more.push(WakeRun {
+            occurrence: NonZeroU64::MIN,
+            attempt: NonZeroU32::MIN,
+            settlement: WakeSettlement::Consumed,
+        });
+        changes.push(more);
+        changes
+    }
+
     #[test]
-    fn sim_c06_reminder_checks_reject_each_changed_cycle() {
-        let seed = seed(0x0486_0006);
-        let cycles = healthy_report(seed).evidence.cycles.len();
-        for index in 0..cycles {
-            let mut missing = healthy_report(seed);
-            let removed = missing.evidence.cycles.remove(index);
-            let mut unclaimed = healthy_report(seed);
-            unclaimed.evidence.cycles[index].drained.claim = match removed.drained.claim {
-                Some(CommittedClaim::Adopted) => Some(CommittedClaim::First),
-                Some(CommittedClaim::First) | None => Some(CommittedClaim::Adopted),
-            };
-            let mut unsettled = healthy_report(seed);
-            unsettled.evidence.cycles[index].drained.settlement = match removed.drained.settlement {
-                Some(ReminderSettlement::Refused(QuarantineCause::Decode)) => {
-                    Some(ReminderSettlement::Refused(QuarantineCause::FutureSchema))
-                }
-                Some(ReminderSettlement::Refused(QuarantineCause::FutureSchema)) => {
-                    Some(ReminderSettlement::Refused(QuarantineCause::Decode))
-                }
-                Some(ReminderSettlement::ConsumedBeforeReplay) | None => {
-                    Some(ReminderSettlement::Consumed)
-                }
-                Some(ReminderSettlement::Consumed | ReminderSettlement::Unexpected(_)) => None,
-            };
-            let mut unexpected = healthy_report(seed);
-            unexpected.evidence.cycles[index].drained.settlement =
-                Some(ReminderSettlement::Unexpected("a store failure".to_owned()));
-            for inverted in [missing, unclaimed, unsettled, unexpected] {
-                let violation = inverted
-                    .verify()
-                    .expect_err("a changed reminder cycle must be rejected");
-                assert_eq!(violation.law, CampaignLaw::WakeFollowsPolicy);
+    fn sim_c06_wake_checks_reject_each_changed_cycle() {
+        let healthy = healthy_report(seed(0x0486_0006));
+        let rejected = |change: &dyn Fn(&mut Vec<WakeCycle>)| {
+            let mut report = healthy.clone();
+            change(&mut report.evidence.cycles);
+            report
+                .verify()
+                .expect_err("a changed wake cycle must be rejected")
+                .law
+        };
+        for (index, cycle) in healthy.evidence.cycles.iter().enumerate() {
+            assert_eq!(
+                rejected(&|cycles| {
+                    cycles.remove(index);
+                }),
+                CampaignLaw::WakeFollowsPolicy
+            );
+            for runs in changed_runs(&cycle.drained.runs) {
+                assert_eq!(
+                    rejected(&|cycles| cycles[index].drained.runs.clone_from(&runs)),
+                    CampaignLaw::WakeFollowsPolicy,
+                    "cycle {index} with the runs {runs:?}"
+                );
             }
         }
     }

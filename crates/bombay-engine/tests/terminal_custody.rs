@@ -21,8 +21,8 @@ use behavior::{
 use core::fmt::Debug;
 
 use bombay_engine::{
-    ActionsOf, ActiveEnvironment, Completion, Driver, DriverError, DriverRetirement, Environment,
-    SettlementFailure,
+    ActionsOf, Activated, Activation, ActivationRefused, ActiveEnvironment, Completion, Driver,
+    DriverError, DriverRetirement, Environment, RetirementLoans, SettlementFailure,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -79,13 +79,13 @@ enum ResidualPhase {
     Active,
 }
 
+/// The complete ingress a driver acquired: the original retirement request, or
+/// the next event unless the source ended.
+type AcquiredIngress = ControlFlow<Box<[u64]>, Option<User<MailAddr, u64>>>;
+
 #[derive(Debug, PartialEq, Eq)]
 struct Residual {
-    #[expect(
-        clippy::type_complexity,
-        reason = "Preserve the complete typed ingress and original retirement request in the observed residual."
-    )]
-    acquired_ingress: Option<ControlFlow<Box<[u64]>, Option<User<MailAddr, u64>>>>,
+    acquired_ingress: Option<AcquiredIngress>,
     received_interpretation: Option<Interpretation<ActionSettlement>>,
     phase: ResidualPhase,
     committed: Vec<u64>,
@@ -292,6 +292,13 @@ enum RetirementResponse {
     },
 }
 
+fn record_callback(callbacks: &Mutex<Vec<usize>>, original: &Arc<Vec<u64>>) {
+    callbacks
+        .lock()
+        .unwrap()
+        .push(Arc::as_ptr(original) as usize);
+}
+
 struct PreparedEnvironment {
     retirement: RetirementResponse,
     events: VecDeque<u64>,
@@ -344,9 +351,7 @@ impl Environment<CustodyBehavior> for PreparedEnvironment {
     fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<CustodyBehavior>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, CustodyBehavior>>,
     ) -> impl Future<Output = ()> {
         let disposal = NativeDisposal {
             payload: environment
@@ -367,9 +372,9 @@ impl Environment<CustodyBehavior> for PreparedEnvironment {
             let committed = actions.sends;
             original.committed.extend(committed.iter().copied());
             if let Some(error) = original.activation_failure {
-                *received = Some(Err((
+                *received = Some(Err(ActivationRefused {
                     error,
-                    Residual {
+                    residual: Residual {
                         received_interpretation: None,
                         acquired_ingress: None,
                         phase: ResidualPhase::Prepared,
@@ -380,12 +385,12 @@ impl Environment<CustodyBehavior> for PreparedEnvironment {
                         retirements: 0,
                         publication_request: original.publication_request,
                     },
-                )));
+                }));
                 return Poll::Ready(());
             }
             let interpretation = settle_actions(committed, original.initialization_settlement);
-            *received = Some(Ok((
-                ActiveCustodyEnvironment {
+            *received = Some(Ok(Activated {
+                active: ActiveCustodyEnvironment {
                     retirement: original.retirement,
                     source_disposal: original.source_disposal,
                     source_none_disposal: original.source_none_disposal,
@@ -397,7 +402,7 @@ impl Environment<CustodyBehavior> for PreparedEnvironment {
                     publication_request: original.publication_request,
                 },
                 interpretation,
-            )));
+            }));
             Poll::Ready(())
         })
     }
@@ -637,18 +642,17 @@ impl ActiveEnvironment<CustodyBehavior> for ActiveCustodyEnvironment {
         ControlFlow::Continue(())
     }
 
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<CustodyBehavior>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<
-            ControlFlow<Self::RetirementRequest, Option<<CustodyBehavior as Behavior>::Event>>,
-        >,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, CustodyBehavior>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some() || actions.is_some() || source.is_some() || source_index.is_some() {
             return;
         }
@@ -677,10 +681,7 @@ impl ActiveEnvironment<CustodyBehavior> for ActiveCustodyEnvironment {
                     original,
                     callbacks,
                 } => {
-                    callbacks
-                        .lock()
-                        .unwrap()
-                        .push(Arc::as_ptr(original) as usize);
+                    record_callback(callbacks, original);
                     return;
                 }
                 RetirementResponse::PanickedRetirement {
@@ -688,10 +689,7 @@ impl ActiveEnvironment<CustodyBehavior> for ActiveCustodyEnvironment {
                     callbacks,
                     payload,
                 } => {
-                    callbacks
-                        .lock()
-                        .unwrap()
-                        .push(Arc::as_ptr(original) as usize);
+                    record_callback(callbacks, original);
                     let payload = payload
                         .take()
                         .expect("the original retirement panic is owned");
@@ -701,10 +699,7 @@ impl ActiveEnvironment<CustodyBehavior> for ActiveCustodyEnvironment {
                     original,
                     callbacks,
                 } => {
-                    callbacks
-                        .lock()
-                        .unwrap()
-                        .push(Arc::as_ptr(original) as usize);
+                    record_callback(callbacks, original);
                     pending::<()>().await;
                     return;
                 }
@@ -783,11 +778,13 @@ fn assert_retirement(
         residual: expected_residual,
         disposition: expected_disposition,
         additional_failures: Vec::new(),
+        retirement_panics: Vec::new(),
     };
     assert_eq!(retirement.behavior, expected.behavior);
     assert_eq!(retirement.residual, expected.residual);
     assert_driver_disposition(&retirement.disposition, &expected.disposition);
     assert!(retirement.additional_failures.is_empty());
+    assert!(retirement.retirement_panics.is_empty());
     drop(retirement);
 }
 
@@ -1405,8 +1402,10 @@ async fn publication_retirement_preserves_request_and_retained_initialization() 
         residual,
         disposition,
         additional_failures,
+        retirement_panics,
     } = retirement;
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!(
         behavior,
         CustodyBehavior {
@@ -1471,8 +1470,10 @@ async fn activation_rejection_preserves_unacquired_publication_request() {
         residual,
         disposition,
         additional_failures,
+        retirement_panics,
     } = retirement;
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     let Residual {
         acquired_ingress,
         received_interpretation,
@@ -1504,6 +1505,7 @@ async fn activation_rejection_preserves_unacquired_publication_request() {
             },
             disposition,
             additional_failures,
+            retirement_panics,
         },
         CustodyBehavior {
             value: 5,
@@ -1597,6 +1599,7 @@ async fn retained_source_settlement_survives_active_host_panic() {
         Err(DriverError::HostExecutionPanicked(_)),
     ));
     assert!(retirement.additional_failures.is_empty());
+    assert!(retirement.retirement_panics.is_empty());
     drop(retirement);
 }
 
@@ -1873,10 +1876,12 @@ async fn exhausted_source_preserves_producer_before_settlement_disposal_failure(
         residual,
         disposition,
         additional_failures,
+        retirement_panics,
     } = retirement;
     drop(residual);
     drop(disposition);
     drop(additional_failures);
+    assert!(retirement_panics.is_empty());
     assert_eq!(original_producer.strong_count(), 0);
     assert_eq!(original_settlement.strong_count(), 0);
     assert_eq!(
@@ -2212,6 +2217,7 @@ async fn incomplete_retirement_exposes_original_failure_without_replay() {
         );
         let unselected_disposition = driver.disposition();
         let unselected_failures = driver.additional_failures();
+        assert!(driver.retirement_panics().is_empty());
         assert!(unselected_disposition.is_none());
         assert!(matches!(unselected_failures, []));
         let received = driver.run().await;
@@ -2230,8 +2236,8 @@ async fn incomplete_retirement_exposes_original_failure_without_replay() {
                 assert!(matches!(primary, Some(Ok(Completion::Stopped))));
             }
         }
-        let failures = original_driver.additional_failures();
-        let [DriverError::RetirementPanicked(cause)] = failures else {
+        assert!(original_driver.additional_failures().is_empty());
+        let [cause] = original_driver.retirement_panics() else {
             panic!("the complete failure lane must contain its sole original native cause");
         };
         let original_native_identity = ptr::eq(
@@ -2264,8 +2270,8 @@ async fn incomplete_retirement_exposes_original_failure_without_replay() {
                 assert!(matches!(primary, Some(Ok(Completion::Stopped))));
             }
         }
-        let failures = original_driver.additional_failures();
-        let [DriverError::RetirementPanicked(cause)] = failures else {
+        assert!(original_driver.additional_failures().is_empty());
+        let [cause] = original_driver.retirement_panics() else {
             panic!("receiving again must preserve the complete original failure lane");
         };
         let same_native_identity = ptr::eq(
@@ -2336,6 +2342,7 @@ async fn classification_panic_preserves_original_interpretation_through_retireme
         residual,
         disposition,
         additional_failures,
+        retirement_panics,
     }) = received
     else {
         panic!("active retirement must receive the complete original interpretation");
@@ -2355,6 +2362,7 @@ async fn classification_panic_preserves_original_interpretation_through_retireme
     let native_owners = native_lifetime.strong_count();
     assert_eq!(native_owners, 1);
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     let Residual {
         acquired_ingress: None,
         received_interpretation,

@@ -218,12 +218,14 @@ fn assert_root_retirement(
         behavior,
         residual,
         additional_failures,
+        retirement_panics,
         completion,
     } = outcome
     else {
         panic!("complete actor state must survive")
     };
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!(behavior.values.as_slice(), [31, 37]);
     assert_eq!(behavior.finish, finish);
     assert_eq!(behavior.values.as_ptr() as usize, allocation);
@@ -285,7 +287,8 @@ fn assert_root_retirement(
         }
     }
     assert_eq!(ingress.control.len(), 0);
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert!(activation_tasks.is_empty());
     assert_eq!(*descendants, ());
     assert!(capability_failures.is_empty());

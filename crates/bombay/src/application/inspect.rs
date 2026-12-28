@@ -195,6 +195,15 @@ pub enum ActorNodeKind {
     DynamicSupervisor,
     /// The actor that settles a pool's refused and returned calls.
     OutcomeSettler,
+    /// The actor that admits or refuses the calls of a rate-limited one.
+    RateLimiter,
+    /// The actor that groups the calls of a batching pool.
+    Batcher {
+        /// The most calls one batch holds.
+        max_items: usize,
+        /// The most partitions it holds calls for at once.
+        max_partitions: usize,
+    },
     /// A behavior started with [`RunningApp::launch`](crate::RunningApp::launch).
     Launched,
 }
@@ -203,6 +212,8 @@ pub enum ActorNodeKind {
 ///
 /// A registration starts one, except a pool, which also starts the
 /// [`OutcomeSettler`](ActorNodeKind::OutcomeSettler) that settles its calls.
+/// A rate limit adds a [`RateLimiter`](ActorNodeKind::RateLimiter), and
+/// batching a [`Batcher`](ActorNodeKind::Batcher).
 ///
 /// The counters a kind does not publish stay zero: supervisors and pools
 /// count `restarts` and `failures`, only supervisors count
@@ -262,6 +273,8 @@ pub enum EntityFamilyKind {
     VirtualActors,
     /// Event-sourced aggregates, one serialized actor per ID.
     DurableAggregate,
+    /// Entities stored whole, one serialized actor per ID.
+    DurableState,
 }
 
 /// One family of actors activated on demand.
@@ -285,6 +298,8 @@ pub struct EntityFamilySnapshot {
     pub launch_failures: usize,
     /// Activations refused because the family was full.
     pub capacity_refusals: usize,
+    /// Idle residents retired to make room for a new one.
+    pub evicted_idle: usize,
     /// Residents retired without a clean stop.
     pub forced_retirements: usize,
     /// The most activations that loaded state at once.

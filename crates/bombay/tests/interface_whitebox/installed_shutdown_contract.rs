@@ -134,7 +134,12 @@ async fn root_retirement_keeps_the_host_disposal_cause_beside_complete_native_cu
                     acquired_ingress: None,
                     resources:
                         RetirementResources {
-                            ingress: Drained { control, user },
+                            ingress:
+                                Drained {
+                                    control,
+                                    high,
+                                    normal,
+                                },
                             descendants: (),
                             descendant_report,
                             capability_failures,
@@ -145,6 +150,7 @@ async fn root_retirement_keeps_the_host_disposal_cause_beside_complete_native_cu
                         },
                 },
             additional_failures,
+            retirement_panics,
             completion: Completion::Stopped,
         }) = native
         else {
@@ -153,7 +159,7 @@ async fn root_retirement_keeps_the_host_disposal_cause_beside_complete_native_cu
         assert_eq!(behavior.base().entries, [157, 163]);
         assert_eq!(behavior.base().entries.as_ptr(), allocation);
         assert_eq!(behavior.base().received.len(), 0);
-        assert!(control.is_empty() && user.is_empty());
+        assert!(control.is_empty() && high.is_empty() && normal.is_empty());
         assert_eq!(
             descendant_report,
             ActorRetirementReport::new(
@@ -163,6 +169,7 @@ async fn root_retirement_keeps_the_host_disposal_cause_beside_complete_native_cu
         );
         assert!(capability_failures.is_empty());
         assert!(additional_failures.is_empty());
+        assert!(retirement_panics.is_empty());
         match expected_cause {
             None => assert!(retirement_failures.is_empty()),
             Some((original_cause, allocation)) => {

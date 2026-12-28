@@ -8,6 +8,7 @@ use behavior::{
 use behavior_actors::{InstallShutdownPlan, ReportShutdownPlan, ReportTerminalOutcome};
 use communication::{ControlClosed, ControlSender};
 use core::future::Future;
+use std::time::Instant;
 
 impl<C, N, P, Bindings, Services> TerminalReportTransaction
     for ApplicationCapabilities<C, N, P, Bindings, Services>
@@ -157,9 +158,10 @@ impl<Event, Child, Position> LocalParentReports<Event, Child, Position> {
         Child: Behavior,
         Event: EventIngress<Position, ChildReport<Report>>,
     {
+        let at = Instant::now();
         self.parent
             .send_map(report, |report| {
-                Event::ingress(ChildReport::new(self.child, report))
+                Event::ingress(ChildReport::new(self.child, report, at))
             })
             .map_err(|ControlClosed(report)| report)
     }

@@ -11,12 +11,9 @@ use mnesis_store::{JsonCodec, Store};
 use crate::entity::{DirectoryConfig, EntityCapacity};
 use crate::ports::placement::MigrationAuthorityPort;
 
-use super::family_port::FamilyHandle;
 use super::fault_escalation::StoreFaultEscalation;
 use super::mnesis_port::{Assigned, FamilyPort, Streams};
-use super::outbox::MnesisOutbox;
-use super::reminder::MnesisReminders;
-use super::{AssignedKeys, DurabilityMode, Hosted, Namespace, NoMigration, WithMigration};
+use super::{AssignedKeys, DurabilityMode, Namespace, NoMigration, WithMigration};
 
 /// How an application's aggregates use one Mnesis store.
 ///
@@ -207,31 +204,6 @@ impl<Backend, Codec, Authority, Mig> fmt::Debug
         formatter
             .debug_struct("ConfiguredStore")
             .finish_non_exhaustive()
-    }
-}
-
-impl<Backend, Codec, Authority, Mig> ConfiguredStore<Backend, Codec, Authority, Mig>
-where
-    Backend: PolicyInbox + 'static,
-{
-    /// The outbox of `family` on this store.
-    pub(crate) fn outbox_of<A: Hosted>(&self, family: &FamilyHandle<A>) -> MnesisOutbox<Backend> {
-        MnesisOutbox::new(
-            self.family.store.clone(),
-            family.dispatch().addressing().clone(),
-        )
-    }
-
-    /// The reminders of `family` on this store, sharing the family's scope cache.
-    pub(crate) fn reminders_of<A: Hosted>(
-        &self,
-        family: &FamilyHandle<A>,
-    ) -> MnesisReminders<Backend> {
-        MnesisReminders::with_shared_cache(
-            self.family.store.clone(),
-            family.dispatch().addressing().clone(),
-            family.dispatch().reminder_scope_cache().clone(),
-        )
     }
 }
 

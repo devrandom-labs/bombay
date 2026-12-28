@@ -8,7 +8,7 @@ use processor::{ProcessorMessage, ProcessorPhase, ProcessorState, transition};
 
 mod processor;
 
-#[tokio::main(flavor = "current_thread")]
+#[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
     let mut app = App::new().start().await?;
     // A template stack built from closures has no type to register and look

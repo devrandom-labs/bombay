@@ -193,7 +193,8 @@ async fn acquired_capability_failure_preserves_available_actor_values() {
 
     assert_eq!(settlements.len(), 0);
     assert!(ingress.control.is_empty());
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert!(activation_tasks.is_empty());
     assert!(capability_failures.is_empty());
     assert!(unread_owner_cancellation.is_none());

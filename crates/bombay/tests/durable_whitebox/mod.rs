@@ -20,7 +20,7 @@ use mnesis_store::{
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio::sync::oneshot;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::application::{App, RunningApp};
 use crate::entity::durable::{
@@ -261,6 +261,7 @@ pub(crate) enum PanicAt {
 }
 
 pub(crate) enum ScanFailure {
+    NotApplied,
     Read,
     Quarantined(Quarantine<IncompatibleEvent<SharedError>>),
 }
@@ -430,6 +431,7 @@ impl DurablePort for Port {
                     replayed
                         .map(|root| root.state().expect("hydrated state").0)
                         .map_err(|failure| match failure {
+                            ReplayError::NotApplied(_) => ScanFailure::NotApplied,
                             ReplayError::Read { .. } => ScanFailure::Read,
                             ReplayError::Quarantined(evidence) => {
                                 ScanFailure::Quarantined(evidence)
@@ -534,7 +536,7 @@ impl<D: EntityDefinition> Live<D> {
     /// Retire the family, then shut the caller application down once every
     /// spawned caller released it.
     pub(crate) async fn retire(self) -> FamilyRetirement<D::Id> {
-        let retired = self.family.retire().await;
+        let retired = self.family.retire(Instant::now() + DEADLINE).await;
         let callers =
             Arc::into_inner(self.callers).expect("every spawned caller released the application");
         let shutdown = callers.shutdown().await;

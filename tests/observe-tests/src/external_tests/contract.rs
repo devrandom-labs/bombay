@@ -5,7 +5,7 @@
 use std::task::Poll;
 use std::time::Duration;
 
-use crate::observe::{ObservationSpace, SubjectExists, UnknownSubject};
+use crate::observe::{ObservationSpace, SubjectError, SubjectExists, UnknownSubject};
 
 /// Double completion panics — the exactly-once publication contract is
 /// enforced, not assumed.
@@ -31,7 +31,7 @@ fn subject_exists_error_carries_key() {
         Ok(_) => panic!("second registration must conflict"),
         Err(error) => error,
     };
-    assert_eq!(error, SubjectExists(7));
+    assert_eq!(error, SubjectError::Exists(SubjectExists(7)));
 }
 
 /// Observing a vacant key returns the key in the error.

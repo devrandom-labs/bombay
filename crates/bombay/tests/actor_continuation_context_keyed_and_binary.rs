@@ -164,7 +164,7 @@ impl Stage1Verifier {
         reply: ReplyHandle<u64>,
     ) -> Answer {
         let shard = self.shards.for_key(&account);
-        ActorRef::forward(&shard).commit_credit(account, amount, fault, reply)
+        calls::forward(&shard).commit_credit(account, amount, fault, reply)
     }
 }
 
@@ -187,7 +187,7 @@ impl IngressRpc {
         fault: FaultInjection,
         reply: ReplyHandle<u64>,
     ) -> Answer {
-        ActorRef::forward(&self.verifiers).verify_and_route(account, amount, fault, reply)
+        calls::forward(&self.verifiers).verify_and_route(account, amount, fault, reply)
     }
 }
 
@@ -251,16 +251,7 @@ async fn b2_three_stage_reply_handle_pipeline_prevents_hol_blocking_and_settles_
         .remote::<IngressRpc>(node_aid(HOST_AID))
         .with_timeout(CALL_TIMEOUT);
 
-    // Wait until discovery/route warms up.
-    let mut ready = false;
-    for _ in 0..50 {
-        if remote_ingress.ping().await.is_ok() {
-            ready = true;
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-    assert!(ready, "remote ingress route became reachable");
+    await_route(&remote_ingress).await;
 
     // Start a slow 3-stage pipeline call (`IngressRpc -> FifoPool -> KeyedPool -> Entities<A>`)
     // and hold it inside Stage 3 while firing 64 concurrent `ping()` calls on `IngressRpc`.
@@ -298,7 +289,11 @@ async fn b2_three_stage_reply_handle_pipeline_prevents_hol_blocking_and_settles_
         .expect("3-stage remote ReplyHandle pipeline succeeded");
     assert_eq!(committed_total, 42);
 
-    assert_panicked_reply_handle_settles_callers(&host_app.actor(), &remote_ingress).await;
+    assert_panicked_reply_handle_settles_callers(
+        &host_app.actor::<IngressRpc, _>(),
+        &remote_ingress,
+    )
+    .await;
 
     client_app.shutdown().await.expect("client shuts down");
     let host_shutdown = host_app.shutdown().await;
@@ -306,6 +301,19 @@ async fn b2_three_stage_reply_handle_pipeline_prevents_hol_blocking_and_settles_
         matches!(host_shutdown, Err(ShutdownError::Unclean { .. })),
         "host records supervised worker panic cleanly in ShutdownError::Unclean: {host_shutdown:?}"
     );
+}
+
+/// Wait until discovery and the route warm up.
+async fn await_route(remote_ingress: &RemoteRef<IngressRpc, SimulatedMeshIdentity>) {
+    let mut ready = false;
+    for _ in 0..50 {
+        if remote_ingress.ping().await.is_ok() {
+            ready = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready, "remote ingress route became reachable");
 }
 
 async fn assert_panicked_reply_handle_settles_callers(

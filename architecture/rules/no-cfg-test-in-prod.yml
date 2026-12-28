@@ -1,0 +1,34 @@
+id: no-cfg-test-in-prod
+language: Rust
+severity: error
+message: Production functions must not branch on `cfg!(test|miri|kani)` or inner `#[cfg(test|miri|kani)]` items (`G6`).
+note: |-
+  Source: Formal Verification & Zero-Gaming Spec v1.5, §2 G6 & §4.2.
+  Fix: Inject a domain port/value or test through public contracts; never alter production control flow under test/miri/kani.
+files:
+  - crates/bombay-engine/src/**/*.rs
+  - crates/bombay-macros/src/**/*.rs
+  - crates/bombay/src/**/*.rs
+ignores:
+  - crates/**/tests.rs
+  - crates/**/tests/**/*.rs
+  - crates/bombay/src/testing/**/*.rs
+rule:
+  any:
+    - kind: macro_invocation
+      regex: '^cfg!\s*\(\s*(any\s*\([^)]*)?\b(test|miri|kani)\b'
+    - kind: attribute_item
+      regex: '^#\[\s*cfg\s*\(\s*(any\s*\([^)]*)?\b(test|miri|kani)\b'
+      inside:
+        kind: block
+        stopBy:
+          kind: function_item
+        inside:
+          kind: function_item
+      not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          has:
+            kind: attribute_item
+            regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'

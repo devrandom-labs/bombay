@@ -3,13 +3,13 @@ use super::{
     IdentityConformanceFailure as Failure, IdentityFixture, IdentityRole, IdentityTranscript,
     VerificationChange, storage,
 };
+use crate::local::identity::Identity;
 use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, DeploymentId, DeploymentMode,
-    EvidenceOriginError, GrantAuthority, GrantRefusal, IdentifierError, Identity,
-    IdentityAssurance, IdentityNameError, IdentityPort, IdentityStartupError, NodeAid,
-    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, RequestBinding, TopicName,
-    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
-    VerifiedEvidence,
+    EvidenceOriginError, GrantAuthority, GrantRefusal, IdentifierError, IdentityAssurance,
+    IdentityNameError, IdentityPort, IdentityStartupError, NodeAid, PrincipalAid, ProofEvidence,
+    ProofSubject, ProtectionInput, RequestBinding, TopicName, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 
 type Endpoint<Fixture> =
@@ -172,12 +172,13 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
                 observed: "a different proof purpose",
             }));
         };
+        let authority = loan.as_ref();
         let at_expiry = chain.authorize(
             binding,
             GrantAuthority {
-                root: &loan.root,
-                issuers: &loan.issuers,
-                now: loan.root.expires_at,
+                root: &authority.root,
+                issuers: &authority.issuers,
+                now: authority.root.expires_at,
             },
         );
         drop(loan);

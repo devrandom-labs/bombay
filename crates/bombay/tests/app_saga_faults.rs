@@ -1,46 +1,49 @@
 //! R3 Round-1 Red-Team adversarial regression suite (`U7-2c`):
 //! - `H1`: Resident capacity eviction (`> 32` keys & `EntityCapacity::new(1, 1)`, `idle_passivate_after = None`).
-//! - `M1 + L1`: `IntentEncode`, active-arm `Decode`, and `S::react` panic isolation under `FailClosedShutdown`.
-//! - `Judge B M3`: Deterministic two-transport relay takeover fence while superseded owner stays open.
+//! - `M1 + L1`: job payload `Serialize`, saga event `Encode`, active-arm `Decode`, and `S::react` panic
+//!   isolation under `FailClosedShutdown`.
+//! - `Judge B M3`: a cursor takeover runs every charge once while the superseded owner stays open.
 //! - `Judge A M2`: Cross-binary `StoreConfig::namespace` default-family cursor normalization.
 #![cfg(feature = "durable")]
 
 mod application_support;
 
 use core::convert::Infallible;
+use core::future::{Future, ready};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
 use application_support::{retired_clean, within};
-use bombay::ActorFailureAssessment;
-use bombay::durable::{
-    Decision, EntityRef, Namespace, OutboxStreamAddressing, StoreConfig, StoreFaultEscalation,
-};
+use bombay::durable::{Decision, EntityRef, Namespace, StoreConfig, StoreFaultEscalation};
 use bombay::entity::{DirectoryConfig, EntityCapacity};
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
-use bombay::ports::outbox::{
-    OutboxDispatch, OutboxTransportPort, PublicationConfirmation, PublicationOutcome,
-};
 use bombay::prelude::*;
+use bombay::{ActorFailureAssessment, FollowerEndKind};
 use bombay_durable_drivers::memory::InMemoryStore;
 use mnesis::{AggregateState, DomainEvent, Events, Handle, Message, React, Saga, Version};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::{
     Decode, Encode, JsonCodec, PendingBatch, PersistedEnvelope, RawEventStore, SchemaVersion,
-    Store, pending_envelope,
+    Store, StreamKey, pending_envelope,
 };
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser};
 
 const CTRL_A: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const INTENT_ENCODE_SENTINEL_CENTS: u64 = 999_991;
+/// What the stream key of every named family on a dedicated store starts with.
+const FAMILY_STREAM_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
+/// The charge no job payload can hold.
+const PAYLOAD_ENCODE_SENTINEL_CENTS: u64 = 999_991;
+/// The charge no saga event can hold.
+const EVENT_ENCODE_SENTINEL_CENTS: u64 = 999_983;
 const PANIC_SENTINEL_ID: &str = "panic-sentinel-ord";
 const NORM_REJECTED_ID: &str = "norm-rejected";
 const CAPACITY_STEP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 static NORM_REJECTED_EVALS: AtomicUsize = AtomicUsize::new(0);
+static PAYLOAD_REFUSALS: AtomicUsize = AtomicUsize::new(0);
 
 macro_rules! await_ready {
     ($cond:expr) => {
@@ -55,6 +58,19 @@ macro_rules! await_ready {
 
 fn pname(raw: &str) -> ProtocolName {
     ProtocolName::try_from(Box::<str>::from(raw)).expect("protocol name")
+}
+
+/// The durable key format of entity `id` of `family` on a dedicated store.
+fn family_stream(family: &str, id: &str) -> StreamKey {
+    let family_len = u64::try_from(family.len()).expect("family len");
+    let key = [
+        FAMILY_STREAM_PREFIX,
+        &family_len.to_be_bytes(),
+        family.as_bytes(),
+        id.as_bytes(),
+    ]
+    .concat();
+    StreamKey::from_bytes(key)
 }
 
 fn make_ns(dep: &str, tenant: &str, family: &str, ctrl: &str) -> Namespace {
@@ -155,7 +171,26 @@ impl AggregateState for FulfillmentState {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 enum FulfillmentIntent {
-    ChargeOrder { order_id: String, cents: u64 },
+    ChargeOrder {
+        order_id: String,
+        #[serde(serialize_with = "refuse_sentinel_cents")]
+        cents: u64,
+    },
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands every field over by reference"
+)]
+fn refuse_sentinel_cents<Ser: Serializer>(
+    cents: &u64,
+    serializer: Ser,
+) -> Result<Ser::Ok, Ser::Error> {
+    if *cents == PAYLOAD_ENCODE_SENTINEL_CENTS {
+        PAYLOAD_REFUSALS.fetch_add(1, Ordering::AcqRel);
+        return Err(ser::Error::custom("synthetic job payload encode failure"));
+    }
+    serializer.serialize_u64(*cents)
 }
 
 impl Message for FulfillmentIntent {}
@@ -213,19 +248,30 @@ impl React<OrderEvent> for FulfillmentSaga {
 }
 
 // =============================================================================
-// Recording Transport & Faulty Intent Codec
+// Job Queue, Recording Worker & Faulty Event Codec
 // =============================================================================
 
-#[derive(Debug, thiserror::Error)]
-#[error("transport failure")]
-struct TransportFailure;
+struct FulfillmentJobs;
+
+impl JobQueueSchema for FulfillmentJobs {
+    const NAME: &'static str = "fulfillment-jobs";
+    type Payload = FulfillmentIntent;
+}
+
+/// The queue of the saga, which also takes up the commands of events already in the store.
+fn fulfillment_queue<Worker: JobWorker<FulfillmentJobs>>(
+    worker: Worker,
+) -> JobQueueHosting<FulfillmentJobs, Worker> {
+    let timings = JobTimings::standard(Duration::from_secs(30)).expect("a whole attempt timeout");
+    JobQueueHosting::new(worker, timings).intake_start(IntakeStart::Beginning)
+}
 
 #[derive(Clone, Default)]
-struct LoopbackPaymentTransport {
+struct LoopbackPaymentWorker {
     dispatched_ids: Arc<Mutex<Vec<String>>>,
 }
 
-impl LoopbackPaymentTransport {
+impl LoopbackPaymentWorker {
     fn dispatched_ids(&self) -> Vec<String> {
         let guard = self.dispatched_ids.lock();
         guard.clone()
@@ -237,50 +283,52 @@ impl LoopbackPaymentTransport {
     }
 }
 
-impl OutboxTransportPort for LoopbackPaymentTransport {
-    type Error = TransportFailure;
+/// The orders both workers charged, sorted, with one entry for every charge that ran.
+fn charged_by_either(one: &LoopbackPaymentWorker, two: &LoopbackPaymentWorker) -> Vec<String> {
+    let mut charged = [one.dispatched_ids(), two.dispatched_ids()].concat();
+    charged.sort_unstable();
+    charged
+}
 
-    fn publish(
+impl JobWorker<FulfillmentJobs> for LoopbackPaymentWorker {
+    type Error = Infallible;
+
+    fn run(
         &self,
-        dispatch: &OutboxDispatch,
-    ) -> impl core::future::Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
-        let decoded: FulfillmentIntent =
-            serde_json::from_slice(dispatch.intent().payload()).expect("valid intent json");
-        let FulfillmentIntent::ChargeOrder { order_id, .. } = decoded;
-        {
-            let mut guard = self.dispatched_ids.lock();
-            guard.push(order_id);
-        }
-        core::future::ready(Ok(PublicationOutcome::Confirmed(
-            PublicationConfirmation::ExternalEffectConfirmed,
-        )))
+        attempt: JobAttempt<FulfillmentIntent>,
+    ) -> impl Future<Output = Result<JobOutcome, Infallible>> + Send {
+        let FulfillmentIntent::ChargeOrder { order_id, .. } = attempt.payload();
+        self.dispatched_ids.lock().push(order_id.clone());
+        ready(Ok(JobOutcome::Done))
     }
 }
 
 #[derive(Clone, Copy, Default)]
-struct NoopTransport;
+struct NoopWorker;
 
-impl OutboxTransportPort for NoopTransport {
-    type Error = TransportFailure;
+impl JobWorker<FulfillmentJobs> for NoopWorker {
+    type Error = Infallible;
 
-    fn publish(
+    fn run(
         &self,
-        _dispatch: &OutboxDispatch,
-    ) -> impl core::future::Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
-        core::future::ready(Ok(PublicationOutcome::Confirmed(
-            PublicationConfirmation::ExternalEffectConfirmed,
-        )))
+        _attempt: JobAttempt<FulfillmentIntent>,
+    ) -> impl Future<Output = Result<JobOutcome, Infallible>> + Send {
+        ready(Ok(JobOutcome::Done))
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("synthetic intent encode failure")]
-struct SyntheticIntentEncodeError;
+enum FaultyEventEncodeError {
+    #[error("synthetic saga event encode failure")]
+    Synthetic,
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
 
 #[derive(Clone, Copy, Debug, Default)]
-struct FaultyIntentCodec;
+struct FaultyEventCodec;
 
-impl<Val> Decode<Val> for FaultyIntentCodec
+impl<Val> Decode<Val> for FaultyEventCodec
 where
     Val: DeserializeOwned + Send + Sync + 'static,
 {
@@ -295,7 +343,7 @@ where
     }
 }
 
-impl Encode<OrderEvent> for FaultyIntentCodec {
+impl Encode<OrderEvent> for FaultyEventCodec {
     type Error = serde_json::Error;
 
     fn encode(&self, event: &OrderEvent) -> Result<Bytes, Self::Error> {
@@ -303,24 +351,18 @@ impl Encode<OrderEvent> for FaultyIntentCodec {
     }
 }
 
-impl Encode<FulfillmentEvent> for FaultyIntentCodec {
-    type Error = serde_json::Error;
+impl Encode<FulfillmentEvent> for FaultyEventCodec {
+    type Error = FaultyEventEncodeError;
 
     fn encode(&self, event: &FulfillmentEvent) -> Result<Bytes, Self::Error> {
-        Encode::<FulfillmentEvent>::encode(&JsonCodec::default(), event)
-    }
-}
-
-impl Encode<FulfillmentIntent> for FaultyIntentCodec {
-    type Error = SyntheticIntentEncodeError;
-
-    fn encode(&self, intent: &FulfillmentIntent) -> Result<Bytes, Self::Error> {
-        let FulfillmentIntent::ChargeOrder { cents, .. } = intent;
-        if *cents == INTENT_ENCODE_SENTINEL_CENTS {
-            return Err(SyntheticIntentEncodeError);
+        let FulfillmentEvent::PaymentRequested { cents, .. } = event;
+        if *cents == EVENT_ENCODE_SENTINEL_CENTS {
+            return Err(FaultyEventEncodeError::Synthetic);
         }
-        let encoded = serde_json::to_vec(intent).expect("valid intent json");
-        Ok(Bytes::from(encoded))
+        Ok(Encode::<FulfillmentEvent>::encode(
+            &JsonCodec::default(),
+            event,
+        )?)
     }
 }
 
@@ -363,7 +405,8 @@ async fn verify_rehydrated_evicted_origin(store: Store<InMemoryStore>) {
     let two = NonZeroUsize::new(2).expect("2");
     let reopened = start_ok(
         App::new().store(store).saga(
-            SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(NoopWorker))
                 .capacity(EntityCapacity::new(two, two).expect("valid (2, 2) capacity"))
                 .react_from_family::<OrderEvent, 0>(pname("orders")),
         ),
@@ -394,7 +437,8 @@ async fn h1_resident_capacity_eviction_catches_up_35_and_follows_40_keys_under_c
 
     let one = NonZeroUsize::MIN;
     let tight_capacity = EntityCapacity::new(one, one).expect("valid (1, 1) capacity");
-    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
+    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+        .on_queue(fulfillment_queue(NoopWorker))
         .directory(DirectoryConfig::default())
         .capacity(tight_capacity)
         .react_from_family::<OrderEvent, 0>(pname("orders"));
@@ -459,7 +503,8 @@ async fn h1_read_only_entity_lookup_does_not_stall_saga_cursor_at_capacity_one()
                     .capacity(wide_orders_capacity()),
             )
             .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
+                SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                    .on_queue(fulfillment_queue(NoopWorker))
                     .capacity(tight)
                     .react_from_family::<OrderEvent, 0>(pname("orders")),
             ),
@@ -480,7 +525,8 @@ async fn h1_read_only_entity_lookup_does_not_stall_saga_cursor_at_capacity_one()
                     .capacity(wide_orders_capacity()),
             )
             .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
+                SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                    .on_queue(fulfillment_queue(NoopWorker))
                     .capacity(tight)
                     .react_from_family::<OrderEvent, 0>(pname("orders")),
             ),
@@ -515,17 +561,70 @@ async fn h1_read_only_entity_lookup_does_not_stall_saga_cursor_at_capacity_one()
 }
 
 // =============================================================================
-// 2. M1 + L1: Codec (IntentEncode + Active Decode) & Panic Isolation
+// 2. M1 + L1: Codec (Job Payload + Saga Event Encode + Active Decode) & Panic Isolation
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m1_intent_encode_error_isolates_sibling_aggregate_and_shuts_down_cleanly() {
     let store = Store::new(InMemoryStore::new());
+    let cfg = StoreConfig::new(store).fault_escalation(StoreFaultEscalation::FailClosedShutdown);
+    let worker = LoopbackPaymentWorker::default();
+
+    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+        .on_queue(fulfillment_queue(worker.clone()))
+        .react_from_family::<OrderEvent, 0>(pname("orders"));
+    let builder = App::new()
+        .store(cfg)
+        .actor(OrderLedger.family(pname("orders")))
+        .saga(hosting);
+    let app = start_ok(builder).await;
+    let saga: SagaRef<FulfillmentSaga> = app.saga();
+
+    place_order(app.entity("ok-ord"), "ok-ord", 120).await;
+    await_ready!(saga.processed_count() == 1);
+    await_ready!(worker.dispatched_count() == 1);
+
+    place_order(
+        app.entity("bad-intent"),
+        "bad-intent",
+        PAYLOAD_ENCODE_SENTINEL_CENTS,
+    )
+    .await;
+    await_ready!(PAYLOAD_REFUSALS.load(Ordering::Acquire) == 1);
+    assert!(!app.shutdown_signal().is_triggered());
+
+    // Neither the sibling OrderLedger aggregate nor the saga's cursor is poisoned by the payload.
+    place_order(app.entity("still-writable"), "still-writable", 80).await;
+    await_ready!(saga.processed_count() == 3);
+    assert_eq!(saga.status(), SagaCursorStatus::Active);
+    let report = retired_clean(app).await;
+    assert_eq!(
+        report.internal_failures(),
+        ActorFailureAssessment::NoFailuresFound,
+        "M1a: a refused job payload must leave shutdown clean"
+    );
+
+    // The queue's intake alone ended, at the event whose job it could not write.
+    let read_side: Vec<_> = report
+        .followers()
+        .iter()
+        .filter(|follower| follower.end() == Some(FollowerEndKind::ReadSide))
+        .map(|follower| follower.label().contains("FulfillmentJobs"))
+        .collect();
+    assert_eq!(read_side, [true]);
+    assert_eq!(PAYLOAD_REFUSALS.load(Ordering::Acquire), 1);
+    assert_eq!(worker.dispatched_ids(), ["ok-ord"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m1_event_encode_error_isolates_sibling_aggregate_and_shuts_down_cleanly() {
+    let store = Store::new(InMemoryStore::new());
     let cfg = StoreConfig::new(store)
-        .codec(FaultyIntentCodec)
+        .codec(FaultyEventCodec)
         .fault_escalation(StoreFaultEscalation::FailClosedShutdown);
 
-    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
+    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+        .on_queue(fulfillment_queue(NoopWorker))
         .react_from_family::<OrderEvent, 0>(pname("orders"));
     let builder = App::new()
         .store(cfg)
@@ -538,9 +637,9 @@ async fn m1_intent_encode_error_isolates_sibling_aggregate_and_shuts_down_cleanl
     await_ready!(saga.processed_count() == 1);
 
     place_order(
-        app.entity("bad-intent"),
-        "bad-intent",
-        INTENT_ENCODE_SENTINEL_CENTS,
+        app.entity("bad-event"),
+        "bad-event",
+        EVENT_ENCODE_SENTINEL_CENTS,
     )
     .await;
     await_ready!(saga.status() == SagaCursorStatus::Failed);
@@ -551,7 +650,7 @@ async fn m1_intent_encode_error_isolates_sibling_aggregate_and_shuts_down_cleanl
     place_order(app.entity("still-writable"), "still-writable", 80).await;
     within(app.shutdown())
         .await
-        .expect("M1a: IntentEncode codec failure must leave shutdown clean");
+        .expect("M1a: saga event codec failure must leave shutdown clean");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -560,7 +659,8 @@ async fn m1_active_arm_decode_error_isolates_sibling_aggregate_and_shuts_down_cl
     let cfg =
         StoreConfig::new(store.clone()).fault_escalation(StoreFaultEscalation::FailClosedShutdown);
 
-    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
+    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+        .on_queue(fulfillment_queue(NoopWorker))
         .react_from_family::<OrderEvent, 0>(pname("orders"));
     let builder = App::new()
         .store(cfg)
@@ -569,8 +669,7 @@ async fn m1_active_arm_decode_error_isolates_sibling_aggregate_and_shuts_down_cl
     let app = start_ok(builder).await;
     let saga: SagaRef<FulfillmentSaga> = app.saga();
 
-    let corrupt_stream = OutboxStreamAddressing::DedicatedFamily(pname("orders"))
-        .stream_key_for_entity_id(b"corrupt-ord");
+    let corrupt_stream = family_stream("orders", "corrupt-ord");
     let env = pending_envelope(Version::INITIAL)
         .event_type("OrderPlaced")
         .payload(Bytes::from_static(b"not-valid-json"))
@@ -599,7 +698,8 @@ async fn l1_react_callback_panic_isolates_sibling_aggregate_and_reports_unclean_
     let store = Store::new(InMemoryStore::new());
     let cfg = StoreConfig::new(store).fault_escalation(StoreFaultEscalation::FailClosedShutdown);
 
-    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
+    let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+        .on_queue(fulfillment_queue(NoopWorker))
         .react_from_family::<OrderEvent, 0>(pname("orders"));
     let builder = App::new()
         .store(cfg)
@@ -624,21 +724,22 @@ async fn l1_react_callback_panic_isolates_sibling_aggregate_and_reports_unclean_
 }
 
 // =============================================================================
-// 3. Judge B M3: Deterministic Two-Transport Relay Takeover Fence
+// 3. Judge B M3: Cursor Takeover While The Superseded Owner Still Runs Jobs
 // =============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m3_two_transport_relay_takeover_fences_superseded_owner_transport() {
+async fn m3_cursor_takeover_runs_each_charge_once_while_superseded_owner_stays_open() {
     let store = Store::new(InMemoryStore::new());
-    let tx_one = LoopbackPaymentTransport::default();
-    let tx_two = LoopbackPaymentTransport::default();
+    let tx_one = LoopbackPaymentWorker::default();
+    let tx_two = LoopbackPaymentWorker::default();
 
     let owner_one = start_ok(
         App::new()
             .store(StoreConfig::new(store.clone()))
             .actor(OrderLedger.family(pname("orders")))
             .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), tx_one.clone())
+                SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                    .on_queue(fulfillment_queue(tx_one.clone()))
                     .checkpoint_every(NonZeroU64::MIN)
                     .react_from_family::<OrderEvent, 0>(pname("orders")),
             ),
@@ -652,7 +753,8 @@ async fn m3_two_transport_relay_takeover_fences_superseded_owner_transport() {
     // owner_two takes over cursor ownership while owner_one's RunningApp stays alive.
     let owner_two = start_ok(
         App::new().store(StoreConfig::new(store.clone())).saga(
-            SagaHosting::new(FulfillmentSaga, pname("fulfillment"), tx_two.clone())
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(tx_two.clone()))
                 .checkpoint_every(NonZeroU64::MIN)
                 .react_from_family::<OrderEvent, 0>(pname("orders")),
         ),
@@ -665,15 +767,22 @@ async fn m3_two_transport_relay_takeover_fences_superseded_owner_transport() {
 
     await_ready!(saga_one.status() == SagaCursorStatus::Superseded);
     await_ready!(saga_two.processed_count() == 3);
-    await_ready!(tx_two.dispatched_count() == 2);
+    // Every host runs jobs of the queue, so either worker may run a charge, and only one does.
+    let charged = ["fence-post-1", "fence-post-2", "pre-fence-1"];
+    await_ready!(charged_by_either(&tx_one, &tx_two).len() == 3);
 
-    // Give owner_one's background tasks ticks while still unretired to detect any leaked relay send.
+    // Give both owners ticks while still unretired to detect any repeated charge.
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(tx_one.dispatched_ids(), vec!["pre-fence-1".to_owned()]);
-    assert_eq!(
-        tx_two.dispatched_ids(),
-        vec!["fence-post-1".to_owned(), "fence-post-2".to_owned()]
-    );
+    assert_eq!(charged_by_either(&tx_one, &tx_two), charged);
+    for id in charged {
+        assert_eq!(
+            within(saga_two.entity(id).version())
+                .await
+                .expect("version"),
+            Some(Version::INITIAL),
+            "{id} is charged for by one saga event"
+        );
+    }
 
     retire_ok(owner_one).await;
     retire_ok(owner_two).await;
@@ -689,15 +798,16 @@ async fn m2_cross_binary_store_namespace_default_family_fences_and_inherits_chec
     let store = Store::new(InMemoryStore::new());
     let ns_node_one = make_ns("prod", "tenant-a", "orders-default", CTRL_A);
     let ns_node_two = make_ns("prod", "tenant-a", "worker-default", CTRL_A);
-    let tx_one = LoopbackPaymentTransport::default();
-    let tx_two = LoopbackPaymentTransport::default();
+    let tx_one = LoopbackPaymentWorker::default();
+    let tx_two = LoopbackPaymentWorker::default();
 
     let node_one = start_ok(
         App::new()
             .store(StoreConfig::new(store.clone()).namespace(ns_node_one))
             .actor(OrderLedger.family(pname("orders")))
             .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment-saga"), tx_one.clone())
+                SagaHosting::new(FulfillmentSaga, pname("fulfillment-saga"))
+                    .on_queue(fulfillment_queue(tx_one.clone()))
                     .checkpoint_every(NonZeroU64::MIN)
                     .react_from_family::<OrderEvent, 0>(pname("orders")),
             ),
@@ -717,7 +827,8 @@ async fn m2_cross_binary_store_namespace_default_family_fences_and_inherits_chec
         App::new()
             .store(StoreConfig::new(store).namespace(ns_node_two))
             .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment-saga"), tx_two.clone())
+                SagaHosting::new(FulfillmentSaga, pname("fulfillment-saga"))
+                    .on_queue(fulfillment_queue(tx_two.clone()))
                     .checkpoint_every(NonZeroU64::MIN)
                     .react_from_family::<OrderEvent, 0>(pname("orders")),
             ),
@@ -737,9 +848,14 @@ async fn m2_cross_binary_store_namespace_default_family_fences_and_inherits_chec
     place_order(node_one.entity("norm-3"), "norm-3", 300).await;
     await_ready!(saga_one.status() == SagaCursorStatus::Superseded);
     await_ready!(saga_two.processed_count() == 3);
-    await_ready!(tx_two.dispatched_count() == 1);
+    // Both binaries host one queue, so the job of the last charge runs once, on either of them.
+    await_ready!(charged_by_either(&tx_one, &tx_two).len() >= 3);
+    tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(saga_two.rejected_count(), 1);
-    assert_eq!(tx_one.dispatched_count(), 2);
+    assert_eq!(
+        charged_by_either(&tx_one, &tx_two),
+        ["norm-1", "norm-2", "norm-3"]
+    );
 
     retire_ok(node_one).await;
     retire_ok(node_two).await;

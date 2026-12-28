@@ -47,6 +47,17 @@ where
         );
     }
 
+    /// Forget every pending observation of `address`, on every route.
+    ///
+    /// A fact already delivered stays delivered; an address nobody observes
+    /// has nothing to forget.
+    pub(crate) fn remove_peer(&mut self, address: A) {
+        self.pending.retain(|pending| match pending.source {
+            TerminationSource::Peer(peer) => peer != address,
+            TerminationSource::Child(_) => true,
+        });
+    }
+
     pub(crate) fn insert_child<Path>(
         &mut self,
         creation: CreationId,
@@ -166,9 +177,44 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::TerminationObservations;
+    use super::{TerminationEvent, TerminationObservations};
     use crate::address::MailAddr;
-    use behavior::{Here, Inside};
+    use crate::observe;
+    use behavior::{Here, InjectEvent, Inside};
+    use behavior_actors::{Exit, PeerStopped};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Stopped(PeerStopped<MailAddr>);
+
+    impl<Path> InjectEvent<PeerStopped<MailAddr>, Path> for Stopped {
+        fn inject_at(event: PeerStopped<MailAddr>) -> Self {
+            Self(event)
+        }
+    }
+
+    #[tokio::test]
+    async fn unwatching_a_peer_drops_every_route_to_it_and_no_other_peer() {
+        let (unwatched, watched) = (MailAddr(1), MailAddr(2));
+        let (first, first_observation) = observe::pair();
+        let (second, second_observation) = observe::pair();
+        let (third, third_observation) = observe::pair();
+        let mut observations = TerminationObservations::<MailAddr, Stopped>::new();
+        observations.insert_peer::<Here>(unwatched, first_observation);
+        observations.insert_peer::<Inside<Here>>(unwatched, second_observation);
+        observations.insert_peer::<Here>(watched, third_observation);
+
+        observations.remove_peer(unwatched);
+        observations.remove_peer(MailAddr(3));
+        first.complete(Ok(Exit::Normal));
+        second.complete(Ok(Exit::Normal));
+        third.complete(Ok(Exit::Normal));
+
+        assert_eq!(
+            observations.next().await,
+            TerminationEvent::Peer(Stopped(PeerStopped::new(watched, Ok(Exit::Normal))))
+        );
+        assert!(observations.pending.is_empty());
+    }
 
     #[test]
     fn child_shutdown_is_admitted_once_per_route_and_child() {

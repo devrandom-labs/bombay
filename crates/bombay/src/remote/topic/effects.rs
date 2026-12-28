@@ -328,6 +328,12 @@ where
                 reason: TopicSubscribeUncertainty::Checkpoint(Box::new(cause)),
             }
         }
+        TopicSubscribeError::CheckpointLoad(silent @ TopicCheckpointError::TimedOut { .. }) => {
+            Outcome::Uncertain {
+                operation,
+                reason: TopicSubscribeUncertainty::Checkpoint(Box::new(silent)),
+            }
+        }
         TopicSubscribeError::CheckpointLoad(_) => Outcome::Rejected {
             operation,
             reason: TopicSubscribeRefusal::CheckpointLoadFailed,
@@ -379,10 +385,9 @@ where
                 | json::Error::ProofBytes
                 | json::Error::TokenBytes
                 | json::Error::Nesting => TopicPublishRefusal::WireLimits,
-                json::Error::Syntax(_)
-                | json::Error::NoEvent
-                | json::Error::OuterObject
-                | json::Error::MetadataObject => TopicPublishRefusal::InvalidPayload,
+                json::Error::Syntax(_) | json::Error::OuterObject | json::Error::MetadataObject => {
+                    TopicPublishRefusal::InvalidPayload
+                }
             };
             return Outcome::Rejected { operation, reason };
         }
@@ -537,6 +542,9 @@ fn widen_infallible_checkpoint_error<Cause: Error + Send + Sync + 'static>(
         TopicCheckpointError::Regression => TopicCheckpointError::Regression,
         TopicCheckpointError::RevisionExhausted => TopicCheckpointError::RevisionExhausted,
         TopicCheckpointError::CapacityExhausted => TopicCheckpointError::CapacityExhausted,
+        TopicCheckpointError::TimedOut { within } => {
+            TopicCheckpointError::TimedOut { within: *within }
+        }
         TopicCheckpointError::Unavailable(infallible)
         | TopicCheckpointError::Uncertain(infallible) => match *infallible {},
     }

@@ -11,7 +11,6 @@ use super::ActorExecutionOutcome;
 enum ExecutionFailureOrigin {
     HostExecution,
     Activation,
-    Retirement,
     ReceivingContract,
     Settlement,
 }
@@ -42,15 +41,12 @@ fn failure_projection_preserves_owned_originals(origin: ExecutionFailureOrigin) 
     let additional_failures = vec![
         DriverError::Behavior(later_behavior_original.drain(..)),
         DriverError::Activation(later_activation_original.drain(..)),
-        DriverError::RetirementPanicked(later_payload),
     ];
     let mut primary_original = None;
     let error = match origin {
         ExecutionFailureOrigin::ReceivingContract => DriverError::InterpreterContractFailed,
         ExecutionFailureOrigin::Settlement => DriverError::Settlement(SettlementFailure::Rejected),
-        ExecutionFailureOrigin::HostExecution
-        | ExecutionFailureOrigin::Activation
-        | ExecutionFailureOrigin::Retirement => {
+        ExecutionFailureOrigin::HostExecution | ExecutionFailureOrigin::Activation => {
             let native = Arc::new(vec![71_u64, 73]);
             let native_lifetime = Arc::downgrade(&native);
             let payload: Box<dyn Any + Send> = Box::new(native);
@@ -61,7 +57,6 @@ fn failure_projection_preserves_owned_originals(origin: ExecutionFailureOrigin) 
                     DriverError::HostExecutionPanicked(payload)
                 }
                 ExecutionFailureOrigin::Activation => DriverError::ActivationPanicked(payload),
-                ExecutionFailureOrigin::Retirement => DriverError::RetirementPanicked(payload),
                 ExecutionFailureOrigin::ReceivingContract | ExecutionFailureOrigin::Settlement => {
                     unreachable!("the contract failure owns no native cause")
                 }
@@ -72,56 +67,65 @@ fn failure_projection_preserves_owned_originals(origin: ExecutionFailureOrigin) 
         behavior,
         residual,
         additional_failures,
+        retirement_panics: vec![later_payload],
         disposition: Err(error),
     };
     let outcome: ActorExecutionOutcome<_, _, _, _, Drain<'_, u64>> = retirement.into();
-    let (behavior, residual, additional_failures, payload) = match (origin, outcome) {
-        (
-            ExecutionFailureOrigin::HostExecution,
-            ActorExecutionOutcome::HostExecutionPanicked {
+    let (behavior, residual, additional_failures, retirement_panics, payload) =
+        match (origin, outcome) {
+            (
+                ExecutionFailureOrigin::HostExecution,
+                ActorExecutionOutcome::HostExecutionPanicked {
+                    behavior,
+                    residual,
+                    additional_failures,
+                    retirement_panics,
+                    payload,
+                },
+            )
+            | (
+                ExecutionFailureOrigin::Activation,
+                ActorExecutionOutcome::ActivationPanicked {
+                    behavior,
+                    residual,
+                    additional_failures,
+                    retirement_panics,
+                    payload,
+                },
+            ) => (
                 behavior,
                 residual,
                 additional_failures,
-                payload,
-            },
-        )
-        | (
-            ExecutionFailureOrigin::Activation,
-            ActorExecutionOutcome::ActivationPanicked {
+                retirement_panics,
+                Some(payload),
+            ),
+            (
+                ExecutionFailureOrigin::ReceivingContract,
+                ActorExecutionOutcome::InterpreterContractFailed {
+                    behavior,
+                    residual,
+                    additional_failures,
+                    retirement_panics,
+                },
+            )
+            | (
+                ExecutionFailureOrigin::Settlement,
+                ActorExecutionOutcome::SettlementFailed {
+                    behavior,
+                    residual,
+                    additional_failures,
+                    retirement_panics,
+                    error: SettlementFailure::Rejected,
+                },
+            ) => (
                 behavior,
                 residual,
                 additional_failures,
-                payload,
-            },
-        )
-        | (
-            ExecutionFailureOrigin::Retirement,
-            ActorExecutionOutcome::RetirementPanicked {
-                behavior,
-                residual,
-                additional_failures,
-                payload,
-            },
-        ) => (behavior, residual, additional_failures, Some(payload)),
-        (
-            ExecutionFailureOrigin::ReceivingContract,
-            ActorExecutionOutcome::InterpreterContractFailed {
-                behavior,
-                residual,
-                additional_failures,
-            },
-        )
-        | (
-            ExecutionFailureOrigin::Settlement,
-            ActorExecutionOutcome::SettlementFailed {
-                behavior,
-                residual,
-                additional_failures,
-                error: SettlementFailure::Rejected,
-            },
-        ) => (behavior, residual, additional_failures, None),
-        _ => panic!("the exact execution failure origin must survive retirement projection"),
-    };
+                retirement_panics,
+                None,
+            ),
+            _ => panic!("the exact execution failure origin must survive retirement projection"),
+        };
     assert_eq!(
         (behavior.as_slice().as_ptr(), behavior.as_slice()),
         (behavior_allocation, &[7, 11][..])
@@ -133,10 +137,12 @@ fn failure_projection_preserves_owned_originals(origin: ExecutionFailureOrigin) 
     let [
         DriverError::Behavior(later_behavior),
         DriverError::Activation(later_activation),
-        DriverError::RetirementPanicked(later_payload),
     ] = additional_failures.as_slice()
     else {
         panic!("the complete ordered heterogeneous additional failure lane must survive");
+    };
+    let [later_payload] = retirement_panics.as_slice() else {
+        panic!("the one later retirement panic must survive beside the primary failure");
     };
     assert_eq!(
         (
@@ -172,6 +178,7 @@ fn failure_projection_preserves_owned_originals(origin: ExecutionFailureOrigin) 
     }
     drop(payload);
     drop(additional_failures);
+    drop(retirement_panics);
     let later_native_owners = later_native_lifetime.strong_count();
     assert_eq!(later_native_owners, 0);
     if let Some((_, native_lifetime)) = primary_original.as_ref() {
@@ -190,11 +197,6 @@ fn host_execution_projection_preserves_every_owned_original() {
 #[test]
 fn activation_panic_projection_preserves_every_owned_original() {
     failure_projection_preserves_owned_originals(ExecutionFailureOrigin::Activation);
-}
-
-#[test]
-fn retirement_panic_projection_preserves_every_owned_original() {
-    failure_projection_preserves_owned_originals(ExecutionFailureOrigin::Retirement);
 }
 
 #[test]
@@ -229,6 +231,7 @@ fn completed_projection_preserves_original_request_and_every_owned_lane() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics: Vec::new(),
         disposition: Ok(Completion::RetirementRequested(request_original.drain(..))),
     };
     let outcome: ActorExecutionOutcome<_, _, _, _, _> = retirement.into();
@@ -236,6 +239,7 @@ fn completed_projection_preserves_original_request_and_every_owned_lane() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics,
         completion: Completion::RetirementRequested(request),
     } = outcome
     else {
@@ -256,6 +260,7 @@ fn completed_projection_preserves_original_request_and_every_owned_lane() {
     else {
         panic!("the complete ordered additional failure lane must survive projection");
     };
+    assert!(retirement_panics.is_empty());
     assert_eq!(
         (
             later_behavior.as_slice().as_ptr(),
@@ -302,6 +307,7 @@ fn behavior_failure_projection_preserves_every_owned_original() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics: Vec::new(),
         disposition: Err(DriverError::Behavior(failure_original.drain(..))),
     };
     let outcome: ActorExecutionOutcome<_, _, _, _, Drain<'_, u64>> = retirement.into();
@@ -309,6 +315,7 @@ fn behavior_failure_projection_preserves_every_owned_original() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics,
         error,
     } = outcome
     else {
@@ -329,6 +336,7 @@ fn behavior_failure_projection_preserves_every_owned_original() {
     else {
         panic!("the complete ordered additional failure lane must survive projection");
     };
+    assert!(retirement_panics.is_empty());
     assert_eq!(
         (
             later_behavior.as_slice().as_ptr(),
@@ -375,6 +383,7 @@ fn activation_failure_projection_preserves_every_owned_original() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics: Vec::new(),
         disposition: Err(DriverError::Activation(failure_original.drain(..))),
     };
     let outcome: ActorExecutionOutcome<_, _, _, _, Drain<'_, u64>> = retirement.into();
@@ -382,6 +391,7 @@ fn activation_failure_projection_preserves_every_owned_original() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics,
         error,
     } = outcome
     else {
@@ -402,6 +412,7 @@ fn activation_failure_projection_preserves_every_owned_original() {
     else {
         panic!("the complete ordered additional failure lane must survive projection");
     };
+    assert!(retirement_panics.is_empty());
     assert_eq!(
         (
             later_behavior.as_slice().as_ptr(),
@@ -450,6 +461,7 @@ fn initialization_panic_projection_preserves_every_owned_original() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics: Vec::new(),
         disposition: Err(DriverError::InitializationPanicked(payload)),
     };
     let outcome: ActorExecutionOutcome<_, _, _, _, Drain<'_, u64>> = retirement.into();
@@ -457,6 +469,7 @@ fn initialization_panic_projection_preserves_every_owned_original() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics,
         payload,
     } = outcome
     else {
@@ -477,6 +490,7 @@ fn initialization_panic_projection_preserves_every_owned_original() {
     else {
         panic!("the complete ordered additional failure lane must survive projection");
     };
+    assert!(retirement_panics.is_empty());
     assert_eq!(
         (
             later_behavior.as_slice().as_ptr(),
@@ -526,6 +540,7 @@ fn transition_panic_projection_preserves_every_owned_original() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics: Vec::new(),
         disposition: Err(DriverError::TransitionPanicked(payload)),
     };
     let outcome: ActorExecutionOutcome<_, _, _, _, Drain<'_, u64>> = retirement.into();
@@ -533,6 +548,7 @@ fn transition_panic_projection_preserves_every_owned_original() {
         behavior,
         residual,
         additional_failures,
+        retirement_panics,
         payload,
     } = outcome
     else {
@@ -553,6 +569,7 @@ fn transition_panic_projection_preserves_every_owned_original() {
     else {
         panic!("the complete ordered additional failure lane must survive projection");
     };
+    assert!(retirement_panics.is_empty());
     assert_eq!(
         (
             later_behavior.as_slice().as_ptr(),

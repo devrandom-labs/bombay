@@ -1,16 +1,16 @@
-//! The event-sourced ledger of the durable campaign cases: the caller commits its outbox intents
-//! on [`OriginLedger`], and the campaign effect is one credit on [`RecipientLedger`].
+//! The event-sourced ledger of the durable campaign cases: each credit that the caller commits on
+//! [`OriginLedger`] is one job, and the campaign effect is one credit on [`RecipientLedger`].
 
 use core::convert::Infallible;
 use std::collections::BTreeMap;
 
-use mnesis::{AggregateState, DomainEvent, Events, Handle};
+use mnesis::{AggregateState, DomainEvent, Events, Handle, events};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::{Decode, Encode, JsonCodec, PersistedEnvelope};
 use serde::{Deserialize, Serialize};
 
 use super::durable_evidence::Credit;
-use super::law::CallId;
+use super::law::{CallId, WakeSubject};
 
 /// Whether the defective codec release can read a [`LedgerEvent::Seeded`] event.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -21,9 +21,20 @@ pub(super) enum SeedMark {
 
 #[derive(Debug, Deserialize, Serialize, DomainEvent)]
 pub(super) enum LedgerEvent {
-    Credited { call: CallId, by: u64 },
+    Credited {
+        call: CallId,
+        by: u64,
+    },
     Seeded(SeedMark),
-    Woken { reminder: u32, due: u64 },
+    /// Sets the periodic timer of `subject`.
+    Armed {
+        subject: WakeSubject,
+        timer: u32,
+    },
+    Woken {
+        timer: u32,
+        due: u64,
+    },
 }
 
 /// The codec release that a host deploys.
@@ -111,7 +122,7 @@ impl AggregateState for LedgerState {
                     .expect("campaign credits fit in u64");
                 self.settled.insert(*call, self.total);
             }
-            LedgerEvent::Seeded(_) | LedgerEvent::Woken { .. } => {}
+            LedgerEvent::Seeded(_) | LedgerEvent::Armed { .. } | LedgerEvent::Woken { .. } => {}
         }
         self
     }
@@ -150,30 +161,41 @@ impl Handle<Credit> for RecipientLedger {
     }
 }
 
-/// The first event of a ledger that starts with persisted state.
-pub(super) struct Seed(pub(super) SeedMark);
+/// The first events of a ledger that starts with persisted state: the mark, then its timer.
+pub(super) struct Seed {
+    pub(super) mark: SeedMark,
+    pub(super) subject: WakeSubject,
+    pub(super) timer: u32,
+}
 
-impl Handle<Seed> for RecipientLedger {
+impl Handle<Seed, 1> for RecipientLedger {
     fn handle(
         _state: &LedgerState,
-        Seed(mark): Seed,
-    ) -> Result<Option<Events<LedgerEvent>>, Infallible> {
-        Ok(Some(Events::new(LedgerEvent::Seeded(mark))))
+        Seed {
+            mark,
+            subject,
+            timer,
+        }: Seed,
+    ) -> Result<Option<Events<LedgerEvent, 1>>, Infallible> {
+        Ok(Some(events![
+            LedgerEvent::Seeded(mark),
+            LedgerEvent::Armed { subject, timer }
+        ]))
     }
 }
 
-/// One delivered reminder tick.
+/// One due run of a timer.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Wake {
-    pub(super) reminder: u32,
+    pub(super) timer: u32,
     pub(super) due: u64,
 }
 
 impl Handle<Wake> for RecipientLedger {
     fn handle(
         _state: &LedgerState,
-        Wake { reminder, due }: Wake,
+        Wake { timer, due }: Wake,
     ) -> Result<Option<Events<LedgerEvent>>, Infallible> {
-        Ok(Some(Events::new(LedgerEvent::Woken { reminder, due })))
+        Ok(Some(Events::new(LedgerEvent::Woken { timer, due })))
     }
 }

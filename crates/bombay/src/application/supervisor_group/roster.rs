@@ -8,16 +8,15 @@ use behavior_actors::supervisor::roster::EstablishedRoster;
 
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::actor::{
-    ActorRef, LocalCallError, LocalClient, LocalTrySendError, MessageOf, ProtocolOf,
-    RegisteredActor, closed,
+    ActorRef, CallLanes, LocalClient, LocalTrySendError, MessageOf, ProtocolOf, RegisteredActor,
+    closed,
 };
 use crate::application::actor_name;
 use crate::application::custody::{MailboxProbe, MemberNode, mailbox_probe};
 use crate::application::registration::Started;
-use crate::application::routed::{RoutedSubmission, RoutedTarget};
-use crate::interface::{ExternalTarget, try_send_from};
+use crate::application::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
+use crate::interface::exact_endpoint;
 use crate::local::endpoint::ExtractLocalEndpoint;
-use crate::local::reply::Reply;
 use crate::observe::Observation;
 use crate::termination::Termination;
 
@@ -52,6 +51,10 @@ pub(crate) trait SharedProtocol: Send + Sync + 'static {
     /// How many members the group has.
     const SIZE: usize;
 
+    /// The user lanes the members' mailboxes need: the high lane when any
+    /// member has high-priority calls.
+    const LANES: CallLanes;
+
     /// Whether `actor` is one of the members.
     fn holds(actor: TypeId) -> bool;
 
@@ -64,6 +67,8 @@ impl<A: RegisteredActor> SharedProtocol for OnePeer<A> {
     type Protocol = ProtocolOf<A>;
 
     const SIZE: usize = 1;
+
+    const LANES: CallLanes = A::MAILBOX_LANES;
 
     fn holds(actor: TypeId) -> bool {
         actor == TypeId::of::<A>()
@@ -82,6 +87,11 @@ where
     type Protocol = SumProtocol<ProtocolOf<A>, Earlier::Protocol>;
 
     const SIZE: usize = Earlier::SIZE + 1;
+
+    const LANES: CallLanes = match (A::MAILBOX_LANES, Earlier::LANES) {
+        (CallLanes::Single, CallLanes::Single) => CallLanes::Single,
+        (CallLanes::Prioritized, _) | (_, CallLanes::Prioritized) => CallLanes::Prioritized,
+    };
 
     fn holds(actor: TypeId) -> bool {
         actor == TypeId::of::<A>() || Earlier::holds(actor)
@@ -206,30 +216,42 @@ where
     All: PeerAt<A, Index>,
     Index: 'static,
 {
-    fn submit(
-        &self,
-        origin: MailAddr,
-        call: MessageOf<A>,
-        refusal: Reply<LocalCallError>,
-    ) -> RoutedSubmission<'_> {
+    fn submit(&self, submission: CallSubmission<MessageOf<A>>) -> RoutedSubmission<'_> {
         // The proxy decides nothing after admission, so no later refusal is
         // ever published: the unobserved side ends when this token drops.
-        drop(refusal);
+        let CallSubmission {
+            origin,
+            priority,
+            call,
+            refusal: _,
+        } = submission;
         Box::pin(async move {
-            self.proxy
-                .send_from(origin, All::inject(call))
+            exact_endpoint(&self.proxy)
+                .send_at(priority, origin, All::inject(call))
                 .await
                 .map_err(closed)
         })
     }
+}
 
+impl<All, A, Index> AttemptTarget<MessageOf<A>> for PeerRoute<All, A, Index>
+where
+    A: RegisteredActor,
+    All: PeerAt<A, Index>,
+    Index: 'static,
+{
     fn try_submit(
         &self,
-        origin: MailAddr,
-        call: MessageOf<A>,
-        _refusal: Reply<LocalCallError>,
+        submission: CallSubmission<MessageOf<A>>,
     ) -> Result<(), LocalTrySendError<MessageOf<A>>> {
-        try_send_from(&self.proxy, origin, All::inject(call))
+        let CallSubmission {
+            origin,
+            priority,
+            call,
+            refusal: _,
+        } = submission;
+        exact_endpoint(&self.proxy)
+            .try_send_at(priority, origin, All::inject(call))
             .map_err(|refused| LocalTrySendError::from(refused).map_message(All::recover))
     }
 }
@@ -336,7 +358,7 @@ impl<All: GroupRoster> GroupContext<'_, All> {
         All: HasPeer<A, Index>,
         Index: 'static,
     {
-        ActorRef::new(self.peers.client::<A, Index>())
+        self.peers.client::<A, Index>()
     }
 }
 

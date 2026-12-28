@@ -11,6 +11,8 @@ use communication::ControlSender;
 use tokio::sync::{mpsc, watch};
 
 use super::Custody;
+use super::custody::RunningWithdrawal;
+use super::follower::{TaskStop, wait_stopped};
 use super::registration::StartupRefusal;
 use super::root::start_root;
 use crate::address::MailAddr;
@@ -28,34 +30,22 @@ struct MeshFaultWithdrawJob<Id: MeshIdentity> {
 
 impl<Id: MeshIdentity> CustodyRunnable<WithdrawEvent> for MeshFaultWithdrawJob<Id> {
     async fn run(mut self, _control: ControlSender<WithdrawEvent>) {
-        let mut stop_rx = self.stop_rx;
-        tokio::select! {
+        let triggered = tokio::select! {
             biased;
-            () = async {
-                while !*stop_rx.borrow_and_update() {
-                    if stop_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => {}
-            triggered = self.withdraw_rx.recv() => {
-                if triggered.is_some() {
-                    let _withdrawn = self.mesh.withdraw_discovery().await;
-                }
-            }
+            // A trigger and the stop can be ready together: a fault stops the
+            // application right after it asks for the withdrawal.
+            () = wait_stopped(&mut self.stop_rx) => self.withdraw_rx.try_recv().ok(),
+            triggered = self.withdraw_rx.recv() => triggered,
+        };
+        if triggered.is_some() {
+            let _withdrawn = self.mesh.withdraw_discovery().await;
         }
     }
 }
 
 struct MeshFaultWithdrawCustodian<Id: MeshIdentity> {
     job: Option<MeshFaultWithdrawJob<Id>>,
-    stop_tx: watch::Sender<bool>,
-}
-
-impl<Id: MeshIdentity> Drop for MeshFaultWithdrawCustodian<Id> {
-    fn drop(&mut self) {
-        self.stop_tx.send_replace(true);
-    }
+    stop: TaskStop,
 }
 
 impl<Id: MeshIdentity> BehaviorBase for MeshFaultWithdrawCustodian<Id> {
@@ -84,7 +74,7 @@ impl<Id: MeshIdentity> Behavior for MeshFaultWithdrawCustodian<Id> {
     fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
         match event {
             EventLayer::Owned(ShutdownRequested) => {
-                self.stop_tx.send_replace(true);
+                self.stop.request();
                 Ok(Actions::stop())
             }
             EventLayer::Inner(user) => match user.message {},
@@ -97,19 +87,22 @@ pub(super) async fn start_fault_withdrawal<Id: MeshIdentity>(
     custody: &mut Custody,
 ) -> Result<Option<mpsc::Sender<()>>, StartupRefusal> {
     let (withdraw_tx, withdraw_rx) = mpsc::channel(1);
-    let (stop_tx, stop_rx) = watch::channel(false);
+    let (stop, stop_rx) = TaskStop::new();
     let custodian = MeshFaultWithdrawCustodian {
         job: Some(MeshFaultWithdrawJob {
             mesh,
             withdraw_rx,
             stop_rx,
         }),
-        stop_tx,
+        stop: stop.clone(),
     };
     let label = "MeshFaultWithdrawCustodian";
-    let root = start_root(label, custodian, Box::new(keep_unread), custody)
+    let root = start_root(label, custodian, keep_unread, custody)
         .await
         .map_err(|err| err.of(label))?;
-    custody.track_internal_post_family(root.running);
+    custody.track_mesh_withdraw(RunningWithdrawal {
+        custodian: root.running,
+        stop,
+    });
     Ok(Some(withdraw_tx))
 }

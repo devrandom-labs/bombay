@@ -18,7 +18,7 @@ use mnesis_store::{RawEventStore, Store};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::address::ApplicationAddresses;
 use crate::application::MailboxCapacity;
@@ -37,15 +37,16 @@ use crate::entity::{
     DirectoryConfig, EntityCapacity, EntityHost, EntityRetirementError, EntityShutdown,
     HostIdentity, InstalledEntityFamily,
 };
+use crate::placement::{InMemoryPlacementAuthority, StaticMembership};
 use crate::ports::identity::{AuthorityTime, RuntimeSessionId};
 use crate::ports::placement::{
-    AbortOutcome, AttemptEnd, HandoffRecord, InMemoryPlacementAuthority, MemberEligibility,
-    MigrationAuthorityPort, MigrationPortError, MigrationRead, MigrationRefusal, MigrationStanding,
-    PlacementAuthorityPort, QuiescedImage, SourceFreeze, StaticMembership,
+    AbortOutcome, AttemptEnd, HandoffRecord, MemberEligibility, MigrationAuthorityPort,
+    MigrationPortError, MigrationRead, MigrationRefusal, MigrationStanding, PlacementAuthorityPort,
+    QuiescedImage, SourceFreeze,
 };
 use crate::topology::AppSpaces;
 
-use super::super::native::inbox::{Counts, Fault, Observed, Pending, StoredWrite};
+use super::super::native::inbox::{Counts, Observed, Pending, StoredWrite};
 use super::super::native::{
     CHANGE, Command, Observations, Rejection, Wallet, WalletPort, entity, migratable, namespace,
 };
@@ -109,7 +110,7 @@ enum HostFence {
 #[derive(Clone, Copy)]
 enum HostWrites {
     Served,
-    /// HOST's reminder and outbox workers commit straight to the store.
+    /// HOST's writes commit straight to the store.
     Direct,
 }
 
@@ -177,7 +178,7 @@ impl PlannedHost {
     }
 
     async fn stop(self) {
-        let retired = self.family.retire().await;
+        let retired = self.family.retire(Instant::now() + DEADLINE).await;
         assert!(
             matches!(retired.shutdown(), EntityShutdown::Settled { .. }),
             "the family retires settled: {:?}",
@@ -925,7 +926,7 @@ async fn a_barrier_during_family_shutdown_is_refused() {
     );
     drop(host);
     let host = scenario.host.take().expect("HOST is running");
-    let retired = host.family.retire().await;
+    let retired = host.family.retire(Instant::now() + DEADLINE).await;
     assert!(
         matches!(retired.shutdown(), EntityShutdown::AlreadyClaimed),
         "{:?}",

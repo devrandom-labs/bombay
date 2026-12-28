@@ -19,6 +19,7 @@ use crate::address::MailAddr;
 use crate::local::LocalActivationRejection;
 use crate::local::environment::{LocalResidual, RetirementResources};
 use crate::local::execution::LocalRetirementRequest;
+use crate::local::ingress::in_service_order;
 use crate::terminal::{ActorRetirementReport, LocalOutcome, RetirementNotificationError};
 use crate::termination::{ActorFailureAssessment, Termination};
 
@@ -382,20 +383,22 @@ where
                                 capability_failures,
                                 unread_owner_cancellation,
                                 terminal_report,
-                                retirement_failures,
+                                mut retirement_failures,
                             },
                     },
                 additional_failures,
+                retirement_panics,
                 error,
             } => {
                 drop(activation_tasks);
+                retirement_failures.extend(retirement_panics);
                 Self::InitializationRejected {
                     termination_notification,
                     retirement_report,
                     behavior,
                     error,
                     control: ingress.control,
-                    user: ingress.user,
+                    user: in_service_order(ingress.high, ingress.normal),
                     descendants,
                     capability_failures,
                     unread_owner_cancellation,
@@ -422,20 +425,22 @@ where
                                 capability_failures,
                                 unread_owner_cancellation,
                                 terminal_report,
-                                retirement_failures,
+                                mut retirement_failures,
                             },
                     },
                 additional_failures,
+                retirement_panics,
                 payload,
             } => {
                 drop(activation_tasks);
+                retirement_failures.extend(retirement_panics);
                 Self::InitializationPanicked {
                     termination_notification,
                     retirement_report,
                     behavior,
                     payload,
                     control: ingress.control,
-                    user: ingress.user,
+                    user: in_service_order(ingress.high, ingress.normal),
                     descendants,
                     capability_failures,
                     unread_owner_cancellation,
@@ -464,13 +469,15 @@ where
                                 capability_failures,
                                 unread_owner_cancellation,
                                 terminal_report,
-                                retirement_failures,
+                                mut retirement_failures,
                             },
                     },
                 additional_failures,
+                retirement_panics,
                 error: LocalActivationRejection::Address(error),
             } => {
                 drop(activation_tasks);
+                retirement_failures.extend(retirement_panics);
                 Self::HostRejected {
                     termination_notification,
                     retirement_report,
@@ -478,7 +485,7 @@ where
                     initialization,
                     error,
                     control: ingress.control,
-                    user: ingress.user,
+                    user: in_service_order(ingress.high, ingress.normal),
                     descendants,
                     capability_failures,
                     unread_owner_cancellation,
@@ -507,20 +514,22 @@ where
                                 capability_failures,
                                 unread_owner_cancellation,
                                 terminal_report,
-                                retirement_failures,
+                                mut retirement_failures,
                             },
                     },
                 additional_failures,
+                retirement_panics,
                 error: LocalActivationRejection::BindingAbandoned,
             } => {
                 drop(activation_tasks);
+                retirement_failures.extend(retirement_panics);
                 Self::BindingAbandoned {
                     termination_notification,
                     retirement_report,
                     behavior,
                     initialization,
                     control: ingress.control,
-                    user: ingress.user,
+                    user: in_service_order(ingress.high, ingress.normal),
                     descendants,
                     capability_failures,
                     unread_owner_cancellation,

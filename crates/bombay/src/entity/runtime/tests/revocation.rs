@@ -137,6 +137,9 @@ impl LocalEntityRuntime<u64, u64> for ShutdownWitness {
     fn join(task: &mut Self::Task) -> impl Future<Output = Result<(), Self::TaskFailure>> + Send {
         BacklogRuntime::join(task)
     }
+    fn abort(task: &Self::Task) {
+        BacklogRuntime::abort(task);
+    }
     fn activate(
         &self,
         id: EntityId<u64>,
@@ -156,7 +159,7 @@ impl LocalEntityRuntime<u64, u64> for ShutdownWitness {
     fn deliver(
         &self,
         endpoint: Self::Endpoint,
-        origin: MailAddr,
+        origin: Self::Origin,
         command: u64,
     ) -> impl Future<Output = Result<(), u64>> + Send {
         self.native.deliver(endpoint, origin, command)
@@ -221,14 +224,17 @@ async fn revoked_incarnation_never_starts_its_queued_backlog() {
         },
     );
     let id = EntityId::new(11);
-    let admitted = runtime.admit(caller.address(), id, 0).await;
+    let admitted = runtime.admit(caller.address().into(), id, 0).await;
     assert!(matches!(admitted, Ok(())));
     let first_started = started.recv().await;
     assert_eq!(first_started, Some(0), "command 0 is in flight");
     for command in 1..=QUEUED {
-        let admitted = runtime.admit(caller.address(), id, command).await;
+        let admitted = runtime.admit(caller.address().into(), id, command).await;
         assert!(matches!(admitted, Ok(())));
     }
+    // A caller learns of its admission before the delivery task resolves the
+    // reservation, and the expected drain stage needs every one resolved.
+    runtime.inner.tasks.wait_idle().await;
     let activation = runtime
         .inner
         .directory
@@ -296,7 +302,7 @@ async fn revocation_names_only_the_requested_incarnation() {
     );
     let runtime = EntityRuntime::new(DirectoryConfig::default(), native);
     let id = EntityId::new(5);
-    let admitted = runtime.admit(caller.address(), id, 1).await;
+    let admitted = runtime.admit(caller.address().into(), id, 1).await;
     assert!(matches!(admitted, Ok(())));
     let current = runtime
         .inner

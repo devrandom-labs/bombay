@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bombay::placement::{
+    ActiveGrantTable, InMemoryPlacementAuthority, ReconcileOutcome, StaticMembership,
+};
 use bombay::ports::identity::{
     ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits,
     AdvertisementRouteInput, AdvertisementVersion, CompatibilityRequirement, DiscoveryEpoch,
@@ -19,13 +22,12 @@ use bombay::ports::identity::{
     RouteCacheConfig, RouteResolution, RouteTime, RouteUpdateOutcome,
 };
 use bombay::ports::placement::{
-    ActiveGrantTable, Affinity, AuthorityTime, DeploymentId, Durability, FamilyPolicy,
-    GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder, InMemoryPlacementAuthority,
-    MemberEligibility, MembershipRefusal, OwnedCandidate, OwnedPlacementPolicy,
-    OwnedPlacementRefusal, OwnershipEpoch, PlacementAdmissionRefusal, PlacementAuthorityPort,
-    PlacementClaim, PlacementEpochFence, PlacementMode, PlacementPortError, PlacementScope,
-    PlacementStormConfig, PlacementStormLimiter, ProtocolName, ReconcileOutcome, ReplicationMode,
-    Resources, ScopedActorId, StaticMembership, TenantId,
+    Affinity, AuthorityTime, DeploymentId, Durability, FamilyPolicy, GrantAcquisition,
+    GrantAcquisitionMode, GrantRenewal, Holder, MemberEligibility, MembershipRefusal,
+    OwnedCandidate, OwnedPlacementPolicy, OwnedPlacementRefusal, OwnershipEpoch,
+    PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim, PlacementEpochFence,
+    PlacementMode, PlacementPortError, PlacementScope, PlacementStormConfig, PlacementStormLimiter,
+    ProtocolName, ReplicationMode, Resources, ScopedActorId, TenantId,
 };
 use bombay::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 use bombay::testing::sim::{

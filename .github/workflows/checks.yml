@@ -190,6 +190,7 @@ jobs:
               bombay-example-axum
               bombay-example-counter
               bombay-example-durable-entity
+              bombay-example-durable-jobs
               bombay-example-keyed-pool
               bombay-example-remote-counter
               bombay-example-remote-topic
@@ -272,7 +273,7 @@ jobs:
             bombay-panic-unwind bombay-panic-abort-rejected \
             bombay-example-actor-templates \
             bombay-example-axum bombay-example-counter \
-            bombay-example-durable-entity \
+            bombay-example-durable-entity bombay-example-durable-jobs \
             bombay-example-keyed-pool \
             bombay-example-remote-counter bombay-example-remote-topic \
             bombay-example-supervision bombay-example-worker-pool \

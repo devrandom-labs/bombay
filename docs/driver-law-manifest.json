@@ -2,8 +2,8 @@
   "schema": 2,
   "law_source": "docs/driver-law.md",
   "behavior": {
-    "core": "0.36.0",
-    "actors": "0.36.0",
+    "core": "0.37.0",
+    "actors": "0.37.0",
     "macros": "0.17.0",
     "revision": "cc3864245d66c1a9e58e90be635b69f8e8a63e8b",
     "macros_revision": "cc3864245d66c1a9e58e90be635b69f8e8a63e8b"

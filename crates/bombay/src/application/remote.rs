@@ -9,18 +9,25 @@ use behavior::Protocol;
 #[cfg(feature = "durable")]
 use tokio::sync::mpsc;
 
-use super::actor::{ActorRef, LocalCallError, MethodCalls, ProtocolOf, RegisteredActor};
+use super::actor::{
+    ActorRef, BehaviorOf, LocalCallError, LocalClient, MethodCalls, ProtocolOf, RegisteredActor,
+};
+use super::batch_pool::BatchPooled;
 use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
 use super::keyed_pool::{KeyedPoolRef, KeyedPooled, StartedKeyedPool};
+use super::pool::FairPooled;
+use super::rate_limited::RateLimited;
 use super::registration::{
-    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, Started,
-    StartupError, StartupRefusal,
+    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistration, StartRegistrations,
+    Started, StartupError, StartupRefusal,
 };
 use super::remote_refs::{
     RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef, actor_operation_policy,
 };
 use super::remote_topic_actor::TopicActor;
+use super::virtual_actors::{VirtualActorFactory, VirtualActors, VirtualEntityBehavior};
 use super::{App, Custody, PeriodicActor, Pooled, RunningApp, Supervised};
+use crate::address::MailAddr;
 #[cfg(feature = "durable")]
 use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
@@ -106,6 +113,7 @@ impl<Actors, Store> App<Actors, Store, ()> {
             },
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 }
@@ -115,7 +123,7 @@ impl<Actors, Store, Id: MeshIdentity> App<Actors, Store, ConfiguredIdentity<Id>>
     ///
     /// Forwarding is disabled by default; enabling it exposes this node's
     /// gateway discovery and forwarding routes so callers can reach targets via
-    /// [`RemoteRef::via`].
+    /// [`RemoteCallOptions::via`](super::remote_refs::RemoteCallOptions::via).
     pub const fn enable_forwarding(self) -> Self {
         self.with_forwarding(ForwardingConfig::standard())
     }
@@ -245,7 +253,7 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             ForwardingMode::Enabled(_) => ForwardingSupport::Enabled,
         };
         // Validate every actor protocol (including single-segment `/` disjointness from
-        // `outbox/<family>`) before placement or Phase A discovery signing (`DISC-02`).
+        // `job/<queue>`) before placement or Phase A discovery signing (`DISC-02`).
         for entry in &advertised_protocols {
             let _validated_key = actor_key(
                 running.mesh.identity().deployment(),
@@ -280,13 +288,22 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
         published
     }
 
-    async fn close(mut running: MeshNode<Id>) -> Result<(), CloseFailure> {
+    async fn withdraw(running: &mut MeshNode<Id>) {
         // Fence new acquisitions before the unbounded discovery withdrawal and route drain.
         running.mesh.end_placed_session(PlacedSessionEnd::Closed);
         let mut failure = running.withdraw_failure.take();
         if let Err(error) = running.withdraw().await {
             MeshCloseError::combine(&mut failure, error);
         }
+        if let Err(error) = running.mesh.close_job_exposures().await {
+            MeshCloseError::combine(&mut failure, error);
+        }
+        running.withdraw_failure = failure;
+    }
+
+    async fn close(mut running: MeshNode<Id>) -> Result<(), CloseFailure> {
+        Self::withdraw(&mut running).await;
+        let mut failure = running.withdraw_failure.take();
         if let Err(error) = running.mesh.close().await {
             MeshCloseError::combine(&mut failure, error);
         }
@@ -421,6 +438,41 @@ impl<A> Pooled<A> {
     }
 }
 
+impl<A, Select> FairPooled<A, Select> {
+    /// Make this fair worker pool callable by peers once registered.
+    pub fn expose(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed { registration: self }
+    }
+}
+
+impl<A> BatchPooled<A> {
+    /// Make this batching worker pool callable by peers once registered.
+    pub fn expose(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed { registration: self }
+    }
+}
+
+impl<Target, Select> RateLimited<Target, Select> {
+    /// Make this rate-limited actor callable by peers once registered. A
+    /// throttled peer receives the authenticated `RemoteCallError::Overloaded`.
+    #[allow(
+        private_bounds,
+        reason = "only the runtime starts registrations; applications choose among the provided registration kinds"
+    )]
+    pub fn expose(self) -> Exposed<Self>
+    where
+        Target: StartRegistration<Actor: RemoteActor>,
+    {
+        Exposed { registration: self }
+    }
+}
+
 impl<A> Supervised<A> {
     /// Make this supervised actor callable by peers once registered.
     pub fn expose(self) -> Exposed<Self>
@@ -522,16 +574,11 @@ where
     }
 }
 
-pub(super) struct KeyedDispatcher<Actor: KeyedRemoteActor, Target> {
-    pub(super) target: Target,
-    pub(super) actor: core::marker::PhantomData<fn() -> Actor>,
-}
-
-impl<Actor, Target> Responder for KeyedDispatcher<Actor, Target>
+impl<Actor, Key> Responder for KeyedPoolRef<Actor, Key>
 where
-    Actor: KeyedRemoteActor,
-    Target: KeyedActorTarget<Actor, Actor::RouteKey> + 'static,
+    Actor: KeyedRemoteActor<RouteKey = Key>,
     ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
 {
     type Error = DispatchError;
 
@@ -551,7 +598,37 @@ where
         &self,
         call: InboundCall,
     ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
-        Actor::dispatch_keyed(&self.target, call)
+        Actor::dispatch_keyed(self, call)
+    }
+}
+
+impl<Actor, Key, Factory> Responder for VirtualActors<Actor, Key, Factory>
+where
+    Factory: VirtualActorFactory<Actor, Key>,
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
+{
+    type Error = DispatchError;
+
+    fn failure(&self, error: &DispatchError) -> ResponderFailure {
+        error.failure()
+    }
+
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        Actor::operation_permission(method)
+    }
+
+    fn mutability(&self, method: &str) -> Option<OperationMutability> {
+        Actor::operation_mutability(method)
+    }
+
+    fn respond(
+        &self,
+        call: InboundCall,
+    ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
+        Actor::dispatch_keyed(self, call)
     }
 }
 
@@ -600,10 +677,7 @@ where
         started: &StartedKeyedPool<Actor, Key>,
         mesh: &Arc<Mesh<Id>>,
     ) -> Result<Option<Exposure>, MeshStartupError> {
-        let responder = KeyedDispatcher::<Actor, _> {
-            target: KeyedPoolRef::from_started(started, started.allocations().clone()),
-            actor: core::marker::PhantomData,
-        };
+        let responder = KeyedPoolRef::from_started(started, started.allocations().clone());
         mesh.expose(<Actor as RemoteProtocol>::PROTOCOL, responder)
             .await
             .map(Some)
@@ -626,11 +700,7 @@ where
     }
 }
 
-struct Dispatcher<A: RegisteredActor> {
-    actor: ActorRef<A>,
-}
-
-impl<A: RemoteActor> Responder for Dispatcher<A> {
+impl<A: RemoteActor> Responder for LocalClient<A> {
     type Error = DispatchError;
 
     fn failure(&self, error: &DispatchError) -> ResponderFailure {
@@ -649,7 +719,8 @@ impl<A: RemoteActor> Responder for Dispatcher<A> {
         &self,
         call: InboundCall,
     ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
-        A::dispatch(&self.actor, call)
+        let actor = ActorRef::<A>::from(self.clone());
+        async move { A::dispatch(&actor, call).await }
     }
 }
 
@@ -693,10 +764,8 @@ where
         started: &Started<R::Key>,
         mesh: &Arc<Mesh<Id>>,
     ) -> Result<Option<Exposure>, MeshStartupError> {
-        let responder = Dispatcher {
-            actor: ActorRef::<R::Key>::new(started.client.clone()),
-        };
-        mesh.expose(<R::Key as RemoteProtocol>::PROTOCOL, responder)
+        let responder: &LocalClient<R::Key> = started.client.as_ref();
+        mesh.expose(<R::Key as RemoteProtocol>::PROTOCOL, responder.clone())
             .await
             .map(Some)
     }
@@ -750,10 +819,9 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     where
         Identity: Meshed,
     {
-        RemoteRef::from_caller(
-            RemoteCaller::new(Arc::clone(Identity::mesh(&self.mesh)), peer, A::PROTOCOL)
-                .with_schema_version(A::SCHEMA_VERSION),
-        )
+        RemoteCaller::new(Arc::clone(Identity::mesh(&self.mesh)), peer, A::PROTOCOL)
+            .with_schema_version(A::SCHEMA_VERSION)
+            .into()
     }
 
     /// Build a bounded, compile-time read-only fan-out reference across `peers` (`QUERY-01..04`).
@@ -775,7 +843,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
             A::SCHEMA_VERSION,
             actor_operation_policy::<A>,
         )?;
-        Ok(RemoteFanOutRef::from_caller(caller))
+        Ok(caller.into())
     }
 }
 

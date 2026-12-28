@@ -5,10 +5,10 @@ use bombay::remote::{
     TopicSubscriberMatch,
 };
 use bombay::testing::SimulatedMeshIdentity;
+use bombay::time::timeout;
 use bombay::{RunningApp, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{env, fmt::Display, path::Path, process::ExitCode, time::Duration};
-use tokio::time::timeout;
 
 const SUBSCRIBER: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const PUBLISHER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -123,7 +123,7 @@ fn uncertain(cause: &dyn Display) -> ExitCode {
     ExitCode::from(2)
 }
 
-#[tokio::main]
+#[bombay::main]
 async fn main() -> ExitCode {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
     let [role, count, wait, address, certificates, secret] = arguments.as_slice() else {

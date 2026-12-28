@@ -1,18 +1,18 @@
 //! Stale restore readiness gate (`FAIL-09`, `C-09`): owned mirrors of the Layer 2a
 //! [`SnapshotRestoreFence`] inputs, the retained-authority port, and the
-//! [`RestoreReadiness`] token that [`super::ActiveGrantTable::seed_restored`] consumes.
+//! [`RestoreReadiness`] token that the active grant table consumes.
 
 use core::error::Error;
 use core::future::Future;
+use std::sync::Arc;
 
 use crate::domain::auth::{DeploymentId, IssuerAuthority, NodeAid, PrincipalAid};
-use crate::domain::durable::StreamHead;
+use crate::domain::durable::{StreamHead, StreamScope};
 use crate::domain::placement::{
     CredentialHead, CredentialScope, ExternalHistory, OwnershipEpoch, PlacementScope,
     RestoreCredential, RestoreHead, RestoreRefusal, RestoreRequest, RestoreScope, RestoreSnapshot,
     RestoreStream, SnapshotId, SnapshotRestoreFence,
 };
-use crate::ports::outbox::OwnedStreamScope;
 
 /// Identity of one authenticated immutable backup manifest (1 to [`Self::MAX_BYTES`] bytes).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,6 +51,61 @@ impl ManifestId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Owned stream identity crossing async port boundaries, the owned form of [`StreamScope`].
+///
+/// Clones share the identity bytes.
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OwnedStreamScope {
+    deployment: Arc<str>,
+    family: Arc<str>,
+    entity_id: Arc<[u8]>,
+}
+
+impl OwnedStreamScope {
+    /// Construct an owned stream identity.
+    pub fn new(
+        deployment: impl Into<Arc<str>>,
+        family: impl Into<Arc<str>>,
+        entity_id: impl Into<Arc<[u8]>>,
+    ) -> Self {
+        Self {
+            deployment: deployment.into(),
+            family: family.into(),
+            entity_id: entity_id.into(),
+        }
+    }
+
+    /// Borrow as a Layer 2a [`StreamScope`].
+    pub fn as_scope(&self) -> StreamScope<'_> {
+        StreamScope::new(&self.deployment, &self.family, &self.entity_id)
+    }
+
+    /// Borrow the deployment identifier.
+    #[must_use]
+    pub fn deployment(&self) -> &str {
+        &self.deployment
+    }
+
+    /// Borrow the aggregate or actor family name.
+    #[must_use]
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
+    /// Borrow the exact entity identifier bytes.
+    #[must_use]
+    pub fn entity_id(&self) -> &[u8] {
+        &self.entity_id
+    }
+}
+
+impl From<StreamScope<'_>> for OwnedStreamScope {
+    fn from(scope: StreamScope<'_>) -> Self {
+        Self::new(scope.deployment(), scope.family(), scope.entity_id())
     }
 }
 
@@ -127,7 +182,7 @@ pub enum RetainedRestore {
 ///
 /// `snapshot` only names what to read. An implementation must read every mark of
 /// [`OwnedRestoreHead`] from state the backup did not restore, and never copy one from
-/// `snapshot`: a copied mark always matches, which makes [`verify_restore`] vacuous.
+/// `snapshot`: a copied mark always matches, which makes `verify_restore` vacuous.
 pub trait RetainedRestoreAuthority: Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
 
@@ -174,38 +229,13 @@ impl RestoreReadiness {
     }
 }
 
-/// Why [`verify_restore`] returned no [`RestoreReadiness`].
+/// Why `verify_restore` returned no [`RestoreReadiness`].
 #[derive(Debug, thiserror::Error)]
 pub enum RestoreGateError<Cause: Error + Send + Sync + 'static> {
     #[error("retained restore authority unavailable")]
     Retained(#[source] Cause),
     #[error("restore refused: {0:?}")]
     Refused(RestoreRefusal),
-}
-
-/// Check `snapshot` against `authority`'s retained marks (`C-09`).
-///
-/// # Errors
-/// [`RestoreGateError::Retained`] when `authority` fails, and
-/// [`RestoreGateError::Refused`] when any mark differs or history is not reconciled.
-pub async fn verify_restore<Authority: RetainedRestoreAuthority>(
-    authority: &Authority,
-    snapshot: &OwnedRestoreSnapshot,
-) -> Result<RestoreReadiness, RestoreGateError<Authority::Error>> {
-    let retained = authority
-        .retained(snapshot)
-        .await
-        .map_err(RestoreGateError::Retained)?;
-    retained
-        .as_fence()
-        .check(&snapshot.as_request())
-        .map_err(RestoreGateError::Refused)?;
-    Ok(RestoreReadiness {
-        manifest: snapshot.manifest.clone(),
-        scope: snapshot.scope.clone(),
-        node: snapshot.node.clone(),
-        last_issued: snapshot.last_issued,
-    })
 }
 
 impl OwnedRestoreStream {
@@ -245,6 +275,20 @@ impl OwnedExternalHistory {
 }
 
 impl OwnedRestoreSnapshot {
+    /// The readiness this snapshot earns against the authority's `retained` marks.
+    pub(crate) fn readiness(
+        &self,
+        retained: &RetainedRestore,
+    ) -> Result<RestoreReadiness, RestoreRefusal> {
+        retained.as_fence().check(&self.as_request())?;
+        Ok(RestoreReadiness {
+            manifest: self.manifest.clone(),
+            scope: self.scope.clone(),
+            node: self.node.clone(),
+            last_issued: self.last_issued,
+        })
+    }
+
     fn as_request(&self) -> RestoreRequest<'_> {
         RestoreRequest {
             snapshot: RestoreSnapshot {

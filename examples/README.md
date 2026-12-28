@@ -12,6 +12,7 @@ Every example is a separate Cargo package that depends on `bombay-rs`. The
 | [`actor-templates`](actor-templates/src/main.rs) | `app.launch` with `ActorExt` policies | none |
 | [`axum`](axum/src/main.rs) | `App::serve` | `axum` |
 | [`durable-entity`](durable-entity/src/main.rs) | `App::store` and an `#[mnesis::aggregate]` over `mnesis-fjall` | `durable` |
+| [`durable-jobs`](durable-jobs/src/main.rs) | `App::job_queue`, `App::durable_state` and `App::pubsub` over `mnesis-inmemory` | `durable` |
 | [`remote-counter`](remote-counter/README.md) | Two programs over a remote node | `remote` |
 | [`remote-topic`](remote-topic/README.md) | Verified readings published between two programs | `remote` |
 
@@ -106,7 +107,21 @@ runs one `Bump` with `app.entity::<Counter, _>("counter").handle(Bump)`. It
 prints `committed <total>` from the returned `Decision::Changed` state; with
 `hold` it then waits to be killed. The test kills the program with `SIGKILL`
 twice and expects `committed 1`, `committed 2` and `committed 3` from three
-runs on one directory.
+runs on one directory. A directory written with Bombay 0.27 cannot be reused
+with 0.28.
+
+## `durable-jobs`
+
+`main` hosts four things on one in-memory store: the event-sourced `Account`,
+the durable state `Statement`, a hub of balances and the job queue `Payouts`,
+whose worker `Payer` receives the other three from the startup context. It
+enqueues one payout. The worker credits the account with
+`EntityRef::handle_job(&delivery, Credit(cents))`, which applies the job at most
+once however often it runs, replaces the statement with the resulting balance
+and publishes that balance. `main` reads it from its subscription, prints
+`alice holds 500 cents`, and finds the same balance in the stored statement.
+`mnesis-inmemory` forgets everything at exit; the
+[`durable-entity`](#durable-entity) store survives it.
 
 ## `remote-counter`
 
@@ -143,6 +158,7 @@ nix develop -c cargo run --locked -p bombay-example-keyed-pool
 nix develop -c cargo run --locked -p bombay-example-supervision
 nix develop -c cargo run --locked -p bombay-example-actor-templates
 nix develop -c cargo run --locked -p bombay-example-axum
+nix develop -c cargo run --locked -p bombay-example-durable-jobs
 nix develop -c cargo test --locked --manifest-path examples/durable-entity/Cargo.toml
 nix develop -c cargo test --locked -p bombay-example-remote-counter --test processes
 nix develop -c cargo test --locked -p bombay-example-remote-topic --test processes

@@ -38,6 +38,8 @@ suites=(
   diagnostics
   trybuild-group
   dx-audit
+  trap-signals
+  verify-antigame
 )
 
 # Too slow for every pull request (about 25 minutes). CI runs them nightly, on

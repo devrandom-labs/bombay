@@ -14,13 +14,18 @@ use mnesis_store::projection::Projector;
 
 #[cfg(feature = "durable")]
 use super::aggregate::HostedAggregate;
+#[cfg(feature = "durable")]
+use super::durable_state::HostedDurableState;
 use super::dynamic_supervisor::DynamicSupervisorEntry;
-use super::identity::ApplicationIdentity;
+#[cfg(feature = "durable")]
+use super::job_queue::HostedJobQueue;
 use super::keyed_pool::KeyedPooled;
 #[cfg(feature = "durable")]
 use super::projection::HostedProjection;
 #[cfg(feature = "durable")]
 use super::projection_sink::HostedProjectionSink;
+use super::pubsub::HostedPubSub;
+use super::rate_limited::RateLimited;
 use super::registration::StartRegistration;
 #[cfg(feature = "remote")]
 use super::remote::Meshed;
@@ -41,11 +46,13 @@ use super::table_projection::HostedTableProjection;
 use super::virtual_actors::VirtualActorsSpec;
 use super::{App, AppIdentity, Registrations, RunningApp, ShutdownError, StartupError};
 #[cfg(feature = "durable")]
-use crate::durable::{ProjectionSink, StateTableSchema, TableProjector};
+use crate::durable::{DurableState, ProjectionSink, StateTableSchema, TableProjector};
 use crate::http::{
     BoundLocalIpcAddr, LocalIpcBindError, LocalIpcEndpoint, LocalIpcServer, Router, bind_listener,
     serve_until_shutdown,
 };
+#[cfg(feature = "durable")]
+use crate::ports::job::JobQueueSchema;
 #[cfg(feature = "remote")]
 use crate::ports::topic::TopicCheckpointPort;
 
@@ -166,8 +173,18 @@ impl<Actor, Key> NonExposedSlot for KeyedPooled<Actor, Key> {}
 impl<Child, Key> NonExposedSlot for DynamicSupervisorEntry<Child, Key> {}
 impl<Actor, Key, Factory> NonExposedSlot for VirtualActorsSpec<Actor, Key, Factory> {}
 #[cfg(feature = "durable")]
-impl<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig> NonExposedSlot
-    for HostedAggregate<A, Backend, Codec, Authority, Snap, OutboxDrv, ReminderDrv, Mig>
+impl<A, Backend, Codec, Authority, Snap, Mig> NonExposedSlot
+    for HostedAggregate<A, Backend, Codec, Authority, Snap, Mig>
+{
+}
+#[cfg(feature = "durable")]
+impl<M: DurableState, Backend, Codec, Authority, Mig> NonExposedSlot
+    for HostedDurableState<M, Backend, Codec, Authority, Mig>
+{
+}
+#[cfg(feature = "durable")]
+impl<Q: JobQueueSchema, Worker, Sources, Backend, Codec, Authority, Mig> NonExposedSlot
+    for HostedJobQueue<Q, Worker, Sources, Backend, Codec, Authority, Mig>
 {
 }
 #[cfg(feature = "durable")]
@@ -206,12 +223,10 @@ impl<A, Payload, OnMessage, Checkpoints: TopicCheckpointPort, OnNotice> NonExpos
 {
 }
 impl<Members> NonExposedSlot for SupervisorGroup<Members> {}
-impl<Entry, EarlierEntries, Identity> NonExposedSlot
-    for DeferredRegistration<Entry, EarlierEntries, Identity>
-where
-    Entry: NonExposedSlot,
-    EarlierEntries: Registrations<Identity>,
-    Identity: ApplicationIdentity,
+impl<K, P> NonExposedSlot for HostedPubSub<K, P> {}
+impl<Actor, Key, Select> NonExposedSlot for RateLimited<KeyedPooled<Actor, Key>, Select> {}
+impl<Build, Binding, Entry: NonExposedSlot, Store> NonExposedSlot
+    for DeferredRegistration<Build, Binding, Entry, Store>
 {
 }
 

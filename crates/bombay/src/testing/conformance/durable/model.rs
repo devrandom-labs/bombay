@@ -1,45 +1,32 @@
-//! Conformance aggregate, v1->v2 upcasting codec, failing snapshot store,
-//! deterministic placement authority, and internal commit-fault wrapper.
+//! Conformance aggregate, v1->v2 upcasting codec, failing snapshot store, and
+//! deterministic placement authority.
 
 use core::convert::Infallible;
-use core::error::Error;
 use core::future::{Future, ready};
 use core::num::{NonZeroU32, NonZeroU64};
-use core::pin::Pin;
-use core::task::{Context, Poll};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures_util::Stream;
 use mnesis::{AggregateState, DomainEvent, Events, Handle, Id, Version};
 use mnesis_store::bytes::Bytes;
-use mnesis_store::envelope::EnvelopeError;
-use mnesis_store::inbox::{
-    AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
-    PolicyValue,
-};
 use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::upcasting::EventMorsel;
 use mnesis_store::{
-    AppendError, Decode, Encode, JsonCodec, PendingBatch, PersistedEnvelope, RawEventStore,
-    SchemaVersion, Store, StreamKey, pending_envelope,
+    Decode, Encode, ErrorProvenance, JsonCodec, PersistedEnvelope, SchemaVersion, StoreError,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::durable::HostingEpoch;
 use crate::durable::placement::{
     Affinity, Assignment, AssignmentRequest, Assignments, AuthorityTime, AuthorityView, Candidacy,
     Candidate, Durability, FamilyPolicy, Holder, Ownership, PlacementClaim, PlacementMode,
     PlacementPolicy, PlacementRead, PlacementReadError, PlacementRequest, PlacementRow,
     PlacementScope, ReplicationMode, Resources, SourceFreeze,
 };
-use crate::durable::{HostingEpoch, SharedError};
 use crate::ports::identity::{
     DeploymentId, PrincipalAid, ProtocolName, RuntimeSessionId, ScopedActorId, TenantId,
 };
-
-use super::DurableConformanceFailure;
 
 // =============================================================================
 // Conformance Aggregate (LedgerAccount) & Legacy v1 Aggregate (LegacyAccount)
@@ -49,6 +36,35 @@ use super::DurableConformanceFailure;
 pub(super) enum LedgerEvent {
     Credited(u64),
     Debited(u64),
+    /// Asks for two jobs, `first` before `second`.
+    TransfersOrdered {
+        first: u64,
+        second: u64,
+    },
+    /// Asks for the account's one timer job, replacing any earlier one.
+    TimerSet {
+        amount: u64,
+        plan: TimerPlan,
+    },
+    /// Cancels the account's timer job.
+    TimerCleared,
+}
+
+/// When an account's timer fires, in milliseconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) enum TimerPlan {
+    Once {
+        due: u64,
+    },
+    SkippingMissed {
+        first: u64,
+        period: NonZeroU64,
+    },
+    ReplayingMissed {
+        first: u64,
+        period: NonZeroU64,
+        limit: NonZeroU32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +93,12 @@ impl AggregateState for AccountState {
                 balance: self.balance.saturating_sub(*amount),
                 applied: self.applied.saturating_add(1),
             },
+            LedgerEvent::TransfersOrdered { .. }
+            | LedgerEvent::TimerSet { .. }
+            | LedgerEvent::TimerCleared => Self {
+                applied: self.applied.saturating_add(1),
+                ..self
+            },
         }
     }
 }
@@ -101,6 +123,54 @@ pub(super) struct DoubleCredit {
 pub(super) struct Debit(pub(super) u64);
 
 pub(super) struct NoOpCommand;
+
+/// Order two transfers the balance can cover one at a time. Two zero amounts
+/// change nothing.
+pub(super) struct OrderTransfers {
+    pub(super) first: u64,
+    pub(super) second: u64,
+}
+
+pub(super) struct SetTimer {
+    pub(super) amount: u64,
+    pub(super) plan: TimerPlan,
+}
+
+pub(super) struct ClearTimer;
+
+impl Handle<OrderTransfers> for LedgerAccount {
+    fn handle(
+        state: &AccountState,
+        OrderTransfers { first, second }: OrderTransfers,
+    ) -> Result<Option<Events<LedgerEvent>>, InsufficientBalance> {
+        let requested = first.max(second);
+        if requested > state.balance {
+            return Err(InsufficientBalance {
+                balance: state.balance,
+                requested,
+            });
+        }
+        Ok((requested > 0).then(|| Events::new(LedgerEvent::TransfersOrdered { first, second })))
+    }
+}
+
+impl Handle<SetTimer> for LedgerAccount {
+    fn handle(
+        _: &AccountState,
+        SetTimer { amount, plan }: SetTimer,
+    ) -> Result<Option<Events<LedgerEvent>>, InsufficientBalance> {
+        Ok(Some(Events::new(LedgerEvent::TimerSet { amount, plan })))
+    }
+}
+
+impl Handle<ClearTimer> for LedgerAccount {
+    fn handle(
+        _: &AccountState,
+        ClearTimer: ClearTimer,
+    ) -> Result<Option<Events<LedgerEvent>>, InsufficientBalance> {
+        Ok(Some(Events::new(LedgerEvent::TimerCleared)))
+    }
+}
 
 impl Handle<Credit> for LedgerAccount {
     fn handle(
@@ -250,6 +320,12 @@ pub(super) enum SnapshotFailure {
     CommitUnavailable,
     #[error("injected snapshot hydrate failure")]
     HydrateUnavailable,
+}
+
+impl StoreError for SnapshotFailure {
+    fn provenance(&self) -> ErrorProvenance {
+        ErrorProvenance::Store
+    }
 }
 
 pub(super) struct FailingSnapshotStore {
@@ -611,348 +687,4 @@ pub(super) fn conformance_holder(runtime_label: &str) -> Result<Holder, String> 
     let runtime = RuntimeSessionId::try_from(Box::<str>::from(runtime_label))
         .map_err(|err| format!("invalid conformance runtime session id: {err:?}"))?;
     Ok(Holder { node, runtime })
-}
-
-// =============================================================================
-// Internal CommitFaultStore (DUR-07 & DUR-18)
-// =============================================================================
-
-#[derive(Debug, thiserror::Error)]
-pub(super) enum CommitFaultError {
-    #[error("inner store failed: {0}")]
-    Inner(#[source] SharedError),
-    #[error("injected uncertain store failure")]
-    InjectedUncertainty,
-    #[error("fault store failed to encode external event")]
-    Encode(#[source] serde_json::Error),
-    #[error("fault store failed to build envelope")]
-    Envelope(#[source] EnvelopeError),
-    #[error("internal fault store setup error: {0}")]
-    Internal(String),
-    #[error("unexpected append error from inner store: {0}")]
-    OtherAppend(String),
-}
-
-pub(super) fn extract_commit_fault_error<SetupError, StoreError>(
-    cause: SharedError,
-) -> DurableConformanceFailure<SetupError, StoreError> {
-    match cause.downcast_ref::<CommitFaultError>() {
-        Some(CommitFaultError::InjectedUncertainty) => {
-            DurableConformanceFailure::InvariantViolated {
-                detail: String::from(
-                    "unexpected injected uncertainty surfaced outside fault probe",
-                ),
-            }
-        }
-        Some(CommitFaultError::Encode(err)) => DurableConformanceFailure::InvariantViolated {
-            detail: format!("internal commit fault event encoding failed: {err}"),
-        },
-        Some(CommitFaultError::Envelope(err)) => DurableConformanceFailure::InvariantViolated {
-            detail: format!("internal commit fault envelope encoding failed: {err}"),
-        },
-        Some(CommitFaultError::Internal(detail) | CommitFaultError::OtherAppend(detail)) => {
-            DurableConformanceFailure::InvariantViolated {
-                detail: detail.clone(),
-            }
-        }
-        Some(CommitFaultError::Inner(inner)) => {
-            DurableConformanceFailure::EntityStore(inner.clone())
-        }
-        None => DurableConformanceFailure::EntityStore(cause),
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum CommitFaultMode {
-    PassThrough,
-    CommitThenFail,
-    FailBeforeCommit,
-    InjectExternalConflict { amount: u64 },
-    LagPolicyHead { lagged_head: Option<Version> },
-    ReturnCommitHeadRegressed { actual: Option<Version> },
-}
-
-#[derive(Clone)]
-pub(super) struct CommitFaultController {
-    mode: Arc<Mutex<CommitFaultMode>>,
-}
-
-impl CommitFaultController {
-    pub(super) fn arm(&self, mode: CommitFaultMode) {
-        *self.mode.lock() = mode;
-    }
-
-    pub(super) fn disarm(&self) {
-        *self.mode.lock() = CommitFaultMode::PassThrough;
-    }
-
-    fn current(&self) -> CommitFaultMode {
-        self.mode.lock().clone()
-    }
-}
-
-pub(super) struct CommitFaultEventStream<Inner> {
-    inner: Pin<Box<Inner>>,
-}
-
-impl<Inner, StoreError> Stream for CommitFaultEventStream<Inner>
-where
-    Inner: Stream<Item = Result<PersistedEnvelope, StoreError>> + Send + 'static,
-    StoreError: Error + Send + Sync + 'static,
-{
-    type Item = Result<PersistedEnvelope, CommitFaultError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx).map(|opt| {
-            opt.map(|res| res.map_err(|err| CommitFaultError::Inner(SharedError::new(err))))
-        })
-    }
-}
-
-pub(super) struct CommitFaultAllStream<Inner> {
-    inner: Pin<Box<Inner>>,
-}
-
-impl<Inner, Position, StoreError> Stream for CommitFaultAllStream<Inner>
-where
-    Inner: Stream<Item = Result<(Position, StreamKey, PersistedEnvelope), StoreError>>
-        + Send
-        + 'static,
-    StoreError: Error + Send + Sync + 'static,
-{
-    type Item = Result<(Position, StreamKey, PersistedEnvelope), CommitFaultError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx).map(|opt| {
-            opt.map(|res| res.map_err(|err| CommitFaultError::Inner(SharedError::new(err))))
-        })
-    }
-}
-
-pub(super) struct CommitFaultStore<Backend> {
-    inner: Store<Backend>,
-    controller: CommitFaultController,
-}
-
-impl<Backend> CommitFaultStore<Backend> {
-    pub(super) fn new(inner: Store<Backend>) -> Self {
-        let controller = CommitFaultController {
-            mode: Arc::new(Mutex::new(CommitFaultMode::PassThrough)),
-        };
-        Self { inner, controller }
-    }
-
-    pub(super) fn controller(&self) -> CommitFaultController {
-        self.controller.clone()
-    }
-}
-
-fn map_append_error<StoreError>(err: AppendError<StoreError>) -> AppendError<CommitFaultError>
-where
-    StoreError: Error + Send + Sync + 'static,
-{
-    match err {
-        AppendError::Conflict {
-            stream_id,
-            expected,
-            actual,
-        } => AppendError::Conflict {
-            stream_id,
-            expected,
-            actual,
-        },
-        AppendError::Store(cause) => {
-            AppendError::Store(CommitFaultError::Inner(SharedError::new(cause)))
-        }
-        other => AppendError::Store(CommitFaultError::OtherAppend(format!("{other}"))),
-    }
-}
-
-impl<Backend: RawEventStore + 'static> RawEventStore for CommitFaultStore<Backend> {
-    type Error = CommitFaultError;
-    type Stream = CommitFaultEventStream<Backend::Stream>;
-    type AllPosition = Backend::AllPosition;
-    type AllStream = CommitFaultAllStream<Backend::AllStream>;
-
-    async fn append(
-        &self,
-        id: &StreamKey,
-        expected_version: Option<Version>,
-        batch: PendingBatch<'_>,
-    ) -> Result<Self::AllPosition, AppendError<Self::Error>> {
-        self.inner
-            .raw()
-            .append(id, expected_version, batch)
-            .await
-            .map_err(map_append_error)
-    }
-
-    async fn read_stream(
-        &self,
-        id: &StreamKey,
-        from: Version,
-    ) -> Result<Self::Stream, Self::Error> {
-        let stream = self
-            .inner
-            .raw()
-            .read_stream(id, from)
-            .await
-            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))?;
-        Ok(CommitFaultEventStream {
-            inner: Box::pin(stream),
-        })
-    }
-
-    async fn read_all(
-        &self,
-        from: Option<Self::AllPosition>,
-    ) -> Result<Self::AllStream, Self::Error> {
-        let stream = self
-            .inner
-            .raw()
-            .read_all(from)
-            .await
-            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))?;
-        Ok(CommitFaultAllStream {
-            inner: Box::pin(stream),
-        })
-    }
-}
-
-impl<Backend: CommandInbox + 'static> CommandInbox for CommitFaultStore<Backend> {
-    async fn transfer_authority(
-        &self,
-        stream: &StreamKey,
-        expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, Self::Error> {
-        self.inner
-            .raw()
-            .transfer_authority(stream, expected)
-            .await
-            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))
-    }
-
-    async fn lookup_command(
-        &self,
-        stream: &StreamKey,
-        key: CommandKey,
-    ) -> Result<CommandLookup<Self::AllPosition>, Self::Error> {
-        self.inner
-            .raw()
-            .lookup_command(stream, key)
-            .await
-            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))
-    }
-
-    async fn commit_command(
-        &self,
-        stream: &StreamKey,
-        write: CommandWrite<'_>,
-    ) -> Result<CommandCommit<Self::AllPosition>, AppendError<Self::Error>> {
-        self.inner
-            .raw()
-            .commit_command(stream, write)
-            .await
-            .map_err(map_append_error)
-    }
-}
-
-impl<Backend: PolicyInbox + 'static> PolicyInbox for CommitFaultStore<Backend> {
-    async fn read_policy(
-        &self,
-        stream: &StreamKey,
-        key: Option<CommandKey>,
-    ) -> Result<PolicyRead<Self::AllPosition>, Self::Error> {
-        let mut read = self
-            .inner
-            .raw()
-            .read_policy(stream, key)
-            .await
-            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))?;
-        if let CommitFaultMode::LagPolicyHead { lagged_head } = self.controller.current() {
-            read.head = lagged_head;
-        }
-        Ok(read)
-    }
-
-    async fn compare_policy(
-        &self,
-        stream: &StreamKey,
-        expected: Option<PolicyRevision>,
-        value: PolicyValue,
-    ) -> Result<PolicyChange, Self::Error> {
-        self.inner
-            .raw()
-            .compare_policy(stream, expected, value)
-            .await
-            .map_err(|err| CommitFaultError::Inner(SharedError::new(err)))
-    }
-
-    async fn commit_guarded(
-        &self,
-        stream: &StreamKey,
-        expected_policy: Option<PolicyRevision>,
-        write: GuardedWrite<'_>,
-    ) -> Result<GuardedCommit<Self::AllPosition>, AppendError<Self::Error>> {
-        match self.controller.current() {
-            CommitFaultMode::PassThrough | CommitFaultMode::LagPolicyHead { .. } => self
-                .inner
-                .raw()
-                .commit_guarded(stream, expected_policy, write)
-                .await
-                .map_err(map_append_error),
-            CommitFaultMode::FailBeforeCommit => {
-                Err(AppendError::Store(CommitFaultError::InjectedUncertainty))
-            }
-            CommitFaultMode::CommitThenFail => {
-                let committed = self
-                    .inner
-                    .raw()
-                    .commit_guarded(stream, expected_policy, write)
-                    .await
-                    .map_err(map_append_error)?;
-                drop(committed);
-                Err(AppendError::Store(CommitFaultError::InjectedUncertainty))
-            }
-            CommitFaultMode::InjectExternalConflict { amount } => {
-                let next_version = match write.expected {
-                    Some(prev) => prev.next().ok_or_else(|| {
-                        AppendError::Store(CommitFaultError::Internal(String::from(
-                            "external conflict probe version overflowed",
-                        )))
-                    })?,
-                    None => Version::INITIAL,
-                };
-                let encoded = JsonCodec::default()
-                    .encode(&LedgerEvent::Credited(amount))
-                    .map_err(|err| AppendError::Store(CommitFaultError::Encode(err)))?;
-                let external_env = pending_envelope(next_version)
-                    .event_type("Credited")
-                    .payload(encoded)
-                    .schema_version(SchemaVersion::INITIAL)
-                    .build()
-                    .map_err(|err| AppendError::Store(CommitFaultError::Envelope(err)))?;
-                let batch =
-                    PendingBatch::new(core::slice::from_ref(&external_env)).ok_or_else(|| {
-                        AppendError::Store(CommitFaultError::Internal(String::from(
-                            "external conflict probe single-envelope batch was empty",
-                        )))
-                    })?;
-                let _ = self
-                    .inner
-                    .raw()
-                    .append(stream, write.expected, batch)
-                    .await
-                    .map_err(map_append_error)?;
-                self.inner
-                    .raw()
-                    .commit_guarded(stream, expected_policy, write)
-                    .await
-                    .map_err(map_append_error)
-            }
-            CommitFaultMode::ReturnCommitHeadRegressed { actual } => {
-                Ok(GuardedCommit::HeadRegressed { actual })
-            }
-        }
-    }
 }

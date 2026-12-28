@@ -38,7 +38,7 @@ pub(crate) use family::HydrationTiming;
 pub(crate) use family::{Entities, EntityDefinition, EntityMetricState, InstalledEntityFamily};
 pub use family::{
     EntityActivationError, EntityCapacity, EntityCapacityError, EntityMetrics,
-    EntityRetirementFailure,
+    EntityRetirementFailure, ResidentRetention,
 };
 pub(crate) use lifecycle::SlotEffect;
 pub use lifecycle::{
@@ -56,7 +56,7 @@ pub use retirement::{
 };
 pub use runtime::{
     Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, FenceFailure,
-    LocalEntityRuntime, Passivation, Revocation,
+    LocalEntityRuntime, Passivation, Residency, Revocation,
 };
 
 /// A stable, typed identifier for a logical entity.

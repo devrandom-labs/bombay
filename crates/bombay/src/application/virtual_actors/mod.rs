@@ -16,17 +16,15 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 use core::time::Duration;
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
 
 use behavior::{
     BehaviorBase, BehaviorSettlements, BirthMode, ClassifySettlement, Here, InjectEvent, Inside,
     Never, Protocol,
 };
-use behavior_actors::{ShutdownRequested, StopOnShutdown};
-use parking_lot::Mutex;
+use behavior_actors::ShutdownRequested;
 use tokio::task::JoinError;
+use tokio::time::Instant as TokioInstant;
 
 use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, LocalTrySendError, MessageOf, ProtocolOf,
@@ -38,20 +36,24 @@ use super::inspect::EntityFamilyKind;
 use super::registration::{
     Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
 };
-use super::routed::{RoutedSubmission, RoutedTarget};
+use super::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
 use super::{App, AppIdentity, Custody, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, Entities, EntityCapacity, EntityDefinition,
     EntityId, InstalledEntityFamily, NativeEntity, Passivation, Refusal,
 };
+use crate::local::mailbox::MailboxCapacity;
 use crate::local::reply::Reply;
 use crate::terminal::{ActorFailureAssessment, ActorRetirementReport, RetiredFamily};
 
 #[cfg(feature = "remote")]
 mod exposure;
+mod ledger;
 #[cfg(feature = "remote")]
 pub use exposure::ExposedVirtualActors;
+pub use ledger::LedgerOverflow;
+use ledger::{RestartLedger, VirtualHydrationError};
 
 /// Per-key fault-recovery policy for [`VirtualActors`] (`B15`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,11 +94,15 @@ pub struct VirtualActorPolicy {
     capacity: NonZeroUsize,
     idle_passivate_after: Option<Duration>,
     recovery: VirtualActorRecovery,
+    crash_ledger: Option<NonZeroUsize>,
+    ledger_overflow: LedgerOverflow,
 }
 
 impl VirtualActorPolicy {
     /// Default maximum simultaneously active virtual actor keys (1,024).
     pub const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1_023);
+
+    const RECORDED_PER_ACTIVE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
     /// Standard virtual actor policy: 1,024 max active keys, `OneForOne` restart
     /// recovery (`3` restarts / `5s`), and manual passivation until configured.
@@ -105,6 +111,8 @@ impl VirtualActorPolicy {
             capacity: Self::DEFAULT_CAPACITY,
             idle_passivate_after: None,
             recovery: VirtualActorRecovery::standard(),
+            crash_ledger: None,
+            ledger_overflow: LedgerOverflow::RefuseUntracked,
         }
     }
 
@@ -127,6 +135,19 @@ impl VirtualActorPolicy {
         self
     }
 
+    /// Record the crashes of at most `keys` keys, instead of four for each
+    /// active key [`capacity`](Self::capacity) allows.
+    pub const fn crash_ledger(mut self, keys: NonZeroUsize) -> Self {
+        self.crash_ledger = Some(keys);
+        self
+    }
+
+    /// Select what happens once the crash ledger is full.
+    pub const fn ledger_overflow(mut self, overflow: LedgerOverflow) -> Self {
+        self.ledger_overflow = overflow;
+        self
+    }
+
     /// Configured maximum active key capacity.
     #[must_use]
     pub const fn entry_capacity(&self) -> NonZeroUsize {
@@ -137,6 +158,18 @@ impl VirtualActorPolicy {
     #[must_use]
     pub const fn idle_timeout(&self) -> Option<Duration> {
         self.idle_passivate_after
+    }
+
+    /// The most crashed keys the family records.
+    #[must_use]
+    pub const fn crash_ledger_capacity(&self) -> NonZeroUsize {
+        match self.crash_ledger {
+            Some(keys) => keys,
+            None => match self.capacity.checked_mul(Self::RECORDED_PER_ACTIVE) {
+                Some(keys) => keys,
+                None => self.capacity,
+            },
+        }
     }
 
     /// Configured recovery policy.
@@ -184,104 +217,11 @@ impl<Actor: Default + 'static, Key> VirtualActorFactory<Actor, Key>
     }
 }
 
-/// Bounded per-key `OneForOne` crash-window restart budget (`M5`).
-struct VirtualRestartLedger<Key> {
-    max_keys: usize,
-    crashes: Mutex<CrashLedgerState<Key>>,
-}
-
-struct CrashLedgerState<Key> {
-    entries: HashMap<Key, VecDeque<Instant>>,
-    order: VecDeque<Key>,
-}
-
-impl<Key: Clone + Eq + Hash> VirtualRestartLedger<Key> {
-    fn new(max_keys: usize) -> Self {
-        Self {
-            max_keys: max_keys.max(64),
-            crashes: Mutex::new(CrashLedgerState {
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-            }),
-        }
-    }
-
-    fn allow_activation(&self, key: &Key, recovery: VirtualActorRecovery) -> bool {
-        let mut state = self.crashes.lock();
-        let Some(history) = state.entries.get_mut(key) else {
-            return true;
-        };
-        match recovery {
-            VirtualActorRecovery::NoRestart => history.is_empty(),
-            VirtualActorRecovery::OneForOne {
-                max_restarts,
-                window,
-            } => {
-                let now = Instant::now();
-                while let Some(&oldest) = history.front() {
-                    if now.saturating_duration_since(oldest) >= window {
-                        history.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                let allowed = history.len() <= usize::try_from(max_restarts).unwrap_or(usize::MAX);
-                if history.is_empty() {
-                    state.entries.remove(key);
-                    state.order.retain(|queued| queued != key);
-                }
-                allowed
-            }
-        }
-    }
-
-    fn record_crash(&self, key: &Key, recovery: VirtualActorRecovery) {
-        let now = Instant::now();
-        let mut state = self.crashes.lock();
-        if !state.entries.contains_key(key) {
-            if let VirtualActorRecovery::OneForOne { window, .. } = recovery
-                && state.entries.len() >= self.max_keys
-            {
-                let CrashLedgerState { entries, order } = &mut *state;
-                entries.retain(|_, hist| {
-                    while let Some(&oldest) = hist.front() {
-                        if now.saturating_duration_since(oldest) >= window {
-                            hist.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    !hist.is_empty()
-                });
-                order.retain(|queued| entries.contains_key(queued));
-            }
-            while state.entries.len() >= self.max_keys {
-                let Some(evicted) = state.order.pop_front() else {
-                    break;
-                };
-                state.entries.remove(&evicted);
-            }
-            state.order.push_back(key.clone());
-        }
-        let history = state.entries.entry(key.clone()).or_default();
-        if let VirtualActorRecovery::OneForOne { window, .. } = recovery {
-            while let Some(&oldest) = history.front() {
-                if now.saturating_duration_since(oldest) >= window {
-                    history.pop_front();
-                } else {
-                    break;
-                }
-            }
-        }
-        history.push_back(now);
-    }
-}
-
 /// Blanket witness that a wrapped virtual actor stack satisfies every native
 /// [`EntityDefinition::Behavior`] contract with the actor's exact protocol.
-pub(crate) trait VirtualEntityBehavior<P: Protocol<Addr = MailAddr, Msg: Send + 'static>>:
+pub(crate) trait VirtualEntityBehavior:
     BehaviorSettlements<
-        Protocol = P,
+        Protocol: Protocol<Addr = MailAddr, Msg: Send + 'static>,
         Event: InjectEvent<ShutdownRequested, Here> + Send + 'static,
         Sends: Send + 'static,
         Error: Send + 'static,
@@ -297,11 +237,9 @@ pub(crate) trait VirtualEntityBehavior<P: Protocol<Addr = MailAddr, Msg: Send + 
 {
 }
 
-impl<B, P> VirtualEntityBehavior<P> for B
-where
-    P: Protocol<Addr = MailAddr, Msg: Send + 'static>,
+impl<B> VirtualEntityBehavior for B where
     B: BehaviorSettlements<
-            Protocol = P,
+            Protocol: Protocol<Addr = MailAddr, Msg: Send + 'static>,
             Event: InjectEvent<ShutdownRequested, Here> + Send + 'static,
             Sends: Send + 'static,
             Error: Send + 'static,
@@ -313,50 +251,51 @@ where
         > + BehaviorBase
         + NativeEntity
         + Send
-        + 'static,
+        + 'static
 {
-}
-
-/// Hydration refusal when a key has exhausted its `OneForOne` / `NoRestart` budget.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum VirtualHydrationError {
-    RestartBudgetExhausted,
 }
 
 /// Entity family definition driving [`VirtualActors`] directly on [`InstalledEntityFamily`].
-pub(crate) struct VirtualEntityDefinition<Actor: RegisteredActor, Key> {
+pub(crate) struct VirtualEntityDefinition<Actor: RegisteredActor, Key, Factory> {
     policy: VirtualActorPolicy,
-    factory: Box<dyn VirtualActorFactory<Actor, Key>>,
-    ledger: VirtualRestartLedger<Key>,
+    factory: Factory,
+    ledger: RestartLedger<Key>,
+    actor: PhantomData<fn() -> Actor>,
 }
 
-impl<Actor, Key> EntityDefinition for VirtualEntityDefinition<Actor, Key>
+impl<Actor, Key, Factory> EntityDefinition for VirtualEntityDefinition<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
     type Id = Key;
-    type Behavior = StopOnShutdown<BehaviorOf<Actor>>;
+    type Behavior = BehaviorOf<Actor>;
     type HydrationError = VirtualHydrationError;
 
     fn hydrate(
         &self,
         id: EntityId<Self::Id>,
     ) -> impl Future<Output = Result<Self::Behavior, Self::HydrationError>> + Send {
-        if !self
-            .ledger
-            .allow_activation(id.get(), self.policy.recovery_policy())
-        {
-            return core::future::ready(Err(VirtualHydrationError::RestartBudgetExhausted));
-        }
-        let inner = self.factory.create(id.get()).into_behavior();
-        core::future::ready(Ok(StopOnShutdown::new(inner)))
+        core::future::ready(
+            self.ledger
+                .allow_activation(
+                    id.get(),
+                    self.policy.recovery_policy(),
+                    TokioInstant::now().into_std(),
+                )
+                .map(|()| self.factory.create(id.get()).into_behavior()),
+        )
     }
 
     fn idle_timeout(&self) -> Option<Duration> {
         self.policy.idle_timeout()
+    }
+
+    fn mailbox(&self, configured: MailboxCapacity) -> MailboxCapacity {
+        Actor::MAILBOX_LANES.mailbox(configured)
     }
 
     fn retired(
@@ -367,8 +306,11 @@ where
         report: ActorRetirementReport,
     ) {
         if joined.is_err() || report.failures() == ActorFailureAssessment::FailuresFound {
-            self.ledger
-                .record_crash(id.get(), self.policy.recovery_policy());
+            self.ledger.record_crash(
+                id.get(),
+                self.policy.recovery_policy(),
+                TokioInstant::now().into_std(),
+            );
         }
     }
 }
@@ -399,6 +341,8 @@ impl<Actor: Default, Key> VirtualActorsSpec<Actor, Key, DefaultVirtualFactory<Ac
 }
 
 impl<Actor, Key, Factory> VirtualActorsSpec<Actor, Key, Factory> {
+    const MAX_CONCURRENT_HYDRATIONS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
+
     /// Build a virtual actor registration with an explicit per-key `factory`.
     #[must_use]
     pub fn with_factory(policy: VirtualActorPolicy, factory: Factory) -> Self {
@@ -434,14 +378,15 @@ where
     }
 }
 
-pub(crate) struct StartedVirtualActors<Actor, Key>
+pub(crate) struct StartedVirtualActors<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
-    entities: Entities<VirtualEntityDefinition<Actor, Key>>,
+    entities: Entities<VirtualEntityDefinition<Actor, Key, Factory>>,
     allocations: ApplicationAddresses,
 }
 
@@ -451,10 +396,10 @@ where
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
     Factory: VirtualActorFactory<Actor, Key>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
     type Key = VirtualActorsKey<Actor, Key>;
-    type Started = StartedVirtualActors<Actor, Key>;
+    type Started = StartedVirtualActors<Actor, Key, Factory>;
     type Start = Standalone;
 }
 
@@ -464,7 +409,7 @@ where
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
     Factory: VirtualActorFactory<Actor, Key>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
     Identity: AppIdentity,
 {
     fn check(&self) -> Result<(), StartupRefusal> {
@@ -477,13 +422,24 @@ where
         _identity: &'a Identity::Running,
     ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + 'a {
         let residents = self.policy.entry_capacity();
-        let max_hydrations = NonZeroUsize::new(64).expect("64 is non-zero");
-        let capacity = EntityCapacity::new(residents.min(max_hydrations), residents)
-            .unwrap_or_else(|_| EntityCapacity::standard());
-        let definition = VirtualEntityDefinition::<Actor, Key> {
+        let hydrations = residents.min(Self::MAX_CONCURRENT_HYDRATIONS);
+        let definition = VirtualEntityDefinition {
             policy: self.policy,
-            factory: Box::new(self.factory),
-            ledger: VirtualRestartLedger::new(residents.get().saturating_mul(4)),
+            factory: self.factory,
+            ledger: RestartLedger::new(
+                self.policy.crash_ledger_capacity(),
+                self.policy.ledger_overflow,
+            ),
+            actor: PhantomData,
+        };
+        let capacity = match EntityCapacity::new(hydrations, residents) {
+            Ok(capacity) => capacity,
+            Err(error) => {
+                return core::future::ready(Err(StartupRefusal::EntityCapacity {
+                    entity: type_name::<Actor>(),
+                    error,
+                }));
+            }
         };
         let installed = InstalledEntityFamily::install(
             definition,
@@ -502,11 +458,11 @@ where
         };
         custody.retire_family(
             family,
-            Box::new(move || {
+            Box::new(move |deadline| {
                 Box::pin(async move {
                     RetiredFamily::new::<VirtualActorsKey<Actor, Key>, Key>(
                         family_name,
-                        installed.retire().await,
+                        installed.retire(deadline).await,
                     )
                 })
             }),
@@ -523,14 +479,15 @@ where
     private_bounds,
     reason = "virtual actor behaviors must be launchable on the application runtime"
 )]
-pub struct VirtualActors<Actor, Key>
+pub struct VirtualActors<Actor, Key, Factory = DefaultVirtualFactory<Actor>>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
-    entities: Entities<VirtualEntityDefinition<Actor, Key>>,
+    entities: Entities<VirtualEntityDefinition<Actor, Key, Factory>>,
     allocations: ApplicationAddresses,
 }
 
@@ -538,12 +495,13 @@ where
     private_bounds,
     reason = "virtual actor behaviors must be launchable on the application runtime"
 )]
-impl<Actor, Key> Clone for VirtualActors<Actor, Key>
+impl<Actor, Key, Factory> Clone for VirtualActors<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
     fn clone(&self) -> Self {
         Self {
@@ -557,12 +515,13 @@ where
     private_bounds,
     reason = "virtual actor behaviors must be launchable on the application runtime"
 )]
-impl<Actor, Key> fmt::Debug for VirtualActors<Actor, Key>
+impl<Actor, Key, Factory> fmt::Debug for VirtualActors<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -573,80 +532,112 @@ where
     }
 }
 
-struct VirtualKeyBinding<Actor, Key>
+struct VirtualKeyBinding<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
-    entities: Entities<VirtualEntityDefinition<Actor, Key>>,
+    entities: Entities<VirtualEntityDefinition<Actor, Key, Factory>>,
     key: Key,
 }
 
-impl<Actor, Key> RoutedTarget<MessageOf<Actor>> for VirtualKeyBinding<Actor, Key>
+impl<Actor, Key, Factory> RoutedTarget<MessageOf<Actor>> for VirtualKeyBinding<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
-    fn submit(
-        &self,
-        origin: MailAddr,
-        call: MessageOf<Actor>,
-        refusal: Reply<LocalCallError>,
-    ) -> RoutedSubmission<'_> {
+    fn submit(&self, submission: CallSubmission<MessageOf<Actor>>) -> RoutedSubmission<'_> {
         Box::pin(async move {
+            let CallSubmission {
+                origin,
+                priority,
+                call,
+                refusal,
+            } = submission;
             let entity = self.entities.entity(self.key.clone());
-            match entity.admit_from(origin, call).await {
+            match entity.admit_at(priority, origin, call).await {
                 Ok(()) => Ok(()),
                 Err(AdmissionFailure::Refused {
                     command,
                     reason: Refusal::Unavailable,
                 }) => {
                     let _passivate = self.entities.passivate(&self.key);
-                    if entity.admit_from(origin, command).await.is_ok() {
-                        Ok(())
-                    } else {
-                        refusal.respond(LocalCallError::Closed).publish();
-                        Err(LocalCallError::Closed)
-                    }
+                    entity
+                        .admit_at(priority, origin, command)
+                        .await
+                        .map_err(|refused| unadmitted(&refused, refusal))
                 }
-                Err(_) => {
-                    refusal.respond(LocalCallError::Closed).publish();
-                    Err(LocalCallError::Closed)
-                }
+                Err(refused) => Err(unadmitted(&refused, refusal)),
             }
         })
     }
+}
 
+impl<Actor, Key, Factory> AttemptTarget<MessageOf<Actor>> for VirtualKeyBinding<Actor, Key, Factory>
+where
+    Factory: VirtualActorFactory<Actor, Key>,
+    Actor: RegisteredActor,
+    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
+    Key: Clone + Eq + Hash + Send + Sync + 'static,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
+{
     fn try_submit(
         &self,
-        origin: MailAddr,
-        call: MessageOf<Actor>,
-        _refusal: Reply<LocalCallError>,
+        submission: CallSubmission<MessageOf<Actor>>,
     ) -> Result<(), LocalTrySendError<MessageOf<Actor>>> {
+        let CallSubmission {
+            origin,
+            priority,
+            call,
+            refusal: _,
+        } = submission;
         let entity = self.entities.entity(self.key.clone());
-        entity
-            .try_admit_from(origin, call)
-            .map_err(|refused| match refused {
+        match entity.try_admit_at(priority, origin, call) {
+            // An abandoned command left the caller's hands: like any later
+            // activation failure, its loss is not reported here.
+            Ok(()) | Err(AdmissionFailure::Abandoned) => Ok(()),
+            Err(
                 AdmissionFailure::Refused {
                     command,
                     reason: Refusal::Shutdown,
                 }
                 | AdmissionFailure::ActivationIdsExhausted(command)
-                | AdmissionFailure::DispatchIdsExhausted(command) => {
-                    LocalTrySendError::Closed(command)
+                | AdmissionFailure::DispatchIdsExhausted(command),
+            ) => Err(LocalTrySendError::Closed(command)),
+            // The key itself stays open: its next activation admits again.
+            Err(AdmissionFailure::Refused { command, reason }) => {
+                if reason == Refusal::Unavailable {
+                    let _passivate = self.entities.passivate(&self.key);
                 }
-                // The key itself stays open: its next activation admits again.
-                AdmissionFailure::Refused { command, reason } => {
-                    if reason == Refusal::Unavailable {
-                        let _passivate = self.entities.passivate(&self.key);
-                    }
-                    LocalTrySendError::Full(command)
-                }
-            })
+                Err(LocalTrySendError::Full(command))
+            }
+        }
+    }
+}
+
+/// Report a command its virtual actor did not admit.
+///
+/// Every refusal proves that no actor received it. An abandoned command
+/// proves nothing, so its caller hears that the call ended unanswered.
+fn unadmitted<Command>(
+    refused: &AdmissionFailure<Command>,
+    refusal: Reply<LocalCallError>,
+) -> LocalCallError {
+    match refused {
+        AdmissionFailure::Refused { .. }
+        | AdmissionFailure::ActivationIdsExhausted(_)
+        | AdmissionFailure::DispatchIdsExhausted(_) => {
+            // Published before the command drops and declines its own reply.
+            refusal.respond(LocalCallError::Closed).publish();
+            LocalCallError::Closed
+        }
+        AdmissionFailure::Abandoned => LocalCallError::Unanswered,
     }
 }
 
@@ -654,14 +645,15 @@ where
     private_bounds,
     reason = "virtual actor behaviors must be launchable on the application runtime"
 )]
-impl<Actor, Key> VirtualActors<Actor, Key>
+impl<Actor, Key, Factory> VirtualActors<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
-    pub(crate) fn from_started(started: &StartedVirtualActors<Actor, Key>) -> Self {
+    pub(crate) fn from_started(started: &StartedVirtualActors<Actor, Key, Factory>) -> Self {
         Self {
             entities: started.entities.clone(),
             allocations: started.allocations.clone(),
@@ -676,16 +668,17 @@ where
         Key: Borrow<Q>,
         Q: ToOwned<Owned = Key> + ?Sized,
     {
-        let binding = VirtualKeyBinding::<Actor, Key> {
+        let binding = VirtualKeyBinding::<Actor, Key, Factory> {
             entities: self.entities.clone(),
             key: key.to_owned(),
         };
         let client = LocalClient::<Actor>::routed(binding, self.allocations.clone());
-        ActorRef::new(client.into())
+        client.into()
     }
 
     /// Request graceful idle passivation of the currently active actor for `key`.
-    /// Returns `Ok(true)` if an active instance was signalled to retire, or `Ok(false)` if dormant.
+    /// Returns `Ok(true)` if an active instance was signalled to retire, or `Ok(false)` if
+    /// nothing changed: `key` is dormant or already passivating.
     ///
     /// # Errors
     ///
@@ -697,9 +690,10 @@ where
     {
         match self.entities.passivate(&key.to_owned()) {
             Passivation::Begun => Ok(true),
-            Passivation::NotActive | Passivation::AlreadyPassivating | Passivation::Superseded => {
-                Ok(false)
-            }
+            Passivation::NotActive
+            | Passivation::AlreadyPassivating
+            | Passivation::Superseded
+            | Passivation::Busy => Ok(false),
             Passivation::ShuttingDown => Err(LocalCallError::Closed),
         }
     }
@@ -742,6 +736,7 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 
@@ -772,6 +767,7 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
             identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
+            shutdown_budget: self.shutdown_budget,
         }
     }
 }
@@ -786,27 +782,57 @@ impl<Actors, Store, Identity> App<Actors, Store, Identity> {
     private_bounds,
     reason = "only the runtime reads a started virtual actor family out of the registration list"
 )]
-pub trait HasVirtualActors<Actor, Key, Index>: SelectVirtualActors<Actor, Key, Index>
+pub trait HasVirtualActors<Actor, Key, Index>:
+    SelectVirtualActors<
+        Actor,
+        Key,
+        Index,
+        Factory = <Self as HasVirtualActors<Actor, Key, Index>>::Factory,
+    >
 where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
+    /// The factory the family was registered with.
+    type Factory: VirtualActorFactory<Actor, Key>;
 }
 
 #[allow(
     private_bounds,
     reason = "only the runtime reads a started virtual actor family out of the registration list"
 )]
-impl<Actor, Key, Index, Actors> HasVirtualActors<Actor, Key, Index> for Actors
+impl<Actor, Key, Factory, Slot, Older> HasVirtualActors<Actor, Key, Here> for (Slot, Older)
+where
+    Factory: VirtualActorFactory<Actor, Key>,
+    Actor: RegisteredActor,
+    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
+    Key: Clone + Eq + Hash + Send + Sync + 'static,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
+    Slot: RegistrationSlot<
+            Key = VirtualActorsKey<Actor, Key>,
+            Started = StartedVirtualActors<Actor, Key, Factory>,
+        >,
+    Older: StartRegistrations,
+{
+    type Factory = Factory;
+}
+
+#[allow(
+    private_bounds,
+    reason = "only the runtime reads a started virtual actor family out of the registration list"
+)]
+impl<Actor, Key, Index, Slot, Older> HasVirtualActors<Actor, Key, Inside<Index>> for (Slot, Older)
 where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
-    Actors: SelectVirtualActors<Actor, Key, Index>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
+    Slot: RegistrationSlot,
+    Older: HasVirtualActors<Actor, Key, Index>,
 {
+    type Factory = <Older as HasVirtualActors<Actor, Key, Index>>::Factory;
 }
 
 #[diagnostic::on_unimplemented(
@@ -819,24 +845,29 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
-    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key>;
+    type Factory: VirtualActorFactory<Actor, Key>;
+
+    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key, Self::Factory>;
 }
 
-impl<Actor, Key, Slot, Older> SelectVirtualActors<Actor, Key, Here> for (Slot, Older)
+impl<Actor, Key, Factory, Slot, Older> SelectVirtualActors<Actor, Key, Here> for (Slot, Older)
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
     Slot: RegistrationSlot<
             Key = VirtualActorsKey<Actor, Key>,
-            Started = StartedVirtualActors<Actor, Key>,
+            Started = StartedVirtualActors<Actor, Key, Factory>,
         >,
     Older: StartRegistrations,
 {
-    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key> {
+    type Factory = Factory;
+
+    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key, Factory> {
         &running.0
     }
 }
@@ -847,11 +878,13 @@ where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
     Slot: RegistrationSlot,
     Older: SelectVirtualActors<Actor, Key, Index>,
 {
-    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key> {
+    type Factory = Older::Factory;
+
+    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key, Older::Factory> {
         Older::started(&running.1)
     }
 }
@@ -864,12 +897,14 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// Obtain the cloneable [`VirtualActors<Actor, Key>`] handle for a registered
     /// virtual keyed actor family (`B15`).
     #[must_use]
-    pub fn virtual_actors<Actor, Key, Index>(&self) -> VirtualActors<Actor, Key>
+    pub fn virtual_actors<Actor, Key, Index>(
+        &self,
+    ) -> VirtualActors<Actor, Key, <Actors as HasVirtualActors<Actor, Key, Index>>::Factory>
     where
         Actor: RegisteredActor,
         ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
         Key: Clone + Eq + Hash + Send + Sync + 'static,
-        StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+        BehaviorOf<Actor>: VirtualEntityBehavior,
         Actors: HasVirtualActors<Actor, Key, Index>,
     {
         let started = <Actors as SelectVirtualActors<Actor, Key, Index>>::started(&self.actors);

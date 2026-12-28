@@ -6,7 +6,10 @@ use behavior::{
     Actions, Behavior, BehaviorActed, Creations, EventLayer, MailAddr, Never, NoBirths, Step, User,
 };
 use behavior::{ClassifySettlement, Interpretation, SettlementStatus, SourceCustody};
-use bombay_engine::{ActionsOf, ActiveEnvironment, Completion, Driver, Environment};
+use bombay_engine::{
+    ActionsOf, Activated, Activation, ActiveEnvironment, Completion, Driver, Environment,
+    RetirementLoans,
+};
 
 type SettlementEvent = EventLayer<u8, User<MailAddr, ()>>;
 
@@ -171,16 +174,17 @@ impl ActiveEnvironment<SettlementActor> for SettlementEnvironment {
         ControlFlow::Continue(())
     }
 
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<SettlementActor>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<ControlFlow<Never, Option<SettlementEvent>>>,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, SettlementActor>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some()
             || actions.is_some()
             || interpretation.is_some()
@@ -215,9 +219,7 @@ impl Environment<SettlementActor> for SettlementEnvironment {
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<SettlementActor>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, SettlementActor>>,
     ) {
         if received.is_some() {
             return;
@@ -231,7 +233,10 @@ impl Environment<SettlementActor> for SettlementEnvironment {
             let active = environment
                 .take()
                 .expect("the source-order environment remains available");
-            *received = Some(Ok((active, interpretation)));
+            *received = Some(Ok(Activated {
+                active,
+                interpretation,
+            }));
         }
     }
 

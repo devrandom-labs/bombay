@@ -1,7 +1,7 @@
 error[E0277]: aggregate `Unregistered` was not registered on this `App`
-  --> tests/compile/fail/aggregate_lookup_requires_registration.rs:44:24
+  --> tests/compile/fail/aggregate_lookup_requires_registration.rs:43:24
    |
-44 |     let _missing = app.entity::<Unregistered, _>("missing");
+43 |     let _missing = app.entity::<Unregistered, _>("missing");
    |                        ^^^^^^ `Unregistered` is not among these registrations
    |
    = help: the trait `bombay::application::aggregate::SelectAggregate<Unregistered, _>` is not implemented for `(HostedAggregate<Counter, Backend>, ())`

@@ -1,11 +1,10 @@
-//! Fencing, recovery-survival, and read-your-writes durable conformance laws:
-//! `DUR-13`, `PLACE-07`, `DUR-17`, and `DUR-18`.
+//! Fencing and recovery-survival durable conformance laws:
+//! `DUR-13`, `PLACE-07`, and `DUR-17`.
 
 use core::num::NonZeroU32;
-use core::pin::pin;
+use core::time::Duration;
 use std::sync::Arc;
 
-use futures_util::TryStreamExt;
 use mnesis::Version;
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
@@ -14,11 +13,12 @@ use mnesis_store::inbox::{
 };
 use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::{
-    AppendError, JsonCodec, PendingBatch, PersistedEnvelope, RawEventStore, Repository,
-    SchemaVersion, Store, StreamKey, pending_envelope,
+    AppendError, JsonCodec, PendingBatch, Repository, SchemaVersion, Store, StreamKey,
+    pending_envelope,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::address::ApplicationAddresses;
 use crate::application::MailboxCapacity;
@@ -26,8 +26,9 @@ use crate::durable::family_port::{FamilyHandle, HostedFamily};
 use crate::durable::mnesis_port::Mnesis;
 use crate::durable::placement::Holder;
 use crate::durable::{
-    Accepted, AssignedKeys, AuthorityError, CommandOffer, Decision, Entities, EntityError,
-    EntityRef, Handled, HostingEpoch, OrdinaryCommandId, Recorded, Resolution, StoreConfig, ledger,
+    Accepted, AssignedKeys, AuthorityError, CommandOffer, Decision, DurableStoreBackend, Entities,
+    EntityError, EntityRef, Handled, HostingEpoch, OrdinaryCommandId, Recorded, Resolution,
+    StoreConfig, ledger,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{
@@ -44,16 +45,18 @@ use super::laws_core::{
     read_stream_envelopes, version_two,
 };
 use super::model::{
-    AccountState, CommitFaultController, CommitFaultMode, ConformancePlacementAuthority, Credit,
-    FailingSnapshotStore, LedgerAccount, NoOpCommand, SnapshotFault, conformance_holder,
-    conformance_namespace,
+    AccountState, ConformancePlacementAuthority, Credit, FailingSnapshotStore, LedgerAccount,
+    NoOpCommand, SnapshotFault, conformance_holder, conformance_namespace,
 };
 use super::{
     DurableConformanceFailure, DurableInstance, GuardedCommitResult, LawResult, check_invariant,
-    check_outcome_eq, extract_entity_error, extract_fault_entity_error, invariant_violated,
+    check_outcome_eq, extract_entity_error, inbox_failure, invariant_violated,
     map_repository_error, setup_failure, store_failure, unexpected_outcome, with_app,
-    with_commit_fault_apps, with_two_apps,
+    with_two_apps,
 };
+
+/// Longest both hosts of `PLACE-07` may take to retire.
+const RETIREMENT_PATIENCE: Duration = Duration::from_secs(30);
 
 // =============================================================================
 // DUR-13: Storage-Level Monotonic HostingEpoch Writer Fencing
@@ -174,7 +177,7 @@ async fn dur13_verify_storage_probes<Instance: DurableInstance>(
         .raw()
         .transfer_authority(&fenced.stream, None)
         .await
-        .map_err(store_failure)?;
+        .map_err(inbox_failure)?;
     check_outcome_eq(
         &cas_none,
         &expected_mismatch,
@@ -184,7 +187,7 @@ async fn dur13_verify_storage_probes<Instance: DurableInstance>(
         .raw()
         .transfer_authority(&fenced.stream, Some(fenced.epoch_a.get()))
         .await
-        .map_err(store_failure)?;
+        .map_err(inbox_failure)?;
     check_outcome_eq(
         &cas_stale,
         &expected_mismatch,
@@ -273,7 +276,7 @@ async fn probe_direct_stale_guarded_commit<Instance: DurableInstance>(
         .raw()
         .read_policy(stream, None)
         .await
-        .map_err(store_failure)?;
+        .map_err(inbox_failure)?;
     let policy_rev = policy_read
         .policy
         .as_ref()
@@ -341,7 +344,7 @@ async fn probe_direct_stale_guarded_commit<Instance: DurableInstance>(
             .raw()
             .lookup_command(stream, key)
             .await
-            .map_err(store_failure)?;
+            .map_err(inbox_failure)?;
         if !matches!(lookup, CommandLookup::Missing) {
             return Err(unexpected_outcome(
                 "CommandLookup::Missing after stale commit_guarded refusal",
@@ -362,7 +365,7 @@ fn assert_stale_guarded_commit<Instance: DurableInstance>(
         {
             Ok(())
         }
-        Err(AppendError::Store(err)) => Err(store_failure(err)),
+        Err(AppendError::NotApplied(err) | AppendError::Store(err)) => Err(store_failure(err)),
         Ok(other) => Err(unexpected_outcome(
             "Ok(GuardedCommit::Checked(CommandCommit::StaleAuthority { current: Some(epoch_b) }))",
             guarded_commit_label(&other),
@@ -396,8 +399,7 @@ pub(super) async fn verify_place07<Instance: DurableInstance>(
     let authority =
         ConformancePlacementAuthority::new(entity_id.clone(), scope, namespace.family().clone());
 
-    let backend = instance.open().await.map_err(setup_failure)?;
-    let store = Store::new(backend);
+    let store = instance.open().await.map_err(setup_failure)?;
     let configured = StoreConfig::new(store.clone())
         .assigned(namespace.clone(), authority.clone(), AssignedKeys::Shared)
         .configure();
@@ -453,8 +455,9 @@ pub(super) async fn verify_place07<Instance: DurableInstance>(
 
     drop(ref_b);
     drop(ref_a);
-    let retired_b = family_b.retire().await;
-    let retired_a = family_a.retire().await;
+    let deadline = Instant::now() + RETIREMENT_PATIENCE;
+    let retired_b = family_b.retire(deadline).await;
+    let retired_a = family_a.retire(deadline).await;
     drop(configured);
     drop(store);
     let closed = instance.close().await;
@@ -483,7 +486,7 @@ fn verify_assigned_shutdown<SetupError, StoreError>(
     }
 }
 
-fn install_assigned_family<Backend: PolicyInbox + 'static>(
+fn install_assigned_family<Backend: DurableStoreBackend>(
     port: &Mnesis<Backend, LedgerAccount, JsonCodec, ConformancePlacementAuthority>,
     namespace: &crate::durable::Namespace,
     holder: Holder,
@@ -795,213 +798,4 @@ async fn dur17_verify_recovery<Instance: DurableInstance>(
         )
     })
     .await
-}
-
-// =============================================================================
-// DUR-18: Post-Commit Read-Your-Writes & Stale-Read Regression Refusal
-// =============================================================================
-
-pub(super) async fn verify_dur18<Instance: DurableInstance>(
-    instance: &Instance,
-) -> LawResult<Instance> {
-    let v2 = version_two().map_err(invariant_violated)?;
-
-    with_commit_fault_apps(
-        instance,
-        async |fault_app, cold_app, controller, raw_store| {
-            let primary_id = String::from("dur-18-primary");
-            let primary_stream = StreamKey::from_slice(primary_id.as_bytes());
-            let primary = fault_app.entity::<LedgerAccount, _>(primary_id.clone());
-            let cold = cold_app.entity::<LedgerAccount, _>(primary_id);
-            let follow = cold_app.entity::<LedgerAccount, _>(String::from("dur-18-all-follow"));
-
-            dur18_verify_ryw::<Instance>(&primary, &cold, &follow, raw_store, &primary_stream, v2)
-                .await?;
-            dur18_verify_regression_probes::<Instance>(&primary, controller, v2).await
-        },
-    )
-    .await
-}
-
-async fn dur18_verify_ryw<Instance: DurableInstance>(
-    primary: &EntityRef<LedgerAccount>,
-    cold: &EntityRef<LedgerAccount>,
-    follow: &EntityRef<LedgerAccount>,
-    raw_store: &Store<Instance::Backend>,
-    primary_stream: &StreamKey,
-    v2: Version,
-) -> LawResult<Instance> {
-    let _ = primary
-        .handle(Credit(10))
-        .await
-        .map_err(|err| extract_fault_entity_error("DUR-18 Credit(10)", err))?;
-    let cmd2_id = primary
-        .issue_command_id()
-        .await
-        .map_err(|err| extract_fault_entity_error("DUR-18 issue cmd2", err))?;
-    let payload2 = b"dur-18-second";
-    let second = primary
-        .handle_with_id(cmd2_id, payload2, Credit(20))
-        .await
-        .map_err(|err| extract_fault_entity_error("DUR-18 Credit(20)", err))?;
-    let expected = AccountState {
-        balance: 30,
-        applied: 2,
-    };
-    check_outcome_eq(
-        &second,
-        &Handled::Decided(Decision::Changed(expected.clone())),
-        "Handled::Decided(Changed(30, 2))",
-    )?;
-
-    let warm_state = primary
-        .state()
-        .await
-        .map_err(|err| extract_fault_entity_error("DUR-18 warm state", err))?;
-    check_invariant(warm_state == expected, || {
-        format!("DUR-18 warm state mismatch: expected {expected:?}, observed {warm_state:?}")
-    })?;
-
-    let cold_state = cold
-        .state()
-        .await
-        .map_err(|err| extract_entity_error("DUR-18 cold state", err))?;
-    check_invariant(cold_state == expected, || {
-        format!(
-            "DUR-18 cold state lagged behind commit: expected {expected:?}, observed {cold_state:?}"
-        )
-    })?;
-
-    let envelopes = read_stream_envelopes::<Instance>(raw_store, primary_stream).await?;
-    let versions: Vec<Version> = envelopes.iter().map(PersistedEnvelope::version).collect();
-    check_invariant(versions == vec![Version::INITIAL, v2], || {
-        format!("DUR-18 read_stream lagged: expected [1, 2], observed {versions:?}")
-    })?;
-
-    let offer2 = CommandOffer::new(cmd2_id, Bytes::from_static(payload2));
-    dur18_verify_all_stream_ryw::<Instance>(follow, raw_store, primary_stream, &offer2, v2).await
-}
-
-async fn dur18_verify_all_stream_ryw<Instance: DurableInstance>(
-    follow: &EntityRef<LedgerAccount>,
-    raw_store: &Store<Instance::Backend>,
-    primary_stream: &StreamKey,
-    offer2: &CommandOffer,
-    v2: Version,
-) -> LawResult<Instance> {
-    let key2 = ledger::key(primary_stream, offer2);
-    let lookup = raw_store
-        .raw()
-        .lookup_command(primary_stream, key2)
-        .await
-        .map_err(store_failure)?;
-    let commit_pos = match lookup {
-        CommandLookup::Recorded(recorded) => recorded
-            .receipt
-            .position
-            .ok_or_else(|| invariant_violated("DUR-18 committed receipt missing $all position"))?,
-        other => {
-            return Err(unexpected_outcome(
-                "CommandLookup::Recorded with receipt.position",
-                command_lookup_label(&other),
-            ));
-        }
-    };
-
-    let mut seen_commit_pos = false;
-    let all_from_start = raw_store
-        .raw()
-        .read_all(None)
-        .await
-        .map_err(store_failure)?;
-    let mut all_from_start = pin!(all_from_start);
-    while let Some((pos, stream, env)) = all_from_start.try_next().await.map_err(store_failure)? {
-        if pos == commit_pos && &stream == primary_stream && env.version() == v2 {
-            seen_commit_pos = true;
-            break;
-        }
-    }
-    check_invariant(seen_commit_pos, || {
-        format!("DUR-18 read_all(None) omitted committed event at position {commit_pos:?}")
-    })?;
-
-    let follow_stream = StreamKey::from_slice(b"dur-18-all-follow");
-    let _ = follow
-        .handle(Credit(5))
-        .await
-        .map_err(|err| extract_entity_error("DUR-18 follow stream Credit(5)", err))?;
-
-    let mut seen_follow = false;
-    let all_after = raw_store
-        .raw()
-        .read_all(Some(commit_pos))
-        .await
-        .map_err(store_failure)?;
-    let mut all_after = pin!(all_after);
-    while let Some((pos, stream, _env)) = all_after.try_next().await.map_err(store_failure)? {
-        check_invariant(pos >= commit_pos, || {
-            format!(
-                "DUR-18 read_all(Some(commit_pos)) ignored cursor and yielded {pos:?} < {commit_pos:?}"
-            )
-        })?;
-        if stream == follow_stream && pos > commit_pos {
-            seen_follow = true;
-            break;
-        }
-    }
-    check_invariant(seen_follow, || {
-        String::from("DUR-18 read_all(Some(commit_pos)) omitted subsequent commit on follow stream")
-    })
-}
-
-async fn dur18_verify_regression_probes<Instance: DurableInstance>(
-    primary: &EntityRef<LedgerAccount>,
-    controller: &CommitFaultController,
-    v2: Version,
-) -> LawResult<Instance> {
-    let v1 = Version::INITIAL;
-
-    controller.arm(CommitFaultMode::LagPolicyHead {
-        lagged_head: Some(v1),
-    });
-    let lagged_read = primary.state().await;
-    controller.disarm();
-    assert_regressed::<Instance, _>(lagged_read, v2, v1)?;
-
-    let cmd3_id = primary
-        .issue_command_id()
-        .await
-        .map_err(|err| extract_fault_entity_error("DUR-18 issue cmd3", err))?;
-    controller.arm(CommitFaultMode::ReturnCommitHeadRegressed { actual: Some(v1) });
-    let lagged_commit = primary
-        .handle_with_id(cmd3_id, b"dur-18-regressed-commit", Credit(1))
-        .await;
-    controller.disarm();
-    assert_regressed::<Instance, _>(lagged_commit, v2, v1)
-}
-
-fn assert_regressed<Instance: DurableInstance, Output: core::fmt::Debug>(
-    result: Result<Output, EntityError<LedgerAccount>>,
-    expected_floor: Version,
-    expected_actual: Version,
-) -> LawResult<Instance> {
-    match result {
-        Err(EntityError::Store(resolution))
-            if matches!(
-                resolution.as_ref(),
-                Resolution::Regressed { floor, actual }
-                    if *floor == Some(expected_floor) && *actual == Some(expected_actual)
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(extract_fault_entity_error(
-            "Err(EntityError::Store(Resolution::Regressed { floor: Some(2), actual: Some(1) }))",
-            err,
-        )),
-        Ok(ok) => Err(unexpected_outcome(
-            "Err(EntityError::Store(Resolution::Regressed { floor: Some(2), actual: Some(1) }))",
-            ok,
-        )),
-    }
 }

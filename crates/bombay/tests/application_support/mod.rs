@@ -18,10 +18,14 @@ use core::time::Duration;
 pub(crate) const STEP_LIMIT: Duration = Duration::from_secs(5);
 
 /// Await `step`, failing the test when it does not finish within [`STEP_LIMIT`].
-pub(crate) async fn within<Step: Future>(step: Step) -> Step::Output {
-    tokio::time::timeout(STEP_LIMIT, step)
-        .await
-        .expect("the awaited step finishes within its limit")
+pub(crate) fn within<Step: Future>(step: Step) -> impl Future<Output = Step::Output> {
+    // Boxed so that a long scenario does not enlarge the future that awaits it.
+    let step = Box::pin(step);
+    async move {
+        tokio::time::timeout(STEP_LIMIT, step)
+            .await
+            .expect("the awaited step finishes within its limit")
+    }
 }
 
 /// Poll `future` once and return what it reported.

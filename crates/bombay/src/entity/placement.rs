@@ -2,6 +2,8 @@
 //! enforcing `PLACE-05` (grant-gated activation), `PLACE-06` (mid-lifetime
 //! delivery fencing), and `PLACE-10` (bounded absent-actor activation storms).
 
+mod failure_text;
+
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
@@ -10,21 +12,25 @@ use core::hash::Hash;
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 
+use failure_text::{DispositionText, PriorRefusalText, RetainedText, VolatileRefusalText};
 use parking_lot::Mutex;
 
 use crate::domain::placement::{AcquireIntent, BoundPrior, VolatileLossPolicy, VolatilePrior};
+use crate::local::active_grant::{
+    ActiveGrantError, ActiveGrantTable, ClaimStanding, GrantRenewalError, ReconcileOutcome,
+    ReservedScopeSlot, RetirementPace,
+};
+use crate::local::storm_limiter::SharedStormLimiter;
 use crate::ports::placement::{
-    ActiveGrantError, ActiveGrantTable, AuthorityClock, AuthorityTime, ClaimStanding, Durability,
-    GrantAcquisition, GrantAcquisitionMode, GrantRenewalError, Holder, OwnershipEpoch,
-    PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim, PlacementEpochFence,
-    PlacementGrant, PlacementPortError, PlacementScope, PriorIdentity, PriorRefusal,
-    ReconcileOutcome, ReservedScopeSlot, RetirementPace, SharedStormLimiter, StormRefusal,
-    VolatileLoss, VolatileRefusal,
+    AuthorityClock, AuthorityTime, Durability, GrantAcquisition, GrantAcquisitionMode, Holder,
+    OwnershipEpoch, PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementClaim,
+    PlacementEpochFence, PlacementGrant, PlacementPortError, PlacementScope, PriorIdentity,
+    PriorRefusal, StormRefusal, VolatileLoss, VolatileRefusal,
 };
 
 use super::{
     Activated, ActivationId, DrainFailure, DrainStage, EntityId, EntityRuntime, FenceFailure,
-    LocalEntityRuntime, RetirementMode, Revocation,
+    LocalEntityRuntime, Residency, RetirementMode, Revocation,
 };
 
 /// Resolves a logical [`EntityId`] to the exact [`GrantAcquisition`] required to activate it.
@@ -445,84 +451,6 @@ where
             Self::Recovery { .. } => formatter
                 .write_str("volatile state recovery source failed; the issued grant is retained"),
         }
-    }
-}
-
-struct DispositionText<'grant, PortError>(&'grant GrantDisposition<PortError>)
-where
-    PortError: Error + Send + Sync + 'static;
-
-impl<PortError> fmt::Display for DispositionText<'_, PortError>
-where
-    PortError: Error + Send + Sync + 'static,
-{
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            GrantDisposition::Released => formatter.write_str("the grant was released"),
-            GrantDisposition::ReleaseFailed(err) => {
-                write!(formatter, "the grant release failed: {err}")
-            }
-            GrantDisposition::Retained(_) => formatter.write_str("the grant is retained"),
-        }
-    }
-}
-
-struct PriorRefusalText<'refusal>(&'refusal PriorRefusal);
-
-impl fmt::Display for PriorRefusalText<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            PriorRefusal::Unavailable => formatter.write_str("the authority row is unavailable"),
-            PriorRefusal::WrongScope => {
-                formatter.write_str("the authority row is for another scope")
-            }
-            PriorRefusal::Occupied { lease, expires_at } => write!(
-                formatter,
-                "a live lease at epoch {:?} holds the scope until {expires_at:?}",
-                lease.epoch
-            ),
-        }
-    }
-}
-
-struct VolatileRefusalText(VolatileRefusal);
-
-impl fmt::Display for VolatileRefusalText {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            VolatileRefusal::WrongScope => formatter.write_str("the prior is for another scope"),
-            VolatileRefusal::SameHolder => formatter.write_str("the prior holder is this host"),
-            VolatileRefusal::AuthorityConflict => {
-                formatter.write_str("the authority history conflicts")
-            }
-            VolatileRefusal::PriorLeaseUnresolved => {
-                formatter.write_str("the prior lease is not proven lost")
-            }
-            VolatileRefusal::ReplacementEpoch => formatter.write_str(
-                "the authority row no longer permits the replacement grant \
-                     (superseded, lapsed, or out of sequence)",
-            ),
-            VolatileRefusal::ReplacementFence(fence) => {
-                write!(formatter, "the replacement grant is fenced: {fence:?}")
-            }
-            VolatileRefusal::WrongLossEvidence => {
-                formatter.write_str("the loss evidence names another claim")
-            }
-        }
-    }
-}
-
-struct RetainedText<'grant>(Option<&'grant PlacementGrant>);
-
-impl fmt::Display for RetainedText<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.map_or(Ok(()), |grant| {
-            write!(
-                formatter,
-                "; the issued grant at epoch {:?} is retained",
-                grant.claim().epoch
-            )
-        })
     }
 }
 
@@ -1209,6 +1137,14 @@ where
 
     fn join(task: &mut Self::Task) -> impl Future<Output = Result<(), Self::TaskFailure>> + Send {
         Inner::join(task)
+    }
+
+    fn abort(task: &Self::Task) {
+        Inner::abort(task);
+    }
+
+    fn residency(lease: &Self::Lease) -> Residency {
+        Inner::residency(&lease.inner)
     }
 
     async fn activate(

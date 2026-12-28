@@ -1,12 +1,11 @@
 //! Zero-RAM-bloat, ACID checkpoint + state-table projections
 //! ([`App::table_projection`](crate::App::table_projection)).
 
-use core::any::{TypeId, type_name};
+use core::any::type_name;
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use mnesis::DomainEvent;
@@ -17,19 +16,18 @@ use mnesis_store::table::{
     TablePage, TableRange,
 };
 use mnesis_store::{AllWatermarkStore, OwningCodec, RawEventStore, StreamKey, WakeSource};
-use tokio::sync::mpsc;
 
-use super::aggregate::ReadOnly;
-use super::error_cause::SharedError;
+use super::follow::Setback;
 use super::mnesis_port::Streams;
+use super::projection::worker::ProjectionFailure;
 use super::projection::{
     CheckpointId, ProjectionSchemaPolicy, ProjectionStreamFilter, StreamSelection,
     UnsupportedFilter, push_framed, store_scoped_key,
 };
 use super::projection_sink::ProjectedEvent;
 use super::state_table::{
-    InvalidStateTableKey, StateTable, StateTableReadError, StateTableRequest, StateTableSchema,
-    resolve_projected_table_key,
+    InvalidStateTableKey, ReadOnlyStateTable, StateTable, StateTableReadError, StateTableSchema,
+    TableRoute, resolve_projected_table_key,
 };
 use crate::ports::identity::ProtocolName;
 
@@ -57,21 +55,22 @@ impl TableProjectionOwner {
     }
 }
 
-/// Metadata for one resolved state table owned by a [`TableProjector`].
+/// One resolved state table owned by a [`TableProjector`], at its slot of
+/// `TableProjector::Tables`.
 #[derive(Clone, Debug)]
 pub(crate) struct DeclaredTableSpec {
-    pub(crate) type_id: TypeId,
     pub(crate) schema_name: &'static str,
     pub(crate) key: StreamKey,
 }
 
-/// Live read channel for one declared table inside [`ProjectionTables`].
+/// How the reads of one declared table reach its custodian.
+///
+/// Every list of these is in the order of `TableProjector::Tables`, so
+/// [`HasDeclaredTable::POSITION`] indexes it.
 #[derive(Clone)]
 pub(crate) struct DeclaredTableChannel {
-    pub(crate) type_id: TypeId,
     pub(crate) schema_name: &'static str,
-    pub(crate) key: StreamKey,
-    pub(crate) requests: mpsc::Sender<StateTableRequest>,
+    pub(crate) route: TableRoute,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -93,32 +92,32 @@ pub(crate) enum InvalidDeclaredTables {
     },
 }
 
-/// Internal descriptor for one schema entry in [`DeclaredProjectionTables`].
+/// Names one schema of a [`DeclaredProjectionTables`] set.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct RawTableDescriptor {
-    pub(crate) type_id: TypeId,
     pub(crate) schema_name: &'static str,
     pub(crate) raw_table_name: &'static str,
 }
 
+impl RawTableDescriptor {
+    fn of<T: StateTableSchema>() -> Self {
+        Self {
+            schema_name: type_name::<T>(),
+            raw_table_name: T::NAME,
+        }
+    }
+}
+
 mod sealed {
     use super::{RawTableDescriptor, StateTableSchema};
-    use core::any::{TypeId, type_name};
 
     pub trait SealedDeclaredTables: Send + Sync + 'static {
-        fn push_descriptors(out: &mut Vec<RawTableDescriptor>);
+        /// One descriptor per table, in slot order.
+        fn descriptors() -> Vec<RawTableDescriptor>;
     }
 
     pub trait SealedTableSlot<T: StateTableSchema, Index> {}
-
-    pub(super) fn push_one<T: StateTableSchema>(out: &mut Vec<RawTableDescriptor>) {
-        out.push(RawTableDescriptor {
-            type_id: TypeId::of::<T>(),
-            schema_name: type_name::<T>(),
-            raw_table_name: T::NAME,
-        });
-    }
 }
 
 /// Compile-time marker for a single-table `type Tables = MyTable;`.
@@ -140,225 +139,85 @@ pub trait DeclaredProjectionTables: sealed::SealedDeclaredTables {}
 pub trait HasDeclaredTable<T: StateTableSchema, Index>:
     DeclaredProjectionTables + sealed::SealedTableSlot<T, Index>
 {
+    /// The slot of `T`, counted from 0 in the order the tables are declared.
+    const POSITION: usize;
 }
 
 impl<T: StateTableSchema> sealed::SealedDeclaredTables for T {
-    fn push_descriptors(out: &mut Vec<RawTableDescriptor>) {
-        sealed::push_one::<T>(out);
+    fn descriptors() -> Vec<RawTableDescriptor> {
+        vec![RawTableDescriptor::of::<T>()]
     }
 }
 impl<T: StateTableSchema> DeclaredProjectionTables for T {}
 impl<T: StateTableSchema> sealed::SealedTableSlot<T, SingleTable> for T {}
-impl<T: StateTableSchema> HasDeclaredTable<T, SingleTable> for T {}
-
-impl<T0: StateTableSchema> sealed::SealedDeclaredTables for (T0,) {
-    fn push_descriptors(out: &mut Vec<RawTableDescriptor>) {
-        sealed::push_one::<T0>(out);
-    }
-}
-impl<T0: StateTableSchema> DeclaredProjectionTables for (T0,) {}
-impl<T0: StateTableSchema> sealed::SealedTableSlot<T0, TableSlot0> for (T0,) {}
-impl<T0: StateTableSchema> HasDeclaredTable<T0, TableSlot0> for (T0,) {}
-
-impl<T0: StateTableSchema, T1: StateTableSchema> sealed::SealedDeclaredTables for (T0, T1) {
-    fn push_descriptors(out: &mut Vec<RawTableDescriptor>) {
-        sealed::push_one::<T0>(out);
-        sealed::push_one::<T1>(out);
-    }
-}
-impl<T0: StateTableSchema, T1: StateTableSchema> DeclaredProjectionTables for (T0, T1) {}
-impl<T0: StateTableSchema, T1: StateTableSchema> sealed::SealedTableSlot<T0, TableSlot0>
-    for (T0, T1)
-{
-}
-impl<T0: StateTableSchema, T1: StateTableSchema> HasDeclaredTable<T0, TableSlot0> for (T0, T1) {}
-impl<T0: StateTableSchema, T1: StateTableSchema> sealed::SealedTableSlot<T1, TableSlot1>
-    for (T0, T1)
-{
-}
-impl<T0: StateTableSchema, T1: StateTableSchema> HasDeclaredTable<T1, TableSlot1> for (T0, T1) {}
-
-impl<T0, T1, T2> sealed::SealedDeclaredTables for (T0, T1, T2)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-{
-    fn push_descriptors(out: &mut Vec<RawTableDescriptor>) {
-        sealed::push_one::<T0>(out);
-        sealed::push_one::<T1>(out);
-        sealed::push_one::<T2>(out);
-    }
-}
-impl<T0, T1, T2> DeclaredProjectionTables for (T0, T1, T2)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-{
-}
-impl<T0, T1, T2> sealed::SealedTableSlot<T0, TableSlot0> for (T0, T1, T2)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-{
-}
-impl<T0, T1, T2> HasDeclaredTable<T0, TableSlot0> for (T0, T1, T2)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-{
-}
-impl<T0, T1, T2> sealed::SealedTableSlot<T1, TableSlot1> for (T0, T1, T2)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-{
-}
-impl<T0, T1, T2> HasDeclaredTable<T1, TableSlot1> for (T0, T1, T2)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-{
-}
-impl<T0, T1, T2> sealed::SealedTableSlot<T2, TableSlot2> for (T0, T1, T2)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-{
-}
-impl<T0, T1, T2> HasDeclaredTable<T2, TableSlot2> for (T0, T1, T2)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-{
+impl<T: StateTableSchema> HasDeclaredTable<T, SingleTable> for T {
+    const POSITION: usize = 0;
 }
 
-impl<T0, T1, T2, T3> sealed::SealedDeclaredTables for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-    fn push_descriptors(out: &mut Vec<RawTableDescriptor>) {
-        sealed::push_one::<T0>(out);
-        sealed::push_one::<T1>(out);
-        sealed::push_one::<T2>(out);
-        sealed::push_one::<T3>(out);
-    }
+macro_rules! declare_table_slot {
+    ($tables:ty, [$($all:ident),+], $table:ident, $slot:ident, $position:literal) => {
+        impl<$($all: StateTableSchema),+> sealed::SealedTableSlot<$table, $slot> for $tables {}
+        impl<$($all: StateTableSchema),+> HasDeclaredTable<$table, $slot> for $tables {
+            const POSITION: usize = $position;
+        }
+    };
 }
-impl<T0, T1, T2, T3> DeclaredProjectionTables for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
+
+macro_rules! declare_table_set {
+    ($($table:ident),+) => {
+        impl<$($table: StateTableSchema),+> sealed::SealedDeclaredTables for ($($table,)+) {
+            fn descriptors() -> Vec<RawTableDescriptor> {
+                vec![$(RawTableDescriptor::of::<$table>()),+]
+            }
+        }
+        impl<$($table: StateTableSchema),+> DeclaredProjectionTables for ($($table,)+) {}
+    };
 }
-impl<T0, T1, T2, T3> sealed::SealedTableSlot<T0, TableSlot0> for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-}
-impl<T0, T1, T2, T3> HasDeclaredTable<T0, TableSlot0> for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-}
-impl<T0, T1, T2, T3> sealed::SealedTableSlot<T1, TableSlot1> for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-}
-impl<T0, T1, T2, T3> HasDeclaredTable<T1, TableSlot1> for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-}
-impl<T0, T1, T2, T3> sealed::SealedTableSlot<T2, TableSlot2> for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-}
-impl<T0, T1, T2, T3> HasDeclaredTable<T2, TableSlot2> for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-}
-impl<T0, T1, T2, T3> sealed::SealedTableSlot<T3, TableSlot3> for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-}
-impl<T0, T1, T2, T3> HasDeclaredTable<T3, TableSlot3> for (T0, T1, T2, T3)
-where
-    T0: StateTableSchema,
-    T1: StateTableSchema,
-    T2: StateTableSchema,
-    T3: StateTableSchema,
-{
-}
+
+declare_table_set!(T0);
+declare_table_slot!((T0,), [T0], T0, TableSlot0, 0);
+
+declare_table_set!(T0, T1);
+declare_table_slot!((T0, T1), [T0, T1], T0, TableSlot0, 0);
+declare_table_slot!((T0, T1), [T0, T1], T1, TableSlot1, 1);
+
+declare_table_set!(T0, T1, T2);
+declare_table_slot!((T0, T1, T2), [T0, T1, T2], T0, TableSlot0, 0);
+declare_table_slot!((T0, T1, T2), [T0, T1, T2], T1, TableSlot1, 1);
+declare_table_slot!((T0, T1, T2), [T0, T1, T2], T2, TableSlot2, 2);
+
+declare_table_set!(T0, T1, T2, T3);
+declare_table_slot!((T0, T1, T2, T3), [T0, T1, T2, T3], T0, TableSlot0, 0);
+declare_table_slot!((T0, T1, T2, T3), [T0, T1, T2, T3], T1, TableSlot1, 1);
+declare_table_slot!((T0, T1, T2, T3), [T0, T1, T2, T3], T2, TableSlot2, 2);
+declare_table_slot!((T0, T1, T2, T3), [T0, T1, T2, T3], T3, TableSlot3, 3);
 
 pub(crate) fn resolve_declared_tables<Tables: DeclaredProjectionTables, Authority>(
     streams: &Streams<Authority>,
     owner: &TableProjectionOwner,
 ) -> Result<Vec<DeclaredTableSpec>, InvalidDeclaredTables> {
-    let mut raw = Vec::new();
-    Tables::push_descriptors(&mut raw);
-    let mut seen_types = BTreeSet::new();
-    let mut out: Vec<DeclaredTableSpec> = Vec::with_capacity(raw.len());
-    for entry in raw {
-        if !seen_types.insert(entry.type_id) {
-            return Err(InvalidDeclaredTables::DuplicateSchema {
-                schema: entry.schema_name,
+    let mut resolved: Vec<DeclaredTableSpec> = Vec::new();
+    for declared in Tables::descriptors() {
+        let key =
+            resolve_projected_table_key(declared.raw_table_name, streams, owner.replica_name())
+                .map_err(|cause| InvalidDeclaredTables::InvalidKey {
+                    schema: declared.schema_name,
+                    cause,
+                })?;
+        if let Some(earlier) = resolved.iter().find(|spec| spec.key == key) {
+            let (first, second) = (earlier.schema_name, declared.schema_name);
+            return Err(if first == second {
+                InvalidDeclaredTables::DuplicateSchema { schema: first }
+            } else {
+                InvalidDeclaredTables::DuplicateTable { first, second }
             });
         }
-        let key = resolve_projected_table_key(entry.raw_table_name, streams, owner.replica_name())
-            .map_err(|cause| InvalidDeclaredTables::InvalidKey {
-                schema: entry.schema_name,
-                cause,
-            })?;
-        if let Some(earlier) = out.iter().find(|spec| spec.key == key) {
-            return Err(InvalidDeclaredTables::DuplicateTable {
-                first: earlier.schema_name,
-                second: entry.schema_name,
-            });
-        }
-        out.push(DeclaredTableSpec {
-            type_id: entry.type_id,
-            schema_name: entry.schema_name,
+        resolved.push(DeclaredTableSpec {
+            schema_name: declared.schema_name,
             key,
         });
     }
-    Ok(out)
+    Ok(resolved)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -375,27 +234,52 @@ pub(crate) enum PreRebuildMask {
 pub struct ProjectionTables<'a, Tables: DeclaredProjectionTables> {
     channels: &'a [DeclaredTableChannel],
     mask: PreRebuildMask,
-    store_fault: OnceLock<SharedError>,
+    interrupted: OnceLock<Setback>,
     _tables: PhantomData<fn() -> Tables>,
 }
 
 impl<'a, Tables: DeclaredProjectionTables> ProjectionTables<'a, Tables> {
-    pub(crate) fn new(channels: &'a [DeclaredTableChannel], mask: PreRebuildMask) -> Self {
+    pub(crate) const fn new(channels: &'a [DeclaredTableChannel], mask: PreRebuildMask) -> Self {
         Self {
             channels,
             mask,
-            store_fault: OnceLock::new(),
+            interrupted: OnceLock::new(),
             _tables: PhantomData,
         }
     }
 
-    pub(crate) fn into_store_fault(self) -> Option<SharedError> {
-        self.store_fault.into_inner()
+    /// The first store answer that makes this plan void, whatever the projector
+    /// concluded from it.
+    pub(crate) fn into_interruption(self) -> Option<Setback> {
+        self.interrupted.into_inner()
     }
 
-    fn channel_for<T: StateTableSchema>(&self) -> Option<&DeclaredTableChannel> {
-        let wanted = TypeId::of::<T>();
-        self.channels.iter().find(|entry| entry.type_id == wanted)
+    fn reader<T, Index>(&self) -> Result<ReadOnlyStateTable<T>, StateTableReadError>
+    where
+        Tables: HasDeclaredTable<T, Index>,
+        T: StateTableSchema,
+    {
+        self.channels
+            .get(<Tables as HasDeclaredTable<T, Index>>::POSITION)
+            .map(|channel| StateTable::new(channel.route.clone()))
+            .ok_or(StateTableReadError::Stopped)
+    }
+
+    fn observe<Rows>(
+        &self,
+        outcome: Result<Rows, StateTableReadError>,
+    ) -> Result<Rows, StateTableReadError> {
+        let setback = match &outcome {
+            Err(StateTableReadError::Store(cause)) => Some(Setback::Failed(
+                ProjectionFailure::shared_store(cause.clone()),
+            )),
+            Err(StateTableReadError::NotApplied(_)) => Some(Setback::Refused),
+            Ok(_) | Err(StateTableReadError::Rejected(_) | StateTableReadError::Stopped) => None,
+        };
+        if let Some(setback) = setback {
+            let _first_stays = self.interrupted.set(setback);
+        }
+        outcome
     }
 
     /// Read `key` from declared table `T`.
@@ -404,7 +288,7 @@ impl<'a, Tables: DeclaredProjectionTables> ProjectionTables<'a, Tables> {
     /// so stale pre-rebuild rows are never observed.
     ///
     /// # Errors
-    /// Returns [`StateTableReadError`] if the store rejects or fails the read.
+    /// Returns [`StateTableReadError`] if the store refuses or fails the read.
     pub async fn get<T, Index>(
         &self,
         key: &TableKey,
@@ -416,15 +300,8 @@ impl<'a, Tables: DeclaredProjectionTables> ProjectionTables<'a, Tables> {
         if self.mask == PreRebuildMask::Masked {
             return Ok(None);
         }
-        let Some(channel) = self.channel_for::<T>() else {
-            return Err(StateTableReadError::Stopped);
-        };
-        let reader = StateTable::<T, ReadOnly>::new(channel.requests.clone(), channel.key.clone());
-        let outcome = reader.get(key).await;
-        if let Err(StateTableReadError::Store(ref cause)) = outcome {
-            let _first = self.store_fault.set(cause.clone());
-        }
-        outcome
+        let table = self.reader::<T, Index>()?;
+        self.observe(table.get(key).await)
     }
 
     /// Scan `range` up to `limit` in declared table `T`.
@@ -433,7 +310,7 @@ impl<'a, Tables: DeclaredProjectionTables> ProjectionTables<'a, Tables> {
     /// rebuild so stale pre-rebuild rows are never observed.
     ///
     /// # Errors
-    /// Returns [`StateTableReadError`] if the store rejects or fails the scan.
+    /// Returns [`StateTableReadError`] if the store refuses or fails the scan.
     pub async fn scan<T, Index>(
         &self,
         range: TableRange,
@@ -449,15 +326,8 @@ impl<'a, Tables: DeclaredProjectionTables> ProjectionTables<'a, Tables> {
                 next_after: None,
             });
         }
-        let Some(channel) = self.channel_for::<T>() else {
-            return Err(StateTableReadError::Stopped);
-        };
-        let reader = StateTable::<T, ReadOnly>::new(channel.requests.clone(), channel.key.clone());
-        let outcome = reader.scan(range, limit).await;
-        if let Err(StateTableReadError::Store(ref cause)) = outcome {
-            let _first = self.store_fault.set(cause.clone());
-        }
-        outcome
+        let table = self.reader::<T, Index>()?;
+        self.observe(table.scan(range, limit).await)
     }
 }
 
@@ -465,7 +335,8 @@ impl<'a, Tables: DeclaredProjectionTables> ProjectionTables<'a, Tables> {
 /// committed atomically alongside the projection checkpoint.
 #[derive(Clone, Debug)]
 pub struct TableChangeset<Tables: DeclaredProjectionTables> {
-    pub(crate) batches: BTreeMap<TypeId, TableBatchBuilder>,
+    /// One slot per table that was written, up to the highest such slot.
+    slots: Vec<Option<TableBatchBuilder>>,
     _tables: PhantomData<fn() -> Tables>,
 }
 
@@ -480,7 +351,7 @@ impl<Tables: DeclaredProjectionTables> TableChangeset<Tables> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            batches: BTreeMap::new(),
+            slots: Vec::new(),
             _tables: PhantomData,
         }
     }
@@ -491,7 +362,16 @@ impl<Tables: DeclaredProjectionTables> TableChangeset<Tables> {
         Tables: HasDeclaredTable<T, Index>,
         T: StateTableSchema,
     {
-        self.batches.entry(TypeId::of::<T>()).or_default()
+        let position = <Tables as HasDeclaredTable<T, Index>>::POSITION;
+        while self.slots.len() <= position {
+            self.slots.push(None);
+        }
+        self.slots[position].get_or_insert_default()
+    }
+
+    /// The written tables, in the order the projector declared them.
+    pub(crate) fn into_slots(self) -> impl Iterator<Item = Option<TableBatchBuilder>> {
+        self.slots.into_iter()
     }
 }
 
@@ -516,11 +396,11 @@ pub trait TableProjector: Send + Sync + 'static {
     }
 
     /// Plan atomic state-table preconditions and mutations for `batch`.
-    fn plan_batch<'a>(
-        &'a self,
-        tables: &'a ProjectionTables<'a, Self::Tables>,
-        batch: &'a [ProjectedEvent<Self::Event>],
-    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send + 'a;
+    fn plan_batch(
+        &self,
+        tables: &ProjectionTables<'_, Self::Tables>,
+        batch: &[ProjectedEvent<Self::Event>],
+    ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send;
 }
 
 /// Configuration of one [`TableProjector`] for [`App::table_projection`](crate::App::table_projection).
@@ -656,3 +536,46 @@ impl<Backend> TableProjectionBackend for Backend where
 pub trait TableProjectionCodec<P: TableProjector>: OwningCodec<P::Event> {}
 
 impl<P: TableProjector, Codec: OwningCodec<P::Event>> TableProjectionCodec<P> for Codec {}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HasDeclaredTable, SingleTable, StateTableSchema, TableChangeset, TableSlot0, TableSlot1,
+        TableSlot2,
+    };
+
+    struct Orders;
+    impl StateTableSchema for Orders {
+        const NAME: &'static str = "orders";
+    }
+    struct Totals;
+    impl StateTableSchema for Totals {
+        const NAME: &'static str = "totals";
+    }
+    struct Owners;
+    impl StateTableSchema for Owners {
+        const NAME: &'static str = "owners";
+    }
+
+    type Three = (Orders, Totals, Owners);
+
+    #[test]
+    fn positions_follow_the_order_of_declaration() {
+        assert_eq!(
+            <Orders as HasDeclaredTable<Orders, SingleTable>>::POSITION,
+            0
+        );
+        assert_eq!(<Three as HasDeclaredTable<Orders, TableSlot0>>::POSITION, 0);
+        assert_eq!(<Three as HasDeclaredTable<Totals, TableSlot1>>::POSITION, 1);
+        assert_eq!(<Three as HasDeclaredTable<Owners, TableSlot2>>::POSITION, 2);
+    }
+
+    #[test]
+    fn a_changeset_keeps_each_batch_in_its_own_slot() {
+        let mut changes = TableChangeset::<Three>::new();
+        let _owners = changes.on::<Owners, _>();
+        let _orders = changes.on::<Orders, _>();
+        let written: Vec<bool> = changes.into_slots().map(|slot| slot.is_some()).collect();
+        assert_eq!(written, [true, false, true]);
+    }
+}

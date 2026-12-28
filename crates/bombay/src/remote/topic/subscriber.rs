@@ -208,6 +208,7 @@ pub struct TopicSubscriber<Payload, Id: MeshIdentity, Checkpoints = NoCheckpoint
     shared: Arc<TopicIngressShared>,
     tracker: TopicProvenanceTracker,
     checkpoints: Option<Arc<Checkpoints>>,
+    checkpoint_commit_within: Duration,
     _payload: PhantomData<fn() -> Payload>,
 }
 
@@ -703,7 +704,7 @@ impl<Payload, Id: MeshIdentity, C: TopicCheckpointPort> TopicSubscriber<Payload,
     /// Returns [`TopicCheckpointCommitError`] if `delivery` belongs to another
     /// subscriber, carries rejected/non-advancing provenance, or the port
     /// returns `Conflict`, `Regression`, `CapacityExhausted`, `Unavailable`,
-    /// or `Uncertain`.
+    /// or `Uncertain`, or is still silent at the configured bound (`TimedOut`).
     pub async fn commit_checkpoint(
         &mut self,
         delivery: &TopicDelivery<Payload>,
@@ -737,7 +738,8 @@ impl<Payload, Id: MeshIdentity, C: TopicCheckpointPort> TopicSubscriber<Payload,
         .map_err(|SequenceExhausted| TopicCheckpointCommitError::SequenceExhausted)?;
 
         let known = self.tracker.checkpoint_revision(&publisher_key);
-        let CheckpointCommit { outcome, revision } = commit_advance(&*store, known, advance).await;
+        let CheckpointCommit { outcome, revision } =
+            commit_advance(&*store, known, advance, self.checkpoint_commit_within).await;
         if let Some(revision) = revision {
             self.tracker
                 .set_checkpoint_revision(&publisher_key, revision);

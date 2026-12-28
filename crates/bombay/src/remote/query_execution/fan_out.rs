@@ -5,7 +5,7 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -36,9 +36,9 @@ use super::{
 };
 use crate::domain::wire::query::{
     CollectedQuery, CollectionCompleteness, ExpectedEpoch, FanOutCollector, FanOutDecision,
-    FanOutTargetPolicy, PeerFanOutOutcome, QueryFinishError, QueryLimits, QueryRefusal,
-    QueryWireDirective, QueryWireKind, ReadConsolidation, ReplyCollector, ResponderDenial,
-    ResponderReply, StreamTermination,
+    FanOutTargetPolicy, OwnedResponderAuthority, PeerFanOutOutcome, QueryFinishError, QueryLimits,
+    QueryRefusal, QueryWireDirective, QueryWireKind, ReadConsolidation, ReplyCollector,
+    ResponderDenial, ResponderReply, StreamTermination,
 };
 use crate::ports::identity::{
     CompatibilityRequirement, NodeAid, OperationPermission, ProofSubject, ProtectionInput,
@@ -311,8 +311,6 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
 
         let deadline = bounded_deadline(self.options.timeout());
         let explicit_peers: Arc<BTreeSet<NodeAid>> = Arc::new(self.peers.iter().cloned().collect());
-        let claimed_targets: Arc<Mutex<BTreeSet<NodeAid>>> = Arc::new(Mutex::new(BTreeSet::new()));
-        let in_flight_peers: BTreeSet<NodeAid> = self.peers.iter().cloned().collect();
         let mut join_set = JoinSet::new();
         for (index, peer) in self.peers.iter().enumerate() {
             let permit = if index + 1 == self.peers.len() {
@@ -334,34 +332,81 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
                 mesh_limits,
                 deadline,
                 explicit_peers: Arc::clone(&explicit_peers),
-                claimed_targets: Arc::clone(&claimed_targets),
             };
-            join_set.spawn(run_peer_fan_out::<Id, Output>(task, permit));
+            join_set.spawn(resolve_peer::<Id, Output>(task, permit));
         }
 
         let collector =
             FanOutCollector::new(self.options.consolidation(), effective_max, mesh_limits);
-        Ok(collect_fan_out_tasks(join_set, in_flight_peers, collector).await)
+        let targets = FanOutTargets {
+            in_flight: explicit_peers.as_ref().clone(),
+            explicit: explicit_peers,
+            claimed: BTreeSet::new(),
+        };
+        Ok(collect_fan_out_tasks(join_set, targets, collector).await)
     }
 }
 
-async fn collect_fan_out_tasks<Output: Send + 'static, ProviderError: Error + 'static>(
-    mut join_set: JoinSet<PeerTaskResult<Output, ProviderError>>,
-    mut in_flight_peers: BTreeSet<NodeAid>,
+/// The nodes one fan-out read addresses, owned by the loop that joins its peers.
+struct FanOutTargets {
+    /// Requested peers that have not settled.
+    in_flight: BTreeSet<NodeAid>,
+    explicit: Arc<BTreeSet<NodeAid>>,
+    /// Redirect targets that a requested peer already answers through.
+    claimed: BTreeSet<NodeAid>,
+}
+
+impl FanOutTargets {
+    /// Let `peer` answer through `target`, unless another peer does.
+    fn claim(&mut self, peer: &NodeAid, target: &NodeAid) -> Result<(), QueryRefusal> {
+        if target == peer {
+            return Ok(());
+        }
+        if self.explicit.contains(target) || !self.claimed.insert(target.clone()) {
+            return Err(QueryRefusal::DuplicateFanOutTarget);
+        }
+        Ok(())
+    }
+}
+
+async fn collect_fan_out_tasks<Id, Output>(
+    mut join_set: JoinSet<PeerStage<Id, Output>>,
+    mut targets: FanOutTargets,
     mut collector: FanOutCollector<Output>,
-) -> FanOutReadOutcome<Output, ProviderError> {
+) -> FanOutReadOutcome<Output, Id::Error>
+where
+    Id: MeshIdentity,
+    Output: DeserializeOwned + Send + 'static,
+{
     let mut failures = Vec::new();
     let mut timing = FanOutTiming::WithinDeadline;
     let mut settled_early = FanOutDecision::Continue;
 
     while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(PeerTaskResult::Outcome {
+        let settled = match joined {
+            Ok(PeerStage::Resolved(resolved)) => {
+                match targets.claim(&resolved.context.peer, &resolved.route.resolved.target_node) {
+                    Ok(()) => {
+                        join_set.spawn(query_resolved_peer(*resolved));
+                        continue;
+                    }
+                    Err(refusal) => PeerTaskResult::Failed {
+                        peer: resolved.context.peer,
+                        error: RemoteCallError::Refused(RemoteRefusal::Query(refusal)),
+                        timing: FanOutTiming::WithinDeadline,
+                    },
+                }
+            }
+            Ok(PeerStage::Settled(settled)) => settled,
+            Err(_join_error) => continue,
+        };
+        match settled {
+            PeerTaskResult::Outcome {
                 peer,
                 outcome,
                 timing: peer_timing,
-            }) => {
-                in_flight_peers.remove(&peer);
+            } => {
+                targets.in_flight.remove(&peer);
                 if peer_timing == FanOutTiming::AnyPeerTimedOut {
                     timing = FanOutTiming::AnyPeerTimedOut;
                 }
@@ -372,22 +417,21 @@ async fn collect_fan_out_tasks<Output: Send + 'static, ProviderError: Error + 's
                     break;
                 }
             }
-            Ok(PeerTaskResult::Failed {
+            PeerTaskResult::Failed {
                 peer,
                 error,
                 timing: peer_timing,
-            }) => {
-                in_flight_peers.remove(&peer);
+            } => {
+                targets.in_flight.remove(&peer);
                 if peer_timing == FanOutTiming::AnyPeerTimedOut {
                     timing = FanOutTiming::AnyPeerTimedOut;
                 }
                 failures.push(PeerReadFailure { peer, error });
             }
-            Err(_join_error) => {}
         }
     }
     if settled_early == FanOutDecision::Continue {
-        for peer in in_flight_peers {
+        for peer in targets.in_flight {
             failures.push(PeerReadFailure {
                 peer,
                 error: RemoteCallError::Uncertain(RemoteUncertainty::NoReply),
@@ -419,7 +463,6 @@ struct PeerFanOutContext<Id: MeshIdentity> {
     mesh_limits: QueryLimits,
     deadline: Instant,
     explicit_peers: Arc<BTreeSet<NodeAid>>,
-    claimed_targets: Arc<Mutex<BTreeSet<NodeAid>>>,
 }
 
 impl<Id: MeshIdentity> PeerFanOutContext<Id> {
@@ -512,36 +555,16 @@ fn within_deadline_err<E: Error + 'static>(error: RemoteCallError<E>) -> PeerRes
     }
 }
 
-fn claim_redirect_target<Id: MeshIdentity>(
-    context: &PeerFanOutContext<Id>,
-    resolved: &ResolvedRoute,
-) -> Result<(), PeerResolveFailure<Id::Error>> {
-    if resolved.target_node == context.peer {
-        return Ok(());
-    }
-    if context.explicit_peers.contains(&resolved.target_node) {
-        return Err(within_deadline_err(RemoteCallError::Refused(
-            RemoteRefusal::Query(QueryRefusal::DuplicateFanOutTarget),
-        )));
-    }
-    let inserted = {
-        let mut claimed = context
-            .claimed_targets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        claimed.insert(resolved.target_node.clone())
-    };
-    if !inserted {
-        return Err(within_deadline_err(RemoteCallError::Refused(
-            RemoteRefusal::Query(QueryRefusal::DuplicateFanOutTarget),
-        )));
-    }
-    Ok(())
+/// Where one peer's query goes, and by what authority.
+struct PeerRoute {
+    resolved: ResolvedRoute,
+    binding: RequestBinding,
+    authority: Option<OwnedResponderAuthority>,
 }
 
-async fn resolve_and_prepare_peer<Id: MeshIdentity>(
+async fn authorize_peer_route<Id: MeshIdentity>(
     context: &PeerFanOutContext<Id>,
-) -> Result<PreparedPeerFanOut, PeerResolveFailure<Id::Error>> {
+) -> Result<PeerRoute, PeerResolveFailure<Id::Error>> {
     let mut resolved = context.resolve_direct_route().await?;
     if resolved.target_node != context.peer
         && context.explicit_peers.contains(&resolved.target_node)
@@ -584,12 +607,26 @@ async fn resolve_and_prepare_peer<Id: MeshIdentity>(
             .map_err(within_deadline_err)?;
     }
 
-    claim_redirect_target(context, &resolved)?;
+    Ok(PeerRoute {
+        resolved,
+        binding,
+        authority: auth,
+    })
+}
 
+async fn prepare_peer_query<Id: MeshIdentity>(
+    context: &PeerFanOutContext<Id>,
+    peer_route: PeerRoute,
+) -> Result<PreparedPeerFanOut, PeerResolveFailure<Id::Error>> {
+    let PeerRoute {
+        resolved,
+        mut binding,
+        authority,
+    } = peer_route;
     let validated = validate_pre_send_authority(
         &context.mesh,
         &binding,
-        auth,
+        authority,
         context.options.expected_epoch(),
         QueryOperationKind::FanOutRead,
     )
@@ -701,11 +738,52 @@ fn map_peer_collection_result<Id: MeshIdentity, Output>(
     }
 }
 
-async fn run_peer_fan_out<Id: MeshIdentity, Output: DeserializeOwned>(
+/// One peer whose route resolved; the query waits until its target is claimed.
+struct ResolvedPeer<Id: MeshIdentity> {
+    context: PeerFanOutContext<Id>,
+    route: PeerRoute,
+    permit: OwnedSemaphorePermit,
+}
+
+/// What one task of the fan-out ended with.
+enum PeerStage<Id: MeshIdentity, Output> {
+    Resolved(Box<ResolvedPeer<Id>>),
+    Settled(PeerTaskResult<Output, Id::Error>),
+}
+
+async fn resolve_peer<Id: MeshIdentity, Output>(
     context: PeerFanOutContext<Id>,
     permit: OwnedSemaphorePermit,
+) -> PeerStage<Id, Output> {
+    match authorize_peer_route(&context).await {
+        Ok(route) => PeerStage::Resolved(Box::new(ResolvedPeer {
+            context,
+            route,
+            permit,
+        })),
+        Err(failure) => PeerStage::Settled(PeerTaskResult::Failed {
+            peer: context.peer,
+            error: failure.error,
+            timing: failure.timing,
+        }),
+    }
+}
+
+async fn query_resolved_peer<Id: MeshIdentity, Output: DeserializeOwned>(
+    resolved: ResolvedPeer<Id>,
+) -> PeerStage<Id, Output> {
+    PeerStage::Settled(run_peer_query(resolved).await)
+}
+
+async fn run_peer_query<Id: MeshIdentity, Output: DeserializeOwned>(
+    resolved: ResolvedPeer<Id>,
 ) -> PeerTaskResult<Output, Id::Error> {
-    let prepared = match resolve_and_prepare_peer(&context).await {
+    let ResolvedPeer {
+        context,
+        route,
+        permit,
+    } = resolved;
+    let prepared = match prepare_peer_query(&context, route).await {
         Ok(prepared) => prepared,
         Err(failure) => {
             drop(permit);

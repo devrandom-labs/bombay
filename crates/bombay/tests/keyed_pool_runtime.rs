@@ -14,8 +14,9 @@ use behavior_actors::pool::router::{
     KeyedQueuedReturnReason,
 };
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, Interruption, JobId, PoolFailureReaction,
-    PoolRecovery, RecoveryPolicy, SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, InterruptionPolicy,
+    JobId, PoolFailureReaction, PoolRecovery, RecoveryPolicy, RetryOnInterruption, SubmissionId,
+    pool_worker,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, StartupPlan,
@@ -36,10 +37,12 @@ use bombay::{
 };
 use core::cmp::Ordering as CmpOrdering;
 use core::convert::Infallible;
+use core::hash::{Hash, Hasher};
 use core::time::Duration;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +88,12 @@ impl PartialEq for AccountKey {
 }
 
 impl Eq for AccountKey {}
+
+impl Hash for AccountKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
 
 impl PartialOrd for AccountKey {
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
@@ -382,11 +391,11 @@ impl WorkerPreparationSource<ShardRole, HoldShardWorker, ActivationSignal>
     }
 }
 
-struct HeldPreparationConfig<Diagnostics> {
+struct HeldPreparationConfig<Diagnostics, Policy> {
     roles: OrderedRoles<ShardRole>,
     admitted: Arc<AtomicUsize>,
     replica_mode: WorkerStartMode,
-    interruption: Interruption,
+    interruption: Policy,
     backlog: usize,
     prep_held_tx: oneshot::Sender<ShardRole>,
     prep_release_rx: oneshot::Receiver<()>,
@@ -496,6 +505,7 @@ async fn submit_accepted_key(
                 key,
                 job_payload,
                 customer.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -571,6 +581,7 @@ async fn submit_rejected_preserving_pointers(
                 key,
                 job,
                 customer.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -789,9 +800,9 @@ async fn shutdown_pool_cleanly(
     assert_single_pool_retired(&report, root.address());
 }
 
-fn build_replacement_keyed_pool(
+fn build_replacement_keyed_pool<Policy: InterruptionPolicy<KeyedJob>>(
     roles: OrderedRoles<ShardRole>,
-    interruption: Interruption,
+    interruption: Policy,
     admitted: &Arc<AtomicUsize>,
     activations: mpsc::Sender<ActivatedWorker>,
 ) -> KeyedPool<
@@ -804,6 +815,7 @@ fn build_replacement_keyed_pool(
     AccountKey,
     KeyedJob,
     u16,
+    Policy,
 > {
     let initial_admitted = Arc::clone(admitted);
     let initial_activations = activations.clone();
@@ -845,6 +857,7 @@ fn build_replacement_keyed_pool(
                 },
             ),
             backlog: BacklogCapacity::new(8),
+            dwell: None,
             bindings: BindingCapacity::new(8).expect("positive binding capacity"),
             interruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
@@ -854,8 +867,8 @@ fn build_replacement_keyed_pool(
     .unwrap_or_else(|_| panic!("replacement keyed pool builds cleanly"))
 }
 
-fn build_held_preparation_keyed_pool<Diagnostics>(
-    config: HeldPreparationConfig<Diagnostics>,
+fn build_held_preparation_keyed_pool<Diagnostics, Policy: InterruptionPolicy<KeyedJob>>(
+    config: HeldPreparationConfig<Diagnostics, Policy>,
 ) -> KeyedPool<
     ShardRole,
     HoldShardWorker,
@@ -866,6 +879,7 @@ fn build_held_preparation_keyed_pool<Diagnostics>(
     AccountKey,
     KeyedJob,
     u16,
+    Policy,
 > {
     let initial_admitted = Arc::clone(&config.admitted);
     let source_admitted = Arc::clone(&config.admitted);
@@ -912,6 +926,7 @@ fn build_held_preparation_keyed_pool<Diagnostics>(
                 },
             ),
             backlog: BacklogCapacity::new(config.backlog),
+            dwell: None,
             bindings: BindingCapacity::new(8).expect("positive binding capacity"),
             interruption: config.interruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
@@ -935,8 +950,9 @@ async fn keyed_pool_preserves_affinity_unknown_role_payload_and_exact_unbind() {
             startup: StartupLimit::new(1).expect("one startup slot"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
+            dwell: None,
             bindings: BindingCapacity::new(2).expect("two retained bindings"),
-            interruption: Interruption::Fail,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1073,7 +1089,7 @@ async fn keyed_pool_worker_replacement_preserves_binding_generation_and_fences_s
     let pool = build_replacement_keyed_pool(
         OrderedRoles::new(ShardRole::Primary, [ShardRole::Replica])
             .expect("two distinct shard roles"),
-        Interruption::Fail,
+        FailOnInterruption,
         &admitted,
         activation_tx,
     );
@@ -1147,8 +1163,9 @@ async fn keyed_pool_binding_capacity_saturation_rejects_and_unbind_releases_with
             startup: StartupLimit::new(1).expect("one activation"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
+            dwell: None,
             bindings: BindingCapacity::new(1).expect("one binding slot"),
-            interruption: Interruption::Fail,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -1234,7 +1251,7 @@ async fn keyed_pool_binding_capacity_saturation_rejects_and_unbind_releases_with
 }
 
 // ---------------------------------------------------------------------------
-// POOL-06: Interruption::Retry vs Interruption::Fail
+// POOL-06: RetryOnInterruption vs FailOnInterruption
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1249,7 +1266,7 @@ async fn keyed_pool_interruption_retry_completes_under_original_binding_evidence
     let (activation_tx, mut activation_rx) = mpsc::channel(4);
     let pool = build_replacement_keyed_pool(
         OrderedRoles::new(ShardRole::Primary, []).expect("single role"),
-        Interruption::Retry,
+        RetryOnInterruption,
         &admitted,
         activation_tx,
     );
@@ -1311,7 +1328,7 @@ async fn keyed_pool_interruption_retry_completes_under_original_binding_evidence
 }
 
 #[tokio::test]
-async fn keyed_pool_interruption_fail_returns_assigned_and_serves_next_job_with_same_generation() {
+async fn keyed_pool_interruption_fail_fails_assigned_and_serves_next_job_with_same_generation() {
     let CapabilityHost {
         sender,
         mut requests,
@@ -1322,7 +1339,7 @@ async fn keyed_pool_interruption_fail_returns_assigned_and_serves_next_job_with_
     let (activation_tx, mut activation_rx) = mpsc::channel(4);
     let pool = build_replacement_keyed_pool(
         OrderedRoles::new(ShardRole::Primary, []).expect("single role"),
-        Interruption::Fail,
+        FailOnInterruption,
         &admitted,
         activation_tx,
     );
@@ -1356,19 +1373,17 @@ async fn keyed_pool_interruption_fail_returns_assigned_and_serves_next_job_with_
         .unwrap_or_else(|_| panic!("stop admitted gen-1 worker without completion"));
 
     let outcome = next_outcome(&mut customer).await;
-    let KeyedOutcome::ReturnedAssigned {
-        job: returned_job,
-        binding: returned_binding,
-        payload: returned_payload,
+    let KeyedOutcome::AssignedFailed {
+        job: failed_job,
+        binding: failed_binding,
         reason,
     } = outcome
     else {
-        panic!("Interruption::Fail must return ReturnedAssigned");
+        panic!("FailOnInterruption must report AssignedFailed");
     };
-    assert_eq!(returned_job, first.job);
-    assert_eq!(returned_binding.role(), &ShardRole::Primary);
-    assert_eq!(returned_binding.generation(), first.binding.generation());
-    assert_eq!(returned_payload, KeyedJob::new("fail-me", 66));
+    assert_eq!(failed_job, first.job);
+    assert_eq!(failed_binding.role(), &ShardRole::Primary);
+    assert_eq!(failed_binding.generation(), first.binding.generation());
     assert_eq!(reason, KeyedAssignedReturnReason::WorkerStopped);
 
     expect_activated(&mut activation_rx, ShardRole::Primary, 2).await;
@@ -1475,6 +1490,7 @@ type StaleKeyedPool = KeyedPool<
     AccountKey,
     u8,
     StaleFenceResult,
+    RetryOnInterruption,
 >;
 
 fn build_stale_fence_keyed_pool(
@@ -1513,8 +1529,9 @@ fn build_stale_fence_keyed_pool(
                 },
             ),
             backlog: BacklogCapacity::new(4),
+            dwell: None,
             bindings: BindingCapacity::new(4).expect("positive binding capacity"),
-            interruption: Interruption::Retry,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         },
@@ -1551,6 +1568,7 @@ async fn keyed_pool_fences_stale_worker_generation_completion_to_diagnostics() {
                 AccountKey::with_custody("acct", Arc::clone(&binding_token)),
                 77_u8,
                 customer.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -1641,7 +1659,7 @@ async fn keyed_pool_rebalance_during_inflight_preserves_admitted_evidence_and_ro
     let pool = build_replacement_keyed_pool(
         OrderedRoles::new(ShardRole::Primary, [ShardRole::Replica])
             .expect("Primary and Replica roles"),
-        Interruption::Fail,
+        FailOnInterruption,
         &admitted,
         activation_tx,
     );
@@ -1812,7 +1830,7 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
             .expect("Primary and Replica roles"),
         admitted: Arc::clone(&admitted),
         replica_mode: WorkerStartMode::ServeAssignments,
-        interruption: Interruption::Retry,
+        interruption: RetryOnInterruption,
         backlog: 4,
         prep_held_tx,
         prep_release_rx,
@@ -1880,7 +1898,7 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
     )
     .await;
 
-    // Release Primary gen 2; Interruption::Retry completes job 1 under original (Primary, gen 1).
+    // Release Primary gen 2; RetryOnInterruption completes job 1 under original (Primary, gen 1).
     prep_release_tx
         .send(())
         .unwrap_or_else(|()| panic!("release Primary replacement preparation"));
@@ -1948,26 +1966,18 @@ async fn expect_shutdown_returns(
         KeyedQueuedReturnReason::PoolShutdown
     );
 
-    let KeyedOutcome::ReturnedAssigned {
-        job: returned_assigned_job,
-        binding: returned_assigned_binding,
-        payload: returned_assigned_payload,
-        reason: returned_assigned_reason,
+    let KeyedOutcome::AssignedFailed {
+        job: failed_job,
+        binding: failed_binding,
+        reason: failed_reason,
     } = next_outcome(customer).await
     else {
-        panic!("in-flight job must return as ReturnedAssigned on shutdown");
+        panic!("in-flight job must end as AssignedFailed on shutdown");
     };
-    assert_eq!(returned_assigned_job, inflight.job);
-    assert_eq!(returned_assigned_binding.role(), &ShardRole::Primary);
-    assert_eq!(
-        returned_assigned_binding.generation(),
-        inflight.binding.generation()
-    );
-    assert_eq!(returned_assigned_payload, KeyedJob::new("inflight-one", 11));
-    assert_eq!(
-        returned_assigned_reason,
-        KeyedAssignedReturnReason::PoolShutdown
-    );
+    assert_eq!(failed_job, inflight.job);
+    assert_eq!(failed_binding.role(), &ShardRole::Primary);
+    assert_eq!(failed_binding.generation(), inflight.binding.generation());
+    assert_eq!(failed_reason, KeyedAssignedReturnReason::PoolShutdown);
 }
 
 struct RetiringDrainWitness {
@@ -1992,6 +2002,7 @@ async fn verify_retiring_fence_and_drain(
                 AccountKey::new("acct"),
                 KeyedJob::with_custody("during-retiring", 33, Arc::clone(&retiring_submit_token)),
                 customer.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -2038,7 +2049,7 @@ async fn verify_retiring_fence_and_drain(
 }
 
 #[tokio::test]
-async fn keyed_pool_shutdown_returns_queued_and_inflight_jobs_and_fences_retiring_submissions() {
+async fn keyed_pool_shutdown_returns_queued_fails_inflight_and_fences_retiring_submissions() {
     let CapabilityHost {
         sender,
         mut requests,
@@ -2065,7 +2076,7 @@ async fn keyed_pool_shutdown_returns_queued_and_inflight_jobs_and_fences_retirin
             .expect("Replica then Primary startup order"),
         admitted: Arc::clone(&admitted),
         replica_mode: WorkerStartMode::StopWhenIdle,
-        interruption: Interruption::Fail,
+        interruption: FailOnInterruption,
         backlog: 2,
         prep_held_tx,
         prep_release_rx,

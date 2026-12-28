@@ -2,6 +2,7 @@
 //! it. SIM and live runs pass the same checks. A live transcript carries its evidence, so
 //! [`judge`](super::law::judge) reproduces each of these violations from a stored artifact.
 
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -51,7 +52,7 @@ pub(super) fn check_live_durable_evidence(
     }
 }
 
-/// An empty backlog means that an acknowledgement settled every committed row, also a row that a
+/// An empty backlog means that an acknowledgement settled every committed job, also a job that a
 /// crashed caller generation left behind.
 fn check_commits_acknowledged(
     transcript: &CampaignTranscript,
@@ -74,7 +75,7 @@ fn check_commits_acknowledged(
     })
 }
 
-/// One credit; its JSON form is the outbox payload.
+/// One credit, and the payload of the job that relays it.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Credit {
     pub(super) call: CallId,
@@ -83,47 +84,47 @@ pub(super) struct Credit {
 
 /// What one completed relay cycle left behind.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct DrainedOutbox {
+pub(super) struct DrainedJobs {
+    /// Jobs that are still scheduled or running.
     pub(super) remaining: usize,
-    pub(super) quarantined: usize,
-    pub(super) dead_lettered: usize,
-    pub(super) fenced: usize,
+    /// Jobs that spent their retry budget.
+    pub(super) exhausted: usize,
+    /// Jobs abandoned for any other reason.
+    pub(super) discarded: usize,
+    /// Jobs whose ended attempt settled nothing, because it had lost its claim.
+    pub(super) unsettled: usize,
 }
 
 /// Every relay cycle of a C-05 run and the calls that it left open.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct RelayBacklog {
-    pub(super) drains: Vec<DrainedOutbox>,
+    pub(super) drains: Vec<DrainedJobs>,
     /// Calls that no relay cycle and no read after the heal could settle.
     pub(super) open_after_heal: Vec<CallId>,
 }
 
 impl RelayBacklog {
-    /// Every relay cycle settled each row without a quarantine or a fence, the last one left no
+    /// Every relay cycle settled each attempt and exhausted no job, the last one left no
     /// backlog, every call settled after the heal, and the recipient recovered every committed call.
     pub(super) fn verify(&self, transcript: &CampaignTranscript) -> Result<(), LawViolation> {
         let law = CampaignLaw::AcknowledgedSurvivesRestart;
         if let Some(stuck) = self
             .drains
             .iter()
-            .find(|drained| drained.quarantined != 0 || drained.fenced != 0)
+            .find(|drained| drained.exhausted != 0 || drained.unsettled != 0)
         {
             return Err(violate(
                 transcript.seed,
                 law,
-                format!("C-05 relay cycle quarantined or fenced a row: {stuck:?}"),
+                format!("C-05 relay cycle exhausted or did not settle a job: {stuck:?}"),
             ));
         }
-        // A dead-lettered row leaves the actionable backlog without a publication.
-        if let Some(dead) = self
-            .drains
-            .iter()
-            .find(|drained| drained.dead_lettered != 0)
-        {
+        // A discarded job leaves the backlog without an acknowledgement.
+        if let Some(dead) = self.drains.iter().find(|drained| drained.discarded != 0) {
             return Err(violate(
                 transcript.seed,
                 law,
-                format!("C-05 relay cycle dead-lettered a row: {dead:?}"),
+                format!("C-05 relay cycle discarded a job: {dead:?}"),
             ));
         }
         let last = self.drains.last();
@@ -131,7 +132,7 @@ impl RelayBacklog {
             return Err(violate(
                 transcript.seed,
                 law,
-                format!("C-05 left an outbox backlog: {last:?}"),
+                format!("C-05 left a job backlog: {last:?}"),
             ));
         }
         if !self.open_after_heal.is_empty() {
@@ -162,7 +163,7 @@ impl RelayBacklog {
     }
 }
 
-/// One credit that the caller sends to a ledger without the outbox.
+/// One credit that the caller sends to a ledger without the queue.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct DirectCredit {
     pub(super) credit: Credit,
@@ -184,42 +185,39 @@ pub(super) enum QuarantineCause {
     Decode,
 }
 
-/// The claim that one reminder cycle committed.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) enum CommittedClaim {
-    First,
-    /// The claim of an earlier hosting epoch, taken over.
-    Adopted,
-}
-
-/// How the delivery of one reminder cycle ended.
+/// How one run of a wake job ended.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) enum ReminderSettlement {
-    /// The ledger is quarantined; the claim stays open.
+pub(super) enum WakeSettlement {
+    /// The ledger is quarantined; the job keeps its due time and is tried again.
     Refused(QuarantineCause),
-    /// The tick is consumed and another missed tick is still to be replayed.
-    ConsumedBeforeReplay,
     Consumed,
-    /// Any other end, with its report or error. No campaign run expects one.
+    /// Any other end, with its error. No campaign run expects one.
     Unexpected(String),
 }
 
-/// What one production reminder cycle did with the one reminder of its subject.
+/// One run of the wake job of a subject.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct DrainedReminders {
+pub(super) struct WakeRun {
+    pub(super) occurrence: NonZeroU64,
+    /// The stored attempt number, which a restart of the host continues.
+    pub(super) attempt: NonZeroU32,
+    pub(super) settlement: WakeSettlement,
+}
+
+/// What one production queue cycle did with the one wake job of its subject.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct DrainedWakes {
     pub(super) subject: WakeSubject,
-    /// `None` when the claim of this epoch was already committed, or nothing was due.
-    pub(super) claim: Option<CommittedClaim>,
-    /// `None` when nothing was due.
-    pub(super) settlement: Option<ReminderSettlement>,
+    /// In the order in which they ran; empty when nothing was due.
+    pub(super) runs: Vec<WakeRun>,
 }
 
 pub(super) const SUBJECTS: [WakeSubject; 2] = [
     WakeSubject::CorruptRecovered,
     WakeSubject::FutureSchemaQuarantined,
 ];
-/// Most reminder cycles of one subject after the heal; one cycle delivers one tick.
-pub(super) const RECOVERY_CYCLES: usize = 8;
+/// Most wake cycles of one subject after the heal. A refused job runs once in each of them.
+pub(super) const RECOVERY_CYCLES: u32 = 8;
 
 const fn seeded_cause(subject: WakeSubject) -> QuarantineCause {
     match subject {
@@ -228,41 +226,42 @@ const fn seeded_cause(subject: WakeSubject) -> QuarantineCause {
     }
 }
 
-/// The one cycle before the recovery claims the first tick and leaves the claim open.
-fn cycles_before_recovery(subject: WakeSubject) -> Vec<DrainedReminders> {
-    vec![DrainedReminders {
+fn wake_run(occurrence: u64, attempt: u32, settlement: WakeSettlement) -> WakeRun {
+    WakeRun {
+        occurrence: NonZeroU64::new(occurrence).expect("occurrences count from one"),
+        attempt: NonZeroU32::new(attempt).expect("attempts count from one"),
+        settlement,
+    }
+}
+
+/// The one cycle before the recovery tries the first occurrence once and keeps the job.
+fn cycles_before_recovery(subject: WakeSubject) -> Vec<DrainedWakes> {
+    let refused = WakeSettlement::Refused(seeded_cause(subject));
+    vec![DrainedWakes {
         subject,
-        claim: Some(CommittedClaim::First),
-        settlement: Some(ReminderSettlement::Refused(seeded_cause(subject))),
+        runs: vec![wake_run(1, 1, refused)],
     }]
 }
 
-/// The new hosting epoch adopts the open claim. A recovered ledger consumes its two ticks and is
-/// then idle; a quarantined one refuses in each cycle.
-fn cycles_after_recovery(subject: WakeSubject) -> Vec<DrainedReminders> {
-    let cycle = |claim, settlement| DrainedReminders {
-        subject,
-        claim,
-        settlement,
-    };
+/// The new hosting continues the stored attempt count. A recovered ledger consumes the first
+/// occurrence and the one that it replays, and is then idle; a quarantined one refuses in each cycle.
+fn cycles_after_recovery(subject: WakeSubject) -> Vec<DrainedWakes> {
+    let cycle = |runs| DrainedWakes { subject, runs };
     match subject {
         WakeSubject::CorruptRecovered => vec![
-            cycle(
-                Some(CommittedClaim::Adopted),
-                Some(ReminderSettlement::ConsumedBeforeReplay),
-            ),
-            cycle(
-                Some(CommittedClaim::First),
-                Some(ReminderSettlement::Consumed),
-            ),
-            cycle(None, None),
+            cycle(vec![
+                wake_run(1, 2, WakeSettlement::Consumed),
+                wake_run(2, 1, WakeSettlement::Consumed),
+            ]),
+            cycle(Vec::new()),
         ],
-        WakeSubject::FutureSchemaQuarantined => {
-            let refused = Some(ReminderSettlement::Refused(seeded_cause(subject)));
-            let mut cycles = vec![cycle(None, refused); RECOVERY_CYCLES];
-            cycles[0].claim = Some(CommittedClaim::Adopted);
-            cycles
-        }
+        WakeSubject::FutureSchemaQuarantined => (2..)
+            .zip(0..RECOVERY_CYCLES)
+            .map(|(attempt, _cycle)| {
+                let refused = WakeSettlement::Refused(seeded_cause(subject));
+                cycle(vec![wake_run(1, attempt, refused)])
+            })
+            .collect(),
     }
 }
 
@@ -276,12 +275,12 @@ pub(super) struct RefusedCredit {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct ReminderCycle {
+pub(super) struct WakeCycle {
     pub(super) barrier: Barrier,
-    pub(super) drained: DrainedReminders,
+    pub(super) drained: DrainedWakes,
 }
 
-/// How the two C-06 ledgers answered each credit and each reminder cycle.
+/// How the two C-06 ledgers answered each credit and each wake cycle.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct QuarantineEvidence {
     pub(super) sent: BTreeMap<CallId, WakeSubject>,
@@ -289,7 +288,7 @@ pub(super) struct QuarantineEvidence {
     pub(super) stopped: Vec<StoppedCredit>,
     /// The cause that the caller read from each signed refusal.
     pub(super) denials: BTreeMap<CallId, QuarantineCause>,
-    pub(super) cycles: Vec<ReminderCycle>,
+    pub(super) cycles: Vec<WakeCycle>,
     /// Barrier of the first restart, which deploys the corrected release.
     pub(super) corrected_at: Option<Barrier>,
 }
@@ -319,7 +318,7 @@ impl QuarantineCheck<'_> {
         };
         self.verify_refusals(corrected_at)?;
         self.verify_refusals_complete()?;
-        self.verify_reminder_cycles(corrected_at)
+        self.verify_wake_cycles(corrected_at)
     }
 
     const fn violated(&self, law: CampaignLaw, detail: String) -> LawViolation {
@@ -470,9 +469,9 @@ impl QuarantineCheck<'_> {
         Ok(())
     }
 
-    fn verify_reminder_cycles(&self, corrected_at: Barrier) -> Result<(), LawViolation> {
+    fn verify_wake_cycles(&self, corrected_at: Barrier) -> Result<(), LawViolation> {
         for subject in SUBJECTS {
-            let (before, after): (Vec<ReminderCycle>, Vec<ReminderCycle>) = self
+            let (before, after): (Vec<WakeCycle>, Vec<WakeCycle>) = self
                 .evidence
                 .cycles
                 .iter()
@@ -490,7 +489,7 @@ impl QuarantineCheck<'_> {
                 {
                     return Err(self.violated(
                         CampaignLaw::WakeFollowsPolicy,
-                        format!("C-06 reminder cycles {cycles:?} differ from {expected:?}"),
+                        format!("C-06 wake cycles {cycles:?} differ from {expected:?}"),
                     ));
                 }
             }

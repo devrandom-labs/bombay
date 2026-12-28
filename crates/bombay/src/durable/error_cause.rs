@@ -47,6 +47,7 @@ impl SharedError {
                 expected,
                 actual,
             },
+            AppendError::NotApplied(cause) => AppendError::NotApplied(Self::new(cause)),
             AppendError::Store(cause) => AppendError::Store(Self::new(cause)),
             unknown => AppendError::Store(Self::new(unknown)),
         }

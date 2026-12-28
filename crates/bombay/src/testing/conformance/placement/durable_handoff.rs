@@ -2,21 +2,22 @@
 //! sharing one [`ReferencePlacementAuthority`] (`PLACE-07`).
 
 use core::convert::Infallible;
+use core::time::Duration;
 use std::sync::Arc;
 
 use mnesis::{AggregateState, DomainEvent, Events, Handle};
-use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::{JsonCodec, Store};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle as TokioHandle;
+use tokio::time::Instant;
 
 use crate::address::ApplicationAddresses;
 use crate::application::MailboxCapacity;
 use crate::durable::family_port::{FamilyHandle, HostedFamily};
 use crate::durable::mnesis_port::Mnesis;
 use crate::durable::{
-    AssignedKeys, AuthorityError, Entities, EntityError, EntityRef, Namespace, Resolution,
-    StoreConfig,
+    AssignedKeys, AuthorityError, DurableStoreBackend, Entities, EntityError, EntityRef, Namespace,
+    Resolution, StoreConfig,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{
@@ -36,6 +37,9 @@ use crate::topology::AppSpaces;
 use super::faults::PlacementFaultError;
 use super::reference::ReferencePlacementAuthority;
 use super::{PlacementConformanceFailure, PlacementLaw};
+
+/// Longest both hosts may take to retire.
+const RETIREMENT_PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, DomainEvent)]
 enum HandoffEvent {
@@ -115,7 +119,7 @@ fn handoff_holder(
     })
 }
 
-fn install_family<Backend: PolicyInbox + 'static>(
+fn install_family<Backend: DurableStoreBackend>(
     port: &Mnesis<Backend, HandoffAccount, JsonCodec, ReferencePlacementAuthority>,
     namespace: &Namespace,
     holder: Holder,
@@ -150,7 +154,7 @@ fn install_family<Backend: PolicyInbox + 'static>(
 /// # Errors
 /// Returns [`PlacementConformanceFailure`] if any epoch handoff, observation,
 /// stale-writer rejection, or retirement invariant fails.
-pub async fn run_placement_durable_handoff_law<Backend: PolicyInbox + 'static>(
+pub async fn run_placement_durable_handoff_law<Backend: DurableStoreBackend>(
     backend: Backend,
 ) -> Result<(), PlacementConformanceFailure<Infallible, PlacementFaultError<Infallible>>> {
     let executor = TokioHandle::try_current()
@@ -210,8 +214,9 @@ pub async fn run_placement_durable_handoff_law<Backend: PolicyInbox + 'static>(
 
     drop(ref_b);
     drop(ref_a);
-    let retired_b = family_b.retire().await;
-    let retired_a = family_a.retire().await;
+    let deadline = Instant::now() + RETIREMENT_PATIENCE;
+    let retired_b = family_b.retire(deadline).await;
+    let retired_a = family_a.retire(deadline).await;
     drop(configured);
 
     outcome?;

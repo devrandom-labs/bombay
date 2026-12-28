@@ -4,6 +4,10 @@
 
 mod application_support;
 #[cfg(feature = "durable")]
+#[macro_use]
+#[path = "durable_whitebox/delegated_backend.rs"]
+mod delegated_backend;
+#[cfg(feature = "durable")]
 #[path = "application_support/supervised_worker.rs"]
 mod supervised_worker;
 #[cfg(feature = "durable")]
@@ -544,8 +548,8 @@ async fn mailbox_capacity_one_saturates_with_external_and_mutual_cross_calls_wit
     let beta = app.actor::<CounterBeta, _>();
     let relay_a = app.actor::<StopOnShutdown<RelayPeer>, _>();
     let relay_b = app.actor::<StopOnShutdown<RelayMirror>, _>();
-    let recipient_a = ActorRef::local(&relay_a).recipient().expect("relay A");
-    let recipient_b = ActorRef::local(&relay_b).recipient().expect("relay B");
+    let recipient_a = calls::local(&relay_a).recipient().expect("relay A");
+    let recipient_b = calls::local(&relay_b).recipient().expect("relay B");
     within(relay_a.send(PeerSignal::Wire(recipient_b)))
         .await
         .expect("wire A -> B");
@@ -627,10 +631,10 @@ async fn self_await_forwarding_cycle_under_mailbox_capacity_one_bounds_on_timeou
 
     let relay_a = app.actor::<StopOnShutdown<RelayPeer>, _>();
     let relay_b = app.actor::<StopOnShutdown<RelayMirror>, _>();
-    let recipient_a = ActorRef::local(&relay_a)
+    let recipient_a = calls::local(&relay_a)
         .recipient()
         .expect("single relay A has recipient");
-    let recipient_b = ActorRef::local(&relay_b)
+    let recipient_b = calls::local(&relay_b)
         .recipient()
         .expect("single relay B has recipient");
 
@@ -1175,7 +1179,7 @@ mod durable_matrix {
         OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSource, WorkerSubmission,
     };
     use bombay::durable::{AggregateHosting, EntityError, Hosted};
-    use bombay::entity::{DirectoryConfig, EntityCapacity, Refusal};
+    use bombay::entity::{DirectoryConfig, EntityCapacity, Refusal, ResidentRetention};
     use bombay::pool::queue::{AdmissionRejection, QueuedReturnReason};
     use bombay::ports::identity::ProtocolName;
     use bombay::prelude::*;
@@ -1188,14 +1192,15 @@ mod durable_matrix {
     use mnesis::{AggregateState, DomainEvent, Events, Handle, Version};
     use mnesis_store::inbox::{
         AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-        GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
-        PolicyValue,
+        GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead,
+        PolicyRevision, PolicyValue,
     };
     use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
     use serde::{Deserialize, Serialize};
     use tokio::sync::{Barrier, Semaphore};
 
     use super::application_support::{retired_clean, within};
+    use super::delegated_backend::OverMemory;
     use super::supervised_worker::{
         Activation, Initialization, SupervisedWorker, WorkerCommand, WorkerGeneration,
     };
@@ -1347,6 +1352,14 @@ mod durable_matrix {
         }
     }
 
+    impl OverMemory for HoldingStore {
+        fn memory(&self) -> &InMemoryStore {
+            self.inner.raw()
+        }
+    }
+
+    delegate_durable_backend!(HoldingStore);
+
     impl RawEventStore for HoldingStore {
         type Error = InMemoryStoreError;
         type Stream = <InMemoryStore as RawEventStore>::Stream;
@@ -1383,7 +1396,7 @@ mod durable_matrix {
             &self,
             stream: &StreamKey,
             expected: Option<NonZeroU64>,
-        ) -> Result<AuthorityChange, InMemoryStoreError> {
+        ) -> Result<AuthorityChange, InboxError<InMemoryStoreError>> {
             self.inner.raw().transfer_authority(stream, expected).await
         }
 
@@ -1391,7 +1404,7 @@ mod durable_matrix {
             &self,
             stream: &StreamKey,
             key: CommandKey,
-        ) -> Result<CommandLookup<InMemoryAllPos>, InMemoryStoreError> {
+        ) -> Result<CommandLookup<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
             self.inner.raw().lookup_command(stream, key).await
         }
 
@@ -1409,7 +1422,7 @@ mod durable_matrix {
             &self,
             stream: &StreamKey,
             key: Option<CommandKey>,
-        ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
+        ) -> Result<PolicyRead<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
             self.inner.raw().read_policy(stream, key).await
         }
 
@@ -1418,7 +1431,7 @@ mod durable_matrix {
             stream: &StreamKey,
             expected: Option<PolicyRevision>,
             value: PolicyValue,
-        ) -> Result<PolicyChange, InMemoryStoreError> {
+        ) -> Result<PolicyChange, InboxError<InMemoryStoreError>> {
             self.inner
                 .raw()
                 .compare_policy(stream, expected, value)
@@ -1634,10 +1647,10 @@ mod durable_matrix {
         .await
         .expect("full co-hosted App starts cleanly");
 
-        let keyword: ActorRef<KeywordActor> = app.actor();
-        let audit: ActorRef<AuditLedger> = app.actor();
-        let pool: ActorRef<TransformWorker> = app.actor();
-        let sink: ActorRef<ResilientSink> = app.actor();
+        let keyword = app.actor::<KeywordActor, _>();
+        let audit = app.actor::<AuditLedger, _>();
+        let pool = app.actor::<TransformWorker, _>();
+        let sink = app.actor::<ResilientSink, _>();
 
         assert_eq!(
             within(keyword.r#match(0)).await.expect("zero input"),
@@ -1993,7 +2006,8 @@ mod durable_matrix {
             NonZeroUsize::new(1).expect("single hydration"),
             NonZeroUsize::new(1).expect("single resident"),
         )
-        .expect("1x1 entity capacity");
+        .expect("1x1 entity capacity")
+        .with_retention(ResidentRetention::RefuseWhenFull);
 
         let mut app = within(
             App::new()

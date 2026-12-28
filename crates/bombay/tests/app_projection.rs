@@ -20,11 +20,11 @@ use bombay::durable::{
     NoMigration, SharedError, StoreConfig, StoreFaultEscalation,
 };
 use bombay::entity::EntityId;
+use bombay::placement::{InMemoryPlacementAuthority, StaticMembership};
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
-use bombay::ports::placement::{InMemoryPlacementAuthority, StaticMembership};
 use bombay::prelude::*;
 use bombay::{
-    ActorFailureAssessment, ActorRegistration, AppSubsystem, ApplicationIdentity, DeferredApp,
+    ActorFailureAssessment, ActorRegistration, AppSubsystem, ApplicationIdentity, BuiltApp,
     DeferredProjectionApp, HasAggregate, HostedProjection, Registrations, RetirementAssessment,
     StartupBuilder, StartupContext,
 };
@@ -38,7 +38,7 @@ use mnesis_store::checkpoint::{
 };
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::projection::Projector;
@@ -271,17 +271,29 @@ impl ProbeActor {
     }
 }
 
+struct ProbeBuilder;
+impl<Actors, Store, Identity, Idx> StartupBuilder<Actors, Store, Identity, Idx> for ProbeBuilder
+where
+    Actors: Registrations<Identity> + HasProjection<OrderProjector, Idx>,
+    Identity: ApplicationIdentity,
+{
+    type Registration = ProbeActor;
+    fn build(self, ctx: &StartupContext<'_, Actors, Store, Identity>) -> Self::Registration {
+        ProbeActor(Some(ctx.projection::<OrderProjector, Idx>()))
+    }
+}
+
 struct ProbeSubsystem;
 impl<Actors, Store, Identity, Idx> AppSubsystem<Actors, Store, Identity, Idx> for ProbeSubsystem
 where
-    Actors: Registrations<Identity>,
-    Actors::Entries: HasProjection<OrderProjector, Idx>,
+    Actors: Registrations<Identity> + HasProjection<OrderProjector, Idx>,
     Store: Clone + Send + 'static,
     Identity: ApplicationIdentity,
+    Idx: 'static,
 {
-    type Installed = DeferredApp<ProbeActor, ActorRegistration, Actors, Store, Identity>;
+    type Installed = BuiltApp<ProbeBuilder, Idx, ActorRegistration, Actors, Store, Identity>;
     fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
-        app.actor_with(|ctx| ProbeActor(Some(ctx.projection::<OrderProjector, Idx>())))
+        app.actor_built(ProbeBuilder)
     }
 }
 
@@ -417,7 +429,7 @@ fn public_projection_exports_variants_and_namespace_store_scope_matching() {
     }
 }
 
-async fn seed_three_orders<Backend: PolicyInbox + 'static>(store: Store<Backend>) {
+async fn seed_three_orders<Backend: DurableStoreBackend>(store: Store<Backend>) {
     let app = start_ok(App::new().store(store).actor(OrderLedger)).await;
     record_order(app.entity("order-1"), 100).await;
     record_order(app.entity("order-1"), 50).await;
@@ -456,14 +468,10 @@ async fn verify_live_tail_and_shutdown<Actors, Store, OrdIdx, ProjIdx>(
     within(app.shutdown()).await.expect("clean shutdown");
 }
 
-async fn verify_reopen_resumes_from_shutdown_flush<Backend>(store: Store<Backend>, name: &str)
-where
-    Backend: PolicyInbox
-        + WakeSource<Error: Send + Sync + 'static>
-        + CheckpointStore<Vec<u8>, Backend::AllPosition>
-        + 'static,
-    Backend::AllStream: Unpin,
-{
+async fn verify_reopen_resumes_from_shutdown_flush<Backend: DurableStoreBackend>(
+    store: Store<Backend>,
+    name: &str,
+) {
     let calls = Arc::default();
     let reopened = run_app!(store, OrderLedger, host_order(name, &calls));
     let proj: ProjectionRef<OrderProjector> = reopened.projection();
@@ -477,12 +485,12 @@ where
 }
 
 async fn verify_deferred_and_prepared(store: Store<InMemoryStore>) {
-    type DefPeerApp<Actors, Store, Id> =
-        DeferredProjectionApp<PeerProjector, InMemoryStore, JsonCodec, Actors, Store, Id>;
+    type DefPeerApp<Build, Actors, Store, Id> =
+        DeferredProjectionApp<Build, PeerProjector, InMemoryStore, JsonCodec, Actors, Store, Id>;
     let built_calls = Arc::default();
     let base = App::new().store(store).actor(OrderLedger);
     let built = base.projection_built(OrderProjectionBuilder(Arc::clone(&built_calls)));
-    let deferred: DefPeerApp<_, _, _> = built.projection_with(|ctx| {
+    let deferred: DefPeerApp<_, _, _, _> = built.projection_with(|ctx| {
         let _entities = ctx.entities::<OrderLedger, _>();
         let _earlier: ProjectionRef<OrderProjector> = ctx.projection();
         host_peer("with-rev")
@@ -826,12 +834,13 @@ impl FaultyStore {
 type MemPos = InMemoryAllPos;
 type Batch<'a> = PendingBatch<'a>;
 type MemRes<Val> = Result<Val, InMemoryStoreError>;
+type MemInbox<Val> = Result<Val, InboxError<InMemoryStoreError>>;
 type MemApp<Val> = Result<Val, AppendError<InMemoryStoreError>>;
-type AuthRes = MemRes<AuthorityChange>;
+type AuthRes = MemInbox<AuthorityChange>;
 type CmdRes = MemApp<CommandCommit<MemPos>>;
-type PolRes = MemRes<PolicyRead<MemPos>>;
+type PolRes = MemInbox<PolicyRead<MemPos>>;
 type OptRev = Option<PolicyRevision>;
-type PolChg = MemRes<PolicyChange>;
+type PolChg = MemInbox<PolicyChange>;
 type GrdRes = MemApp<GuardedCommit<MemPos>>;
 type HydRes = MemRes<CheckpointHydrated<Vec<u8>, MemPos>>;
 type CkptW<'a> = CheckpointWrite<'a, Vec<u8>, MemPos>;
@@ -877,7 +886,11 @@ impl CommandInbox for FaultyStore {
     async fn transfer_authority(&self, s: &StreamKey, e: Option<NonZeroU64>) -> AuthRes {
         self.inner.transfer_authority(s, e).await
     }
-    async fn lookup_command(&self, s: &StreamKey, k: CommandKey) -> MemRes<CommandLookup<MemPos>> {
+    async fn lookup_command(
+        &self,
+        s: &StreamKey,
+        k: CommandKey,
+    ) -> MemInbox<CommandLookup<MemPos>> {
         self.inner.lookup_command(s, k).await
     }
     async fn commit_command(&self, s: &StreamKey, w: CommandWrite<'_>) -> CmdRes {

@@ -14,7 +14,7 @@ use behavior::{
     Step, User, UserEvent,
 };
 use behavior_actors::ObserveEstablishedCreation;
-use communication::{Config, Drained, Received, mailbox_channel};
+use communication::{Config, Drained, Mailbox, Received, mailbox_channel};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 
@@ -262,8 +262,12 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
         payload_count_before_cleanup,
         actor_report,
     ) = runtime.block_on(async move {
-        let (_control, owner, mailbox, mut receiver) =
-            mailbox_channel::<Never, User<MailAddr, Notice>>(Config::new(2));
+        let Mailbox {
+            control: _control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<Never, User<MailAddr, Notice>>(Config::new(2));
         let admission = Arc::new(Admission::new(owner));
         let (_notice_publication, notice_observation) = observe::pair();
         let notice_endpoint = ActorRef::<NoticeProtocol>::external(
@@ -427,7 +431,7 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
     let recipient = actor.into_recipient();
     let child_address = recipient.interpret(&mut ExtractLocalEndpoint).address();
     match first {
-        Some(Received::User(user)) => {
+        Some(Received::User { item: user, .. }) => {
             assert_eq!(user.from, MailAddr::APPLICATION_ROOT);
             assert_eq!(user.message, Notice::Occupied(11));
         }
@@ -438,7 +442,7 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
         None => panic!("the actual external mailbox remains open through retirement"),
     }
     match second {
-        Some(Received::User(user)) => {
+        Some(Received::User { item: user, .. }) => {
             assert_eq!(user.from, MailAddr::APPLICATION_ROOT);
             assert_eq!(user.message, Notice::Occupied(13));
         }
@@ -449,7 +453,7 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
         None => panic!("the actual external mailbox remains open through retirement"),
     }
     match third {
-        Some(Received::User(user)) => {
+        Some(Received::User { item: user, .. }) => {
             assert_eq!(user.from, MailAddr::APPLICATION_ROOT);
             assert_eq!(user.message, Notice::BirthsCommitted);
         }
@@ -508,18 +512,21 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
         behavior: parent,
         residual,
         additional_failures,
+        retirement_panics,
         ..
     }
     | ActorExecutionOutcome::HostExecutionPanicked {
         behavior: parent,
         residual,
         additional_failures,
+        retirement_panics,
         ..
     }) = outcome
     else {
         panic!("classification cannot substitute for available actor ownership");
     };
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!(parent.entries.as_slice(), [43, 47, 53]);
     assert_eq!(parent.entries.as_ptr() as usize, parent_allocation);
     assert!(parent.child.is_none());
@@ -585,7 +592,8 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
     assert!(activation_tasks.is_empty());
     assert_eq!(failures.len(), 0);
     assert!(unread.is_none());
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert_eq!(ingress.control.len(), 1);
     let ParentEvent::CapabilityReturned(returned) = &ingress.control[0] else {
         panic!("the original completed operation is retained as its typed control fact");
@@ -607,57 +615,66 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
     // complete prior row. Explicit final discharge retains the original
     // opaque cause and every recovered row until all actual joins finish.
     let outcome = joined.expect("outside-owner retirement returned");
-    let (current, prior, behavior, resources, additional_failures, payload) = match outcome {
-        ActorExecutionOutcome::ActivationPanicked {
-            behavior,
-            residual:
-                LocalResidual::Uncommitted {
-                    initialization: current,
-                    startup_rejection: _,
-                    resources,
-                },
-            additional_failures,
-            payload,
-        } => (
-            current,
-            Vec::new(),
-            behavior,
-            resources,
-            additional_failures,
-            payload,
-        ),
-        ActorExecutionOutcome::HostExecutionPanicked {
-            behavior,
-            residual:
-                LocalResidual::Retired {
-                    interpretation: Some(current),
-                    source: None,
-                    settlements: prior,
-                    received_interpretation: None,
-                    received_source: None,
-                    source_index: None,
-                    acquired_ingress: None,
-                    resources,
-                },
-            additional_failures,
-            payload,
-        } => (
-            current,
-            prior,
-            behavior,
-            resources,
-            additional_failures,
-            payload,
-        ),
-        other => {
-            drop(other);
-            panic!(
-                "the exact caught operation retains its original current progress and native cause"
-            );
-        }
-    };
+    let (current, prior, behavior, resources, additional_failures, retirement_panics, payload) =
+        match outcome {
+            ActorExecutionOutcome::ActivationPanicked {
+                behavior,
+                residual:
+                    LocalResidual::Uncommitted {
+                        initialization: current,
+                        startup_rejection: _,
+                        resources,
+                    },
+                additional_failures,
+                retirement_panics,
+                payload,
+            } => (
+                current,
+                Vec::new(),
+                behavior,
+                resources,
+                additional_failures,
+                retirement_panics,
+                payload,
+            ),
+            ActorExecutionOutcome::HostExecutionPanicked {
+                behavior,
+                residual:
+                    LocalResidual::Retired {
+                        interpretation: Some(current),
+                        source: None,
+                        settlements: prior,
+                        received_interpretation: None,
+                        received_source: None,
+                        source_index: None,
+                        acquired_ingress: None,
+                        resources,
+                    },
+                additional_failures,
+                retirement_panics,
+                payload,
+            } => (
+                current,
+                prior,
+                behavior,
+                resources,
+                additional_failures,
+                retirement_panics,
+                payload,
+            ),
+            other => {
+                drop(other);
+                panic!(
+                    "the exact caught operation retains its original current progress and native cause"
+                );
+            }
+        };
     let RetirementResources {
-        ingress: Drained { control, user },
+        ingress: Drained {
+            control,
+            high,
+            normal,
+        },
         capability_failures,
         retirement_failures,
         terminal_report,
@@ -670,6 +687,7 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
     );
     assert_eq!(payload_owner.strong_count(), 1);
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(retirement_failures.is_empty());
     assert!(terminal_report.is_none());
     assert!(unread_owner_cancellation.is_none());
@@ -754,7 +772,8 @@ fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<Parent
         sends,
         behavior,
         control,
-        user,
+        high,
+        normal,
         capability_failures,
         additional_failures,
         retirement_failures,

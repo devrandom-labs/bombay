@@ -8,15 +8,17 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 
 use super::{PlacedProtocolBinding, PlacementViewCache, belongs_to};
+use crate::local::active_grant::{
+    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, ReconcileOutcome, ReservedScopeSlot,
+    SlotPromotionError,
+};
 use crate::ports::identity::{
     AdvertisedProtocol, AuthorizationRefusal, DeploymentId, ProtocolName, TenantId,
 };
 use crate::ports::placement::{
-    ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, FenceRefusal, GrantAcquisition,
-    GrantAcquisitionMode, GrantRenewal, Holder, MembershipRefusal, OwnedCandidate,
-    OwnedPlacementRefusal, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim, PlacementGrant,
-    PlacementPortError, PlacementRead, PlacementScope, ReconcileOutcome, ReservedScopeSlot,
-    SlotPromotionError,
+    FenceRefusal, GrantAcquisition, GrantAcquisitionMode, GrantRenewal, Holder, MembershipRefusal,
+    OwnedCandidate, OwnedPlacementRefusal, OwnershipEpoch, PlacementAuthorityPort, PlacementClaim,
+    PlacementGrant, PlacementPortError, PlacementRead, PlacementScope,
 };
 
 /// How a placed session ended. Once ended, a session never acquires a grant again.
@@ -172,7 +174,7 @@ impl<Authority: PlacementAuthorityPort> PlacedState<Authority> {
     }
 
     /// Refuse a binding this identity could never host under a placement grant: a protocol with
-    /// a `/`, which no actor route carries, including every `outbox/<family>` route (node-pinned,
+    /// a `/`, which no actor route carries, including every `job/<queue>` route (node-pinned,
     /// advertised without a grant, and admitted without `authorize_hosting`, card #902), or a
     /// scope in another deployment or tenant.
     pub(super) fn check_bindings(

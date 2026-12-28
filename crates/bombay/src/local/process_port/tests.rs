@@ -19,7 +19,7 @@ use std::thread;
 
 use behavior::{EventLayer, Here, ItemSettlement, Never};
 use bytes::Bytes;
-use communication::{Config, Consumer, ControlSender, channel};
+use communication::{Channel, Config, Consumer, ControlSender, channel};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::{sleep, timeout};
 
@@ -30,7 +30,7 @@ use super::spawn::{OpenFileIdentity, SpawnedProcess, TargetOccupant};
 use crate::local::execution::ActivationTasks;
 use crate::local::mailbox::MailboxCapacity;
 use crate::ports::process::{
-    FrameCodecKind, InheritedDescriptor, InheritedDescriptors, ParentDeathSignal,
+    ChildStderr, FrameCodecKind, InheritedDescriptor, InheritedDescriptors, ParentDeathSignal,
     ProcessCommandRejection, ProcessExitDisposition, ProcessIsolationSession, ProcessPortCommand,
     ProcessPortEvent, ProcessSpawnSpec, TerminationSignal,
 };
@@ -46,6 +46,7 @@ fn shell(script: &str, parent_death: ParentDeathSignal) -> ProcessSpawnSpec {
         framing: FrameCodecKind::LineDelimited {
             max_frame_bytes: NonZeroUsize::MIN,
         },
+        stderr: ChildStderr::Credited,
         group_termination: ProcessIsolationSession::standard(),
         parent_death,
         sandbox_wrapper: None,
@@ -55,7 +56,11 @@ fn shell(script: &str, parent_death: ParentDeathSignal) -> ProcessSpawnSpec {
 
 #[tokio::test]
 async fn parent_death_signal_is_admitted_only_where_the_kernel_enforces_it() {
-    let (control, _users, _consumer) = channel::<PortEvent, ()>(Config::new(1));
+    let Channel {
+        control,
+        user: _users,
+        consumer: _consumer,
+    } = channel::<PortEvent, ()>(Config::new(1));
     let mut tasks = ActivationTasks::new();
     let mut port = FramedProcessPort::<u64>::new();
     let spec = shell(":", ParentDeathSignal::SigKillOnHostExit);
@@ -65,6 +70,7 @@ async fn parent_death_signal_is_admitted_only_where_the_kernel_enforces_it() {
             id: 7,
             spec: spec.clone(),
             initial_read_credit: NonZeroU32::MIN,
+            initial_stderr_credit: 0,
         },
         &control,
         &mut tasks,
@@ -101,7 +107,11 @@ struct PortUnderTest {
 
 impl PortUnderTest {
     fn new() -> Self {
-        let (control, _users, events) = channel(Config::new(1));
+        let Channel {
+            control,
+            user: _users,
+            consumer: events,
+        } = channel(Config::new(1));
         Self {
             port: FramedProcessPort::new(),
             tasks: ActivationTasks::new(),
@@ -130,6 +140,7 @@ impl PortUnderTest {
             id: 7,
             spec: spec.clone(),
             initial_read_credit: NonZeroU32::MIN,
+            initial_stderr_credit: 0,
         })
     }
 
@@ -255,6 +266,98 @@ async fn a_dead_childs_complete_frames_still_wait_for_credit() {
         assert!(matches!(granted, ItemSettlement::Accepted(())));
         assert_eq!(port.next_event().await, expected);
     }
+    assert_eq!(port.next_event().await, CLEAN_EXIT);
+}
+
+/// Writes 1 MiB to stderr, more than any pipe holds.
+const FLOOD_STDERR: &str = "/usr/bin/head -c 1048576 /dev/zero >&2";
+
+fn spawn_with_stderr_credit(
+    port: &mut PortUnderTest,
+    spec: &ProcessSpawnSpec,
+    initial_stderr_credit: u32,
+) {
+    let settlement = port.command(ProcessPortCommand::Spawn {
+        id: 7,
+        spec: spec.clone(),
+        initial_read_credit: NonZeroU32::MIN,
+        initial_stderr_credit,
+    });
+    assert!(matches!(settlement, ItemSettlement::Accepted(())));
+}
+
+/// Receive exactly `count` chunks, then prove that no further event is due.
+async fn expect_stderr_chunks(port: &mut PortUnderTest, count: usize) {
+    for _ in 0..count {
+        let ProcessPortEvent::StderrChunk { id: 7, bytes } = port.next_event().await else {
+            panic!("expected a stderr chunk");
+        };
+        assert!(!bytes.is_empty() && bytes.len() <= 4_096);
+    }
+    let unpaid = timeout(Duration::from_millis(400), port.events.recv_control()).await;
+    assert!(unpaid.is_err(), "nothing arrives without credit");
+}
+
+#[tokio::test]
+async fn stderr_chunks_never_exceed_granted_credit() {
+    let mut port = PortUnderTest::new();
+    let spec = shell(FLOOD_STDERR, ParentDeathSignal::Detached);
+    spawn_with_stderr_credit(&mut port, &spec, 4);
+    assert!(matches!(
+        port.next_event().await,
+        ProcessPortEvent::Spawned { id: 7, .. }
+    ));
+    expect_stderr_chunks(&mut port, 4).await;
+
+    let granted = port.command(ProcessPortCommand::GrantStderrCredit { id: 7, chunks: 2 });
+    assert!(matches!(granted, ItemSettlement::Accepted(())));
+    expect_stderr_chunks(&mut port, 2).await;
+}
+
+#[tokio::test]
+async fn stderr_end_is_reported_without_credit() {
+    for script in [":", "echo unread >&2"] {
+        let mut port = PortUnderTest::new();
+        let spec = shell(script, ParentDeathSignal::Detached);
+        spawn_with_stderr_credit(&mut port, &spec, 0);
+        let _spawned = port.next_event().await;
+        assert_eq!(port.next_event().await, CLEAN_EXIT, "{script}");
+    }
+}
+
+#[tokio::test]
+async fn stdout_credit_is_unchanged_by_stderr_credit() {
+    for stderr_credit in [0, u32::MAX] {
+        let mut port = PortUnderTest::new();
+        let mut spec = shell(r"printf 'one\ntwo\n'", ParentDeathSignal::Detached);
+        spec.framing = FrameCodecKind::LineDelimited {
+            max_frame_bytes: NonZeroUsize::new(16).expect("16"),
+        };
+        spawn_with_stderr_credit(&mut port, &spec, stderr_credit);
+        let _spawned = port.next_event().await;
+        assert_eq!(port.next_event().await, frame("one"));
+        let unpaid = timeout(Duration::from_millis(400), port.events.recv_control()).await;
+        assert!(unpaid.is_err(), "stderr credit buys no stdout frame");
+        let granted = port.command(ProcessPortCommand::GrantReadCredit {
+            id: 7,
+            frames: NonZeroU32::MIN,
+        });
+        assert!(matches!(granted, ItemSettlement::Accepted(())));
+        assert_eq!(port.next_event().await, frame("two"));
+        assert_eq!(port.next_event().await, CLEAN_EXIT);
+    }
+}
+
+#[tokio::test]
+async fn discarded_stderr_never_blocks_the_child() {
+    let mut port = PortUnderTest::new();
+    let mut spec = shell(FLOOD_STDERR, ParentDeathSignal::Detached);
+    spec.stderr = ChildStderr::Discarded;
+    spawn_with_stderr_credit(&mut port, &spec, 0);
+    assert!(matches!(
+        port.next_event().await,
+        ProcessPortEvent::Spawned { id: 7, .. }
+    ));
     assert_eq!(port.next_event().await, CLEAN_EXIT);
 }
 

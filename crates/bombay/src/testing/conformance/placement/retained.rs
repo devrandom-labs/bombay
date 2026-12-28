@@ -1,9 +1,10 @@
 //! Reference [`RetainedRestoreAuthority`] reading placement marks from a [`PlacementAuthorityPort`] (`C-09`).
 
+use crate::local::placement_memory::InMemoryPlacementAuthority;
 use crate::ports::placement::{
-    InMemoryPlacementAuthority, NodeAid, OwnedCredentialHead, OwnedExternalHistory,
-    OwnedRestoreHead, OwnedRestoreSnapshot, OwnedRestoreStream, Ownership, PlacementAuthorityPort,
-    PlacementPortError, RetainedRestore, RetainedRestoreAuthority,
+    NodeAid, OwnedCredentialHead, OwnedExternalHistory, OwnedRestoreHead, OwnedRestoreSnapshot,
+    OwnedRestoreStream, Ownership, PlacementAuthorityPort, PlacementPortError, RetainedRestore,
+    RetainedRestoreAuthority,
 };
 
 /// Retained restore marks: placement from `placement`, the rest held independently of any backup.
