@@ -293,7 +293,7 @@ where
         &group.peers(),
         &mut members,
     );
-    custody.describe_members(started.address, members);
+    custody.describe_members(started.address, &members);
     #[cfg(feature = "remote")]
     for member in <RosterOf<Members> as SharedProtocol>::members() {
         custody.own_as(member, &started.termination);

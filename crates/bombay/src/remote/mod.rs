@@ -46,8 +46,9 @@ pub(crate) use mesh::{Exposure, Mesh, Responder, ResponderFailure};
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use mesh::{Retaining, RouteCompleteness, retaining};
 pub use network::{
-    ConnectEndpoints, ConnectStrategy, ConnectionEndpoints, LinkKeepAlive, LinkKeepAliveError,
-    MeshAdmission, Network, NetworkLayout, NetworkLayoutKind, WireProfile,
+    ConnectEndpoints, ConnectStrategy, ConnectionEndpoints, DEFAULT_MAX_DIALED_SESSIONS,
+    LinkKeepAlive, LinkKeepAliveError, MeshAdmission, Network, NetworkLayout, NetworkLayoutKind,
+    WireProfile,
 };
 pub use outbound::CarrierRotationError;
 pub(crate) use outbound::{OutboundMesh, OutboundMeshPool};

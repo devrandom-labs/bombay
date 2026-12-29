@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use application_support::{answered, retired_after_recovery, retired_clean, within};
+use bombay::behavior::InterpreterRequests;
 use bombay::prelude::*;
 use bombay::remote::{
     ConnectionEndpoints, DeploymentId, Network, NodeAid, RemoteCallError, RemoteRefusal,
@@ -748,4 +749,432 @@ async fn plain_functions_take_any_running_application() {
         actors.push(finish(app).await);
     }
     assert_eq!(actors, [1, 1, 2]);
+}
+
+// =============================================================================
+// `OpenApp::launch` and `OpenApp::circuit_breaker`
+// =============================================================================
+
+const _: fn() = || {
+    fn assert_send_sync_unpin<T: Clone + Send + Sync + Unpin + 'static>() {}
+    fn assert_value_send_sync<T: Send + Sync + Unpin + 'static>() {}
+    assert_value_send_sync::<BreakerHosting>();
+    assert_send_sync_unpin::<BreakerRef>();
+    assert_value_send_sync::<BreakerPermit>();
+};
+
+struct Double {
+    value: u32,
+    reply: Reply<u32>,
+}
+
+struct Doubler;
+
+#[bombay::actor(sends = InterpreterRequests<ReplyToCaller<u32>>)]
+impl Doubler {
+    fn receive(&mut self, request: Double) -> BehaviorActed<Self> {
+        let answer = request.reply.respond(request.value * 2);
+        Ok(Actions::send(InterpreterRequests::one(answer)))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_app_launch_starts_multiple_raw_behaviors_and_rolls_back_on_refusal() {
+    let mut app = App::begin().open().await.unwrap();
+    let first = app.launch(Doubler.stop_on_shutdown()).await.unwrap();
+    let second = app.launch(Doubler.stop_on_shutdown()).await.unwrap();
+    assert_ne!(first.address(), second.address());
+    assert_eq!(app.supervision_tree().nodes.len(), 2);
+    assert_eq!(
+        app.supervision_tree().nodes[0].kind,
+        ActorNodeKind::Launched
+    );
+
+    let running = app.ready().await.unwrap();
+    let left = running
+        .call_to(&first.established_recipient(), |reply| Double {
+            value: 6,
+            reply,
+        })
+        .await
+        .unwrap();
+    let right = running
+        .call_to(&second.established_recipient(), |reply| Double {
+            value: 21,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!((left, right), (12, 42));
+    let report = retired_clean(running).await;
+    assert_eq!(report.actors().len(), 2);
+
+    // A failed `OpenApp::launch` retires earlier registrations in reverse order and rolls back.
+    let (retired, order) = channel(REPORTS);
+    let mut failing = App::begin().open().await.unwrap();
+    let reader = failing.supervision_tree_reader();
+    failing.actor(traced::<1>(retired.clone())).await.unwrap();
+    failing.actor(traced::<2>(retired)).await.unwrap();
+    let refused = failing.launch(Refuser.stop_on_shutdown()).await;
+    let Err(StartupError::Actor {
+        actor,
+        phase,
+        started,
+        ..
+    }) = refused
+    else {
+        panic!("expected failed OpenApp::launch to return StartupError::Actor, got {refused:?}");
+    };
+    assert_eq!(actor, type_name::<StopOnShutdown<Refuser>>());
+    assert_eq!(phase, LaunchPhase::InitializationRejected);
+    assert_eq!(started.actors().len(), 2);
+    assert_eq!(all(order).await, [2, 1]);
+    assert_eq!(reader.read().nodes, []);
+    assert!(matches!(
+        failing.ready().await,
+        Err(StartupError::RolledBack)
+    ));
+}
+
+#[derive(Clone, Copy)]
+enum DownstreamOutcome {
+    Succeed,
+    Fail,
+}
+
+#[derive(Clone)]
+struct GuardedGateway {
+    breaker: BreakerRef,
+}
+
+#[bombay::actor]
+impl GuardedGateway {
+    async fn call_downstream(&self, outcome: DownstreamOutcome) -> Result<u64, BreakerAdmitError> {
+        let permit = self.breaker.admit().await?;
+        let attempt = permit.attempt().0;
+        match outcome {
+            DownstreamOutcome::Succeed => permit.succeeded().unwrap(),
+            DownstreamOutcome::Fail => permit.failed().unwrap(),
+        }
+        Ok(attempt)
+    }
+}
+
+async fn await_probe(gateway: &ActorRef<GuardedGateway>, outcome: DownstreamOutcome) -> u64 {
+    within(async {
+        loop {
+            match gateway.call_downstream(outcome).await.unwrap() {
+                Ok(attempt) => break attempt,
+                Err(BreakerAdmitError::Rejected(BreakerRejection::Open { .. })) => {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                Err(other) => panic!("unexpected breaker error during probe wait: {other:?}"),
+            }
+        }
+    })
+    .await
+}
+
+#[test]
+fn breaker_hosting_validates_zero_and_ceiling_durations() {
+    let two = NonZeroU32::new(2).unwrap();
+    assert_eq!(MAX_BREAKER_DURATION, Duration::from_hours(8_760));
+    assert_eq!(
+        BreakerHosting::new(two, Duration::ZERO),
+        Err(BreakerHostingError::ZeroResetDelay)
+    );
+    assert_eq!(
+        BreakerHosting::new(two, MAX_BREAKER_DURATION + Duration::from_nanos(1)),
+        Err(BreakerHostingError::ResetDelayTooLong)
+    );
+    assert_eq!(
+        BreakerHosting::new(two, MAX_BREAKER_DURATION)
+            .unwrap()
+            .reset_after(),
+        MAX_BREAKER_DURATION
+    );
+    assert_eq!(
+        BreakerHostingError::from(BreakerConfigError::ZeroResetDelay),
+        BreakerHostingError::ZeroResetDelay
+    );
+    assert_eq!(
+        BreakerHostingError::from(BreakerConfigError::ZeroAttemptLease),
+        BreakerHostingError::ZeroAttemptLease
+    );
+
+    assert_eq!(
+        BreakerHosting::new(two, Duration::from_secs(5))
+            .unwrap()
+            .with_attempt_lease(Duration::ZERO),
+        Err(BreakerHostingError::ZeroAttemptLease)
+    );
+    assert_eq!(
+        BreakerHosting::new(two, Duration::from_secs(5))
+            .unwrap()
+            .with_attempt_lease(MAX_BREAKER_DURATION + Duration::from_nanos(1)),
+        Err(BreakerHostingError::AttemptLeaseTooLong)
+    );
+    assert_eq!(
+        BreakerHosting::new(two, Duration::from_secs(5))
+            .unwrap()
+            .with_attempt_lease(MAX_BREAKER_DURATION)
+            .unwrap()
+            .attempt_lease(),
+        Some(MAX_BREAKER_DURATION)
+    );
+}
+
+#[test]
+fn breaker_hosting_equality_accessors_and_debug_compare_all_fields() {
+    let one = NonZeroU32::MIN;
+    let two = NonZeroU32::new(2).unwrap();
+    let valid = BreakerHosting::new(two, Duration::from_secs(5)).unwrap();
+    assert_eq!(valid.threshold(), two);
+    assert_eq!(valid.reset_after(), Duration::from_secs(5));
+    assert_eq!(valid.attempt_lease(), None);
+    assert_eq!(
+        valid,
+        BreakerHosting::new(two, Duration::from_secs(5)).unwrap()
+    );
+    assert_ne!(
+        valid,
+        BreakerHosting::new(one, Duration::from_secs(5)).unwrap()
+    );
+    assert_ne!(
+        valid,
+        BreakerHosting::new(two, Duration::from_secs(6)).unwrap()
+    );
+    assert_ne!(
+        valid,
+        BreakerHosting::new(two, Duration::from_secs(5))
+            .unwrap()
+            .with_attempt_lease(Duration::from_secs(10))
+            .unwrap()
+    );
+    assert_eq!(
+        format!("{valid:?}"),
+        "BreakerHosting { threshold: 2, reset_after: 5s, attempt_lease: None, .. }"
+    );
+    let leased = valid.with_attempt_lease(Duration::from_millis(25)).unwrap();
+    assert_eq!(leased.attempt_lease(), Some(Duration::from_millis(25)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admit_cancellation_before_and_after_fold_never_wedges_single_flight_breaker() {
+    let mut app = App::begin().open().await.unwrap();
+    // `threshold = 1` + 5s `reset_after` + default 30s `attempt_lease`:
+    // - pre-fold cancellation must NOT record a failure (circuit stays Closed);
+    // - post-fold cancellation (after the actor granted the lease, before the caller resumed)
+    //   MUST immediately send `Failed` and open the circuit instead of wedging `Busy` for 30s.
+    let breaker = app
+        .circuit_breaker(BreakerHosting::new(NonZeroU32::MIN, Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    let running = app.ready().await.unwrap();
+
+    // 1. Pre-fold cancellation: poll once to enqueue `Admit`, then drop before the actor runs.
+    {
+        let mut pre_fold = Box::pin(breaker.admit());
+        let first_poll = poll_fn(|cx| Poll::Ready(pre_fold.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
+    }
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // Circuit is still Closed (`attempt = 0`, zero false failure recorded, zero UnexpectedCompletion crash).
+    let healthy = breaker.admit().await.unwrap();
+    assert_eq!(healthy.attempt(), BreakerAttempt(0));
+    assert_eq!(
+        healthy.report_succeeded().await,
+        Ok(BreakerCompletion::Closed {
+            attempt: BreakerAttempt(0),
+        })
+    );
+
+    // 2. Post-fold cancellation: poll once to enqueue `Admit`, let the actor fold and grant
+    // `attempt = 1` without polling `post_fold` again, then drop `post_fold`.
+    {
+        let mut post_fold = Box::pin(breaker.admit());
+        let first_poll = poll_fn(|cx| Poll::Ready(post_fold.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
+        sleep(Duration::from_millis(10)).await;
+    }
+    within(async {
+        loop {
+            match breaker.admit().await {
+                Err(BreakerAdmitError::Rejected(BreakerRejection::Open { .. })) => break,
+                Err(BreakerAdmitError::Rejected(BreakerRejection::Busy)) => {
+                    tokio::task::yield_now().await;
+                }
+                other => panic!("expected post-fold drop to release Busy into Open, got {other:?}"),
+            }
+        }
+    })
+    .await;
+
+    let _report = retired_clean(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breaker_permit_drop_cancellation_and_authoritative_completion_reports() {
+    let three = NonZeroU32::new(3).unwrap();
+    let mut app = App::begin().open().await.unwrap();
+    // Default 30s `attempt_lease` + generous 5s `reset_after` so immediate `Drop` release
+    // and `BreakerRejection::Open` checks cannot race short timers.
+    let breaker = app
+        .circuit_breaker(BreakerHosting::new(three, Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    let short_lease_breaker = app
+        .circuit_breaker(
+            BreakerHosting::new(NonZeroU32::MIN, Duration::from_secs(5))
+                .unwrap()
+                .with_attempt_lease(Duration::from_millis(20))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let running = app.ready().await.unwrap();
+
+    // 1. Cancelling `admit()` mid-poll leaves zero phantom `Busy` lease.
+    for polls in (1..=4).filter_map(NonZeroU32::new) {
+        if let Some(result) = dropped_after(polls, breaker.admit()).await {
+            let permit = result.unwrap();
+            let attempt = permit.attempt();
+            assert_eq!(
+                permit.report_succeeded().await,
+                Ok(BreakerCompletion::Closed { attempt })
+            );
+            break;
+        }
+    }
+
+    // 2. Dropping an unreported `BreakerPermit` immediately frees `Busy` without waiting
+    // for the 30s `attempt_lease`, and increments `consecutive_failures` to 1.
+    let dropped_first = breaker.admit().await.unwrap();
+    let first_attempt = dropped_first.attempt();
+    assert_eq!(
+        breaker.admit().await.unwrap_err(),
+        BreakerAdmitError::Rejected(BreakerRejection::Busy)
+    );
+    drop(dropped_first);
+
+    let second = within(async {
+        loop {
+            match breaker.admit().await {
+                Ok(permit) => break permit,
+                Err(BreakerAdmitError::Rejected(BreakerRejection::Busy)) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(other) => panic!("unexpected admit error after drop: {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(second.attempt(), BreakerAttempt(first_attempt.0 + 1));
+    assert_eq!(
+        second.report_failed().await,
+        Ok(BreakerCompletion::FailureRecorded {
+            attempt: BreakerAttempt(first_attempt.0 + 1),
+            consecutive_failures: 2,
+        })
+    );
+
+    // 3. Third consecutive failure reaches `threshold = 3` and returns `Opened` with a 5s cool-down.
+    let third = breaker.admit().await.unwrap();
+    let third_attempt = third.attempt();
+    assert_eq!(
+        third.report_failed().await,
+        Ok(BreakerCompletion::Opened {
+            attempt: third_attempt,
+        })
+    );
+    assert!(matches!(
+        breaker.admit().await,
+        Err(BreakerAdmitError::Rejected(BreakerRejection::Open { .. }))
+    ));
+
+    // 4. Stale completion after `attempt_lease` elapsed reports `BreakerReportError::StaleAttempt`
+    // rather than silently erasing the fact.
+    let stale_permit = short_lease_breaker.admit().await.unwrap();
+    assert_eq!(
+        short_lease_breaker.admit().await.unwrap_err(),
+        BreakerAdmitError::Rejected(BreakerRejection::Busy)
+    );
+    within(async {
+        loop {
+            if matches!(
+                short_lease_breaker.admit().await,
+                Err(BreakerAdmitError::Rejected(BreakerRejection::Open { .. }))
+            ) {
+                break;
+            }
+            sleep(Duration::from_millis(3)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        stale_permit.report_succeeded().await,
+        Err(BreakerReportError::StaleAttempt)
+    );
+
+    let late_held_breaker = breaker.clone();
+    let _report = retired_clean(running).await;
+    assert_eq!(
+        late_held_breaker.admit().await.unwrap_err(),
+        BreakerAdmitError::Stopped
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn circuit_breaker_probe_recovers_after_reset_delay() {
+    let two = NonZeroU32::new(2).unwrap();
+    let mut app = App::begin().open().await.unwrap();
+    let breaker = app
+        .circuit_breaker(BreakerHosting::new(two, Duration::from_millis(35)).unwrap())
+        .await
+        .unwrap();
+    assert!(format!("{breaker:?}").starts_with("BreakerRef { breaker: "));
+    let gateway = app
+        .actor(GuardedGateway {
+            breaker: breaker.clone(),
+        })
+        .await
+        .unwrap();
+    let running = app.ready().await.unwrap();
+
+    assert_eq!(
+        gateway
+            .call_downstream(DownstreamOutcome::Fail)
+            .await
+            .unwrap(),
+        Ok(0)
+    );
+    assert_eq!(
+        gateway
+            .call_downstream(DownstreamOutcome::Fail)
+            .await
+            .unwrap(),
+        Ok(1)
+    );
+
+    let failed_probe = await_probe(&gateway, DownstreamOutcome::Fail).await;
+    assert_eq!(failed_probe, 2);
+
+    let recovered_attempt = await_probe(&gateway, DownstreamOutcome::Succeed).await;
+    assert_eq!(recovered_attempt, 3);
+    assert_eq!(
+        gateway
+            .call_downstream(DownstreamOutcome::Succeed)
+            .await
+            .unwrap(),
+        Ok(4)
+    );
+
+    let held_across_shutdown = breaker.admit().await.unwrap();
+    let _report = retired_clean(running).await;
+    assert_eq!(
+        held_across_shutdown.failed(),
+        Err(BreakerSendError::Stopped)
+    );
 }

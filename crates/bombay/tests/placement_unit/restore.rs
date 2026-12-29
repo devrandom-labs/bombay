@@ -8,6 +8,7 @@ use bombay::placement::{
 };
 #[cfg(feature = "conformance")]
 use bombay::placement::{InMemoryPlacementAuthority, InMemoryPlacementConfig, StaticMembership};
+#[cfg(feature = "conformance")]
 use bombay::ports::placement::{
     GrantAcquisition, GrantAcquisitionMode, GrantRenewal, MemberEligibility, OwnershipEpoch,
     PlacementAuthorityPort, PlacementClaim, PlacementGrant, PlacementPortError, PlacementRead,

@@ -34,10 +34,9 @@ use crate::durable::sharding::{
 use crate::durable::state_table::{
     ExecutedOperation, OpenedTable, StateTableRequest, TableCapacity, TableRoute, execute,
 };
-use crate::durable::transaction::TransactionScope;
 use crate::durable::{
     DurableState, DurableStateHosting, RoutedStateCommand, ShardLeaseConfig, StateCommand,
-    StateEffect, StateEntities, StateTable, StateTableSchema, Transaction,
+    StateEffect, StateEntities, StateTable, StateTableSchema, Transaction, Transactions,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, EntityCapacity, EntityHost, InstalledEntityFamily};
@@ -417,7 +416,7 @@ impl Node {
         reason = "a transaction reads as one of this node"
     )]
     pub(crate) fn transaction(&self) -> Transaction {
-        TransactionScope::new(Handle::current()).transaction()
+        Transactions::new(Handle::current()).transaction()
     }
 
     /// Let the node's leases run out without telling anyone. Its residents go on.

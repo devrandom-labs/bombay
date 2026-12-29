@@ -23,9 +23,9 @@ use bombay::ports::identity::{
 use bombay::prelude::*;
 use bombay::remote::{
     AidSignatureRefusal, BOMBAY_TLS_BINDING_OID, BindingScope, CarrierRefusal, ConnectionEndpoints,
-    DeploymentId, DialError, MeshAdmission, MeshAdmissionGrant, MeshIdentity, Network, NodeAid,
-    RemoteCallError, RemoteRef, RemoteRefusal, ResponderGrantRefusal, TransportBindingProof,
-    TransportBindingRefusal,
+    DEFAULT_MAX_DIALED_SESSIONS, DeploymentId, DialError, MeshAdmission, MeshAdmissionGrant,
+    MeshDialer, MeshIdentity, Network, NodeAid, RemoteCallError, RemoteRef, RemoteRefusal,
+    ResponderGrantRefusal, TransportBindingProof, TransportBindingRefusal,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bytes::Bytes;
@@ -1337,4 +1337,291 @@ async fn two_isolated_deployments_in_one_process() {
 #[test]
 fn applications_in_one_process_are_isolated_and_check_every_call() {
     two_isolated_deployments_in_one_process();
+}
+
+// =============================================================================
+// Cloneable `MeshDialer` and configurable `Network::with_max_dialed_sessions`
+// =============================================================================
+
+const _: fn() = || {
+    fn assert_send_sync_unpin<T: Clone + Send + Sync + Unpin + 'static>() {}
+    assert_send_sync_unpin::<MeshDialer>();
+};
+
+#[derive(Clone)]
+struct FederationCaller {
+    dialer: MeshDialer,
+}
+
+#[bombay::actor]
+impl FederationCaller {
+    async fn read_federated(&self, locator: String, expected: NodeAid) -> Result<u64, String> {
+        let catalogue = self
+            .dialer
+            .dial::<Catalogue>(&locator, expected)
+            .await
+            .map_err(|err| err.to_string())?;
+        catalogue.read().await.map_err(|err| err.to_string())
+    }
+
+    async fn record_peer(&self, peer: NodeAid) -> Result<u64, String> {
+        self.dialer
+            .remote::<Ledger>(peer)
+            .record()
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn fan_out_entries(&self, peers: Vec<NodeAid>) -> Result<Vec<u64>, String> {
+        let outcome = self
+            .dialer
+            .remote_fan_out::<Ledger>(peers)
+            .map_err(|err| err.to_string())?
+            .entries()
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(outcome
+            .replies
+            .into_iter()
+            .map(|reply| reply.output)
+            .collect())
+    }
+}
+
+async fn assert_unmeshed_dialer_refuses() {
+    let unmeshed = App::begin().open().await.unwrap().ready().await.unwrap();
+    let unmeshed_dialer = unmeshed.dialer();
+    let sample_aid = Signer::generate().node();
+    assert!(matches!(
+        unmeshed_dialer
+            .dial::<Catalogue>("127.0.0.1:9", sample_aid.clone())
+            .await,
+        Err(DialError::NoIdentity)
+    ));
+    assert!(matches!(
+        unmeshed_dialer.remote_fan_out::<Ledger>(vec![sample_aid]),
+        Err(RemoteRefusal::NoIdentity)
+    ));
+    unmeshed.shutdown().await.unwrap();
+}
+
+async fn await_freed_federated_slot(locator: &str, expected: NodeAid) -> u64 {
+    let successor = calling(Keyed::generate("shipping", listening())).await;
+    let freed_catalogue = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(handle) = successor.dial::<Catalogue>(locator, expected.clone()).await {
+                break handle;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("revoking the federated host must close the dialed session and free its slot");
+    let count = freed_catalogue.read().await.unwrap();
+    successor.shutdown().await.unwrap();
+    count
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_actor_given_app_dialer_dials_federated_nodes_and_queries_peers_post_ready() {
+    timeout(BOUND, async {
+        assert_unmeshed_dialer_refuses().await;
+
+        // Federated host in another deployment with a single inbound session slot so
+        // outbound revocation proves the dialed TLS session is actually closed.
+        let mut single_slot = listening();
+        single_slot.max_sessions = NonZeroUsize::MIN;
+        let federated_keys = Keyed::generate("billing", single_slot);
+        let federated_node = federated_keys.node_aid().clone();
+        let federated_host = hosting(federated_keys).await;
+        let federated_locator = only_address(&federated_host);
+
+        // Local mesh peer exposing Ledger + caller node holding MeshDialer inside an actor.
+        let peer_keys = Keyed::generate("orders", listening());
+        let peer_node = peer_keys.node_aid().clone();
+        let peer_host = hosting(peer_keys).await;
+        let peer_locator = only_address(&peer_host);
+
+        let caller_keys = Keyed::generate("orders", linked_to(&peer_locator));
+        let mut caller_open = App::begin()
+            .test_identity(caller_keys)
+            .open()
+            .await
+            .unwrap();
+        let caller_control = caller_open.mesh_control();
+        let open_dialer = caller_open.dialer();
+
+        // `OpenApp::dialer()` works before `caller_open.ready().await`.
+        let pre_ready_catalogue = open_dialer
+            .dial::<Catalogue>(&federated_locator, federated_node.clone())
+            .await
+            .unwrap();
+        assert_eq!(pre_ready_catalogue.read().await.unwrap(), 1);
+        assert_eq!(
+            first_record(&open_dialer.remote::<Ledger>(peer_node.clone())).await,
+            1
+        );
+
+        let bridge = caller_open
+            .actor(FederationCaller {
+                dialer: open_dialer.clone(),
+            })
+            .await
+            .unwrap();
+        let caller_running = caller_open.ready().await.unwrap();
+        let post_ready_dialer = caller_running.dialer();
+
+        let stop = caller_running.stop_handle();
+        let runner = tokio::spawn(async move {
+            caller_running.stopped().await;
+            caller_running.shutdown().await.unwrap();
+        });
+
+        assert_eq!(
+            bridge
+                .read_federated(federated_locator.clone(), federated_node.clone())
+                .await
+                .unwrap(),
+            Ok(2)
+        );
+        assert_eq!(bridge.record_peer(peer_node.clone()).await.unwrap(), Ok(2));
+        assert_eq!(
+            bridge
+                .fan_out_entries(vec![peer_node.clone()])
+                .await
+                .unwrap(),
+            Ok(vec![2])
+        );
+
+        // Revoking the federated host while `caller_running` stays alive tears down the
+        // dialed session, frees `federated_host`'s single session slot, and refuses re-dials.
+        let evicted = caller_control
+            .evict_principal_permanently(PrincipalAid::from(federated_node.clone()))
+            .await;
+        assert_eq!(
+            evicted,
+            EvictionReport {
+                evicted_replay_sessions: 0,
+                evicted_routes: 0,
+                evicted_topic_handles: 0,
+                floor_state: RevocationFloorState::Exact,
+            }
+        );
+        let redial_revoked = post_ready_dialer
+            .dial::<Catalogue>(&federated_locator, federated_node.clone())
+            .await;
+        assert!(
+            matches!(&redial_revoked, Err(DialError::Revoked { node }) if *node == federated_node),
+            "expected DialError::Revoked for {federated_node}, got {redial_revoked:?}"
+        );
+        assert_eq!(
+            await_freed_federated_slot(&federated_locator, federated_node).await,
+            3
+        );
+
+        stop.stop();
+        runner.await.unwrap();
+        assert_closed_dialer_refuses(&open_dialer, &post_ready_dialer, peer_node).await;
+
+        peer_host.shutdown().await.unwrap();
+        federated_host.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_closed_dialer_refuses(
+    open_dialer: &MeshDialer,
+    post_ready_dialer: &MeshDialer,
+    peer_node: NodeAid,
+) {
+    let after_close = open_dialer
+        .dial::<Catalogue>("127.0.0.1:9", Signer::generate().node())
+        .await;
+    assert!(
+        matches!(after_close, Err(DialError::Closed)),
+        "expected DialError::Closed after shutdown, got {after_close:?}"
+    );
+    let remote_after_close = post_ready_dialer.remote::<Ledger>(peer_node).record().await;
+    assert!(
+        matches!(
+            remote_after_close,
+            Err(RemoteCallError::Refused(
+                RemoteRefusal::PoolStopped | RemoteRefusal::Transport(_)
+            ))
+        ),
+        "expected RemoteRefusal::PoolStopped or Transport after shutdown, got {remote_after_close:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_with_max_dialed_sessions_honors_custom_session_capacity() {
+    timeout(BOUND, async {
+        let default_net = listening();
+        assert_eq!(
+            default_net.max_dialed_sessions(),
+            DEFAULT_MAX_DIALED_SESSIONS
+        );
+        let cap_two = NonZeroUsize::new(2).unwrap();
+        let custom_net = default_net.with_max_dialed_sessions(cap_two);
+        assert_eq!(custom_net.max_dialed_sessions(), cap_two);
+
+        let first_keys = Keyed::generate("domain-first", listening());
+        let first_node = first_keys.node_aid().clone();
+        let first_host = hosting(first_keys).await;
+        let first_locator = only_address(&first_host);
+
+        let second_keys = Keyed::generate("domain-second", listening());
+        let second_node = second_keys.node_aid().clone();
+        let second_host = hosting(second_keys).await;
+        let second_locator = only_address(&second_host);
+
+        let third_keys = Keyed::generate("domain-third", listening());
+        let third_node = third_keys.node_aid().clone();
+        let third_host = hosting(third_keys).await;
+        let third_locator = only_address(&third_host);
+
+        let caller = calling(Keyed::generate("caller-domain", custom_net)).await;
+        let dialer = caller.dialer();
+
+        let first_ref = dialer
+            .dial::<Catalogue>(&first_locator, first_node.clone())
+            .await
+            .unwrap();
+        let second_ref = dialer
+            .dial::<Catalogue>(&second_locator, second_node)
+            .await
+            .unwrap();
+        // Both stay alive at capacity 2, and calling `first_ref` then `second_ref` makes
+        // `first_ref` the least recently used session.
+        assert_eq!(first_ref.read().await.unwrap(), 1);
+        assert_eq!(second_ref.read().await.unwrap(), 1);
+
+        // Dialing a 3rd federated peer exceeds capacity 2 and evicts + closes `first_ref`.
+        let third_ref = dialer
+            .dial::<Catalogue>(&third_locator, third_node)
+            .await
+            .unwrap();
+        assert_eq!(third_ref.read().await.unwrap(), 1);
+        assert_eq!(second_ref.read().await.unwrap(), 2);
+        let evicted_first = first_ref.read().await;
+        assert!(
+            matches!(evicted_first, Err(RemoteCallError::Refused(_))),
+            "expected LRU session to be evicted at custom max_dialed_sessions=2, got {evicted_first:?}"
+        );
+
+        // Re-dialing the first host opens a fresh session and reaches its preserved state.
+        let redialed_first = dialer
+            .dial::<Catalogue>(&first_locator, first_node)
+            .await
+            .unwrap();
+        assert_eq!(redialed_first.read().await.unwrap(), 2);
+
+        caller.shutdown().await.unwrap();
+        third_host.shutdown().await.unwrap();
+        second_host.shutdown().await.unwrap();
+        first_host.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }

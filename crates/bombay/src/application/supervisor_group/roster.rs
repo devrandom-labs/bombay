@@ -355,7 +355,7 @@ impl<All: GroupRoster> GroupContext<'_, All> {
     /// A reference to member `A` of this group.
     ///
     /// Calls it carries while that member has no ready worker, or while its
-    /// replacement is on its way, end as [`LocalCallError::Unanswered`].
+    /// replacement is on its way, end as [`LocalCallError::Unanswered`](crate::LocalCallError::Unanswered).
     #[must_use]
     pub fn actor<A, Index>(&self) -> ActorRef<A>
     where

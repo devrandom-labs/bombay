@@ -8,6 +8,7 @@ mod batch_pool;
 pub mod blocking;
 mod call_error;
 pub mod calls;
+mod circuit_breaker;
 mod custody;
 #[cfg(feature = "durable")]
 pub(crate) mod durable_state;
@@ -96,6 +97,10 @@ pub use answer::{
     ActorAnswer, ActorContinuation, Answer, CallReply, IntoMethodAnswer, PipeRefusal, ReplyHandle,
 };
 pub use batch_pool::{BatchCalls, BatchPooled, BatchedCall};
+pub use circuit_breaker::{
+    BreakerAdmitError, BreakerCompletion, BreakerHosting, BreakerHostingError, BreakerPermit,
+    BreakerRef, BreakerReportError, BreakerSendError, MAX_BREAKER_DURATION,
+};
 pub use dynamic_supervisor::{
     ChildNotReady, DynamicStopError, DynamicSupervisorError, DynamicSupervisorPolicy,
     DynamicSupervisorRef, StartedChild,
@@ -110,12 +115,13 @@ pub use identity::{ApplicationIdentity, NoIdentity};
 pub use inspect::FollowerSnapshot;
 pub use inspect::{
     ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState, EntityFamilyKind,
-    EntityFamilySnapshot, GroupMemberSnapshot, MailboxSnapshot, SupervisionTreeSnapshot,
+    EntityFamilySnapshot, GroupMemberSnapshot, MailboxSnapshot, SupervisionTreeReader,
+    SupervisionTreeSnapshot,
 };
 pub use keyed_pool::{KeyRetentionPolicy, KeyedPoolRef, KeyedPooled};
 pub use lifecycle::{ShutdownError, ShutdownSignal, StopHandle};
 #[cfg(feature = "remote")]
-pub use mesh_identity::HasIdentity;
+pub use mesh_identity::{HasIdentity, MeshDialer};
 pub use open_app::{CyclicActors, OpenApp};
 pub use periodic::{InitialTick, PeriodicActor, TickAction};
 pub use pool::{FairPooled, OverloadPolicy, Pooled};

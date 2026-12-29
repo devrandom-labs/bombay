@@ -70,6 +70,7 @@ pub(crate) fn classify(cause: &impl StoreError) -> StoreAnswer {
 pub(crate) struct StoreFaultMonitor {
     default: StoreFaultEscalation,
     poisoned: AtomicBool,
+    stop_flag: OnceLock<Arc<AtomicBool>>,
     stop_tx: OnceLock<watch::Sender<bool>>,
     app_fault_flag: OnceLock<Arc<AtomicBool>>,
     mesh_withdraw_tx: OnceLock<mpsc::Sender<()>>,
@@ -80,6 +81,7 @@ impl StoreFaultMonitor {
         Self {
             default,
             poisoned: AtomicBool::new(false),
+            stop_flag: OnceLock::new(),
             stop_tx: OnceLock::new(),
             app_fault_flag: OnceLock::new(),
             mesh_withdraw_tx: OnceLock::new(),
@@ -93,10 +95,12 @@ impl StoreFaultMonitor {
 
     pub(crate) fn attach_app_custody(
         &self,
+        stop_flag: &Arc<AtomicBool>,
         stop_tx: &watch::Sender<bool>,
         app_fault_flag: &Arc<AtomicBool>,
         mesh_withdraw_tx: Option<&mpsc::Sender<()>>,
     ) {
+        let _already_stop_flag = self.stop_flag.set(Arc::clone(stop_flag));
         let _already_stop = self.stop_tx.set(stop_tx.clone());
         let _already_flag = self.app_fault_flag.set(Arc::clone(app_fault_flag));
         if let Some(withdraw) = mesh_withdraw_tx {
@@ -127,6 +131,9 @@ impl StoreFaultMonitor {
         }
         if let Some(withdraw) = self.mesh_withdraw_tx.get() {
             let _full_or_closed = withdraw.try_send(());
+        }
+        if let Some(stop_flag) = self.stop_flag.get() {
+            stop_flag.store(true, Ordering::Release);
         }
         if let Some(stop_tx) = self.stop_tx.get() {
             stop_tx.send_replace(true);

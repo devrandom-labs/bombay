@@ -20,6 +20,3 @@ doc = false
 bench = false
 
 [workspace]
-
-[patch.crates-io]
-bombay-behavior = { path = "../../../bombay-behavior/crates/behavior" }

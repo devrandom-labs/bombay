@@ -37,7 +37,8 @@ pub struct ReadOnly;
 ///
 /// Every call runs inside the Entity's single-writer actor: commands to one
 /// ID are serialized, commands to different IDs run concurrently. Obtain it
-/// from [`RunningApp::entity`](crate::RunningApp::entity).
+/// from [`Entities::get`](super::Entities::get) after registering the family on
+/// [`OpenApp::entity`](crate::OpenApp::entity).
 ///
 /// `Access` is [`ReadWrite`] or [`ReadOnly`]. [`read_only`](Self::read_only)
 /// gives up command and lifecycle authority; nothing gives it back.

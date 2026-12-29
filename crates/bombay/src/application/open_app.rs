@@ -12,27 +12,29 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::actor::{ActorRef, RegisteredActor};
-use super::custody::Custody;
+use super::circuit_breaker::{BreakerHosting, BreakerRef, HostedBreaker};
+use super::custody::{Custody, NodeVitalSigns};
 use super::dynamic_supervisor::{
     DynamicSupervisorEntry, DynamicSupervisorPolicy, DynamicSupervisorRef,
 };
 use super::identity::{ApplicationIdentity, NoIdentity, exposure_refused};
-use super::inspect::SupervisionTreeSnapshot;
+use super::inspect::{ActorNodeKind, SupervisionTreeReader, SupervisionTreeSnapshot};
 use super::lifecycle::{RetiredApplication, ShutdownError, ShutdownSignal, StartedApp, StopHandle};
 use super::pubsub::{HostedPubSub, PubSubHosting, PubSubRef};
 use super::registration::{
-    Registration, StartEntry, StartedEntries, StartupError, StartupRefusal, start_entry,
+    Launch, Registration, StartEntry, StartedEntries, StartupError, StartupRefusal, start_entry,
 };
 use super::rollback::Rollbacks;
-use super::root::RootHost;
+use super::root::{RootBehavior, RootHost};
 use super::running_app::RunningApp;
 use super::store_state::{ApplicationStore, NoStore};
 use super::supervisor_group::{
     CyclicMembers, CyclicRoster, SupervisorGroup, SupervisorGroupRef, cyclic,
 };
-use super::{App, ExternalActor, ExternalActorError, MailboxCapacity};
+use super::{App, ExternalActor, ExternalActorError, MailboxCapacity, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::EntityHost;
+use crate::local::endpoint::ActorRef as Endpoint;
 use crate::terminal::ShutdownReport;
 use crate::topology::AppSpaces;
 
@@ -67,6 +69,8 @@ impl<StoreState: ApplicationStore, IdentityState: ApplicationIdentity>
             shutdown_budget,
         } = self;
         let executor = Handle::try_current().map_err(StartupError::NoRuntime)?;
+        #[cfg(feature = "durable")]
+        let tx_executor = executor.clone();
         let store = store.open().await?;
         let mut opened = identity.open().await?;
         let mut custody = Custody::new(
@@ -88,14 +92,18 @@ impl<StoreState: ApplicationStore, IdentityState: ApplicationIdentity>
             Ok(mesh) => mesh,
             Err(refusal) => return Err(refusal.after_retiring(custody.retire().await)),
         };
+        let supervision_tree = custody.supervision_tree_reader();
         let (evidence, rolled_back) = oneshot::channel();
         Ok(OpenApp {
             store,
             opened,
+            #[cfg(feature = "durable")]
+            executor: tx_executor,
             allocations,
             mailbox_capacity,
-            stop: StopHandle::latching(custody.stop.clone()),
+            stop: StopHandle::latching(Arc::clone(&custody.stop_requested), custody.stop.clone()),
             stopped: custody.shutdown_signal(),
+            supervision_tree,
             boot: BootSlot {
                 held: Some(Box::new(Boot {
                     started: StartedApp { custody, mesh },
@@ -133,10 +141,13 @@ pub struct OpenApp<
     )]
     pub(super) store: StoreState,
     pub(super) opened: IdentityState::Opened,
+    #[cfg(feature = "durable")]
+    pub(super) executor: Handle,
     allocations: ApplicationAddresses,
     mailbox_capacity: MailboxCapacity,
     stop: StopHandle,
     stopped: ShutdownSignal,
+    supervision_tree: SupervisionTreeReader,
     /// Everything started so far; `None` once it retired or became the running application.
     boot: BootSlot,
     /// What a retirement left that the drop of a registration's future began.
@@ -303,6 +314,61 @@ impl<StoreState: ApplicationStore, IdentityState: ApplicationIdentity>
         self.start(HostedPubSub::new(hosting)).await
     }
 
+    /// Start a single-flight circuit breaker with `hosting` and return its cloneable
+    /// [`BreakerRef`].
+    ///
+    /// # Errors
+    /// As [`Self::actor`].
+    pub async fn circuit_breaker(
+        &mut self,
+        hosting: BreakerHosting,
+    ) -> Result<BreakerRef, StartupError> {
+        self.start(HostedBreaker::new(hosting)).await
+    }
+
+    /// Start one raw behavior on the open application, without claiming its type for
+    /// [`Self::actor`].
+    ///
+    /// For a behavior whose type is impractical to name for [`Self::actor`], or when several
+    /// instances of one raw behavior run side by side. A behavior that sends external requests
+    /// launches as `behavior.with_interpreter(factory)`. The returned endpoint is its only
+    /// handle.
+    ///
+    /// # Errors
+    /// As [`Self::actor`]: a failed launch retires everything started before it and rolls this
+    /// application back.
+    #[allow(
+        private_bounds,
+        reason = "the runtime alone decides which behaviors it can launch"
+    )]
+    pub async fn launch<Launched, B, Path>(
+        &mut self,
+        behavior: Launched,
+    ) -> Result<Endpoint<B::Protocol>, StartupError>
+    where
+        Launched: Launch<B, Path>,
+        B: RootBehavior,
+    {
+        let mut held = mem::take(&mut self.boot);
+        let Some(Boot { started, .. }) = held.held.as_deref_mut() else {
+            return Err(StartupError::RolledBack);
+        };
+        let outcome = Box::pin(behavior.start(&started.custody)).await;
+        let refusal = match outcome {
+            Ok(root) => {
+                started.custody.track(
+                    root.running
+                        .reported_as(NodeVitalSigns::Plain(ActorNodeKind::Launched)),
+                );
+                self.boot = held;
+                return Ok(root.endpoint);
+            }
+            Err(error) => error.of(actor_name::<B>()),
+        };
+        self.boot = held;
+        Err(Box::pin(self.refuse(refusal)).await)
+    }
+
     /// Check, claim and start `entry`, retiring the whole application when it is refused.
     pub(super) async fn start<Entry: StartEntry<IdentityState>>(
         &mut self,
@@ -424,6 +490,13 @@ impl<StoreState: ApplicationStore, IdentityState: ApplicationIdentity>
             SupervisionTreeSnapshot::retired,
             |Boot { started, .. }| started.custody.inspect(),
         )
+    }
+
+    /// A cloneable, lock-free [`SupervisionTreeReader`] that observes registrations added
+    /// before or after it was cloned and stays valid once the application runs.
+    #[must_use]
+    pub fn supervision_tree_reader(&self) -> SupervisionTreeReader {
+        self.supervision_tree.clone()
     }
 
     pub(super) const fn started(&self) -> Option<&StartedApp> {

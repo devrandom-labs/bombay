@@ -1,15 +1,25 @@
 //! A point-in-time view of everything one application runs.
 
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use behavior_actors::supervisor::roster::Strategy;
 use communication::UserOccupancy;
 #[cfg(any(feature = "remote", feature = "durable"))]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::custody::{FamilyNode, MailboxProbe, MemberNode, NodeVitalSigns};
+#[cfg(feature = "durable")]
+use super::follower::FollowerEndSlot;
+use super::vital_signs::stopped_status;
 use crate::address::MailAddr;
+use crate::observe::Observation;
 #[cfg(feature = "durable")]
 use crate::terminal::FollowerEndKind;
+use crate::termination::Termination;
 
 #[cfg(any(feature = "remote", feature = "durable"))]
 #[expect(
@@ -356,6 +366,287 @@ impl SupervisionTreeSnapshot {
             #[cfg(feature = "durable")]
             followers: Vec::new(),
         }
+    }
+}
+
+/// A cloneable, lock-free reader of an application's live [`SupervisionTreeSnapshot`].
+///
+/// Obtain one from [`OpenApp::supervision_tree_reader`](crate::OpenApp::supervision_tree_reader)
+/// or [`RunningApp::supervision_tree_reader`](crate::RunningApp::supervision_tree_reader) and
+/// clone it into watchdog actors or local diagnostic endpoints before
+/// `RunningApp::run_until_shutdown_signal` or `RunningApp::serve` consumes the application.
+///
+/// Every reader observes actors, group members, families and followers registered before or
+/// after it was cloned, reflects [`ApplicationStopState::StopRequested`] once a
+/// [`StopHandle`](crate::StopHandle) requests a stop, and returns an empty retired snapshot
+/// once the application shuts down or rolls back.
+#[derive(Clone)]
+pub struct SupervisionTreeReader {
+    registry: Arc<ArcSwapOption<InspectRegistry>>,
+    stop_requested: Arc<AtomicBool>,
+}
+
+impl SupervisionTreeReader {
+    const fn new(
+        registry: Arc<ArcSwapOption<InspectRegistry>>,
+        stop_requested: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            registry,
+            stop_requested,
+        }
+    }
+
+    /// Read every started actor and entity family as one point-in-time
+    /// [`SupervisionTreeSnapshot`].
+    #[must_use]
+    pub fn read(&self) -> SupervisionTreeSnapshot {
+        let stop_state = if self.stop_requested.load(Ordering::Acquire) {
+            ApplicationStopState::StopRequested
+        } else {
+            ApplicationStopState::Active
+        };
+        self.registry
+            .load()
+            .as_ref()
+            .map_or_else(SupervisionTreeSnapshot::retired, |registry| {
+                registry.snapshot(stop_state)
+            })
+    }
+}
+
+impl fmt::Debug for SupervisionTreeReader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SupervisionTreeReader")
+            .field("retired", &self.registry.load().is_none())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct InspectableActor {
+    pub(super) actor: &'static str,
+    pub(super) address: MailAddr,
+    pub(super) termination: Observation<Termination<MailAddr>>,
+    pub(super) mailbox: MailboxProbe,
+    pub(super) node: NodeVitalSigns,
+}
+
+impl InspectableActor {
+    fn snapshot(&self) -> ActorNodeSnapshot {
+        let status = self
+            .termination
+            .try_get()
+            .map_or(ActorNodeStatus::Running, |outcome| stopped_status(&outcome));
+        let mut node = ActorNodeSnapshot {
+            name: self.actor.to_owned(),
+            address: self.address,
+            kind: ActorNodeKind::Singleton,
+            status,
+            mailbox: (self.mailbox)().map(MailboxSnapshot::from),
+            restarts: 0,
+            failures: 0,
+            unavailable_rejections: 0,
+            active_children: 0,
+            pool_rejected: 0,
+            pool_returned: 0,
+            members: Vec::new(),
+        };
+        match &self.node {
+            NodeVitalSigns::Plain(kind) => node.kind = kind.clone(),
+            NodeVitalSigns::Roster {
+                kind,
+                signs,
+                members,
+            } => {
+                node.kind = kind.clone();
+                node.members = members
+                    .iter()
+                    .zip(signs.roles())
+                    .enumerate()
+                    .map(|(role_index, (member, role))| GroupMemberSnapshot {
+                        role_index,
+                        name: member.name.to_owned(),
+                        address: member.address,
+                        // A supervisor that stopped publishes nothing more:
+                        // the members it left running stopped with it.
+                        status: match role.status.read() {
+                            ActorNodeStatus::Running => status,
+                            published => published,
+                        },
+                        restarts: role.restarts.read(),
+                        failures: role.failures.read(),
+                        unavailable_rejections: role.unavailable_rejections.read(),
+                        proxy_mailbox: (member.mailbox)().map(MailboxSnapshot::from),
+                    })
+                    .collect();
+                // Each event counts for the supervisor before it counts for
+                // its role, and the roles are read first: the supervisor's
+                // counts are never behind the members' in one snapshot.
+                node.restarts = signs.restarts.read();
+                node.failures = signs.failures.read();
+                node.unavailable_rejections = signs.unavailable_rejections.read();
+                if !matches!(status, ActorNodeStatus::Running) {
+                    let terminal = signs.terminal_status.read();
+                    if !matches!(terminal, ActorNodeStatus::Running) {
+                        node.status = terminal;
+                    }
+                }
+            }
+            NodeVitalSigns::Pool { kind, signs } => {
+                node.kind = kind.clone();
+                node.restarts = signs.restarts.read();
+                node.failures = signs.retired_roles.read();
+                node.pool_rejected = signs.rejected.read();
+                node.pool_returned = signs.returned.read();
+            }
+            NodeVitalSigns::Dynamic { kind, signs } => {
+                node.kind = kind.clone();
+                node.restarts = signs.restarts.read();
+                node.failures = signs.failures.read();
+                node.active_children = signs.active_children.read();
+            }
+        }
+        node
+    }
+}
+
+#[cfg(feature = "durable")]
+#[derive(Clone)]
+pub(super) struct InspectableFollower {
+    pub(super) name: &'static str,
+    pub(super) end: FollowerEndSlot,
+}
+
+#[cfg(feature = "durable")]
+impl InspectableFollower {
+    fn snapshot(&self) -> FollowerSnapshot {
+        FollowerSnapshot {
+            name: self.name.to_owned(),
+            end: self.end.get().copied(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct InspectRegistry {
+    nodes: Vec<InspectableActor>,
+    families: Vec<FamilyNode>,
+    #[cfg(feature = "durable")]
+    followers: Vec<InspectableFollower>,
+}
+
+impl InspectRegistry {
+    fn snapshot(&self, stop_state: ApplicationStopState) -> SupervisionTreeSnapshot {
+        SupervisionTreeSnapshot {
+            stop_state,
+            nodes: self.nodes.iter().map(InspectableActor::snapshot).collect(),
+            families: self
+                .families
+                .iter()
+                .map(|node| {
+                    let metrics = node.metrics.snapshot();
+                    EntityFamilySnapshot {
+                        name: node.name.to_owned(),
+                        kind: node.kind,
+                        active_residents: metrics.residents,
+                        activations: metrics.activations,
+                        hydration_failures: metrics.hydration_failures,
+                        launch_failures: metrics.launch_failures,
+                        capacity_refusals: metrics.capacity_refusals,
+                        evicted_idle: metrics.evicted_idle,
+                        forced_retirements: metrics.forced_retirements,
+                        peak_hydrations: metrics.peak_hydrations,
+                    }
+                })
+                .collect(),
+            #[cfg(feature = "durable")]
+            followers: self
+                .followers
+                .iter()
+                .map(InspectableFollower::snapshot)
+                .collect(),
+        }
+    }
+}
+
+pub(super) struct InspectPublication {
+    registry: Arc<ArcSwapOption<InspectRegistry>>,
+}
+
+impl InspectPublication {
+    pub(super) fn new() -> Self {
+        Self {
+            registry: Arc::new(ArcSwapOption::from_pointee(InspectRegistry::default())),
+        }
+    }
+
+    pub(super) fn reader(&self, stop_requested: &Arc<AtomicBool>) -> SupervisionTreeReader {
+        SupervisionTreeReader::new(Arc::clone(&self.registry), Arc::clone(stop_requested))
+    }
+
+    pub(super) fn snapshot(&self, stop_state: ApplicationStopState) -> SupervisionTreeSnapshot {
+        self.registry
+            .load()
+            .as_ref()
+            .map_or_else(SupervisionTreeSnapshot::retired, |registry| {
+                registry.snapshot(stop_state)
+            })
+    }
+
+    pub(super) fn track(&self, actor: &InspectableActor) {
+        self.registry.rcu(|current| {
+            current.as_ref().map(|registry| {
+                let mut next = InspectRegistry::clone(registry);
+                next.nodes.push(actor.clone());
+                Arc::new(next)
+            })
+        });
+    }
+
+    pub(super) fn describe_members(&self, group: MailAddr, described: &[MemberNode]) {
+        self.registry.rcu(|current| {
+            current.as_ref().map(|registry| {
+                let mut next = InspectRegistry::clone(registry);
+                if let Some(NodeVitalSigns::Roster { members, .. }) = next
+                    .nodes
+                    .iter_mut()
+                    .find(|running| running.address == group)
+                    .map(|running| &mut running.node)
+                {
+                    *members = described.to_vec();
+                }
+                Arc::new(next)
+            })
+        });
+    }
+
+    pub(super) fn track_family(&self, family: &FamilyNode) {
+        self.registry.rcu(|current| {
+            current.as_ref().map(|registry| {
+                let mut next = InspectRegistry::clone(registry);
+                next.families.push(family.clone());
+                Arc::new(next)
+            })
+        });
+    }
+
+    #[cfg(feature = "durable")]
+    pub(super) fn track_follower(&self, follower: &InspectableFollower) {
+        self.registry.rcu(|current| {
+            current.as_ref().map(|registry| {
+                let mut next = InspectRegistry::clone(registry);
+                next.followers.push(follower.clone());
+                Arc::new(next)
+            })
+        });
+    }
+}
+
+impl Drop for InspectPublication {
+    fn drop(&mut self) {
+        self.registry.store(None);
     }
 }
 

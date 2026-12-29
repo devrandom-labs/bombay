@@ -14,7 +14,7 @@ workspace = true
 conformance = []
 durable = ["dep:mnesis", "dep:mnesis-store", "dep:backon", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "dep:jumphash", "behavior-actors/serde"]
 # Compile feature-gated runtime code without pulling in any transport.
-remote = []
+remote = ["bytes/serde", "dep:ciborium", "dep:serde"]
 
 [dependencies]
 arc-swap = { workspace = true }

@@ -6,8 +6,7 @@ use core::future::{Future, poll_fn};
 #[cfg(feature = "durable")]
 use core::num::NonZeroUsize;
 use core::pin::Pin;
-#[cfg(feature = "durable")]
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "remote")]
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -27,10 +26,10 @@ use super::actor::RegisteredActor;
 #[cfg(feature = "durable")]
 use super::follower::{FollowerEndSlot, StopTurn};
 #[cfg(feature = "durable")]
-use super::inspect::FollowerSnapshot;
+use super::inspect::InspectableFollower;
 use super::inspect::{
-    ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState, EntityFamilyKind,
-    EntityFamilySnapshot, GroupMemberSnapshot, MailboxSnapshot, SupervisionTreeSnapshot,
+    ActorNodeKind, ApplicationStopState, EntityFamilyKind, InspectPublication, InspectableActor,
+    SupervisionTreeReader, SupervisionTreeSnapshot,
 };
 use super::lifecycle::ShutdownSignal;
 #[cfg(feature = "durable")]
@@ -48,7 +47,7 @@ use super::shutdown_budget::{RetirementDeadlines, ShutdownBudget};
 use super::store_claim::StoreClaim;
 #[cfg(feature = "durable")]
 use super::task_stop::TaskStop;
-use super::vital_signs::{DynamicVitalSigns, PoolVitalSigns, RosterVitalSigns, stopped_status};
+use super::vital_signs::{DynamicVitalSigns, PoolVitalSigns, RosterVitalSigns};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
 use crate::durable::follow::DrainWindow;
@@ -86,6 +85,7 @@ where
 }
 
 /// One member of a supervisor group as its supervisor's node reports it.
+#[derive(Clone)]
 pub(crate) struct MemberNode {
     pub(crate) name: &'static str,
     pub(crate) address: MailAddr,
@@ -93,6 +93,7 @@ pub(crate) struct MemberNode {
 }
 
 /// How one started root is reported and where its counters are read.
+#[derive(Clone)]
 pub(crate) enum NodeVitalSigns {
     /// A root that publishes no counters.
     Plain(ActorNodeKind),
@@ -115,6 +116,7 @@ pub(crate) enum NodeVitalSigns {
 }
 
 /// One entity family as the application reports it.
+#[derive(Clone)]
 pub(crate) struct FamilyNode {
     pub(crate) name: &'static str,
     pub(crate) kind: EntityFamilyKind,
@@ -155,81 +157,14 @@ impl RunningActor {
         self
     }
 
-    fn snapshot(&self) -> ActorNodeSnapshot {
-        let status = self
-            .termination
-            .try_get()
-            .map_or(ActorNodeStatus::Running, |outcome| stopped_status(&outcome));
-        let mut node = ActorNodeSnapshot {
-            name: self.actor.to_owned(),
+    fn inspectable(&self) -> InspectableActor {
+        InspectableActor {
+            actor: self.actor,
             address: self.address,
-            kind: ActorNodeKind::Singleton,
-            status,
-            mailbox: (self.mailbox)().map(MailboxSnapshot::from),
-            restarts: 0,
-            failures: 0,
-            unavailable_rejections: 0,
-            active_children: 0,
-            pool_rejected: 0,
-            pool_returned: 0,
-            members: Vec::new(),
-        };
-        match &self.node {
-            NodeVitalSigns::Plain(kind) => node.kind = kind.clone(),
-            NodeVitalSigns::Roster {
-                kind,
-                signs,
-                members,
-            } => {
-                node.kind = kind.clone();
-                node.members = members
-                    .iter()
-                    .zip(signs.roles())
-                    .enumerate()
-                    .map(|(role_index, (member, role))| GroupMemberSnapshot {
-                        role_index,
-                        name: member.name.to_owned(),
-                        address: member.address,
-                        // A supervisor that stopped publishes nothing more:
-                        // the members it left running stopped with it.
-                        status: match role.status.read() {
-                            ActorNodeStatus::Running => status,
-                            published => published,
-                        },
-                        restarts: role.restarts.read(),
-                        failures: role.failures.read(),
-                        unavailable_rejections: role.unavailable_rejections.read(),
-                        proxy_mailbox: (member.mailbox)().map(MailboxSnapshot::from),
-                    })
-                    .collect();
-                // Each event counts for the supervisor before it counts for
-                // its role, and the roles are read first: the supervisor's
-                // counts are never behind the members' in one snapshot.
-                node.restarts = signs.restarts.read();
-                node.failures = signs.failures.read();
-                node.unavailable_rejections = signs.unavailable_rejections.read();
-                if !matches!(status, ActorNodeStatus::Running) {
-                    let terminal = signs.terminal_status.read();
-                    if !matches!(terminal, ActorNodeStatus::Running) {
-                        node.status = terminal;
-                    }
-                }
-            }
-            NodeVitalSigns::Pool { kind, signs } => {
-                node.kind = kind.clone();
-                node.restarts = signs.restarts.read();
-                node.failures = signs.retired_roles.read();
-                node.pool_rejected = signs.rejected.read();
-                node.pool_returned = signs.returned.read();
-            }
-            NodeVitalSigns::Dynamic { kind, signs } => {
-                node.kind = kind.clone();
-                node.restarts = signs.restarts.read();
-                node.failures = signs.failures.read();
-                node.active_children = signs.active_children.read();
-            }
+            termination: self.termination.clone(),
+            mailbox: Arc::clone(&self.mailbox),
+            node: self.node.clone(),
         }
-        node
     }
 }
 
@@ -240,16 +175,6 @@ pub(super) struct RunningFollower {
     pub(super) stop: TaskStop,
     pub(super) stop_turn: StopTurn,
     pub(super) end: FollowerEndSlot,
-}
-
-#[cfg(feature = "durable")]
-impl RunningFollower {
-    fn snapshot(&self) -> FollowerSnapshot {
-        FollowerSnapshot {
-            name: self.custodian.actor.to_owned(),
-            end: self.end.get().copied(),
-        }
-    }
 }
 
 /// One state table's request custodian.
@@ -293,6 +218,8 @@ pub(crate) struct Custody {
     budget: ShutdownBudget,
     /// Every hosted entity or aggregate family in start order; retires after every actor.
     families: Vec<HostedFamily>,
+    /// Live lock-free snapshot registry shared with [`SupervisionTreeReader`] handles.
+    inspect: InspectPublication,
     /// Exclusive store claims across eager and deferred registrations.
     #[cfg(feature = "durable")]
     store_claims: Vec<StoreClaim>,
@@ -310,6 +237,8 @@ pub(crate) struct Custody {
     /// Optional mesh discovery withdrawal trigger for `FailClosedShutdown` (`B5`).
     #[cfg(feature = "durable")]
     pub(super) mesh_withdraw_tx: Option<tokio::sync::mpsc::Sender<()>>,
+    /// Lock-free stop flag read by [`SupervisionTreeReader`] without taking a `watch` lock.
+    pub(crate) stop_requested: Arc<AtomicBool>,
     /// Latched once any `StopHandle` requests the stop.
     pub(crate) stop: watch::Sender<bool>,
     /// The termination of every tracked actor, for signals taken before it started.
@@ -345,6 +274,7 @@ impl Custody {
             tables_deadline: watch::channel(None).0,
             budget,
             families: Vec::new(),
+            inspect: InspectPublication::new(),
             #[cfg(feature = "durable")]
             store_claims: Vec::new(),
             #[cfg(feature = "durable")]
@@ -357,6 +287,7 @@ impl Custody {
             store_faulted: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "durable")]
             mesh_withdraw_tx: None,
+            stop_requested: Arc::new(AtomicBool::new(false)),
             stop,
             terminations,
             #[cfg(feature = "remote")]
@@ -433,25 +364,23 @@ impl Custody {
     pub(crate) fn track(&mut self, actor: RunningActor) {
         self.terminations
             .send_modify(|terminations| terminations.push(actor.termination.clone()));
+        self.inspect.track(&actor.inspectable());
         self.actors.push(actor);
     }
 
     /// Name the members of the supervisor group whose root is at `group`,
     /// once each member's stable proxy is known.
-    pub(crate) fn describe_members(&mut self, group: MailAddr, described: Vec<MemberNode>) {
-        if let Some(NodeVitalSigns::Roster { members, .. }) = self
-            .actors
-            .iter_mut()
-            .find(|running| running.address == group)
-            .map(|running| &mut running.node)
-        {
-            *members = described;
-        }
+    pub(crate) fn describe_members(&self, group: MailAddr, described: &[MemberNode]) {
+        self.inspect.describe_members(group, described);
     }
 
     /// Own one log follower, which retires before the families.
     #[cfg(feature = "durable")]
     pub(super) fn track_follower(&mut self, follower: RunningFollower) {
+        self.inspect.track_follower(&InspectableFollower {
+            name: follower.custodian.actor,
+            end: Arc::clone(&follower.end),
+        });
         self.internal_pre_family.push(follower);
     }
 
@@ -495,6 +424,7 @@ impl Custody {
         monitor: &crate::durable::fault_escalation::StoreFaultMonitor,
     ) {
         monitor.attach_app_custody(
+            &self.stop_requested,
             &self.stop,
             &self.store_faulted,
             self.mesh_withdraw_tx.as_ref(),
@@ -504,45 +434,22 @@ impl Custody {
     /// Own one hosted entity or aggregate family's retirement and report it
     /// as `node`.
     pub(crate) fn retire_family(&mut self, node: FamilyNode, retire: FamilyRetiring) {
+        self.inspect.track_family(&node);
         self.families.push(HostedFamily { node, retire });
+    }
+
+    pub(super) fn supervision_tree_reader(&self) -> SupervisionTreeReader {
+        self.inspect.reader(&self.stop_requested)
     }
 
     /// A point-in-time view of every started root and hosted family.
     pub(super) fn inspect(&self) -> SupervisionTreeSnapshot {
-        let stop_state = if *self.stop.borrow() {
+        let stop_state = if self.stop_requested.load(Ordering::Acquire) {
             ApplicationStopState::StopRequested
         } else {
             ApplicationStopState::Active
         };
-        SupervisionTreeSnapshot {
-            stop_state,
-            nodes: self.actors.iter().map(RunningActor::snapshot).collect(),
-            families: self
-                .families
-                .iter()
-                .map(|HostedFamily { node, .. }| {
-                    let metrics = node.metrics.snapshot();
-                    EntityFamilySnapshot {
-                        name: node.name.to_owned(),
-                        kind: node.kind,
-                        active_residents: metrics.residents,
-                        activations: metrics.activations,
-                        hydration_failures: metrics.hydration_failures,
-                        launch_failures: metrics.launch_failures,
-                        capacity_refusals: metrics.capacity_refusals,
-                        evicted_idle: metrics.evicted_idle,
-                        forced_retirements: metrics.forced_retirements,
-                        peak_hydrations: metrics.peak_hydrations,
-                    }
-                })
-                .collect(),
-            #[cfg(feature = "durable")]
-            followers: self
-                .internal_pre_family
-                .iter()
-                .map(RunningFollower::snapshot)
-                .collect(),
-        }
+        self.inspect.snapshot(stop_state)
     }
 
     #[cfg(feature = "durable")]
@@ -633,10 +540,7 @@ impl Custody {
             }
         }
         #[cfg(feature = "durable")]
-        if self
-            .store_faulted
-            .load(core::sync::atomic::Ordering::Acquire)
-        {
+        if self.store_faulted.load(Ordering::Acquire) {
             pass.fail_internally(ActorFailureAssessment::FailuresFound);
         }
         let RetirementPass {

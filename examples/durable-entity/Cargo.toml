@@ -19,18 +19,6 @@ tempfile = "3.27.0"
 
 [workspace]
 
-[patch.crates-io]
-bombay-communication = { path = "../../../bombay-communication/crates/communication" }
-bombay-behavior = { path = "../../../bombay-behavior/crates/behavior" }
-bombay-behavior-actors = { path = "../../../bombay-behavior/crates/actors" }
-bombay-behavior-macros = { path = "../../../bombay-behavior/crates/behavior-macros" }
-mnesis = { path = "../../../mnesis/crates/mnesis" }
-mnesis-macros = { path = "../../../mnesis/crates/macros" }
-mnesis-store = { path = "../../../mnesis/crates/store" }
-mnesis-wake = { path = "../../../mnesis/crates/wake" }
-mnesis-inmemory = { path = "../../../mnesis/adapters/inmemory" }
-mnesis-fjall = { path = "../../../mnesis/adapters/fjall" }
-
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }

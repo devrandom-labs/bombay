@@ -6,7 +6,7 @@ use core::future::Future;
 use behavior::Protocol;
 
 use super::custody::NodeVitalSigns;
-use super::inspect::{ActorNodeKind, SupervisionTreeSnapshot};
+use super::inspect::{ActorNodeKind, SupervisionTreeReader, SupervisionTreeSnapshot};
 use super::lifecycle::{ShutdownError, ShutdownSignal, StartedApp, StopHandle};
 use super::registration::Launch;
 use super::root::{LaunchError, RootBehavior};
@@ -62,7 +62,10 @@ impl RunningApp {
     /// A cloneable handle that requests this application's stop.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
-        StopHandle::latching(self.started.custody.stop.clone())
+        StopHandle::latching(
+            std::sync::Arc::clone(&self.started.custody.stop_requested),
+            self.started.custody.stop.clone(),
+        )
     }
 
     /// Wait until a [`StopHandle`] requests a stop or any registered actor
@@ -90,6 +93,14 @@ impl RunningApp {
     #[must_use]
     pub fn supervision_tree(&self) -> SupervisionTreeSnapshot {
         self.started.custody.inspect()
+    }
+
+    /// A cloneable, lock-free [`SupervisionTreeReader`] for watchdog actors and diagnostic
+    /// endpoints that read [`SupervisionTreeSnapshot`]s while
+    /// `RunningApp::run_until_shutdown_signal` or `RunningApp::serve` owns this application.
+    #[must_use]
+    pub fn supervision_tree_reader(&self) -> SupervisionTreeReader {
+        self.started.custody.supervision_tree_reader()
     }
 
     /// Establish one external mailbox that receives protocol `P`.

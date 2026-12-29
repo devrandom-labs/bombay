@@ -8,16 +8,15 @@ pub(crate) fn client_layout(connect: ConnectionEndpoints) -> NetworkLayout {
 }
 
 pub(crate) fn network(layout: NetworkLayout) -> Network {
-    Network {
-        max_retained_queries: NonZeroUsize::new(2).expect("positive fixture limit"),
-        max_sessions: NonZeroUsize::new(1_000).expect("positive fixture limit"),
-        max_pending_links: NonZeroUsize::new(100).expect("positive fixture limit"),
-        max_tls_connections: NonZeroUsize::new(16).expect("positive fixture limit"),
-        batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).expect("positive fixture limit"),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).expect("positive fixture limit"),
-        ..Network::with_defaults(layout)
-    }
+    let mut net = Network::with_defaults(layout);
+    net.max_retained_queries = NonZeroUsize::new(2).expect("positive fixture limit");
+    net.max_sessions = NonZeroUsize::new(1_000).expect("positive fixture limit");
+    net.max_pending_links = NonZeroUsize::new(100).expect("positive fixture limit");
+    net.max_tls_connections = NonZeroUsize::new(16).expect("positive fixture limit");
+    net.batch_bytes = NonZeroU16::MAX;
+    net.receive_buffer_bytes = NonZeroU32::new(1 << 20).expect("positive fixture limit");
+    net.reassembly_bytes = NonZeroUsize::new(1 << 30).expect("positive fixture limit");
+    net
 }
 
 pub(crate) fn listening() -> Network {

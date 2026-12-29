@@ -27,25 +27,3 @@ name = "protected_counter"
 path = "../../crates/bombay/tests/protected_counter/mod.rs"
 
 [workspace]
-
-[patch.crates-io]
-bombay-communication = { path = "../../../bombay-communication/crates/communication" }
-bombay-behavior = { path = "../../../bombay-behavior/crates/behavior" }
-bombay-behavior-actors = { path = "../../../bombay-behavior/crates/actors" }
-bombay-behavior-macros = { path = "../../../bombay-behavior/crates/behavior-macros" }
-mnesis = { path = "../../../mnesis/crates/mnesis" }
-mnesis-macros = { path = "../../../mnesis/crates/macros" }
-mnesis-store = { path = "../../../mnesis/crates/store" }
-mnesis-wake = { path = "../../../mnesis/crates/wake" }
-mnesis-inmemory = { path = "../../../mnesis/adapters/inmemory" }
-mnesis-fjall = { path = "../../../mnesis/adapters/fjall" }
-bombay-validated-struct = { path = "../../../bombay-zenoh/dependencies/validated-struct" }
-bombay-validated-struct-macros = { path = "../../../bombay-zenoh/dependencies/validated-struct-macros" }
-bombay-zenoh = { path = "../../../bombay-zenoh/zenoh" }
-bombay-zenoh-config = { path = "../../../bombay-zenoh/commons/zenoh-config" }
-bombay-zenoh-link = { path = "../../../bombay-zenoh/io/zenoh-link" }
-bombay-zenoh-link-commons = { path = "../../../bombay-zenoh/io/zenoh-link-commons" }
-bombay-zenoh-link-tls = { path = "../../../bombay-zenoh/io/zenoh-links/zenoh-link-tls" }
-bombay-zenoh-plugin-trait = { path = "../../../bombay-zenoh/plugins/zenoh-plugin-trait" }
-bombay-zenoh-transport = { path = "../../../bombay-zenoh/io/zenoh-transport" }
-zenoh-protocol = { path = "../../../bombay-zenoh/commons/zenoh-protocol" }

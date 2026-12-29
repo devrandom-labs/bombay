@@ -440,6 +440,7 @@ enum ByteContributor {
     ReassemblyBytes,
     BatchBytes,
     MaxPendingLinks,
+    MaxDialedSessions,
     HostingRetainedQueries,
     ProofBytes,
     TokenBytes,
@@ -667,44 +668,41 @@ fn network_buffer_bytes(
     message_envelope: usize,
     omit: Option<ByteContributor>,
 ) -> Result<usize, CeilingOverflow> {
-    let Network {
-        layout: _,
-        admission: _,
-        link_keep_alive: _,
-        max_retained_queries,
-        max_sessions,
-        max_pending_links,
-        max_tls_connections,
-        batch_bytes,
-        receive_buffer_bytes,
-        reassembly_bytes,
-        tx_data_batches,
-        wait_before_drop: _,
-        open_timeout: _,
-    } = network;
-    let active_links = max_sessions.get().min(max_tls_connections.get());
+    let max_dialed_sessions = network.max_dialed_sessions();
+    let active_links = network
+        .max_sessions
+        .get()
+        .min(network.max_tls_connections.get());
     let pending_links = match omit {
         Some(ByteContributor::MaxPendingLinks) => 0,
-        _ => max_pending_links.get(),
+        _ => network.max_pending_links.get(),
     };
-    let total_links = checked_add(active_links, pending_links)?;
+    let dialed_links = match omit {
+        Some(ByteContributor::MaxDialedSessions) => 0,
+        _ => max_dialed_sessions.get(),
+    };
+    let total_links = checked_add(checked_add(active_links, pending_links)?, dialed_links)?;
     let receive = match omit {
         Some(ByteContributor::ReceiveBufferBytes) => 0,
-        _ => usize::try_from(receive_buffer_bytes.get()).map_err(|_overflow| CeilingOverflow)?,
+        _ => usize::try_from(network.receive_buffer_bytes.get())
+            .map_err(|_overflow| CeilingOverflow)?,
     };
     let reassembly_per_link = match omit {
         Some(ByteContributor::ReassemblyBytes) => 0,
-        _ => reassembly_bytes.get(),
+        _ => network.reassembly_bytes.get(),
     };
     let reassembly = checked_mul(total_links, reassembly_per_link)?;
     let batch_per_link = match omit {
         Some(ByteContributor::BatchBytes) => 0,
-        _ => checked_mul(tx_data_batches.get(), usize::from(batch_bytes.get()))?,
+        _ => checked_mul(
+            network.tx_data_batches.get(),
+            usize::from(network.batch_bytes.get()),
+        )?,
     };
     let tx_batches = checked_mul(total_links, batch_per_link)?;
     let retained_queries = match (role, omit) {
         (NetworkRole::Hosting, Some(ByteContributor::HostingRetainedQueries)) => 0,
-        _ => checked_mul(max_retained_queries.get(), message_envelope)?,
+        _ => checked_mul(network.max_retained_queries.get(), message_envelope)?,
     };
     checked_add(
         checked_add(receive, reassembly)?,
@@ -864,26 +862,14 @@ fn bounded_client_network(locator: String) -> Network {
 }
 
 fn clone_network(source: &Network, layout: NetworkLayout) -> Network {
-    Network {
-        layout,
-        admission: source.admission.clone(),
-        link_keep_alive: source.link_keep_alive,
-        max_retained_queries: source.max_retained_queries,
-        max_sessions: source.max_sessions,
-        max_pending_links: source.max_pending_links,
-        max_tls_connections: source.max_tls_connections,
-        batch_bytes: source.batch_bytes,
-        receive_buffer_bytes: source.receive_buffer_bytes,
-        reassembly_bytes: source.reassembly_bytes,
-        tx_data_batches: source.tx_data_batches,
-        wait_before_drop: source.wait_before_drop,
-        open_timeout: source.open_timeout,
-    }
+    let mut cloned = source.clone();
+    cloned.layout = layout;
+    cloned
 }
 
 fn limits_for_limit(limit: Limit, locator: &str) -> DeploymentLimits {
-    let mut hosting = bounded_peer_network(locator.to_owned());
-    let mut calling = bounded_client_network(locator.to_owned());
+    let mut hosting = bounded_peer_network(locator.to_owned()).with_max_dialed_sessions(OTHER);
+    let mut calling = bounded_client_network(locator.to_owned()).with_max_dialed_sessions(OTHER);
     hosting.max_sessions = OTHER;
     hosting.max_tls_connections = OTHER;
     hosting.max_pending_links = OTHER;
@@ -924,8 +910,9 @@ fn limits_for_limit(limit: Limit, locator: &str) -> DeploymentLimits {
 fn whole_deployment_limits(locator: &str) -> DeploymentLimits {
     let link_slots = NonZeroUsize::new(4).expect("four link slots");
     let query_slots = NonZeroUsize::new(16).expect("sixteen query slots");
-    let mut hosting = bounded_peer_network(locator.to_owned());
-    let mut calling = bounded_client_network(locator.to_owned());
+    let mut hosting = bounded_peer_network(locator.to_owned()).with_max_dialed_sessions(link_slots);
+    let mut calling =
+        bounded_client_network(locator.to_owned()).with_max_dialed_sessions(link_slots);
     hosting.max_sessions = link_slots;
     hosting.max_tls_connections = link_slots;
     hosting.max_pending_links = link_slots;
@@ -1868,6 +1855,15 @@ fn ceiling_derivation_rejects_overflow_on_every_arithmetic_step() {
         DeploymentCeiling::from_limits(&overflowing_pending),
         Err(CeilingOverflow)
     );
+
+    let mut overflowing_dialed = whole_deployment_limits(&endpoint.locator);
+    overflowing_dialed.calling = overflowing_dialed
+        .calling
+        .with_max_dialed_sessions(NonZeroUsize::MAX);
+    assert_eq!(
+        DeploymentCeiling::from_limits(&overflowing_dialed),
+        Err(CeilingOverflow)
+    );
 }
 
 #[test]
@@ -1880,6 +1876,7 @@ fn omitting_any_byte_budget_contributor_strictly_lowers_buffer_bytes() {
         ByteContributor::ReassemblyBytes,
         ByteContributor::BatchBytes,
         ByteContributor::MaxPendingLinks,
+        ByteContributor::MaxDialedSessions,
         ByteContributor::HostingRetainedQueries,
         ByteContributor::ProofBytes,
         ByteContributor::TokenBytes,

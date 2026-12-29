@@ -512,6 +512,8 @@ app.shutdown().await?;
 | `supervisor(group).await` | Several actors restarted together; a `SupervisorGroupRef` that gives each member's `ActorRef` |
 | `dynamic_supervisor(policy).await` | A supervisor of children started by key; `DynamicSupervisorRef` |
 | `pubsub(hosting).await` | A bounded in-process hub; `PubSubRef<K, P>` |
+| `circuit_breaker(hosting).await` | A single-flight circuit breaker with lease and reset timers; `BreakerRef` |
+| `launch(behavior).await` | A raw behavior without claiming its type for `actor(..)`; its `ActorEndpoint` |
 | `entity(aggregate).await` | With `durable` and a store: an event-sourced aggregate; `Entities<A>` |
 | `durable_state(hosting).await` | With `durable` and a store: entities whose state is stored whole; `StateEntities<M>` |
 | `state_table(hosting).await` | With `durable` and a store: a mutable operational table; `StateTable<T>` |
@@ -523,9 +525,10 @@ app.shutdown().await?;
 | `topic_publisher(topic, config).await` | With `remote` and an identity: a publisher that lives as long as the application |
 | `topic_producer(hosting, &entities, map).await` | With both and a store: a feed of one aggregate's events to a topic; its `SinkRef` |
 
-`OpenApp` also has `remote::<A>(peer)`, `remote_fan_out`, `mesh_control()`,
-`topics()` and `bound_locators()` with an identity, and always `external`,
-`stop_handle`, `shutdown_signal`, `supervision_tree`, `shutdown` and
+`OpenApp` also has `transactions()` with a store, `remote::<A>(peer)`,
+`remote_fan_out`, `dialer()`, `mesh_control()`, `topics()` and
+`bound_locators()` with an identity, and always `external`, `stop_handle`,
+`shutdown_signal`, `supervision_tree`, `supervision_tree_reader`, `shutdown` and
 `shutdown_with_report`. Take `mesh_control()` and `topics()` before `ready`: they
 name the identity provider, which a `RunningApp` does not.
 
@@ -554,16 +557,15 @@ the same order on the runtime, without a report. `ready` fails with
 | --- | --- |
 | `remote::<A>(peer)`, `try_remote::<A>(peer)` | With `remote`: the `RemoteRef<A>` of actor `A` on node `peer`. Without an identity, `try_remote` returns `RemoteRefusal::NoIdentity`, and every call of a `remote` reference does |
 | `remote_fan_out::<A>(peers)` | With `remote`: a bounded read-only `RemoteFanOutRef<A>` over several nodes |
-| `dial::<A>(locator, node).await` | With `remote`: the `RemoteRef<A>` of an actor in another mesh ([Calling another mesh](#calling-another-mesh)) |
+| `dial::<A>(locator, node).await`, `dialer()` | With `remote`: the `RemoteRef<A>` of an actor in another mesh, or a cloneable `MeshDialer` for actors to dial peers while the application runs ([Calling another mesh](#calling-another-mesh)) |
 | `rotate_tls_carrier().await` | With `remote`: replace the TLS key that later handshakes present; open links stay |
 | `bound_locators()` | With `remote`: the addresses this node listens on, with their assigned ports |
-| `transaction()` | With `durable`: change several durable states in one atomic write ([Transactions](#transactions)) |
-| `table_transaction()` | With `durable`: change several state tables in one atomic write |
+| `transaction()`, `table_transaction()`, `transactions()` | With `durable`: change several durable states or state tables in one atomic write, or clone a `Transactions` handle into actors and routes ([Transactions](#transactions)) |
 | `serve(address, router).await` and its variants | With `axum`: serve HTTP until the application stops, then shut it down |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
 | `call_to(&target, build).await` | One correlated call to a recipient |
-| `supervision_tree()` | A `SupervisionTreeSnapshot` of every started root actor and entity family |
+| `supervision_tree()`, `supervision_tree_reader()` | A `SupervisionTreeSnapshot` of every started root actor and entity family, or a cloneable `SupervisionTreeReader` |
 | `stop_handle()` | A cloneable `StopHandle` |
 | `shutdown_signal()` | A cloneable `ShutdownSignal`: `is_triggered()`, or `wait().await` for what `stopped()` waits for |
 | `stopped().await` | Resolves on a stop request or when any started actor terminates |
@@ -1112,6 +1114,30 @@ one more every interval, for at most 65,536 partitions unless
 shutdown report. To limit every call of an actor together, name one partition:
 `.rate_limited_by(policy, |_call| ())`.
 
+### Single-flight circuit breakers
+
+`OpenApp::circuit_breaker(BreakerHosting::new(threshold, reset_after)?)` hosts a
+single-flight `CircuitBreaker` actor (`BreakerHostingError` rejects zero
+durations and durations above `MAX_BREAKER_DURATION`) and returns a cloneable
+`BreakerRef` for actors or routes to guard an unstable external dependency:
+
+- `breaker.admit().await` acquires a `BreakerPermit` (`permit.attempt()`) or
+  returns `BreakerAdmitError::Rejected(BreakerRejection)` (`Busy`, `Open` or
+  `Exhausted`) or `BreakerAdmitError::Stopped`. Dropping the `admit()` future
+  before it resolves cancels a still-queued request without counting a failure,
+  or immediately releases an already-granted lease.
+- `permit.succeeded()` and `permit.failed()` queue the outcome on the
+  high-priority completion lane without waiting (`Result<(), BreakerSendError>`).
+  `permit.report_succeeded().await` and `permit.report_failed().await` deliver
+  the outcome and return the authoritative `BreakerCompletion` (`Closed`,
+  `FailureRecorded { attempt, consecutive_failures }` or `Opened`), or
+  `BreakerReportError` (`Stopped` or `StaleAttempt`).
+- Dropping a `BreakerPermit` without reporting immediately sends `Failed` on the
+  high-priority completion lane so early `?` returns and cancelled futures free
+  the breaker at once; `attempt_lease` (30 s by default, or
+  `BreakerHosting::with_attempt_lease(lease)?`) remains the backstop if a caller
+  stalls without dropping its permit.
+
 ## Supervision
 
 `actor.supervise()` registers a `Clone` method actor under a one-for-one
@@ -1461,6 +1487,13 @@ app.shutdown().await?;
 `app.supervision_tree()` returns a `SupervisionTreeSnapshot`: what the application runs
 and what its supervisors and pools counted so far. It reads counters and
 mailbox occupancy directly and sends no message to any actor.
+`app.supervision_tree_reader()` (on both `OpenApp` and `RunningApp`) returns a
+cloneable, lock-free `SupervisionTreeReader` whose `.read()` stays current across
+actors, group members, families and followers registered later, reports
+`ApplicationStopState::StopRequested` once a `StopHandle` stops the application, and
+returns an empty `StopRequested` snapshot once the application shuts down or rolls
+back, so a `PeriodicActor` watchdog or local diagnostic endpoint can inspect the tree
+after `run_until_shutdown_signal` or `serve` consumes `RunningApp`.
 
 | `SupervisionTreeSnapshot` field | Holds |
 | --- | --- |
@@ -1553,8 +1586,10 @@ An `impl` that defines `receive`, or whose attribute names an uninhabited
 an optional sender, from `receive`, and passes the arguments `sends`,
 `births`, `error` and `creation_settlements` to the attribute of
 `bombay::behavior`. A raw behavior registers as `actor.stop_on_shutdown()` or
-`actor.finalize_on_shutdown(..)`, or starts later through `RunningApp::launch`. A launched behavior needs `.stop_on_shutdown()` or
-`.finalize_on_shutdown(..)` in its stack to accept the application's shutdown.
+`actor.finalize_on_shutdown(..)`, or starts through `OpenApp::launch` or
+`RunningApp::launch` without claiming its actor type. A launched behavior needs
+`.stop_on_shutdown()` or `.finalize_on_shutdown(..)` in its stack to accept the
+application's shutdown.
 
 ```rust
 use bombay::behavior::InterpreterRequests;
@@ -2405,7 +2440,10 @@ app.shutdown().await?;
 ### Transactions
 
 `app.transaction()` reads and writes several durable states, of one or several
-families, in one atomic write. Name every entity first, then decide in a closure:
+families, in one atomic write. Name every entity first, then decide in a closure.
+To start transactions from an actor or an HTTP route after `RunningApp` is consumed,
+clone `app.transactions()` (from `OpenApp` with a store, or `RunningApp`): the
+returned `Transactions` handle offers `.transaction()` and `.table_transaction()`.
 
 ```rust
 # #[cfg(feature = "durable")]
@@ -3184,8 +3222,15 @@ app.shutdown().await?;
   It carries nothing else of either mesh, and no `MeshAdmission` applies to it. The
   host still decides about each call in `authorize_inbound`.
 - Dialing the same node at the same address again reuses the open link. The
-  application keeps up to 16 links and closes the one dialed longest ago to make
-  room. A call over a closed link is refused, so dial again.
+  application keeps up to 16 links by default (`DEFAULT_MAX_DIALED_SESSIONS`; change it
+  with `Network::with_max_dialed_sessions(max)` and read it with
+  `Network::max_dialed_sessions()`) and closes the least recently used one to make
+  room once its running calls end. A call over a closed link is refused, so dial again.
+- To dial federated peers or build `RemoteRef` / `RemoteFanOutRef` handles inside an
+  actor after `RunningApp` is consumed, clone `app.dialer()` (from `OpenApp` with an
+  identity, or `RunningApp`); the returned `MeshDialer` offers
+  `dial::<A>(locator, expected_aid).await`, `remote::<A>(peer)` and
+  `remote_fan_out::<A>(peers)`.
 
 Gateway forwarding is disabled by default. A meshed node opts in with
 `App::enable_forwarding()` (using `ForwardingConfig::standard()`, which pairs
@@ -3395,7 +3440,7 @@ app.shutdown().await?;
 `bombay::prelude::*` holds the names the examples above use, among them
 `App`, `ActorRef`, `ActorAnswer`, `Answer`, `PipeRefusal`, `ActorExt`,
 `KeyedPoolRef`, `LocalCallError`, `Reply`, `Snapshot`, `SnapshotReader`,
-`SnapshotWriter`, `SupervisorGroup`, `StopOnShutdown`, `calls`, `BatchLimits`,
+`SnapshotWriter`, `SupervisionTreeReader`, `SupervisorGroup`, `StopOnShutdown`, `calls`, `BatchLimits`,
 `BatchedCall`, `RatePolicy`, `PubSubHosting`, `PubSubRef`, with
 `durable` `Decision`, `DurableState`, `DurableStateHosting`, `Entities`,
 `EntityRef`, `Hosted`, `JobDraft`, `JobQueue`, `JobQueueHosting`,
@@ -3405,8 +3450,8 @@ app.shutdown().await?;
 `StateCommand`, `StateEffect`, `StateTable`, `StateTableHosting`,
 `StateTableSchema`, `StoreConfig`, `TableBatchBuilder`,
 `TableChangeset`, `TableKey`, `TableProjectionHosting`,
-`TableProjectionOwner` and `TableProjector`, with `remote`
-`MeshIdentity`, `RemoteActor`, `RemoteProtocol`, `RemoteCallError` and
+`TableProjectionOwner`, `TableProjector` and `Transactions`, with `remote`
+`MeshDialer`, `MeshIdentity`, `RemoteActor`, `RemoteProtocol`, `RemoteCallError` and
 `RemoteRef`, and the
 Behavior authoring vocabulary (`Actions`,
 `BehaviorActed`, ...). Other names come from the crate root or

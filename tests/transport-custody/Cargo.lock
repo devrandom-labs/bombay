@@ -243,9 +243,9 @@ dependencies = [
 
 [[package]]
 name = "bitflags"
-version = "2.13.2"
+version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
 dependencies = [
  "serde_core",
 ]
@@ -303,6 +303,8 @@ dependencies = [
 [[package]]
 name = "bombay-behavior"
 version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa48bd7cc3eb813f1bff32b3aca4c59a7a437d67dd6b334b12cbe14479914835"
 dependencies = [
  "bombay-behavior-macros",
  "thiserror",
@@ -311,6 +313,8 @@ dependencies = [
 [[package]]
 name = "bombay-behavior-actors"
 version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09c7c6f4f7ccd741e0b91e966c1bd21f4b5ea9ea9152ceed45be8158c0fba11f"
 dependencies = [
  "bombay-behavior",
  "bombay-behavior-macros",
@@ -324,6 +328,8 @@ dependencies = [
 [[package]]
 name = "bombay-behavior-macros"
 version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ed9474173e1fe8f81cba57d6c62f209b664aad7bf54a30974998d5e6363ccdc"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -333,7 +339,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-communication"
-version = "0.2.0"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "811bf1186182cba0574850781d9d3ef693d8eeabab9df837bed1b74eec737eea"
 dependencies = [
  "loom",
  "portable-atomic",
@@ -418,6 +426,8 @@ dependencies = [
 [[package]]
 name = "bombay-validated-struct"
 version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1b9764c93caf9628a9c391a92132f1bc84a8816b01ff486cc18b08101e2c3c7"
 dependencies = [
  "bombay-validated-struct-macros",
  "json5",
@@ -428,6 +438,8 @@ dependencies = [
 [[package]]
 name = "bombay-validated-struct-macros"
 version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "602d3538d65be50613f90d69dd21c504d4e894ae2ae13c41ba89163fd4b33b55"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -438,6 +450,8 @@ dependencies = [
 [[package]]
 name = "bombay-zenoh"
 version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fb704f445682d4ac555614fcb953c045c53c6e7ee290889e02fd4b5a817ab1d"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -487,6 +501,8 @@ dependencies = [
 [[package]]
 name = "bombay-zenoh-config"
 version = "1.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3ba825eabb6fa1b5364dad64570575e43287448e7c9868faf0cc4f907ca4fc2"
 dependencies = [
  "bombay-validated-struct",
  "json5",
@@ -512,6 +528,8 @@ dependencies = [
 [[package]]
 name = "bombay-zenoh-link"
 version = "1.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b6c8cfbe5dd3c077988c025b39a44ad131a0e56705a37ca88b02c6ad628c62b"
 dependencies = [
  "bombay-zenoh-config",
  "bombay-zenoh-link-commons",
@@ -523,6 +541,8 @@ dependencies = [
 [[package]]
 name = "bombay-zenoh-link-commons"
 version = "1.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf28c9874065d3e4afaae858bc6aca2aa9a8f5f51622717196d770a68f38c1cd"
 dependencies = [
  "async-trait",
  "flume",
@@ -546,6 +566,8 @@ dependencies = [
 [[package]]
 name = "bombay-zenoh-link-tls"
 version = "1.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc5d9989295cdfa691f1a9edd5a3380f86aec0ae68af0e2946ca8979e2c43443"
 dependencies = [
  "async-trait",
  "bombay-zenoh-config",
@@ -568,6 +590,8 @@ dependencies = [
 [[package]]
 name = "bombay-zenoh-plugin-trait"
 version = "1.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85dc331f26153e2b4145749839905c122c006e3a444c89946f83a083a57f4eea"
 dependencies = [
  "bombay-zenoh-config",
  "git-version",
@@ -584,6 +608,8 @@ dependencies = [
 [[package]]
 name = "bombay-zenoh-transport"
 version = "1.10.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86c5b55dfcdd9b2b27d361d131b5c973f197b9d87ec40fb220046acc729081af"
 dependencies = [
  "async-trait",
  "bombay-zenoh-config",
@@ -1043,9 +1069,9 @@ dependencies = [
 
 [[package]]
 name = "data-encoding"
-version = "2.11.1"
+version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+checksum = "759826d540d3707afbe81a6bf65c19d99a57c83859d0b79679db04f0513c2a92"
 
 [[package]]
 name = "der"
@@ -3426,22 +3452,23 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.25"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42bb9719759669f24337b13e09da6726d9cf6c1528d801f7a751f62760f25107"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.25"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5b08946cafb02db38585bb7ef0bc58b735a1ae0eff9a12e13e67ed3f10fe98"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -4078,6 +4105,8 @@ dependencies = [
 [[package]]
 name = "zenoh-buffers"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "555a8169c9888fc5571f1b38d2843a63db786621e153abad1b075c40b20e83b4"
 dependencies = [
  "zenoh-collections",
 ]
@@ -4085,6 +4114,8 @@ dependencies = [
 [[package]]
 name = "zenoh-codec"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc959f727893eab9b66ec051c8f4a2d6f66b4ee70bf23f2ed244aa754705e854"
 dependencies = [
  "rand 0.8.8",
  "tracing",
@@ -4096,6 +4127,8 @@ dependencies = [
 [[package]]
 name = "zenoh-collections"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c05abd8dcfd2239a8dfb5b79bd4ed85094c6bb6d6b991d3529bff364cc48e29"
 dependencies = [
  "ahash",
 ]
@@ -4103,6 +4136,8 @@ dependencies = [
 [[package]]
 name = "zenoh-core"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "975073c51353c1c33e81a98370bf3560863540913e5f30091923f5a328fc46d4"
 dependencies = [
  "lazy_static",
  "tokio",
@@ -4113,6 +4148,8 @@ dependencies = [
 [[package]]
 name = "zenoh-crypto"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e281a36cfd351ba9232a24899d946a782d0ff3ac0c3d759f87f3e7cbe09a4553"
 dependencies = [
  "aes",
  "hmac",
@@ -4125,6 +4162,8 @@ dependencies = [
 [[package]]
 name = "zenoh-keyexpr"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02c6fcb7f18846b4e9b097c61ed7c656ec8d7858ab54a12d5f5025fe1514caae"
 dependencies = [
  "getrandom 0.2.17",
  "hashbrown 0.16.1",
@@ -4139,6 +4178,8 @@ dependencies = [
 [[package]]
 name = "zenoh-macros"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f483b343fd79b6c1bd7d79f130b5c6c208e7fef243a4d7966a6bf9fdecbd70f8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4149,6 +4190,8 @@ dependencies = [
 [[package]]
 name = "zenoh-protocol"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4492192986df044627f33c8eeb8aa237fb4d3bbd2d8cc68bc7eee16748c2fb61"
 dependencies = [
  "const_format",
  "rand 0.8.8",
@@ -4163,6 +4206,8 @@ dependencies = [
 [[package]]
 name = "zenoh-result"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d6d0ca24186d9cfbf14f2d08b8b0a09afac690fe5cd68899d8f896f9247a3dd"
 dependencies = [
  "anyhow",
 ]
@@ -4170,6 +4215,8 @@ dependencies = [
 [[package]]
 name = "zenoh-runtime"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91e8ea6ed9fb3300d02bc303b3202a21a758aa5d7a1e7dcc38610428910af9f9"
 dependencies = [
  "lazy_static",
  "ron",
@@ -4183,6 +4230,8 @@ dependencies = [
 [[package]]
 name = "zenoh-sync"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d57ed2156b61df6e877b03fb13dd72227d3d286a7fa689120109bad289ddf12b"
 dependencies = [
  "arc-swap",
  "event-listener",
@@ -4196,6 +4245,8 @@ dependencies = [
 [[package]]
 name = "zenoh-task"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "887115c0f81c72ff8c9b99e6fccd9e1c3829d83e16b8b063174786b9fba08810"
 dependencies = [
  "futures",
  "tokio",
@@ -4208,6 +4259,8 @@ dependencies = [
 [[package]]
 name = "zenoh-util"
 version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43a473dcc62026b9d9589acc22c62b04cb7dab4070bba5543d2afac741ddf947"
 dependencies = [
  "async-trait",
  "const_format",
@@ -4281,27 +4334,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "mnesis"
-version = "0.9.0"
-
-[[patch.unused]]
-name = "mnesis-fjall"
-version = "0.9.0"
-
-[[patch.unused]]
-name = "mnesis-inmemory"
-version = "0.9.0"
-
-[[patch.unused]]
-name = "mnesis-macros"
-version = "0.9.0"
-
-[[patch.unused]]
-name = "mnesis-store"
-version = "0.9.0"
-
-[[patch.unused]]
-name = "mnesis-wake"
-version = "0.9.0"

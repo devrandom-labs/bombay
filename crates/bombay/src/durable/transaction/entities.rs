@@ -21,22 +21,31 @@ use super::TransactionError;
 use super::commit::{ConflictRetries, TransactionRows};
 use super::lease::{AwaitedTurn, EntityTurnLease, TurnGrant, TurnLeasePair, TurnLeaseRequest};
 use super::rows::{RowAccess, RowChange, RowName, WorkspaceError, WorkspaceRow, WorkspaceRows};
+use super::tables::TableTransaction;
 use crate::domain::placement::ShardId;
 use crate::ports::identity::ProtocolName;
 use crate::ports::job::{JobQueueSchema, PersistentClock, PersistentTimestamp};
 
-/// What an application needs to start transactions.
+/// A cloneable handle that starts [`Transaction`]s and [`TableTransaction`]s on an
+/// application's runtime.
+///
+/// Obtain one from [`OpenApp::transactions`](crate::OpenApp::transactions) or
+/// [`RunningApp::transactions`](crate::RunningApp::transactions) and clone it into actors or
+/// HTTP routes before `RunningApp::run_until_shutdown_signal` or `RunningApp::serve` consumes
+/// the application.
 #[derive(Clone, Debug)]
-pub(crate) struct TransactionScope {
+pub struct Transactions {
     executor: Handle,
 }
 
-impl TransactionScope {
+impl Transactions {
     pub(crate) const fn new(executor: Handle) -> Self {
         Self { executor }
     }
 
-    pub(crate) fn transaction(&self) -> Transaction {
+    /// Begin one atomic change of several [`DurableState`] entities and job queues.
+    #[must_use = "a transaction does nothing until it is run"]
+    pub fn transaction(&self) -> Transaction {
         Transaction {
             scope: self.clone(),
             participants: Vec::new(),
@@ -45,6 +54,13 @@ impl TransactionScope {
             lease_timeout: Transaction::LEASE_TIMEOUT,
             retries: ConflictRetries::standard(),
         }
+    }
+
+    /// Begin one atomic change of several [`StateTable`](crate::durable::StateTable)s and job
+    /// queues.
+    #[must_use = "a transaction does nothing until it is run"]
+    pub const fn table_transaction(&self) -> TableTransaction {
+        TableTransaction::new()
     }
 }
 
@@ -93,7 +109,7 @@ struct Participant {
 /// then see what the transaction committed.
 #[must_use = "a transaction does nothing until it is run"]
 pub struct Transaction {
-    scope: TransactionScope,
+    scope: Transactions,
     participants: Vec<Participant>,
     /// One call per participant, waiting for its `go`. Dropping the transaction ends them.
     calls: JoinSet<EndedCall>,

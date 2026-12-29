@@ -94,8 +94,8 @@ pub use table_projection::{
     TableProjectionRef, TableProjector, TableSlot0, TableSlot1, TableSlot2, TableSlot3,
 };
 pub use transaction::{
-    TableRow, TableTransaction, TableWorkspace, Transaction, TransactionError, TxWorkspace,
-    WorkspaceError,
+    TableRow, TableTransaction, TableWorkspace, Transaction, TransactionError, Transactions,
+    TxWorkspace, WorkspaceError,
 };
 
 mod aggregate;

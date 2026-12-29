@@ -11,7 +11,10 @@ use behavior::{
     Actions, Behavior, BehaviorActed, ClassifySettlement, Creations, EventLayer, Interpretation,
     MailAddr, Never, NoBirths, SettlementStatus, SourceCustody, Step, User,
 };
-use bombay_engine::{ActionsOf, ActiveEnvironment, Completion, Driver, Environment};
+use bombay_engine::{
+    ActionsOf, Activated, Activation, ActivationRefused, ActiveEnvironment, Completion, Driver,
+    Environment, RetirementLoans,
+};
 #[cfg(not(test))]
 use libfuzzer_sys::fuzz_target;
 
@@ -305,9 +308,7 @@ impl Environment<SettlementActor> for SettlementEnvironment {
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<SettlementActor>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, SettlementActor>>,
     ) {
         if received.is_some() {
             return;
@@ -324,7 +325,10 @@ impl Environment<SettlementActor> for SettlementEnvironment {
                 let active = environment
                     .take()
                     .expect("the original fuzz environment remains available");
-                *received = Some(Ok((active, interpretation)));
+                *received = Some(Ok(Activated {
+                    active,
+                    interpretation,
+                }));
             }
             ActivationChoice::Fail => {
                 original.trace.lock().unwrap().retirements += 1;
@@ -332,7 +336,10 @@ impl Environment<SettlementActor> for SettlementEnvironment {
                 let residual = environment
                     .take()
                     .expect("the rejected fuzz environment remains available");
-                *received = Some(Err(("scripted activation failure", residual)));
+                *received = Some(Err(ActivationRefused {
+                    error: "scripted activation failure",
+                    residual,
+                }));
             }
         }
     }
@@ -461,16 +468,16 @@ impl ActiveEnvironment<SettlementActor> for SettlementEnvironment {
     }
 
     async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<SettlementActor>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<
-            ControlFlow<RetirementRequest, Option<<SettlementActor as Behavior>::Event>>,
-        >,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
+        RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        }: RetirementLoans<'_, Self, SettlementActor>,
     ) {
         if received.is_some()
             || interpretation.is_some()

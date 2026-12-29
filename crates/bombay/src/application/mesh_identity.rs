@@ -37,6 +37,54 @@ pub struct HasIdentity<Id> {
     forwarding: ForwardingMode,
 }
 
+/// A cloneable outbound mesh handle for dialing federated exposures and building remote actor
+/// references without borrowing [`OpenApp`] or [`RunningApp`].
+///
+/// Obtain one from [`OpenApp::dialer`] or [`RunningApp::dialer`] and clone it into actors or
+/// background coordinators before `RunningApp::run_until_shutdown_signal` consumes the
+/// application.
+#[derive(Clone, Debug)]
+pub struct MeshDialer {
+    outbound: OutboundMesh,
+}
+
+impl MeshDialer {
+    const fn new(outbound: OutboundMesh) -> Self {
+        Self { outbound }
+    }
+
+    /// Link with the node `expected_aid` of another mesh at `locator` (`host:port`, with or
+    /// without `tls/`), and return the reference of its actor `A`.
+    ///
+    /// # Errors
+    /// Returns [`DialError`].
+    pub async fn dial<A: RemoteProtocol>(
+        &self,
+        locator: &str,
+        expected_aid: NodeAid,
+    ) -> Result<RemoteRef<A>, DialError> {
+        dial_ref::<A>(self.outbound.clone(), locator, expected_aid).await
+    }
+
+    /// The typed reference of actor `A` exposed on the peer node `peer`.
+    #[must_use]
+    pub fn remote<A: RemoteProtocol>(&self, peer: NodeAid) -> RemoteRef<A> {
+        remote_ref::<A>(self.outbound.clone(), peer)
+    }
+
+    /// Build a bounded, compile-time read-only fan-out reference across `peers`
+    /// (`QUERY-01..04`).
+    ///
+    /// # Errors
+    /// As [`RunningApp::remote_fan_out`].
+    pub fn remote_fan_out<A: RemoteFanOutProtocol>(
+        &self,
+        peers: Vec<NodeAid>,
+    ) -> Result<RemoteFanOutRef<A>, RemoteRefusal> {
+        fan_out_ref::<A>(self.outbound.clone(), peers)
+    }
+}
+
 /// A route that [`OpenApp::ready`] declares.
 enum PendingRoute {
     Actor(PendingExposure),
@@ -337,6 +385,13 @@ impl<StoreState: ApplicationStore, Id: MeshIdentity> OpenApp<StoreState, HasIden
         MeshControl::new(Arc::clone(self.opened.mesh()))
     }
 
+    /// A cloneable [`MeshDialer`] that dials federated nodes and builds remote references
+    /// after [`Self::ready`] consumes this application.
+    #[must_use]
+    pub fn dialer(&self) -> MeshDialer {
+        MeshDialer::new(self.opened.outbound.clone())
+    }
+
     /// The addresses this node listens on, each with the port the system assigned.
     ///
     /// Peers can link with them already, but reach no actor before [`Self::ready`].
@@ -374,6 +429,17 @@ impl RunningApp {
             .mesh
             .as_ref()
             .map_or(OutboundMesh::NoIdentity, |mesh| mesh.outbound().clone())
+    }
+
+    /// A cloneable [`MeshDialer`] that dials federated nodes and builds remote references
+    /// while `RunningApp::run_until_shutdown_signal` or `RunningApp::serve` owns this
+    /// application.
+    ///
+    /// In an application without an identity, calls on the returned dialer refuse with
+    /// [`DialError::NoIdentity`] or [`RemoteRefusal::NoIdentity`].
+    #[must_use]
+    pub fn dialer(&self) -> MeshDialer {
+        MeshDialer::new(self.outbound())
     }
 
     /// The typed reference of actor `A` exposed on the peer node `peer`.
@@ -435,11 +501,7 @@ impl RunningApp {
         locator: &str,
         expected_aid: NodeAid,
     ) -> Result<RemoteRef<A>, DialError> {
-        let outbound = self.outbound();
-        let dialed = outbound.dial(locator, expected_aid).await?;
-        Ok(RemoteCaller::dialed(outbound, dialed, A::PROTOCOL)
-            .with_schema_version(A::SCHEMA_VERSION)
-            .into())
+        dial_ref::<A>(self.outbound(), locator, expected_aid).await
     }
 
     /// Replace the TLS key and certificate that the next handshakes present, without closing
@@ -460,6 +522,17 @@ impl RunningApp {
             .as_ref()
             .map_or_else(Vec::new, |mesh| mesh.locators().to_vec())
     }
+}
+
+async fn dial_ref<A: RemoteProtocol>(
+    outbound: OutboundMesh,
+    locator: &str,
+    expected_aid: NodeAid,
+) -> Result<RemoteRef<A>, DialError> {
+    let dialed = outbound.dial(locator, expected_aid).await?;
+    Ok(RemoteCaller::dialed(outbound, dialed, A::PROTOCOL)
+        .with_schema_version(A::SCHEMA_VERSION)
+        .into())
 }
 
 fn remote_ref<A: RemoteProtocol>(outbound: OutboundMesh, peer: NodeAid) -> RemoteRef<A> {

@@ -17,11 +17,11 @@ use super::state_table::StateTableReadError;
 use crate::domain::placement::ShardId;
 use crate::ports::identity::ProtocolName;
 
-pub use entities::{Transaction, TxWorkspace};
+pub use entities::{Transaction, Transactions, TxWorkspace};
 pub use rows::WorkspaceError;
 pub use tables::{TableRow, TableTransaction, TableWorkspace};
 
-pub(crate) use entities::{LeaseRefusal, TransactionScope};
+pub(crate) use entities::LeaseRefusal;
 pub(crate) use lease::{LeaseSettlement, TurnGrant, TurnLeaseRequest};
 pub(crate) use rows::RowName;
 

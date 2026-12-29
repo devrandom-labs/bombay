@@ -54,7 +54,7 @@ impl ManifestId {
     }
 }
 
-/// Owned stream identity crossing async port boundaries, the owned form of [`StreamScope`].
+/// Owned stream identity crossing async port boundaries, the owned form of `StreamScope`.
 ///
 /// Clones share the identity bytes.
 #[must_use]
@@ -79,7 +79,7 @@ impl OwnedStreamScope {
         }
     }
 
-    /// Borrow as a Layer 2a [`StreamScope`].
+    /// Borrow as a Layer 2a `StreamScope`.
     pub fn as_scope(&self) -> StreamScope<'_> {
         StreamScope::new(&self.deployment, &self.family, &self.entity_id)
     }

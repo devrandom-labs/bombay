@@ -1029,3 +1029,193 @@ async fn a_table_row_that_is_only_read_must_stand_until_the_commit() {
     let _report = retired_clean(elsewhere.app).await;
     let _report = retired_clean(here.app).await;
 }
+
+// =============================================================================
+// Cloneable `Transactions` handle inside registered actors while `RunningApp` runs
+// =============================================================================
+
+const _: fn() = || {
+    fn assert_send_sync_unpin<T: Clone + Send + Sync + Unpin + 'static>() {}
+    assert_send_sync_unpin::<Transactions>();
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WalletPair {
+    from: u64,
+    to: u64,
+}
+
+#[derive(Clone)]
+struct SettlementClerk {
+    transactions: Transactions,
+    wallets: StateEntities<Wallet>,
+    sources: StateTable<Sources>,
+    targets: StateTable<Targets>,
+    limits: StateTable<Limits>,
+}
+
+#[bombay::actor]
+impl SettlementClerk {
+    async fn settle_wallets(
+        &self,
+        from: WalletId,
+        to: WalletId,
+        cents: u64,
+    ) -> Result<WalletPair, String> {
+        let transfer = Transfer { from, to, cents };
+        self.transactions
+            .transaction()
+            .write(&self.wallets, &from)
+            .write(&self.wallets, &to)
+            .run(|rows| -> Result<WalletPair, TransferRefusal> {
+                transfer.decide(&self.wallets, rows)?;
+                let left = rows.get(&self.wallets, &from)?.map_or(0, |w| w.cents);
+                let right = rows.get(&self.wallets, &to)?.map_or(0, |w| w.cents);
+                Ok(WalletPair {
+                    from: left,
+                    to: right,
+                })
+            })
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn move_unit(&self) -> Result<u64, String> {
+        let row = key_of(b"row");
+        self.transactions
+            .table_transaction()
+            .read(&self.limits, &row)
+            .write(&self.sources, &row)
+            .write(&self.targets, &row)
+            .run(|rows| -> Result<u64, MoveRefusal> {
+                let limit = rows
+                    .get(&self.limits, &row)?
+                    .map_or(0, |entry| decoded(entry.value));
+                let source = rows
+                    .get(&self.sources, &row)?
+                    .map_or(0, |entry| decoded(entry.value));
+                let target = rows
+                    .get(&self.targets, &row)?
+                    .map_or(0, |entry| decoded(entry.value));
+                if target >= limit {
+                    return Err(MoveRefusal::Full { limit });
+                }
+                let [next_source, next_target] = [source - 1, target + 1];
+                let encoded = [next_source, next_target]
+                    .map(|count| Bytes::copy_from_slice(&count.to_be_bytes()));
+                rows.put(&self.sources, &row, plain(&encoded[0]))?;
+                rows.put(&self.targets, &row, plain(&encoded[1]))?;
+                Ok(next_target)
+            })
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_actor_given_app_transactions_commits_entity_and_table_pacts_while_running_app_is_owned()
+{
+    let mut app = App::begin()
+        .store(InMemoryStore::new())
+        .open()
+        .await
+        .unwrap();
+    let open_tx = app.transactions();
+    let wallets = app
+        .durable_state(DurableStateHosting::<Wallet>::new())
+        .await
+        .unwrap();
+    let sources = app.state_table(StateTableHosting::new()).await.unwrap();
+    let targets = app.state_table(StateTableHosting::new()).await.unwrap();
+    let limits = app.state_table(StateTableHosting::new()).await.unwrap();
+
+    // `OpenApp::transactions()` executes entity and table pacts before `app.ready().await`.
+    let row = key_of(b"row");
+    open_tx
+        .transaction()
+        .write(&wallets, &wallet(1))
+        .write(&wallets, &wallet(2))
+        .run(|rows| {
+            rows.put(&wallets, &wallet(1), &Wallet { cents: 100 })?;
+            rows.put(&wallets, &wallet(2), &Wallet { cents: 100 })
+        })
+        .await
+        .unwrap();
+    let initial_tables = [10_u64, 0_u64, 2_u64].map(|v| Bytes::copy_from_slice(&v.to_be_bytes()));
+    open_tx
+        .table_transaction()
+        .write(&sources, &row)
+        .write(&targets, &row)
+        .write(&limits, &row)
+        .run(|rows| {
+            rows.put(&sources, &row, plain(&initial_tables[0]))?;
+            rows.put(&targets, &row, plain(&initial_tables[1]))?;
+            rows.put(&limits, &row, plain(&initial_tables[2]))
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored(&wallets, wallet(1)).await, Some(100));
+    assert_eq!(number(sources.get(&row).await.unwrap()), 10);
+
+    let clerk = app
+        .actor(SettlementClerk {
+            transactions: open_tx.clone(),
+            wallets: wallets.clone(),
+            sources: sources.clone(),
+            targets: targets.clone(),
+            limits: limits.clone(),
+        })
+        .await
+        .unwrap();
+
+    let running = app.ready().await.unwrap();
+    let running_tx = running.transactions();
+    let stop = running.stop_handle();
+    let hosted = tokio::spawn(async move {
+        running.stopped().await;
+        retired_clean(running).await
+    });
+
+    let settled = clerk
+        .settle_wallets(wallet(1), wallet(2), 35)
+        .await
+        .unwrap();
+    assert_eq!(settled, Ok(WalletPair { from: 65, to: 135 }));
+    assert_eq!(stored(&wallets, wallet(1)).await, Some(65));
+    assert_eq!(stored(&wallets, wallet(2)).await, Some(135));
+    assert_eq!(resident(&wallets, wallet(1)).await, Some(65));
+    assert_eq!(resident(&wallets, wallet(2)).await, Some(135));
+
+    assert_eq!(clerk.move_unit().await.unwrap(), Ok(1));
+    assert_eq!(clerk.move_unit().await.unwrap(), Ok(2));
+    assert_eq!(
+        clerk.move_unit().await.unwrap(),
+        Err("the target is at its limit of 2".to_owned())
+    );
+    assert_eq!(number(sources.get(&row).await.unwrap()), 8);
+    assert_eq!(number(targets.get(&row).await.unwrap()), 2);
+
+    stop.stop();
+    let report = within(hosted).await.unwrap();
+    assert_eq!(report.actors().len(), 1);
+
+    // After `RunningApp::shutdown`, cloned `Transactions` handles fail deterministically with `Stopped`.
+    let entity_after_stop: Result<(), TransactionError<Infallible>> = open_tx
+        .transaction()
+        .read(&wallets, &wallet(1))
+        .run(|_rows| Ok(()))
+        .await;
+    assert!(
+        matches!(entity_after_stop, Err(TransactionError::Stopped)),
+        "expected TransactionError::Stopped after shutdown, got {entity_after_stop:?}"
+    );
+    let table_after_stop: Result<(), TransactionError<Infallible>> = running_tx
+        .table_transaction()
+        .read(&sources, &row)
+        .run(|_rows| Ok(()))
+        .await;
+    assert!(
+        matches!(table_after_stop, Err(TransactionError::Stopped)),
+        "expected TransactionError::Stopped for table_transaction after shutdown, got {table_after_stop:?}"
+    );
+}

@@ -220,6 +220,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let outbound_queries = Arc::new(Semaphore::new(
             identity.query_limits().max_concurrent_queries.get(),
         ));
+        let max_dialed_sessions = identity.network().max_dialed_sessions();
         Ok(Self {
             caller: CallerSession {
                 principal: identity.principal(),
@@ -244,7 +245,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             local_routes: LocalRoutes::default(),
             identity,
             links,
-            dialed: DialedSessions::open(),
+            dialed: DialedSessions::open(max_dialed_sessions),
             mode,
             session,
             runtime,

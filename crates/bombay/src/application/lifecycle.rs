@@ -3,10 +3,10 @@
 use core::fmt;
 use core::future::{Future, IntoFuture, poll_fn};
 use core::pin::Pin;
-#[cfg(feature = "durable")]
-use core::sync::atomic::Ordering as AtomicOrdering;
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use core::task::Poll;
 use core::time::Duration;
+use std::sync::Arc;
 
 use tokio::sync::watch;
 use tokio::task::JoinError;
@@ -26,17 +26,19 @@ use crate::termination::{ActorFailureAssessment, RetirementAssessment, Terminati
 /// not itself shut any actor down.
 #[derive(Clone, Debug)]
 pub struct StopHandle {
+    flag: Arc<AtomicBool>,
     requested: watch::Sender<bool>,
 }
 
 impl StopHandle {
-    pub(crate) const fn latching(requested: watch::Sender<bool>) -> Self {
-        Self { requested }
+    pub(crate) const fn latching(flag: Arc<AtomicBool>, requested: watch::Sender<bool>) -> Self {
+        Self { flag, requested }
     }
 
     /// Request the stop. The request is latched: every waiter, earlier or
     /// later, observes it.
     pub fn stop(&self) {
+        self.flag.store(true, AtomicOrdering::Release);
         self.requested.send_replace(true);
     }
 }
@@ -151,13 +153,17 @@ enum StoreStanding {
 }
 
 impl StoreStanding {
-    fn of(custody: &Custody) -> Self {
+    fn of(
+        #[cfg_attr(
+            not(feature = "durable"),
+            expect(unused_variables, reason = "only a hosted store can fault")
+        )]
+        custody: &Custody,
+    ) -> Self {
         #[cfg(feature = "durable")]
         if custody.store_faulted.load(AtomicOrdering::Acquire) {
             return Self::Faulted;
         }
-        #[cfg(not(feature = "durable"))]
-        let _without_a_store = custody;
         Self::Sound
     }
 }

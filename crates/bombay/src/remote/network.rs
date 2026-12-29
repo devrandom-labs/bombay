@@ -12,6 +12,10 @@ use zenoh_config::{
 };
 use zenoh_protocol::core::{Locators, LocatorsStrategy};
 
+/// Default maximum outbound dialed federated sessions kept open at once, besides those whose
+/// last calls still run.
+pub const DEFAULT_MAX_DIALED_SESSIONS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
 const MIN_BATCH_BYTES: u16 = 4_096;
 const DEFAULT_RETAINED_QUERIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 const DEFAULT_LINKS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
@@ -262,6 +266,9 @@ pub struct Network {
     pub max_pending_links: NonZeroUsize,
     /// Maximum TLS connections in setup, use, or closing for this native session.
     pub max_tls_connections: NonZeroUsize,
+    /// Outbound dialed federated sessions kept open at once, besides those whose last calls
+    /// still run ([`DEFAULT_MAX_DIALED_SESSIONS`], 16 by default).
+    pub(crate) max_dialed_sessions: NonZeroUsize,
     /// The local batch size offer in bytes. Negotiation can select a smaller size.
     /// Startup refuses local offers smaller than 4,096 bytes.
     pub batch_bytes: NonZeroU16,
@@ -435,6 +442,21 @@ impl Network {
         self
     }
 
+    /// Keep at most `max` outbound dialed federated sessions open at once, besides those whose
+    /// last calls still run ([`DEFAULT_MAX_DIALED_SESSIONS`], 16 by default).
+    #[must_use]
+    pub const fn with_max_dialed_sessions(mut self, max: NonZeroUsize) -> Self {
+        self.max_dialed_sessions = max;
+        self
+    }
+
+    /// Outbound dialed federated sessions kept open at once, besides those whose last calls
+    /// still run.
+    #[must_use]
+    pub const fn max_dialed_sessions(&self) -> NonZeroUsize {
+        self.max_dialed_sessions
+    }
+
     /// `layout` with [`LinkKeepAlive::standard()`] and bounded native capacity: 64
     /// retained queries, 16 sessions, pending links and TLS connections, an 8 KiB
     /// batch offer and the other buffers of [`WireProfile::Standard`]. Every field stays public.
@@ -453,6 +475,7 @@ impl Network {
             max_sessions: DEFAULT_LINKS,
             max_pending_links: DEFAULT_LINKS,
             max_tls_connections: DEFAULT_LINKS,
+            max_dialed_sessions: DEFAULT_MAX_DIALED_SESSIONS,
             batch_bytes: DEFAULT_BATCH_BYTES,
             receive_buffer_bytes: DEFAULT_RECEIVE_BUFFER_BYTES,
             reassembly_bytes: DEFAULT_REASSEMBLY_BYTES,

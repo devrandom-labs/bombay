@@ -351,7 +351,7 @@ impl JobRow {
     /// A runner found this row in the attention scan at `now`.
     ///
     /// # Errors
-    /// [`JobScheduleError`] when the lease or the retention ends at an instant
+    /// Returns `JobScheduleError` when the lease or the retention ends at an instant
     /// that is not representable.
     pub fn on_attention(
         &self,

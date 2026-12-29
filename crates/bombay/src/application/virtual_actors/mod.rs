@@ -86,7 +86,7 @@ impl Default for VirtualActorRecovery {
     }
 }
 
-/// Capacity, passivation, and `OneForOne` recovery policy for [`App::virtual_actors`] (`B15`).
+/// Capacity, passivation, and `OneForOne` recovery policy for [`VirtualActorsSpec`] (`B15`).
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VirtualActorPolicy {

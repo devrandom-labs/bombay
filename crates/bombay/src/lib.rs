@@ -28,7 +28,8 @@ pub use ::behavior_actors::discovery::{
     PubSubLimit, PubSubLimits, Publication, PublicationId, SlowSubscriber,
 };
 pub use ::behavior_actors::routing::{
-    Batch, BatchLimits, BatcherRejection, RateLimiterConfigError, RatePolicy,
+    Batch, BatchLimits, BatcherRejection, BreakerAttempt, BreakerConfigError, BreakerRejection,
+    RateLimiterConfigError, RatePolicy,
 };
 pub use ::behavior_actors::{
     composition, diagnostic, discovery, lifecycle, operations, persistence, pool, proxy, routing,
@@ -37,6 +38,8 @@ pub use ::behavior_actors::{
 pub mod actors;
 #[cfg(feature = "durable")]
 pub use crate::application::HasStore;
+#[cfg(feature = "remote")]
+pub use crate::application::MeshDialer;
 #[cfg(feature = "axum")]
 pub use crate::application::ServeError;
 #[cfg(all(feature = "axum", not(any(target_os = "ios", target_os = "android"))))]
@@ -72,7 +75,7 @@ pub use crate::application::{
     EmptySupervisorGroup, EntityFamilyKind, EntityFamilySnapshot, FirstMember, FromFactory,
     FromGroup, GroupContext, GroupMember, GroupMemberSnapshot, GroupRoster, HasPeer,
     MailboxSnapshot, MorePeers, NextMember, NoMembers, OnePeer, SupervisionStrategy,
-    SupervisionTreeSnapshot, SupervisorGroup, SupervisorGroupRef,
+    SupervisionTreeReader, SupervisionTreeSnapshot, SupervisorGroup, SupervisorGroupRef,
 };
 pub use crate::application::{
     BatchCalls, BatchPooled, BatchedCall, CallDispatch, CallLanes, FairPooled, FlowCalls, FlowOf,
@@ -80,7 +83,9 @@ pub use crate::application::{
     UnstashedCalls,
 };
 pub use crate::application::{
-    PubSubError, PubSubHosting, PubSubRef, PubSubSubscription, Published,
+    BreakerAdmitError, BreakerCompletion, BreakerHosting, BreakerHostingError, BreakerPermit,
+    BreakerRef, BreakerReportError, BreakerSendError, MAX_BREAKER_DURATION, PubSubError,
+    PubSubHosting, PubSubRef, PubSubSubscription, Published,
 };
 pub use crate::application::{blocking, calls, time};
 pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
@@ -147,7 +152,7 @@ mod remote_adapter;
 pub mod remote {
     pub use crate::application::{
         DispatchError, Exposed, ExposedKeyed, ExposedVirtualActors, FanOutCallOptions, HasIdentity,
-        IgnoredNotices, KeyedActorTarget, KeyedRemoteActor, MeshTopics, RemoteActor,
+        IgnoredNotices, KeyedActorTarget, KeyedRemoteActor, MeshDialer, MeshTopics, RemoteActor,
         RemoteCallOptions, RemoteFanOutActor, RemoteFanOutProtocol, RemoteFanOutRef,
         RemoteProtocol, RemoteRef, TopicAction, TopicActor, TopicNotice, TopicServiceError,
     };
@@ -170,13 +175,13 @@ pub mod remote {
         CollectionCompleteness, CollectorDecision, CommandExpectedEpoch, CommittedFraming,
         CommittedReplyFrame, CompatibilityRefusal, CompatibilityRequirement, ConnectEndpoints,
         ConnectStrategy, ConnectionEndpoints, ControllerAuthorityFallback, DEFAULT_CALL_TIMEOUT,
-        DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_DISCOVERY_TTL_MILLIS, DEFAULT_MESH_WIRE_LIMITS,
-        DecodedReplyFrame, DeploymentId, DialError, DirectRoute, DiscoveryEpoch,
-        DiscoveryPublishPhase, DuplicateResponderPolicy, EndpointSelectionReport, EnvelopeError,
-        EvictionReport, ExpectedEpoch, FanOutCaller, FanOutCollector, FanOutDecision,
-        FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome, FanOutTargetPolicy,
-        ForwardingConfig, ForwardingConfigError, ForwardingHop, ForwardingLimits,
-        ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
+        DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_DISCOVERY_TTL_MILLIS, DEFAULT_MAX_DIALED_SESSIONS,
+        DEFAULT_MESH_WIRE_LIMITS, DecodedReplyFrame, DeploymentId, DialError, DirectRoute,
+        DiscoveryEpoch, DiscoveryPublishPhase, DuplicateResponderPolicy, EndpointSelectionReport,
+        EnvelopeError, EvictionReport, ExpectedEpoch, FanOutCaller, FanOutCollector,
+        FanOutDecision, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome,
+        FanOutTargetPolicy, ForwardingConfig, ForwardingConfigError, ForwardingHop,
+        ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
         HIGH_ASSURANCE_MESH_WIRE_LIMITS, HostingGrant, IdentityStartupError, InboundCall,
         InboundJobDelivery, IssuerAuthority, JOB_WIRE_SCHEMA_VERSION, JobDeliveryOutcome,
         JobExposure, JobPeerResolver, JobResponder, JobRouteError, JobTransportConfigError,
@@ -285,7 +290,7 @@ pub mod prelude {
         StateTableSchema, StoreConfig, StoreFaultEscalation, TableBatch, TableBatchBuilder,
         TableChangeset, TableEntry, TableKey, TableMutation, TablePage, TableProjectionHosting,
         TableProjectionOwner, TableProjectionRef, TableProjector, TableRange, TableRejection,
-        VersionedState,
+        Transactions, VersionedState,
     };
     #[cfg(feature = "durable")]
     pub use crate::ports::job::{
@@ -296,7 +301,7 @@ pub mod prelude {
     pub use crate::remote::{
         AuthorityFloor, AuthorityRevision, ConnectEndpoints, EndpointSelectionReport,
         EvictionReport, FanOutCallOptions, HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshControl,
-        MeshControlError, MeshIdentity, MeshWireLimits, RemoteActor, RemoteCallError,
+        MeshControlError, MeshDialer, MeshIdentity, MeshWireLimits, RemoteActor, RemoteCallError,
         RemoteCallOptions, RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef,
         RevocationFloorState, TopicReplayCapacity, TopicReplayCompleteness,
         TopicSubscriberEvictionReport, WireEncoding,
@@ -317,12 +322,14 @@ pub mod prelude {
     pub use crate::{
         ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState,
         EmptySupervisorGroup, EntityFamilyKind, EntityFamilySnapshot, GroupContext,
-        GroupMemberSnapshot, MailboxSnapshot, SupervisionStrategy, SupervisionTreeSnapshot,
-        SupervisorGroup, SupervisorGroupRef,
+        GroupMemberSnapshot, MailboxSnapshot, SupervisionStrategy, SupervisionTreeReader,
+        SupervisionTreeSnapshot, SupervisorGroup, SupervisorGroupRef,
     };
     pub use crate::{
-        BatchLimits, BatchedCall, FlowCalls, PubSubHosting, PubSubRef, PubSubSubscription,
-        RatePolicy, UserPriority, calls,
+        BatchLimits, BatchedCall, BreakerAdmitError, BreakerAttempt, BreakerCompletion,
+        BreakerConfigError, BreakerHosting, BreakerHostingError, BreakerPermit, BreakerRef,
+        BreakerRejection, BreakerReportError, BreakerSendError, FlowCalls, MAX_BREAKER_DURATION,
+        PubSubHosting, PubSubRef, PubSubSubscription, RatePolicy, UserPriority, calls,
     };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub use crate::{FramedProcessPort, FramedProcessPortFactory};

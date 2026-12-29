@@ -5,13 +5,13 @@
 
 use core::fmt;
 use core::num::{NonZeroU64, NonZeroUsize};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use hashlink::LruCache;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use zenoh::Session;
 use zenoh::qos::CongestionControl;
@@ -30,9 +30,6 @@ use crate::ports::identity::{
     DeploymentId, ForwardingSupport, IdentityNameError, NodeAdvertisement, NodeAid, PrincipalAid,
     ProtocolName, check_compatibility,
 };
-
-/// Dialed sessions one node keeps open, besides those whose last calls still run.
-const MAX_DIALED_SESSIONS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 /// Calls one dialed session may run at once, far above what a pool runs.
 const MAX_CALLS: u16 = u16::MAX;
@@ -82,6 +79,7 @@ pub(crate) struct DialedSession {
     peer: Arc<PinnedPeer>,
     caller: CallerSession,
     advertised: ArcSwap<BTreeMap<ProtocolName, Arc<AdvertisedActor>>>,
+    last_used_tick: AtomicU64,
 }
 
 impl DialedSession {
@@ -144,6 +142,15 @@ impl DialedSession {
             .is_ok()
     }
 
+    fn touch(&self, clock: &AtomicU64) {
+        let tick = clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.last_used_tick.store(tick, Ordering::Relaxed);
+    }
+
+    fn last_used(&self) -> u64 {
+        self.last_used_tick.load(Ordering::Relaxed)
+    }
+
     async fn is_linked(&self) -> bool {
         !self
             .session
@@ -170,12 +177,12 @@ struct DialKey {
     node: Box<str>,
 }
 
-type SessionCache = LruCache<DialKey, Arc<DialedSession>>;
+type SessionCache = BTreeMap<DialKey, Arc<DialedSession>>;
 
 /// The open dialed sessions of one mesh.
 #[derive(Clone)]
 struct OpenSessions {
-    /// Least recently dialed or called first.
+    /// Active sessions keyed by target, evicted by monotonic `last_used_tick`.
     kept: SessionCache,
     /// Sessions that made room while calls were still running over them.
     displaced: Vec<Arc<DialedSession>>,
@@ -183,20 +190,25 @@ struct OpenSessions {
 
 /// The dialed sessions of one mesh, and the dials that open them.
 pub(super) struct DialedSessions {
+    max: NonZeroUsize,
     /// `None` once the mesh has closed.
     open: ArcSwapOption<OpenSessions>,
+    /// Monotonic access counter avoiding `OpenSessions` clones on read/call hits.
+    use_tick: AtomicU64,
     /// One permit per dialed key, held while a session to it is opened and closed when
     /// that failed.
     dialing: ArcSwap<BTreeMap<DialKey, Arc<Semaphore>>>,
 }
 
 impl DialedSessions {
-    pub(super) fn open() -> Self {
+    pub(super) fn open(max: NonZeroUsize) -> Self {
         Self {
+            max,
             open: ArcSwapOption::from_pointee(OpenSessions {
-                kept: SessionCache::new(MAX_DIALED_SESSIONS.get()),
+                kept: SessionCache::new(),
                 displaced: Vec::new(),
             }),
+            use_tick: AtomicU64::new(0),
             dialing: ArcSwap::default(),
         }
     }
@@ -205,17 +217,12 @@ impl DialedSessions {
         self.open.load().is_none()
     }
 
-    /// Look up a session and mark it as the one used last.
+    /// Look up a session and mark it as the one used last without cloning `OpenSessions`.
     fn find(&self, key: &DialKey) -> Option<Arc<DialedSession>> {
-        let mut found = None;
-        self.open.rcu(|open| {
-            open.as_ref().map(|open| {
-                let mut next = OpenSessions::clone(open);
-                found = next.kept.get(key).cloned();
-                Arc::new(next)
-            })
-        });
-        found
+        let guard = self.open.load();
+        let session = guard.as_ref()?.kept.get(key).cloned()?;
+        session.touch(&self.use_tick);
+        Some(session)
     }
 
     /// Mark `dialed` as the session used last, and keep it open until the returned permit
@@ -224,15 +231,7 @@ impl DialedSessions {
         &self,
         dialed: &'session Arc<DialedSession>,
     ) -> Option<SemaphorePermit<'session>> {
-        let used_last = self.open.load().as_ref().is_none_or(|open| {
-            open.kept
-                .iter()
-                .next_back()
-                .is_some_and(|(_, last)| Arc::ptr_eq(last, dialed))
-        });
-        if !used_last {
-            drop(self.find(&dialed.key));
-        }
+        dialed.touch(&self.use_tick);
         dialed.calls.try_acquire().ok()
     }
 
@@ -257,16 +256,23 @@ impl DialedSessions {
     /// Keep `fresh` unless its key already has a session, and return the one kept. `None`
     /// after closing.
     fn keep(&self, fresh: &Arc<DialedSession>) -> Option<Arc<DialedSession>> {
+        fresh.touch(&self.use_tick);
         let mut kept = None;
         self.open.rcu(|open| {
             kept = None;
             open.as_ref().map(|open| {
                 let mut next = OpenSessions::clone(open);
                 let session = if let Some(earlier) = next.kept.get(&fresh.key) {
+                    earlier.touch(&self.use_tick);
                     Arc::clone(earlier)
                 } else {
-                    if next.kept.len() >= MAX_DIALED_SESSIONS.get()
-                        && let Some((_, displaced)) = next.kept.remove_lru()
+                    if next.kept.len() >= self.max.get()
+                        && let Some(oldest_key) = next
+                            .kept
+                            .iter()
+                            .min_by_key(|(_, candidate)| candidate.last_used())
+                            .map(|(candidate_key, _)| candidate_key.clone())
+                        && let Some(displaced) = next.kept.remove(&oldest_key)
                     {
                         next.displaced.push(displaced);
                     }
@@ -287,7 +293,7 @@ impl DialedSessions {
             taken.clear();
             open.as_ref().map(|open| {
                 let mut next = OpenSessions {
-                    kept: SessionCache::new(MAX_DIALED_SESSIONS.get()),
+                    kept: SessionCache::new(),
                     displaced: Vec::new(),
                 };
                 for (key, session) in &open.kept {
@@ -339,8 +345,7 @@ impl DialedSessions {
     pub(super) async fn close(&self) -> Result<(), MeshCloseError> {
         let mut failure = None;
         if let Some(open) = self.open.swap(None) {
-            let kept = open.kept.iter().map(|(_, session)| session);
-            for dialed in kept.chain(&open.displaced) {
+            for dialed in open.kept.values().chain(&open.displaced) {
                 if let Err(error) = dialed.session.close().await {
                     MeshCloseError::combine(&mut failure, MeshCloseError::Close(error));
                 }
@@ -470,6 +475,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 runtime: name.runtime,
             },
             advertised: ArcSwap::default(),
+            last_used_tick: AtomicU64::new(0),
         };
         if dialed.is_linked().await {
             Ok(dialed)
