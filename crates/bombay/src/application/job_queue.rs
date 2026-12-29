@@ -1,7 +1,6 @@
 //! Durable job queues hosted on an application's store.
 
 use core::any::type_name;
-use core::convert::Infallible;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
@@ -26,9 +25,7 @@ use crate::durable::job::{
 use crate::durable::mnesis_port::FamilyPort;
 use crate::durable::projection::worker::{FollowEnd, FollowGoal};
 use crate::durable::state_table::TableCapacityOverflow;
-use crate::durable::{
-    ConfiguredStore, DurableStoreBackend, NoMigration, SharedError, StoreFaultEscalation,
-};
+use crate::durable::{ConfiguredStore, DurableStoreBackend, SharedError, StoreFaultEscalation};
 use crate::ports::job::{JobQueueName, JobQueueSchema, JobWorker};
 
 /// What an application deduplicates by: the [`JobQueue`] of schema `Q`.
@@ -102,21 +99,19 @@ impl From<JobIntakeRefusal> for JobQueueRefusal {
 }
 
 /// One queue about to be hosted on the store of `store_family`.
-pub(super) struct QueueOpening<'app, Hosting, Backend, Codec, Authority, Mig> {
-    pub(super) store_family: &'app Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(super) struct QueueOpening<'app, Hosting, Backend, Codec> {
+    pub(super) store_family: &'app Arc<FamilyPort<Backend, Codec>>,
     pub(super) hosting: Hosting,
 }
 
-impl<Q, Worker, Sources, Backend, Codec, Authority, Mig>
-    QueueOpening<'_, JobQueueHosting<Q, Worker, Sources>, Backend, Codec, Authority, Mig>
+impl<Q, Worker, Sources, Backend, Codec>
+    QueueOpening<'_, JobQueueHosting<Q, Worker, Sources>, Backend, Codec>
 where
     Q: JobQueueSchema<Payload: Serialize + DeserializeOwned>,
     Worker: JobWorker<Q>,
     Sources: JobSources<Q, Codec>,
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
 {
     /// Turn the log's backlog into jobs, then run jobs and follow the log under
     /// supervised custodians.
@@ -132,7 +127,7 @@ where
         let monitor = Arc::clone(&store_family.fault_monitor);
         custody.attach_store_fault_monitor(&monitor);
         let policy = queue_policy(&hosting, store_family);
-        let keys = queue_keys::<Q, _, _, _, _>(store_family)?;
+        let keys = queue_keys::<Q, _, _>(store_family)?;
         let capacity = hosting
             .table_capacity(custody.host().mailbox_capacity)
             .map_err(refused::<Q, _>)?;
@@ -206,24 +201,24 @@ fn refused<Q, Refusal: Into<JobQueueRefusal>>(refusal: Refusal) -> StartupRefusa
 }
 
 /// The durable names of queue `Q` in this store, or why it cannot be hosted.
-pub(super) fn queue_keys<Q, Backend, Codec, Authority, Mig>(
-    store_family: &FamilyPort<Backend, Codec, Authority, Mig>,
+pub(super) fn queue_keys<Q, Backend, Codec>(
+    store_family: &FamilyPort<Backend, Codec>,
 ) -> Result<JobQueueKeys, StartupRefusal>
 where
     Q: JobQueueSchema,
 {
-    JobQueueKeys::of_schema::<Q, _>(&store_family.streams).map_err(refused::<Q, _>)
+    JobQueueKeys::of_schema::<Q>(&store_family.streams).map_err(refused::<Q, _>)
 }
 
 /// What queue `Q` claims in this store. A queue without valid names claims
 /// nothing: its check refuses it before anything starts.
-pub(super) fn queue_claim<Q, Backend, Codec, Authority, Mig>(
-    store_family: &FamilyPort<Backend, Codec, Authority, Mig>,
+pub(super) fn queue_claim<Q, Backend, Codec>(
+    store_family: &FamilyPort<Backend, Codec>,
 ) -> Option<StoreClaim>
 where
     Q: JobQueueSchema,
 {
-    JobQueueKeys::of_schema::<Q, _>(&store_family.streams)
+    JobQueueKeys::of_schema::<Q>(&store_family.streams)
         .ok()
         .map(|keys| StoreClaim::JobQueue {
             queue: type_name::<Q>(),
@@ -232,9 +227,9 @@ where
 }
 
 /// The policy that governs the storage faults of `hosting`'s queue.
-pub(super) fn queue_policy<Q, Worker, Sources, Backend, Codec, Authority, Mig>(
+pub(super) fn queue_policy<Q, Worker, Sources, Backend, Codec>(
     hosting: &JobQueueHosting<Q, Worker, Sources>,
-    store_family: &FamilyPort<Backend, Codec, Authority, Mig>,
+    store_family: &FamilyPort<Backend, Codec>,
 ) -> StoreFaultEscalation
 where
     Q: JobQueueSchema,
@@ -273,26 +268,17 @@ where
 }
 
 /// One job queue, hosted on one store.
-pub(crate) struct HostedJobQueue<
-    Q: JobQueueSchema,
-    Worker,
-    Sources,
-    Backend,
-    Codec = JsonCodec,
-    Authority = Infallible,
-    Mig = NoMigration,
-> {
-    store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(crate) struct HostedJobQueue<Q: JobQueueSchema, Worker, Sources, Backend, Codec = JsonCodec> {
+    store_family: Arc<FamilyPort<Backend, Codec>>,
     hosting: JobQueueHosting<Q, Worker, Sources>,
 }
 
-impl<Q, Worker, Sources, Backend, Codec, Authority, Mig>
-    HostedJobQueue<Q, Worker, Sources, Backend, Codec, Authority, Mig>
+impl<Q, Worker, Sources, Backend, Codec> HostedJobQueue<Q, Worker, Sources, Backend, Codec>
 where
     Q: JobQueueSchema,
 {
     fn new(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
+        store: &ConfiguredStore<Backend, Codec>,
         hosting: JobQueueHosting<Q, Worker, Sources>,
     ) -> Self {
         Self {
@@ -302,31 +288,27 @@ where
     }
 }
 
-impl<Q, Worker, Sources, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
-    for HostedJobQueue<Q, Worker, Sources, Backend, Codec, Authority, Mig>
+impl<Q, Worker, Sources, Backend, Codec, Identity> Registration<Identity>
+    for HostedJobQueue<Q, Worker, Sources, Backend, Codec>
 where
     Q: JobQueueSchema<Payload: Serialize + DeserializeOwned>,
     Worker: JobWorker<Q>,
     Sources: JobSources<Q, Codec>,
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     type Started = JobQueue<Q>;
 }
 
-impl<Q, Worker, Sources, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
-    for HostedJobQueue<Q, Worker, Sources, Backend, Codec, Authority, Mig>
+impl<Q, Worker, Sources, Backend, Codec, Identity> StartEntry<Identity>
+    for HostedJobQueue<Q, Worker, Sources, Backend, Codec>
 where
     Q: JobQueueSchema<Payload: Serialize + DeserializeOwned>,
     Worker: JobWorker<Q>,
     Sources: JobSources<Q, Codec>,
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     fn keys() -> Vec<EntryKey> {
@@ -334,11 +316,11 @@ where
     }
 
     fn check(&self) -> Result<(), StartupRefusal> {
-        queue_keys::<Q, _, _, _, _>(&self.store_family).map(drop)
+        queue_keys::<Q, _, _>(&self.store_family).map(drop)
     }
 
     fn store_claims(&self) -> Vec<StoreClaim> {
-        queue_claim::<Q, _, _, _, _>(&self.store_family)
+        queue_claim::<Q, _, _>(&self.store_family)
             .into_iter()
             .collect()
     }
@@ -361,13 +343,11 @@ where
     private_bounds,
     reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-impl<Backend, Codec, Authority, Mig, IdentityState>
-    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
+impl<Backend, Codec, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     IdentityState: ApplicationIdentity,
 {
     /// Host a job queue on this application's store.

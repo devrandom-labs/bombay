@@ -62,6 +62,7 @@ where
             task,
             notifications,
             unread: _,
+            own: _,
             cancellation,
             behavior: _,
         } = self;

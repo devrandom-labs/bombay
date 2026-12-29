@@ -7,20 +7,11 @@ use mnesis::{AggregateRoot, Version};
 use mnesis_store::inbox::{PolicyRevision, RecordedCommand};
 use mnesis_store::{AllPosition, AppendError, StreamKey};
 
-use crate::domain::durable::StreamVersion;
-use crate::domain::placement::PeerHealth;
-use crate::ports::identity::{DeploymentId, ProtocolName};
-
 use super::command::record::{self, MalformedRecord, UnreadableRecord};
 use super::command::{PrepareError, ReceiptMismatch};
 use super::error_cause::{RecordedPosition, SharedError};
 use super::job::JobRefusal;
 use super::ledger::InboxFailure;
-use super::migration::stream_head;
-use super::namespace::ScopeError;
-use super::placement::{
-    AdmissionRefusal, Assignment, FenceRefusal, Holder, PlacementClaim, PlacementScope,
-};
 use super::replay::{IncompatibleEvent, Quarantine};
 use super::sharding::ShardRefusal;
 use super::{
@@ -299,87 +290,26 @@ impl<A: Hosted> Resolution<A> {
 /// Failure to acquire or retain the precise writer claim.
 #[derive(Debug)]
 pub enum AuthorityError {
-    Scope(ScopeError<SharedError>),
-    PlacementMap(SharedError),
-    MissingHostIdentity,
-    WrongDeployment {
-        expected: DeploymentId,
-        observed: DeploymentId,
-    },
-    Reserve(SharedError),
-    WrongScope {
-        expected: PlacementScope,
-        reservation: Box<Assignment>,
-    },
-    WrongTarget {
-        expected: Holder,
-        reservation: Box<Assignment>,
-    },
-    WrongFamily {
-        expected: ProtocolName,
-        reservation: Box<Assignment>,
-    },
-    WrongPrior {
-        observed: Option<HostingEpoch>,
-        reservation: Box<Assignment>,
-    },
+    /// The Entity's canonical ID starts with the key prefix the store reserves for framed
+    /// streams. Nothing was read or written.
+    ReservedId,
+    /// The store did not move the stream's writer epoch on from `prior`.
     Transfer {
         prior: Option<HostingEpoch>,
-        reservation: Option<Box<Assignment>>,
         cause: TransferError,
     },
-    Confirm {
-        epoch: HostingEpoch,
-        reservation: Box<Assignment>,
-        cause: SharedError,
-    },
-    WrongClaim {
-        reservation: Box<Assignment>,
-        observed: Box<PlacementClaim>,
-    },
-    Observe(SharedError),
-    Blocked {
-        reason: AdmissionRefusal,
-        authority: Result<(), FenceRefusal>,
-    },
+    /// A later writer holds the stream; this activation retires.
     Stale {
         offered: HostingEpoch,
         current: Option<HostingEpoch>,
     },
+    /// The store reports an epoch older than the one this writer claimed.
     EpochRegressed {
         offered: HostingEpoch,
         current: Option<HostingEpoch>,
     },
     /// This node does not hold the Entity's shard. The command did not run here.
     Shard(ShardRefusal),
-}
-
-pub(super) enum Claim {
-    Local(HostingEpoch),
-    Assigned(Box<AssignedClaim>),
-}
-
-pub(super) struct AssignedClaim {
-    pub(super) exact: Arc<PlacementClaim>,
-    pub(super) continuity: Option<PeerHealth>,
-    /// The recorded final version of a planned handoff this claim adopted (`FAIL-07`).
-    pub(super) recovery: Option<StreamVersion>,
-}
-
-impl Claim {
-    pub(super) fn epoch(&self) -> HostingEpoch {
-        match self {
-            Self::Local(epoch) => *epoch,
-            Self::Assigned(claim) => claim.exact.epoch,
-        }
-    }
-
-    pub(super) const fn recovery(&self) -> Option<StreamVersion> {
-        match self {
-            Self::Local(_) => None,
-            Self::Assigned(claim) => claim.recovery,
-        }
-    }
 }
 
 pub(super) enum Cache<A: Hosted> {
@@ -389,20 +319,24 @@ pub(super) enum Cache<A: Hosted> {
 }
 
 pub(super) struct Writer<A: Hosted> {
-    pub(super) claim: Claim,
+    /// The writer epoch this activation claimed on its stream.
+    pub(super) epoch: HostingEpoch,
     pub(super) floor: Option<Version>,
     pub(super) revision: PolicyRevision,
     pub(super) cache: Cache<A>,
 }
 
 impl<A: Hosted> Writer<A> {
-    /// A fresh writer whose floor is the observed head, raised to a planned handoff's
-    /// recorded version, so a store head below it is refused as `Regressed` (`FAIL-07`).
-    pub(super) fn new(claim: Claim, head: Option<Version>, revision: PolicyRevision) -> Self {
-        let floor = head.max(claim.recovery().and_then(stream_head));
+    /// A fresh writer whose floor is the observed head, so a store head below it is
+    /// refused as `Regressed`.
+    pub(super) const fn new(
+        epoch: HostingEpoch,
+        head: Option<Version>,
+        revision: PolicyRevision,
+    ) -> Self {
         Self {
-            claim,
-            floor,
+            epoch,
+            floor: head,
             revision,
             cache: Cache::Reload,
         }

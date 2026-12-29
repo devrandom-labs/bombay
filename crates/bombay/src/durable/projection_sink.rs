@@ -217,7 +217,7 @@ impl<S: ProjectionSink> ProjectionSinkHosting<S> {
         &self.owner
     }
 
-    pub(crate) fn checkpoint_id<Authority>(&self, streams: &Streams<Authority>) -> CheckpointId {
+    pub(crate) fn checkpoint_id(&self, streams: &Streams) -> CheckpointId {
         let mut key = store_scoped_key(SINK_CHECKPOINT_PREFIX, streams);
         match &self.owner {
             ProjectionOwner::SingleProcess => key.push(0),
@@ -231,9 +231,9 @@ impl<S: ProjectionSink> ProjectionSinkHosting<S> {
         CheckpointId::new(&self.name, key)
     }
 
-    pub(crate) fn selection<Authority>(
+    pub(crate) fn selection(
         &self,
-        streams: &Streams<Authority>,
+        streams: &Streams,
     ) -> Result<StreamSelection, UnsupportedFilter> {
         self.stream_filter.resolve(streams)
     }

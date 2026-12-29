@@ -99,13 +99,10 @@ impl TopicProducerHosting {
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
 )]
-impl<Backend, Codec, Authority, Mig, Id>
-    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, HasIdentity<Id>>
+impl<Backend, Codec, Id> OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, HasIdentity<Id>>
 where
     Backend: DurableStoreBackend + ProjectionSinkBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: Send + Sync + 'static,
     Id: MeshIdentity,
 {
     /// Publish the committed events of `entities` to a topic, as `map` turns each into a
@@ -143,9 +140,7 @@ where
                 ProjectionStreamFilter::Families(vec![family.clone()])
             }
             // The store holds the streams of `A` alone.
-            StreamAddressing::Dedicated | StreamAddressing::AssignedExisting => {
-                ProjectionStreamFilter::StoreScope
-            }
+            StreamAddressing::Dedicated => ProjectionStreamFilter::StoreScope,
         };
         let publisher = self.topic_publisher(topic, config).await?;
         self.projection_sink(

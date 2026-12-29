@@ -12,8 +12,8 @@ use crate::local::settlement::ActionSettlementOf;
 use crate::local::timers::LocalTimers;
 use crate::observe;
 use crate::terminal::{
-    ActorNotificationReceipts, ActorRetirementReport, LocalOutcome, RetirementNotificationError,
-    UnreadMail, publish_retirement_report,
+    ActorNotificationReceipts, ActorRetirementReport, LocalOutcome, OwnExecution,
+    RetirementNotificationError, UnreadMail, publish_retirement_report,
 };
 use crate::{ActorExecutionOutcome, Retirement};
 use behavior::{
@@ -136,6 +136,7 @@ pub(crate) struct ReportedJoin {
     pub(crate) joined: Result<Result<(), JoinError>, JoinError>,
     pub(crate) notifications: Result<ActorNotificationReceipts, oneshot::error::RecvError>,
     pub(crate) unread: Result<UnreadMail, oneshot::error::RecvError>,
+    pub(crate) own: Result<OwnExecution, oneshot::error::RecvError>,
 }
 
 /// Settles the user messages an actor's mailbox held unread at retirement,
@@ -184,6 +185,7 @@ where
     task: Option<JoinHandle<Result<(), JoinError>>>,
     notifications: oneshot::Receiver<ActorNotificationReceipts>,
     unread: oneshot::Receiver<UnreadMail>,
+    own: oneshot::Receiver<OwnExecution>,
     cancellation: OwnerCancellationAuthority,
     behavior: core::marker::PhantomData<fn() -> B>,
 }
@@ -374,12 +376,14 @@ where
         let actor_task = actor_task.expect("a newly bound child owns its original actor join");
         let (notification_publication, notification_receipt) = oneshot::channel();
         let (unread_publication, unread_receipt) = oneshot::channel();
+        let (own_publication, own_receipt) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut joined = actor_task.await;
             let notification = termination_notification
                 .await
                 .unwrap_or_else(|error| Err(RetirementNotificationError::ReceiptClosed { error }));
             let retirement_report = ActorRetirementReport::from_joined(&joined, &notification);
+            let _joiner_gone = own_publication.send(OwnExecution::of_joined(&joined));
             let retirement = publish_retirement_report(retirement_publisher, retirement_report);
             let mut unread = joined
                 .as_mut()
@@ -412,6 +416,7 @@ where
             task: Some(task),
             notifications: notification_receipt,
             unread: unread_receipt,
+            own: own_receipt,
             cancellation,
             behavior: core::marker::PhantomData,
         }
@@ -486,6 +491,7 @@ where
             task,
             notifications,
             unread,
+            own,
             cancellation,
             behavior: _,
         } = self;
@@ -493,10 +499,12 @@ where
         let joined = cancellation.finish(task).await;
         let notifications = notifications.await;
         let unread = unread.await;
+        let own = own.await;
         ReportedJoin {
             joined,
             notifications,
             unread,
+            own,
         }
     }
 }

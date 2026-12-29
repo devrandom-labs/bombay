@@ -11,7 +11,6 @@ repository.workspace = true
 workspace = true
 
 [features]
-conformance = []
 default = ["remote"]
 durable = ["dep:mnesis", "dep:mnesis-store", "dep:backon", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "dep:jumphash", "behavior-actors/serde"]
 remote = ["bytes/serde", "dep:ciborium", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:keri-rs", "dep:keri-codec", "dep:cesr-stream", "dep:rustls", "dep:rustls-pki-types", "dep:rcgen", "dep:x509-parser", "dep:zeroize", "dep:time", "tokio/net"]

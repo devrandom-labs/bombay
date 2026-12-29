@@ -79,6 +79,11 @@ impl fmt::Display for ShardId {
 /// The shard of `key` among `count`.
 ///
 /// Every node of a cluster, on every platform and in every release, must agree on it.
+///
+/// # Panics
+///
+/// Only if the jump hash breaks its own contract and returns a slot at or above the
+/// slot count, which is a `u16`.
 #[must_use]
 pub fn shard_for_key(key: &[u8], count: ShardCount) -> ShardId {
     let mut hasher = blake3::Hasher::new_derive_key(SHARD_KEY_CONTEXT);

@@ -29,8 +29,7 @@ use crate::entity::durable::{
 };
 use crate::entity::{
     DirectoryConfig, DrainStage, Entities, EntityCapacity, EntityDefinition, EntityHost, EntityId,
-    EntityRef, EntityShutdown, FamilyRetirement, HostIdentity, InstalledEntityFamily,
-    RetirementMode,
+    EntityRef, EntityShutdown, FamilyRetirement, InstalledEntityFamily, RetirementMode,
 };
 use crate::interface::ExternalTarget;
 use crate::local::reply::{ApplicationCallResult, Reply};
@@ -40,6 +39,7 @@ use super::{IncompatibleEvent, Quarantine, SharedError};
 
 pub(crate) mod cluster;
 mod clustered_aggregate;
+mod conformance;
 pub(crate) mod native;
 mod projection_election;
 #[path = "../scripted_store/mod.rs"]
@@ -496,17 +496,15 @@ impl<D: EntityDefinition> Live<D> {
             definition,
             DirectoryConfig::default(),
             EntityCapacity::standard(),
-            None,
         )
         .await
     }
 
-    /// Install `definition` on a host that may carry one authenticated identity.
+    /// Install `definition` with its own directory and resident capacity.
     pub(crate) async fn start_family(
         definition: D,
         directory: DirectoryConfig,
         capacity: EntityCapacity,
-        identity: Option<HostIdentity>,
     ) -> Self {
         let callers = App::begin()
             .open()
@@ -526,7 +524,6 @@ impl<D: EntityDefinition> Live<D> {
                 allocations: host.allocations.clone(),
                 executor: RuntimeHandle::current(),
                 mailbox_capacity: host.mailbox_capacity,
-                identity: identity.map(Arc::new),
             },
         );
         Self {
@@ -586,7 +583,7 @@ async fn forced_retirement_keeps_a_live_reply_and_returns_the_next_unstarted_req
     let capacity = EntityCapacity::new(one, one).expect("one resident and one job");
     let definition = DurableEntity::new(port).losing_fence();
     timeout(DEADLINE, async move {
-        let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let live = Live::start_family(definition, DirectoryConfig::default(), capacity).await;
         let counter = live.family().entity("counter".into());
         let client = live.caller();
         let original = counter.clone();
@@ -994,7 +991,7 @@ async fn capacity_one_stays_charged_during_orphaned_session_disposal() {
     let definition = DurableEntity::new(port).losing_fence();
     let capacity = EntityCapacity::new(one, one).expect("capacity one");
     timeout(DEADLINE, async move {
-        let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let live = Live::start_family(definition, DirectoryConfig::default(), capacity).await;
         let counter = live.family().entity("orphan".into());
         let source = counter.clone();
         let client = live.caller();

@@ -365,9 +365,16 @@ at once even while the actor is not ready, and leaves the held calls held.
 ```rust
 use bombay::prelude::*;
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Gate {
+    #[default]
+    Closed,
+    Open,
+}
+
 #[derive(Default)]
 struct Session {
-    open: bool,
+    gate: Gate,
     frames: Vec<u64>,
 }
 
@@ -375,12 +382,15 @@ struct Session {
 #[bombay(stash_unless = Self::is_open, stash_limit = 256)]
 impl Session {
     fn is_open(&self) -> bool {
-        self.open
+        self.gate == Gate::Open
     }
     #[bombay(unstash_all)]
     fn open(&mut self, token: u64) -> Result<(), &'static str> {
-        self.open = token == 42;
-        if self.open { Ok(()) } else { Err("unknown token") }
+        if token != 42 {
+            return Err("unknown token");
+        }
+        self.gate = Gate::Open;
+        Ok(())
     }
     #[bombay(bypass_stash)]
     fn received(&self) -> usize {
@@ -425,18 +435,90 @@ actor composes with `.supervise()` and `.every(..)`, while `.workers(..)`,
 ```rust,compile_fail
 use bombay::prelude::*;
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Gate {
+    #[default]
+    Closed,
+    Open,
+}
+
 #[derive(Clone, Default)]
-struct Gated(bool);
+struct Gated(Gate);
 
 #[bombay::actor]
 #[bombay(stash_unless = Self::is_open)]
 impl Gated {
-    fn is_open(&self) -> bool { self.0 }
+    fn is_open(&self) -> bool { self.0 == Gate::Open }
     #[bombay(unstash_all)]
-    fn open(&mut self) { self.0 = true; }
+    fn open(&mut self) { self.0 = Gate::Open; }
 }
 
 let _ = Gated::default().workers(2);
+```
+
+`priority = "high"` and the stash decide different things. The priority decides
+the order in which the actor reads its calls. The stash decides whether a call
+that was read runs: while the actor is not ready, a high-priority call is held
+like any other, and the held calls replay in the order the actor read them. A
+call that must run while the actor is not ready carries `bypass_stash`, and one
+that must also overtake queued calls carries both:
+
+```rust
+use bombay::prelude::*;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Gate {
+    #[default]
+    Closed,
+    Open,
+}
+
+#[derive(Default)]
+struct Feed {
+    gate: Gate,
+    log: Vec<&'static str>,
+}
+
+#[bombay::actor]
+#[bombay(stash_unless = Self::is_open)]
+impl Feed {
+    fn is_open(&self) -> bool {
+        self.gate == Gate::Open
+    }
+    #[bombay(unstash_all)]
+    fn open(&mut self) {
+        self.gate = Gate::Open;
+    }
+    fn push(&mut self, frame: &'static str) {
+        self.log.push(frame);
+    }
+    #[bombay(priority = "high")]
+    fn urgent(&mut self, frame: &'static str) {
+        self.log.push(frame);
+    }
+    #[bombay(priority = "high", bypass_stash)]
+    fn held(&self) -> usize {
+        self.log.len()
+    }
+    #[bombay(bypass_stash)]
+    fn log(&self) -> Vec<&'static str> {
+        self.log.clone()
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut app = App::begin().open().await?;
+let feed = app.actor(Feed::default()).await?;
+let app = app.ready().await?;
+calls::try_tell(&feed).push("normal")?;
+calls::try_tell(&feed).urgent("urgent")?;
+assert_eq!(feed.held().await?, 0);
+feed.open().await?;
+assert_eq!(feed.log().await?, ["urgent", "normal"]);
+app.shutdown().await?;
+# Ok(())
+# }
 ```
 
 A raw behavior uses `ActorExt::with_stash`.
@@ -573,6 +655,29 @@ the same order on the runtime, without a report. `ready` fails with
 | `shutdown_with_report().await` | Retire everything; return the `ShutdownReport` |
 | `run_until_shutdown_signal().await` | Wait for a signal or `stopped()`, retire everything, and return the `ShutdownTrigger` |
 | `run_until_signal(&mut signals).await` | The same with an `OsSignalListener` bound before the application opened |
+| `run_until_shutdown_signal_with_report().await`, `run_until_signal_with_report(&mut signals).await` | The same, returning `SignalShutdown { trigger, report }` with the `ShutdownReport` whatever its standing |
+
+`RunningApp` has no type parameters, so it cannot refuse at compile time what
+the application was opened without. These calls compile on every `RunningApp`
+and answer at run time:
+
+| Call | The application | Answer |
+| --- | --- | --- |
+| `try_remote::<A>(peer)`, `remote_fan_out::<A>(peers)` | has no identity | `RemoteRefusal::NoIdentity` |
+| `remote::<A>(peer)` | has no identity | A `RemoteRef` whose every call ends as `RemoteRefusal::NoIdentity` |
+| `dial::<A>(locator, node).await`, `dialer()` | has no identity | `DialError::NoIdentity` from each dial |
+| `serve_client_ingress(address, router).await` | has no identity | `ServeError::RequiresMeshIdentity`, after shutting the application down |
+| `serve(address, router).await`, `serve_with_shutdown(..)` | has an identity | `ServeError::MeshIdentity`, after shutting the application down |
+| `transaction()`, `table_transaction()`, `transactions()` | has no store | No refusal, and nothing to change: `StateEntities`, `StateTable` and `JobQueue` handles come only from an `OpenApp` with a store |
+
+Take the handles from the `OpenApp` instead, where the compiler checks them:
+`OpenApp::transactions()` exists only with a store, and `OpenApp::dialer()`,
+`OpenApp::remote` and `OpenApp::remote_fan_out` only with an identity. Both
+handles are `Clone` and work before `app.ready().await`: every registration
+already runs and the mesh session is open, so an actor registered later can
+hold a `Transactions` or a `MeshDialer` from its first turn. Only a call to an
+actor that this node exposes itself waits for `ready`, which declares its
+routes.
 
 A library that starts several actors takes the `OpenApp` and returns their
 handles:
@@ -655,6 +760,18 @@ retired by its deadline is abandoned and named by
 `ShutdownError::Unjoined` when the runtime lost an actor's join before any
 retirement evidence existed. Both errors carry the complete report.
 
+`ShutdownReport::standing()` sums the report up as a `ShutdownStanding`:
+
+| Standing | Meaning |
+| --- | --- |
+| `Clean` | Everything retired and no failure was found. `shutdown()` accepts this alone |
+| `RecoveredSupervisionFailuresOnly` | Everything retired, and every failure lies below a root that was still running when shutdown asked it to stop: a supervised actor that panicked and was restarted, or a pool that replaced a failed worker |
+| `Unclean` | Anything else: an actor's own failure, a supervisor or a pool that had spent its restarts, a lost join, an abandoned root, a store follower that failed, or a faulted store |
+
+A process that an operating system signal stops accepts the second standing as
+well ([Hosting an application](#hosting-an-application)), so a panic that the
+application recovered from does not turn an orderly `SIGTERM` into an error.
+
 ## Hosting an application
 
 An application needs no direct `tokio` dependency: Bombay builds the runtime,
@@ -699,9 +816,26 @@ other settings, pass a `RuntimeConfig` to `bombay::run_with` from an ordinary
 
 `run_until_shutdown_signal` returns `ShutdownTrigger::Signal` for `SIGINT`,
 Ctrl-C or `SIGTERM`, and `ShutdownTrigger::ApplicationStopped` when `stopped()`
-resolved first. When the process cannot listen for signals, the application is
+resolved first. What it accepts depends on the trigger:
+
+| Trigger | `ShutdownReport::standing()` | Result |
+| --- | --- | --- |
+| `Signal(_)` | `Clean` or `RecoveredSupervisionFailuresOnly` | `Ok(trigger)` |
+| `Signal(_)` | `Unclean` | `Err`, with the trigger and the report |
+| `ApplicationStopped` | `Clean` | `Ok(trigger)` |
+| `ApplicationStopped` | any other | `Err`, with the trigger and the report |
+
+A signal is an operator's request, so failures that supervision contained are no
+error of that shutdown. An application that stopped by itself is held to the
+standard of `shutdown()`. `run_until_signal` and the signal-aware HTTP calls
+([HTTP](#http-axum)) decide the same way. To read the report of a shutdown that
+was accepted, such as which supervised actor had panicked, call the
+`_with_report` variant: it returns `SignalShutdown { trigger, report }` and
+leaves the decision to you.
+
+When the process cannot listen for signals, the application is
 still shut down, and `SignalShutdownError::Signal` carries both the listener's
-error and the shutdown's own result. Once an application has listened, the
+error and the shutdown's own result, which is `Ok` only when `Clean`. Once an application has listened, the
 signals no longer end the process by themselves: a second Ctrl-C during the
 drain is ignored. The signal items do not exist on iOS and Android.
 
@@ -1138,6 +1272,48 @@ durations and durations above `MAX_BREAKER_DURATION`) and returns a cloneable
   `BreakerHosting::with_attempt_lease(lease)?`) remains the backstop if a caller
   stalls without dropping its permit.
 
+```rust
+use core::num::NonZeroU32;
+use core::time::Duration;
+
+use bombay::prelude::*;
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let reset_after = Duration::from_secs(30);
+let mut app = App::begin().open().await?;
+let breaker = app
+    .circuit_breaker(BreakerHosting::new(NonZeroU32::MIN, reset_after)?)
+    .await?;
+let app = app.ready().await?;
+
+let permit = breaker.admit().await?;
+let attempt = permit.attempt();
+// The guarded call failed, and one failure is this breaker's threshold.
+assert_eq!(
+    permit.report_failed().await?,
+    BreakerCompletion::Opened { attempt }
+);
+assert!(matches!(
+    breaker.admit().await,
+    Err(BreakerAdmitError::Rejected(BreakerRejection::Open { .. }))
+));
+
+let tree: SupervisionTreeSnapshot = app.supervision_tree();
+assert_eq!(
+    tree.nodes[0].kind,
+    ActorNodeKind::CircuitBreaker { threshold: 1, reset_after }
+);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+The breaker is one root actor of the application: it retires with the others,
+has its row in the `ShutdownReport`, and appears in the
+[supervision tree](#inspecting-a-running-application) as
+`ActorNodeKind::CircuitBreaker { threshold, reset_after }`.
+
 ## Supervision
 
 `actor.supervise()` registers a `Clone` method actor under a one-for-one
@@ -1505,7 +1681,7 @@ after `run_until_shutdown_signal` or `serve` consumes `RunningApp`.
 | `ActorNodeSnapshot` field | Holds |
 | --- | --- |
 | `name`, `address` | The registered actor type (for a group, its member types) and the root actor's address |
-| `kind` | An `ActorNodeKind`: `Singleton`, `Supervised`, `Periodic`, `TopicSubscriber`, `SupervisorGroup`, `Pool`, `KeyedPool`, `DynamicSupervisor`, `OutcomeSettler`, `RateLimiter`, `Batcher` or `Launched`, with the limits it was configured with |
+| `kind` | An `ActorNodeKind`: `Singleton`, `Supervised`, `Periodic`, `TopicSubscriber`, `SupervisorGroup`, `Pool`, `KeyedPool`, `DynamicSupervisor`, `OutcomeSettler`, `RateLimiter`, `Batcher`, `CircuitBreaker` or `Launched`, with the limits it was configured with |
 | `status` | An `ActorNodeStatus`: `Running`, `Retired`, `StoppedNormal`, `StoppedFailed` or `StoppedCancelled` |
 | `mailbox` | The root actor's `MailboxSnapshot { depth, capacity, messages_processed }`; `None` once it no longer admits |
 | `restarts` | Replacement workers that became ready, for supervisors and pools |
@@ -1760,9 +1936,6 @@ store. `EntityRef` (in the prelude):
   rehydrates a fresh one.
 - A store, codec or authority cause inside `EntityError<A>` is a `SharedError`,
   which keeps the original value: `cause.downcast_ref::<FjallError>()` returns it.
-- `quiesce` needs `StoreConfig::with_migration()`, which compiles only when the
-  assigned authority implements `MigrationAuthorityPort`. Without it `quiesce`
-  returns `QuiesceError::MigrationUnsupported`.
 
 Every durable error separates what is proven from what is not. A store adapter
 classes each failure as an `ErrorProvenance`: `NotApplied` proves that nothing
@@ -1776,8 +1949,10 @@ unclean. A rejection, a version conflict and a `NotApplied` call never escalate.
 A state table, a job queue and a durable state can each override the policy
 with `.fault_escalation(policy)`.
 
-A store written by Bombay 0.27 cannot be used by 0.28. Nothing detects or
-converts one, so start 0.28 on a new store.
+A store written by Bombay 0.27 (`MnesisOutbox` / `MnesisReminders`) is not
+migrated to 0.28 (`JobQueue` / `ClusterSharded`), so start 0.28 on a new store;
+within 0.28+, each `DurableState` (`SCHEMA_VERSION`), `JobQueue` record, and
+`__bombay_shard_meta` layout row validates its own stored version when read.
 
 Aggregates that share one store with dedicated streams share one key space, so
 their IDs must not collide. `Hosted` (in the prelude) gives one aggregate its
@@ -2430,6 +2605,23 @@ app.shutdown().await?;
   nothing was written, and `Uncertain` means that the command may have been.
 - A row records `DurableState::SCHEMA_VERSION`. There is no migration: a row
   written under another version is refused as `SchemaMismatch`.
+- During a rolling upgrade old and new nodes read each other's rows, so keep
+  `SCHEMA_VERSION` as it is and change the state's shape compatibly. A row is
+  the state as CBOR, a struct as a map of its field names:
+  - Add a field with `#[serde(default)]`. The new binary reads an old row with
+    the default. The old binary skips the field it does not know (unless the
+    type says `#[serde(deny_unknown_fields)]`), and when it writes the row it
+    writes it without that field. Until every node runs the new binary the
+    field can therefore return to its default.
+  - Add a case as a new variant of a tagged enum. The old binary cannot decode
+    a row that holds it and answers `DurableStateError::Decode`, so release the
+    variant first and write it only once every node can read it.
+  - Do not rename or remove a field or a variant that a running binary still
+    reads or writes.
+
+  Raising `SCHEMA_VERSION` makes each binary refuse the other's rows as
+  `SchemaMismatch`, and no row is converted, so it needs every node stopped and
+  no row left under the old version.
 - `read()` reads the committed row without activating the entity.
   `read_linearizable()` answers from the memory of the entity's actor, after every
   command sent before it.
@@ -2929,8 +3121,65 @@ application: `Signal` means the process could not listen and nothing was
 bound, `Unprompted` carries a `ServeError` that nothing prompted, and
 `Stopped` carries the trigger with the `ServeError` that followed it.
 
+Like `run_until_shutdown_signal`, they return `Ok(ShutdownTrigger::Signal(_))`
+when serving ended without an error and the report stands `Clean` or
+`RecoveredSupervisionFailuresOnly`; an application that stopped by itself must
+be `Clean`. `serve_until_shutdown_signal_with_report`,
+`serve_local_ipc_until_shutdown_signal_with_report` and, with `remote`,
+`serve_client_ingress_until_shutdown_signal_with_report` return
+`SignalShutdown { trigger, report }` instead, with the `ShutdownReport` whatever
+its standing, and a `SignalServeError<ShutdownReport>` whose `shutdown` fields
+carry the report too.
+
 Draining waits for every request in flight, and a further signal does not end
 it. Bound endless responses, such as event streams, with timeout middleware.
+
+### Local IPC and subprocess ports
+
+`serve_local_ipc` takes a `LocalIpcEndpoint` (`bombay::http`), which cannot name
+an address another machine reaches:
+
+- `LocalIpcEndpoint::UnixDomainSocket(UnixSocketEndpoint::new(parent_dir, socket_filename))`
+  binds a Unix domain socket. `parent_dir` must exist, belong to the server's
+  effective user and grant nothing to group or others (`0700`); a symlink, another
+  owner or a wider mode is refused as `LocalIpcBindError`. The socket is created
+  `0600`, the server holds an exclusive lock on the directory, so one directory
+  hosts one server, and the socket is unlinked when serving ends. A socket that a
+  dead server left behind is replaced. The joined path must stay below 100 bytes.
+- `LocalIpcPolicy::peer_policy` is a `PeerCredentialPolicy` over the effective
+  user ID that the kernel reports for each peer:
+  `SameEffectiveUid` (the `standard()`) serves only the server's own user, and
+  `AllowExplicitUids(uids)` only the listed ones, the server's own user included
+  only when listed. A refused peer is disconnected before a byte is read.
+  The policy also bounds `max_concurrent_connections` (64) and the
+  `first_frame_deadline` of each request head (5 s).
+- `LocalIpcEndpoint::LoopbackV4Only { port, policy }` binds `127.0.0.1`. TCP
+  carries no peer identity, so any local process can connect; `LoopbackIpcPolicy`
+  bounds connections and the request-head deadline only.
+
+The router closure receives the `BoundLocalIpcAddr`, with the port the system
+assigned for `port: 0`.
+
+An actor that owns operating system child processes pairs its behavior with a
+`FramedProcessPort` (crate root and prelude; not on iOS or Android):
+`actor.with_interpreter(FramedProcessPort::factory())`, where
+`FramedProcessPort::factory()` is the `FramedProcessPortFactory` that makes one
+port per actor. The behavior emits `bombay::ports::process::ProcessPortCommand`
+(`Spawn`, `WriteFrame`, `GrantReadCredit`, `GrantStderrCredit`, `CloseStdin`,
+`Terminate`) and receives `ProcessPortEvent` on its event lane:
+
+- `ProcessSpawnSpec` names the program, its arguments and working directory, a
+  cleared environment with explicit overrides, and the `FrameCodecKind` of
+  `stdin` and `stdout`: `LineDelimited` or `LengthPrefixed` (4-byte big-endian
+  length), each with a `max_frame_bytes` bound.
+- Output is paced by credit: the port reads one `stdout` frame or `stderr` chunk
+  per credit the actor granted, so a child that floods its pipe waits instead
+  of filling the mailbox.
+- Each child runs in its own process group. When the actor retires, also by a
+  panic, the port sends `SIGTERM` to the whole group, waits the `grace_period`
+  of its `ProcessIsolationSession`, sends `SIGKILL` and reaps the leader before
+  the actor's retirement is established. A descendant that starts its own
+  session leaves the group and this custody.
 
 ## Remote actors (`remote`)
 
@@ -3057,7 +3306,7 @@ addresses are `ConnectionEndpoints::new(addresses)`, made from a `Vec<String>`:
   **both** the mobile client and the serving router for bidirectional 60 s
   radio-handoff tolerance, and account for up to 60 s of router session-slot
   retention when a cellular client vanishes. Transport link leases are
-  unrelated to placement authority leases.
+  unrelated to the shard leases of clustered entities.
 - `Network::peer(listen, connect)` (`NetworkLayout::Peer`) —
   peer-to-peer mesh node listening, connecting, or both.
 - `Network::router(listen)` (`NetworkLayout::Router`) —
@@ -3134,12 +3383,20 @@ methods default to `Mutating`. Mark an `async fn(&self)` that changes nothing
 `administer` method.
 
 `#[bombay(permission = ...)]` is rejected on non-remote actors and on items
-other than `&self` / `&mut self` methods, and a remote method cannot take the name of
-one of `RemoteRef`'s own, such as `with_timeout`, `via` or `remote_caller`.
+other than `&self` / `&mut self` methods. A remote method cannot take the name of
+one of `RemoteRef`'s own methods, which would shadow it: `with_timeout`,
+`with_schema_version`, `via`, `with_expected_epoch`,
+`with_duplicate_responder_policy`, `with_milestones`, `with_read_consolidation`
+and `remote_caller`, nor `with_options` of `RemoteFanOutRef`. Each is a compile
+error that names the method to rename.
 `.actor(actor.expose())`, `.actor(actor.workers(n).expose())`,
+`.actor(actor.workers(n).batch_workers(limits).expose())`,
+`.actor(actor.workers(n).fair().expose())`, a rate-limited registration,
 `.actor(actor.supervise().expose())` or
 `.actor(actor.every(interval, tick).expose())` declares the actor's route once the
-application starts; without an identity it does not compile, and two exposed
+application starts; each also has `.expose_federated()`.
+`.keyed_workers(..)` has no `.expose()`. An exposed registration needs an
+identity: without an identity it does not compile, and two exposed
 actors sharing one protocol name are refused at start
 (`StartupError::DuplicateProtocol`). The exposed actor stays reachable locally
 through the `ActorRef` that `app.actor(..)` returned.
@@ -3441,7 +3698,10 @@ app.shutdown().await?;
 `App`, `ActorRef`, `ActorAnswer`, `Answer`, `PipeRefusal`, `ActorExt`,
 `KeyedPoolRef`, `LocalCallError`, `Reply`, `Snapshot`, `SnapshotReader`,
 `SnapshotWriter`, `SupervisionTreeReader`, `SupervisorGroup`, `StopOnShutdown`, `calls`, `BatchLimits`,
-`BatchedCall`, `RatePolicy`, `PubSubHosting`, `PubSubRef`, with
+`BatchedCall`, `RatePolicy`, `PubSubHosting`, `PubSubRef`, `BreakerHosting`,
+`BreakerRef`, `BreakerPermit`, `BreakerAttempt`, `BreakerCompletion`,
+`BreakerRejection`, `BreakerAdmitError`, `BreakerHostingError`,
+`BreakerReportError`, `BreakerSendError`, `ShutdownStanding`, with
 `durable` `Decision`, `DurableState`, `DurableStateHosting`, `Entities`,
 `EntityRef`, `Hosted`, `JobDraft`, `JobQueue`, `JobQueueHosting`,
 `JobQueueSchema`, `JobSource`, `JobTimings`, `JobWorker`, `ProjectionHosting`,
@@ -3455,9 +3715,8 @@ app.shutdown().await?;
 `RemoteRef`, and the
 Behavior authoring vocabulary (`Actions`,
 `BehaviorActed`, ...). Other names come from the crate root or
-`bombay::behavior`. `bombay::ports` holds only contracts. The in-memory
-placement authority, live grants and restore checks are in `bombay::placement`,
-and the local receipt mint `Identity` is in `bombay::identity`.
+`bombay::behavior`. `bombay::ports` holds only contracts, and the local receipt
+mint `Identity` is in `bombay::identity`.
 
 | Topic | Source | Executed by |
 | --- | --- | --- |
@@ -3466,6 +3725,8 @@ and the local receipt mint `Identity` is in `bombay::identity`.
 | Method actors, calls, `Answer::then`, `Answer::pipe` | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`application/answer.rs`](../crates/bombay/src/application/answer.rs), [`application/answer/pipe.rs`](../crates/bombay/src/application/answer/pipe.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs), [`tests/app_actor_answer.rs`](../crates/bombay/tests/app_actor_answer.rs), [`tests/answer_pipe.rs`](../crates/bombay/tests/answer_pipe.rs) |
 | Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs), [`application/keyed_pool.rs`](../crates/bombay/src/application/keyed_pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs), [keyed-pool](../examples/keyed-pool/src/main.rs), [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Batching, rate limits, held calls | [`application/batch_pool.rs`](../crates/bombay/src/application/batch_pool.rs), [`application/rate_limited.rs`](../crates/bombay/src/application/rate_limited.rs), [`application/stash.rs`](../crates/bombay/src/application/stash.rs) | [`application_whitebox/`](../crates/bombay/tests/application_whitebox) |
+| Circuit breakers (`BreakerHosting`, `BreakerRef`, `BreakerPermit`, `BreakerCompletion`, `BreakerAdmitError`, `BreakerHostingError`, `BreakerReportError`, `BreakerSendError`) | [`application/circuit_breaker.rs`](../crates/bombay/src/application/circuit_breaker.rs) | [`tests/app_inspect.rs`](../crates/bombay/tests/app_inspect.rs) |
+| Local IPC, subprocess ports | [`http/local_ipc.rs`](../crates/bombay/src/http/local_ipc.rs), [`ports/process.rs`](../crates/bombay/src/ports/process.rs), [`local/process_port/`](../crates/bombay/src/local/process_port/mod.rs) | [`local/process_port/tests.rs`](../crates/bombay/src/local/process_port/tests.rs) |
 | Publish and subscribe | [`application/pubsub.rs`](../crates/bombay/src/application/pubsub.rs) | [`application_whitebox/pubsub.rs`](../crates/bombay/tests/application_whitebox/pubsub.rs) |
 | Supervision | [`application/supervision.rs`](../crates/bombay/src/application/supervision.rs) | [supervision](../examples/supervision/src/main.rs) |
 | Supervisor groups | [`application/supervisor_group/`](../crates/bombay/src/application/supervisor_group/mod.rs) | [`tests/app_supervisor_group.rs`](../crates/bombay/tests/app_supervisor_group.rs), [`renamed-downstream`](../tests/renamed-downstream/tests/renamed.rs) |
@@ -3473,7 +3734,7 @@ and the local receipt mint `Identity` is in `bombay::identity`.
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
 | Aggregates (`Entities<A>`, `EntityRef<A>`) | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs), [`tests/entities_backend_erasure.rs`](../crates/bombay/tests/entities_backend_erasure.rs) |
 | Projections, table projections, external sinks | [`durable/projection.rs`](../crates/bombay/src/durable/projection.rs), [`durable/table_projection.rs`](../crates/bombay/src/durable/table_projection.rs), [`durable/projection_sink.rs`](../crates/bombay/src/durable/projection_sink.rs), [`application/projection.rs`](../crates/bombay/src/application/projection.rs), [`application/table_projection.rs`](../crates/bombay/src/application/table_projection.rs), [`application/projection_sink.rs`](../crates/bombay/src/application/projection_sink.rs) | [`tests/app_projection.rs`](../crates/bombay/tests/app_projection.rs), [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
-| Job queues | [`ports/job.rs`](../crates/bombay/src/ports/job.rs), [`durable/job.rs`](../crates/bombay/src/durable/job.rs), [`application/job_queue.rs`](../crates/bombay/src/application/job_queue.rs) | [`durable_whitebox/job_runner.rs`](../crates/bombay/tests/durable_whitebox/job_runner.rs), [`tests/durable_conformance.rs`](../crates/bombay/tests/durable_conformance.rs) |
+| Job queues | [`ports/job.rs`](../crates/bombay/src/ports/job.rs), [`durable/job.rs`](../crates/bombay/src/durable/job.rs), [`application/job_queue.rs`](../crates/bombay/src/application/job_queue.rs) | [`durable_whitebox/job_runner.rs`](../crates/bombay/tests/durable_whitebox/job_runner.rs), [`durable_whitebox/conformance/`](../crates/bombay/tests/durable_whitebox/conformance) |
 | Sagas | [`durable/saga.rs`](../crates/bombay/src/durable/saga.rs), [`application/saga.rs`](../crates/bombay/src/application/saga.rs) | [`tests/app_saga.rs`](../crates/bombay/tests/app_saga.rs), [`tests/app_saga_faults.rs`](../crates/bombay/tests/app_saga_faults.rs), [`tests/durable_triad_scale.rs`](../crates/bombay/tests/durable_triad_scale.rs) |
 | Operational state tables (`StateTable<T>`) | [`durable/state_table.rs`](../crates/bombay/src/durable/state_table.rs), [`application/state_table.rs`](../crates/bombay/src/application/state_table.rs) | [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
 | Durable state (`StateEntities<M>`) | [`durable/durable_state.rs`](../crates/bombay/src/durable/durable_state.rs), [`application/durable_state.rs`](../crates/bombay/src/application/durable_state.rs) | [`durable_whitebox/durable_state_row.rs`](../crates/bombay/tests/durable_whitebox/durable_state_row.rs) |

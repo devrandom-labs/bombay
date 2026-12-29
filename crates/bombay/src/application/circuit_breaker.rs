@@ -29,7 +29,9 @@ use behavior_actors::{ScheduleAfter, StopOnShutdown, TimedEvent, TimerId};
 use communication::{TrySendError, UserPriority};
 
 use super::actor::CallLanes;
+use super::custody::NodeVitalSigns;
 use super::identity::AppIdentity;
+use super::inspect::ActorNodeKind;
 use super::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
 use super::root::{LaunchError, Outermost, start_root_with_host};
 use super::{Custody, actor_name};
@@ -463,6 +465,10 @@ impl<Identity: AppIdentity> StartEntry<Identity> for HostedBreaker {
         _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
         let name = actor_name::<CircuitBreaker<MailAddr, Recipient<OutcomeSink>>>();
+        let kind = ActorNodeKind::CircuitBreaker {
+            threshold: self.hosting.threshold.get(),
+            reset_after: self.hosting.reset_after,
+        };
         let breaker = self.hosting.breaker;
         let address = custody
             .host()
@@ -480,7 +486,7 @@ impl<Identity: AppIdentity> StartEntry<Identity> for HostedBreaker {
         )
         .await
         .map_err(|refusal| refusal.of(name))?;
-        custody.track(root.running);
+        custody.track(root.running.reported_as(NodeVitalSigns::Plain(kind)));
         Ok(BreakerRef {
             breaker: root.endpoint,
             address,

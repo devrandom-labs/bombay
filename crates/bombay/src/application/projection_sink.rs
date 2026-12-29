@@ -1,7 +1,6 @@
 //! External projection sinks hosted on an application's store.
 
 use core::any::type_name;
-use core::convert::Infallible;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
@@ -24,33 +23,24 @@ use crate::durable::projection_sink::{
     ProjectionSink, ProjectionSinkBackend, ProjectionSinkCodec, ProjectionSinkHosting,
     ProjectionSinkWorker, SinkCatchUp, SinkRef,
 };
-use crate::durable::{ConfiguredStore, DurableStoreBackend, NoMigration, SharedError};
+use crate::durable::{ConfiguredStore, DurableStoreBackend, SharedError};
 use crate::ports::identity::ProtocolName;
 
 /// What an application deduplicates by: the [`ProjectionSink`] `S`.
 pub(crate) struct ProjectionSinkSlotKey<S>(PhantomData<fn() -> S>);
 
 /// One external projection sink, hosted on one store.
-pub(crate) struct HostedProjectionSink<
-    S: ProjectionSink,
-    Backend,
-    Codec = JsonCodec,
-    Authority = Infallible,
-    Mig = NoMigration,
-> {
-    store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(crate) struct HostedProjectionSink<S: ProjectionSink, Backend, Codec = JsonCodec> {
+    store_family: Arc<FamilyPort<Backend, Codec>>,
     hosting: ProjectionSinkHosting<S>,
     checkpoint: CheckpointId,
 }
 
-impl<S, Backend, Codec, Authority, Mig> HostedProjectionSink<S, Backend, Codec, Authority, Mig>
+impl<S, Backend, Codec> HostedProjectionSink<S, Backend, Codec>
 where
     S: ProjectionSink,
 {
-    fn new(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: ProjectionSinkHosting<S>,
-    ) -> Self {
+    fn new(store: &ConfiguredStore<Backend, Codec>, hosting: ProjectionSinkHosting<S>) -> Self {
         Self {
             checkpoint: hosting.checkpoint_id(&store.family.streams),
             store_family: Arc::clone(&store.family),
@@ -71,27 +61,21 @@ where
     }
 }
 
-impl<S, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
-    for HostedProjectionSink<S, Backend, Codec, Authority, Mig>
+impl<S, Backend, Codec, Identity> Registration<Identity> for HostedProjectionSink<S, Backend, Codec>
 where
     S: ProjectionSink,
     Backend: ProjectionSinkBackend,
     Codec: ProjectionSinkCodec<S>,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     type Started = SinkRef<S>;
 }
 
-impl<S, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
-    for HostedProjectionSink<S, Backend, Codec, Authority, Mig>
+impl<S, Backend, Codec, Identity> StartEntry<Identity> for HostedProjectionSink<S, Backend, Codec>
 where
     S: ProjectionSink,
     Backend: ProjectionSinkBackend,
     Codec: ProjectionSinkCodec<S>,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     fn keys() -> Vec<EntryKey> {
@@ -307,13 +291,11 @@ where
     private_bounds,
     reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-impl<Backend, Codec, Authority, Mig, IdentityState>
-    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
+impl<Backend, Codec, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     IdentityState: ApplicationIdentity,
 {
     /// Host an external at-least-once [`ProjectionSink`] following `$all` with

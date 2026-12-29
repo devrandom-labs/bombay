@@ -7,9 +7,12 @@ use bombay_engine::Completion;
 use communication::Drained;
 
 use super::{
-    AbandonedEntry, ActorNotificationReceipts, LocalOutcome, RetiredActor, RetiredFamily,
-    RetirementNotificationError, RetirementPhase, ShutdownReport, UnreadMail,
+    AbandonedEntry, ActorNotificationReceipts, LocalOutcome, OwnExecution, RetiredActor,
+    RetiredFamily, RetirementNotificationError, RetirementPhase, ShutdownReport, ShutdownStanding,
+    StoreStanding, UnreadMail,
 };
+#[cfg(feature = "durable")]
+use super::{FollowerEndKind, RetiredFollower};
 use crate::ActorExecutionOutcome;
 use crate::MailAddr;
 use crate::entity::{EntityMetricState, EntityShutdown, FamilyRetirement};
@@ -88,6 +91,7 @@ fn retired(
         notifications,
         UnreadMail::lost(),
         None,
+        OwnExecution::Orderly,
     )
 }
 
@@ -158,6 +162,194 @@ fn shutdown_report_combines_actor_and_notification_failures() {
     );
     assert_eq!(report.actors().len(), 3);
     assert_eq!(report.actors()[0].address(), MailAddr(7));
+}
+
+const RECEIVED: ActorNotificationReceipts = ActorNotificationReceipts {
+    termination: Ok(()),
+    retirement: Ok(()),
+};
+
+/// A row whose actor ended as `own`, with `retirement` and both notifications published.
+fn row(own: OwnExecution, retirement: ActorRetirementReport) -> RetiredActor {
+    RetiredActor::new(
+        "actor",
+        MailAddr(7),
+        retirement,
+        RECEIVED,
+        UnreadMail::lost(),
+        None,
+        own,
+    )
+}
+
+const fn assessed(
+    retirement: RetirementAssessment,
+    failures: ActorFailureAssessment,
+) -> ActorRetirementReport {
+    ActorRetirementReport::new(retirement, failures)
+}
+
+#[test]
+fn an_actor_row_contains_only_the_failures_below_an_orderly_owner() {
+    let established = RetirementAssessment::Established;
+    let found = ActorFailureAssessment::FailuresFound;
+    let none = ActorFailureAssessment::NoFailuresFound;
+
+    let clean = row(OwnExecution::Orderly, assessed(established, none));
+    assert_eq!(clean.standing(), ShutdownStanding::Clean);
+    let contained = row(OwnExecution::Orderly, assessed(established, found));
+    assert_eq!(
+        contained.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+
+    let ended_alone = row(OwnExecution::EndedUnasked, assessed(established, none));
+    assert_eq!(ended_alone.standing(), ShutdownStanding::Clean);
+    let gave_up = row(OwnExecution::EndedUnasked, assessed(established, found));
+    assert_eq!(gave_up.standing(), ShutdownStanding::Unclean);
+
+    let own_fault = row(OwnExecution::Faulted, assessed(established, found));
+    assert_eq!(own_fault.standing(), ShutdownStanding::Unclean);
+    let own_fault_alone = row(OwnExecution::Faulted, assessed(established, none));
+    assert_eq!(own_fault_alone.standing(), ShutdownStanding::Unclean);
+    let unestablished = row(
+        OwnExecution::Orderly,
+        assessed(RetirementAssessment::NotEstablished, found),
+    );
+    assert_eq!(unestablished.standing(), ShutdownStanding::Unclean);
+    let unchecked = row(
+        OwnExecution::Orderly,
+        assessed(established, ActorFailureAssessment::Incomplete),
+    );
+    assert_eq!(unchecked.standing(), ShutdownStanding::Unclean);
+    let unpublished = RetiredActor::new(
+        "actor",
+        MailAddr(7),
+        assessed(established, found),
+        ActorNotificationReceipts {
+            termination: Ok(()),
+            retirement: Err(RetirementNotificationError::Panicked {
+                payload: Box::new(()),
+            }),
+        },
+        UnreadMail::lost(),
+        None,
+        OwnExecution::Orderly,
+    );
+    assert_eq!(unpublished.standing(), ShutdownStanding::Unclean);
+}
+
+#[tokio::test]
+async fn a_lost_join_makes_an_orderly_row_unclean() {
+    let task = tokio::spawn(async { panic_any(Box::new(197_u64)) });
+    let error = task.await.expect_err("the disposal task panics");
+    let unjoined = RetiredActor::new(
+        "actor",
+        MailAddr(7),
+        assessed(
+            RetirementAssessment::Established,
+            ActorFailureAssessment::FailuresFound,
+        ),
+        RECEIVED,
+        UnreadMail::lost(),
+        Some(error),
+        OwnExecution::Orderly,
+    );
+    assert_eq!(unjoined.standing(), ShutdownStanding::Unclean);
+}
+
+#[test]
+fn a_report_stands_as_its_worst_row_and_its_own_custody() {
+    let established = RetirementAssessment::Established;
+    let found = ActorFailureAssessment::FailuresFound;
+    let none = ActorFailureAssessment::NoFailuresFound;
+    let clean = || row(OwnExecution::Orderly, assessed(established, none));
+    let contained = || row(OwnExecution::Orderly, assessed(established, found));
+    let faulted = || row(OwnExecution::Faulted, assessed(established, found));
+
+    assert_eq!(
+        ShutdownReport::default().standing(),
+        ShutdownStanding::Clean
+    );
+    assert_eq!(
+        ShutdownReport::new(vec![clean(), clean()]).standing(),
+        ShutdownStanding::Clean
+    );
+    assert_eq!(
+        ShutdownReport::new(vec![clean(), contained()]).standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+    assert_eq!(
+        ShutdownReport::new(vec![contained(), faulted(), clean()]).standing(),
+        ShutdownStanding::Unclean
+    );
+
+    let abandoned =
+        ShutdownReport::new(vec![contained()]).with_abandoned(vec![AbandonedEntry::new(
+            "ledger",
+            RetirementPhase::StateTables,
+            3,
+        )]);
+    assert_eq!(abandoned.standing(), ShutdownStanding::Unclean);
+    let custodian = ShutdownReport::new(vec![contained()]).with_internal_failures(found);
+    assert_eq!(custodian.standing(), ShutdownStanding::Unclean);
+    let sound = ShutdownReport::new(vec![contained()]).with_store(StoreStanding::Sound);
+    assert_eq!(
+        sound.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+}
+
+#[cfg(feature = "durable")]
+#[test]
+fn a_faulted_store_or_follower_makes_the_report_unclean() {
+    let established = RetirementAssessment::Established;
+    let found = ActorFailureAssessment::FailuresFound;
+    let none = ActorFailureAssessment::NoFailuresFound;
+    let contained = || row(OwnExecution::Orderly, assessed(established, found));
+
+    let faulted_store = ShutdownReport::new(vec![contained()]).with_store(StoreStanding::Faulted);
+    assert_eq!(faulted_store.standing(), ShutdownStanding::Unclean);
+
+    let stopped = RetiredFollower::new(
+        "ledger",
+        Some(FollowerEndKind::StopRequested),
+        assessed(established, none),
+    );
+    assert_eq!(stopped.standing(), ShutdownStanding::Clean);
+    let failed = RetiredFollower::new(
+        "ledger",
+        Some(FollowerEndKind::StoreFault),
+        assessed(established, found),
+    );
+    assert_eq!(failed.standing(), ShutdownStanding::Unclean);
+    assert_eq!(
+        ShutdownReport::new(vec![contained()])
+            .with_followers(vec![stopped])
+            .standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+    assert_eq!(
+        ShutdownReport::new(vec![contained()])
+            .with_followers(vec![stopped, failed])
+            .standing(),
+        ShutdownStanding::Unclean
+    );
+}
+
+#[test]
+fn a_family_stands_clean_only_when_it_settled() {
+    let abandoned = RetiredFamily::new::<RetiringActor, u64>(
+        "ledger",
+        FamilyRetirement::new(
+            EntityShutdown::Abandoned { aborted: 2 },
+            EntityMetricState::default().snapshot(),
+            None,
+        ),
+    );
+    assert_eq!(abandoned.standing(), ShutdownStanding::Unclean);
+    let report = ShutdownReport::default().with_families(vec![abandoned]);
+    assert_eq!(report.standing(), ShutdownStanding::Unclean);
 }
 
 #[test]

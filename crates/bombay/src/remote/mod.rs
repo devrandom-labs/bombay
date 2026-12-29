@@ -7,6 +7,7 @@
 mod binary_envelope;
 mod boot;
 mod dial;
+mod discovery_publish;
 mod envelope;
 mod exposure;
 mod forwarding;
@@ -18,7 +19,6 @@ pub(crate) mod network;
 mod outbound;
 mod peer_discovery;
 mod peer_subscriptions;
-mod placement;
 mod query_execution;
 mod session;
 mod startup;
@@ -27,6 +27,7 @@ mod topic;
 
 pub use binary_envelope::{BinaryWireError, WireEncoding};
 pub use dial::DialError;
+pub use discovery_publish::DiscoveryPublishPhase;
 pub use envelope::{EnvelopeError, request_binding};
 pub(crate) use exposure::{ExposedProtocol, ExposureReach, PendingExposure};
 pub(crate) use forwarding::ForwardingMode;
@@ -55,11 +56,6 @@ pub(crate) use outbound::{OutboundMesh, OutboundMeshPool};
 pub use peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use peer_discovery::DiscoveryPublication;
-pub use placement::{
-    ControllerAuthorityFallback, DiscoveryPublishPhase, PlacedMeshConfig, PlacedMeshControl,
-    PlacedMeshControlError, PlacedMeshIdentity, PlacedProtocolBinding, PlacedSessionEnd,
-    PlacementViewConfig, StartupPlacementMode, UnreleasedClaim,
-};
 pub(crate) use query_execution::OperationPolicy;
 pub use query_execution::{
     FanOutCaller, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome, PeerReadFailure,

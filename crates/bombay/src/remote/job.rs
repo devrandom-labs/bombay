@@ -39,7 +39,6 @@ use crate::shared_error::SharedError;
 use exposure::JobAdmission;
 pub(crate) use exposure::JobExposures;
 pub use exposure::{InboundJobDelivery, JobDeliveryOutcome, JobExposure, JobResponder};
-pub(crate) use wire::is_job_protocol;
 pub(super) use wire::{
     JOB_DELIVER_OPERATION, WireJobReply, WireJobReplyOutcome, WireJobRequest, WireJobRun,
 };
@@ -75,26 +74,17 @@ impl ResolvedJobPeer {
 /// The resolver is the only node authority a job send has. [`ZenohJobTransport`] sends
 /// to the node it returns, or to a redirect hop the identity allows from that node, and uses
 /// discovery only to find that node's runtime and check compatibility. It never checks
-/// placement or [`MeshIdentity::responder_authority`]. `job/<queue>` routes need no
-/// placement grant, so an evicted host keeps serving its job route.
+/// [`MeshIdentity::responder_authority`], so a host keeps serving its `job/<queue>` route for
+/// as long as it exposes the queue.
 ///
-/// On a placed mesh, read the recipient entity's row through
-/// [`PlacementAuthorityPort::observe`] on its [`PlacementScope`] (for a durable entity,
-/// `Namespace::placement`). For a live held lease, return its holder. For an unassigned or
-/// vacant row or an expired lease, return a placed candidate the authority's
-/// [`MembershipPolicy`] accepts: its fenced writer claims the row or refuses. Never return a node learned from
-/// discovery alone, because discovery is never authority. Report an unreadable row as `Err`
-/// so the queue retries.
+/// Never return a node learned from discovery alone, because discovery is never authority.
+/// Report an owner that cannot be read as `Err` so the queue retries.
 ///
-/// The recipient entity's writer fence is its placement-assigned durable writer or
-/// `GrantGatedEntityRuntime::deliver` (`PLACE-06`), so a placed node's [`JobResponder`] must
-/// deliver through that fenced writer. An evicted host then refuses the delivery and records no
-/// receipt. A resolver that breaks this contract costs delivery attempts bounded by the queue's
-/// retry policy, not single-writer safety: only a commit the recipient reports finishes a job.
-///
-/// [`PlacementAuthorityPort::observe`]: crate::ports::placement::PlacementAuthorityPort::observe
-/// [`PlacementScope`]: crate::ports::placement::PlacementScope
-/// [`MembershipPolicy`]: crate::ports::placement::MembershipPolicy
+/// The recipient entity's writer fence is its epoch-fenced durable writer, so a
+/// [`JobResponder`] must deliver through that writer. A host that no longer holds the
+/// recipient then refuses the delivery and records no receipt. A resolver that breaks this
+/// contract costs delivery attempts bounded by the queue's retry policy, not single-writer
+/// safety: only a commit the recipient reports finishes a job.
 pub trait JobPeerResolver<Q: JobQueueSchema>: Send + Sync + 'static {
     /// Resolver error conserved when peer resolution is transiently unavailable.
     type Error: Error + Send + Sync + 'static;

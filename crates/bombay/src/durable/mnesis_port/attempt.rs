@@ -9,12 +9,11 @@ use super::super::command::record::{self, RecordedLookup};
 use super::super::command::{self, PrepareError, PrepareInput};
 use super::super::family_port::ErasedCommand;
 use super::super::ledger::{self, Fence, Unconfirmed};
-use super::super::placement::Assignments;
 use super::super::replay::SnapshotPolicy;
-use super::super::{CommandOffer, DeduplicationStop, DurableStoreBackend, EventCodec, Hosted};
-use super::{
-    Cache, Claim, Execution, IdOf, Mnesis, ProgressOf, RecordError, Resolution, Run, RunOf, Writer,
+use super::super::{
+    CommandOffer, DeduplicationStop, DurableStoreBackend, EventCodec, Hosted, HostingEpoch,
 };
+use super::{Cache, Execution, Mnesis, ProgressOf, RecordError, Resolution, Run, RunOf, Writer};
 
 const MAX_STALE_POLICY_RETRIES: usize = 4;
 
@@ -25,19 +24,17 @@ type Submitted<Backend> = Result<
 >;
 
 struct SubmitFence<'a> {
-    claim: &'a mut Claim,
+    epoch: HostingEpoch,
     floor: &'a mut Option<Version>,
     writer_revision: &'a mut PolicyRevision,
 }
 
-impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> Mnesis<Backend, A, Codec, Snap>
 where
     Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: 'static,
 {
     async fn submit_prepared(
         &self,
@@ -46,7 +43,7 @@ where
         execution: &mut Execution<'_, '_>,
         progress: &mut ProgressOf<A>,
     ) -> Result<Submitted<Backend>, RunOf<A>> {
-        let epoch = fence_state.claim.epoch();
+        let epoch = fence_state.epoch;
         let expected = prepared.write().expected;
         let mut stale_policy_retries = 0..MAX_STALE_POLICY_RETRIES;
         loop {
@@ -75,7 +72,6 @@ where
                 return Ok(Err(Unconfirmed::Conflict { actual: fresh.head }));
             }
             execution.revision = fresh.revision;
-            self.admit(fence_state.claim).await?;
         }
     }
 
@@ -87,7 +83,7 @@ where
         progress: &mut ProgressOf<A>,
     ) -> RunOf<A> {
         let Writer {
-            claim,
+            epoch,
             floor,
             revision: writer_revision,
             cache,
@@ -106,12 +102,9 @@ where
             Ok(Err(cause)) => return Run::Done(Resolution::Rejected(cause)),
             Err(cause) => return Run::Done(Resolution::Prepare(cause)),
         };
-        if let Err(run) = self.admit(claim).await {
-            return run;
-        }
         let expected = prepared.write().expected;
         let mut fence_state = SubmitFence {
-            claim,
+            epoch: *epoch,
             floor,
             writer_revision,
         };
@@ -270,7 +263,7 @@ where
                 Resolution::Conflict { expected, actual }
             }
             Unconfirmed::StaleAuthority { current } => {
-                let offered = writer.claim.epoch();
+                let offered = writer.epoch;
                 let run = Self::check_epoch(offered, current).expect_err("native epoch differs");
                 return run;
             }

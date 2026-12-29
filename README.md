@@ -197,7 +197,11 @@ store backend so domain crates stay completely driver-free:
   it holds the lease of the entity's shard, and the store refuses writes of an
   earlier holder. `read_linearizable` answers from memory under that lease.
 
-A store written by Bombay 0.27 cannot be used by 0.28. Nothing detects or
+`open()` records format `1` in the row `format` of the system table
+`__bombay_store_format` of an empty store, and checks it on every later open.
+A store that records another format, or that holds events and records none, is
+refused with `StartupError::IncompatibleStoreFormat { found, expected }` before
+anything starts. A store written by Bombay 0.27 records no format and nothing
 converts one, so start 0.28 on a new store.
 
 ### 3. Cryptographic mesh (`feature = "remote"`)
@@ -297,6 +301,22 @@ A call has no deadline of its own; an expired `bombay::time::timeout` around
 it proves nothing about execution. `RunningApp::shutdown` returns `Ok(())`
 only when every actor's retirement is established and no failure was found;
 `shutdown_with_report` returns the `ShutdownReport` for the caller to judge.
+`ShutdownReport::standing()` sums it up as `ShutdownStanding::Clean`,
+`RecoveredSupervisionFailuresOnly` (the only failures were contained by a
+supervisor or pool that was still running, such as a restarted panic) or
+`Unclean`. The entry points that wait for an operating system signal
+(`run_until_shutdown_signal`, `run_until_signal`, `serve_until_shutdown_signal`,
+...) return `Ok(ShutdownTrigger::Signal(_))` for the first two standings and an
+error for `Unclean` or when the application stopped by itself uncleanly; their
+`_with_report` variants return the report itself.
+
+`RunningApp` has no type parameters, so `try_remote`, `dial` and
+`serve_client_ingress` on an application without `.identity(..)` refuse at run
+time (`RemoteRefusal::NoIdentity`, `DialError::NoIdentity`,
+`ServeError::RequiresMeshIdentity`), and `serve` refuses one with an identity
+(`ServeError::MeshIdentity`). `OpenApp::transactions()` and `OpenApp::dialer()`
+exist only with a store or an identity, are `Clone`, and work before
+`app.ready().await`; hand those to actors and routes.
 
 ## How Bombay compares
 
@@ -336,7 +356,7 @@ each layer depending only on the layers below it:
 | 2a | Pure `sans-IO` domains: auth, wire, placement, durable |
 | 2b | Local runtime, entity directory, narrow ports (`IdentityPort`, `TransportPort`), deterministic cluster simulation |
 | 3 | Adapters: Zenoh (`remote`) and Axum (`http`) |
-| 4 | `bombay-rs`: `App`, conformance suites, examples |
+| 4 | `bombay-rs`: `App`, `bombay::testing`, examples |
 
 Layer boundaries are enforced by standalone manifests under `tests/layers/`.
 The [architecture overview](docs/arch/architecture.md) describes the layers
@@ -367,7 +387,6 @@ describes them and how to run them.
 | `durable` | `bombay::durable`: `App::store`, backend-erased `Entities<A>` / `EntityRef<A>`, `RunningApp::transaction`, `OpenApp::projection`, `OpenApp::table_projection`, `OpenApp::projection_sink`, `OpenApp::saga`, `OpenApp::job_queue`, `OpenApp::durable_state`, and `OpenApp::state_table` (`StateTable<T>`) |
 | `remote` | `bombay::remote`: `App::identity`, `#[bombay::actor(remote)]`, `.expose()`, `app.remote`, `app.dial`; with `durable`, `TopicProducer` |
 | `axum` | `bombay::http` and `RunningApp::serve` |
-| `conformance` | Portable conformance suites for identity-port implementations |
 
 The default feature set is empty.
 

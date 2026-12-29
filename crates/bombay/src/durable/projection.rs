@@ -17,9 +17,8 @@ use mnesis_store::projection::Projector;
 use mnesis_store::{Encode, OwningCodec, RawEventStore, StreamKey, WakeSource};
 use sha2::{Digest, Sha256};
 
-use super::DurabilityMode;
 use super::error_cause::SharedError;
-use super::mnesis_port::{Assigned, AssignedKeys, Streams, resolve_aggregate_partition};
+use super::mnesis_port::{Streams, resolve_aggregate_partition};
 use super::namespace::{Namespace, StreamAddressing};
 use crate::local::snapshot::SnapshotReader;
 use crate::ports::identity::ProtocolName;
@@ -91,8 +90,7 @@ pub struct ProjectionView<S> {
 pub enum ProjectionStreamFilter {
     /// Every family of the store's own deployment, tenant and controller.
     ///
-    /// Without namespaced keys (a dedicated store, or
-    /// [`AssignedKeys::Existing`](crate::durable::AssignedKeys::Existing)) this is every stream.
+    /// Without namespaced keys (a dedicated store) this is every stream.
     #[default]
     StoreScope,
     /// Only these aggregate families, resolved as
@@ -267,7 +265,7 @@ impl<P: Projector<State: Clone>> ProjectionHosting<P> {
     }
 
     /// The durable key of this projection's checkpoint in a store using `streams`.
-    pub(crate) fn checkpoint_id<Authority>(&self, streams: &Streams<Authority>) -> CheckpointId {
+    pub(crate) fn checkpoint_id(&self, streams: &Streams) -> CheckpointId {
         let mut key = store_scoped_key(CHECKPOINT_KEY_PREFIX, streams);
         match &self.owner {
             ProjectionOwner::SingleProcess => key.push(0),
@@ -282,9 +280,9 @@ impl<P: Projector<State: Clone>> ProjectionHosting<P> {
     }
 
     /// Resolve the configured filter against a store using `streams`.
-    pub(crate) fn selection<Authority>(
+    pub(crate) fn selection(
         &self,
-        streams: &Streams<Authority>,
+        streams: &Streams,
     ) -> Result<StreamSelection, UnsupportedFilter> {
         self.stream_filter.resolve(streams)
     }
@@ -414,16 +412,12 @@ impl fmt::Display for CheckpointId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnsupportedFilter {
     Empty,
-    UnframedKeys,
 }
 
 impl UnsupportedFilter {
     pub(crate) const fn reason(self) -> &'static str {
         match self {
             Self::Empty => "the filter selects no stream",
-            Self::UnframedKeys => {
-                "the store's existing entity-ID stream keys name no family or namespace"
-            }
         }
     }
 }
@@ -448,13 +442,9 @@ impl StreamSelection {
 }
 
 impl ProjectionStreamFilter {
-    pub(crate) fn resolve<Authority>(
-        &self,
-        streams: &Streams<Authority>,
-    ) -> Result<StreamSelection, UnsupportedFilter> {
-        let unframed = matches!(streams, Streams::Shared { mode, .. } if keeps_existing_keys(mode));
+    pub(crate) fn resolve(&self, streams: &Streams) -> Result<StreamSelection, UnsupportedFilter> {
         let partitions: Vec<_> = match (self, streams) {
-            (Self::StoreScope, Streams::Shared { namespace, .. }) if !unframed => {
+            (Self::StoreScope, Streams::Shared(namespace)) => {
                 return Ok(StreamSelection::StoreScope(namespace.clone()));
             }
             (Self::StoreScope, _) => return Ok(StreamSelection::Every),
@@ -470,8 +460,6 @@ impl ProjectionStreamFilter {
         };
         if partitions.is_empty() {
             Err(UnsupportedFilter::Empty)
-        } else if unframed {
-            Err(UnsupportedFilter::UnframedKeys)
         } else {
             Ok(StreamSelection::Partitions(partitions))
         }
@@ -507,42 +495,25 @@ impl ProjectionStreamFilter {
     }
 }
 
-pub(crate) const fn keeps_existing_keys<Authority>(
-    mode: &DurabilityMode<Assigned<Authority>>,
-) -> bool {
-    matches!(
-        mode,
-        DurabilityMode::Assigned(Assigned {
-            keys: AssignedKeys::Existing,
-            ..
-        })
-    )
-}
-
 /// Begin a durable key with `prefix` and the framed stream scope of a store using
 /// `streams`, so stores sharing one backend under different scopes never share the key.
-pub(crate) fn store_scoped_key<Authority>(prefix: &[u8], streams: &Streams<Authority>) -> Vec<u8> {
+pub(crate) fn store_scoped_key(prefix: &[u8], streams: &Streams) -> Vec<u8> {
     store_scoped_key_with_namespace(prefix, streams, None)
 }
 
 /// Like [`store_scoped_key`], substituting `override_namespace` when provided so
 /// per-registration `.in_namespace(ns)` addresses the exact same durable scope
 /// as `StoreConfig::namespace(ns)`.
-pub(crate) fn store_scoped_key_with_namespace<Authority>(
+pub(crate) fn store_scoped_key_with_namespace(
     prefix: &[u8],
-    streams: &Streams<Authority>,
+    streams: &Streams,
     override_namespace: Option<&Namespace>,
 ) -> Vec<u8> {
     let mut key = prefix.to_vec();
     match (override_namespace, streams) {
-        (Some(namespace), Streams::Dedicated) => {
-            key.push(1);
-            push_framed(&mut key, namespace.stream_bytes(&[]).as_bytes());
-        }
         (None, Streams::Dedicated) => key.push(0),
-        (Some(namespace), Streams::Shared { mode, .. })
-        | (None, Streams::Shared { namespace, mode }) => {
-            key.push(if keeps_existing_keys(mode) { 2 } else { 1 });
+        (Some(namespace), _) | (None, Streams::Shared(namespace)) => {
+            key.push(1);
             push_framed(&mut key, namespace.stream_bytes(&[]).as_bytes());
         }
     }
@@ -550,10 +521,7 @@ pub(crate) fn store_scoped_key_with_namespace<Authority>(
 }
 
 /// Address `family` exactly as an aggregate hosted under it is addressed.
-pub(crate) fn family_partition<Authority>(
-    streams: &Streams<Authority>,
-    family: &ProtocolName,
-) -> StreamAddressing {
+pub(crate) fn family_partition(streams: &Streams, family: &ProtocolName) -> StreamAddressing {
     match resolve_aggregate_partition(streams, Some(family.clone()), None) {
         (Some(namespace), _) => StreamAddressing::Namespaced(namespace),
         (None, _) => StreamAddressing::DedicatedFamily(family.clone()),

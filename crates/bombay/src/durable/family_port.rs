@@ -18,14 +18,11 @@ use crate::entity::{
 };
 use crate::interface::call_target;
 use crate::local::reply::{ApplicationCallRefusal, CallError};
-use crate::ports::placement::{QuiescedImage, SourceFreeze};
 
 use super::aggregate::{EntityError, Handled, Recorded, SubmittedIdentity};
 use super::command::DecidedEvents;
-use super::migration::{MigrationSupport, QuiesceError};
 use super::mnesis_port::{FIRST_GENERATION, IdOf, Mnesis};
 use super::namespace::StreamAddressing;
-use super::placement::Assignments;
 use super::replay::SnapshotPolicy;
 use super::sharding::ShardPlacement;
 use super::{
@@ -99,12 +96,6 @@ pub(crate) trait EntityFamilyDispatch<A: Hosted>: Send + Sync + 'static {
         expired: Option<CommandGeneration>,
     ) -> FamilyFuture<'a, Result<(), EntityError<A>>>;
 
-    fn quiesce<'a>(
-        &'a self,
-        id: &'a EntityId<IdOf<A>>,
-        freeze: &'a SourceFreeze,
-    ) -> FamilyFuture<'a, Result<QuiescedImage, QuiesceError>>;
-
     fn passivate(&self, id: &A::Id) -> Passivation;
 
     fn retire<'a>(
@@ -135,37 +126,33 @@ impl<A: Hosted> Clone for FamilyHandle<A> {
 }
 
 /// The per-ID actors of a family whose commands [`Mnesis`] writes.
-type MnesisEntities<Backend, A, Codec, Authority, Snap, Mig> =
-    Entities<DurableEntity<Mnesis<Backend, A, Codec, Authority, Snap, Mig>>>;
+type MnesisEntities<Backend, A, Codec, Snap> =
+    Entities<DurableEntity<Mnesis<Backend, A, Codec, Snap>>>;
 
 /// The installed Entity family of aggregate `A` and the engine that writes its store.
-pub(crate) struct HostedFamily<Backend, A, Codec, Authority, Snap, Mig>
+pub(crate) struct HostedFamily<Backend, A, Codec, Snap>
 where
     Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: MigrationSupport<Authority>,
 {
-    pub(super) entities: MnesisEntities<Backend, A, Codec, Authority, Snap, Mig>,
-    pub(super) port: Mnesis<Backend, A, Codec, Authority, Snap, Mig>,
+    pub(super) entities: MnesisEntities<Backend, A, Codec, Snap>,
+    pub(super) port: Mnesis<Backend, A, Codec, Snap>,
     allocations: ApplicationAddresses,
     addressing: StreamAddressing,
 }
 
-impl<Backend, A, Codec, Authority, Snap, Mig> HostedFamily<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> HostedFamily<Backend, A, Codec, Snap>
 where
     Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: MigrationSupport<Authority>,
 {
     pub(crate) fn new(
-        entities: MnesisEntities<Backend, A, Codec, Authority, Snap, Mig>,
-        port: Mnesis<Backend, A, Codec, Authority, Snap, Mig>,
+        entities: MnesisEntities<Backend, A, Codec, Snap>,
+        port: Mnesis<Backend, A, Codec, Snap>,
         allocations: ApplicationAddresses,
     ) -> Self {
         Self {
@@ -264,15 +251,12 @@ where
     }
 }
 
-impl<Backend, A, Codec, Authority, Snap, Mig> EntityFamilyDispatch<A>
-    for HostedFamily<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> EntityFamilyDispatch<A> for HostedFamily<Backend, A, Codec, Snap>
 where
     Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: MigrationSupport<Authority>,
 {
     fn addressing(&self) -> &StreamAddressing {
         &self.addressing
@@ -344,14 +328,6 @@ where
                 .map(drop)
                 .map_err(EntityError::Advance)
         })
-    }
-
-    fn quiesce<'a>(
-        &'a self,
-        id: &'a EntityId<IdOf<A>>,
-        freeze: &'a SourceFreeze,
-    ) -> FamilyFuture<'a, Result<QuiescedImage, QuiesceError>> {
-        Box::pin(Mig::quiesce(self, id, freeze))
     }
 
     fn passivate(&self, id: &A::Id) -> Passivation {

@@ -248,7 +248,7 @@ mod tests {
 
     use super::{ProjectionLeader, ProjectionLease};
     use crate::durable::projection::CheckpointId;
-    use crate::ports::placement::ProtocolName;
+    use crate::ports::identity::ProtocolName;
 
     fn replica() -> ProjectionLease {
         let name = ProtocolName::try_from(Box::<str>::from("totals")).expect("a protocol name");

@@ -561,7 +561,7 @@ async fn a_clustered_commit_names_the_shard_lease_it_relies_on() {
     let node = Node::start(&shared, "one", &Placement::clustered());
     until_served(&node, "t/a").await;
     opened(&node, "t/a", 5).await;
-    let leases = SystemTable::ShardLeases.key(&Streams::<()>::Dedicated);
+    let leases = SystemTable::ShardLeases.key(&Streams::Dedicated);
     let guarded = |tables: &[CommittedTable]| {
         tables
             .iter()

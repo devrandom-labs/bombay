@@ -21,7 +21,6 @@ use crate::ports::identity::{
     ActorHost, AuthorityTime, AuthorizationRefusal, GrantRefusal, ProofPurpose, ReplayRefusal,
     RequestBinding, VerificationFailure,
 };
-#[cfg(feature = "conformance")]
 use crate::ports::identity::{AuthorizationDenial, InvalidEvidence};
 use crate::ports::transport::{Datagram, Endpoint, Handoff};
 use crate::testing::sim::{
@@ -30,7 +29,6 @@ use crate::testing::sim::{
 };
 
 use self::actor::{AttemptId, Effect, Expiry, Ticket};
-#[cfg(feature = "conformance")]
 use self::host::PublicationRefusal;
 use self::host::{
     Admission, Attempt, Config, Defect, Held, Host, INBOX_CAPACITY, Local, Observation, Outcome,
@@ -820,7 +818,6 @@ fn inbox_overflow_preserves_staged_copies_and_the_earlier_transport_receipt() {
     assert_eq!(ledger.message, [effect]);
 }
 
-#[cfg(feature = "conformance")]
 #[test]
 fn equal_forbidden_bytes_cannot_settle_the_wrong_outstanding_request() {
     let mut sim = topology(Defect::None);
@@ -939,7 +936,6 @@ fn the_fixture_cannot_protect_a_request_for_a_foreign_caller_runtime() {
     assert!(sim.pending().next().is_none());
 }
 
-#[cfg(feature = "conformance")]
 #[test]
 fn an_unpublished_denial_leaves_the_caller_uncertain() {
     let mut sim = topology(Defect::None);
@@ -982,7 +978,6 @@ fn an_unpublished_denial_leaves_the_caller_uncertain() {
     assert!(sim.pending().next().is_none());
 }
 
-#[cfg(feature = "conformance")]
 #[test]
 fn a_verified_caller_without_a_registered_route_remains_uncertain() {
     let mut sim = topology(Defect::None);

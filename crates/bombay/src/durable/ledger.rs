@@ -284,14 +284,6 @@ pub(crate) enum InboxFailure {
     Store(SharedError),
 }
 
-impl InboxFailure {
-    pub(super) fn into_cause(self) -> SharedError {
-        match self {
-            Self::NotApplied(cause) | Self::Store(cause) => cause,
-        }
-    }
-}
-
 impl<E: StoreError> From<InboxError<E>> for InboxFailure {
     fn from(error: InboxError<E>) -> Self {
         match error {

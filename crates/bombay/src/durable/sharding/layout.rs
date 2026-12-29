@@ -42,7 +42,7 @@ impl SystemTable {
     }
 
     /// The table's key in a store addressed by `streams`.
-    pub(crate) fn key<Authority>(self, streams: &Streams<Authority>) -> StreamKey {
+    pub(crate) fn key(self, streams: &Streams) -> StreamKey {
         let mut key = store_scoped_key(SYSTEM_TABLE_KEY_PREFIX, streams);
         push_framed(&mut key, self.name().as_bytes());
         StreamKey::from_bytes(key)

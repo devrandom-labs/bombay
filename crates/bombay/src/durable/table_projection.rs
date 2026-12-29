@@ -258,8 +258,8 @@ declare_table_slot!((T0, T1, T2, T3), [T0, T1, T2, T3], T1, TableSlot1, 1);
 declare_table_slot!((T0, T1, T2, T3), [T0, T1, T2, T3], T2, TableSlot2, 2);
 declare_table_slot!((T0, T1, T2, T3), [T0, T1, T2, T3], T3, TableSlot3, 3);
 
-pub(crate) fn resolve_declared_tables<Tables: DeclaredProjectionTables, Authority>(
-    streams: &Streams<Authority>,
+pub(crate) fn resolve_declared_tables<Tables: DeclaredProjectionTables>(
+    streams: &Streams,
     owner: &TableProjectionOwner,
 ) -> Result<Vec<DeclaredTableSpec>, InvalidDeclaredTables> {
     let mut resolved: Vec<DeclaredTableSpec> = Vec::new();
@@ -529,7 +529,7 @@ impl<P: TableProjector> TableProjectionHosting<P> {
         &self.owner
     }
 
-    pub(crate) fn checkpoint_id<Authority>(&self, streams: &Streams<Authority>) -> CheckpointId {
+    pub(crate) fn checkpoint_id(&self, streams: &Streams) -> CheckpointId {
         let mut key = store_scoped_key(TABLE_PROJECTION_CHECKPOINT_PREFIX, streams);
         match &self.owner {
             TableProjectionOwner::SharedSingleCheckpoint
@@ -545,9 +545,9 @@ impl<P: TableProjector> TableProjectionHosting<P> {
     }
 
     /// This replica's part in the election for `checkpoint`, when replicas elect one.
-    pub(crate) fn lease<Authority>(
+    pub(crate) fn lease(
         &self,
-        streams: &Streams<Authority>,
+        streams: &Streams,
         checkpoint: &CheckpointId,
     ) -> Result<Option<ProjectionLease>, ProjectionLeaseError> {
         let TableProjectionOwner::ClusterLease { lease_ttl } = self.owner else {
@@ -557,9 +557,9 @@ impl<P: TableProjector> TableProjectionHosting<P> {
         ProjectionLease::new(table, checkpoint, lease_ttl).map(Some)
     }
 
-    pub(crate) fn selection<Authority>(
+    pub(crate) fn selection(
         &self,
-        streams: &Streams<Authority>,
+        streams: &Streams,
     ) -> Result<StreamSelection, UnsupportedFilter> {
         self.stream_filter.resolve(streams)
     }

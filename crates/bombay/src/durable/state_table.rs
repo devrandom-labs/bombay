@@ -112,9 +112,9 @@ impl<T: StateTableSchema> StateTableHosting<T> {
         self.fault_escalation
     }
 
-    pub(crate) fn resolve_table_key<Authority>(
+    pub(crate) fn resolve_table_key(
         &self,
-        streams: &Streams<Authority>,
+        streams: &Streams,
     ) -> Result<StreamKey, InvalidStateTableKey> {
         let namespace = self.namespace_override.as_ref();
         self.name_override.as_ref().map_or_else(
@@ -155,18 +155,18 @@ fn table_name(raw: &'static str) -> Result<ProtocolName, InvalidStateTableKey> {
 
 /// The key of the operational table `raw_name`, in `namespace` instead of the store's own
 /// scope when one is given.
-pub(crate) fn scoped_table_key<Authority>(
+pub(crate) fn scoped_table_key(
     raw_name: &'static str,
-    streams: &Streams<Authority>,
+    streams: &Streams,
     namespace: Option<&Namespace>,
 ) -> Result<StreamKey, InvalidStateTableKey> {
     unprojected_table_key(&table_name(raw_name)?, streams, namespace)
 }
 
 /// As [`scoped_table_key`], for a name that is already valid.
-pub(crate) fn unprojected_table_key<Authority>(
+pub(crate) fn unprojected_table_key(
     name: &ProtocolName,
-    streams: &Streams<Authority>,
+    streams: &Streams,
     namespace: Option<&Namespace>,
 ) -> Result<StreamKey, InvalidStateTableKey> {
     let mut bytes = store_scoped_key_with_namespace(STATE_TABLE_KEY_PREFIX, streams, namespace);
@@ -190,9 +190,9 @@ fn named_table_key(
 }
 
 /// Build the durable [`StreamKey`] for a projected table named `raw_name`.
-pub(crate) fn resolve_projected_table_key<Authority>(
+pub(crate) fn resolve_projected_table_key(
     raw_name: &'static str,
-    streams: &Streams<Authority>,
+    streams: &Streams,
     replica: Option<&ProtocolName>,
 ) -> Result<StreamKey, InvalidStateTableKey> {
     let name = table_name(raw_name)?;

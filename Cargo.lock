@@ -530,8 +530,6 @@ name = "bombay-domain-placement"
 version = "0.0.0"
 dependencies = [
  "blake3",
- "bombay-domain-auth",
- "bombay-domain-durable",
  "jumphash",
  "proptest",
  "thiserror",

@@ -41,13 +41,10 @@ pub struct HasStore<Store> {
 }
 
 #[cfg(feature = "durable")]
-impl<Backend, Codec, Authority, Mig> AppStore
-    for HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>
+impl<Backend, Codec> AppStore for HasStore<ConfiguredStore<Backend, Codec>>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
 {
 }
 

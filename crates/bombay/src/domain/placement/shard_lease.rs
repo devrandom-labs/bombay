@@ -48,11 +48,6 @@ impl LeaseTerm {
         })
     }
 
-    #[must_use]
-    pub const fn ttl(self) -> Duration {
-        self.ttl
-    }
-
     /// The lease as the store counts it, in milliseconds.
     #[must_use]
     pub const fn stored_ttl(self) -> NonZeroU64 {

@@ -11,6 +11,7 @@ mod network_support;
 use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll};
+use core::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "axum")]
@@ -20,7 +21,7 @@ use std::thread::{self, Thread};
 
 #[cfg(feature = "axum")]
 use application_support::STEP_LIMIT;
-use application_support::within;
+use application_support::{ATTEMPT, answered, within};
 #[cfg(feature = "axum")]
 use bombay::http::{BoundLocalIpcAddr, LocalIpcEndpoint, LoopbackIpcPolicy, Router, routing};
 use bombay::prelude::*;
@@ -29,7 +30,8 @@ use bombay::remote::{DeploymentId, Network, NetworkLayoutKind, NodeAid};
 #[cfg(all(feature = "axum", feature = "remote"))]
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{
-    OsSignal, OsSignalError, OsSignalListener, ShutdownTrigger, SignalShutdownError, blocking,
+    OsSignal, OsSignalError, OsSignalListener, ShutdownTrigger, SignalShutdown,
+    SignalShutdownError, blocking,
 };
 #[cfg(feature = "axum")]
 use bombay::{ServeError, SignalServeError};
@@ -270,6 +272,220 @@ async fn an_actor_fault_ends_the_wait_and_keeps_its_evidence() {
     assert_eq!(report.actors().len(), 1);
 }
 
+/// An actor that panics on request and is restarted from a clone.
+#[derive(Clone)]
+struct Fragile {
+    value: u64,
+}
+
+#[bombay::actor]
+impl Fragile {
+    const fn value(&self) -> u64 {
+        self.value
+    }
+
+    fn fail(&mut self) -> u64 {
+        panic!("the fragile actor fails on request");
+    }
+}
+
+/// A running application whose supervisor restarted its one actor once.
+async fn recovered_application() -> RunningApp {
+    let mut app = App::begin().open().await.expect("start");
+    let fragile = app
+        .actor(Fragile { value: 5 }.supervise())
+        .await
+        .expect("start");
+    let app = app.ready().await.expect("start");
+    let failed = within(fragile.fail()).await;
+    assert!(matches!(failed, Err(LocalCallError::Unanswered)));
+    assert_eq!(answered(|| fragile.value()).await, 5);
+    app
+}
+
+#[bombay::test]
+async fn a_signal_after_a_recovered_supervised_panic_is_no_error() {
+    let _signals = ProcessSignals::take().await;
+    let app = recovered_application().await;
+    let mut running = pin!(app.run_until_shutdown_signal());
+    let first_poll = running.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+
+    raise(libc::SIGTERM);
+    let trigger = within(running)
+        .await
+        .expect("a recovered failure does not fail an operator's stop");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Terminate));
+}
+
+#[bombay::test]
+async fn a_signal_report_names_the_recovered_supervised_panic() {
+    let _signals = ProcessSignals::take().await;
+    let app = recovered_application().await;
+    let mut running = pin!(app.run_until_shutdown_signal_with_report());
+    let first_poll = running.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+
+    raise(libc::SIGINT);
+    let SignalShutdown { trigger, report } = within(running).await.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+    assert_eq!(report.actors().len(), 1);
+    assert_eq!(
+        report.actors()[0].standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+}
+
+#[bombay::test]
+async fn a_recovered_supervised_panic_still_fails_a_stop_from_inside_the_application() {
+    let _signals = ProcessSignals::take().await;
+    let app = recovered_application().await;
+    app.stop_handle().stop();
+    let ended = within(app.run_until_shutdown_signal()).await;
+    let Err(SignalShutdownError::Shutdown { trigger, error }) = ended else {
+        panic!("only an operator's signal accepts a recovered failure, got {ended:?}");
+    };
+    assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+    let ShutdownError::Unclean { report } = error else {
+        panic!("the recovered failure is retirement evidence, got {error:?}");
+    };
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+
+    let strict = within(recovered_application().await.shutdown()).await;
+    let Err(ShutdownError::Unclean { report }) = strict else {
+        panic!("a plain shutdown accepts a clean retirement only, got {strict:?}");
+    };
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+}
+
+#[bombay::test]
+async fn a_supervisor_that_spent_its_restarts_is_unclean() {
+    let _signals = ProcessSignals::take().await;
+    let mut app = App::begin().open().await.expect("start");
+    let fragile = app
+        .actor(
+            Fragile { value: 1 }
+                .supervise()
+                .restart_limit(1, Duration::from_secs(60)),
+        )
+        .await
+        .expect("start");
+    let app = app.ready().await.expect("start");
+    let stopped = app.stopped();
+    within(async {
+        let mut stopped = pin!(stopped);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stopped => break,
+                attempt = tokio::time::timeout(ATTEMPT, fragile.fail()) => {
+                    assert!(!matches!(attempt, Ok(Ok(_))), "no run answers");
+                }
+            }
+        }
+    })
+    .await;
+
+    let ended = within(app.run_until_shutdown_signal()).await;
+    let Err(SignalShutdownError::Shutdown { trigger, error }) = ended else {
+        panic!("a supervisor that gave up does not retire clean, got {ended:?}");
+    };
+    assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+    let ShutdownError::Unclean { report } = error else {
+        panic!("the spent supervisor is retirement evidence, got {error:?}");
+    };
+    assert_eq!(report.standing(), ShutdownStanding::Unclean);
+}
+
+#[bombay::test]
+async fn a_worker_pool_that_spent_its_restarts_is_unclean() {
+    let _signals = ProcessSignals::take().await;
+    let mut app = App::begin().open().await.expect("start");
+    let pool = app
+        .actor(
+            Fragile { value: 1 }
+                .workers(2)
+                .restart_limit(1, Duration::from_secs(60)),
+        )
+        .await
+        .expect("start");
+    let app = app.ready().await.expect("start");
+    let stopped = app.stopped();
+    within(async {
+        let mut stopped = pin!(stopped);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stopped => break,
+                attempt = tokio::time::timeout(ATTEMPT, pool.fail()) => {
+                    assert!(!matches!(attempt, Ok(Ok(_))), "no run answers");
+                }
+            }
+        }
+    })
+    .await;
+
+    let ended = within(app.run_until_shutdown_signal_with_report()).await;
+    let SignalShutdown { trigger, report } = ended.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+    assert_eq!(report.standing(), ShutdownStanding::Unclean);
+}
+
+#[bombay::test]
+async fn a_worker_pool_that_replaced_a_failed_worker_recovered() {
+    let _signals = ProcessSignals::take().await;
+    let mut app = App::begin().open().await.expect("start");
+    let pool = app
+        .actor(Fragile { value: 5 }.workers(2).supervise())
+        .await
+        .expect("start");
+    let app = app.ready().await.expect("start");
+    let failed = within(pool.fail()).await;
+    assert!(
+        failed.is_err(),
+        "the failed worker answers nothing: {failed:?}"
+    );
+    assert_eq!(answered(|| pool.value()).await, 5);
+    let mut running = pin!(app.run_until_shutdown_signal_with_report());
+    let first_poll = running.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+
+    raise(libc::SIGTERM);
+    let SignalShutdown { trigger, report } = within(running).await.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Terminate));
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+}
+
+#[bombay::test]
+async fn an_unsupervised_panic_is_unclean() {
+    let _signals = ProcessSignals::take().await;
+    let (faulting, _) = counted_witness();
+    let mut app = App::begin().open().await.expect("start");
+    let faulting = app.actor(faulting).await.expect("start");
+    let app = app.ready().await.expect("start");
+    let faulted = within(faulting.fault()).await;
+    assert!(matches!(faulted, Err(LocalCallError::Unanswered)));
+
+    let ended = within(app.run_until_shutdown_signal_with_report()).await;
+    let SignalShutdown { trigger, report } = ended.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+    assert_eq!(report.standing(), ShutdownStanding::Unclean);
+    assert_eq!(report.actors()[0].standing(), ShutdownStanding::Unclean);
+}
+
 /// Polls a future on a thread that runs in no async runtime.
 struct Unpark(Thread);
 
@@ -438,6 +654,34 @@ async fn a_signal_delivered_during_startup_is_not_lost() {
     assert_eq!(served, ShutdownTrigger::Signal(OsSignal::Terminate));
     assert_eq!(retired.load(Ordering::SeqCst), 1);
     drop(observing.await.expect("the observer returns"));
+}
+
+#[cfg(feature = "axum")]
+#[bombay::test]
+async fn signal_aware_serving_accepts_and_reports_a_recovered_supervised_panic() {
+    let _signals = ProcessSignals::take().await;
+    let app = recovered_application().await;
+    let mut serving = pin!(app.serve_until_shutdown_signal(ANY_LOOPBACK, Router::new()));
+    let first_poll = serving.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+    raise(libc::SIGTERM);
+    let served = within(serving)
+        .await
+        .expect("a recovered failure does not fail an operator's stop");
+    assert_eq!(served, ShutdownTrigger::Signal(OsSignal::Terminate));
+
+    let app = recovered_application().await;
+    let mut serving =
+        pin!(app.serve_until_shutdown_signal_with_report(ANY_LOOPBACK, Router::new()));
+    let first_poll = serving.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+    raise(libc::SIGINT);
+    let SignalShutdown { trigger, report } = within(serving).await.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
 }
 
 #[cfg(feature = "axum")]

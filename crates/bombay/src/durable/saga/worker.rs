@@ -937,12 +937,6 @@ fn stopped<S: Saga + Hosted>(resolution: Resolution<S>) -> Result<Attempt, Curso
 const fn permanent_refusal(refusal: &AuthorityError) -> Option<CursorFailureOrigin> {
     match refusal {
         AuthorityError::Stale { .. }
-        | AuthorityError::Blocked { .. }
-        | AuthorityError::WrongPrior { .. }
-        | AuthorityError::Reserve(_)
-        | AuthorityError::Confirm { .. }
-        | AuthorityError::Observe(_)
-        | AuthorityError::PlacementMap(_)
         | AuthorityError::Shard(_)
         | AuthorityError::Transfer {
             cause:
@@ -956,13 +950,7 @@ const fn permanent_refusal(refusal: &AuthorityError) -> Option<CursorFailureOrig
             cause: TransferError::Exhausted | TransferError::Invalid { .. },
             ..
         } => Some(CursorFailureOrigin::Store),
-        AuthorityError::MissingHostIdentity
-        | AuthorityError::WrongDeployment { .. }
-        | AuthorityError::WrongScope { .. }
-        | AuthorityError::WrongTarget { .. }
-        | AuthorityError::WrongFamily { .. }
-        | AuthorityError::WrongClaim { .. }
-        | AuthorityError::Scope(_) => Some(CursorFailureOrigin::Local),
+        AuthorityError::ReservedId => Some(CursorFailureOrigin::Local),
     }
 }
 
@@ -1004,11 +992,7 @@ mod tests {
     #[test]
     fn a_refusal_is_permanent_unless_ownership_can_still_decide_it() {
         let offered = HostingEpoch::new(NonZeroU64::MIN);
-        let transfer = |cause| AuthorityError::Transfer {
-            prior: None,
-            reservation: None,
-            cause,
-        };
+        let transfer = |cause| AuthorityError::Transfer { prior: None, cause };
         let refusals = [
             (
                 AuthorityError::Stale {
@@ -1035,10 +1019,7 @@ mod tests {
                 }),
                 Some(CursorFailureOrigin::Store),
             ),
-            (
-                AuthorityError::MissingHostIdentity,
-                Some(CursorFailureOrigin::Local),
-            ),
+            (AuthorityError::ReservedId, Some(CursorFailureOrigin::Local)),
         ];
         for (refusal, expected) in refusals {
             assert_eq!(permanent_refusal(&refusal), expected, "{refusal:?}");

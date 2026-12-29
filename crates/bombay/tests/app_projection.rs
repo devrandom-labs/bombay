@@ -14,11 +14,10 @@ use std::sync::Arc;
 
 use application_support::{retired, retired_clean, within};
 use bombay::durable::{
-    AssignedKeys, Decision, Entities, EntityRef, IntoEventStore, Namespace, NoMigration,
-    SharedError, StoreConfig, StoreFaultEscalation,
+    Decision, Entities, EntityRef, IntoEventStore, Namespace, SharedError, StoreConfig,
+    StoreFaultEscalation,
 };
 use bombay::entity::EntityId;
-use bombay::placement::{InMemoryPlacementAuthority, StaticMembership};
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 use bombay::prelude::*;
 use bombay::{ActorFailureAssessment, RetirementAssessment};
@@ -572,13 +571,7 @@ async fn replica_owners_isolate_checkpoints_and_duplicate_keys_or_types_fail_fas
 
 async fn seed_commerce<Cfg, Kind>(cfg: Cfg, ord: u64, pay: u64)
 where
-    Cfg: IntoEventStore<
-            Kind,
-            Backend = InMemoryStore,
-            Codec = JsonCodec,
-            Authority = Infallible,
-            Migration = NoMigration,
-        >,
+    Cfg: IntoEventStore<Kind, Backend = InMemoryStore, Codec = JsonCodec>,
 {
     let o = OrderLedger.family(pname("orders"));
     let p = PaymentLedger.family(pname("payments"));
@@ -622,7 +615,7 @@ fn assert_filter_unsupported<Started>(res: Result<Started, StartupError>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stream_filters_isolate_tenants_and_reject_empty_or_assigned_existing_filters() {
+async fn stream_filters_isolate_tenants_and_reject_empty_filters() {
     let store = Store::new(InMemoryStore::new());
     let ns_a = make_ns("prod", "tenant-a", "default", CTRL_A);
     let ns_b = make_ns("prod", "tenant-b", "default", CTRL_A);
@@ -656,21 +649,6 @@ async fn stream_filters_isolate_tenants_and_reject_empty_or_assigned_existing_fi
     assert_filter_unsupported(try_app!(ded.clone(), ef));
     let en = host_peer("en").from_namespaces([]);
     assert_filter_unsupported(try_app!(ded, en));
-
-    let s = Store::new(InMemoryStore::new());
-    let ns = make_ns("prod", "legacy", "orders", CTRL_A);
-    let auth = InMemoryPlacementAuthority::standard(StaticMembership::standard());
-    let ex =
-        || StoreConfig::new(s.clone()).assigned(ns.clone(), auth.clone(), AssignedKeys::Existing);
-    let xf = host_peer("xf").from_families([pname("orders")]);
-    assert_filter_unsupported(try_app!(ex(), xf));
-    let xn = host_peer("xn").from_namespaces([ns.clone()]);
-    assert_filter_unsupported(try_app!(ex(), xn));
-
-    append_order_raw(&s, b"legacy-raw-1", 77).await;
-    let ok_app = run_app!(ex(), host_peer("ex-ok"));
-    assert_eq!(peer_cents(&ok_app.proj), 77);
-    retire_ok(ok_app.app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

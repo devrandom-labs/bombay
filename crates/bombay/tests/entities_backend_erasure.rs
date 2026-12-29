@@ -6,9 +6,7 @@
 //! 2. `SharedError` `Law 2` cause conservation (`is`, `downcast_ref`, `Clone`,
 //!    `Display`, `Error::source()`) across injected store faults and non-`Clone`
 //!    quarantined codec decode errors.
-//! 3. Sealed `Mig` (`NoMigration` vs `WithMigration`) typestate on `StoreConfig`
-//!    and `EntityRef::quiesce`.
-//! 4. One `JobQueue<Q>` handle type from `OpenApp` across
+//! 3. One `JobQueue<Q>` handle type from `OpenApp` across
 //!    backends and namespaces, with no storage type parameter.
 #![cfg(feature = "durable")]
 
@@ -21,29 +19,21 @@ mod delegated_backend;
 
 use core::error::Error as CoreError;
 use core::fmt;
-use core::future::{Future, ready};
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
 use application_support::within;
-use bombay::durable::placement::{
-    Assignment, AssignmentRequest, Assignments, Holder, PlacementClaim, PlacementScope,
-};
 use bombay::durable::{
-    Accepted, AdvanceError, AssignedKeys, CommandGeneration, ConfiguredStore, Decision, Enqueued,
-    Entities, EntityError, EntityRef, Handled, HostingEpoch, IncompatibleEvent, Namespace,
-    NoMigration, OrdinaryCommandId, QuiesceError, ReadOnlyEntities, ReadOnlyEntityRef, Recorded,
-    Resolution, SharedError, StoreConfig, Uncertainty, VersionedState, WithMigration,
+    Accepted, AdvanceError, CommandGeneration, ConfiguredStore, Decision, Enqueued, Entities,
+    EntityError, EntityRef, Handled, HostingEpoch, IncompatibleEvent, Namespace, OrdinaryCommandId,
+    ReadOnlyEntities, ReadOnlyEntityRef, Recorded, Resolution, SharedError, StoreConfig,
+    Uncertainty, VersionedState,
 };
 use bombay::entity::{EntityId, EntityRetirementError, Passivation, RetirementMode};
-use bombay::placement::{InMemoryPlacementAuthority, StaticMembership};
-use bombay::ports::identity::{
-    DeploymentId, NodeAid, PrincipalAid, ProtocolName, RuntimeSessionId, TenantId,
-};
+use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 use bombay::ports::job::{EventOrigin, JobId, JobOrigin, JobPhase, ManualPersistentClock};
-use bombay::ports::placement::{MemberEligibility, PlacementRead, SourceFreeze};
 use bombay::prelude::*;
 use bombay::{ApplicationIdentity, ApplicationStore, HasStore};
 use bombay_durable_drivers::fjall::FjallStore;
@@ -61,8 +51,8 @@ use mnesis_store::inbox::{
     PolicyValue,
 };
 use mnesis_store::{
-    AppendError, ErrorProvenance, JsonCodec, PendingBatch, RawEventStore, SchemaVersion, Store,
-    StoreError, StreamKey, pending_envelope,
+    AppendError, ErrorProvenance, PendingBatch, RawEventStore, SchemaVersion, Store, StoreError,
+    StreamKey, pending_envelope,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -1106,300 +1096,7 @@ async fn shared_error_conserves_typed_store_and_decode_causes_across_clones() {
 }
 
 // =============================================================================
-// 3. Sealed `Mig` (`NoMigration` vs `WithMigration`) Typestate & `quiesce`
-// =============================================================================
-
-/// An `Assignments`-only authority that intentionally does NOT implement
-/// `PlacementAuthorityPort` or `MigrationAuthorityPort`, proving `StoreConfig::assigned`
-/// defaults to `NoMigration` without requiring `MigrationAuthorityPort`.
-#[derive(Clone)]
-struct AssignmentsOnlyAuthority;
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("assignments-only test double")]
-struct AssignmentsOnlyRefusal;
-
-impl Assignments<String> for AssignmentsOnlyAuthority {
-    type Error = AssignmentsOnlyRefusal;
-
-    fn reserve(
-        &self,
-        _request: AssignmentRequest<'_, String>,
-    ) -> impl Future<Output = Result<Assignment, Self::Error>> + Send {
-        ready(Err(AssignmentsOnlyRefusal))
-    }
-
-    fn observe(
-        &self,
-        _claim: &PlacementClaim,
-    ) -> impl Future<Output = Result<PlacementRead, Self::Error>> + Send {
-        ready(Err(AssignmentsOnlyRefusal))
-    }
-
-    fn confirm(
-        &self,
-        _assignment: Assignment,
-        _epoch: HostingEpoch,
-    ) -> impl Future<Output = Result<PlacementClaim, Self::Error>> + Send {
-        ready(Err(AssignmentsOnlyRefusal))
-    }
-}
-
-fn fixture_holder(node_aid: &str, session: &str) -> Holder {
-    Holder {
-        node: node_aid.parse::<NodeAid>().expect("valid node aid"),
-        runtime: RuntimeSessionId::try_from(Box::<str>::from(session))
-            .expect("valid runtime session"),
-    }
-}
-
-fn sample_freeze(ns: &Namespace, entity_id: &str) -> SourceFreeze {
-    let scope: PlacementScope = ns
-        .placement(&bombay::entity::EntityId::new(entity_id.to_owned()))
-        .expect("valid placement scope");
-    let source_claim = PlacementClaim {
-        scope,
-        holder: fixture_holder(
-            "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "source-session",
-        ),
-        epoch: HostingEpoch::new(NonZeroU64::MIN),
-    };
-    let target_holder = fixture_holder(
-        "EC5vZGViAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "target-session",
-    );
-    SourceFreeze::new(
-        NonZeroU64::new(1).expect("attempt 1"),
-        source_claim,
-        target_holder,
-    )
-    .expect("distinct source and target holders")
-}
-
-#[tokio::test]
-async fn mig_typestate_selects_migration_unsupported_vs_migration_quiesce() {
-    let ns = ledger_namespace("mig-dep", "tenant-a", "ledger");
-    let freeze = sample_freeze(&ns, "acct-1");
-
-    // 3A: `assigned(...)` over an `Assignments`-only authority (no `MigrationAuthorityPort`)
-    // compiles under default `NoMigration` and returns `Err(QuiesceError::MigrationUnsupported)`.
-    let assignments_only_cfg = StoreConfig::new(Store::new(InMemoryStore::new())).assigned(
-        ns.clone(),
-        AssignmentsOnlyAuthority,
-        AssignedKeys::Shared,
-    );
-    let mut assignments_only_app = within(App::begin().store(assignments_only_cfg).open())
-        .await
-        .expect("assignments-only app starts");
-    let ledger_accounts = within(assignments_only_app.entity(LedgerAccount))
-        .await
-        .expect("assignments-only app starts");
-    let assignments_only_app = within(assignments_only_app.ready())
-        .await
-        .expect("assignments-only app starts");
-    let unsupported_only = within(ledger_accounts.get("acct-1").quiesce(&freeze)).await;
-    assert!(
-        matches!(unsupported_only, Err(QuiesceError::MigrationUnsupported)),
-        "expected MigrationUnsupported on Assignments-only store, got {unsupported_only:?}"
-    );
-    within(assignments_only_app.shutdown())
-        .await
-        .expect("assignments-only app retires");
-
-    // 3B: `assigned(...)` over `InMemoryPlacementAuthority` (which DOES implement
-    // `MigrationAuthorityPort`) WITHOUT `.with_migration()` still carries `NoMigration`
-    // and statically dispatches to `Err(QuiesceError::MigrationUnsupported)`.
-    let membership = StaticMembership::standard();
-    membership
-        .set_node_member(
-            ns.deployment().clone(),
-            "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                .parse()
-                .expect("valid source node"),
-            MemberEligibility::Eligible,
-        )
-        .expect("admit source node");
-    let authority = InMemoryPlacementAuthority::standard(membership);
-
-    let no_mig_cfg: StoreConfig<InMemoryStore, JsonCodec, InMemoryPlacementAuthority, NoMigration> =
-        StoreConfig::new(Store::new(InMemoryStore::new())).assigned(
-            ns.clone(),
-            authority.clone(),
-            AssignedKeys::Shared,
-        );
-    let mut no_mig_app = within(App::begin().store(no_mig_cfg).open())
-        .await
-        .expect("no-migration app starts");
-    let ledger_accounts = within(no_mig_app.entity(LedgerAccount))
-        .await
-        .expect("no-migration app starts");
-    let no_mig_app = within(no_mig_app.ready())
-        .await
-        .expect("no-migration app starts");
-    let unsupported_err = within(ledger_accounts.get("acct-1").quiesce(&freeze)).await;
-    assert!(
-        matches!(unsupported_err, Err(QuiesceError::MigrationUnsupported)),
-        "expected MigrationUnsupported without .with_migration(), got {unsupported_err:?}"
-    );
-    within(no_mig_app.shutdown())
-        .await
-        .expect("no-migration app retires");
-
-    // 3C: `.with_migration()` transitions `StoreConfig` to `WithMigration`, threads through
-    // `IntoEventStore` -> `App::store`, and dispatches into `migration::quiesce` (returning
-    // `NotSource` rather than `MigrationUnsupported` when the app has no host identity).
-    let with_mig_cfg: StoreConfig<
-        InMemoryStore,
-        JsonCodec,
-        InMemoryPlacementAuthority,
-        WithMigration,
-    > = StoreConfig::new(Store::new(InMemoryStore::new()))
-        .assigned(ns, authority, AssignedKeys::Shared)
-        .with_migration();
-    let mut with_mig_app = within(App::begin().store(with_mig_cfg).open())
-        .await
-        .expect("with-migration app starts");
-    let ledger_accounts = within(with_mig_app.entity(LedgerAccount))
-        .await
-        .expect("with-migration app starts");
-    let with_mig_app = within(with_mig_app.ready())
-        .await
-        .expect("with-migration app starts");
-    let reached_migration = within(ledger_accounts.get("acct-1").quiesce(&freeze)).await;
-    assert!(
-        matches!(reached_migration, Err(QuiesceError::NotSource)),
-        "expected WithMigration to reach migration::quiesce (NotSource without host identity), got {reached_migration:?}"
-    );
-    within(with_mig_app.shutdown())
-        .await
-        .expect("with-migration app retires");
-}
-
-#[cfg(feature = "remote")]
-mod live_migration_quiescence {
-    use core::num::NonZeroU64;
-
-    use bombay::durable::{AssignedKeys, QuiesceError, StoreConfig};
-    use bombay::entity::EntityId;
-    use bombay::placement::{InMemoryPlacementAuthority, StaticMembership};
-    use bombay::ports::placement::{
-        Holder, MemberEligibility, MigrationAuthorityPort, PlacementAuthorityPort, QuiescedImage,
-        RuntimeSessionId, SourceFreeze, StreamVersion,
-    };
-    use bombay::prelude::*;
-    use bombay::remote::{Network, NodeAid};
-    use bombay::testing::SimulatedMeshIdentity;
-    use bombay_durable_drivers::memory::InMemoryStore;
-    use mnesis_store::Store;
-
-    use super::application_support::within;
-    use super::network_support::network::endpoints;
-    use super::network_support::network::reserve_localhost_addresses;
-    use super::{Credit, LedgerAccount, ledger_namespace};
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn with_migration_executes_not_frozen_and_full_quiesced_image_on_live_source() {
-        let [host_addr] = reserve_localhost_addresses::<1>();
-        let host_aid: NodeAid = "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-            .parse()
-            .expect("valid host aid");
-        let target_aid: NodeAid = "EC5vZGViAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-            .parse()
-            .expect("valid target aid");
-        let ns = ledger_namespace("mig-live", "tenant-live", "ledger");
-
-        let membership = StaticMembership::standard();
-        membership
-            .set_node_member(
-                ns.deployment().clone(),
-                host_aid.clone(),
-                MemberEligibility::Eligible,
-            )
-            .expect("admit source node");
-        membership
-            .set_node_member(
-                ns.deployment().clone(),
-                target_aid.clone(),
-                MemberEligibility::Eligible,
-            )
-            .expect("admit target node");
-        let authority = InMemoryPlacementAuthority::standard(membership);
-
-        let config = StoreConfig::new(Store::new(InMemoryStore::new()))
-            .assigned(ns.clone(), authority.clone(), AssignedKeys::Shared)
-            .with_migration();
-
-        let mut app = within(
-            App::begin()
-                .store(config)
-                .test_identity(SimulatedMeshIdentity::new(
-                    host_aid,
-                    ns.deployment().clone(),
-                    Network::peer(Some(endpoints(vec![host_addr])), None),
-                    0x5eed,
-                ))
-                .open(),
-        )
-        .await
-        .expect("live source app starts");
-        let ledger_accounts = within(app.entity(LedgerAccount))
-            .await
-            .expect("live source app starts");
-        let app = within(app.ready()).await.expect("live source app starts");
-
-        let entity = ledger_accounts.get("acct-migrating");
-        let _first = within(entity.handle(Credit(40))).await.expect("credit 40");
-        let _second = within(entity.handle(Credit(15))).await.expect("credit 15");
-
-        let scope = ns
-            .placement(&EntityId::new("acct-migrating".to_owned()))
-            .expect("placement scope");
-        let observed = PlacementAuthorityPort::observe(&authority, &scope)
-            .await
-            .expect("observe live scope");
-        let source_claim = observed.grant().expect("live source lease").claim().clone();
-        let freeze = SourceFreeze::new(
-            NonZeroU64::new(1).expect("attempt 1"),
-            source_claim,
-            Holder {
-                node: target_aid,
-                runtime: RuntimeSessionId::try_from(Box::<str>::from("target-runtime"))
-                    .expect("target runtime"),
-            },
-        )
-        .expect("valid freeze");
-
-        // Before `MigrationAuthorityPort::freeze`, `WithMigration` reaches `observe` and returns `NotFrozen`.
-        let unfrozen = within(entity.quiesce(&freeze)).await;
-        assert!(
-            matches!(unfrozen, Err(QuiesceError::NotFrozen)),
-            "expected QuiesceError::NotFrozen before freeze is installed, got {unfrozen:?}"
-        );
-
-        // Install the freeze and record quiescence at head version 2.
-        MigrationAuthorityPort::freeze(&authority, freeze.clone())
-            .await
-            .expect("install freeze");
-        let image = within(entity.quiesce(&freeze))
-            .await
-            .expect("quiesce records settled stream head");
-        assert_eq!(
-            image,
-            QuiescedImage {
-                migration: freeze.id(),
-                recovery: StreamVersion::new(2),
-            }
-        );
-
-        within(app.shutdown())
-            .await
-            .expect("live source app retires");
-    }
-}
-
-// =============================================================================
-// 4. One `JobQueue` Handle Type Across Backends
+// 3. One `JobQueue` Handle Type Across Backends
 // =============================================================================
 
 struct LedgerJobs;

@@ -965,4 +965,5 @@ impl MeshIdentity for SimulatedMeshIdentity {
 }
 
 #[cfg(test)]
+#[path = "../../tests/local_whitebox/simulated_mesh_tests.rs"]
 mod tests;

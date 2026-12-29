@@ -29,11 +29,11 @@ use crate::topology::AppSpaces;
 
 #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
 use super::EntityShutdown;
+#[cfg(feature = "durable")]
+use super::bombay::HydrationHost;
 use super::bombay::{
     BombayEntityRuntime, CommandOrigin, EntityHost, NativeEntity, bombay_entity_runtime,
 };
-#[cfg(feature = "durable")]
-use super::bombay::{HostIdentity, HydrationHost};
 #[cfg(feature = "durable")]
 use super::durable::BarrierPending;
 #[cfg(feature = "durable")]
@@ -637,15 +637,15 @@ where
     /// # Errors
     /// Returns the exact [`BarrierPending`] stage that has not settled.
     #[cfg(feature = "durable")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the ordered processing barrier has no production caller since planned migration left (#1070); the entity whitebox suites settle residents through it"
+        )
+    )]
     pub(crate) async fn barrier(&self, id: &EntityId<D::Id>) -> Result<(), BarrierPending> {
         self.receptionist.barrier(id).await
-    }
-
-    /// The host identity this family's runtime writes under, if one is configured.
-    #[cfg(feature = "durable")]
-    #[must_use]
-    pub(crate) fn host_identity(&self) -> Option<&HostIdentity> {
-        self.receptionist.port().identity.as_deref()
     }
 }
 
@@ -815,9 +815,7 @@ where
         .with_self_exit_target(Arc::clone(&self_exit_target));
         #[cfg(feature = "durable")]
         let runtime = EntityRuntime::new_cyclic(directory, capacity.residents(), |family| {
-            runtime
-                .with_identity(host.identity.clone())
-                .bind_family(family)
+            runtime.bind_family(family)
         });
         #[cfg(not(feature = "durable"))]
         let runtime = EntityRuntime::new(directory, runtime);

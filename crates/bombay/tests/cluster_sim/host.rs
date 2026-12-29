@@ -22,7 +22,6 @@ use crate::ports::identity::{
     ProofSubject, ProtectionInput, RequestBinding, VerificationContext, VerificationFailure,
     VerificationInput, VerifiedEvidence,
 };
-#[cfg(feature = "conformance")]
 use crate::ports::identity::{AuthorizationDenial, CallerSession};
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 use crate::testing::sim::{HostInput, HostStep, LinkError, SimHost};
@@ -103,7 +102,6 @@ pub(super) enum Observation {
     },
     Effect(User<MailAddr, Effect>),
     Ledger(User<MailAddr, Vec<Effect>>),
-    #[cfg(feature = "conformance")]
     PublicationRefused {
         attempt: AttemptId,
         cause: PublicationRefusal,
@@ -138,7 +136,6 @@ pub(super) enum Admission {
     Mailbox(Result<(), TrySendError<Effect>>),
 }
 
-#[cfg(feature = "conformance")]
 #[derive(Debug)]
 pub(super) enum PublicationRefusal {
     Authority(AuthorizationRefusal),
@@ -149,7 +146,6 @@ pub(super) enum PublicationRefusal {
 pub(super) enum Outcome {
     Uncertain,
     Completed,
-    #[cfg(feature = "conformance")]
     Denied(AuthorizationDenial),
     Refused(LinkError),
     Authorization(AuthorizationRefusal),
@@ -185,7 +181,6 @@ pub(super) struct Config {
 
 enum Publication {
     Reply(Response),
-    #[cfg(feature = "conformance")]
     Denial(VerifiedEvidence),
 }
 
@@ -448,7 +443,6 @@ impl Host {
             Ok(guard) => guard,
             Err(cause) => {
                 admission(step, attempt, Admission::Refused(cause));
-                #[cfg(feature = "conformance")]
                 self.publications
                     .insert(attempt, Publication::Denial(evidence));
                 return;
@@ -541,7 +535,6 @@ impl Host {
             Publication::Reply(response) => {
                 (response, ProofPurpose::Reply, Arc::from([REPLY, attempt.0]))
             }
-            #[cfg(feature = "conformance")]
             Publication::Denial(evidence) => {
                 let caller = &evidence
                     .request_binding()
@@ -577,7 +570,6 @@ impl Host {
                 return;
             }
         };
-        #[cfg(feature = "conformance")]
         let denial = if purpose == ProofPurpose::Denial {
             match self
                 .identity
@@ -596,7 +588,6 @@ impl Host {
             None
         };
         let handoff = step.try_send(&to, datagram);
-        #[cfg(feature = "conformance")]
         drop(denial);
         step.observe(Observation::Submission {
             attempt,
@@ -636,11 +627,7 @@ impl Host {
         };
         let outcome = self.reply_outcome(attempt, expected, &evidence, &datagram);
         match outcome {
-            Outcome::Completed => {
-                self.outstanding.remove(&attempt);
-            }
-            #[cfg(feature = "conformance")]
-            Outcome::Denied(_) => {
+            Outcome::Completed | Outcome::Denied(_) => {
                 self.outstanding.remove(&attempt);
             }
             _ => {}
@@ -662,7 +649,6 @@ impl Host {
                     Err(cause) => Outcome::Authorization(cause),
                 }
             }
-            #[cfg(feature = "conformance")]
             ProofSubject::Denial(request)
                 if datagram.protected() == AuthorizationDenial::Forbidden.protected_bytes() =>
             {

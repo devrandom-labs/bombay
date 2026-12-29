@@ -141,7 +141,6 @@ fn install<D: EntityDefinition>(
             allocations: ApplicationAddresses::new(),
             executor: Handle::current(),
             mailbox_capacity: MailboxCapacity::default(),
-            identity: None,
         },
     )
 }

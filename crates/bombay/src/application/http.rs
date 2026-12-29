@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use super::signal::{OsSignalError, OsSignalListener, ShutdownTrigger};
+use super::signal::{OsSignalError, OsSignalListener, ShutdownTrigger, SignalShutdown};
 use super::{RunningApp, ShutdownError};
 use crate::http::{
     BoundLocalIpcAddr, LocalIpcBindError, LocalIpcEndpoint, LocalIpcServer, Router, bind_listener,
@@ -16,12 +16,15 @@ use crate::http::{
 };
 #[cfg(feature = "remote")]
 use crate::remote_adapter::NetworkLayoutKind;
+use crate::terminal::ShutdownReport;
 
 /// Why serving HTTP with a [`RunningApp`] ended with an error.
 ///
-/// Every variant follows the shutdown of the application and carries its result.
+/// Every variant follows the shutdown of the application and carries its result. `Report`
+/// is what that shutdown returns when it succeeds: nothing, or the [`ShutdownReport`] of an
+/// entry point named `..._with_report`.
 #[derive(Debug, thiserror::Error)]
-pub enum ServeError {
+pub enum ServeError<Report = ()> {
     /// The TCP address could not be bound.
     #[error("the HTTP listener could not be bound")]
     Bind {
@@ -29,7 +32,7 @@ pub enum ServeError {
         #[source]
         error: io::Error,
         /// The result of shutting the application down after the refusal.
-        shutdown: Result<(), ShutdownError>,
+        shutdown: Result<Report, ShutdownError>,
     },
     /// The endpoint of [`RunningApp::serve_local_ipc`] could not be bound.
     #[error("the local IPC endpoint could not be bound")]
@@ -38,7 +41,7 @@ pub enum ServeError {
         #[source]
         error: LocalIpcBindError,
         /// The result of shutting the application down after the refusal.
-        shutdown: Result<(), ShutdownError>,
+        shutdown: Result<Report, ShutdownError>,
     },
     /// [`RunningApp::serve`] is for single-node applications, and this one joined a mesh.
     ///
@@ -49,14 +52,14 @@ pub enum ServeError {
     #[error("`RunningApp::serve` requires an application without a mesh identity")]
     MeshIdentity {
         /// The result of shutting the application down after the refusal.
-        shutdown: Result<(), ShutdownError>,
+        shutdown: Result<Report, ShutdownError>,
     },
     /// `RunningApp::serve_client_ingress` requires a mesh identity.
     #[cfg(feature = "remote")]
     #[error("`RunningApp::serve_client_ingress` requires an application with a mesh identity")]
     RequiresMeshIdentity {
         /// The result of shutting the application down after the refusal.
-        shutdown: Result<(), ShutdownError>,
+        shutdown: Result<Report, ShutdownError>,
     },
     /// `RunningApp::serve_client_ingress` requires an outbound-only `NetworkLayout::Client`.
     #[cfg(feature = "remote")]
@@ -67,14 +70,14 @@ pub enum ServeError {
         /// The mesh network layout the identity was configured with.
         observed: NetworkLayoutKind,
         /// The result of shutting the application down after the refusal.
-        shutdown: Result<(), ShutdownError>,
+        shutdown: Result<Report, ShutdownError>,
     },
     /// `RunningApp::serve_client_ingress` requires an application that exposes no actor.
     #[cfg(feature = "remote")]
     #[error("`RunningApp::serve_client_ingress` requires an application that exposes no actor")]
     ExposesActors {
         /// The result of shutting the application down after the refusal.
-        shutdown: Result<(), ShutdownError>,
+        shutdown: Result<Report, ShutdownError>,
     },
     /// Serving failed.
     #[error("the HTTP server failed")]
@@ -83,18 +86,72 @@ pub enum ServeError {
         #[source]
         error: io::Error,
         /// The result of shutting the application down after the failure.
-        shutdown: Result<(), ShutdownError>,
+        shutdown: Result<Report, ShutdownError>,
     },
     /// Serving ended normally but the application did not retire cleanly.
     #[error("the application did not shut down cleanly after serving")]
     Shutdown(#[from] ShutdownError),
 }
 
+impl ServeError<ShutdownReport> {
+    /// Judge the shutdown this failure followed with `judge`, keeping the failure.
+    fn judged<Judged>(
+        self,
+        judge: impl FnOnce(ShutdownReport) -> Result<Judged, ShutdownError>,
+    ) -> ServeError<Judged> {
+        match self {
+            Self::Bind { error, shutdown } => ServeError::Bind {
+                error,
+                shutdown: shutdown.and_then(judge),
+            },
+            Self::LocalIpcBind { error, shutdown } => ServeError::LocalIpcBind {
+                error,
+                shutdown: shutdown.and_then(judge),
+            },
+            #[cfg(feature = "remote")]
+            Self::MeshIdentity { shutdown } => ServeError::MeshIdentity {
+                shutdown: shutdown.and_then(judge),
+            },
+            #[cfg(feature = "remote")]
+            Self::RequiresMeshIdentity { shutdown } => ServeError::RequiresMeshIdentity {
+                shutdown: shutdown.and_then(judge),
+            },
+            #[cfg(feature = "remote")]
+            Self::RequiresClientLayout { observed, shutdown } => ServeError::RequiresClientLayout {
+                observed,
+                shutdown: shutdown.and_then(judge),
+            },
+            #[cfg(feature = "remote")]
+            Self::ExposesActors { shutdown } => ServeError::ExposesActors {
+                shutdown: shutdown.and_then(judge),
+            },
+            Self::Serve { error, shutdown } => ServeError::Serve {
+                error,
+                shutdown: shutdown.and_then(judge),
+            },
+            Self::Shutdown(error) => ServeError::Shutdown(error),
+        }
+    }
+}
+
+/// Accept a finished serving run only when its application retired cleanly.
+fn unless_unclean(
+    ended: Result<ShutdownReport, ServeError<ShutdownReport>>,
+) -> Result<(), ServeError> {
+    match ended {
+        Ok(report) => Ok(ShutdownError::unless_clean(report)?),
+        Err(error) => Err(error.judged(ShutdownError::unless_clean)),
+    }
+}
+
 /// Why serving until a shutdown signal, such as with
 /// [`RunningApp::serve_until_shutdown_signal`], ended with an error.
+///
+/// `Report` is what the shutdown that followed returns when it succeeds, as in
+/// [`ServeError`].
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Debug, thiserror::Error)]
-pub enum SignalServeError {
+pub enum SignalServeError<Report = ()> {
     /// The process cannot listen for shutdown signals; nothing was bound.
     #[error("the application cannot listen for shutdown signals")]
     Signal {
@@ -102,11 +159,11 @@ pub enum SignalServeError {
         #[source]
         error: OsSignalError,
         /// The result of shutting the application down after the refusal.
-        shutdown: Result<(), ShutdownError>,
+        shutdown: Result<Report, ShutdownError>,
     },
     /// Binding or serving failed before anything stopped the application.
     #[error("the application ended before anything stopped it")]
-    Unprompted(#[from] ServeError),
+    Unprompted(#[from] ServeError<Report>),
     /// `trigger` stopped the application, which then did not drain and retire cleanly.
     #[error("the application did not end cleanly after {trigger:?}")]
     Stopped {
@@ -114,8 +171,38 @@ pub enum SignalServeError {
         trigger: ShutdownTrigger,
         /// The serving or shutdown failure that followed.
         #[source]
-        error: ServeError,
+        error: ServeError<Report>,
     },
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl SignalServeError {
+    /// Judge a finished signal-serving run by what stopped it, as
+    /// [`RunningApp::run_until_shutdown_signal`] judges a shutdown.
+    fn judge(
+        ended: Result<SignalShutdown<ShutdownReport>, SignalServeError<ShutdownReport>>,
+    ) -> Result<ShutdownTrigger, Self> {
+        match ended {
+            Ok(SignalShutdown { trigger, report }) => match trigger.accept(report) {
+                Ok(()) => Ok(trigger),
+                Err(error) => Err(Self::Stopped {
+                    trigger,
+                    error: ServeError::Shutdown(error),
+                }),
+            },
+            Err(SignalServeError::Signal { error, shutdown }) => Err(Self::Signal {
+                error,
+                shutdown: shutdown.and_then(ShutdownError::unless_clean),
+            }),
+            Err(SignalServeError::Unprompted(error)) => {
+                Err(Self::Unprompted(error.judged(ShutdownError::unless_clean)))
+            }
+            Err(SignalServeError::Stopped { trigger, error }) => Err(Self::Stopped {
+                trigger,
+                error: error.judged(|report| trigger.accept(report)),
+            }),
+        }
+    }
 }
 
 /// Why this application may not serve what was asked of it.
@@ -130,8 +217,8 @@ enum IngressRefusal {
 #[cfg(feature = "remote")]
 impl IngressRefusal {
     /// Retire `app`, which cannot serve, and report both.
-    async fn after_retiring(self, app: RunningApp) -> ServeError {
-        let shutdown = app.shutdown().await;
+    async fn after_retiring(self, app: RunningApp) -> ServeError<ShutdownReport> {
+        let shutdown = app.shutdown_with_report().await;
         match self {
             Self::MeshIdentity => ServeError::MeshIdentity { shutdown },
             Self::RequiresMeshIdentity => ServeError::RequiresMeshIdentity { shutdown },
@@ -172,9 +259,9 @@ impl RunningApp {
     ) -> Result<(), ServeError> {
         #[cfg(feature = "remote")]
         if self.started.mesh.is_some() {
-            return Err(IngressRefusal::MeshIdentity.after_retiring(self).await);
+            return unless_unclean(Err(IngressRefusal::MeshIdentity.after_retiring(self).await));
         }
-        self.serve_bound(address, router, shutdown).await
+        unless_unclean(self.serve_bound(address, router, shutdown).await)
     }
 
     async fn serve_bound(
@@ -182,11 +269,11 @@ impl RunningApp {
         address: SocketAddr,
         router: Router,
         shutdown: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), ServeError> {
+    ) -> Result<ShutdownReport, ServeError<ShutdownReport>> {
         let listener = match bind_listener(address).await {
             Ok(listener) => listener,
             Err(error) => {
-                let shutdown = self.shutdown().await;
+                let shutdown = self.shutdown_with_report().await;
                 return Err(ServeError::Bind { error, shutdown });
             }
         };
@@ -217,9 +304,12 @@ impl RunningApp {
             app,
             server,
             router,
-        } = RoutedIpc::bind(self, endpoint, router).await?;
+        } = match RoutedIpc::bind(self, endpoint, router).await {
+            Ok(bound) => bound,
+            Err(error) => return unless_unclean(Err(error)),
+        };
         let served = server.serve_until_shutdown(router, app.stopped()).await;
-        retire_after_serving(app, served).await
+        unless_unclean(retire_after_serving(app, served).await)
     }
 
     /// Bind an HTTP ingress listener on an outbound-only `NetworkLayout::Client` edge
@@ -238,9 +328,9 @@ impl RunningApp {
         router: Router,
     ) -> Result<(), ServeError> {
         if let Err(refusal) = self.client_ingress() {
-            return Err(refusal.after_retiring(self).await);
+            return unless_unclean(Err(refusal.after_retiring(self).await));
         }
-        self.serve_bound(address, router, pending()).await
+        unless_unclean(self.serve_bound(address, router, pending()).await)
     }
 
     #[cfg(feature = "remote")]
@@ -273,6 +363,9 @@ impl RunningApp {
     /// event stream, keeps the application running unless the router's own
     /// middleware bounds it with a timeout.
     ///
+    /// The shutdown is judged as [`RunningApp::run_until_shutdown_signal`] judges it: after
+    /// an operating-system signal, failures that supervision had recovered from are no error.
+    ///
     /// # Errors
     /// Returns [`SignalServeError`]: the process cannot listen for signals, or a
     /// failure of [`Self::serve`] with what had stopped the application, if anything.
@@ -281,6 +374,24 @@ impl RunningApp {
         address: SocketAddr,
         router: Router,
     ) -> Result<ShutdownTrigger, SignalServeError> {
+        SignalServeError::judge(
+            self.serve_until_shutdown_signal_with_report(address, router)
+                .await,
+        )
+    }
+
+    /// Serve like [`Self::serve_until_shutdown_signal`] and return every actor's joined
+    /// evidence, whatever its [`ShutdownReport::standing`], for the caller to judge.
+    ///
+    /// # Errors
+    /// Returns [`SignalServeError`]: the process cannot listen for signals, binding or
+    /// serving failed, or an actor's join was lost. Each carries the report when the
+    /// shutdown that followed produced one.
+    pub async fn serve_until_shutdown_signal_with_report(
+        self,
+        address: SocketAddr,
+        router: Router,
+    ) -> Result<SignalShutdown<ShutdownReport>, SignalServeError<ShutdownReport>> {
         #[cfg(feature = "remote")]
         if self.started.mesh.is_some() {
             return Err(IngressRefusal::MeshIdentity
@@ -295,7 +406,7 @@ impl RunningApp {
         self,
         address: SocketAddr,
         router: Router,
-    ) -> Result<ShutdownTrigger, SignalServeError> {
+    ) -> Result<SignalShutdown<ShutdownReport>, SignalServeError<ShutdownReport>> {
         let signals = match OsSignalListener::bind() {
             Ok(signals) => signals,
             Err(error) => return Err(unsignalled(self, error).await),
@@ -303,7 +414,7 @@ impl RunningApp {
         let listener = match bind_listener(address).await {
             Ok(listener) => listener,
             Err(error) => {
-                let shutdown = self.shutdown().await;
+                let shutdown = self.shutdown_with_report().await;
                 return Err(ServeError::Bind { error, shutdown }.into());
             }
         };
@@ -314,7 +425,7 @@ impl RunningApp {
     /// Serve like [`Self::serve_local_ipc`], and also drain and shut down when
     /// the operating system signals the process.
     ///
-    /// Draining waits for the requests in flight as
+    /// Draining waits for the requests in flight, and the shutdown is judged, as
     /// [`Self::serve_until_shutdown_signal`] does.
     ///
     /// # Errors
@@ -328,6 +439,25 @@ impl RunningApp {
         endpoint: LocalIpcEndpoint,
         router: impl FnOnce(&BoundLocalIpcAddr) -> Router,
     ) -> Result<ShutdownTrigger, SignalServeError> {
+        SignalServeError::judge(
+            self.serve_local_ipc_until_shutdown_signal_with_report(endpoint, router)
+                .await,
+        )
+    }
+
+    /// Serve like [`Self::serve_local_ipc_until_shutdown_signal`] and return every actor's
+    /// joined evidence, whatever its [`ShutdownReport::standing`], for the caller to judge.
+    ///
+    /// # Errors
+    /// As [`Self::serve_until_shutdown_signal_with_report`].
+    ///
+    /// # Panics
+    /// Resumes a panic of `router` after shutting the application down.
+    pub async fn serve_local_ipc_until_shutdown_signal_with_report(
+        self,
+        endpoint: LocalIpcEndpoint,
+        router: impl FnOnce(&BoundLocalIpcAddr) -> Router,
+    ) -> Result<SignalShutdown<ShutdownReport>, SignalServeError<ShutdownReport>> {
         let signals = match OsSignalListener::bind() {
             Ok(signals) => signals,
             Err(error) => return Err(unsignalled(self, error).await),
@@ -344,7 +474,7 @@ impl RunningApp {
     /// Serve like [`Self::serve_client_ingress`], and also drain and shut down
     /// when the operating system signals the process.
     ///
-    /// Draining waits for the requests in flight as
+    /// Draining waits for the requests in flight, and the shutdown is judged, as
     /// [`Self::serve_until_shutdown_signal`] does.
     ///
     /// # Errors
@@ -356,6 +486,24 @@ impl RunningApp {
         address: SocketAddr,
         router: Router,
     ) -> Result<ShutdownTrigger, SignalServeError> {
+        SignalServeError::judge(
+            self.serve_client_ingress_until_shutdown_signal_with_report(address, router)
+                .await,
+        )
+    }
+
+    /// Serve like [`Self::serve_client_ingress_until_shutdown_signal`] and return every
+    /// actor's joined evidence, whatever its [`ShutdownReport::standing`], for the caller to
+    /// judge.
+    ///
+    /// # Errors
+    /// As [`Self::serve_until_shutdown_signal_with_report`].
+    #[cfg(feature = "remote")]
+    pub async fn serve_client_ingress_until_shutdown_signal_with_report(
+        self,
+        address: SocketAddr,
+        router: Router,
+    ) -> Result<SignalShutdown<ShutdownReport>, SignalServeError<ShutdownReport>> {
         if let Err(refusal) = self.client_ingress() {
             return Err(refusal.after_retiring(self).await.into());
         }
@@ -373,8 +521,8 @@ async fn either(stopped: impl Future<Output = ()>, shutdown: impl Future<Output 
 
 /// Retire `app` when its process cannot listen for signals.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn unsignalled(app: RunningApp, error: OsSignalError) -> SignalServeError {
-    let shutdown = app.shutdown().await;
+async fn unsignalled(app: RunningApp, error: OsSignalError) -> SignalServeError<ShutdownReport> {
+    let shutdown = app.shutdown_with_report().await;
     SignalServeError::Signal { error, shutdown }
 }
 
@@ -392,11 +540,11 @@ impl RoutedIpc {
         app: RunningApp,
         endpoint: LocalIpcEndpoint,
         router: impl FnOnce(&BoundLocalIpcAddr) -> Router,
-    ) -> Result<Self, ServeError> {
+    ) -> Result<Self, ServeError<ShutdownReport>> {
         let server = match LocalIpcServer::bind(endpoint).await {
             Ok(server) => server,
             Err(error) => {
-                let shutdown = app.shutdown().await;
+                let shutdown = app.shutdown_with_report().await;
                 return Err(ServeError::LocalIpcBind { error, shutdown });
             }
         };
@@ -416,8 +564,11 @@ impl RoutedIpc {
 }
 
 /// Shut `app` down once serving ended, keeping both outcomes.
-async fn retire_after_serving(app: RunningApp, served: io::Result<()>) -> Result<(), ServeError> {
-    let shutdown = app.shutdown().await;
+async fn retire_after_serving(
+    app: RunningApp,
+    served: io::Result<()>,
+) -> Result<ShutdownReport, ServeError<ShutdownReport>> {
+    let shutdown = app.shutdown_with_report().await;
     match served {
         Ok(()) => Ok(shutdown?),
         Err(error) => Err(ServeError::Serve { error, shutdown }),
@@ -434,7 +585,7 @@ async fn retire_after_signal(
     app: RunningApp,
     serving: impl Future<Output = io::Result<()>>,
     mut signals: OsSignalListener,
-) -> Result<ShutdownTrigger, SignalServeError> {
+) -> Result<SignalShutdown<ShutdownReport>, SignalServeError<ShutdownReport>> {
     let mut serving = pin!(serving);
     let (served, trigger) = tokio::select! {
         biased;
@@ -444,7 +595,7 @@ async fn retire_after_signal(
         }
         served = &mut serving => {
             if let Err(error) = served {
-                let shutdown = app.shutdown().await;
+                let shutdown = app.shutdown_with_report().await;
                 return Err(ServeError::Serve { error, shutdown }.into());
             }
             // Serving ends in order only once the application stopped.
@@ -452,7 +603,7 @@ async fn retire_after_signal(
         }
     };
     match retire_after_serving(app, served).await {
-        Ok(()) => Ok(trigger),
+        Ok(report) => Ok(SignalShutdown { trigger, report }),
         Err(error) => Err(SignalServeError::Stopped { trigger, error }),
     }
 }

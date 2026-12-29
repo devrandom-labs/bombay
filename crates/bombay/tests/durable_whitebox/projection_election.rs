@@ -97,7 +97,7 @@ impl Replica {
         let mut custodians = JoinSet::new();
         let table = StreamKey::from_slice(Sales::NAME.as_bytes());
         let route = serve_table(&mut custodians, &store, table, &monitor);
-        let streams = Streams::<()>::Dedicated;
+        let streams = Streams::Dedicated;
         let hosting = TableProjectionHosting::new(
             ProtocolName::try_from(Box::<str>::from("sales")).expect("a valid name"),
             TableProjectionOwner::ClusterLease { lease_ttl: TTL },

@@ -13,9 +13,9 @@ use serde_json::Value;
 
 use super::super::Network;
 use super::super::binary_envelope::{BinaryWireError, decode_cbor_value, encode_cbor_value};
+use super::super::discovery_publish::DiscoveryPublishPhase;
 use super::super::envelope::InboundPayload;
 use super::super::peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
-use super::super::placement::{DiscoveryPublishPhase, PlacedSessionEnd};
 use super::super::tls::{sign_simulated, verify_claimed, verify_simulated};
 use crate::domain::auth::{AidSignature, AidSignatureRefusal, TransportBindingProof};
 use crate::domain::wire::json;
@@ -27,8 +27,8 @@ use crate::ports::identity::{
     AdvertisedProtocol, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallContext,
     CallerSession, DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingProvenance,
     ForwardingRefusal, IdentityAssurance, NodeAdvertisement, NodeAid, OperationPermission,
-    PrincipalAid, ProtectionInput, ProtocolName, RequestBinding, RouteCacheConfig,
-    RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
+    PrincipalAid, ProtectionInput, ProtocolName, RequestBinding, RouteCacheConfig, TenantId,
+    VerificationFailure, VerificationInput,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 
@@ -389,24 +389,6 @@ pub trait MeshIdentity: Send + Sync + 'static {
     fn topic_publication_epoch(&self) -> DiscoveryEpoch {
         self.discovery_epoch()
     }
-
-    /// Bind this node's placement session once the mesh knows its real [`RuntimeSessionId`].
-    fn prepare_placed_session<'a>(
-        &'a self,
-        _runtime: &'a RuntimeSessionId,
-        _protocols: &'a [AdvertisedProtocol],
-    ) -> impl Future<Output = Result<(), AuthorizationRefusal>> + Send + 'a {
-        core::future::ready(Ok(()))
-    }
-
-    /// Give up the placement session [`Self::prepare_placed_session`] bound after a later
-    /// startup stage failed.
-    fn abandon_placed_session(&self) -> impl Future<Output = ()> + Send + '_ {
-        core::future::ready(())
-    }
-
-    /// End the placement session bound by [`Self::prepare_placed_session`].
-    fn end_placed_session(&self, _end: PlacedSessionEnd) {}
 
     /// Narrow the declared exposed protocols to those this node may advertise now.
     fn advertisable_protocols(

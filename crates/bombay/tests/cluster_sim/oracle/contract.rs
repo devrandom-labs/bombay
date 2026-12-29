@@ -452,9 +452,7 @@ impl Contract<'_, '_> {
             Stage::Refused(Refusal::Replayed | Refusal::Replay(_)) => {}
             Stage::Refused(_) => {
                 // The conformance fixture owes a denial publication after an authority refusal.
-                if cfg!(feature = "conformance")
-                    && let Some(receiving) = self.boots.get_mut(&admission.boot)
-                {
+                if let Some(receiving) = self.boots.get_mut(&admission.boot) {
                     receiving.owed.insert(admission.attempt, Role::Denial);
                 }
             }

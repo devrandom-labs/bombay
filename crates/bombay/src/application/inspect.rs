@@ -218,6 +218,14 @@ pub enum ActorNodeKind {
     },
     /// A behavior started with [`RunningApp::launch`](crate::RunningApp::launch).
     Launched,
+    /// A single-flight circuit breaker started with
+    /// [`OpenApp::circuit_breaker`](crate::OpenApp::circuit_breaker).
+    CircuitBreaker {
+        /// Consecutive failed attempts that open the circuit.
+        threshold: u32,
+        /// How long the circuit stays open before it admits one recovery probe.
+        reset_after: Duration,
+    },
 }
 
 /// One root actor the application started.
@@ -225,7 +233,8 @@ pub enum ActorNodeKind {
 /// A registration starts one, except a pool, which also starts the
 /// [`OutcomeSettler`](ActorNodeKind::OutcomeSettler) that settles its calls.
 /// A rate limit adds a [`RateLimiter`](ActorNodeKind::RateLimiter), and
-/// batching a [`Batcher`](ActorNodeKind::Batcher).
+/// batching a [`Batcher`](ActorNodeKind::Batcher). A circuit breaker is one
+/// [`CircuitBreaker`](ActorNodeKind::CircuitBreaker) root.
 ///
 /// The counters a kind does not publish stay zero: supervisors and pools
 /// count `restarts` and `failures`, only supervisors count
@@ -434,11 +443,36 @@ pub(super) struct InspectableActor {
 }
 
 impl InspectableActor {
-    fn snapshot(&self) -> ActorNodeSnapshot {
-        let status = self
-            .termination
+    /// How this root stopped, or `Running` while it has not.
+    fn stopped(&self) -> ActorNodeStatus {
+        self.termination
             .try_get()
-            .map_or(ActorNodeStatus::Running, |outcome| stopped_status(&outcome));
+            .map_or(ActorNodeStatus::Running, |outcome| stopped_status(&outcome))
+    }
+
+    /// What a root that stopped as `stopped` is reported as: a fixed supervisor that
+    /// gave up failed, however its own behavior then stopped.
+    fn reported(&self, stopped: ActorNodeStatus) -> ActorNodeStatus {
+        match (&self.node, stopped) {
+            (NodeVitalSigns::Roster { signs, .. }, stopped)
+                if !matches!(stopped, ActorNodeStatus::Running) =>
+            {
+                match signs.terminal_status.read() {
+                    ActorNodeStatus::Running => stopped,
+                    terminal => terminal,
+                }
+            }
+            (_, stopped) => stopped,
+        }
+    }
+
+    /// The status the supervision tree reports for this root.
+    pub(super) fn status(&self) -> ActorNodeStatus {
+        self.reported(self.stopped())
+    }
+
+    fn snapshot(&self) -> ActorNodeSnapshot {
+        let status = self.stopped();
         let mut node = ActorNodeSnapshot {
             name: self.actor.to_owned(),
             address: self.address,
@@ -487,12 +521,7 @@ impl InspectableActor {
                 node.restarts = signs.restarts.read();
                 node.failures = signs.failures.read();
                 node.unavailable_rejections = signs.unavailable_rejections.read();
-                if !matches!(status, ActorNodeStatus::Running) {
-                    let terminal = signs.terminal_status.read();
-                    if !matches!(terminal, ActorNodeStatus::Running) {
-                        node.status = terminal;
-                    }
-                }
+                node.status = self.reported(status);
             }
             NodeVitalSigns::Pool { kind, signs } => {
                 node.kind = kind.clone();

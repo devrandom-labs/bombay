@@ -1,15 +1,11 @@
 //! What an application's identity opens, serves and exposes.
 
 use core::future::{Future, ready};
-#[cfg(feature = "durable")]
-use std::sync::Arc;
 
 use super::registration::{StartupError, StartupRefusal};
 use super::{Custody, Retired};
 #[cfg(feature = "durable")]
 use crate::durable::sharding::ShardGroups;
-#[cfg(feature = "durable")]
-use crate::entity::HostIdentity;
 use crate::termination::ActorFailureAssessment;
 
 #[cfg(feature = "remote")]
@@ -83,10 +79,6 @@ pub(crate) trait AppIdentity: Send + 'static {
     /// Open whatever this identity runs, before any actor starts.
     fn open(self) -> impl Future<Output = Result<Self::Opened, StartupError>> + Send;
 
-    /// The placement identity hosted aggregate families write under.
-    #[cfg(feature = "durable")]
-    fn host_identity(opened: &Self::Opened) -> Option<Arc<HostIdentity>>;
-
     /// Hand the opened identity to a custodian of its own, which sends the application's
     /// outbound calls and closes the mesh. A refusal closes it before returning.
     fn host<'a>(
@@ -124,11 +116,6 @@ impl AppIdentity for NoIdentity {
 
     fn open(self) -> impl Future<Output = Result<Self, StartupError>> + Send {
         ready(Ok(self))
-    }
-
-    #[cfg(feature = "durable")]
-    fn host_identity(_opened: &Self) -> Option<Arc<HostIdentity>> {
-        None
     }
 
     fn host<'a>(

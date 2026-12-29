@@ -83,8 +83,6 @@ impl<StoreState: ApplicationStore, IdentityState: ApplicationIdentity>
                 allocations: allocations.clone(),
                 executor,
                 mailbox_capacity,
-                #[cfg(feature = "durable")]
-                identity: IdentityState::host_identity(&opened),
             },
             shutdown_budget,
         );

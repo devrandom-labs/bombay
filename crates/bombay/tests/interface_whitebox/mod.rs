@@ -113,7 +113,7 @@ mod accounts {
         .expect("valid entity capacity");
         let original = Box::<[u64]>::from([79, 83]);
         let allocation = original.as_ptr();
-        let app = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let app = Live::start_family(definition, DirectoryConfig::default(), capacity).await;
         let target = app.family().entity(original);
         let exhausted = ActorInterface::new(
             (),

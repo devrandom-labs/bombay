@@ -17,8 +17,10 @@ use super::identity::{CloseFailure, MESH_LABEL, MeshClosure, MeshLease};
 use super::{Custody, Retired, Unjoined};
 use crate::address::MailAddr;
 use crate::observe::Observation;
-use crate::terminal::{AbandonedEntry, RetirementPhase, ShutdownReport};
-use crate::termination::{ActorFailureAssessment, RetirementAssessment, Termination};
+use crate::terminal::{
+    AbandonedEntry, RetirementPhase, ShutdownReport, ShutdownStanding, StoreStanding,
+};
+use crate::termination::Termination;
 
 /// A cloneable request to stop a running application's serving loop.
 ///
@@ -144,28 +146,19 @@ pub(crate) struct RetiredApplication {
     store: StoreStanding,
 }
 
-/// Whether a hosted store failed closed while the application ran.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StoreStanding {
-    Sound,
+/// Whether a hosted store of `custody` has failed closed.
+fn store_standing(
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(unused_variables, reason = "only a hosted store can fault")
+    )]
+    custody: &Custody,
+) -> StoreStanding {
     #[cfg(feature = "durable")]
-    Faulted,
-}
-
-impl StoreStanding {
-    fn of(
-        #[cfg_attr(
-            not(feature = "durable"),
-            expect(unused_variables, reason = "only a hosted store can fault")
-        )]
-        custody: &Custody,
-    ) -> Self {
-        #[cfg(feature = "durable")]
-        if custody.store_faulted.load(AtomicOrdering::Acquire) {
-            return Self::Faulted;
-        }
-        Self::Sound
+    if custody.store_faulted.load(AtomicOrdering::Acquire) {
+        return StoreStanding::Faulted;
     }
+    StoreStanding::Sound
 }
 
 /// The least time a mesh has to close its session. Everything the session served has retired
@@ -180,7 +173,7 @@ impl StartedApp {
     /// A mesh still answering a call when its share of the budget ends is cut instead.
     pub(crate) async fn retire(self) -> RetiredApplication {
         let Self { custody, mesh } = self;
-        let store = StoreStanding::of(&custody);
+        let store = store_standing(&custody);
         let runtime = custody.runtime();
         let deadlines = custody.deadlines();
         let withdrawn = match &mesh {
@@ -249,34 +242,25 @@ impl StartedApp {
 impl RetiredApplication {
     /// Report anything that did not retire cleanly.
     pub(crate) fn into_outcome(self) -> Result<(), ShutdownError> {
-        let internal_failures = self.retired.internal_failures;
-        let store = self.store;
-        let report = self.into_report()?;
-        let assessment = report.assessment();
-        if store == StoreStanding::Sound
-            && report.abandoned().is_empty()
-            && internal_failures == ActorFailureAssessment::NoFailuresFound
-            && assessment.retirement() == RetirementAssessment::Established
-            && assessment.failures() == ActorFailureAssessment::NoFailuresFound
-        {
-            Ok(())
-        } else {
-            Err(ShutdownError::Unclean { report })
-        }
+        ShutdownError::unless_clean(self.into_report()?)
     }
 
-    /// Leave the judgement of the evidence to the caller.
+    /// Leave the judgement of the evidence to the caller. The report keeps the store's
+    /// standing and every internal custodian's failures, the mesh's included.
     pub(crate) fn into_report(self) -> Result<ShutdownReport, ShutdownError> {
         let Self {
             retired:
                 Retired {
                     report,
                     unjoined,
-                    internal_failures: _,
+                    internal_failures,
                 },
             closed,
-            store: _,
+            store,
         } = self;
+        let report = report
+            .with_internal_failures(internal_failures)
+            .with_store(store);
         match (unjoined, closed) {
             (Some(Unjoined { actor, error, .. }), _) => Err(ShutdownError::Unjoined {
                 actor,
@@ -323,6 +307,16 @@ pub enum ShutdownError {
 }
 
 impl ShutdownError {
+    /// Accept `report` only when everything retired without a recorded failure.
+    pub(super) fn unless_clean(report: ShutdownReport) -> Result<(), Self> {
+        match report.standing() {
+            ShutdownStanding::Clean => Ok(()),
+            ShutdownStanding::RecoveredSupervisionFailuresOnly | ShutdownStanding::Unclean => {
+                Err(Self::Unclean { report })
+            }
+        }
+    }
+
     #[cfg_attr(
         not(feature = "remote"),
         expect(

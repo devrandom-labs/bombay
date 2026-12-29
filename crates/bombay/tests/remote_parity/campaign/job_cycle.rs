@@ -218,7 +218,7 @@ fn queue_table<Q: JobQueueSchema, Backend>(
     let configured = StoreConfig::new(store.clone())
         .namespace(namespace.clone())
         .configure();
-    JobQueueKeys::of_schema::<Q, _>(&configured.family.streams)
+    JobQueueKeys::of_schema::<Q>(&configured.family.streams)
         .expect("a campaign queue has a valid name")
         .table
 }

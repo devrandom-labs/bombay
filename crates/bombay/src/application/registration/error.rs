@@ -373,21 +373,6 @@ pub enum StartupError {
         /// As [`Self::SagaWithoutReactions::started`].
         started: ShutdownReport,
     },
-    /// The store assigns writers through a placement authority, which a saga's
-    /// single-owner cursor does not take part in.
-    #[cfg(feature = "durable")]
-    #[error(
-        "saga `{saga}` (family `{}`) cannot be hosted on a store with assigned writer placement",
-        family.as_str()
-    )]
-    SagaAssignedPlacementUnsupported {
-        /// The saga's type name.
-        saga: &'static str,
-        /// The saga's Entity family.
-        family: ProtocolName,
-        /// As [`Self::SagaWithoutReactions::started`].
-        started: ShutdownReport,
-    },
     /// A saga could not claim its cursor, load its checkpoint or react to the log's
     /// backlog.
     #[cfg(feature = "durable")]

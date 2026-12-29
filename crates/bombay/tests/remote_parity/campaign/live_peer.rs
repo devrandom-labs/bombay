@@ -44,8 +44,7 @@ use crate::remote_adapter::keys::{actor_key, node_key};
 use crate::remote_adapter::tls::test_credentials::credentials_in;
 use crate::remote_adapter::{
     DiscoveryPublishPhase, ExpectedEpoch, MeshIdentity, Network, OwnedResponderAuthority,
-    OwnershipEpoch, PlacedSessionEnd, QueryLimits, ResponderGrantRefusal, TransportSession,
-    json as wire_json,
+    OwnershipEpoch, QueryLimits, ResponderGrantRefusal, TransportSession, json as wire_json,
 };
 use crate::terminal::RetiredActor;
 use crate::{
@@ -890,22 +889,6 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
 
     fn topic_publication_epoch(&self) -> DiscoveryEpoch {
         self.inner.topic_publication_epoch()
-    }
-
-    fn prepare_placed_session<'a>(
-        &'a self,
-        runtime: &'a RuntimeSessionId,
-        protocols: &'a [AdvertisedProtocol],
-    ) -> impl Future<Output = Result<(), AuthorizationRefusal>> + Send + 'a {
-        self.inner.prepare_placed_session(runtime, protocols)
-    }
-
-    fn abandon_placed_session(&self) -> impl Future<Output = ()> + Send + '_ {
-        self.inner.abandon_placed_session()
-    }
-
-    fn end_placed_session(&self, end: PlacedSessionEnd) {
-        self.inner.end_placed_session(end);
     }
 
     fn advertisable_protocols(

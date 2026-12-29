@@ -5,23 +5,19 @@ use mnesis_store::StreamKey;
 use crate::entity::EntityId;
 
 use super::super::ledger::{self, Window};
-use super::super::placement::{Assignments, PlacementScope};
 use super::super::replay::SnapshotPolicy;
 use super::super::sharding::TurnSeat;
 use super::super::{DurableStoreBackend, EventCodec, Hosted, HostingEpoch};
 use super::{
     FIRST_GENERATION, Fresh, IdOf, Mnesis, ProgressOf, Resolution, Run, RunOf, Session, Writer,
-    WriterTarget,
 };
 
-impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> Mnesis<Backend, A, Codec, Snap>
 where
     Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: 'static,
 {
     /// Acquire or verify this activation's writer claim and hydrated root.
     ///
@@ -33,7 +29,7 @@ where
         progress: &ProgressOf<A>,
     ) -> RunOf<A> {
         match self.claimed_writer(session, seat, progress).await {
-            Ok(writer) => Run::Done(Resolution::Activated(writer.claim.epoch())),
+            Ok(writer) => Run::Done(Resolution::Activated(writer.epoch)),
             Err(run) => run,
         }
     }
@@ -48,30 +44,18 @@ where
         let Session {
             id, stream, writer, ..
         } = session;
-        let selected = self
-            .check_scope(id, progress.host())
-            .map_err(|cause| Run::Done(Resolution::Authority(cause)))?;
         let writer = match writer {
             Some(active) => active,
             unloaded @ None => {
                 self.confirm_seat(seat).await?;
-                let claimed = self
-                    .cold_writer(id, stream, selected.as_ref(), progress)
-                    .await?;
-                unloaded.insert(claimed)
+                unloaded.insert(self.cold_writer(stream).await?)
             }
         };
         self.hydrate_writer(id, stream, writer, progress).await?;
         Ok(writer)
     }
 
-    async fn cold_writer(
-        &self,
-        id: &EntityId<IdOf<A>>,
-        stream: &StreamKey,
-        selected: Option<&PlacementScope>,
-        progress: &ProgressOf<A>,
-    ) -> Result<Writer<A>, RunOf<A>> {
+    async fn cold_writer(&self, stream: &StreamKey) -> Result<Writer<A>, RunOf<A>> {
         let store = self.family.store.raw();
         let mut read = ledger::read_policy(store, stream, None)
             .await
@@ -90,17 +74,11 @@ where
                 observed: None,
             })
         })?;
-        let target = selected
-            .zip(progress.host())
-            .map(|(scope, host)| WriterTarget {
-                scope,
-                holder: &host.holder,
-            });
-        let claim = self
-            .claim(id, stream, read.epoch.map(HostingEpoch::new), target)
+        let epoch = self
+            .claim(stream, read.epoch.map(HostingEpoch::new))
             .await
             .map_err(Self::unclaimed)?;
-        Ok(Writer::new(claim, read.head, window.revision))
+        Ok(Writer::new(epoch, read.head, window.revision))
     }
 
     async fn hydrate_writer(

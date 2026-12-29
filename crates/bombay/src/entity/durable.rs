@@ -24,7 +24,7 @@ use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
 use crate::local::reply::{Reply, ReplyToCaller};
 
-use super::bombay::{HostIdentity, HydrationHost, Scans};
+use super::bombay::{HydrationHost, Scans};
 use super::{ActivationId, EntityDefinition, EntityId, FenceFailure, HydrationTiming};
 #[cfg(all(test, not(bombay_layer_check)))]
 use crate::ActorRetirementReport;
@@ -52,7 +52,14 @@ pub(crate) trait DurablePort: sealed::Sealed + Send + Sync + 'static {
 
 /// Why an ordered processing barrier has not settled every admitted turn yet (`FAIL-07`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BarrierPending {
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the ordered processing barrier has no production caller since planned migration left (#1070); the entity whitebox suites settle residents through it"
+    )
+)]
+pub(crate) enum BarrierPending {
     /// An activation is in flight; retry once it settles.
     Activating,
     /// The family is shutting down and owns every remaining incarnation. It can no longer
@@ -423,14 +430,9 @@ enum Submission<Outcome> {
 pub(crate) struct Progress<Outcome> {
     submission: Submission<Outcome>,
     pub(crate) scans: Scans,
-    host: Option<Arc<HostIdentity>>,
 }
 
 impl<Outcome> Progress<Outcome> {
-    pub(crate) fn host(&self) -> Option<&HostIdentity> {
-        self.host.as_deref()
-    }
-
     pub(crate) fn submitted(&mut self) {
         self.submission = Submission::Submitted;
     }
@@ -554,7 +556,6 @@ where
                 progress: Progress {
                     submission: Submission::Unsubmitted,
                     scans: work.scans.clone(),
-                    host: work.identity.clone(),
                 },
                 reply: Some(reply),
             };

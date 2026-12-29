@@ -56,15 +56,14 @@ impl OwnJobStop {
 /// Every cancellation or replacement of the job is an event of that Entity. All of them lie at
 /// or below the readable head, and the intake commits its rows together with its checkpoint, so
 /// once the checkpoint reached the head the job's row reflects them all.
-pub(in crate::durable) async fn check_own_job<Backend, Authority>(
+pub(in crate::durable) async fn check_own_job<Backend>(
     store: &Store<Backend>,
-    streams: &Streams<Authority>,
+    streams: &Streams,
     queue: &JobQueueName,
     run: &JobReceiptKey,
 ) -> Result<(), OwnJobStop>
 where
     Backend: DurableStoreBackend,
-    Authority: Sync,
 {
     let keys = JobQueueKeys::of(queue, streams)
         .map_err(|cause| OwnJobStop::Store(SharedError::new(cause)))?;

@@ -1,11 +1,7 @@
-//! Compile the shared placement domain with its sibling identity and epoch types.
-
-pub(crate) mod domain {
-    pub(crate) use {bombay_domain_auth as auth, bombay_domain_durable as durable};
-}
+//! Compile the shared shard-placement domain on its own.
 
 #[path = "../../../../crates/bombay/src/domain/placement/mod.rs"]
-pub(crate) mod placement;
+pub mod placement;
 
 #[cfg(test)]
 mod tests;

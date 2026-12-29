@@ -15,15 +15,12 @@ mod directory;
 pub(crate) mod durable;
 mod family;
 mod lifecycle;
-pub mod placement;
 mod retirement;
 mod runtime;
 mod task_group;
 
 #[cfg(feature = "durable")]
 pub(crate) use bombay::EntityWork;
-#[cfg(feature = "durable")]
-pub(crate) use bombay::HostIdentity;
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 pub(crate) use bombay::Scans;
 pub(crate) use bombay::{EntityHost, NativeEntity};
@@ -44,11 +41,6 @@ pub(crate) use lifecycle::SlotEffect;
 pub use lifecycle::{
     ActivationId, DispatchId, DrainFailure, DrainStage, EntitySlot, FailedDelivery, LifecycleEdge,
     LifecyclePhase, Refusal, RetirementMode, SlotEvent, TransitionEvidence,
-};
-pub use placement::{
-    GrantDisposition, GrantGatedActivationError, GrantGatedEndpoint, GrantGatedEntityRuntime,
-    GrantGatedLease, GrantGatedRetirementFailure, NoopPlacementObserver, OwnershipEnforcement,
-    PlacementActivationObserver, PlacementScopeResolver, VolatileFailover, VolatileStateSource,
 };
 pub use retirement::{
     EntityShutdown, EntityShutdownDisposition, FailedRetirement, FamilyRetirement,

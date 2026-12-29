@@ -1,7 +1,6 @@
 //! Disk-backed table projections hosted on an application's store.
 
 use core::any::type_name;
-use core::convert::Infallible;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
@@ -27,36 +26,27 @@ use crate::durable::table_projection::{
     TableProjectionBackend, TableProjectionCodec, TableProjectionHosting, TableProjectionRef,
     TableProjector, resolve_declared_tables,
 };
-use crate::durable::{ConfiguredStore, DurableStoreBackend, NoMigration, SharedError};
+use crate::durable::{ConfiguredStore, DurableStoreBackend, SharedError};
 
 /// What an application deduplicates by: the [`TableProjector`] `P`.
 pub(crate) struct TableProjectionSlotKey<P>(PhantomData<fn() -> P>);
 
 /// One disk-backed table projection, hosted on one store.
-pub(crate) struct HostedTableProjection<
-    P: TableProjector,
-    Backend,
-    Codec = JsonCodec,
-    Authority = Infallible,
-    Mig = NoMigration,
-> {
-    store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(crate) struct HostedTableProjection<P: TableProjector, Backend, Codec = JsonCodec> {
+    store_family: Arc<FamilyPort<Backend, Codec>>,
     hosting: TableProjectionHosting<P>,
     checkpoint: CheckpointId,
     declared_tables: Result<Vec<DeclaredTableSpec>, InvalidDeclaredTables>,
 }
 
-impl<P, Backend, Codec, Authority, Mig> HostedTableProjection<P, Backend, Codec, Authority, Mig>
+impl<P, Backend, Codec> HostedTableProjection<P, Backend, Codec>
 where
     P: TableProjector,
 {
-    fn new(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: TableProjectionHosting<P>,
-    ) -> Self {
+    fn new(store: &ConfiguredStore<Backend, Codec>, hosting: TableProjectionHosting<P>) -> Self {
         let checkpoint = hosting.checkpoint_id(&store.family.streams);
         let declared_tables =
-            resolve_declared_tables::<P::Tables, _>(&store.family.streams, hosting.owner());
+            resolve_declared_tables::<P::Tables>(&store.family.streams, hosting.owner());
         Self {
             store_family: Arc::clone(&store.family),
             hosting,
@@ -95,27 +85,22 @@ where
     }
 }
 
-impl<P, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
-    for HostedTableProjection<P, Backend, Codec, Authority, Mig>
+impl<P, Backend, Codec, Identity> Registration<Identity>
+    for HostedTableProjection<P, Backend, Codec>
 where
     P: TableProjector,
     Backend: TableProjectionBackend,
     Codec: TableProjectionCodec<P>,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     type Started = TableProjectionRef<P::Tables>;
 }
 
-impl<P, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
-    for HostedTableProjection<P, Backend, Codec, Authority, Mig>
+impl<P, Backend, Codec, Identity> StartEntry<Identity> for HostedTableProjection<P, Backend, Codec>
 where
     P: TableProjector,
     Backend: TableProjectionBackend,
     Codec: TableProjectionCodec<P>,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     fn keys() -> Vec<EntryKey> {
@@ -253,13 +238,11 @@ where
     private_bounds,
     reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-impl<Backend, Codec, Authority, Mig, IdentityState>
-    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
+impl<Backend, Codec, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     IdentityState: ApplicationIdentity,
 {
     /// Host an ACID checkpoint + state-table [`TableProjector`] with `O(1)` RAM

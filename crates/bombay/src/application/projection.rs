@@ -1,7 +1,6 @@
 //! Projections hosted on an application's store.
 
 use core::any::type_name;
-use core::convert::Infallible;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
@@ -22,8 +21,8 @@ use crate::durable::projection::worker::{
 };
 use crate::durable::projection::{CheckpointId, StreamSelection};
 use crate::durable::{
-    ConfiguredStore, DurableStoreBackend, NoMigration, ProjectionBackend, ProjectionCodec,
-    ProjectionHosting, ProjectionRef, SharedError,
+    ConfiguredStore, DurableStoreBackend, ProjectionBackend, ProjectionCodec, ProjectionHosting,
+    ProjectionRef, SharedError,
 };
 use crate::ports::identity::ProtocolName;
 use crate::terminal::ShutdownReport;
@@ -32,28 +31,20 @@ use crate::terminal::ShutdownReport;
 pub(crate) struct ProjectionSlotKey<P>(PhantomData<fn() -> P>);
 
 /// One projection, hosted on one store.
-pub(crate) struct HostedProjection<
-    P,
-    Backend,
-    Codec = JsonCodec,
-    Authority = Infallible,
-    Mig = NoMigration,
-> where
+pub(crate) struct HostedProjection<P, Backend, Codec = JsonCodec>
+where
     P: Projector<State: Clone>,
 {
-    store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+    store_family: Arc<FamilyPort<Backend, Codec>>,
     hosting: ProjectionHosting<P>,
     checkpoint: CheckpointId,
 }
 
-impl<P, Backend, Codec, Authority, Mig> HostedProjection<P, Backend, Codec, Authority, Mig>
+impl<P, Backend, Codec> HostedProjection<P, Backend, Codec>
 where
     P: Projector<State: Clone>,
 {
-    fn new(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: ProjectionHosting<P>,
-    ) -> Self {
+    fn new(store: &ConfiguredStore<Backend, Codec>, hosting: ProjectionHosting<P>) -> Self {
         Self {
             checkpoint: hosting.checkpoint_id(&store.family.streams),
             store_family: Arc::clone(&store.family),
@@ -124,27 +115,21 @@ impl ProjectionRefusal {
     }
 }
 
-impl<P, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
-    for HostedProjection<P, Backend, Codec, Authority, Mig>
+impl<P, Backend, Codec, Identity> Registration<Identity> for HostedProjection<P, Backend, Codec>
 where
     P: Projector<State: Clone>,
     Backend: ProjectionBackend,
     Codec: ProjectionCodec<P>,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     type Started = ProjectionRef<P>;
 }
 
-impl<P, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
-    for HostedProjection<P, Backend, Codec, Authority, Mig>
+impl<P, Backend, Codec, Identity> StartEntry<Identity> for HostedProjection<P, Backend, Codec>
 where
     P: Projector<State: Clone>,
     Backend: ProjectionBackend,
     Codec: ProjectionCodec<P>,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     fn keys() -> Vec<EntryKey> {
@@ -236,13 +221,11 @@ where
     private_bounds,
     reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-impl<Backend, Codec, Authority, Mig, IdentityState>
-    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
+impl<Backend, Codec, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     IdentityState: ApplicationIdentity,
 {
     /// Host a checkpointed read model folded from this application's store.

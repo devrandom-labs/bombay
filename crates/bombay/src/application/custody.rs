@@ -28,8 +28,8 @@ use super::follower::{FollowerEndSlot, StopTurn};
 #[cfg(feature = "durable")]
 use super::inspect::InspectableFollower;
 use super::inspect::{
-    ActorNodeKind, ApplicationStopState, EntityFamilyKind, InspectPublication, InspectableActor,
-    SupervisionTreeReader, SupervisionTreeSnapshot,
+    ActorNodeKind, ActorNodeStatus, ApplicationStopState, EntityFamilyKind, InspectPublication,
+    InspectableActor, SupervisionTreeReader, SupervisionTreeSnapshot,
 };
 use super::lifecycle::ShutdownSignal;
 #[cfg(feature = "durable")]
@@ -60,7 +60,7 @@ use crate::observe::Observation;
 #[cfg(feature = "durable")]
 use crate::terminal::RetiredFollower;
 use crate::terminal::{
-    AbandonedEntry, ActorNotificationReceipts, RetiredActor, RetiredFamily,
+    AbandonedEntry, ActorNotificationReceipts, OwnExecution, RetiredActor, RetiredFamily,
     RetirementNotificationError, RetirementPhase, ShutdownReport, UnreadMail,
 };
 use crate::termination::{
@@ -589,10 +589,17 @@ impl Default for RetirementPass {
     }
 }
 
-/// Whether an internal custodian was joined in time.
+/// Whether an actor still ran when its retirement asked it to stop.
+#[derive(Clone, Copy)]
+enum AskedToStop {
+    WhileRunning,
+    AfterItEnded,
+}
+
+/// Whether an internal custodian was joined in time, and its joined assessment.
 #[cfg(feature = "durable")]
 enum InternalRetirement {
-    Joined,
+    Joined(ActorRetirementReport),
     Abandoned,
 }
 
@@ -641,8 +648,8 @@ impl RetirementPass {
             let retired = self
                 .retire_internal_by(deadline, RetirementPhase::Followers, custodian)
                 .await;
-            if let InternalRetirement::Joined = retired {
-                followers.push(RetiredFollower::new(label, end.get().copied()));
+            if let InternalRetirement::Joined(custodian) = retired {
+                followers.push(RetiredFollower::new(label, end.get().copied(), custodian));
             }
         }
         followers.reverse();
@@ -658,8 +665,9 @@ impl RetirementPass {
     ) -> InternalRetirement {
         match self.retire_by(deadline, phase, custodian).await {
             Some(retired) => {
-                self.fail_internally(retired.retirement().failures());
-                InternalRetirement::Joined
+                let custodian = retired.retirement();
+                self.fail_internally(custodian.failures());
+                InternalRetirement::Joined(custodian)
             }
             None => InternalRetirement::Abandoned,
         }
@@ -678,24 +686,34 @@ impl RetirementPass {
     }
 
     async fn retire_one_actor(&mut self, running: RunningActor) -> RetiredActor {
+        let node = running.inspectable();
         // A registered mailbox waker can unwind the request; the actor is
         // still joined and every earlier actor still retires.
-        let (request, after) = match catch_unwind(AssertUnwindSafe(|| (running.request_shutdown)()))
-        {
-            // Already stopping or stopped is the state this request asks for.
-            Ok(
-                Ok(())
-                | Err(ShutdownRejection::AlreadyStopping | ShutdownRejection::AlreadyStopped),
-            ) => (
+        let (request, after, asked) = match catch_unwind(AssertUnwindSafe(|| {
+            (running.request_shutdown)()
+        })) {
+            Ok(Ok(())) => (
                 ActorFailureAssessment::NoFailuresFound,
                 JoinAfter::ShutdownRequest,
+                AskedToStop::WhileRunning,
             ),
-            Err(_waker_panic) => (ActorFailureAssessment::FailuresFound, JoinAfter::Unwound),
+            // Already stopping or stopped is the state this request asks for.
+            Ok(Err(ShutdownRejection::AlreadyStopping | ShutdownRejection::AlreadyStopped)) => (
+                ActorFailureAssessment::NoFailuresFound,
+                JoinAfter::ShutdownRequest,
+                AskedToStop::AfterItEnded,
+            ),
+            Err(_waker_panic) => (
+                ActorFailureAssessment::FailuresFound,
+                JoinAfter::Unwound,
+                AskedToStop::WhileRunning,
+            ),
         };
         let ReportedJoin {
             joined,
             notifications,
             unread,
+            own,
         } = (running.join)(after).await;
         let published = running.retirement.try_get();
         let (disposal, join_error) = match joined {
@@ -711,6 +729,20 @@ impl RetirementPass {
             }
             Err(error) => (ActorFailureAssessment::FailuresFound, Some(error)),
         };
+        let custody_failures = disposal.combine(request);
+        // A lost receipt, a failed disposal, an unwound stop request and a stop that names a
+        // failure, such as a supervisor that spent its restarts, are this actor's own.
+        let own = match (own, custody_failures, node.status()) {
+            (
+                Ok(OwnExecution::Orderly),
+                ActorFailureAssessment::NoFailuresFound,
+                ActorNodeStatus::StoppedNormal | ActorNodeStatus::StoppedCancelled,
+            ) => match asked {
+                AskedToStop::WhileRunning => OwnExecution::Orderly,
+                AskedToStop::AfterItEnded => OwnExecution::EndedUnasked,
+            },
+            (Ok(_) | Err(_), _, _) => OwnExecution::Faulted,
+        };
         let retirement = published
             .unwrap_or_else(|| {
                 ActorRetirementReport::new(
@@ -718,7 +750,7 @@ impl RetirementPass {
                     ActorFailureAssessment::Incomplete,
                 )
             })
-            .with_failures(disposal.combine(request));
+            .with_failures(custody_failures);
         let notifications = notifications.unwrap_or_else(|error| ActorNotificationReceipts {
             termination: Err(RetirementNotificationError::ReceiptClosed {
                 error: error.clone(),
@@ -732,6 +764,7 @@ impl RetirementPass {
             notifications,
             unread.unwrap_or_else(|_lost| UnreadMail::lost()),
             join_error,
+            own,
         )
     }
 }

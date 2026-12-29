@@ -32,31 +32,14 @@ impl ActorRetirementReport {
         B: BehaviorSettlements,
     {
         let report = match joined {
-            Ok(ActorExecutionOutcome::Completed {
-                residual,
-                additional_failures,
-                retirement_panics,
-                completion,
-                ..
-            }) => {
-                let report = residual.retirement_report();
-                let completion_failures = match completion {
-                    Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(
-                        _,
-                    )) => ActorFailureAssessment::FailuresFound,
-                    Completion::Stopped
-                    | Completion::Exhausted
-                    | Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
-                        _,
-                    )) => ActorFailureAssessment::NoFailuresFound,
-                };
-                let later_failures =
-                    if additional_failures.is_empty() && retirement_panics.is_empty() {
+            Ok(ActorExecutionOutcome::Completed { residual, .. }) => {
+                let own = match OwnExecution::of_joined(joined) {
+                    OwnExecution::Orderly | OwnExecution::EndedUnasked => {
                         ActorFailureAssessment::NoFailuresFound
-                    } else {
-                        ActorFailureAssessment::FailuresFound
-                    };
-                report.with_failures(completion_failures.combine(later_failures))
+                    }
+                    OwnExecution::Faulted => ActorFailureAssessment::FailuresFound,
+                };
+                residual.retirement_report().with_failures(own)
             }
             Ok(
                 ActorExecutionOutcome::BehaviorFailed { residual, .. }
@@ -83,6 +66,85 @@ impl ActorRetirementReport {
             report
         }
     }
+}
+
+/// How an actor's own execution ended, apart from the subtree it owned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnExecution {
+    /// It stopped, ran out of senders or was cancelled by its owner, and failed nowhere after.
+    Orderly,
+    /// It ended in order before its owner asked it to retire: a supervisor or pool that
+    /// gave up ends so, and so does an actor that stopped by its own design.
+    EndedUnasked,
+    /// It failed, panicked, lost its join, failed while it retired, or stopped naming a
+    /// failure.
+    Faulted,
+}
+
+impl OwnExecution {
+    /// How the joined execution ended. Whether its owner had asked is the owner's to add.
+    pub(crate) fn of_joined<B, Descendants>(
+        joined: &Result<LocalOutcome<B, Descendants>, JoinError>,
+    ) -> Self
+    where
+        B: BehaviorSettlements,
+    {
+        match joined {
+            Ok(ActorExecutionOutcome::Completed {
+                completion:
+                    Completion::Stopped
+                    | Completion::Exhausted
+                    | Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(_)),
+                additional_failures,
+                retirement_panics,
+                ..
+            }) if additional_failures.is_empty() && retirement_panics.is_empty() => Self::Orderly,
+            Ok(_) | Err(_) => Self::Faulted,
+        }
+    }
+}
+
+/// How cleanly an application, or one row of its [`ShutdownReport`], retired.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownStanding {
+    /// Everything retired and no failure was recorded.
+    Clean,
+    /// Everything retired, and every recorded failure was contained below an actor that
+    /// itself ended in order: a supervisor restarted or stopped the child that failed.
+    RecoveredSupervisionFailuresOnly,
+    /// Something failed without being contained, or did not establish its retirement.
+    Unclean,
+}
+
+impl ShutdownStanding {
+    const fn combine(self, later: Self) -> Self {
+        match (self, later) {
+            (Self::Unclean, _) | (_, Self::Unclean) => Self::Unclean,
+            (Self::RecoveredSupervisionFailuresOnly, _)
+            | (_, Self::RecoveredSupervisionFailuresOnly) => Self::RecoveredSupervisionFailuresOnly,
+            (Self::Clean, Self::Clean) => Self::Clean,
+        }
+    }
+
+    /// The standing of a row that contains no failure of another: clean or not.
+    const fn of_uncontained(report: ActorRetirementReport) -> Self {
+        match (report.retirement(), report.failures()) {
+            (RetirementAssessment::Established, ActorFailureAssessment::NoFailuresFound) => {
+                Self::Clean
+            }
+            (RetirementAssessment::Established | RetirementAssessment::NotEstablished, _) => {
+                Self::Unclean
+            }
+        }
+    }
+}
+
+/// Whether a hosted store failed closed while the application ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StoreStanding {
+    Sound,
+    #[cfg(feature = "durable")]
+    Faulted,
 }
 
 /// Original results from the actor's two distinct notification stages.
@@ -213,6 +275,7 @@ pub struct RetiredActor {
     notifications: ActorNotificationReceipts,
     unread: UnreadMail,
     join_error: Option<JoinError>,
+    own: OwnExecution,
 }
 
 impl RetiredActor {
@@ -223,6 +286,7 @@ impl RetiredActor {
         notifications: ActorNotificationReceipts,
         unread: UnreadMail,
         join_error: Option<JoinError>,
+        own: OwnExecution,
     ) -> Self {
         Self {
             actor,
@@ -231,6 +295,7 @@ impl RetiredActor {
             notifications,
             unread,
             join_error,
+            own,
         }
     }
 
@@ -291,6 +356,35 @@ impl RetiredActor {
     #[must_use]
     pub const fn join_error(&self) -> Option<&JoinError> {
         self.join_error.as_ref()
+    }
+
+    /// How cleanly this actor and the subtree it owned retired.
+    ///
+    /// [`ShutdownStanding::RecoveredSupervisionFailuresOnly`] when this actor still ran
+    /// when shutdown asked it to stop and then stopped in order, both notifications were
+    /// published and its subtree retired, yet a descendant recorded a failure: the failure
+    /// never left the subtree. A supervisor or pool that spent its restarts ended before
+    /// shutdown asked, so its row is unclean.
+    #[must_use]
+    pub fn standing(&self) -> ShutdownStanding {
+        if self.join_error.is_some()
+            || self.notifications.has_failures()
+            || self.retirement.retirement() == RetirementAssessment::NotEstablished
+        {
+            return ShutdownStanding::Unclean;
+        }
+        match (self.own, self.retirement.failures()) {
+            (
+                OwnExecution::Orderly | OwnExecution::EndedUnasked,
+                ActorFailureAssessment::NoFailuresFound,
+            ) => ShutdownStanding::Clean,
+            (OwnExecution::Orderly, ActorFailureAssessment::FailuresFound) => {
+                ShutdownStanding::RecoveredSupervisionFailuresOnly
+            }
+            (OwnExecution::EndedUnasked, ActorFailureAssessment::FailuresFound)
+            | (OwnExecution::Faulted, _)
+            | (_, ActorFailureAssessment::Incomplete) => ShutdownStanding::Unclean,
+        }
     }
 }
 
@@ -366,6 +460,13 @@ impl RetiredFamily {
         self.abandoned_tasks
     }
 
+    /// How cleanly this family retired: clean only when every member settled and no
+    /// failure was recorded. A family supervises nothing, so it contains no failure.
+    #[must_use]
+    pub const fn standing(&self) -> ShutdownStanding {
+        ShutdownStanding::of_uncontained(self.retirement)
+    }
+
     /// The complete typed shutdown evidence, when `Key` is this family's key type.
     #[must_use]
     pub fn typed_evidence<Key: 'static, Id: Send + 'static>(
@@ -421,12 +522,27 @@ pub enum FollowerEndKind {
 pub struct RetiredFollower {
     label: &'static str,
     end: Option<FollowerEndKind>,
+    standing: ShutdownStanding,
 }
 
 #[cfg(feature = "durable")]
 impl RetiredFollower {
-    pub(crate) const fn new(label: &'static str, end: Option<FollowerEndKind>) -> Self {
-        Self { label, end }
+    /// `custodian` is the joined assessment of the actor that ran the follower.
+    pub(crate) const fn new(
+        label: &'static str,
+        end: Option<FollowerEndKind>,
+        custodian: ActorRetirementReport,
+    ) -> Self {
+        Self {
+            label,
+            end,
+            standing: match custodian.failures() {
+                ActorFailureAssessment::NoFailuresFound => ShutdownStanding::Clean,
+                ActorFailureAssessment::FailuresFound | ActorFailureAssessment::Incomplete => {
+                    ShutdownStanding::Unclean
+                }
+            },
+        }
     }
 
     /// The type name the follower was registered by.
@@ -439,6 +555,13 @@ impl RetiredFollower {
     #[must_use]
     pub const fn end(&self) -> Option<FollowerEndKind> {
         self.end
+    }
+
+    /// How cleanly it retired: unclean when its store failed, its read side panicked or
+    /// refused for good, or its final checkpoint failed.
+    #[must_use]
+    pub const fn standing(&self) -> ShutdownStanding {
+        self.standing
     }
 }
 
@@ -520,6 +643,7 @@ pub struct ShutdownReport {
     // Behind one pointer, so the errors that carry a report stay small.
     joined: Box<JoinedEvidence>,
     internal_failures: ActorFailureAssessment,
+    store: StoreStanding,
 }
 
 #[derive(Debug, Default)]
@@ -545,6 +669,7 @@ impl ShutdownReport {
                 ..JoinedEvidence::default()
             }),
             internal_failures: ActorFailureAssessment::NoFailuresFound,
+            store: StoreStanding::Sound,
         }
     }
 
@@ -580,6 +705,11 @@ impl ShutdownReport {
             internal_failures,
             ..self
         }
+    }
+
+    /// Record whether a hosted store had failed closed before the retirement began.
+    pub(crate) fn with_store(self, store: StoreStanding) -> Self {
+        Self { store, ..self }
     }
 
     /// Return a join failure to the row of the actor at `address`.
@@ -644,6 +774,34 @@ impl ShutdownReport {
             ActorRetirementReport::new(RetirementAssessment::Established, self.internal_failures),
             ActorRetirementReport::combine,
         )
+    }
+
+    /// How cleanly the whole application retired.
+    ///
+    /// [`ShutdownStanding::Unclean`] when a hosted store had failed closed, an entry was
+    /// abandoned at its deadline, an internal custodian failed, or any row is unclean.
+    /// Otherwise [`ShutdownStanding::RecoveredSupervisionFailuresOnly`] when an actor row
+    /// contained a failure of its own subtree, and [`ShutdownStanding::Clean`] when none did.
+    ///
+    /// [`RunningApp::shutdown`](crate::RunningApp::shutdown) succeeds only on
+    /// [`ShutdownStanding::Clean`]. Shutdown after an operating-system signal, such as
+    /// [`RunningApp::run_until_shutdown_signal`](crate::RunningApp::run_until_shutdown_signal),
+    /// also accepts [`ShutdownStanding::RecoveredSupervisionFailuresOnly`].
+    #[must_use]
+    pub fn standing(&self) -> ShutdownStanding {
+        if self.store != StoreStanding::Sound
+            || !self.joined.abandoned.is_empty()
+            || self.internal_failures != ActorFailureAssessment::NoFailuresFound
+        {
+            return ShutdownStanding::Unclean;
+        }
+        let actors = self.joined.actors.iter().map(RetiredActor::standing);
+        let families = self.joined.families.iter().map(RetiredFamily::standing);
+        #[cfg(feature = "durable")]
+        let families = families.chain(self.joined.followers.iter().map(RetiredFollower::standing));
+        actors
+            .chain(families)
+            .fold(ShutdownStanding::Clean, ShutdownStanding::combine)
     }
 }
 

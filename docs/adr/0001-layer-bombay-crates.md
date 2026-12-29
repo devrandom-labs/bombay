@@ -41,8 +41,8 @@ Layer 3 (Single-Technology Adapters — enforced by cargo-deny + ast-grep):
   crates/bombay/src/remote/ (sole owner of bombay-zenoh*, verified by tests/layers/remote/Cargo.toml)
   crates/bombay/src/http/   (sole owner of axum*, verified by tests/layers/axum/Cargo.toml)
 
-Layer 4 (Public Composition Facade & Portable Conformance):
-  crates/bombay/src/{lib.rs,application,testing}/ (published as bombay-rs; optional driver-free `durable` + `conformance` features)
+Layer 4 (Public Composition Facade):
+  crates/bombay/src/{lib.rs,application,testing}/ (published as bombay-rs; optional driver-free `durable` feature)
   examples/* | ops/k8s
 ```
 
@@ -50,5 +50,5 @@ Layer 4 (Public Composition Facade & Portable Conformance):
 
 ## Consequences
 
-- `cargo publish -p bombay-rs` packages 100% of Bombay's runtime, domain, adapter, and opt-in conformance modules into one lean tarball with zero extra `crates.io` crates.
+- `cargo publish -p bombay-rs` packages 100% of Bombay's runtime, domain, adapter, and testing modules into one lean tarball with zero extra `crates.io` crates.
 - Every internal layer boundary (`observe`, `domain-*`, `runtime`, `http`, `remote`) is enforced by real `rustc` dependency resolution under `tests/layers/*`, `cargo deny check bans`, and `architecture/check.sh`.

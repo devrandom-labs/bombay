@@ -1,7 +1,6 @@
 //! Entities stored whole, hosted on an application's store.
 
 use core::any::type_name;
-use core::convert::Infallible;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
@@ -27,8 +26,8 @@ use crate::durable::sharding::{
 };
 use crate::durable::state_table::{TableCapacity, TableRoute};
 use crate::durable::{
-    ConfiguredStore, DurableState, DurableStateHosting, DurableStoreBackend, NoMigration,
-    ShardLeaseConfig, SharedError, StateEntities, StoreFaultEscalation,
+    ConfiguredStore, DurableState, DurableStateHosting, DurableStoreBackend, ShardLeaseConfig,
+    SharedError, StateEntities, StoreFaultEscalation,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, EntityCapacity, InstalledEntityFamily};
@@ -38,28 +37,19 @@ use crate::terminal::RetiredFamily;
 pub(crate) struct DurableStateSlotKey<M>(PhantomData<fn() -> M>);
 
 /// The entities of one [`DurableState`], hosted on one store.
-pub(crate) struct HostedDurableState<
-    M: DurableState,
-    Backend,
-    Codec = JsonCodec,
-    Authority = Infallible,
-    Mig = NoMigration,
-> {
-    store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(crate) struct HostedDurableState<M: DurableState, Backend, Codec = JsonCodec> {
+    store_family: Arc<FamilyPort<Backend, Codec>>,
     hosting: DurableStateHosting<M>,
     directory: DirectoryConfig,
     capacity: EntityCapacity,
     layout: ShardLayout,
 }
 
-impl<M, Backend, Codec, Authority, Mig> HostedDurableState<M, Backend, Codec, Authority, Mig>
+impl<M, Backend, Codec> HostedDurableState<M, Backend, Codec>
 where
     M: DurableState,
 {
-    fn new(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: DurableStateHosting<M>,
-    ) -> Self {
+    fn new(store: &ConfiguredStore<Backend, Codec>, hosting: DurableStateHosting<M>) -> Self {
         Self {
             store_family: Arc::clone(&store.family),
             directory: store.directory,
@@ -87,27 +77,21 @@ where
     }
 }
 
-impl<M, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
-    for HostedDurableState<M, Backend, Codec, Authority, Mig>
+impl<M, Backend, Codec, Identity> Registration<Identity> for HostedDurableState<M, Backend, Codec>
 where
     M: DurableState,
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     type Started = StateEntities<M>;
 }
 
-impl<M, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
-    for HostedDurableState<M, Backend, Codec, Authority, Mig>
+impl<M, Backend, Codec, Identity> StartEntry<Identity> for HostedDurableState<M, Backend, Codec>
 where
     M: DurableState,
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     fn keys() -> Vec<EntryKey> {
@@ -229,14 +213,14 @@ where
 }
 
 /// Takes one hosted family into the shard group it names.
-pub(super) struct ShardGroupOpening<'store, Backend, Codec, Authority, Mig> {
+pub(super) struct ShardGroupOpening<'store, Backend, Codec> {
     pub(super) label: &'static str,
-    pub(super) family: &'store FamilyPort<Backend, Codec, Authority, Mig>,
+    pub(super) family: &'store FamilyPort<Backend, Codec>,
     pub(super) layout: ShardLayout,
     pub(super) config: &'store ShardLeaseConfig,
 }
 
-impl<Backend, Codec, Authority, Mig> ShardGroupOpening<'_, Backend, Codec, Authority, Mig>
+impl<Backend, Codec> ShardGroupOpening<'_, Backend, Codec>
 where
     Backend: StateTableStore + 'static,
 {
@@ -339,13 +323,11 @@ impl LogFollower for StateSweeper {
     private_bounds,
     reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-impl<Backend, Codec, Authority, Mig, IdentityState>
-    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
+impl<Backend, Codec, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     IdentityState: ApplicationIdentity,
 {
     /// Host the entities of durable state `M` on this application's store.

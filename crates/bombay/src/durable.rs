@@ -6,7 +6,6 @@
 //! guarded inbox and keeps uncertain commits explicit.
 
 use core::borrow::Borrow;
-use core::convert::Infallible;
 
 use mnesis::{Aggregate, AggregateState, EventOf, Version};
 use mnesis_store::bytes::Bytes;
@@ -28,7 +27,7 @@ pub use crate::domain::durable::{
     RetryPolicyError,
 };
 pub use crate::domain::placement::{LeaseTermError, MemberId, ShardCount, ShardId};
-pub use crate::entity::durable::{BarrierPending, DurablePanic, InterruptedBy};
+pub use crate::entity::durable::{DurablePanic, InterruptedBy};
 pub use crate::ports::identity::ProtocolName;
 use crate::ports::job::{JobDelivery, JobQueueName};
 pub use aggregate::{
@@ -56,10 +55,7 @@ pub use job::{
 pub use ledger::{
     AdvanceError, InboxViolation, IssueError, PolicyError, PolicyValueEvidence, TransferError,
 };
-pub use migration::{NoMigration, QuiesceError, WithMigration};
-pub use mnesis_port::{
-    AssignedKeys, AuthorityError, Evidence, Namespace, RecordError, Resolution, ScopeError,
-};
+pub use mnesis_port::{AuthorityError, Evidence, Namespace, RecordError, Resolution};
 pub use mnesis_store::table::{
     CommittedBatch, EntryExpiry, EntryHead, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick,
     KeyCondition, KeyConflict, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS,
@@ -109,7 +105,6 @@ pub(crate) mod fault_escalation;
 pub(crate) mod follow;
 pub(crate) mod job;
 pub(crate) mod ledger;
-pub(crate) mod migration;
 mod mnesis_claim;
 pub(crate) mod mnesis_port;
 pub(crate) mod mnesis_types;
@@ -125,8 +120,6 @@ mod stream_source;
 pub(crate) mod table_follower;
 pub(crate) mod table_projection;
 pub(crate) mod transaction;
-
-pub mod placement;
 
 #[cfg(test)]
 #[path = "../tests/durable_whitebox/mod.rs"]
@@ -401,10 +394,4 @@ pub(crate) enum Receipts {
         expect(dead_code, reason = "exercised by the omission suites")
     )]
     Omit,
-}
-
-/// Where writer assignment is decided.
-pub(crate) enum DurabilityMode<Authority = Infallible> {
-    Local,
-    Assigned(Authority),
 }

@@ -7,8 +7,6 @@ note: |-
   Fix: Derive shard seeds deterministically with `blake3` and map virtual shards via `jumphash`.
 files:
   - crates/bombay/src/domain/placement/**/*.rs
-  - crates/bombay/src/entity/placement/**/*.rs
-  - crates/bombay/src/remote/placement/**/*.rs
   - crates/bombay/src/durable/**/*.rs
 rule:
   any:

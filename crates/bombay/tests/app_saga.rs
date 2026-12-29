@@ -15,11 +15,10 @@ use std::sync::{Arc, OnceLock};
 
 use application_support::{retired, retired_clean, within};
 use bombay::durable::{
-    AssignedKeys, CustomSnapshots, Decision, Entities, EntityError, EntityRef, PayloadRouter,
-    PrepareError, SagaJobs, StoreConfig, StoreFaultEscalation,
+    CustomSnapshots, Decision, Entities, EntityError, EntityRef, PayloadRouter, PrepareError,
+    SagaJobs, StoreConfig, StoreFaultEscalation,
 };
 use bombay::entity::{DirectoryConfig, EntityCapacity};
-use bombay::placement::{InMemoryPlacementAuthority, StaticMembership};
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 use bombay::ports::job::ManualPersistentClock;
 use bombay::prelude::*;
@@ -2087,38 +2086,6 @@ async fn verify_duplicate_reaction_guards(s: &Store<InMemoryStore>) {
     assert_probe_retired(&empty_started);
 }
 
-async fn verify_assigned_placement_guard(s: &Store<InMemoryStore>) {
-    let ns = make_ns("prod", "tenant-a", "orders", CTRL_A);
-    let auth = InMemoryPlacementAuthority::standard(StaticMembership::standard());
-    for keys in [AssignedKeys::Shared, AssignedKeys::Existing] {
-        let cfg = StoreConfig::new(s.clone()).assigned(ns.clone(), auth.clone(), keys);
-        let mut app = within(App::begin().store(cfg).open())
-            .await
-            .expect("the application opens");
-        within(app.actor(ProbeActor::default()))
-            .await
-            .expect("the earlier registrations start");
-        let err = startup_err(
-            within(app.saga({
-                SagaHosting::new(FulfillmentSaga, pname("placed"))
-                    .on_queue(fulfillment_queue(NoopWorker))
-                    .react_from_family::<OrderEvent, 0>(pname("orders"))
-            }))
-            .await,
-        );
-        let StartupError::SagaAssignedPlacementUnsupported {
-            saga,
-            family,
-            started,
-        } = err
-        else {
-            panic!("expected SagaAssignedPlacementUnsupported, got {err:?}");
-        };
-        assert!(saga.contains("FulfillmentSaga") && family == pname("placed"));
-        assert_probe_retired(&started);
-    }
-}
-
 async fn verify_stream_collision_and_duplicate_actor_guards(s: &Store<InMemoryStore>) {
     let mut app = within(App::begin().store(s.clone()).open())
         .await
@@ -2204,10 +2171,13 @@ async fn verify_stream_collision_and_duplicate_actor_guards(s: &Store<InMemorySt
 }
 
 async fn catchup_io_refusal(fault: u8) -> StartupError {
-    let f_store = Store::new(FaultyStore::new(Arc::new(AtomicU8::new(fault))));
+    let mode = Arc::new(AtomicU8::new(FAULT_NONE));
+    let f_store = Store::new(FaultyStore::new(Arc::clone(&mode)));
     let mut app = within(App::begin().store(f_store).open())
         .await
         .expect("the application opens");
+    // The store fails once it is open: opening reads it to check its format.
+    mode.store(fault, Ordering::Release);
     within(app.actor(ProbeActor::default()))
         .await
         .expect("the probe starts");
@@ -2362,11 +2332,13 @@ async fn verify_cancellable_catch_up_barrier() {
     for (pause_mode, catching_up) in held_reads {
         let paused = Arc::new(Notify::new());
         let reached = Arc::clone(&paused);
-        let mode = Arc::new(AtomicU8::new(pause_mode));
-        let store = Store::new(FaultyStore::with_pause(mode, paused));
+        let mode = Arc::new(AtomicU8::new(FAULT_NONE));
+        let store = Store::new(FaultyStore::with_pause(Arc::clone(&mode), paused));
         let mut app = within(App::begin().store(store).open())
             .await
             .expect("the application opens");
+        // The store holds its reads once it is open: opening reads it to check its format.
+        mode.store(pause_mode, Ordering::Release);
         within(app.actor(ProbeActor::default()))
             .await
             .expect("the probe starts");
@@ -2459,7 +2431,6 @@ async fn startup_validation_guards_tenant_isolation_cancellable_catch_up_and_fau
     let store = Store::new(InMemoryStore::new());
     verify_without_reactions_guard(&store).await;
     verify_duplicate_reaction_guards(&store).await;
-    verify_assigned_placement_guard(&store).await;
     verify_stream_collision_and_duplicate_actor_guards(&store).await;
     verify_startup_catchup_io_errors().await;
     verify_multi_tenant_namespace_isolation().await;

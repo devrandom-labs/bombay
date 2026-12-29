@@ -43,13 +43,13 @@ use super::boot::BootBarrier;
 use super::dial::DialedSessions;
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::discovery;
+use super::discovery_publish::DeclaredDiscovery;
 use super::envelope::{self, DecodedRequest, EnvelopeError, ForwardedProofs};
 pub(crate) use super::exposure::{Exposure, Retaining, RouteCompleteness, retaining};
 use super::exposure::{LocalRoute, LocalRoutes};
 use super::job::JobExposures;
 use super::key::QueryKey;
 use super::peer_discovery::{DiscoveryPublication, PeerSubscriptions};
-use super::placement::{DeclaredDiscovery, PlacedSessionEnd};
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::query_execution::RemoteCaller;
 use super::query_execution::WrongHostRechecks;
@@ -311,11 +311,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .is_principal_evicted(principal)
     }
 
-    #[cfg(any(test, feature = "durable"))]
-    pub(crate) const fn runtime(&self) -> &RuntimeSessionId {
-        &self.runtime
-    }
-
     pub(super) const fn mode(&self) -> DeploymentMode {
         self.mode
     }
@@ -401,7 +396,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
     /// Withdraw discovery (idempotently), drain all exposed job routes, close all peer
     /// subscriptions and topic handles, and close the session.
     pub(crate) async fn close(&self) -> Result<(), MeshCloseError> {
-        self.end_placed_session(PlacedSessionEnd::Closed);
         let mut failure = None;
         {
             let guard = self.discovery_update_ref().lock().await;
@@ -429,7 +423,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
     /// Close every session at once, without withdrawing routes or answering accepted calls.
     pub(crate) async fn cut(&self) {
-        self.end_placed_session(PlacedSessionEnd::Closed);
         let _dialed = self.dialed.close().await;
         let _closed = self.session.close().await;
     }

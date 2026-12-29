@@ -52,7 +52,7 @@ Layer 1: bombay-behavior-actors | bombay-engine | bombay-address | bombay-commun
 Layer 2a: src/domain/{auth,wire,placement,durable} (tests/layers/domain-*, sans-IO: Cargo manifests + clippy.toml)
 Layer 2b: src/{local,entity,interface,ports,sim} (tests/layers/runtime: Local Env, Entity Dir, Narrow Ports, SIM Host)
 Layer 3: src/remote (tests/layers/remote) | src/http (tests/layers/axum)
-Layer 4: bombay-rs (published: src/application + src/testing/conformance) | examples/* | ops/k8s
+Layer 4: bombay-rs (published: src/application + src/testing) | examples/* | ops/k8s
 ```
 
 1. **Pure Fold & `sans-IO` Boundary:** Inside a `Behavior` transition or `src/domain/*`, compute state/values and return typed `Actions` or `#[must_use]` decisions; never perform I/O, touch clocks/channels/locks, or spawn tasks.

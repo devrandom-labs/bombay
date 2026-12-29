@@ -73,7 +73,7 @@ pub fn job_protocol_name(queue: &JobQueueName) -> Result<ProtocolName, JobRouteE
 }
 
 /// Whether `protocol` names a well-formed job route (`job/<queue>` with a valid queue name).
-pub(crate) fn is_job_protocol(protocol: &ProtocolName) -> bool {
+pub(super) fn is_job_protocol(protocol: &ProtocolName) -> bool {
     protocol
         .as_str()
         .strip_prefix(JOB_PROTOCOL_PREFIX)

@@ -1,7 +1,6 @@
 //! The Mnesis interpreter for the native durable Entity effect.
 
 use core::cmp::Ordering;
-use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use std::sync::Arc;
@@ -19,18 +18,15 @@ use crate::ports::job::JobQueueName;
 use super::family_port::ErasedCommand;
 use super::job::recipient::{self, OwnJobStop};
 use super::ledger::{self, Point, Window};
-use super::migration::NoMigration;
 pub use super::mnesis_types::{AuthorityError, Evidence, RecordError, Resolution};
-pub(super) use super::mnesis_types::{Cache, Claim, Writer};
-pub(crate) use super::namespace::{Assigned, FamilyPort, StreamAddressing, StreamScope, Streams};
-pub use super::namespace::{AssignedKeys, Namespace, ScopeError};
-use super::placement::{Assignments, Holder, PlacementScope};
+pub(super) use super::mnesis_types::{Cache, Writer};
+pub use super::namespace::Namespace;
+pub(crate) use super::namespace::{FamilyPort, StreamAddressing, StreamScope, Streams};
 use super::replay::{NoSnapshots, SnapshotPolicy};
 use super::sharding::{ShardLayout, ShardPlacement, ShardRefusal, TurnSeat};
 use super::{
-    AdvanceError, CommandGeneration, CommandOffer, DurabilityMode, DurableRequest,
-    DurableStoreBackend, EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError,
-    OrdinaryCommandId, Receipts, TransferError,
+    AdvanceError, CommandGeneration, CommandOffer, DurableRequest, DurableStoreBackend, EventCodec,
+    Hosted, HostingEpoch, InboxViolation, IssueError, OrdinaryCommandId, Receipts, TransferError,
 };
 
 mod activate;
@@ -43,7 +39,7 @@ pub(crate) type IdOf<A> = <A as Aggregate>::Id;
 
 /// Resolve effective `(namespace, dedicated_family)` overrides for an aggregate family.
 pub(crate) fn resolve_aggregate_partition(
-    streams: &Streams<impl Sized>,
+    streams: &Streams,
     family_override: Option<ProtocolName>,
     namespace_override: Option<Namespace>,
 ) -> (Option<Namespace>, Option<ProtocolName>) {
@@ -55,7 +51,7 @@ pub(crate) fn resolve_aggregate_partition(
             }),
             None,
         ),
-        (None, Streams::Shared { namespace, .. }) => (
+        (None, Streams::Shared(namespace)) => (
             Some(match family_override {
                 Some(name) => namespace.with_family(name),
                 None => namespace.clone(),
@@ -66,31 +62,16 @@ pub(crate) fn resolve_aggregate_partition(
     }
 }
 
-/// Resolve the exclusive [`StreamScope`] claimed by an aggregate partition, if any.
-pub(crate) fn compute_stream_scope<Authority>(
-    streams: &Streams<Authority>,
+/// The exclusive [`StreamScope`] an aggregate partition claims.
+pub(crate) fn compute_stream_scope(
     namespace: Option<&Namespace>,
     dedicated_family: Option<&ProtocolName>,
-) -> Option<StreamScope> {
-    if matches!(
-        streams,
-        Streams::Shared {
-            mode: DurabilityMode::Assigned(Assigned {
-                keys: AssignedKeys::Existing,
-                ..
-            }),
-            ..
-        }
-    ) {
-        return None;
+) -> StreamScope {
+    match (namespace, dedicated_family) {
+        (Some(namespace), _) => StreamScope::Namespaced(namespace.clone()),
+        (None, Some(name)) => StreamScope::DedicatedFamily(name.clone()),
+        (None, None) => StreamScope::Dedicated,
     }
-    if let Some(namespace) = namespace {
-        return Some(StreamScope::Namespaced(namespace.clone()));
-    }
-    if let Some(name) = dedicated_family {
-        return Some(StreamScope::DedicatedFamily(name.clone()));
-    }
-    Some(StreamScope::Dedicated)
 }
 
 /// Driver-free durable port of one hosted aggregate. All admission and writes
@@ -98,15 +79,8 @@ pub(crate) fn compute_stream_scope<Authority>(
 ///
 /// The port needs exclusive guarded-write access to its stream namespace. Raw
 /// appends and unguarded command writes bypass the retention and fencing checks.
-pub(crate) struct Mnesis<
-    Backend,
-    A: Hosted,
-    Codec,
-    Authority = Infallible,
-    Snap = NoSnapshots,
-    Mig = NoMigration,
-> {
-    pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(crate) struct Mnesis<Backend, A: Hosted, Codec, Snap = NoSnapshots> {
+    pub(crate) family: Arc<FamilyPort<Backend, Codec>>,
     pub(super) namespace: Option<Namespace>,
     dedicated_family: Option<ProtocolName>,
     receipts: Receipts,
@@ -115,9 +89,7 @@ pub(crate) struct Mnesis<
     aggregate: PhantomData<fn() -> A>,
 }
 
-impl<Backend, A: Hosted, Codec, Authority, Snap: Clone, Mig> Clone
-    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
-{
+impl<Backend, A: Hosted, Codec, Snap: Clone> Clone for Mnesis<Backend, A, Codec, Snap> {
     fn clone(&self) -> Self {
         Self {
             family: Arc::clone(&self.family),
@@ -131,19 +103,17 @@ impl<Backend, A: Hosted, Codec, Authority, Snap: Clone, Mig> Clone
     }
 }
 
-impl<Backend, A: Hosted, Codec, Authority, Mig>
-    Mnesis<Backend, A, Codec, Authority, NoSnapshots, Mig>
-{
+impl<Backend, A: Hosted, Codec> Mnesis<Backend, A, Codec, NoSnapshots> {
     /// Host one aggregate on a configured store; replies are recorded.
     #[allow(dead_code, reason = "used directly by durable whitebox harnesses")]
-    pub(crate) fn hosted(family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>) -> Self {
+    pub(crate) fn hosted(family: Arc<FamilyPort<Backend, Codec>>) -> Self {
         Self::hosted_with(family, None, None)
     }
 
     /// Host one aggregate on a configured store with optional per-aggregate
     /// family or namespace isolation.
     pub(crate) fn hosted_with(
-        family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+        family: Arc<FamilyPort<Backend, Codec>>,
         family_override: Option<ProtocolName>,
         namespace_override: Option<Namespace>,
     ) -> Self {
@@ -161,13 +131,11 @@ impl<Backend, A: Hosted, Codec, Authority, Mig>
     }
 }
 
-impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
-    Mnesis<Backend, A, Codec, Authority, Snap, Mig>
-{
+impl<Backend, A: Hosted, Codec, Snap> Mnesis<Backend, A, Codec, Snap> {
     pub(crate) fn with_snapshots<NextSnap>(
         self,
         snapshots: NextSnap,
-    ) -> Mnesis<Backend, A, Codec, Authority, NextSnap, Mig> {
+    ) -> Mnesis<Backend, A, Codec, NextSnap> {
         Mnesis {
             family: self.family,
             namespace: self.namespace,
@@ -225,18 +193,6 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
     }
 
     pub(crate) fn addressing(&self) -> StreamAddressing {
-        if matches!(
-            &self.family.streams,
-            Streams::Shared {
-                mode: DurabilityMode::Assigned(Assigned {
-                    keys: AssignedKeys::Existing,
-                    ..
-                }),
-                ..
-            }
-        ) {
-            return StreamAddressing::AssignedExisting;
-        }
         if let Some(namespace) = &self.namespace {
             return StreamAddressing::Namespaced(namespace.clone());
         }
@@ -264,8 +220,8 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
     }
 }
 
-impl<Backend: DurableStoreBackend, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig>
-    Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend: DurableStoreBackend, A: Hosted, Codec: EventCodec<A>, Snap>
+    Mnesis<Backend, A, Codec, Snap>
 {
     /// Install a window on a pristine stream or advance the existing window monotonically.
     ///
@@ -376,15 +332,6 @@ pub(super) struct Fresh {
     pub(super) revision: PolicyRevision,
 }
 
-pub(super) struct WriterTarget<'scope> {
-    pub(super) scope: &'scope PlacementScope,
-    pub(super) holder: &'scope Holder,
-}
-
-pub(super) struct SelectedScope {
-    pub(super) placement: PlacementScope,
-}
-
 pub(super) enum Run<Result> {
     Done(Result),
     Drain(Result),
@@ -395,20 +342,14 @@ pub(super) enum Run<Result> {
 pub(super) type RunOf<A> = Run<Resolution<A>>;
 pub(super) type ProgressOf<A> = Progress<Resolution<A>>;
 
-impl<Backend, A: Hosted, Codec, Authority, Snap, Mig> sealed::Sealed
-    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
-{
-}
+impl<Backend, A: Hosted, Codec, Snap> sealed::Sealed for Mnesis<Backend, A, Codec, Snap> {}
 
-impl<Backend, A, Codec, Authority, Snap, Mig> DurablePort
-    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> DurablePort for Mnesis<Backend, A, Codec, Snap>
 where
     Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: 'static,
 {
     type Id = IdOf<A>;
     type Request = DurableRequest<A>;
@@ -436,9 +377,7 @@ where
             return SessionUpdate::Drain;
         }
         if self.reserves(&session.id) {
-            progress.settle(Resolution::Authority(AuthorityError::Scope(
-                ScopeError::Reserved,
-            )));
+            progress.settle(Resolution::Authority(AuthorityError::ReservedId));
             return SessionUpdate::Resume(session);
         }
         let seat = match self.admit_turn(&mut session).await {
@@ -452,7 +391,7 @@ where
             DurableRequest::Read => self.current(&mut session, &seat, progress).await,
             DurableRequest::Version => self.version(&mut session, &seat, progress).await,
             DurableRequest::HostingEpoch => Run::Done(Resolution::HostingEpoch(
-                session.writer.as_ref().map(|writer| writer.claim.epoch()),
+                session.writer.as_ref().map(|writer| writer.epoch),
             )),
             DurableRequest::Activate => self.activate(&mut session, &seat, progress).await,
             DurableRequest::Recover(offer) => {
@@ -537,14 +476,12 @@ pub(super) enum RunPointMode {
     Loaded,
 }
 
-impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> Mnesis<Backend, A, Codec, Snap>
 where
     Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: 'static,
 {
     async fn run(
         &self,
@@ -556,10 +493,6 @@ where
         let Session {
             id, stream, writer, ..
         } = session;
-        let selected = match self.check_scope(id, progress.host()) {
-            Ok(scope) => scope,
-            Err(cause) => return Run::Done(Resolution::Authority(cause)),
-        };
         let point_mode = match (&turn, writer.is_some()) {
             (_, true) => RunPointMode::Loaded,
             (Turn::Recover, false) => RunPointMode::InspectUnloaded,
@@ -584,22 +517,14 @@ where
         let writer = match writer {
             Some(writer) => writer,
             unloaded @ None => {
-                let target =
-                    selected
-                        .as_ref()
-                        .zip(progress.host())
-                        .map(|(scope, host)| WriterTarget {
-                            scope,
-                            holder: &host.holder,
-                        });
                 if let Err(run) = self.confirm_seat(offer.seat).await {
                     return run;
                 }
-                let claim = match self.claim(id, stream, fresh.epoch, target).await {
-                    Ok(claim) => claim,
+                let epoch = match self.claim(stream, fresh.epoch).await {
+                    Ok(epoch) => epoch,
                     Err(cause) => return Self::unclaimed(cause),
                 };
-                let writer = unloaded.insert(Writer::new(claim, fresh.head, fresh.revision));
+                let writer = unloaded.insert(Writer::new(epoch, fresh.head, fresh.revision));
                 fresh = match self.refresh(stream, offer, writer).await {
                     Ok(fresh) => fresh,
                     Err(run) => return run,
@@ -660,11 +585,10 @@ where
     }
 
     /// The writer claim failed. The activation retires unless the store proves that it did
-    /// nothing and no reservation is outstanding.
+    /// nothing.
     pub(super) fn unclaimed(cause: AuthorityError) -> RunOf<A> {
         match cause {
             AuthorityError::Transfer {
-                reservation: None,
                 cause: TransferError::NotApplied(cause),
                 ..
             } => Run::Done(Resolution::NotApplied(cause)),
@@ -694,7 +618,7 @@ where
         current: Option<HostingEpoch>,
         head: Option<Version>,
     ) -> Result<(), RunOf<A>> {
-        Self::check_writer_parts(writer.claim.epoch(), &mut writer.floor, current, head)
+        Self::check_writer_parts(writer.epoch, &mut writer.floor, current, head)
     }
 
     fn check_point(

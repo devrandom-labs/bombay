@@ -262,7 +262,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         self.provider.authorize_topic_subscribe(subscriber, topic)
     }
 
-    #[cfg(feature = "conformance")]
+    #[cfg(test)]
     pub(crate) fn authorize_denial_publication<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -271,7 +271,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         self.authorize_host(evidence, ProofSubject::Request(expected))
     }
 
-    #[cfg(feature = "conformance")]
+    #[cfg(test)]
     pub(crate) fn authorize_received_denial<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -280,7 +280,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         self.authorize_host(evidence, ProofSubject::Denial(expected))
     }
 
-    #[cfg(feature = "conformance")]
+    #[cfg(test)]
     fn authorize_host<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -413,3 +413,11 @@ pub(crate) fn widen_refusal<Cause>(
         AuthorizationRefusal::Forwarding(cause) => AuthorizationRefusal::Forwarding(cause),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/local_whitebox/identity_conformance/mod.rs"]
+mod identity_conformance;
+
+#[cfg(test)]
+#[path = "../../tests/local_whitebox/identity_receipts.rs"]
+mod identity_receipts;

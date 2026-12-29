@@ -29,7 +29,7 @@
           builtins.readFile ./crates/bombay/tests/compile/diagnostics/compilers.json
         );
         diagnosticCargoArgs = "-p bombay-rs -p bombay-engine -p observe-tests --features axum";
-        minimumRemoteCargoArgs = "-p bombay-rs --features remote,axum,conformance";
+        minimumRemoteCargoArgs = "-p bombay-rs --features remote,axum";
         minimumRust = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.rust-version;
         minimumPatches = pkgs.lib.optional (
           builtins.readFile ./crates/bombay/tests/compile/diagnostics/minimum.patch != ""
@@ -183,7 +183,7 @@
         # #486 live campaign legs spawn peer processes; only the dedicated
         # campaign check and the scheduled campaign run them.
         campaignLiveFilter = "remote_adapter::parity::campaign::live_";
-        campaignFeatureArgs = "--features remote,durable,conformance";
+        campaignFeatureArgs = "--features remote,durable";
         # Offline Crane-cached bombay-rs --lib test binary for scheduled campaigns.
         # Compiled from the store path of its source: tests resolve fixtures from
         # CARGO_MANIFEST_DIR, and the build folder is gone when the binary runs.
@@ -451,10 +451,7 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --nocapture --skip ${campaignLiveFilter}
-                ${remoteTests} --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
-                ${remoteTests} --locked -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
-                ${remoteTests} --locked -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --nocapture --skip ${campaignLiveFilter}
                 cargo clippy --locked -p bombay-rs --features remote --all-targets -- --deny warnings
                 cargo clippy --locked -p bombay-rs --all-features --all-targets -- --deny warnings
                 cargo doc --locked -p bombay-rs --no-deps
@@ -467,10 +464,7 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --skip ${campaignLiveFilter}
-                ${remoteTests} --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
-                ${remoteTests} --locked --release -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
-                ${remoteTests} --locked --release -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
+                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --skip ${campaignLiveFilter}
               '';
             }
           );

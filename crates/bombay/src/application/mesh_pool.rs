@@ -23,7 +23,7 @@ use crate::launch::keep_unread;
 #[cfg(feature = "axum")]
 use crate::remote_adapter::NetworkLayoutKind;
 use crate::remote_adapter::{
-    Exposure, Mesh, MeshCloseError, MeshIdentity, OutboundMesh, OutboundMeshPool, PlacedSessionEnd,
+    Exposure, Mesh, MeshCloseError, MeshIdentity, OutboundMesh, OutboundMeshPool,
 };
 
 /// Directives that wait while the custodian runs one.
@@ -75,12 +75,11 @@ enum ActorExposure {
 
 /// Requests the custodian's shutdown when the application is gone, also without `shutdown`.
 ///
-/// The request ends the placement session `Closed` before it returns. The custodian learns of
-/// the drop only later, and serve tasks and remote references may hold the mesh for longer, so
-/// neither may still acquire a grant for an application that no longer exists.
-struct PlacementFence(ShutdownRequest);
+/// Serve tasks and remote references may hold the mesh for longer than the application, so
+/// the custodian is asked to withdraw and close it as soon as the lease is dropped.
+struct CustodianShutdownOnDrop(ShutdownRequest);
 
-impl Drop for PlacementFence {
+impl Drop for CustodianShutdownOnDrop {
     fn drop(&mut self) {
         // A custodian that has ended refuses the request, and its session is over.
         let _requested_or_ended = (self.0)();
@@ -92,7 +91,7 @@ pub(crate) struct MeshLease {
     outbound: OutboundMesh,
     directives: mpsc::Sender<MeshDirective>,
     custodian: RunningActor,
-    _fence: PlacementFence,
+    _shutdown_on_drop: CustodianShutdownOnDrop,
     stop: TaskStop,
     locators: Vec<String>,
     #[cfg(feature = "axum")]
@@ -116,7 +115,6 @@ impl MeshLease {
         let locators = mesh.bound_locators();
         #[cfg(feature = "axum")]
         let layout = mesh.identity().network().layout.kind();
-        let placed = Arc::downgrade(&mesh);
         let custodian = MeshCustodian {
             job: Some(MeshJob {
                 node: MeshNode {
@@ -138,18 +136,11 @@ impl MeshLease {
         {
             custody.mesh_withdraw_tx = Some(fault);
         }
-        let mut custodian = root.running;
-        let request = Arc::clone(&custodian.request_shutdown);
-        custodian.request_shutdown = Arc::new(move || {
-            if let Some(mesh) = placed.upgrade() {
-                mesh.end_placed_session(PlacedSessionEnd::Closed);
-            }
-            request()
-        });
+        let custodian = root.running;
         Ok(Self {
             outbound,
             directives,
-            _fence: PlacementFence(Arc::clone(&custodian.request_shutdown)),
+            _shutdown_on_drop: CustodianShutdownOnDrop(Arc::clone(&custodian.request_shutdown)),
             custodian,
             stop,
             locators,
@@ -248,8 +239,6 @@ pub(super) struct MeshNode<Id: MeshIdentity> {
 
 impl<Id: MeshIdentity> MeshNode<Id> {
     async fn withdraw(&mut self) {
-        // Fence new acquisitions before the unbounded discovery withdrawal and route drain.
-        self.mesh.end_placed_session(PlacedSessionEnd::Closed);
         self.routes.withdraw(&self.mesh).await;
         self.routes.record(self.mesh.close_job_exposures().await);
     }
@@ -272,14 +261,6 @@ impl<Id: MeshIdentity> MeshNode<Id> {
                 let _unheard = done.send(self.close().await);
             }
         }
-    }
-}
-
-/// Ends the placement session `Closed` when the custodian's task is dropped, for example with
-/// its runtime.
-impl<Id: MeshIdentity> Drop for MeshNode<Id> {
-    fn drop(&mut self) {
-        self.mesh.end_placed_session(PlacedSessionEnd::Closed);
     }
 }
 

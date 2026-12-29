@@ -158,10 +158,7 @@ impl<M: DurableState> DurableStateHosting<M> {
     }
 
     /// The key of the family's table in a store addressed by `streams`.
-    pub(crate) fn table_key<Authority>(
-        &self,
-        streams: &Streams<Authority>,
-    ) -> Result<StreamKey, InvalidStateTableKey> {
+    pub(crate) fn table_key(&self, streams: &Streams) -> Result<StreamKey, InvalidStateTableKey> {
         scoped_table_key(M::NAME, streams, self.namespace.as_ref())
     }
 

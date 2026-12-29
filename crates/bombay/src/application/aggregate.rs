@@ -1,7 +1,6 @@
 //! `#[mnesis::aggregate]` types hosted on an application's store.
 
 use core::any::type_name;
-use core::convert::Infallible;
 use core::fmt;
 use core::num::NonZeroU64;
 use core::time::Duration;
@@ -21,19 +20,17 @@ use super::store_state::HasStore;
 use super::{Custody, OpenApp};
 use crate::domain::auth::ProtocolName;
 use crate::durable::family_port::{FamilyHandle, HostedFamily};
-use crate::durable::migration::MigrationSupport;
 use crate::durable::mnesis_port::{
     FamilyPort, IdOf, Mnesis, Streams, compute_stream_scope, resolve_aggregate_partition,
 };
-use crate::durable::placement::Assignments;
 use crate::durable::replay::SnapshotPolicy;
 pub use crate::durable::replay::{BackendSnapshots, CustomSnapshots, NoSnapshots};
 use crate::durable::sharding::{
     ForwardServer, ForwardTerms, ForwardedCommands, OfferedFamily, ShardLayout, ShardPlacement,
 };
 use crate::durable::{
-    ConfiguredStore, DurableStoreBackend, Entities, EventCodec, Hosted, Namespace, NoMigration,
-    RoutedAggregate, RoutedCommand, ShardLeaseConfig, list_aggregate_command, wire_family,
+    ConfiguredStore, DurableStoreBackend, Entities, EventCodec, Hosted, Namespace, RoutedAggregate,
+    RoutedCommand, ShardLeaseConfig, list_aggregate_command, wire_family,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, EntityCapacity, InstalledEntityFamily};
@@ -176,10 +173,10 @@ impl<A: Hosted, Snap> AggregateHosting<A, Snap> {
 
     /// This configuration resolved against `store`, whose directory and capacity it
     /// inherits where it sets none.
-    pub(super) fn hosted_on<Backend, Codec, Authority, Mig>(
+    pub(super) fn hosted_on<Backend, Codec>(
         self,
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-    ) -> HostedAggregate<A, Backend, Codec, Authority, Snap, Mig> {
+        store: &ConfiguredStore<Backend, Codec>,
+    ) -> HostedAggregate<A, Backend, Codec, Snap> {
         HostedAggregate {
             store_family: Arc::clone(&store.family),
             family_override: self.family,
@@ -206,28 +203,23 @@ impl<A: Hosted, Snap> fmt::Debug for AggregateHosting<A, Snap> {
 }
 
 /// The stream space the Entity family of `aggregate` claims on a store using `streams`.
-pub(super) fn family_claim<Authority>(
-    streams: &Streams<Authority>,
+pub(super) fn family_claim(
+    streams: &Streams,
     aggregate: &'static str,
     family_override: Option<ProtocolName>,
     namespace_override: Option<Namespace>,
-) -> Option<StoreClaim> {
+) -> StoreClaim {
     let (namespace, dedicated_family) =
         resolve_aggregate_partition(streams, family_override, namespace_override);
-    compute_stream_scope(streams, namespace.as_ref(), dedicated_family.as_ref())
-        .map(|scope| StoreClaim::Streams { aggregate, scope })
+    StoreClaim::Streams {
+        aggregate,
+        scope: compute_stream_scope(namespace.as_ref(), dedicated_family.as_ref()),
+    }
 }
 
 /// One aggregate registered on an application, hosted as one actor per ID.
-pub(crate) struct HostedAggregate<
-    A: Hosted,
-    Backend,
-    Codec = JsonCodec,
-    Authority = Infallible,
-    Snap = NoSnapshots,
-    Mig = NoMigration,
-> {
-    store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(crate) struct HostedAggregate<A: Hosted, Backend, Codec = JsonCodec, Snap = NoSnapshots> {
+    store_family: Arc<FamilyPort<Backend, Codec>>,
     family_override: Option<ProtocolName>,
     namespace_override: Option<Namespace>,
     directory: DirectoryConfig,
@@ -239,29 +231,25 @@ pub(crate) struct HostedAggregate<
     routed: ForwardedCommands<Entities<A>>,
 }
 
-impl<A, Backend, Codec, Authority, Snap, Mig, Identity> Registration<Identity>
-    for HostedAggregate<A, Backend, Codec, Authority, Snap, Mig>
+impl<A, Backend, Codec, Snap, Identity> Registration<Identity>
+    for HostedAggregate<A, Backend, Codec, Snap>
 where
     A: Hosted,
     Backend: DurableStoreBackend,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: MigrationSupport<Authority>,
     Identity: AppIdentity,
 {
     type Started = Entities<A>;
 }
 
-impl<A, Backend, Codec, Authority, Snap, Mig, Identity> StartEntry<Identity>
-    for HostedAggregate<A, Backend, Codec, Authority, Snap, Mig>
+impl<A, Backend, Codec, Snap, Identity> StartEntry<Identity>
+    for HostedAggregate<A, Backend, Codec, Snap>
 where
     A: Hosted,
     Backend: DurableStoreBackend,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: MigrationSupport<Authority>,
     Identity: AppIdentity,
 {
     fn keys() -> Vec<EntryKey> {
@@ -269,14 +257,12 @@ where
     }
 
     fn store_claims(&self) -> Vec<StoreClaim> {
-        family_claim(
+        vec![family_claim(
             &self.store_family.streams,
             type_name::<A>(),
             self.family_override.clone(),
             self.namespace_override.clone(),
-        )
-        .into_iter()
-        .collect()
+        )]
     }
 
     async fn start(
@@ -394,13 +380,11 @@ impl<A: Hosted, Snap> IntoAggregateHosting for AggregateHosting<A, Snap> {
     private_bounds,
     reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-impl<Backend, Codec, Authority, Mig, IdentityState>
-    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
+impl<Backend, Codec, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     IdentityState: ApplicationIdentity,
 {
     /// Host an event-sourced aggregate on this application's store, one serialized actor per
@@ -419,8 +403,6 @@ where
         Host: IntoAggregateHosting,
         Host::Snapshots: SnapshotPolicy<Backend, Host::Aggregate, Codec>,
         Codec: EventCodec<Host::Aggregate>,
-        Authority: Assignments<IdOf<Host::Aggregate>>,
-        Mig: MigrationSupport<Authority>,
     {
         let hosted = aggregate.into_hosting().hosted_on(&self.store.configured);
         self.start(hosted).await

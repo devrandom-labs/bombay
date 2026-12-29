@@ -5,9 +5,6 @@ use core::convert::Infallible;
 use behavior::Never;
 
 mod capabilities;
-pub mod conformance;
-#[cfg(test)]
-mod identity_receipts;
 #[cfg(all(feature = "remote", not(bombay_layer_check)))]
 mod mesh;
 #[cfg(all(feature = "remote", not(bombay_layer_check)))]

@@ -112,23 +112,6 @@ mod local;
 pub mod identity {
     pub use crate::local::identity::Identity;
 }
-/// In-memory placement authority, live grants and restore checks for the contracts in
-/// [`ports::placement`].
-pub mod placement {
-    pub use crate::local::active_grant::{
-        ActiveGrantConfig, ActiveGrantError, ActiveGrantTable, AdvertisementGrantCheck,
-        ClaimStanding, GrantRenewalError, ReconcileOutcome, ReservedScopeSlot, RetirementPace,
-        SlotPromotionError,
-    };
-    pub use crate::local::placement_memory::{
-        AuthorityClockError, DurableAssignmentConfig, InMemoryPlacementAuthority,
-        InMemoryPlacementConfig,
-    };
-    pub use crate::local::placement_mode::PlacementAuthorityMode;
-    pub use crate::local::restore_gate::verify_restore;
-    pub use crate::local::static_membership::StaticMembership;
-    pub use crate::local::storm_limiter::{SharedStormLimiter, StormReservation};
-}
 pub use capabilities::interpreters::{
     ExternalRequest, Interpreted, InterpreterFactory, NativeHost, Runtime,
 };
@@ -174,14 +157,14 @@ pub mod remote {
         CarrierRotationError, CollectedCommand, CollectedFanOut, CollectedQuery, CollectedRead,
         CollectionCompleteness, CollectorDecision, CommandExpectedEpoch, CommittedFraming,
         CommittedReplyFrame, CompatibilityRefusal, CompatibilityRequirement, ConnectEndpoints,
-        ConnectStrategy, ConnectionEndpoints, ControllerAuthorityFallback, DEFAULT_CALL_TIMEOUT,
-        DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_DISCOVERY_TTL_MILLIS, DEFAULT_MAX_DIALED_SESSIONS,
-        DEFAULT_MESH_WIRE_LIMITS, DecodedReplyFrame, DeploymentId, DialError, DirectRoute,
-        DiscoveryEpoch, DiscoveryPublishPhase, DuplicateResponderPolicy, EndpointSelectionReport,
-        EnvelopeError, EvictionReport, ExpectedEpoch, FanOutCaller, FanOutCollector,
-        FanOutDecision, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome,
-        FanOutTargetPolicy, ForwardingConfig, ForwardingConfigError, ForwardingHop,
-        ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
+        ConnectStrategy, ConnectionEndpoints, DEFAULT_CALL_TIMEOUT, DEFAULT_DISCOVERY_TIMEOUT,
+        DEFAULT_DISCOVERY_TTL_MILLIS, DEFAULT_MAX_DIALED_SESSIONS, DEFAULT_MESH_WIRE_LIMITS,
+        DecodedReplyFrame, DeploymentId, DialError, DirectRoute, DiscoveryEpoch,
+        DiscoveryPublishPhase, DuplicateResponderPolicy, EndpointSelectionReport, EnvelopeError,
+        EvictionReport, ExpectedEpoch, FanOutCaller, FanOutCollector, FanOutDecision,
+        FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome, FanOutTargetPolicy,
+        ForwardingConfig, ForwardingConfigError, ForwardingHop, ForwardingLimits,
+        ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
         HIGH_ASSURANCE_MESH_WIRE_LIMITS, HostingGrant, IdentityStartupError, InboundCall,
         InboundJobDelivery, IssuerAuthority, JOB_WIRE_SCHEMA_VERSION, JobDeliveryOutcome,
         JobExposure, JobPeerResolver, JobResponder, JobRouteError, JobTransportConfigError,
@@ -191,18 +174,16 @@ pub mod remote {
         MeshIdentity, MeshStartupError, MeshWireLimits, MilestoneMode, Network, NetworkLayout,
         NetworkLayoutKind, NoCheckpoint, NodeAdvertisement, NodeAid, OperationMutability,
         OperationPermission, OverloadedReplyFrame, OwnedResponderAuthority, OwnershipEpoch,
-        PeerFanOutOutcome, PeerReadFailure, PlacedMeshConfig, PlacedMeshControl,
-        PlacedMeshControlError, PlacedMeshIdentity, PlacedProtocolBinding, PlacedSessionEnd,
-        PlacementViewConfig, PublishTopicEffect, PublisherKey, QueryCodecError,
+        PeerFanOutOutcome, PeerReadFailure, PublishTopicEffect, PublisherKey, QueryCodecError,
         QueryCollectionError, QueryFinishError, QueryKind, QueryLimits, QueryRefusal,
         QueryTargetPolicy, QueryWireDirective, QueryWireKind, ReadConsolidation, RemoteCallError,
         RemoteCaller, RemoteRefusal, RemoteUncertainty, ReplyCollector, ReplyConsolidationPolicy,
         ReplyMilestoneKind, ReplyObservation, ResolvedJobPeer, ResponderDenial,
         ResponderGrantAuthority, ResponderGrantRefusal, ResponderIdentity, ResponderKey,
         ResponderReply, RevocationFloorState, RevocationView, RouteCache, RouteCacheConfig,
-        RouteResolution, RouteTime, RouteUpdate, StartupPlacementMode, StreamTermination,
-        SubscribeTopicEffect, SubscriberOverflowNotice, SubscriberOverflowPolicy,
-        TopicAuthorityRequest, TopicCapabilityService, TopicCheckpoint, TopicCheckpointAdvance,
+        RouteResolution, RouteTime, RouteUpdate, StreamTermination, SubscribeTopicEffect,
+        SubscriberOverflowNotice, SubscriberOverflowPolicy, TopicAuthorityRequest,
+        TopicCapabilityService, TopicCheckpoint, TopicCheckpointAdvance,
         TopicCheckpointCommitError, TopicCheckpointError, TopicCheckpointExpectation,
         TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointRevisionState,
         TopicCheckpointScope, TopicConfigError, TopicContract, TopicDelivery, TopicEffectDelivery,
@@ -217,13 +198,12 @@ pub mod remote {
         TopicSubscriptionAdmission, TopicSubscriptionEnd, TopicSubscriptionId,
         TopicSubscriptionReceipt, TopicUnsubscribeReceipt, TopicUnsubscribeRefusal,
         TopicUnsubscribeUncertainty, TransportBindingCodecError, TransportBindingProof,
-        TransportBindingRefusal, TransportStartupError, UnreleasedClaim, UnsubscribeTopicEffect,
-        VerifiedReplyFrame, WireEncoding, WireExpectedEpoch, WireProfile, WireQueryDirective,
-        WireResponderGrant, WithdrawalUpdate, ZenohJobError, ZenohJobTransport,
-        decode_query_directive, decode_reply_frame, decode_responder_grant, discovery,
-        encode_query_directive, encode_responder_grant, job_key, job_protocol_name, json, key,
-        query, request_binding, tls_spki_digest, topic_wire, verify_denial_responder_grant,
-        verify_responder_grant,
+        TransportBindingRefusal, TransportStartupError, UnsubscribeTopicEffect, VerifiedReplyFrame,
+        WireEncoding, WireExpectedEpoch, WireProfile, WireQueryDirective, WireResponderGrant,
+        WithdrawalUpdate, ZenohJobError, ZenohJobTransport, decode_query_directive,
+        decode_reply_frame, decode_responder_grant, discovery, encode_query_directive,
+        encode_responder_grant, job_key, job_protocol_name, json, key, query, request_binding,
+        tls_spki_digest, topic_wire, verify_denial_responder_grant, verify_responder_grant,
     };
     pub use crate::shared_error::SharedError;
 }
@@ -251,7 +231,7 @@ pub use crate::local::stream_port::{
 pub(crate) use crate::retirement::Retirement;
 pub use crate::terminal::{
     AbandonedEntry, ActorNotificationReceipts, RetiredActor, RetiredFamily,
-    RetirementNotificationError, RetirementPhase, ShutdownReport,
+    RetirementNotificationError, RetirementPhase, ShutdownReport, ShutdownStanding,
 };
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use crate::topology::Hosts;
@@ -314,10 +294,10 @@ pub mod prelude {
         ForwardCalls, InitialTick, IntoMethodAnswer, KeyRetentionPolicy, KeyedPoolRef,
         LocalCallError, LocalTrySendError, MailAddr, MethodCalls, OpenApp, PeriodicActor,
         PipeRefusal, RegisteredActor, Reply, ReplyHandle, ReplyToCaller, RunningApp,
-        SettlementFailure, ShutdownError, ShutdownReport, ShutdownSignal, Snapshot, SnapshotReader,
-        SnapshotWriter, StartedChild, StartupError, StopHandle, StreamSubscription,
-        StreamSubscriptionFactory, Supervised, TryTellCalls, VirtualActorPolicy,
-        VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
+        SettlementFailure, ShutdownError, ShutdownReport, ShutdownSignal, ShutdownStanding,
+        Snapshot, SnapshotReader, SnapshotWriter, StartedChild, StartupError, StopHandle,
+        StreamSubscription, StreamSubscriptionFactory, Supervised, TryTellCalls,
+        VirtualActorPolicy, VirtualActorRecovery, VirtualActors, VirtualActorsSpec,
     };
     pub use crate::{
         ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState,

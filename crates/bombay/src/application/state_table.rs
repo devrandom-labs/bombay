@@ -3,7 +3,6 @@
 mod custodian;
 
 use core::any::type_name;
-use core::convert::Infallible;
 use core::marker::PhantomData;
 use std::sync::Arc;
 
@@ -21,8 +20,7 @@ use crate::durable::state_table::{
     InvalidStateTableKey, StateTable, StateTableHosting, StateTableSchema, TableCapacity,
 };
 use crate::durable::{
-    ConfiguredStore, DurableStoreBackend, NoMigration, ShardMetaError, SharedError,
-    StoreFaultEscalation,
+    ConfiguredStore, DurableStoreBackend, ShardMetaError, SharedError, StoreFaultEscalation,
 };
 use crate::terminal::ShutdownReport;
 
@@ -32,26 +30,17 @@ pub(super) use custodian::{ServedTable, TableOpening};
 pub(crate) struct StateTableSlotKey<T>(PhantomData<fn() -> T>);
 
 /// One operational state table, hosted on one store.
-pub(crate) struct HostedStateTable<
-    T: StateTableSchema,
-    Backend,
-    Codec = JsonCodec,
-    Authority = Infallible,
-    Mig = NoMigration,
-> {
-    store_family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(crate) struct HostedStateTable<T: StateTableSchema, Backend, Codec = JsonCodec> {
+    store_family: Arc<FamilyPort<Backend, Codec>>,
     hosting: StateTableHosting<T>,
     resolved_key: Result<StreamKey, InvalidStateTableKey>,
 }
 
-impl<T, Backend, Codec, Authority, Mig> HostedStateTable<T, Backend, Codec, Authority, Mig>
+impl<T, Backend, Codec> HostedStateTable<T, Backend, Codec>
 where
     T: StateTableSchema,
 {
-    fn new(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: StateTableHosting<T>,
-    ) -> Self {
+    fn new(store: &ConfiguredStore<Backend, Codec>, hosting: StateTableHosting<T>) -> Self {
         let resolved_key = hosting.resolve_table_key(&store.family.streams);
         Self {
             store_family: Arc::clone(&store.family),
@@ -133,27 +122,21 @@ impl StateTableRefusal {
     }
 }
 
-impl<T, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
-    for HostedStateTable<T, Backend, Codec, Authority, Mig>
+impl<T, Backend, Codec, Identity> Registration<Identity> for HostedStateTable<T, Backend, Codec>
 where
     T: StateTableSchema,
     Backend: StateTableStore + 'static,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     type Started = StateTable<T>;
 }
 
-impl<T, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
-    for HostedStateTable<T, Backend, Codec, Authority, Mig>
+impl<T, Backend, Codec, Identity> StartEntry<Identity> for HostedStateTable<T, Backend, Codec>
 where
     T: StateTableSchema,
     Backend: StateTableStore + 'static,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     Identity: AppIdentity,
 {
     fn keys() -> Vec<EntryKey> {
@@ -205,13 +188,11 @@ where
     private_bounds,
     reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-impl<Backend, Codec, Authority, Mig, IdentityState>
-    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
+impl<Backend, Codec, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
-    Authority: Send + Sync + 'static,
-    Mig: 'static,
     IdentityState: ApplicationIdentity,
 {
     /// Host operational state table `T` on this application's store.

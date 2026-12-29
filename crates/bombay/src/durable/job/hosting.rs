@@ -194,9 +194,9 @@ where
     Q: JobQueueSchema<Payload: Serialize + DeserializeOwned>,
     Worker: JobWorker<Q>,
 {
-    pub(crate) fn open<Backend, Codec, Authority>(
+    pub(crate) fn open<Backend, Codec>(
         self,
-        context: JobQueueContext<'_, Backend, Codec, Authority>,
+        context: JobQueueContext<'_, Backend, Codec>,
     ) -> Result<OpenedJobQueue<Q, Worker, Sources, Backend, Codec>, InvalidJobQueue>
     where
         Backend: DurableStoreBackend,
@@ -293,10 +293,10 @@ impl<Q: JobQueueSchema, Worker, Sources> fmt::Debug for JobQueueHosting<Q, Worke
 }
 
 /// What the application gives a queue it starts.
-pub(crate) struct JobQueueContext<'app, Backend, Codec, Authority> {
+pub(crate) struct JobQueueContext<'app, Backend, Codec> {
     pub(crate) store: Store<Backend>,
     pub(crate) codec: Arc<Codec>,
-    pub(crate) streams: &'app Streams<Authority>,
+    pub(crate) streams: &'app Streams,
     pub(crate) keys: JobQueueKeys,
     pub(crate) callers: TableRoute,
     /// The runner's own share of the table's slots, so that callers cannot delay a renewal.

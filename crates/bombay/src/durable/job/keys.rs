@@ -28,9 +28,7 @@ pub(crate) struct JobQueueKeys {
 
 impl JobQueueKeys {
     /// The durable names of queue `Q` in a store addressed by `streams`.
-    pub(crate) fn of_schema<Q: JobQueueSchema, Authority>(
-        streams: &Streams<Authority>,
-    ) -> Result<Self, InvalidJobQueue> {
+    pub(crate) fn of_schema<Q: JobQueueSchema>(streams: &Streams) -> Result<Self, InvalidJobQueue> {
         let name = JobQueueName::new(Q::NAME).map_err(|cause| InvalidJobQueue::Name {
             raw: Q::NAME,
             cause,
@@ -38,15 +36,12 @@ impl JobQueueKeys {
         Self::of(&name, streams)
     }
 
-    pub(crate) fn of<Authority>(
-        queue: &JobQueueName,
-        streams: &Streams<Authority>,
-    ) -> Result<Self, InvalidJobQueue> {
+    pub(crate) fn of(queue: &JobQueueName, streams: &Streams) -> Result<Self, InvalidJobQueue> {
         let name = ProtocolName::try_from(Box::<str>::from(queue.as_str()))
             .map_err(InvalidJobQueue::Identity)?;
         let scope = match streams {
             Streams::Dedicated => None,
-            Streams::Shared { namespace, .. } => Some(namespace.with_family(name.clone())),
+            Streams::Shared(namespace) => Some(namespace.with_family(name.clone())),
         };
         let table = unprojected_table_key(&name, streams, scope.as_ref())?;
         let mut checkpoint =

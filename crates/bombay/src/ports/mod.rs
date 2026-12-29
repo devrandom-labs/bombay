@@ -6,9 +6,6 @@ pub mod identity;
 /// Durable job queue storage, clock, and worker contracts.
 pub mod job;
 
-/// Placement authority, cluster membership, migration, restore, and storm-limit ports.
-pub mod placement;
-
 /// Thin Erlang-Port-style OS child process group value types, commands, and events (`B7`).
 pub mod process;
 

@@ -105,9 +105,7 @@ impl<State, Rejection> From<Decision<State, Rejection>> for ForwardedDecision<St
 pub(crate) fn wire_family<A: Hosted>(addressing: &StreamAddressing) -> Box<str> {
     let name = match addressing {
         StreamAddressing::DedicatedFamily(name) => name.as_str(),
-        StreamAddressing::Dedicated
-        | StreamAddressing::Namespaced(_)
-        | StreamAddressing::AssignedExisting => type_name::<A>(),
+        StreamAddressing::Dedicated | StreamAddressing::Namespaced(_) => type_name::<A>(),
     };
     // No durable state has such a name, because a slash does not parse as a `ProtocolName`.
     format!("aggregate/{name}").into()

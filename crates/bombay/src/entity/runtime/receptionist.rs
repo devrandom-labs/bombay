@@ -92,15 +92,18 @@ where
         .await;
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the ordered processing barrier has no production caller since planned migration left (#1070); the entity whitebox suites settle residents through it"
+        )
+    )]
     pub(crate) async fn barrier(&self, entity_id: &EntityId<Id>) -> Result<(), BarrierPending> {
         EntityRuntime {
             inner: Arc::clone(&self.inner),
         }
         .barrier(entity_id)
         .await
-    }
-
-    pub(crate) fn port(&self) -> &Port {
-        &self.inner.port
     }
 }

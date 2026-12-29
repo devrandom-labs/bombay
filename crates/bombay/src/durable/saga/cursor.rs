@@ -42,7 +42,7 @@ pub(crate) struct CursorKeys {
 }
 
 impl CursorKeys {
-    pub(crate) fn of<Authority>(streams: &Streams<Authority>, family: &ProtocolName) -> Self {
+    pub(crate) fn of(streams: &Streams, family: &ProtocolName) -> Self {
         let partition = family_partition(streams, family).stream_key_for_entity_id(&[]);
         let scoped = |prefix: &[u8]| {
             let mut key = prefix.to_vec();

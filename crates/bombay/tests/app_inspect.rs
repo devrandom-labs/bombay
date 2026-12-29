@@ -1026,6 +1026,13 @@ async fn open_app_launches_raw_behaviors_and_circuit_breakers_without_optional_f
     assert!(format!("{breaker:?}").starts_with("BreakerRef { breaker: "));
     assert_eq!(reader.read().nodes.len(), 2);
     assert_eq!(reader.read().nodes[0].kind, ActorNodeKind::Launched);
+    assert_eq!(
+        reader.read().nodes[1].kind,
+        ActorNodeKind::CircuitBreaker {
+            threshold: 2,
+            reset_after: Duration::from_millis(30),
+        }
+    );
 
     let running = app.ready().await.expect("app ready");
     let echoed = within(

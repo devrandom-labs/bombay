@@ -12,6 +12,7 @@ use tokio::sync::{MutexGuard, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use zenoh::query::{Query, Queryable};
 
+use super::super::discovery_publish::{DiscoveryPublishPhase, next_advertisement_version};
 use super::super::envelope::{self, DecodedTypedRequest, EnvelopeError};
 use super::super::ingress::Charged;
 use super::super::json;
@@ -20,7 +21,6 @@ use super::super::mesh::{
     RouteCompleteness, check_request_authority_revision, retaining,
 };
 use super::super::peer_discovery::{DiscoveryPublication, DiscoveryWithdrawnError};
-use super::super::placement::{DiscoveryPublishPhase, next_advertisement_version};
 use super::wire::{
     JOB_DELIVER_OPERATION, ReceivedJob, WireJobReply, WireJobRequest, is_job_protocol,
 };

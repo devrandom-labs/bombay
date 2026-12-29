@@ -15,17 +15,13 @@ use super::shard_transport::{MeshedGroups, ShardResponder};
 use super::store_state::ApplicationStore;
 use super::{App, Custody, NoIdentity, OpenApp, RunningApp};
 #[cfg(feature = "durable")]
-use crate::domain::placement::Holder;
-#[cfg(feature = "durable")]
 use crate::durable::sharding::{MemberAddress, ShardGroups};
-#[cfg(feature = "durable")]
-use crate::entity::HostIdentity;
 use crate::ports::identity::{AdvertisedProtocol, DeploymentMode, ForwardingSupport, NodeAid};
 use crate::remote_adapter::{
     CarrierRotationError, DeferredTopicGate, DialError, ExposedProtocol, FanOutCaller,
     ForwardingConfig, ForwardingMode, Mesh, MeshControl, MeshIdentity, MeshStartupError,
-    NetworkLayoutKind, OutboundMesh, OutboundMeshPool, PendingExposure, PlacedSessionEnd,
-    RemoteCaller, RemoteRefusal, Responder,
+    NetworkLayoutKind, OutboundMesh, OutboundMeshPool, PendingExposure, RemoteCaller,
+    RemoteRefusal, Responder,
 };
 use crate::terminal::ShutdownReport;
 
@@ -282,18 +278,6 @@ impl<Id: MeshIdentity> AppIdentity for HasIdentity<Id> {
         })
     }
 
-    #[cfg(feature = "durable")]
-    fn host_identity(opened: &OpenedMesh<Id>) -> Option<Arc<HostIdentity>> {
-        let identity = opened.mesh.identity();
-        Some(Arc::new(HostIdentity {
-            deployment: identity.deployment().clone(),
-            holder: Holder {
-                node: identity.node_aid().clone(),
-                runtime: opened.mesh.runtime().clone(),
-            },
-        }))
-    }
-
     async fn host<'a>(
         opened: &'a mut OpenedMesh<Id>,
         custody: &'a mut Custody,
@@ -354,8 +338,6 @@ impl<Id: MeshIdentity> AppIdentity for HasIdentity<Id> {
                 PendingRoute::TopicGate(_) => None,
             })
             .collect();
-        // Caller-only nodes bind their placement session too (`PLACE-05`).
-        opened.mesh.prepare_placed_session(&advertised).await?;
         let mut routes = HeldRoutes::default();
         let published = opened.publish_or_abandon(advertised, &mut routes).await;
         if let Err(mut unheld) = lease.hold(routes).await {
@@ -557,25 +539,11 @@ fn fan_out_ref<A: RemoteFanOutProtocol>(
 
 /// Take back everything a refused publication had declared.
 async fn abandon<Id: MeshIdentity>(mesh: &Mesh<Id>, routes: &mut HeldRoutes) {
-    // Fence new acquisitions before the unbounded route drain below; installed grants
-    // stay live while routes drain under them.
-    mesh.end_placed_session(PlacedSessionEnd::Abandoned);
     // Every route and any activated deferred topic admission gate stops serving and
-    // drains before the grants are released, so no call admitted under them runs once
-    // a peer can acquire the scope; withdrawing waits on each serving task even when
-    // undeclaring fails.
+    // drains; withdrawing waits on each serving task even when undeclaring fails.
     routes.withdraw(mesh).await;
     routes.record(mesh.close_topics().await);
-    mesh.abandon_placed_session().await;
 }
-
-#[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
-#[path = "../../tests/application_remote_whitebox/mod.rs"]
-mod tests;
-
-#[cfg(all(test, not(bombay_layer_check)))]
-#[path = "../../tests/application_remote_whitebox/abandon_order.rs"]
-mod abandon_order_tests;
 
 #[cfg(all(test, not(bombay_layer_check)))]
 #[path = "../../tests/application_remote_whitebox/own_node.rs"]

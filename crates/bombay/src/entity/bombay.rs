@@ -212,20 +212,11 @@ struct WorkLaunch {
 #[cfg(feature = "durable")]
 pub struct HydrationHost(());
 
-#[cfg(feature = "durable")]
-#[derive(Clone, Debug)]
-pub(crate) struct HostIdentity {
-    pub(crate) deployment: crate::ports::identity::DeploymentId,
-    pub(crate) holder: crate::domain::placement::Holder,
-}
-
 #[derive(Clone)]
 pub(crate) struct EntityHost {
     pub(crate) allocations: ApplicationAddresses,
     pub(crate) executor: Handle,
     pub(crate) mailbox_capacity: MailboxCapacity,
-    #[cfg(feature = "durable")]
-    pub(crate) identity: Option<Arc<HostIdentity>>,
 }
 
 #[cfg(feature = "durable")]
@@ -237,7 +228,6 @@ pub(crate) struct EntityWork {
     jobs: Arc<FamilyJobs>,
     activity: Arc<ResidentActivity>,
     pub(super) scans: Scans,
-    pub(super) identity: Option<Arc<HostIdentity>>,
 }
 
 #[cfg(feature = "durable")]
@@ -322,8 +312,6 @@ where
     mailbox_capacity: MailboxCapacity,
     self_exit_target: Option<Arc<OnceLock<Weak<Entities<D>>>>>,
     #[cfg(feature = "durable")]
-    pub(super) identity: Option<Arc<HostIdentity>>,
-    #[cfg(feature = "durable")]
     family: Option<Weak<dyn DurableFamilyControl<D::Id>>>,
 }
 
@@ -344,8 +332,6 @@ where
             executor: self.executor.clone(),
             mailbox_capacity: self.mailbox_capacity,
             self_exit_target: self.self_exit_target.clone(),
-            #[cfg(feature = "durable")]
-            identity: self.identity.clone(),
             #[cfg(feature = "durable")]
             family: self.family.clone(),
         }
@@ -377,8 +363,6 @@ where
         mailbox_capacity,
         self_exit_target: None,
         #[cfg(feature = "durable")]
-        identity: None,
-        #[cfg(feature = "durable")]
         family: None,
     }
 }
@@ -394,12 +378,6 @@ where
         self.self_exit_target = Some(target);
         self
     }
-    #[cfg(feature = "durable")]
-    pub(super) fn with_identity(mut self, identity: Option<Arc<HostIdentity>>) -> Self {
-        self.identity = identity;
-        self
-    }
-
     #[cfg(feature = "durable")]
     pub(super) fn bind_family(mut self, family: Weak<dyn DurableFamilyControl<D::Id>>) -> Self {
         self.family = Some(family);
@@ -554,7 +532,6 @@ where
                 executor: self.executor.clone(),
                 jobs: binding.jobs,
                 activity,
-                identity: self.identity.clone(),
                 scans: Scans {
                     permits: Arc::clone(&self.hydrations),
                     metrics: Arc::clone(&self.metrics),

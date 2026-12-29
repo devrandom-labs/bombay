@@ -26,8 +26,7 @@ use super::durable::BarrierPending;
 use super::task_group::EntityTaskGroup;
 use super::{
     ActivationId, DirectoryConfig, DirectoryError, DispatchId, DrainFailure, DrainStage, EntityId,
-    FailedDelivery, LifecycleEdge, LifecyclePhase, LocalDirectory, Refusal, RetirementMode,
-    SlotEffect, SlotEvent, TransitionEvidence,
+    FailedDelivery, LocalDirectory, Refusal, RetirementMode, SlotEffect, SlotEvent,
 };
 
 mod dispatch;
@@ -302,37 +301,6 @@ type RuntimeSlot<Id, Command, Port> = Slot<
     <Port as LocalEntityRuntime<Id, Command>>::Lease,
 >;
 
-/// Classify one installed drain or revoke decision for the exact `requested` incarnation.
-///
-/// `Activating` and `AlreadyRetiring` name the requested incarnation only; a
-/// replacement installed under another activation reads as `Gone`.
-fn revocation(
-    evidence: TransitionEvidence,
-    phase: LifecyclePhase,
-    installed: Option<ActivationId>,
-    requested: ActivationId,
-) -> Revocation {
-    if let TransitionEvidence::Traversed(LifecycleEdge::BeginDrain | LifecycleEdge::Revoke) =
-        evidence
-    {
-        return Revocation::Begun;
-    }
-    if installed != Some(requested) {
-        return Revocation::Gone;
-    }
-    match phase {
-        LifecyclePhase::Activating => Revocation::Activating,
-        LifecyclePhase::Draining | LifecyclePhase::Retiring => Revocation::AlreadyRetiring,
-        LifecyclePhase::Inactive | LifecyclePhase::Active => Revocation::Gone,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum RetirementRequest {
-    Drain,
-    Revoke,
-}
-
 enum EntityAdmission {
     Open,
     Closed,
@@ -404,6 +372,7 @@ where
         }
     }
 
+    #[cfg(test)]
     pub(super) const fn runtime(&self) -> &Arc<Runtime<Id, Command, Port>> {
         &self.inner
     }
@@ -570,6 +539,13 @@ where
     /// # Errors
     /// Returns the exact [`BarrierPending`] stage that has not settled.
     #[cfg(feature = "durable")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the ordered processing barrier has no production caller since planned migration left (#1070); the entity whitebox suites settle residents through it"
+        )
+    )]
     pub(crate) async fn barrier(&self, entity_id: &EntityId<Id>) -> Result<(), BarrierPending> {
         let settlement = {
             let admission = self
@@ -630,51 +606,9 @@ where
         }
     }
 
+    #[cfg(test)]
     pub(super) const fn port(&self) -> &Port {
         &self.port
-    }
-
-    pub(super) fn drain_activation(
-        self: &Arc<Self>,
-        id: &EntityId<Id>,
-        activation: ActivationId,
-    ) -> Revocation {
-        self.retire_activation(id, activation, RetirementRequest::Drain)
-    }
-
-    pub(super) fn revoke_activation(
-        self: &Arc<Self>,
-        id: &EntityId<Id>,
-        activation: ActivationId,
-    ) -> Revocation {
-        self.retire_activation(id, activation, RetirementRequest::Revoke)
-    }
-
-    fn retire_activation(
-        self: &Arc<Self>,
-        id: &EntityId<Id>,
-        activation: ActivationId,
-        request: RetirementRequest,
-    ) -> Revocation {
-        let admission = self
-            .admission
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if matches!(*admission, EntityAdmission::Closed) {
-            return Revocation::ShuttingDown;
-        }
-        let decision = match request {
-            RetirementRequest::Drain => self.directory.begin_drain(id, activation),
-            RetirementRequest::Revoke => self.directory.revoke(id, activation),
-        };
-        let revocation = revocation(
-            decision.evidence,
-            decision.phase,
-            decision.activation_id,
-            activation,
-        );
-        self.interpret(decision);
-        revocation
     }
 
     fn interpret(

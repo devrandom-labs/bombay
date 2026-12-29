@@ -11,7 +11,6 @@ use crate::entity::{EntityId, Scans};
 
 use super::super::command::PrepareError;
 use super::super::ledger::{self, Point};
-use super::super::placement::Assignments;
 use super::super::replay::{self, ReplayError, SnapshotPolicy};
 use super::super::sharding::TurnSeat;
 use super::super::{DurableStoreBackend, EventCodec, Hosted, HostingEpoch, VersionedState};
@@ -20,14 +19,12 @@ use super::{
     RunPointMode, Session, Writer,
 };
 
-impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> Mnesis<Backend, A, Codec, Snap>
 where
     Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: 'static,
 {
     pub(in crate::durable) async fn read_run_point(
         &self,
@@ -69,7 +66,7 @@ where
         seat: &TurnSeat,
         progress: &ProgressOf<A>,
     ) -> RunOf<A> {
-        let observed = match self.observe(&session.id, &session.stream, progress).await {
+        let observed = match self.observe(&session.stream).await {
             Ok(observed) => observed,
             Err(result) => return Run::Done(result),
         };
@@ -126,7 +123,7 @@ where
         seat: &TurnSeat,
         progress: &ProgressOf<A>,
     ) -> RunOf<A> {
-        let observed = match self.observe(&session.id, &session.stream, progress).await {
+        let observed = match self.observe(&session.stream).await {
             Ok(observed) => observed,
             Err(result) => return Run::Done(result),
         };
@@ -154,15 +151,11 @@ where
         }
     }
 
-    /// One coherent point read of the stream's epoch and head, after the scope check.
+    /// One coherent point read of the stream's epoch and head.
     async fn observe(
         &self,
-        id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
-        progress: &ProgressOf<A>,
     ) -> Result<PolicyRead<Backend::AllPosition>, Resolution<A>> {
-        self.check_scope(id, progress.host())
-            .map_err(Resolution::Authority)?;
         ledger::read_policy(self.family.store.raw(), stream, None)
             .await
             .map_err(Resolution::from)
@@ -205,7 +198,6 @@ where
         scans: &Scans,
     ) -> Result<(), RunOf<A>> {
         Self::check_writer(writer, fresh.epoch, fresh.head)?;
-        self.admit(&mut writer.claim).await?;
         writer.discard_behind_floor();
         match &writer.cache {
             Cache::Ready(_) => return Ok(()),

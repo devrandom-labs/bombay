@@ -91,7 +91,7 @@ pub(crate) struct LoggedEvent<'log, Codec> {
 /// The sources of one queue as a type-level list, the latest first.
 pub(crate) trait JobSources<Q: JobQueueSchema, Codec>: Send + Sync + 'static {
     /// The partition of the log each source reads, in list order.
-    fn partitions<Authority>(&self, streams: &Streams<Authority>) -> Vec<StreamAddressing>;
+    fn partitions(&self, streams: &Streams) -> Vec<StreamAddressing>;
 
     /// The changes the source at `position` of the list derives from `event`.
     fn changes(
@@ -102,7 +102,7 @@ pub(crate) trait JobSources<Q: JobQueueSchema, Codec>: Send + Sync + 'static {
 }
 
 impl<Q: JobQueueSchema, Codec> JobSources<Q, Codec> for () {
-    fn partitions<Authority>(&self, _streams: &Streams<Authority>) -> Vec<StreamAddressing> {
+    fn partitions(&self, _streams: &Streams) -> Vec<StreamAddressing> {
         Vec::new()
     }
 
@@ -123,7 +123,7 @@ where
     Codec: OwningCodec<EventOf<A>>,
     Rest: JobSources<Q, Codec>,
 {
-    fn partitions<Authority>(&self, streams: &Streams<Authority>) -> Vec<StreamAddressing> {
+    fn partitions(&self, streams: &Streams) -> Vec<StreamAddressing> {
         let own = match &self.0.streams {
             FedStreams::Hosted(addressing) => addressing.clone(),
             FedStreams::Family(family) => family_partition(streams, family),

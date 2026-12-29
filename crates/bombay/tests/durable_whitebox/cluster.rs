@@ -137,7 +137,7 @@ pub(crate) fn serve_layout(custodians: &mut JoinSet<()>, shared: &SharedStore) -
 }
 
 fn layout_table() -> StreamKey {
-    SystemTable::ShardMeta.key(&Streams::<()>::Dedicated)
+    SystemTable::ShardMeta.key(&Streams::Dedicated)
 }
 
 /// The part of an ID before the slash, which keeps a tenant's entities together.
@@ -334,7 +334,7 @@ impl Node {
             Placement::Local(layout) => ShardPlacement::Local(*layout),
             Placement::Clustered(config) => {
                 let mut system = |table: SystemTable| {
-                    let key = table.key(&Streams::<()>::Dedicated);
+                    let key = table.key(&Streams::Dedicated);
                     serve_table(&mut custodians, &store, key, &monitor)
                 };
                 let tables = ShardTables {
@@ -483,7 +483,6 @@ fn host<M: DurableState>(hosting: DurableStateHosting<M>, parts: StateParts) -> 
             allocations: allocations.clone(),
             executor: Handle::current(),
             mailbox_capacity: MailboxCapacity::default(),
-            identity: None,
         },
     );
     let states = StateEntities::new(residents.entities(), port, allocations);

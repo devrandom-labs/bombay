@@ -629,6 +629,8 @@ async fn one_node_refuses_rows_of_two_shards_as_a_cluster_would() {
         .unwrap();
     let app = app.ready().await.unwrap();
     let runs = AtomicU32::new(0);
+    // Opening the store recorded its format.
+    let written_before = script.table_writes();
 
     let refused = app
         .transaction()
@@ -644,7 +646,7 @@ async fn one_node_refuses_rows_of_two_shards_as_a_cluster_would() {
     };
     assert_ne!(first, second);
     assert_eq!(runs.load(Ordering::Acquire), 0);
-    assert_eq!(script.table_writes(), 0);
+    assert_eq!(script.table_writes(), written_before);
 
     // The wallets of a tenant name one shard key, so the same transaction runs.
     let ids = [wallet(1), wallet(2)];

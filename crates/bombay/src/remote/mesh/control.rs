@@ -341,7 +341,7 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     /// This run of the node, as its peers name it.
     #[cfg(all(test, not(bombay_layer_check)))]
     pub(crate) fn runtime(&self) -> &RuntimeSessionId {
-        self.mesh.runtime()
+        self.mesh.runtime_ref()
     }
 
     /// The worker that sends each job to the peer `resolver` names, over this

@@ -44,7 +44,6 @@ impl Wallets {
                 allocations: allocations.clone(),
                 executor: Handle::current(),
                 mailbox_capacity: MailboxCapacity::default(),
-                identity: None,
             },
         );
         let family = HostedFamily::new(residents.entities(), port, allocations);

@@ -1649,29 +1649,14 @@ async fn multi_protocol_app_isolates_exposed_protocols_and_unexposed_local_actor
 
 #[cfg(feature = "durable")]
 mod durable_cohosting {
-    use core::future::{Future, ready};
-    use core::num::NonZeroU64;
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::{Arc, Mutex};
 
-    use bombay::durable::placement::{
-        Affinity, Assignment, AssignmentRequest, Assignments, AuthorityTime, AuthorityView,
-        Candidacy, Candidate, Durability, FamilyPolicy, Holder as PlacementHolder, Ownership,
-        PlacementClaim, PlacementMode, PlacementPolicy, PlacementRead, PlacementRequest,
-        PlacementRow, PlacementScope, ReplicationMode, Resources,
-    };
-    use bombay::durable::{
-        AssignedKeys, Decision, EntityRef, HostingEpoch, Namespace, StoreConfig,
-    };
-    use bombay::entity::EntityId;
-    use bombay::ports::identity::{
-        AuthorizationDenial, DeploymentId, EvidenceClaims, IdentityAssurance, NodeAid,
-        PrincipalAid, ProtectionInput, ProtocolName, RequestBinding, RuntimeSessionId,
-        ScopedActorId, TenantId, VerificationFailure, VerificationInput,
-    };
+    use std::collections::BTreeMap;
+
+    use bombay::durable::{Decision, EntityRef, Namespace, StoreConfig};
+    use bombay::ports::identity::{PrincipalAid, ProtocolName, TenantId};
     use bombay::prelude::*;
-    use bombay::remote::{MeshIdentity, Network, RemoteRefusal, RemoteUncertainty};
-    use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
+    use bombay::remote::{RemoteRefusal, RemoteUncertainty};
+    use bombay::testing::SimulatedMeshIdentity;
     use bombay::{ActorFailureAssessment, RetirementAssessment};
     use bombay_durable_drivers::memory::InMemoryStore;
     use mnesis::{AggregateState, DomainEvent, Events, Handle};
@@ -1768,319 +1753,6 @@ mod durable_cohosting {
         account: String,
         action: VaultAction,
         reply: oneshot::Sender<Result<u64, VaultGatewayError>>,
-    }
-
-    struct EntityPlacementState {
-        row: PlacementRow,
-        pending: Option<Assignment>,
-    }
-
-    struct AuthorityLedger {
-        namespace: Namespace,
-        family: ProtocolName,
-        entities: BTreeMap<ScopedActorId, EntityPlacementState>,
-        observed_holders: Vec<PlacementHolder>,
-    }
-
-    #[derive(Debug, thiserror::Error)]
-    enum RecordingAuthorityError {
-        #[error("placement scope error: {0}")]
-        Scope(String),
-        #[error("assignment rejected: {0}")]
-        Assignment(String),
-        #[error("confirmation mismatch")]
-        Confirmation,
-        #[error("observation mismatch")]
-        Observation,
-    }
-
-    #[derive(Clone)]
-    struct RecordingAuthority {
-        ledger: Arc<Mutex<AuthorityLedger>>,
-    }
-
-    impl RecordingAuthority {
-        fn new(namespace: Namespace, family: ProtocolName) -> Self {
-            Self {
-                ledger: Arc::new(Mutex::new(AuthorityLedger {
-                    namespace,
-                    family,
-                    entities: BTreeMap::new(),
-                    observed_holders: Vec::new(),
-                })),
-            }
-        }
-
-        fn observed_holders(&self) -> Vec<PlacementHolder> {
-            let ledger = self.ledger.lock().expect("authority ledger lock");
-            ledger.observed_holders.clone()
-        }
-
-        fn held_entity_holders(&self) -> BTreeMap<ScopedActorId, PlacementHolder> {
-            let ledger = self.ledger.lock().expect("authority ledger lock");
-            ledger
-                .entities
-                .iter()
-                .filter_map(|(actor, state)| match &state.row.ownership {
-                    Ownership::Held(lease) => Some((actor.clone(), lease.holder().clone())),
-                    Ownership::Unassigned | Ownership::Vacant(_) => None,
-                })
-                .collect()
-        }
-
-        fn resolve_scope(&self, id: &str) -> Result<PlacementScope, RecordingAuthorityError> {
-            let ledger = self.ledger.lock().expect("authority ledger lock");
-            ledger
-                .namespace
-                .placement(&EntityId::new(id.to_owned()))
-                .map_err(|cause| RecordingAuthorityError::Scope(cause.to_string()))
-        }
-
-        fn reserve_entity(
-            &self,
-            request: &AssignmentRequest<'_, String>,
-        ) -> Result<Assignment, RecordingAuthorityError> {
-            let mut ledger = self.ledger.lock().expect("authority ledger lock");
-            let expected_scope = ledger
-                .namespace
-                .placement(&EntityId::new(request.id.clone()))
-                .map_err(|cause| RecordingAuthorityError::Scope(cause.to_string()))?;
-            if &expected_scope != request.scope || &ledger.family != request.family {
-                return Err(RecordingAuthorityError::Scope(
-                    "scope or family mismatch".to_owned(),
-                ));
-            }
-            ledger.observed_holders.push(request.holder.clone());
-            let family_protocol = ledger.family.clone();
-            let entry = ledger
-                .entities
-                .entry(request.scope.actor.clone())
-                .or_insert_with(|| EntityPlacementState {
-                    row: PlacementRow {
-                        scope: request.scope.clone(),
-                        ownership: Ownership::Unassigned,
-                        now: AuthorityTime(1),
-                    },
-                    pending: None,
-                });
-
-            let protocols = BTreeSet::from([family_protocol.clone()]);
-            let resources = Resources {
-                cpu_millis: 1,
-                memory_bytes: 1,
-            };
-            let family = FamilyPolicy {
-                protocol: family_protocol,
-                durability: Durability::Durable,
-                resources,
-                lease_term: NonZeroU64::new(1000).expect("non-zero lease term"),
-                replication: ReplicationMode::SingleWriter,
-            };
-            let policy = PlacementPolicy {
-                mode: PlacementMode::Automatic,
-                family: &family,
-                affinity: Affinity::default(),
-            };
-            let candidacy = Candidacy {
-                policy: &policy,
-                candidate: Candidate {
-                    holder: request.holder,
-                    protocols: &protocols,
-                    durability: Durability::Durable,
-                    available: resources,
-                    occupants: &BTreeMap::new(),
-                },
-            };
-            let view = AuthorityView::Current {
-                scope: &entry.row.scope,
-                ownership: &entry.row.ownership,
-                now: entry.row.now,
-            };
-            let prior = match &entry.row.ownership {
-                Ownership::Unassigned => None,
-                Ownership::Vacant(epoch) => Some(*epoch),
-                Ownership::Held(lease) => Some(lease.epoch()),
-            };
-            let predecessor;
-            let placement_request = match view.grant() {
-                Ok(grant) => {
-                    predecessor = grant.into_claim();
-                    PlacementRequest::Supersede {
-                        expected: &predecessor,
-                        replacement: candidacy,
-                    }
-                }
-                Err(_) => PlacementRequest::Acquire(candidacy),
-            };
-            let assignment = Assignment::new(&view, placement_request, prior)
-                .map_err(|cause| RecordingAuthorityError::Assignment(format!("{cause:?}")))?;
-            entry.pending = Some(assignment.clone());
-            Ok(assignment)
-        }
-
-        fn observe_entity(
-            &self,
-            claim: &PlacementClaim,
-        ) -> Result<PlacementRead, RecordingAuthorityError> {
-            let mut ledger = self.ledger.lock().expect("authority ledger lock");
-            let entry = ledger
-                .entities
-                .get_mut(&claim.scope.actor)
-                .ok_or(RecordingAuthorityError::Observation)?;
-            entry.row.now = AuthorityTime(entry.row.now.0.saturating_add(1));
-            let row = PlacementRow {
-                scope: entry.row.scope.clone(),
-                ownership: entry.row.ownership.clone(),
-                now: entry.row.now,
-            };
-            PlacementRead::open(row, claim.clone())
-                .map_err(|_scope| RecordingAuthorityError::Observation)
-        }
-
-        fn confirm_entity(
-            &self,
-            offered: &Assignment,
-            epoch: HostingEpoch,
-        ) -> Result<PlacementClaim, RecordingAuthorityError> {
-            let mut ledger = self.ledger.lock().expect("authority ledger lock");
-            let entry = ledger
-                .entities
-                .get_mut(&offered.target().scope.actor)
-                .ok_or(RecordingAuthorityError::Confirmation)?;
-            let saved = entry
-                .pending
-                .as_ref()
-                .ok_or(RecordingAuthorityError::Confirmation)?;
-            if saved.target() != offered.target() || saved.prior() != offered.prior() {
-                return Err(RecordingAuthorityError::Confirmation);
-            }
-            let installed = saved
-                .clone()
-                .confirm(epoch)
-                .map_err(|_reserved| RecordingAuthorityError::Confirmation)?;
-            entry.row.ownership = installed.ownership;
-            entry.pending = None;
-            let claim = installed.claim;
-            ledger.observed_holders.push(claim.holder.clone());
-            Ok(claim)
-        }
-    }
-
-    impl Assignments<String> for RecordingAuthority {
-        type Error = RecordingAuthorityError;
-
-        fn placement(&self, id: &String) -> Result<Option<ScopedActorId>, Self::Error> {
-            Ok(Some(self.resolve_scope(id)?.actor))
-        }
-
-        fn reserve(
-            &self,
-            request: AssignmentRequest<'_, String>,
-        ) -> impl Future<Output = Result<Assignment, Self::Error>> + Send {
-            ready(self.reserve_entity(&request))
-        }
-
-        fn observe(
-            &self,
-            claim: &PlacementClaim,
-        ) -> impl Future<Output = Result<PlacementRead, Self::Error>> + Send {
-            ready(self.observe_entity(claim))
-        }
-
-        fn confirm(
-            &self,
-            assignment: Assignment,
-            epoch: HostingEpoch,
-        ) -> impl Future<Output = Result<PlacementClaim, Self::Error>> + Send {
-            ready(self.confirm_entity(&assignment, epoch))
-        }
-    }
-
-    /// Thin `MeshIdentity` wrapper around `SimulatedMeshIdentity` capturing the
-    /// host's live `RuntimeSessionId` from verified inbound/reply bindings.
-    struct ObservingIdentity {
-        inner: SimulatedMeshIdentity,
-        observed_runtime: Arc<Mutex<Option<RuntimeSessionId>>>,
-    }
-
-    impl ObservingIdentity {
-        fn new(
-            inner: SimulatedMeshIdentity,
-            observed_runtime: Arc<Mutex<Option<RuntimeSessionId>>>,
-        ) -> Self {
-            Self {
-                inner,
-                observed_runtime,
-            }
-        }
-
-        fn record_runtime(&self, binding: &RequestBinding) {
-            if binding.target.node == *self.inner.node_aid() {
-                let mut slot = self.observed_runtime.lock().expect("observed runtime lock");
-                if let Some(existing) = slot.as_ref() {
-                    assert_eq!(
-                        existing, &binding.target.runtime,
-                        "host runtime session must remain stable"
-                    );
-                } else {
-                    *slot = Some(binding.target.runtime.clone());
-                }
-            }
-        }
-    }
-
-    impl MeshIdentity for ObservingIdentity {
-        type Error = SimulatedProofError;
-
-        fn node_aid(&self) -> &NodeAid {
-            self.inner.node_aid()
-        }
-
-        fn deployment(&self) -> &DeploymentId {
-            self.inner.deployment()
-        }
-
-        fn tenant(&self) -> &TenantId {
-            self.inner.tenant()
-        }
-
-        fn network(&self) -> &Network {
-            self.inner.network()
-        }
-
-        fn assurance(&self) -> IdentityAssurance {
-            self.inner.assurance()
-        }
-
-        fn protect<'a>(
-            &'a self,
-            input: ProtectionInput<'a>,
-        ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + Send + 'a {
-            if let Some(request) = input.subject.request() {
-                self.record_runtime(request);
-            }
-            self.inner.protect(input)
-        }
-
-        async fn verify<'a>(
-            &'a self,
-            input: VerificationInput<'a>,
-        ) -> Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>> {
-            let claims = self.inner.verify(input).await?;
-            if let Some(request) = claims.request_binding() {
-                self.record_runtime(request);
-            }
-            Ok(claims)
-        }
-
-        fn authorize_inbound(
-            &self,
-            claims: &EvidenceClaims,
-            request: &RequestBinding,
-        ) -> Result<(), AuthorizationDenial> {
-            self.record_runtime(request);
-            self.inner.authorize_inbound(claims, request)
-        }
     }
 
     #[derive(Clone)]
@@ -2253,49 +1925,7 @@ mod durable_cohosting {
         );
     }
 
-    async fn verify_authority_and_audit(
-        authority: &RecordingAuthority,
-        observed_runtime: &Arc<Mutex<Option<RuntimeSessionId>>>,
-        host_aid: NodeAid,
-        namespace: &Namespace,
-        local_audit: &ActorRef<LocalAuditLedger>,
-    ) {
-        let alpha_scope = namespace
-            .placement(&EntityId::new("alpha".to_owned()))
-            .expect("alpha placement scope");
-        let beta_scope = namespace
-            .placement(&EntityId::new("beta".to_owned()))
-            .expect("beta placement scope");
-        let live_runtime = {
-            let guard = observed_runtime.lock().expect("observed runtime lock");
-            guard
-                .clone()
-                .expect("ObservingIdentity captured live RuntimeSessionId")
-        };
-        let expected_holder = PlacementHolder {
-            node: host_aid,
-            runtime: live_runtime,
-        };
-        let holders = authority.observed_holders();
-        assert!(
-            holders.len() >= 4,
-            "expected reserve+confirm holders across alpha and beta, got {holders:?}"
-        );
-        assert!(
-            holders.iter().all(|holder| holder == &expected_holder),
-            "every placement holder must match live HostIdentity {expected_holder:?}, got {holders:?}"
-        );
-        let held = authority.held_entity_holders();
-        assert_eq!(
-            held.get(&alpha_scope.actor),
-            Some(&expected_holder),
-            "alpha durable entity must be held by live HostIdentity"
-        );
-        assert_eq!(
-            held.get(&beta_scope.actor),
-            Some(&expected_holder),
-            "beta durable entity must be held by live HostIdentity"
-        );
+    async fn verify_audit(local_audit: &ActorRef<LocalAuditLedger>) {
         let audit_entries = local_audit
             .entries()
             .await
@@ -2318,7 +1948,7 @@ mod durable_cohosting {
         clippy::too_many_lines,
         reason = "keep the complete test scenario and its assertions together"
     )]
-    async fn cohosted_durable_store_bridges_remote_client_calls_with_live_host_identity() {
+    async fn cohosted_durable_store_bridges_remote_client_calls() {
         timeout(BOUND, async {
             let mut plan = plan_topology(TopologyPattern::ClientsViaRouter);
             let router_plan = plan.take_node(ROUTER_A);
@@ -2331,19 +1961,14 @@ mod durable_cohosting {
             let namespace = Namespace::new(
                 deployment(),
                 TenantId::default(),
-                family.clone(),
+                family,
                 PrincipalAid::from(host_aid.clone()),
             );
-            let authority = RecordingAuthority::new(namespace.clone(), family);
-            let observed_runtime = Arc::new(Mutex::new(None));
-            let host_identity = ObservingIdentity::new(
-                SimulatedMeshIdentity::new(
-                    host_aid.clone(),
-                    deployment(),
-                    host_plan.network,
-                    SECRET,
-                ),
-                Arc::clone(&observed_runtime),
+            let host_identity = SimulatedMeshIdentity::new(
+                host_aid.clone(),
+                deployment(),
+                host_plan.network,
+                SECRET,
             );
             let (command_tx, command_rx) = mpsc::channel(16);
             let (stop_tx, stop_rx) = oneshot::channel();
@@ -2351,11 +1976,7 @@ mod durable_cohosting {
             let router = start_client_only_node(router_plan).await;
             let remote_client = start_client_only_node(remote_client_plan).await;
             let mut host = App::begin()
-                .store(StoreConfig::new(Store::new(InMemoryStore::new())).assigned(
-                    namespace.clone(),
-                    authority.clone(),
-                    AssignedKeys::Shared,
-                ))
+                .store(StoreConfig::new(Store::new(InMemoryStore::new())).namespace(namespace))
                 .test_identity(host_identity)
                 .open()
                 .await
@@ -2389,14 +2010,7 @@ mod durable_cohosting {
             let gateway = remote_client.remote::<VaultGateway>(host_aid.clone());
             await_gateway_ready(&gateway).await;
             verify_gateway_operations(&gateway).await;
-            verify_authority_and_audit(
-                &authority,
-                &observed_runtime,
-                host_aid,
-                &namespace,
-                &local_audit,
-            )
-            .await;
+            verify_audit(&local_audit).await;
             drop(local_audit);
 
             // Deterministic 4-step teardown: remote client -> bridge -> host -> router.

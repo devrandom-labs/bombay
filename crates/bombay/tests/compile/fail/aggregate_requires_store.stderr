@@ -4,7 +4,7 @@ error[E0599]: no method named `entity` found for struct `OpenApp` in the current
 40 |     let _counters = app.entity(Counter).await?;
    |                         ^^^^^^ method not found in `OpenApp`
    |
-   = note: the method was found for `OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>`
+   = note: the method was found for `OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>`
 
 error[E0277]: `Counter` cannot be registered on this `OpenApp`
   --> tests/compile/fail/aggregate_requires_store.rs:46:30

@@ -89,6 +89,8 @@ deny = [
   { name = "paste", version = ">1.0.15", reason = "Reopen maintenance review before upgrade" },
   { name = "token-cell", version = "<2.1.1", reason = "Only the qualified stable owner" },
   { name = "token-cell", version = ">2.1.1", reason = "Reopen compatibility review before upgrade" },
+  { name = "zenoh-shm", reason = "Forbid POSIX shared-memory dependencies in Bombay (#972)" },
+  { name = "bombay-zenoh-shm", reason = "Forbid POSIX shared-memory dependencies in Bombay (#972)" },
 ]
 
 [sources]
