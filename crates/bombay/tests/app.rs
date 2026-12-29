@@ -35,7 +35,7 @@ use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
 #[cfg(feature = "remote")]
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 #[cfg(feature = "remote")]
 use network_support::network::reserve_listener;
 use tokio::sync::mpsc::{Receiver as AsyncReceiver, Sender as AsyncSender, channel};
@@ -79,12 +79,12 @@ fn authored_methods_stay_plain_methods_that_need_no_runtime() {
 
 #[tokio::test]
 async fn a_method_actor_answers_each_call_with_its_method_result() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let counter = app
         .actor(Counter { value: 40 })
-        .start()
         .await
         .expect("the application starts");
-    let counter = app.actor::<Counter, _>();
+    let app = app.ready().await.expect("the application starts");
 
     assert_eq!(counter.increment(2).await.expect("first increment"), 42);
     assert_eq!(
@@ -120,18 +120,25 @@ async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
 }
 
 #[tokio::test]
-async fn registering_one_actor_type_twice_refuses_startup_before_starting_any() {
-    let refused = App::new()
+async fn registering_one_actor_type_twice_refuses_the_second_and_retires_the_first() {
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(Counter::default())
+        .await
+        .expect("the earlier registrations start");
+    let refused = app
         .actor(Counter::default())
-        .actor(Counter::default())
-        .start()
         .await
         .expect_err("the second registration is a duplicate");
     let StartupError::DuplicateActor { actor, started } = refused else {
         panic!("expected a duplicate actor, got {refused:?}");
     };
     assert_eq!(actor, type_name::<Counter>());
-    assert!(started.actors().is_empty());
+    assert_eq!(retired_names(&started), [type_name::<Counter>()]);
+}
+
+/// The actors that `started` reports, in its order.
+fn retired_names(started: &ShutdownReport) -> Vec<&'static str> {
+    started.actors().iter().map(RetiredActor::actor).collect()
 }
 
 /// Retirement order, written by each actor's destructor as it retires.
@@ -187,15 +194,19 @@ impl Refuser {
 #[tokio::test]
 async fn a_startup_failure_retires_every_started_actor_newest_first() {
     let log = RetirementLog::default();
-    let refused = App::new()
-        .actor(First {
-            log: Arc::clone(&log),
-        })
-        .actor(Second {
-            log: Arc::clone(&log),
-        })
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(First {
+        log: Arc::clone(&log),
+    })
+    .await
+    .expect("the earlier registrations start");
+    app.actor(Second {
+        log: Arc::clone(&log),
+    })
+    .await
+    .expect("the earlier registrations start");
+    let refused = app
         .actor(Refuser.stop_on_shutdown())
-        .start()
         .await
         .expect_err("the third actor refuses to start");
     let StartupError::Actor {
@@ -220,12 +231,12 @@ async fn a_startup_failure_retires_every_started_actor_newest_first() {
 
 #[tokio::test]
 async fn a_call_whose_method_panics_is_unanswered_and_stops_the_actor() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let counter = app
         .actor(Counter::default())
-        .start()
         .await
         .expect("the application starts");
-    let counter = app.actor::<Counter, _>();
+    let app = app.ready().await.expect("the application starts");
 
     assert!(matches!(
         counter.fail().await,
@@ -243,12 +254,12 @@ async fn a_call_whose_method_panics_is_unanswered_and_stops_the_actor() {
 
 #[tokio::test]
 async fn a_caller_leaving_mid_call_does_not_disturb_the_actor() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let counter = app
         .actor(Counter::default())
-        .start()
         .await
         .expect("the application starts");
-    let counter = app.actor::<Counter, _>();
+    let app = app.ready().await.expect("the application starts");
 
     // One poll admits the call; dropping the caller then gives up only its reply.
     let mut leaving = Box::pin(counter.increment(1));
@@ -325,12 +336,12 @@ async fn a_pool_refuses_a_call_its_backlog_cannot_hold() {
         mut entered,
         release,
     } = gates();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(gate.workers(1).backlog(1))
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Gate, _>();
+    let app = app.ready().await.expect("the application starts");
     assert!(calls::local(&pool).recipient().is_none());
 
     let held = tokio::spawn({
@@ -388,12 +399,12 @@ async fn a_pool_runs_as_many_calls_at_once_as_it_has_workers() {
         mut entered,
         release,
     } = gates();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(gate.workers(2))
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Gate, _>();
+    let app = app.ready().await.expect("the application starts");
 
     let calls: Vec<_> = (1..=3)
         .map(|call| {
@@ -436,12 +447,12 @@ async fn a_caller_leaving_a_running_pool_call_does_not_disturb_the_pool() {
         mut entered,
         release,
     } = gates();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(gate.workers(1))
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Gate, _>();
+    let app = app.ready().await.expect("the application starts");
 
     let abandoned = tokio::spawn({
         let pool = pool.clone();
@@ -463,12 +474,12 @@ async fn a_caller_leaving_a_running_pool_call_does_not_disturb_the_pool() {
 
 #[tokio::test]
 async fn a_pool_worker_whose_method_panics_retires_and_the_rest_keep_serving() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(Counter::default().workers(2).unsupervised())
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Counter, _>();
+    let app = app.ready().await.expect("the application starts");
 
     assert!(matches!(pool.fail().await, Err(LocalCallError::Unanswered)));
     assert_eq!(pool.increment(5).await.expect("the other worker serves"), 5);
@@ -491,9 +502,9 @@ async fn a_pool_worker_whose_method_panics_retires_and_the_rest_keep_serving() {
 
 #[tokio::test]
 async fn a_pool_of_zero_workers_refuses_startup() {
-    let refused = App::new()
+    let mut app = App::begin().open().await.expect("the application opens");
+    let refused = app
         .actor(Counter::default().workers(0))
-        .start()
         .await
         .expect_err("a pool needs a worker");
     let StartupError::NoWorkers { actor, started } = refused else {
@@ -510,12 +521,12 @@ async fn shutting_a_pool_down_returns_its_queued_call_unrun() {
         mut entered,
         release,
     } = gates();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(gate.workers(1).backlog(1))
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Gate, _>();
+    let app = app.ready().await.expect("the application starts");
 
     let held = tokio::spawn({
         let pool = pool.clone();
@@ -565,12 +576,9 @@ async fn a_call_left_unread_at_shutdown_is_answered_unread() {
         mut entered,
         release,
     } = gates();
-    let app = App::new()
-        .actor(gate)
-        .start()
-        .await
-        .expect("the application starts");
-    let actor = app.actor::<Gate, _>();
+    let mut app = App::begin().open().await.expect("the application starts");
+    let actor = app.actor(gate).await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     let held = tokio::spawn({
         let actor = actor.clone();
@@ -610,11 +618,11 @@ async fn a_call_left_unread_at_shutdown_is_answered_unread() {
 
 #[tokio::test]
 async fn every_stopped_waiter_observes_one_stop_request() {
-    let app = App::new()
-        .actor(Counter::default())
-        .start()
+    let mut app = App::begin().open().await.expect("the application starts");
+    app.actor(Counter::default())
         .await
         .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     let first = tokio::spawn(app.stopped());
     let second = tokio::spawn(app.stopped());
     tokio::task::yield_now().await;
@@ -660,12 +668,12 @@ impl Echo {
 
 #[tokio::test]
 async fn method_arguments_named_like_generated_code_and_self_types_reach_the_actor() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let echo = app
         .actor(Echo::default())
-        .start()
         .await
         .expect("the application starts");
-    let echo: ActorRef<Echo> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     assert_eq!(echo.echo(7).await.expect("echo"), Echo { last: 7 });
     assert_eq!(echo.remember(Echo { last: 9 }).await.expect("remember"), 9);
@@ -695,12 +703,13 @@ impl Drop for Brittle {
 
 #[tokio::test]
 async fn a_panicking_actor_destructor_makes_shutdown_unclean_without_unwinding() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let brittle = app
         .actor(Brittle { pings: 0 })
-        .start()
         .await
         .expect("the application starts");
-    assert_eq!(app.actor::<Brittle, _>().ping().await.expect("ping"), 1);
+    let app = app.ready().await.expect("the application starts");
+    assert_eq!(brittle.ping().await.expect("ping"), 1);
 
     let unclean = app
         .shutdown()
@@ -757,15 +766,14 @@ impl MethodCalls for Unstartable {
 // actor starts, so the supervisor stops with a question in its mailbox.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_supervisor_that_stops_before_its_actor_is_ready_refuses_startup() {
+    let mut app = App::begin().open().await.expect("the application opens");
     let refused = timeout(
         Duration::from_secs(10),
-        App::new()
-            .actor(
-                Unstartable
-                    .supervise()
-                    .restart_limit(0, Duration::from_secs(60)),
-            )
-            .start(),
+        app.actor(
+            Unstartable
+                .supervise()
+                .restart_limit(0, Duration::from_secs(60)),
+        ),
     )
     .await
     .expect("startup settles instead of waiting for readiness forever")
@@ -780,12 +788,12 @@ async fn a_supervisor_that_stops_before_its_actor_is_ready_refuses_startup() {
 
 #[tokio::test]
 async fn a_supervised_actor_restarts_from_its_registered_state() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let counter = app
         .actor(Counter { value: 7 }.supervise())
-        .start()
         .await
         .expect("the application starts");
-    let counter = app.actor::<Counter, _>();
+    let app = app.ready().await.expect("the application starts");
     assert!(calls::local(&counter).recipient().is_some());
 
     assert_eq!(counter.increment(1).await.expect("increment"), 8);
@@ -830,16 +838,16 @@ impl Fragile {
 async fn a_supervisor_stops_once_restarts_exceed_the_limit() {
     // The registered actor and its single allowed replacement each run once.
     let (runs, mut ran) = channel(2);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let fragile = app
         .actor(
             Fragile { runs }
                 .supervise()
                 .restart_limit(1, Duration::from_secs(60)),
         )
-        .start()
         .await
         .expect("the application starts");
-    let fragile = app.actor::<Fragile, _>();
+    let app = app.ready().await.expect("the application starts");
 
     let stopped = app.stopped();
     tokio::pin!(stopped);
@@ -887,12 +895,12 @@ struct Double {
 
 #[tokio::test]
 async fn a_raw_behavior_registers_under_its_stopping_wrapper() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let doubler = app
         .actor(Doubler.stop_on_shutdown())
-        .start()
         .await
         .expect("the application starts");
-    let doubler = app.actor::<StopOnShutdown<Doubler>, _>();
+    let app = app.ready().await.expect("the application starts");
 
     let answer = doubler
         .call(|reply| Double { value: 21, reply })
@@ -907,11 +915,11 @@ async fn a_raw_behavior_registers_under_its_stopping_wrapper() {
 
 #[tokio::test]
 async fn a_launched_behavior_retires_with_the_application() {
-    let mut app = App::new()
-        .actor(Counter::default())
-        .start()
+    let mut app = App::begin().open().await.expect("the application starts");
+    app.actor(Counter::default())
         .await
         .expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let doubler = app
         .launch(Doubler.stop_on_shutdown())
         .await
@@ -960,20 +968,20 @@ impl Herald {
 
 #[tokio::test]
 async fn a_mailbox_established_before_start_belongs_to_the_started_application() {
-    let app = App::new();
+    let app = App::begin();
     let mut audience = app
         .external::<MessageProtocol<MailAddr, u32>>()
         .expect("a new application has addresses left");
-    let app = app
-        .actor(
-            Herald {
-                audience: audience.recipient(),
-            }
-            .stop_on_shutdown(),
-        )
-        .start()
-        .await
-        .expect("the application starts");
+    let mut app = app.open().await.expect("the application opens");
+    app.actor(
+        Herald {
+            audience: audience.recipient(),
+        }
+        .stop_on_shutdown(),
+    )
+    .await
+    .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     let notice = audience
         .receive()
@@ -1054,29 +1062,30 @@ async fn an_actor_startup_refusal_closes_the_opened_mesh_and_releases_its_tls_po
         let host_aid: NodeAid = HOST.parse().expect("a valid test node AID");
         let deployment =
             DeploymentId::try_from(Box::<str>::from("startup-refusal")).expect("valid deployment");
-        let listening = Network::peer(
-            Some(endpoints(&Holder::Recipient, vec![address.clone()])),
-            None,
-            deployment_roots(),
-        );
+        let listening = Network::peer(Some(endpoints(vec![address.clone()])), None);
         let observations = Arc::new(Mutex::new(Vec::new()));
 
-        let refused = App::new()
+        let mut app = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 host_aid.clone(),
                 deployment.clone(),
                 listening,
                 SECRET,
             ))
-            .actor(
-                MeshPortProbe {
-                    port,
-                    observations: Arc::clone(&observations),
-                }
-                .stop_on_shutdown(),
-            )
+            .open()
+            .await
+            .expect("the application opens");
+        app.actor(
+            MeshPortProbe {
+                port,
+                observations: Arc::clone(&observations),
+            }
+            .stop_on_shutdown(),
+        )
+        .await
+        .expect("the earlier registrations start");
+        let refused = app
             .actor(Refuser.stop_on_shutdown())
-            .start()
             .await
             .expect_err("the second actor refuses to initialize");
         let StartupError::Actor {
@@ -1096,35 +1105,34 @@ async fn an_actor_startup_refusal_closes_the_opened_mesh_and_releases_its_tls_po
             started.assessment().retirement(),
             RetirementAssessment::Established
         );
-        // The mesh TLS listener was open during startup and already closed
-        // before earlier actors retired.
+        // The mesh TLS listener was open during startup. It closes last, once the
+        // earlier actors retired, so their replies still have a transport.
         assert_eq!(
             *observations.lock().expect("no observation writer panicked"),
-            [PortObservation::Listening, PortObservation::Closed]
+            [PortObservation::Listening, PortObservation::Listening]
         );
         assert_eq!(observe_port(port), PortObservation::Closed);
 
         // The first mesh's TLS listener port must already be released when
-        // App::start returns, so a fresh application can immediately bind it.
-        let rebound = Network::peer(
-            Some(endpoints(&Holder::Recipient, vec![address])),
-            None,
-            deployment_roots(),
-        );
-        let successor = App::new()
+        // the refused registration returns, so a fresh application can immediately bind it.
+        let rebound = Network::peer(Some(endpoints(vec![address])), None);
+        let mut successor = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 host_aid, deployment, rebound, SECRET,
             ))
+            .open()
+            .await
+            .expect("the released TLS listener port is immediately reusable");
+        let counter = successor
             .actor(Counter::default())
-            .start()
+            .await
+            .expect("the released TLS listener port is immediately reusable");
+        let successor = successor
+            .ready()
             .await
             .expect("the released TLS listener port is immediately reusable");
         assert_eq!(
-            successor
-                .actor::<Counter, _>()
-                .increment(1)
-                .await
-                .expect("successor actor answers"),
+            counter.increment(1).await.expect("successor actor answers"),
             1
         );
         successor
@@ -1282,12 +1290,12 @@ fn pool_and_keyed_pool_boundary_types_implement_send_sync_unpin_clone_and_debug(
 
 #[tokio::test]
 async fn a_supervised_pool_replaces_failed_workers_without_replaying_the_failed_call() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(Counter { value: 10 }.workers(1).supervise())
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Counter, _>();
+    let app = app.ready().await.expect("the application starts");
 
     assert_eq!(pool.increment(3).await.expect("initial increment"), 13);
     assert!(matches!(pool.fail().await, Err(LocalCallError::Unanswered)));
@@ -1311,16 +1319,16 @@ async fn a_supervised_pool_replaces_failed_workers_without_replaying_the_failed_
 #[tokio::test]
 async fn a_supervised_pool_stops_once_worker_restarts_exceed_the_limit() {
     let (runs, mut ran) = channel(2);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let fragile = app
         .actor(
             Fragile { runs }
                 .workers(1)
                 .restart_limit(1, Duration::from_secs(60)),
         )
-        .start()
         .await
         .expect("the application starts");
-    let fragile = app.actor::<Fragile, _>();
+    let app = app.ready().await.expect("the application starts");
 
     let stopped = app.stopped();
     tokio::pin!(stopped);
@@ -1354,9 +1362,9 @@ async fn a_supervised_pool_stops_once_worker_restarts_exceed_the_limit() {
 
 #[tokio::test]
 async fn a_keyed_pool_of_zero_workers_refuses_startup() {
-    let refused = App::new()
+    let mut app = App::begin().open().await.expect("the application opens");
+    let refused = app
         .actor(Counter::default().keyed_workers::<String>(0))
-        .start()
         .await
         .expect_err("a keyed pool needs at least one worker");
     let StartupError::NoWorkers { actor, started } = refused else {
@@ -1368,41 +1376,56 @@ async fn a_keyed_pool_of_zero_workers_refuses_startup() {
 
 #[tokio::test]
 async fn registering_a_keyed_pool_for_a_duplicate_actor_refuses_startup() {
-    let plain_then_keyed = App::new()
-        .actor(Counter::default())
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(Counter::default())
+        .await
+        .expect("the earlier registrations start");
+    let plain_then_keyed = app
         .actor(Counter::default().keyed_workers::<String>(2))
-        .start()
         .await
         .expect_err("plain and keyed registrations of one actor conflict");
     let StartupError::DuplicateActor { actor, started } = plain_then_keyed else {
         panic!("expected DuplicateActor, got {plain_then_keyed:?}");
     };
     assert_eq!(actor, type_name::<Counter>());
-    assert!(started.actors().is_empty());
+    assert_eq!(retired_names(&started), [type_name::<Counter>()]);
 
-    let fifo_then_keyed = App::new()
-        .actor(Counter::default().workers(2))
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(Counter::default().workers(2))
+        .await
+        .expect("the earlier registrations start");
+    let fifo_then_keyed = app
         .actor(Counter::default().keyed_workers::<String>(2))
-        .start()
         .await
         .expect_err("FIFO and keyed registrations of one actor conflict");
     let StartupError::DuplicateActor { actor, started } = fifo_then_keyed else {
         panic!("expected DuplicateActor, got {fifo_then_keyed:?}");
     };
     assert_eq!(actor, type_name::<Counter>());
-    assert!(started.actors().is_empty());
+    // A pool also runs the actor that collects the outcomes of its workers.
+    let retired = retired_names(&started);
+    assert_eq!(
+        (retired.len(), retired.last()),
+        (2, Some(&type_name::<Counter>()))
+    );
 
-    let two_keyed = App::new()
-        .actor(Counter::default().keyed_workers::<String>(2))
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(Counter::default().keyed_workers::<String>(2))
+        .await
+        .expect("the earlier registrations start");
+    let two_keyed = app
         .actor(Counter::default().keyed_workers::<u64>(2))
-        .start()
         .await
         .expect_err("two keyed registrations of one actor conflict even across key types");
     let StartupError::DuplicateActor { actor, started } = two_keyed else {
         panic!("expected DuplicateActor, got {two_keyed:?}");
     };
     assert_eq!(actor, type_name::<Counter>());
-    assert!(started.actors().is_empty());
+    let retired = retired_names(&started);
+    assert_eq!(
+        (retired.len(), retired.last()),
+        (2, Some(&type_name::<Counter>()))
+    );
 }
 
 #[tokio::test]
@@ -1411,23 +1434,27 @@ async fn a_keyed_pool_routes_each_key_with_affinity_and_enforces_binding_capacit
     // Register plain actors both before and after KeyedPooled so both
     // SelectKeyedPool<..., Inside<_>> and SelectActor skipping past KeyedPooled
     // are verified at runtime.
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let first = app
         .actor(First {
             log: Arc::clone(&log),
         })
+        .await
+        .expect("the application starts");
+    let shards = app
         .actor(
             Counter::default()
                 .keyed_workers::<String>(2)
                 .bindings(NonZeroUsize::new(1).expect("non-zero"))
                 .retention(KeyRetentionPolicy::RejectWhenFull),
         )
-        .actor(Echo::default())
-        .start()
         .await
         .expect("the application starts");
-    let first = app.actor::<First, _>();
-    let echo = app.actor::<Echo, _>();
-    let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
+    let echo = app
+        .actor(Echo::default())
+        .await
+        .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     assert_eq!(first.logged().await.expect("first answers"), 0);
     assert_eq!(echo.echo(2).await.expect("echo answers"), Echo { last: 2 });
     assert!(format!("{shards:?}").contains("KeyedPoolRef"));
@@ -1467,12 +1494,12 @@ async fn a_keyed_pool_routes_each_key_with_affinity_and_enforces_binding_capacit
 
 #[tokio::test]
 async fn a_temporary_keyed_pool_retires_a_panicking_shard_and_refuses_its_key() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let shards = app
         .actor(Counter::default().keyed_workers::<String>(2).unsupervised())
-        .start()
         .await
         .expect("the application starts");
-    let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
+    let app = app.ready().await.expect("the application starts");
     let healthy = shards.for_key("healthy");
     assert_eq!(healthy.increment(2).await.expect("healthy shard"), 2);
     let mut apart = None;
@@ -1539,12 +1566,12 @@ async fn a_temporary_keyed_pool_retires_a_panicking_shard_and_refuses_its_key() 
 
 #[tokio::test]
 async fn a_supervised_keyed_pool_replaces_failed_workers_without_replaying_the_failed_call() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let shards = app
         .actor(Counter { value: 5 }.keyed_workers::<String>(1).supervise())
-        .start()
         .await
         .expect("the application starts");
-    let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
+    let app = app.ready().await.expect("the application starts");
     let alpha = shards.for_key("alpha");
 
     assert_eq!(alpha.increment(4).await.expect("initial increment"), 9);
@@ -1572,16 +1599,16 @@ async fn a_supervised_keyed_pool_replaces_failed_workers_without_replaying_the_f
 #[tokio::test]
 async fn a_supervised_keyed_pool_stops_once_worker_restarts_exceed_the_limit() {
     let (runs, mut ran) = channel(2);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let shards = app
         .actor(
             Fragile { runs }
                 .keyed_workers::<String>(1)
                 .restart_limit(1, Duration::from_secs(60)),
         )
-        .start()
         .await
         .expect("the application starts");
-    let shards: KeyedPoolRef<Fragile, String> = app.keyed_pool();
+    let app = app.ready().await.expect("the application starts");
     let fragile = shards.for_key("alpha");
 
     let stopped = app.stopped();
@@ -1621,12 +1648,12 @@ async fn shutting_a_keyed_pool_down_returns_its_queued_call_and_finishes_in_flig
         mut entered,
         release,
     } = gates();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let shards = app
         .actor(gate.keyed_workers::<String>(1).backlog(1))
-        .start()
         .await
         .expect("the application starts");
-    let shards: KeyedPoolRef<Gate, String> = app.keyed_pool();
+    let app = app.ready().await.expect("the application starts");
     let alpha = shards.for_key("alpha");
 
     let held = tokio::spawn({
@@ -1722,18 +1749,21 @@ async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
     // MailboxCapacity::new(1) rounds to the runtime minimum of 2 slots, so
     // sending 2 follow-up probes after Submit(99) cannot complete until
     // KeyedPool has dequeued and diagnosed Submit(99) while Retiring.
-    let app = App::new()
+    let mut app = App::begin()
         .mailbox_capacity(MailboxCapacity::new(1).expect("minimum capacity"))
+        .open()
+        .await
+        .expect("the application starts");
+    let shards = app
         .actor(
             RetiringGate { gate }
                 .keyed_workers::<TrackedKey>(2)
                 .backlog(1)
                 .restart_limit(0, Duration::from_secs(60)),
         )
-        .start()
         .await
         .expect("the application starts");
-    let shards: KeyedPoolRef<RetiringGate, TrackedKey> = app.keyed_pool();
+    let app = app.ready().await.expect("the application starts");
     let held_shard = shards.for_key(TrackedKey::plain(held_key.clone()));
 
     let held = tokio::spawn({

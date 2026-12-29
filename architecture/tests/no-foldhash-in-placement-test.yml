@@ -1,0 +1,16 @@
+id: no-foldhash-in-placement
+valid:
+  - |
+    fn shard_seed(key: &[u8]) -> u64 {
+        let digest = blake3::hash(key);
+        u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap())
+    }
+invalid:
+  - |
+    fn bad_seed() {
+        let _s = foldhash::fast::RandomState::default();
+    }
+  - |
+    fn bad_std() {
+        let _h = std::collections::hash_map::DefaultHasher::new();
+    }

@@ -47,6 +47,25 @@ if [ -d examples ]; then
     if [ -n "$rs_hits" ]; then
       raw_tokio_hits+="$rs_hits"$'\n'
     fi
+    alias_hits=$(
+      ast-grep scan --inline-rules '
+id: example-type-alias
+language: Rust
+rule:
+  kind: type_item
+  not:
+    inside:
+      any:
+        - kind: impl_item
+        - kind: trait_item
+      stopBy: end
+' --json=stream -- "$dir/src" 2>/dev/null |
+        jq -r '"\(.file):\(.range.start.line + 1): \(.text)"' || true
+    )
+    if [ -n "$alias_hits" ]; then
+      printf 'error[example-type-alias]: examples/%s/src declares type alias(es) (RunningApp must be concrete, 0 aliases):\n%s\n' "$name" "$alias_hits"
+      failed=1
+    fi
   done
 fi
 if [ -n "$raw_tokio_hits" ] && [ "${DX_AUDIT_ALLOW_RAW_TOKIO:-0}" != "1" ]; then

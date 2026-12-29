@@ -1,37 +1,16 @@
-//! Two real programs on one mTLS mesh: a call, a foreign certificate and a wrong-secret peer.
+//! Two real programs on one mesh: a call and a wrong-secret peer.
 #![allow(
     clippy::expect_used,
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
-use tempfile::TempDir;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_bombay-example-remote-counter");
 const SECRET: &str = "1337";
 const WAIT_MS: &str = "3000";
-
-fn certificates() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/transport-custody/certificates")
-}
-
-/// A caller certificate directory issued by a root the deployment does not trust.
-fn foreign() -> TempDir {
-    let directory = tempfile::tempdir().expect("a temporary directory");
-    let source = certificates().join("foreign");
-    for (from, to) in [
-        ("root-ca.pem", "root-ca.pem"),
-        ("localhost-certificate.pem", "caller-certificate.pem"),
-        ("localhost-private-key.pem", "caller-private-key.pem"),
-    ] {
-        fs::copy(source.join(from), directory.path().join(to)).expect("a copied credential");
-    }
-    directory
-}
 
 /// A serving program, killed and reaped if a test ends without closing it.
 struct Server {
@@ -46,7 +25,6 @@ impl Server {
         drop(reserved);
         let mut child = Command::new(PROGRAM)
             .args(["serve", &address])
-            .arg(certificates())
             .arg(SECRET)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
@@ -57,10 +35,9 @@ impl Server {
         Self { child, address }
     }
 
-    fn call(&self, certificates: &Path, secret: &str) -> Output {
+    fn call(&self, secret: &str) -> Output {
         Command::new(PROGRAM)
             .args(["call", WAIT_MS, &self.address])
-            .arg(certificates)
             .arg(secret)
             .output()
             .expect("the customer runs")
@@ -94,29 +71,16 @@ fn printed(output: &Output) -> &str {
 #[test]
 fn a_customer_increments_the_served_counter_over_the_mesh() {
     let server = Server::start();
-    let called = server.call(&certificates(), SECRET);
+    let called = server.call(SECRET);
     assert_eq!(called.status.code(), Some(0), "{called:?}");
     assert_eq!(printed(&called), "counter value: 1\n");
     assert!(server.stop(), "the server retires cleanly");
 }
 
 #[test]
-fn a_foreign_certificate_is_refused_and_the_counter_never_moves() {
+fn a_wrong_secret_peer_is_refused_and_the_counter_never_moves() {
     let server = Server::start();
-    let foreign = foreign();
-    let refused = server.call(foreign.path(), SECRET);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert_eq!(printed(&refused), "");
-
-    let called = server.call(&certificates(), SECRET);
-    assert_eq!(printed(&called), "counter value: 1\n", "{called:?}");
-    assert!(server.stop(), "the server retires cleanly");
-}
-
-#[test]
-fn a_wrong_secret_peer_is_refused_during_discovery_and_the_counter_never_moves() {
-    let server = Server::start();
-    let refused = server.call(&certificates(), "7");
+    let refused = server.call("7");
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert_eq!(printed(&refused), "");
     assert!(
@@ -126,7 +90,7 @@ fn a_wrong_secret_peer_is_refused_during_discovery_and_the_counter_never_moves()
         "{refused:?}"
     );
 
-    let called = server.call(&certificates(), SECRET);
+    let called = server.call(SECRET);
     assert_eq!(printed(&called), "counter value: 1\n", "{called:?}");
     assert!(server.stop(), "the server retires cleanly");
 }

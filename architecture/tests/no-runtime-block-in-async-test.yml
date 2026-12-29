@@ -1,0 +1,30 @@
+id: no-runtime-block-in-async
+valid:
+  - |
+    async fn clean_async() -> u32 {
+        42
+    }
+  - |
+    fn sync_entrypoint() {
+        let _ = 1 + 1;
+    }
+  - |
+    async fn dedicated_os_thread() {
+        let _h = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(async {});
+        });
+    }
+invalid:
+  - |
+    async fn bad_async_block() {
+        tokio::task::block_in_place(|| {});
+    }
+  - |
+    struct Builder;
+    impl Builder {
+        fn into_future(self) {
+            let handle = tokio::runtime::Handle::current();
+            handle.block_on(async {});
+        }
+    }

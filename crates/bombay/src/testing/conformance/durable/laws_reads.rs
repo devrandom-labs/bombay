@@ -33,9 +33,9 @@ pub(super) async fn verify_dur18<Instance: DurableInstance>(
         async |fault_app, cold_app, controller, raw_store| {
             let primary_id = String::from("dur-18-primary");
             let primary_stream = StreamKey::from_slice(primary_id.as_bytes());
-            let primary = fault_app.entity::<LedgerAccount, _>(primary_id.clone());
-            let cold = cold_app.entity::<LedgerAccount, _>(primary_id);
-            let follow = cold_app.entity::<LedgerAccount, _>(String::from("dur-18-all-follow"));
+            let primary = fault_app.get(primary_id.clone());
+            let cold = cold_app.get(primary_id);
+            let follow = cold_app.get(String::from("dur-18-all-follow"));
 
             dur18_verify_ryw::<Instance>(&primary, &cold, &follow, raw_store, &primary_stream, v2)
                 .await?;

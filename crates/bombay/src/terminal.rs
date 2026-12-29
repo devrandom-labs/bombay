@@ -400,7 +400,7 @@ impl fmt::Debug for RetiredFamily {
 
 /// Why a projection, sink, saga or job queue stopped following the log.
 #[cfg(feature = "durable")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum FollowerEndKind {
     /// Shutdown asked it to stop.
@@ -446,6 +446,8 @@ impl RetiredFollower {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RetirementPhase {
+    /// The mesh: its routes before everything else, and its session after everything else.
+    Mesh,
     /// The registered and launched actors.
     Actors,
     /// Projections, sinks, sagas and job queues reading the log.
@@ -454,8 +456,6 @@ pub enum RetirementPhase {
     Families,
     /// State tables, once every writer has retired.
     StateTables,
-    /// The task that withdraws the node from the mesh after a store fault.
-    MeshWithdrawal,
 }
 
 /// One entry the [`ShutdownBudget`](crate::ShutdownBudget) ran out on.
@@ -565,6 +565,13 @@ impl ShutdownReport {
     pub(crate) fn with_abandoned(mut self, abandoned: Vec<AbandonedEntry>) -> Self {
         self.joined.abandoned = abandoned.into_boxed_slice();
         self
+    }
+
+    /// Name one more entry that had not retired when its deadline passed.
+    pub(crate) fn abandon(&mut self, entry: AbandonedEntry) {
+        let mut abandoned = core::mem::take(&mut self.joined.abandoned).into_vec();
+        abandoned.push(entry);
+        self.joined.abandoned = abandoned.into_boxed_slice();
     }
 
     /// Record failures from internal runtime custodians or store fault monitors.

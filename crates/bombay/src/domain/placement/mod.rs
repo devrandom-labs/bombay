@@ -9,6 +9,12 @@
 mod constraints;
 mod failover;
 mod grant;
+#[cfg(feature = "durable")]
+mod shard_assignment;
+#[cfg(feature = "durable")]
+mod shard_hash;
+#[cfg(feature = "durable")]
+mod shard_lease;
 
 pub use crate::domain::durable::HostingEpoch as OwnershipEpoch;
 pub use constraints::{
@@ -38,3 +44,9 @@ pub use grant::{
     AuthorityView, FenceRefusal, Holder, Lease, Ownership, PlacementClaim, PlacementGrant,
     PlacementRefusal, PlacementRequest, PlacementScope,
 };
+#[cfg(feature = "durable")]
+pub use shard_assignment::{MemberId, ShardSeat, ShardSeats};
+#[cfg(feature = "durable")]
+pub use shard_hash::{ShardCount, ShardId, shard_for_key};
+#[cfg(feature = "durable")]
+pub use shard_lease::{LeaseTerm, LeaseTermError};

@@ -59,7 +59,8 @@ async fn supervisor_replaces_worker_and_preserves_complete_retirement() {
         .build()
         .unwrap_or_else(|_| panic!("the declared worker is prepared"))
     };
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app
         .launch(supervisor.stop_on_shutdown())
         .await

@@ -13,6 +13,8 @@ mod grant;
 mod identity;
 mod replay;
 mod revocation;
+#[cfg(feature = "remote")]
+mod tls_binding;
 mod topic;
 
 pub use cache::{
@@ -49,7 +51,15 @@ pub use identity::{
 pub use replay::{
     PrincipalEviction, ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted,
 };
-pub use revocation::{AuthorityFloor, AuthorityRevision, RevocationFloorState, RevocationFloors};
+pub use revocation::{
+    AuthorityFloor, AuthorityRevision, RevocationFloorState, RevocationFloors, RevocationView,
+};
+#[cfg(feature = "remote")]
+pub use tls_binding::{
+    AidSignature, AidSignatureRefusal, BOMBAY_TLS_BINDING_OID, BindingScope, LinkExpectation,
+    LinkObservation, MAX_CLOCK_LEAD_MILLIS, MAX_TRANSPORT_BINDING_BYTES, MeshAdmissionGrant,
+    TransportBindingCodecError, TransportBindingProof, TransportBindingRefusal, tls_spki_digest,
+};
 pub use topic::{
     BoundedTopicIngress, MAX_TOPIC_NAME_BYTES, PublisherKey, RecycledIngressItem,
     SubscriberOverflowNotice, SubscriberOverflowPolicy, TopicAuthorityRequest,

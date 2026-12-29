@@ -5,7 +5,7 @@ use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint, SendError, request_
 use crate::local::ingress::{Admission, AdmissionClosure};
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::reply::{
-    ApplicationCallRefusal, ApplicationCallResult, CallError, Reply, correlate,
+    ApplicationCallRefusal, ApplicationCallResult, CallError, Reply, correlate_call,
 };
 use crate::observe::{Observation, Publisher, pair};
 use crate::termination::{ActorRetirementReport, Termination};
@@ -268,7 +268,7 @@ where
             }));
         }
     };
-    let (reply, awaited) = correlate();
+    let (reply, awaited) = correlate_call();
     target
         .send_from(origin, build(reply))
         .await

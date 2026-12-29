@@ -43,9 +43,10 @@ impl CounterSession {
 }
 
 async fn running() -> RunningApp {
-    within(App::new().start())
+    let app = within(App::begin().open())
         .await
-        .expect("the application starts")
+        .expect("the application starts");
+    within(app.ready()).await.expect("the application starts")
 }
 
 /// Increment the counter once and read the new value back as a customer.
@@ -170,7 +171,7 @@ async fn a_stop_request_ends_the_wait_without_shutting_any_actor_down() {
 
 #[test]
 fn starting_outside_a_runtime_is_refused_before_any_actor_starts() {
-    let mut starting = pin!(App::new().start());
+    let mut starting = pin!(App::begin().open());
     let mut context = Context::from_waker(Waker::noop());
     let Poll::Ready(Err(StartupError::NoRuntime(_))) = starting.as_mut().poll(&mut context) else {
         panic!("startup outside a Tokio runtime must be refused at once");
@@ -192,45 +193,36 @@ fn shutdown_requires_a_present_unambiguous_lane() {
 #[cfg(feature = "axum")]
 #[tokio::test(flavor = "current_thread")]
 async fn http_serving_ends_when_the_domain_session_completes() {
-    let (customer_publication, customer_receiving) = tokio::sync::oneshot::channel();
-    let served = App::new()
+    let mut app = App::begin().open().await.expect("the application opens");
+    let session = app
         .actor(CounterSession { value: 0 }.stop_on_shutdown())
+        .await
+        .expect("the session starts")
+        .recipient()
+        .expect("a single actor has an exact recipient");
+    let app = app.ready().await.expect("the application starts");
+    let mut customer = app.external::<CounterValue>().expect("live customer");
+    let customer = tokio::spawn(async move {
+        customer
+            .send(&session, CounterSessionCommand::Increment)
+            .await
+            .unwrap_or_else(|_| panic!("session accepts increment"));
+        customer
+            .send(
+                &session,
+                CounterSessionCommand::Finish(customer.recipient()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("session accepts domain completion"));
+        let reply = customer.receive().await.expect("complete business reply");
+        assert_eq!(reply.message, 1);
+    });
+    let served = app
         .serve(
             "127.0.0.1:0".parse().expect("local listener address"),
-            move |application| {
-                let session = application
-                    .actor::<StopOnShutdown<CounterSession>, _>()
-                    .recipient()
-                    .expect("a single actor has an exact recipient");
-                let mut customer = application
-                    .external::<CounterValue>()
-                    .expect("live customer");
-                let customer = tokio::spawn(async move {
-                    customer
-                        .send(&session, CounterSessionCommand::Increment)
-                        .await
-                        .unwrap_or_else(|_| panic!("session accepts increment"));
-                    customer
-                        .send(
-                            &session,
-                            CounterSessionCommand::Finish(customer.recipient()),
-                        )
-                        .await
-                        .unwrap_or_else(|_| panic!("session accepts domain completion"));
-                    let reply = customer.receive().await.expect("complete business reply");
-                    assert_eq!(reply.message, 1);
-                });
-                customer_publication
-                    .send(customer)
-                    .expect("outside customer custody");
-                Router::new()
-            },
+            Router::new(),
         )
         .await;
     served.expect("serving ends cleanly once the session completes");
-    customer_receiving
-        .await
-        .expect("original customer task returns")
-        .await
-        .expect("customer completes independently");
+    customer.await.expect("customer completes independently");
 }

@@ -165,7 +165,7 @@ impl Contention {
 
 /// A handle to one hosted queue.
 ///
-/// Obtain it from [`RunningApp::job_queue`](crate::RunningApp::job_queue).
+/// Obtain it from [`OpenApp::job_queue`](crate::OpenApp::job_queue).
 pub struct JobQueue<Q: JobQueueSchema> {
     pub(super) access: QueueAccess,
     schema: PhantomData<fn() -> Q>,
@@ -177,6 +177,17 @@ impl<Q: JobQueueSchema> JobQueue<Q> {
             access,
             schema: PhantomData,
         }
+    }
+
+    /// A queue without a runner, whose rows a test reads itself.
+    #[cfg(test)]
+    pub(in crate::durable) fn stored_in(table: TableRoute, clock: PersistentClock) -> Self {
+        Self::new(QueueAccess {
+            name: JobQueueName::new(Q::NAME).expect("a test's queue name is valid"),
+            table,
+            retry: RetryPolicy::standard(),
+            clock,
+        })
     }
 
     /// Enqueue one job in its own atomic write.
@@ -242,6 +253,10 @@ impl<Q: JobQueueSchema> JobQueue<Q> {
     }
 
     /// `change` as part of another write.
+    pub(in crate::durable) const fn table(&self) -> &TableRoute {
+        &self.access.table
+    }
+
     pub(in crate::durable) fn attach(&self, change: JobChange<Q>) -> Result<StateJob, SharedError>
     where
         Q::Payload: Serialize,
@@ -304,9 +319,7 @@ pub(in crate::durable) async fn plan_state_jobs(
         if known.is_none() {
             plans.push(ChangePlan::new(&access.table));
         }
-        let Some(plan) = plans.get_mut(position) else {
-            unreachable!("the plan of this table was found or just added");
-        };
+        let plan = &mut plans[position];
         match change {
             PreparedChange::Cancel(key) => {
                 let _removed_or_absent = plan.cancel(key).await?;

@@ -123,6 +123,16 @@ pub enum TopicPublishError<ProviderError: Error + 'static> {
     /// Topic key failed single-segment concrete key construction.
     #[error("topic route key was refused")]
     InvalidKey(#[source] wire_topic::TopicKeyError),
+    /// The application is still starting, so a verified admission gate cannot answer peers
+    /// yet. Open it with `OpenApp::topic_publisher`, or once the application runs.
+    #[error("the application is not ready to open a verified topic publisher")]
+    NotReady,
+    /// The owning actor was not started by this application.
+    #[error("actor `{actor}` owns no topic handle: this application did not start it")]
+    UnknownOwner {
+        /// The actor's type name.
+        actor: &'static str,
+    },
     /// Resolved actor name failed identity-name validation.
     #[error("topic publisher actor name is invalid: {0:?}")]
     InvalidActorName(crate::ports::identity::IdentityNameError),
@@ -159,7 +169,32 @@ pub(super) struct TopicPublisherInner {
     replay: Option<ReplayRing>,
 }
 
+/// The sequence slot of the session metadata an admission reply carries: a
+/// reply describes the session, and each replayed frame names its own
+/// sequence.
+const SESSION_SEQUENCE: u64 = 0;
+
 impl TopicPublisherInner {
+    pub(super) const fn actor(&self) -> &ScopedActorId {
+        &self.actor
+    }
+
+    pub(super) const fn replay(&self) -> Option<&ReplayRing> {
+        self.replay.as_ref()
+    }
+
+    /// Whether this publisher is open on `topic` and keeps a replay history.
+    pub(super) fn replays(&self, topic: &TopicName) -> bool {
+        self.replay.is_some()
+            && self.topic == *topic
+            && self.lifecycle() == TopicPublisherLifecycle::Active
+    }
+
+    /// The signed metadata of the session this publisher emits on `mesh`.
+    pub(super) fn session<Id: MeshIdentity>(&self, mesh: &Mesh<Id>) -> TopicPublicationBinding {
+        self.binding(mesh, SESSION_SEQUENCE)
+    }
+
     /// The signed metadata of what this publisher emits on `mesh` as `sequence`.
     pub(super) fn binding<Id: MeshIdentity>(
         &self,

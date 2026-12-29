@@ -2,8 +2,9 @@ mod application_support;
 #[path = "application_support/templates.rs"]
 mod templates;
 
-use application_support::{retired, retired_clean, within};
+use application_support::{retired_clean, within};
 use behavior_actors::TimerGeneration;
+use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use bombay::behavior::{Recipient, ReplyRoute, User, delegate_transition};
 use bombay::discovery::{
     Presence, PresenceEntry, PresenceError, PresenceMessage, PresenceOutcome, PresencePhase,
@@ -11,17 +12,17 @@ use bombay::discovery::{
     PubSubOutcome, Publication, Registry, RegistryError, RegistryMessage, RegistryResult,
     Resolution, Resolver, ResolverMessage, Topic, TopicMessage,
 };
-use bombay::prelude::{
-    ActorEndpoint, ActorExt as _, App, Crash, MailAddr, Protocol, RunningApp, TimerId,
-};
-use bombay::{ActorFailureAssessment, RetirementAssessment};
+use bombay::prelude::{ActorEndpoint, ActorExt as _, App, MailAddr, Protocol, RunningApp, TimerId};
 use core::num::NonZeroU64;
 use core::time::Duration;
 use templates::{Inbox, Route, admit, assert_drained, exchange, reply};
 
 async fn started() -> RunningApp {
-    App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    app.ready()
         .await
         .expect("an application without registrations starts")
 }
@@ -33,25 +34,6 @@ async fn retired_template<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &
         panic!("the launched template is the application's only actor");
     };
     assert_eq!(template.address(), root.address());
-}
-
-/// Require the single launched template to have failed its own transition and
-/// retire the application with that failure reported.
-async fn retired_failed<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &ActorEndpoint<P>) {
-    assert_eq!(within(root.termination()).await, Err(Crash::Failed));
-    let report = retired(app).await;
-    let [template] = report.actors() else {
-        panic!("the launched template is the application's only actor");
-    };
-    assert_eq!(template.address(), root.address());
-    assert_eq!(
-        template.retirement().retirement(),
-        RetirementAssessment::Established
-    );
-    assert_eq!(
-        template.retirement().failures(),
-        ActorFailureAssessment::FailuresFound
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -258,7 +240,10 @@ async fn topic_fans_out_once_per_subscriber_and_unsubscribe_leaves_the_survivor(
 fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
     type Service = Inbox<u8>;
     type Lookup = RegistryResult<&'static str, Service>;
-    let mut registry = Registry::<MailAddr, _, Service, Recipient<Inbox<Lookup>>>::new();
+    type Rejection = RegistryError<&'static str, Service>;
+    let diagnostics = Recipient::<Inbox<Rejection>>::global(MailAddr(49));
+    let mut registry = Registry::<MailAddr, _, Service, Recipient<Inbox<Lookup>>>::new()
+        .with_diagnostics(DiagnosticDisposition::deliver_to(diagnostics));
     let recipient = Recipient::global(MailAddr(43));
     let stale = Recipient::global(MailAddr(47));
     let bound = delegate_transition(
@@ -272,7 +257,7 @@ fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
         ),
     );
     assert!(bound.is_ok());
-    let Err(error) = delegate_transition(
+    let actions = delegate_transition(
         &mut registry,
         User::new(
             MailAddr(41),
@@ -281,16 +266,20 @@ fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
                 recipient: stale,
             },
         ),
-    ) else {
-        panic!("the obsolete recipient must not be allowed to unbind the current service");
-    };
-    let RegistryError::StaleBinding {
-        key,
-        recipient: rejected,
-        current,
-    } = error
+    )
+    .expect("a stale unbind must not terminate the shared registry");
+    assert_eq!(actions.sends.diagnostics.len(), 1);
+    let DiagnosticAction::Deliver {
+        route: _,
+        diagnostic:
+            RegistryError::StaleBinding {
+                key,
+                recipient: rejected,
+                current,
+            },
+    } = actions.sends.diagnostics[0]
     else {
-        panic!("the registry must return the exact stale registry rejection");
+        panic!("the registry must report the exact stale registry rejection");
     };
     assert_eq!(key, "catalog");
     assert_eq!(rejected, stale);
@@ -299,7 +288,7 @@ fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stale_unbind_fails_the_live_registry_after_its_committed_lookup() {
+async fn stale_unbind_preserves_the_live_registry_after_its_committed_lookup() {
     type Service = Inbox<u8>;
     type Lookup = RegistryResult<&'static str, Service>;
     let root = Registry::<MailAddr, _, Service, Route<Lookup>>::new().stop_on_shutdown();
@@ -348,7 +337,25 @@ async fn stale_unbind_fails_the_live_registry_after_its_committed_lookup() {
             },
         )
         .await;
-        retired_failed(app, &root).await;
+        admit(
+            &caller,
+            &target,
+            RegistryMessage::Lookup {
+                key: "catalog",
+                reply_to: caller.recipient(),
+            },
+        )
+        .await;
+        let RegistryResult::Found {
+            key: retained_key,
+            recipient: retained,
+        } = reply(&mut caller).await
+        else {
+            panic!("the live registry must survive a stale unbind and retain its binding");
+        };
+        assert_eq!(retained_key, "catalog");
+        assert_eq!(retained, recipient);
+        retired_template(app, &root).await;
     })
     .await;
 }

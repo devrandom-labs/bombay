@@ -90,7 +90,8 @@ async fn a_parent_stopping_at_initialization_joins_every_born_child_before_its_r
         }
         .stop_on_shutdown(),
     ));
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let launched = within(
         app.launch(
             Creator {

@@ -1,4 +1,4 @@
-//! Zero-RAM-bloat external projection sinks ([`App::projection_sink`](crate::App::projection_sink))
+//! Zero-RAM-bloat external projection sinks ([`OpenApp::projection_sink`](crate::OpenApp::projection_sink))
 //! and shared `$all` log-following utilities.
 
 mod publication;
@@ -124,10 +124,8 @@ pub enum SinkCatchUp {
     BeforeExposure,
     /// Once every mesh route is declared, for a sink that publishes to the
     /// mesh: published earlier, an event reaches no subscriber and yet counts
-    /// as applied. [`App::start`](crate::App::start) still returns only once
-    /// the sink caught up, and
-    /// [`App::start_unexposed`](crate::App::start_unexposed) leaves it
-    /// waiting for [`PreparedApp::expose_mesh`](crate::PreparedApp::expose_mesh).
+    /// as applied. [`OpenApp::ready`](crate::OpenApp::ready) declares the routes and
+    /// returns once the sink caught up.
     AfterExposure,
 }
 
@@ -162,7 +160,7 @@ pub trait ProjectionSink: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a;
 }
 
-/// Configuration of one external [`ProjectionSink`] for [`App::projection_sink`](crate::App::projection_sink).
+/// Configuration of one external [`ProjectionSink`] for [`OpenApp::projection_sink`](crate::OpenApp::projection_sink).
 pub struct ProjectionSinkHosting<S: ProjectionSink> {
     name: ProtocolName,
     owner: ProjectionOwner,
@@ -294,6 +292,86 @@ pub(crate) struct LoadedCursor<Pos> {
     pub(crate) mode: CheckpointMode,
 }
 
+impl<Pos> LoadedCursor<Pos> {
+    /// Before the first checkpoint was read, or when there is none.
+    pub(crate) const fn unread() -> Self {
+        Self {
+            observed: None,
+            expected_revision: None,
+            mode: CheckpointMode::Advance,
+        }
+    }
+}
+
+/// A stored checkpoint, before a policy decides about one of another schema.
+pub(crate) enum StoredCursor<Pos> {
+    Current(LoadedCursor<Pos>),
+    OtherSchema {
+        revision: core::num::NonZeroU64,
+        stored: NonZeroU32,
+        requested: NonZeroU32,
+    },
+}
+
+impl<Pos> StoredCursor<Pos> {
+    pub(crate) async fn read<Backend>(
+        store: &Store<Backend>,
+        checkpoint_id: &CheckpointId,
+        requested: NonZeroU32,
+    ) -> Result<Self, Setback>
+    where
+        Backend: RawEventStore<AllPosition = Pos> + CheckpointStore<Vec<u8>, Pos>,
+    {
+        let hydrated: CheckpointHydrated<Vec<u8>, Pos> = store
+            .hydrate_checkpoint(checkpoint_id, requested)
+            .await
+            .map_err(Setback::of_store)?;
+        Ok(match hydrated {
+            CheckpointHydrated::Absent => Self::Current(LoadedCursor::unread()),
+            CheckpointHydrated::Found {
+                revision, position, ..
+            } => Self::Current(LoadedCursor {
+                observed: Some(position),
+                expected_revision: Some(revision),
+                mode: CheckpointMode::Advance,
+            }),
+            CheckpointHydrated::Stale {
+                revision,
+                stored_schema,
+            } => Self::OtherSchema {
+                revision,
+                stored: stored_schema,
+                requested,
+            },
+        })
+    }
+
+    pub(crate) fn under(
+        self,
+        policy: ProjectionSchemaPolicy,
+    ) -> Result<LoadedCursor<Pos>, Setback> {
+        match (self, policy) {
+            (Self::Current(cursor), _) => Ok(cursor),
+            (
+                Self::OtherSchema {
+                    stored, requested, ..
+                },
+                ProjectionSchemaPolicy::FailClosed,
+            ) => Err(Setback::of_rejection(CheckpointRejection::SchemaMismatch {
+                stored,
+                requested,
+            })),
+            (Self::OtherSchema { revision, .. }, ProjectionSchemaPolicy::RebuildOnMismatch) => {
+                Ok(LoadedCursor {
+                    observed: None,
+                    expected_revision: Some(revision),
+                    mode: CheckpointMode::Rebuild,
+                })
+            }
+        }
+    }
+}
+
 pub(crate) async fn load_raw_cursor<Backend>(
     store: &Store<Backend>,
     checkpoint_id: &CheckpointId,
@@ -303,40 +381,9 @@ pub(crate) async fn load_raw_cursor<Backend>(
 where
     Backend: RawEventStore + CheckpointStore<Vec<u8>, <Backend as RawEventStore>::AllPosition>,
 {
-    let hydrated: CheckpointHydrated<Vec<u8>, Backend::AllPosition> = store
-        .hydrate_checkpoint(checkpoint_id, schema_version)
-        .await
-        .map_err(Setback::of_store)?;
-    match hydrated {
-        CheckpointHydrated::Absent => Ok(LoadedCursor {
-            observed: None,
-            expected_revision: None,
-            mode: CheckpointMode::Advance,
-        }),
-        CheckpointHydrated::Found {
-            revision, position, ..
-        } => Ok(LoadedCursor {
-            observed: Some(position),
-            expected_revision: Some(revision),
-            mode: CheckpointMode::Advance,
-        }),
-        CheckpointHydrated::Stale {
-            revision,
-            stored_schema,
-        } => match policy {
-            ProjectionSchemaPolicy::FailClosed => {
-                Err(Setback::of_rejection(CheckpointRejection::SchemaMismatch {
-                    stored: stored_schema,
-                    requested: schema_version,
-                }))
-            }
-            ProjectionSchemaPolicy::RebuildOnMismatch => Ok(LoadedCursor {
-                observed: None,
-                expected_revision: Some(revision),
-                mode: CheckpointMode::Rebuild,
-            }),
-        },
-    }
+    StoredCursor::read(store, checkpoint_id, schema_version)
+        .await?
+        .under(policy)
 }
 
 pub(crate) fn sink_panicked(payload: &(dyn Any + Send)) -> ProjectionFailure {

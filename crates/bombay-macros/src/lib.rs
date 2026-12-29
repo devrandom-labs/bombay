@@ -1,6 +1,8 @@
 //! The `#[bombay::actor]` projection from an ordinary `impl` to a Bombay actor,
 //! and the `#[bombay::main]` and `#[bombay::test]` entrypoints.
 
+#![cfg_attr(not(test), deny(clippy::unreachable))]
+
 mod attributes;
 mod batch;
 mod client;
@@ -22,7 +24,7 @@ use syn::{
 };
 
 use attributes::{CallPriority, extract_method_meta, reject_bombay_attrs};
-use batch::reject_second_batch;
+use batch::{batch_dispatch, reject_second_batch};
 use client::{ClientNames, client};
 use entrypoint::{Entrypoint, EntrypointRuntime, expand_entrypoint};
 use flow::flow_calls;
@@ -403,46 +405,40 @@ fn actor_signature(
     implementation: &mut ItemImpl,
     bombay: &TokenStream2,
 ) -> Result<(Type, Type)> {
-    let receive_index = implementation
-        .items
-        .iter()
-        .position(|item| matches!(item, ImplItem::Fn(method) if method.sig.ident == "receive"));
+    let receive = implementation.items.iter_mut().find_map(|item| match item {
+        ImplItem::Fn(method) if method.sig.ident == "receive" => Some(method),
+        _ => None,
+    });
 
-    if let Some(index) = receive_index {
+    if let Some(receive) = receive {
         if arguments.message.is_some() {
             return Err(Error::new_spanned(
-                &implementation.items[index],
+                receive,
                 "`message` is inferred from `receive`; remove the actor argument",
             ));
         }
-        let ImplItem::Fn(receive) = &mut implementation.items[index] else {
-            unreachable!("the receive item was selected as a function");
+        let mut inputs = receive.sig.inputs.iter().skip(1);
+        let (sender, message) = match (inputs.next(), inputs.next(), inputs.next()) {
+            (Some(message), None, _) => (None, message),
+            (Some(sender), Some(message), None) => (Some(sender), message),
+            (None, ..) | (Some(_), Some(_), Some(_)) => {
+                return Err(Error::new_spanned(
+                    &receive.sig,
+                    "receive must accept &mut self and message, with an optional sender",
+                ));
+            }
         };
-        let input_count = receive.sig.inputs.len();
-        if input_count != 2 && input_count != 3 {
-            return Err(Error::new_spanned(
-                &receive.sig,
-                "receive must accept &mut self and message, with an optional sender",
-            ));
-        }
-        let message = match receive.sig.inputs.last() {
-            Some(argument) => typed_argument(argument, "message requires an explicit type")?,
-            None => unreachable!("the receive arity was validated"),
-        };
-        let addr = if input_count == 2 {
+        let message = typed_argument(message, "message requires an explicit type")?;
+        let sender = sender
+            .map(|sender| typed_argument(sender, "sender requires an explicit address type"))
+            .transpose()?;
+        let addr = sender.unwrap_or_else(|| {
             receive
                 .sig
                 .inputs
                 .insert(1, parse_quote!(_: #bombay::MailAddr));
             parse_quote!(#bombay::MailAddr)
-        } else {
-            match receive.sig.inputs.iter().nth(1) {
-                Some(argument) => {
-                    typed_argument(argument, "sender requires an explicit address type")?
-                }
-                None => unreachable!("the receive arity was validated"),
-            }
-        };
+        });
         receive.attrs.push(parse_quote! {
             #[allow(
                 clippy::needless_pass_by_value,
@@ -535,6 +531,7 @@ fn expand_method_calls(
                 }
             }
         });
+    let dispatch = batch_dispatch(&calls, bombay);
     let BehaviorStack { ty, value } = behavior_stack(stash, &calls, actor, bombay, &generics);
 
     Ok(quote! {
@@ -555,6 +552,7 @@ fn expand_method_calls(
                 type Behavior = #ty;
                 type Client = #local_client #ty_generics;
                 #lanes
+                #dispatch
 
                 fn into_behavior(self) -> Self::Behavior {
                     #value
@@ -1289,6 +1287,9 @@ mod tests {
             None,
         );
         let calls = between(&expanded, "pub enum __BombayCall", "MethodCalls for Writer");
+        assert!(expanded.contains(
+            "const DISPATCH : :: bombay :: CallDispatch = :: bombay :: CallDispatch :: Batched ;"
+        ), "{expanded}");
         assert!(calls.contains(
             "write (BatchedCall < Row , u64 >) , __BombayBatch (Batch < u8 , BatchedCall < Row , u64 > >) ,"
         ), "{calls}");
@@ -1743,7 +1744,10 @@ mod tests {
             "pub struct CounterRemoteClient",
             "pub struct CounterRemoteFanOutClient",
         );
-        assert!(client.contains("AsRef < :: bombay :: remote :: RemoteCaller < __BombayMeshIdentity > > for CounterRemoteClient"));
+        assert!(
+            client
+                .contains("AsRef < :: bombay :: remote :: RemoteCaller > for CounterRemoteClient")
+        );
         assert!(client.contains(":: core :: fmt :: Debug for CounterRemoteClient"));
         for option in [
             "with_timeout",
@@ -1758,9 +1762,7 @@ mod tests {
                 client.contains(&format!("pub fn {option} (self , value :")),
                 "{option}"
             );
-            assert!(client.contains(&format!(
-                "RemoteCallOptions < __BombayMeshIdentity >> :: {option} (self , value)"
-            )));
+            assert!(client.contains(&format!("RemoteCallOptions > :: {option} (self , value)")));
         }
         assert!(client.contains("pub fn remote_caller (& self)"));
     }

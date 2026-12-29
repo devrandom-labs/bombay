@@ -274,6 +274,10 @@ pub enum TopicSequenceProvenance {
         sequence: u64,
     },
     /// Volatile publisher restarted under a fresh runtime session.
+    ///
+    /// Above the highest sequence of the previous session it may instead be a late
+    /// publication of an older one. The previous session then resumes with its next
+    /// publication.
     SessionReset {
         previous_runtime: RuntimeSessionId,
         current_runtime: RuntimeSessionId,
@@ -376,6 +380,14 @@ impl Default for TopicProvenanceConfig {
     }
 }
 
+/// Where a volatile session stood when another one took its place.
+#[derive(Debug)]
+struct DisplacedSession {
+    runtime: RuntimeSessionId,
+    highest_sequence: u64,
+    seen_bitmap: u64,
+}
+
 #[derive(Debug)]
 struct PublisherTrack {
     epoch: DiscoveryEpoch,
@@ -383,6 +395,12 @@ struct PublisherTrack {
     highest_sequence: u64,
     /// Bit `k` (`0 <= k < 64`) tracks whether `highest_sequence - k` was seen.
     seen_bitmap: u64,
+    /// The session before the tracked one, while either may be the live one.
+    ///
+    /// Volatile runtimes carry no order. One first seen above the highest sequence of the
+    /// tracked session is a restarted publisher, or an older one whose publication arrives
+    /// late. Only the live one publishes again, so the former session may resume.
+    displaced: Option<DisplacedSession>,
     retired_runtimes: VecDeque<RuntimeSessionId>,
     checkpoint_revision: TopicCheckpointRevisionState,
 }
@@ -398,6 +416,46 @@ impl PublisherTrack {
         self.retired_runtimes.push_back(runtime);
     }
 
+    fn is_displaced(&self, runtime: &RuntimeSessionId) -> bool {
+        self.displaced
+            .as_ref()
+            .is_some_and(|displaced| displaced.runtime == *runtime)
+    }
+
+    /// Track the displaced session again, and displace the tracked one instead.
+    fn resume_displaced(&mut self) {
+        if let Some(displaced) = &mut self.displaced {
+            core::mem::swap(&mut self.runtime, &mut displaced.runtime);
+            core::mem::swap(&mut self.highest_sequence, &mut displaced.highest_sequence);
+            core::mem::swap(&mut self.seen_bitmap, &mut displaced.seen_bitmap);
+        }
+    }
+
+    fn retire_displaced(&mut self) {
+        if let Some(displaced) = self.displaced.take() {
+            self.retire_runtime(displaced.runtime);
+        }
+    }
+
+    /// Track the volatile session `runtime`, first seen at `sequence`, and return the one
+    /// tracked before.
+    fn start_session(&mut self, runtime: RuntimeSessionId, sequence: u64) -> RuntimeSessionId {
+        let previous = DisplacedSession {
+            runtime: core::mem::replace(&mut self.runtime, runtime),
+            highest_sequence: self.highest_sequence,
+            seen_bitmap: self.seen_bitmap,
+        };
+        let previous_runtime = previous.runtime.clone();
+        self.retire_displaced();
+        if sequence > previous.highest_sequence {
+            self.displaced = Some(previous);
+        } else {
+            self.retire_runtime(previous.runtime);
+        }
+        self.highest_sequence = sequence;
+        previous_runtime
+    }
+
     /// The first sequence of the `(epoch, runtime)` session this track has
     /// not observed, when [`Self::observe_existing`] accepts a publication of
     /// that session: the next of the tracked session, and the session's first
@@ -406,6 +464,10 @@ impl PublisherTrack {
         match epoch.cmp(&self.epoch) {
             Ordering::Less => None,
             Ordering::Equal if self.runtime == *runtime => self.highest_sequence.checked_add(1),
+            Ordering::Equal if self.is_displaced(runtime) => self
+                .displaced
+                .as_ref()
+                .and_then(|displaced| displaced.highest_sequence.checked_add(1)),
             Ordering::Equal
                 if matches!(epoch, DiscoveryEpoch::Fenced(_))
                     || self.retired_runtimes.contains(runtime) =>
@@ -475,6 +537,7 @@ impl PublisherTrack {
                 self.runtime = runtime.clone();
                 self.highest_sequence = sequence;
                 self.seen_bitmap = 1;
+                self.displaced = None;
                 self.retired_runtimes.clear();
                 TopicSequenceProvenance::EpochReset {
                     previous,
@@ -483,6 +546,9 @@ impl PublisherTrack {
                 }
             }
             Ordering::Equal => {
+                if self.is_displaced(runtime) {
+                    self.resume_displaced();
+                }
                 if self.runtime == *runtime {
                     return self.observe_same_session(sequence);
                 }
@@ -499,9 +565,7 @@ impl PublisherTrack {
                         current_runtime: self.runtime.clone(),
                     };
                 }
-                let previous_runtime = core::mem::replace(&mut self.runtime, runtime.clone());
-                self.retire_runtime(previous_runtime.clone());
-                self.highest_sequence = sequence;
+                let previous_runtime = self.start_session(runtime.clone(), sequence);
                 self.seen_bitmap = 1;
                 TopicSequenceProvenance::SessionReset {
                     previous_runtime,
@@ -586,6 +650,7 @@ impl TopicProvenanceTracker {
                 runtime,
                 highest_sequence: last_sequence,
                 seen_bitmap: u64::MAX,
+                displaced: None,
                 retired_runtimes: VecDeque::new(),
                 checkpoint_revision: revision,
             },
@@ -632,6 +697,7 @@ impl TopicProvenanceTracker {
                 runtime: publisher.runtime.clone(),
                 highest_sequence: sequence,
                 seen_bitmap: 1,
+                displaced: None,
                 retired_runtimes: VecDeque::new(),
                 checkpoint_revision: TopicCheckpointRevisionState::Initial,
             },
@@ -760,10 +826,14 @@ fn apply_checkpoint_seed(
             track.runtime = runtime;
             track.highest_sequence = last_sequence;
             track.seen_bitmap = u64::MAX;
+            track.displaced = None;
             track.retired_runtimes.clear();
             true
         }
         Ordering::Equal => {
+            if track.is_displaced(&runtime) {
+                track.resume_displaced();
+            }
             if track.runtime == runtime {
                 if last_sequence > track.highest_sequence {
                     track.highest_sequence = last_sequence;
@@ -777,7 +847,9 @@ fn apply_checkpoint_seed(
             {
                 false
             } else {
+                // The checkpoint names the live session, so no former one may resume.
                 let previous = core::mem::replace(&mut track.runtime, runtime);
+                track.retire_displaced();
                 track.retire_runtime(previous);
                 track.highest_sequence = last_sequence;
                 track.seen_bitmap = u64::MAX;

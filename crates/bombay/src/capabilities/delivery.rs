@@ -81,6 +81,7 @@ where
             };
             let settlement = 'settlement: {
                 let Some(actor) = self.resolve_logical::<Target>(delivery.to.address()) else {
+                    self.note_refused_delivery();
                     break 'settlement ItemSettlement::Rejected {
                         item: delivery,
                         reason: LogicalDeliveryReason::UnknownAddress,
@@ -89,10 +90,13 @@ where
                 let Delivery { to, message } = delivery;
                 match actor.send_from(self.address, message).await {
                     Ok(()) => ItemSettlement::Accepted(()),
-                    Err(error) => ItemSettlement::Rejected {
-                        item: Delivery::new(to, error.into_message()),
-                        reason: LogicalDeliveryReason::ClosedRecipient,
-                    },
+                    Err(error) => {
+                        self.note_refused_delivery();
+                        ItemSettlement::Rejected {
+                            item: Delivery::new(to, error.into_message()),
+                            reason: LogicalDeliveryReason::ClosedRecipient,
+                        }
+                    }
                 }
             };
             *received = Some(settlement);
@@ -133,10 +137,13 @@ where
                 let endpoint = to.clone().interpret(&mut ExtractLocalEndpoint);
                 match endpoint.send_from(self.address, message).await {
                     Ok(()) => ItemSettlement::Accepted(()),
-                    Err(error) => ItemSettlement::Rejected {
-                        item: EstablishedDelivery::new(to, error.into_message()),
-                        reason: ExactDeliveryReason::ClosedRecipient,
-                    },
+                    Err(error) => {
+                        self.note_refused_delivery();
+                        ItemSettlement::Rejected {
+                            item: EstablishedDelivery::new(to, error.into_message()),
+                            reason: ExactDeliveryReason::ClosedRecipient,
+                        }
+                    }
                 }
             };
             *received = Some(settlement);
@@ -574,6 +581,12 @@ where
                     .creation(delivery.creation)
                 {
                     Some(ChildAuthority::Established { endpoint, .. }) => endpoint.clone(),
+                    Some(ChildAuthority::Ended(_)) => {
+                        break 'settlement ItemSettlement::Rejected {
+                            item: delivery,
+                            reason: ChildDeliveryReason::ClosedRecipient,
+                        };
+                    }
                     Some(ChildAuthority::Unavailable(correlation)) => {
                         let prerequisite = CreationCorrelation::new(correlation);
                         break 'settlement ItemSettlement::Blocked {
@@ -599,7 +612,7 @@ where
                     },
                 }
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -645,6 +658,12 @@ where
                     .creation(input.creation)
                 {
                     Some(ChildAuthority::Established { control, .. }) => control.clone(),
+                    Some(ChildAuthority::Ended(_)) => {
+                        break 'settlement ItemSettlement::Rejected {
+                            item: input,
+                            reason: ChildInputReason::ClosedControlLane,
+                        };
+                    }
                     Some(ChildAuthority::Unavailable(correlation)) => {
                         let prerequisite = CreationCorrelation::new(correlation);
                         break 'settlement ItemSettlement::Blocked {
@@ -665,8 +684,13 @@ where
                 match control.send(event) {
                     Ok(()) => ItemSettlement::Accepted(()),
                     Err(ControlClosed(event)) => {
-                        let input = <Child::Event as ChildInputIngress<Source, Input>>::recover_child_input(event)
-                            .unwrap_or_else(|_| unreachable!("the selected child-input port recovers the event it constructed"));
+                        let Ok(input) =
+                            <Child::Event as ChildInputIngress<Source, Input>>::recover_child_input(
+                                event,
+                            )
+                        else {
+                            panic!("a child-input port recovers the event it constructed");
+                        };
                         ItemSettlement::Rejected {
                             item: ChildInput::after(creation, input),
                             reason: ChildInputReason::ClosedControlLane,
@@ -674,7 +698,7 @@ where
                     }
                 }
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -703,38 +727,47 @@ where
         ChildInputReason,
         Never,
     > {
-        let Some(ChildAuthority::Established {
-            endpoint,
-            control,
-            retirement,
-            ..
-        }) = self
+        let (actor, control) = match self
             .child_bindings
             .as_ref()
             .expect("live child bindings remain installed")
             .creation(creation)
-        else {
-            return ItemSettlement::Rejected {
-                item: request,
-                reason: ChildInputReason::MissingBinding,
-            };
+        {
+            Some(ChildAuthority::Established {
+                endpoint,
+                control,
+                retirement,
+                ..
+            }) => (
+                EstablishedActor::<StableProxy<Worker, Plan>>::issued(InstalledActor::new(
+                    endpoint.clone(),
+                    control.clone(),
+                    retirement.clone(),
+                )),
+                control,
+            ),
+            Some(ChildAuthority::Ended(_)) => {
+                return ItemSettlement::Rejected {
+                    item: request,
+                    reason: ChildInputReason::ClosedControlLane,
+                };
+            }
+            Some(ChildAuthority::Unavailable(_)) | None => {
+                return ItemSettlement::Rejected {
+                    item: request,
+                    reason: ChildInputReason::MissingBinding,
+                };
+            }
         };
-        let actor = EstablishedActor::<StableProxy<Worker, Plan>>::issued(InstalledActor::new(
-            endpoint.clone(),
-            control.clone(),
-            retirement.clone(),
-        ));
         let event = <StableProxy<Worker, Plan> as Behavior>::Event::child_input(request);
         match control.send(event) {
             Ok(()) => ItemSettlement::Accepted(actor),
             Err(ControlClosed(event)) => {
-                let request =
+                let Ok(request) =
                     <StableProxy<Worker, Plan> as Behavior>::Event::recover_child_input(event)
-                        .unwrap_or_else(|_| {
-                            unreachable!(
-                                "the selected proxy-input port recovers the event it constructed"
-                            )
-                        });
+                else {
+                    panic!("a proxy-input port recovers the event it constructed");
+                };
                 ItemSettlement::Rejected {
                     item: request,
                     reason: ChildInputReason::ClosedControlLane,
@@ -775,7 +808,8 @@ where
             let Some(control) = control.take() else {
                 return;
             };
-            *received = Some(self.admit_proxy_control(creation, control));
+            let settlement = self.admit_proxy_control(creation, control);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }

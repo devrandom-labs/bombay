@@ -1,7 +1,9 @@
 //! Finite native count/disposal controls; no actor, flood or stalled-egress claim.
+use super::super::super::TransportSession;
 use super::super::super::ingress::{Charged, IngressError, try_retain_charged};
+use super::super::super::startup::TransportStartupError;
+use super::super::super::tls::test_credentials::credentials;
 use super::super::{ConnectStrategy, ConnectionEndpoints, Network, NetworkLayout};
-use super::network_support::certificates::{Holder, endpoints};
 use super::network_support::network::network as shared_network;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -166,7 +168,7 @@ fn charged_queue_refusals_keep_the_native_variant_original_and_permit() {
 }
 
 fn caller(address: String) -> ConnectionEndpoints {
-    endpoints(&Holder::Caller, vec![address])
+    ConnectionEndpoints::new(vec![address])
 }
 
 fn network(layout: NetworkLayout) -> Network {
@@ -176,16 +178,19 @@ fn network(layout: NetworkLayout) -> Network {
     }
 }
 
+/// Open the native session alone: a readiness probe would use the capacities under test.
+async fn open(network: &Network) -> Result<Session, TransportStartupError> {
+    TransportSession::open_config(network.to_configuration()?, credentials(network))
+        .await
+        .map(|session| session.native().clone())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "exercise the native transport with a directly owned test session"
-)]
 async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity() {
     for limit in [1, 2] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut listening = network(NetworkLayout::Router {
-                listen: endpoints(&Holder::Router, vec!["localhost:0".into()]),
+                listen: ConnectionEndpoints::new(vec!["localhost:0".into()]),
                 connect: None,
             });
             listening.max_sessions = NonZeroUsize::new(limit).unwrap();
@@ -195,8 +200,7 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
             let receive_buffer_bytes = NonZeroU32::new(256 * 1_024).unwrap();
             listening.receive_buffer_bytes = receive_buffer_bytes;
             listening.reassembly_bytes = NonZeroUsize::new(32_768).unwrap();
-            let config = listening.to_configuration().unwrap();
-            let router = zenoh::open(config).await.unwrap();
+            let router = open(&listening).await.unwrap();
             let initial_receive_bytes = router.info().unicast_receive_bytes();
             let [locator]: [_; 1] = router.info().locators().await.try_into().unwrap();
             let connect = || {
@@ -204,7 +208,7 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
                     connect: caller(locator.address().as_str().to_owned()),
                     strategy: ConnectStrategy::All,
                 };
-                zenoh::open(network(layout).to_configuration().unwrap())
+                async move { open(&network(layout)).await }
             };
 
             let transports = || async {
@@ -288,28 +292,23 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "exercise the native transport with a directly owned test session"
-)]
 async fn tls_connection_limit_refuses_an_extra_client_and_preserves_the_original_link() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut listening = network(NetworkLayout::Router {
-            listen: endpoints(&Holder::Router, vec!["localhost:0".into()]),
+            listen: ConnectionEndpoints::new(vec!["localhost:0".into()]),
             connect: None,
         });
         listening.max_sessions = NonZeroUsize::new(3).unwrap();
         listening.max_pending_links = NonZeroUsize::new(3).unwrap();
         listening.max_tls_connections = NonZeroUsize::MIN;
-        let config = listening.to_configuration().unwrap();
-        let router = zenoh::open(config).await.unwrap();
+        let router = open(&listening).await.unwrap();
         let [locator]: [_; 1] = router.info().locators().await.try_into().unwrap();
         let connect = || {
             let layout = NetworkLayout::Client {
                 connect: caller(locator.address().as_str().to_owned()),
                 strategy: ConnectStrategy::All,
             };
-            zenoh::open(network(layout).to_configuration().unwrap())
+            async move { open(&network(layout)).await }
         };
 
         let client = connect().await.unwrap();
@@ -372,22 +371,15 @@ async fn submit_query(
     clippy::too_many_lines,
     reason = "one finite native transfer trace acquires all EOF and cleanup results before its oracles"
 )]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "exercise the native transport with a directly owned test session"
-)]
 async fn refused_queries_complete_while_accepted_queries_remain_retained() {
     let observations = tokio::time::timeout(Duration::from_secs(10), async {
         let mut observations = Vec::new();
-        for (role, certificate) in [
-            (WhatAmI::Peer, Holder::Recipient),
-            (WhatAmI::Router, Holder::Router),
-        ] {
+        for role in [WhatAmI::Peer, WhatAmI::Router] {
             let address = lookup_host(("localhost", 0)).await.unwrap().next().unwrap();
             let reservation = TcpListener::bind(address).unwrap();
             let endpoint = reservation.local_addr().unwrap();
             drop(reservation);
-            let listen = endpoints(&certificate, vec![endpoint.to_string()]);
+            let listen = ConnectionEndpoints::new(vec![endpoint.to_string()]);
             let connection = caller(format!("localhost:{}", endpoint.port()));
             let (listener_layout, layout) = if role == WhatAmI::Router {
                 (
@@ -412,11 +404,8 @@ async fn refused_queries_complete_while_accepted_queries_remain_retained() {
                     },
                 )
             };
-            let configuration = network(listener_layout).to_configuration().unwrap();
-            let serving = zenoh::open(configuration).await.unwrap();
-            let outgoing = zenoh::open(network(layout).to_configuration().unwrap())
-                .await
-                .unwrap();
+            let serving = open(&network(listener_layout)).await.unwrap();
+            let outgoing = open(&network(layout)).await.unwrap();
             let mut transfers_observed = Vec::new();
             for (retention, expected) in [
                 (2, Refusal::Capacity(TryAcquireError::NoPermits)),

@@ -96,6 +96,8 @@ impl core::fmt::Debug for PolicyValueEvidence {
 /// A command ID could not be issued from the persisted window.
 #[derive(Debug)]
 pub enum IssueError {
+    /// The Entity's ID starts with the key prefix its store reserves for framed streams.
+    ReservedId,
     /// The window was not read, for a passing cause. The same call may be repeated.
     NotApplied(SharedError),
     Read(SharedError),
@@ -154,6 +156,8 @@ pub(super) fn encode(window: &Horizon<&[u8]>) -> PolicyValue {
 /// Result of a policy compare-and-set. Reread before using an uncertain advancement.
 #[derive(Debug)]
 pub enum AdvanceError {
+    /// The Entity's ID starts with the key prefix its store reserves for framed streams.
+    ReservedId,
     /// The window did not change, for a passing cause. The same call may be repeated.
     NotApplied(SharedError),
     Read(SharedError),
@@ -273,7 +277,7 @@ async fn compare<Backend: PolicyInbox>(
 
 /// Why an inbox call returned no answer.
 #[derive(Debug)]
-pub(super) enum InboxFailure {
+pub(crate) enum InboxFailure {
     /// The call did not run, for a passing cause.
     NotApplied(SharedError),
     /// Storage failed. A write may have taken effect.
@@ -423,8 +427,8 @@ pub enum TransferError {
     },
 }
 
-pub(super) enum Submission<Position> {
-    Committed(CommandReceipt<Position>),
+/// Why a submitted command has no receipt of its own.
+pub(super) enum Unconfirmed<Position> {
     Replayed(RecordedCommand<Position>),
     ConflictingPayload,
     StalePolicy(Point<Position>),
@@ -454,7 +458,7 @@ pub(super) async fn submit<Backend: PolicyInbox>(
     stream: &StreamKey,
     fence: Fence,
     write: PreparedWrite<'_>,
-) -> Submission<Backend::AllPosition> {
+) -> Result<CommandReceipt<Backend::AllPosition>, Unconfirmed<Backend::AllPosition>> {
     let Fence {
         key,
         revision,
@@ -469,64 +473,66 @@ pub(super) async fn submit<Backend: PolicyInbox>(
         events: write.events,
         record: write.result.cloned(),
     };
-    match store.commit_guarded(stream, Some(revision), guarded).await {
-        Ok(GuardedCommit::Checked(CommandCommit::Committed(receipt))) => {
-            Submission::Committed(receipt)
-        }
-        Ok(GuardedCommit::Checked(CommandCommit::Replayed(record))) => Submission::Replayed(record),
-        Ok(GuardedCommit::Checked(CommandCommit::FingerprintMismatch)) => {
-            Submission::ConflictingPayload
-        }
-        Ok(GuardedCommit::Checked(CommandCommit::StaleAuthority { current })) => {
-            if current == Some(epoch.get()) {
-                Submission::Invalid(InboxViolation::Epoch { offered: epoch })
-            } else {
-                Submission::StaleAuthority {
-                    current: current.map(HostingEpoch::new),
+    Err(
+        match store.commit_guarded(stream, Some(revision), guarded).await {
+            Ok(GuardedCommit::Checked(CommandCommit::Committed(receipt))) => return Ok(receipt),
+            Ok(GuardedCommit::Checked(CommandCommit::Replayed(record))) => {
+                Unconfirmed::Replayed(record)
+            }
+            Ok(GuardedCommit::Checked(CommandCommit::FingerprintMismatch)) => {
+                Unconfirmed::ConflictingPayload
+            }
+            Ok(GuardedCommit::Checked(CommandCommit::StaleAuthority { current })) => {
+                if current == Some(epoch.get()) {
+                    Unconfirmed::Invalid(InboxViolation::Epoch { offered: epoch })
+                } else {
+                    Unconfirmed::StaleAuthority {
+                        current: current.map(HostingEpoch::new),
+                    }
                 }
             }
-        }
-        Ok(GuardedCommit::StalePolicy(read)) => {
-            let current = read.policy.as_ref().map(|policy| policy.revision);
-            if current.is_some_and(|current| current.get() <= revision.get()) {
-                return Submission::Invalid(InboxViolation::StalePolicyRevision {
-                    expected: revision,
-                    current,
-                });
+            Ok(GuardedCommit::StalePolicy(read)) => {
+                let current = read.policy.as_ref().map(|policy| policy.revision);
+                if current.is_some_and(|current| current.get() <= revision.get()) {
+                    return Err(Unconfirmed::Invalid(InboxViolation::StalePolicyRevision {
+                        expected: revision,
+                        current,
+                    }));
+                }
+                match Point::keyed(read) {
+                    Ok(point) => Unconfirmed::StalePolicy(point),
+                    Err(cause) => Unconfirmed::Invalid(cause),
+                }
             }
-            match Point::keyed(read) {
-                Ok(point) => Submission::StalePolicy(point),
-                Err(cause) => Submission::Invalid(cause),
+            Ok(GuardedCommit::HeadRegressed { actual }) if actual < expected => {
+                Unconfirmed::Regressed { actual }
             }
-        }
-        Ok(GuardedCommit::HeadRegressed { actual }) if actual < expected => {
-            Submission::Regressed { actual }
-        }
-        Ok(GuardedCommit::HeadRegressed { actual }) => {
-            Submission::Invalid(InboxViolation::Regression { expected, actual })
-        }
-        Err(AppendError::Conflict {
-            stream_id,
-            expected: returned,
-            actual,
-        }) => {
-            if returned != expected
-                || stream_id != ErrorId::from_display(stream)
-                || actual == expected && actual.is_some()
-            {
-                Submission::Invalid(InboxViolation::Conflict {
-                    stream: stream_id,
-                    submitted: expected,
-                    expected: returned,
-                    actual,
-                })
-            } else if actual.is_some() && actual < expected {
-                Submission::Regressed { actual }
-            } else {
-                Submission::Conflict { actual }
+            Ok(GuardedCommit::HeadRegressed { actual }) => {
+                Unconfirmed::Invalid(InboxViolation::Regression { expected, actual })
             }
-        }
-        Err(AppendError::NotApplied(cause)) => Submission::NotApplied(SharedError::new(cause)),
-        Err(cause) => Submission::Uncertain(SharedError::append(cause)),
-    }
+            Err(AppendError::Conflict {
+                stream_id,
+                expected: returned,
+                actual,
+            }) => {
+                if returned != expected
+                    || stream_id != ErrorId::from_display(stream)
+                    || actual == expected && actual.is_some()
+                {
+                    Unconfirmed::Invalid(InboxViolation::Conflict {
+                        stream: stream_id,
+                        submitted: expected,
+                        expected: returned,
+                        actual,
+                    })
+                } else if actual.is_some() && actual < expected {
+                    Unconfirmed::Regressed { actual }
+                } else {
+                    Unconfirmed::Conflict { actual }
+                }
+            }
+            Err(AppendError::NotApplied(cause)) => Unconfirmed::NotApplied(SharedError::new(cause)),
+            Err(cause) => Unconfirmed::Uncertain(SharedError::append(cause)),
+        },
+    )
 }

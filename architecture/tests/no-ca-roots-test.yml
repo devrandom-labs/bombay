@@ -1,0 +1,20 @@
+id: no-ca-roots
+valid:
+  - |
+    fn build_carrier() {
+        let leaf = rcgen::IsCa::NoCa;
+        let _ = leaf;
+    }
+invalid:
+  - |
+    fn bad_store() {
+        let _s = rustls::RootCertStore::empty();
+    }
+  - |
+    struct BadNet {
+        deployment_roots: String,
+    }
+  - |
+    fn bad_ca() {
+        let _c = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    }

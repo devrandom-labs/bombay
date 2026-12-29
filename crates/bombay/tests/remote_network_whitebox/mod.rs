@@ -2,17 +2,12 @@
 
 use super::super::startup::TransportStartupError;
 use super::{
-    ConnectStrategy, ConnectionEndpoints, CredentialSource, LinkKeepAlive, LinkKeepAliveError,
+    ConnectStrategy, ConnectionEndpoints, LinkKeepAlive, LinkKeepAliveError, MeshAdmission,
     Network, NetworkLayout, WireProfile,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::error::Error;
-#[cfg(unix)]
-use std::ffi::OsString;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
-#[cfg(unix)]
-use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -29,16 +24,12 @@ mod network_support;
 fn connecting() -> ConnectionEndpoints {
     ConnectionEndpoints {
         addresses: vec!["router.example.test:7447".into(), "[::1]:7448".into()],
-        certificate: CredentialSource::File("unopened-connect-certificate.pem".into()),
-        private_key: CredentialSource::File("unopened-connect-key.pem".into()),
     }
 }
 
 fn listening() -> ConnectionEndpoints {
     ConnectionEndpoints {
         addresses: vec!["[::]:7449".into()],
-        certificate: CredentialSource::File("unopened-listen-certificate.pem".into()),
-        private_key: CredentialSource::File("unopened-listen-key.pem".into()),
     }
 }
 
@@ -48,7 +39,7 @@ fn peer() -> Network {
             connect: Some(connecting()),
             listen: Some(listening()),
         },
-        deployment_roots: CredentialSource::File("unopened-deployment-roots.pem".into()),
+        admission: MeshAdmission::SameDeployment,
         link_keep_alive: LinkKeepAlive::standard(),
         open_timeout: Duration::from_secs(10),
         max_retained_queries: NonZeroUsize::new(7).unwrap(),
@@ -249,32 +240,19 @@ fn unsupported_transport_limits_refuse_before_opening() {
     ));
 }
 
-// Observe every original address/path/secret allocation without copying contents.
+// Observe every original address allocation without copying contents.
 fn originals(network: &Network) -> Vec<(*const u8, usize)> {
     let directions = match &network.layout {
         NetworkLayout::Client { connect, .. } => [Some(connect), None],
         NetworkLayout::Peer { connect, listen } => [connect.as_ref(), listen.as_ref()],
         NetworkLayout::Router { listen, connect } => [connect.as_ref(), Some(listen)],
     };
-    let mut sources = vec![&network.deployment_roots];
-    let mut originals = Vec::new();
-    for direction in directions.into_iter().flatten() {
-        originals.extend(
-            direction
-                .addresses
-                .iter()
-                .map(|address| (address.as_ptr(), address.len())),
-        );
-        sources.extend([&direction.certificate, &direction.private_key]);
-    }
-    originals.extend(sources.into_iter().map(|source| {
-        let bytes = match source {
-            CredentialSource::File(path) => path.as_os_str().as_encoded_bytes(),
-            CredentialSource::Base64(secret) => secret.as_bytes(),
-        };
-        (bytes.as_ptr(), bytes.len())
-    }));
-    originals
+    directions
+        .into_iter()
+        .flatten()
+        .flat_map(|direction| &direction.addresses)
+        .map(|address| (address.as_ptr(), address.len()))
+        .collect()
 }
 
 #[test]
@@ -286,7 +264,7 @@ fn originals(network: &Network) -> Vec<(*const u8, usize)> {
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
+fn layouts_preserve_addresses_and_the_fixed_profile_without_credentials() {
     for (layout, expected_mode, expected_connect, expected_listen) in [
         (
             NetworkLayout::Peer {
@@ -407,16 +385,9 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
         }
         let tls = config.transport().link().tls();
         assert_eq!(
-            tls.max_credential_file_bytes().map(NonZeroU32::get),
-            Some(65_536)
-        );
-        assert_eq!(
             config.transport().link().protocols().as_deref(),
             Some(["tls".to_owned()].as_slice())
         );
-        assert_eq!(tls.enable_mtls(), &Some(true));
-        assert_eq!(tls.verify_name_on_connect(), &Some(true));
-        assert_eq!(tls.use_public_pki(), &Some(false));
         assert_eq!(config.scouting().multicast().enabled(), &Some(false));
         assert_eq!(config.scouting().gossip().enabled(), &Some(false));
         assert!(!config.adminspace().enabled());
@@ -427,117 +398,41 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
             .as_ref()
             .and_then(|value| value.get(expected_mode));
         assert_eq!(multicast_listen, Some(&false));
-        assert_eq!(
-            tls.root_ca_certificate().as_deref(),
-            Some("unopened-deployment-roots.pem")
-        );
-        let expected_connect_certificate =
-            (!expected_connect.is_empty()).then_some("unopened-connect-certificate.pem");
-        let expected_connect_key =
-            (!expected_connect.is_empty()).then_some("unopened-connect-key.pem");
-        let expected_listen_certificate =
-            (!expected_listen.is_empty()).then_some("unopened-listen-certificate.pem");
-        let expected_listen_key =
-            (!expected_listen.is_empty()).then_some("unopened-listen-key.pem");
-        assert_eq!(
-            tls.connect_certificate().as_deref(),
-            expected_connect_certificate
-        );
-        assert_eq!(tls.connect_private_key().as_deref(), expected_connect_key);
-        assert_eq!(
-            tls.listen_certificate().as_deref(),
-            expected_listen_certificate
-        );
-        assert_eq!(tls.listen_private_key().as_deref(), expected_listen_key);
-        for source in [
+        for file in [
+            tls.root_ca_certificate(),
+            tls.connect_certificate(),
+            tls.connect_private_key(),
+            tls.listen_certificate(),
+            tls.listen_private_key(),
+        ] {
+            assert_eq!(file, &None);
+        }
+        for encoded in [
             tls.root_ca_certificate_base64(),
             tls.connect_certificate_base64(),
             tls.connect_private_key_base64(),
             tls.listen_certificate_base64(),
             tls.listen_private_key_base64(),
         ] {
-            assert!(source.is_none());
+            assert!(encoded.is_none());
         }
     }
 }
 
 #[test]
-fn all_five_base64_sources_remain_distinct_in_the_native_getters() {
-    let network = Network {
-        deployment_roots: CredentialSource::Base64("cm9vdHM=".into()),
-        layout: NetworkLayout::Peer {
-            connect: Some(ConnectionEndpoints {
-                certificate: CredentialSource::Base64("Y29ubmVjdC1jZXJ0".into()),
-                private_key: CredentialSource::Base64("Y29ubmVjdC1rZXk=".into()),
-                ..connecting()
-            }),
-            listen: Some(ConnectionEndpoints {
-                certificate: CredentialSource::Base64("bGlzdGVuLWNlcnQ=".into()),
-                private_key: CredentialSource::Base64("bGlzdGVuLWtleQ==".into()),
-                ..listening()
-            }),
-        },
-        ..peer()
-    };
-    let before = originals(&network);
-    let config = network.to_configuration().unwrap();
-    let after = originals(&network);
-    let tls = config.transport().link().tls();
-    assert_eq!(before, after);
-    for (source, expected) in [
-        (tls.root_ca_certificate_base64(), "cm9vdHM="),
-        (tls.connect_certificate_base64(), "Y29ubmVjdC1jZXJ0"),
-        (tls.connect_private_key_base64(), "Y29ubmVjdC1rZXk="),
-        (tls.listen_certificate_base64(), "bGlzdGVuLWNlcnQ="),
-        (tls.listen_private_key_base64(), "bGlzdGVuLWtleQ=="),
-    ] {
-        // Serialize only the actual typed secret getter; Config skips these fields.
-        let actual = serde_json::to_value(source).unwrap();
-        assert_eq!(actual, Value::String(expected.into()));
-    }
-    for source in [
-        tls.root_ca_certificate(),
-        tls.connect_certificate(),
-        tls.connect_private_key(),
-        tls.listen_certificate(),
-        tls.listen_private_key(),
-    ] {
-        assert!(source.is_none());
-    }
-}
-
-#[test]
-fn mixed_credential_sources_preserve_each_selection_and_refused_original() {
-    let mut network = Network {
-        layout: NetworkLayout::Peer {
-            connect: Some(ConnectionEndpoints {
-                certificate: CredentialSource::Base64("Y29ubmVjdC1jZXJ0".into()),
-                ..connecting()
-            }),
-            listen: Some(ConnectionEndpoints {
-                private_key: CredentialSource::Base64("bGlzdGVuLWtleQ==".into()),
-                ..listening()
-            }),
-        },
-        ..peer()
-    };
-    let before = originals(&network);
-    let config = network.to_configuration().unwrap();
-    let after = originals(&network);
-    let NetworkLayout::Peer {
-        connect: Some(connect),
-        ..
-    } = &mut network.layout
-    else {
-        panic!("the mixed profile supplies the connecting direction");
-    };
+fn a_refused_address_keeps_the_original_inputs() {
+    let mut connect = connecting();
     connect.addresses[0] = String::new();
-    let before_refusal = originals(&network);
+    let network = Network {
+        layout: NetworkLayout::Peer {
+            connect: Some(connect),
+            listen: Some(listening()),
+        },
+        ..peer()
+    };
+    let before = originals(&network);
     let refusal = network.to_configuration().unwrap_err();
-    let after_refusal = originals(&network);
-    let tls = config.transport().link().tls();
-    assert_eq!(before, after);
-    assert_eq!(before_refusal, after_refusal);
+    assert_eq!(before, originals(&network));
     assert!(matches!(
         refusal,
         TransportStartupError::Address {
@@ -545,44 +440,6 @@ fn mixed_credential_sources_preserve_each_selection_and_refused_original() {
             ..
         }
     ));
-    for (file, encoded, expected_file, expected_encoded) in [
-        (
-            tls.root_ca_certificate(),
-            tls.root_ca_certificate_base64(),
-            Some("unopened-deployment-roots.pem"),
-            None,
-        ),
-        (
-            tls.connect_certificate(),
-            tls.connect_certificate_base64(),
-            None,
-            Some("Y29ubmVjdC1jZXJ0"),
-        ),
-        (
-            tls.connect_private_key(),
-            tls.connect_private_key_base64(),
-            Some("unopened-connect-key.pem"),
-            None,
-        ),
-        (
-            tls.listen_certificate(),
-            tls.listen_certificate_base64(),
-            Some("unopened-listen-certificate.pem"),
-            None,
-        ),
-        (
-            tls.listen_private_key(),
-            tls.listen_private_key_base64(),
-            None,
-            Some("bGlzdGVuLWtleQ=="),
-        ),
-    ] {
-        let actual_encoded = serde_json::to_value(encoded).unwrap();
-        let expected_encoded =
-            expected_encoded.map_or(Value::Null, |encoded| Value::String(encoded.into()));
-        assert_eq!(file.as_deref(), expected_file);
-        assert_eq!(actual_encoded, expected_encoded);
-    }
 }
 
 #[test]
@@ -791,43 +648,6 @@ fn native_query_capacity_accepts_the_maximum_and_refuses_one_beyond() {
     ));
 }
 
-#[cfg(unix)]
-#[test]
-fn non_utf8_credential_paths_preserve_all_five_original_allocations() {
-    for expected_field in [
-        "root_ca_certificate",
-        "connect_certificate",
-        "connect_private_key",
-        "listen_certificate",
-        "listen_private_key",
-    ] {
-        let mut network = peer();
-        let NetworkLayout::Peer {
-            connect: Some(connect),
-            listen: Some(listen),
-        } = &mut network.layout
-        else {
-            panic!("the explicit fixture supplies both directions");
-        };
-        let source = match expected_field {
-            "root_ca_certificate" => &mut network.deployment_roots,
-            "connect_certificate" => &mut connect.certificate,
-            "connect_private_key" => &mut connect.private_key,
-            "listen_certificate" => &mut listen.certificate,
-            "listen_private_key" => &mut listen.private_key,
-            _ => unreachable!("the finite fields are exhaustive"),
-        };
-        *source = CredentialSource::File(PathBuf::from(OsString::from_vec(vec![b'p', 255])));
-        let before = originals(&network);
-        let refusal = network.to_configuration().unwrap_err();
-        let after = originals(&network);
-        assert_eq!(before, after);
-        assert!(
-            matches!(refusal, TransportStartupError::CredentialPath { field } if field == expected_field)
-        );
-    }
-}
-
 fn query_layouts() -> [NetworkLayout; 6] {
     [
         NetworkLayout::Peer {
@@ -859,25 +679,24 @@ fn query_layouts() -> [NetworkLayout; 6] {
 
 #[test]
 fn role_constructors_select_each_layout_with_bounded_defaults() {
-    let roots = || CredentialSource::File("unopened-deployment-roots.pem".into());
     let expected_connect = vec!["router.example.test:7447", "[::1]:7448"];
     let expected_listen = vec!["[::]:7449"];
 
     let cases = [
         (
-            Network::client(connecting(), roots()),
+            Network::client(connecting()),
             WhatAmI::Client,
             expected_connect.as_slice(),
             &[][..],
         ),
         (
-            Network::peer(Some(listening()), Some(connecting()), roots()),
+            Network::peer(Some(listening()), Some(connecting())),
             WhatAmI::Peer,
             expected_connect.as_slice(),
             expected_listen.as_slice(),
         ),
         (
-            Network::router(listening(), Some(connecting()), roots()),
+            Network::router(listening()).with_upstream(connecting()),
             WhatAmI::Router,
             expected_connect.as_slice(),
             expected_listen.as_slice(),
@@ -1028,13 +847,9 @@ fn priority_failover_emits_ordered_single_endpoints_and_preserves_tls_validation
 
     let mut empty = connecting();
     empty.addresses.clear();
-    let empty_refusal = Network::client_with_strategy(
-        empty,
-        ConnectStrategy::PriorityFailover,
-        CredentialSource::File("unopened-deployment-roots.pem".into()),
-    )
-    .to_configuration()
-    .unwrap_err();
+    let empty_refusal = Network::client_with_strategy(empty, ConnectStrategy::PriorityFailover)
+        .to_configuration()
+        .unwrap_err();
     assert!(matches!(
         empty_refusal,
         TransportStartupError::Unsupported {
@@ -1048,13 +863,9 @@ fn priority_failover_emits_ordered_single_endpoints_and_preserves_tls_validation
     ] {
         let mut connect = connecting();
         connect.addresses = vec![injected.into()];
-        let refusal = Network::client_with_strategy(
-            connect,
-            ConnectStrategy::PriorityFailover,
-            CredentialSource::File("unopened-deployment-roots.pem".into()),
-        )
-        .to_configuration()
-        .unwrap_err();
+        let refusal = Network::client_with_strategy(connect, ConnectStrategy::PriorityFailover)
+            .to_configuration()
+            .unwrap_err();
         assert!(matches!(
             refusal,
             TransportStartupError::Unsupported {
@@ -1319,9 +1130,7 @@ fn outbound_queue_settings_refuse_values_the_sdk_would_not_check() {
 
 #[test]
 fn client_and_client_with_strategy_presets_set_expected_strategy_and_standard_keepalive() {
-    let roots = || CredentialSource::File("unopened-deployment-roots.pem".into());
-
-    let standard = Network::client(connecting(), roots());
+    let standard = Network::client(connecting());
     assert!(matches!(
         standard.layout,
         NetworkLayout::Client {
@@ -1333,7 +1142,7 @@ fn client_and_client_with_strategy_presets_set_expected_strategy_and_standard_ke
     assert_bounded_defaults(&standard);
 
     let custom_failover =
-        Network::client_with_strategy(connecting(), ConnectStrategy::PriorityFailover, roots());
+        Network::client_with_strategy(connecting(), ConnectStrategy::PriorityFailover);
     assert!(matches!(
         custom_failover.layout,
         NetworkLayout::Client {
@@ -1347,10 +1156,7 @@ fn client_and_client_with_strategy_presets_set_expected_strategy_and_standard_ke
 
 #[test]
 fn mobile_client_preset_configures_priority_failover_cellular_keepalive_and_bounded_defaults() {
-    let mobile = Network::mobile_client(
-        connecting(),
-        CredentialSource::File("unopened-deployment-roots.pem".into()),
-    );
+    let mobile = Network::mobile_client(connecting());
     assert!(matches!(
         mobile.layout,
         NetworkLayout::Client {

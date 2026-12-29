@@ -68,15 +68,11 @@ fn protocol_name(actor: &Type, remote: &RemoteArg) -> Result<LitStr> {
     Ok(protocol)
 }
 
-fn mesh_identity() -> Ident {
-    Ident::new("__BombayMeshIdentity", Span::mixed_site())
-}
-
 /// The options of `RemoteCallOptions`, as methods that need no import.
 ///
 /// `validate_remote_methods` refuses an actor method of the same name.
-fn remote_options(bombay: &TokenStream2, identity: &Ident) -> TokenStream2 {
-    let options = quote!(<Self as #bombay::remote::RemoteCallOptions<#identity>>);
+fn remote_options(bombay: &TokenStream2) -> TokenStream2 {
+    let options = quote!(<Self as #bombay::remote::RemoteCallOptions>);
     let builders = [
         (
             "with_timeout",
@@ -131,7 +127,7 @@ fn remote_options(bombay: &TokenStream2, identity: &Ident) -> TokenStream2 {
         #[doc = "Borrow the `RemoteCaller` for milestone commands or full read collection."]
         #[must_use]
         #[allow(dead_code, reason = "every remote client offers every call option")]
-        pub fn remote_caller(&self) -> &#bombay::remote::RemoteCaller<#identity> {
+        pub fn remote_caller(&self) -> &#bombay::remote::RemoteCaller {
             #options::remote_caller(self)
         }
     }
@@ -147,10 +143,8 @@ fn caller_client(
     items: &TokenStream2,
 ) -> TokenStream2 {
     let CallerField { ident: field, ty } = caller;
-    let identity = mesh_identity();
     let name = client.to_string();
     let wire_encoding = wire_mode.encoding_tokens(bombay);
-    let mesh = quote!(#bombay::remote::MeshIdentity);
     quote! {
         #[doc(hidden)]
         #[allow(
@@ -158,11 +152,11 @@ fn caller_client(
             non_camel_case_types,
             reason = "generated client named after its actor and reached through `RemoteRef` or `RemoteFanOutRef`"
         )]
-        pub struct #client<#identity: #mesh> {
+        pub struct #client {
             #field: #ty,
         }
 
-        impl<#identity: #mesh> ::core::clone::Clone for #client<#identity> {
+        impl ::core::clone::Clone for #client {
             fn clone(&self) -> Self {
                 Self {
                     #field: ::core::clone::Clone::clone(&self.#field),
@@ -170,13 +164,13 @@ fn caller_client(
             }
         }
 
-        impl<#identity: #mesh> ::core::convert::AsRef<#ty> for #client<#identity> {
+        impl ::core::convert::AsRef<#ty> for #client {
             fn as_ref(&self) -> &#ty {
                 &self.#field
             }
         }
 
-        impl<#identity: #mesh> ::core::fmt::Debug for #client<#identity> {
+        impl ::core::fmt::Debug for #client {
             fn fmt(&self, formatter: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 formatter
                     .debug_struct(#name)
@@ -185,7 +179,7 @@ fn caller_client(
             }
         }
 
-        impl<#identity: #mesh> ::core::convert::From<#ty> for #client<#identity> {
+        impl ::core::convert::From<#ty> for #client {
             fn from(#field: #ty) -> Self {
                 Self {
                     #field: #field.with_wire_encoding(#wire_encoding),
@@ -193,7 +187,7 @@ fn caller_client(
             }
         }
 
-        impl<#identity: #mesh> #client<#identity> {
+        impl #client {
             #items
         }
     }
@@ -220,10 +214,9 @@ fn remote_client(
     client: &Ident,
     wire_mode: RemoteWireMode,
 ) -> TokenStream2 {
-    let identity = mesh_identity();
-    let field = CallerField::new(quote!(#bombay::remote::RemoteCaller<#identity>));
+    let field = CallerField::new(quote!(#bombay::remote::RemoteCaller));
     let caller = &field.ident;
-    let options = remote_options(bombay, &identity);
+    let options = remote_options(bombay);
     let methods = calls.iter().map(|call| {
         let name = &call.method.sig.ident;
         let method = wire_name(call);
@@ -261,9 +254,7 @@ fn remote_client(
                 #(, #arguments: #argument_types)*
             ) -> ::core::result::Result<
                 #output,
-                #bombay::remote::RemoteCallError<
-                    <#identity as #bombay::remote::MeshIdentity>::Error,
-                >,
+                #bombay::remote::RemoteCallError,
             > {
                 #invoke
             }
@@ -283,8 +274,7 @@ fn remote_fan_out_client(
     client: &Ident,
     wire_mode: RemoteWireMode,
 ) -> TokenStream2 {
-    let identity = mesh_identity();
-    let field = CallerField::new(quote!(#bombay::remote::FanOutCaller<#identity>));
+    let field = CallerField::new(quote!(#bombay::remote::FanOutCaller));
     let caller = &field.ident;
     let methods = calls
         .iter()
@@ -309,10 +299,7 @@ fn remote_fan_out_client(
                     &self
                     #(, #arguments: #argument_types)*
                 ) -> ::core::result::Result<
-                    #bombay::remote::FanOutReadOutcome<
-                        #output,
-                        <#identity as #bombay::remote::MeshIdentity>::Error,
-                    >,
+                    #bombay::remote::FanOutReadOutcome<#output>,
                     #bombay::remote::RemoteRefusal,
                 > {
                     self.#caller
@@ -326,12 +313,31 @@ fn remote_fan_out_client(
         #[must_use]
         #[allow(dead_code, reason = "every fan-out client offers its options")]
         pub fn with_options(self, options: #bombay::remote::FanOutReadOptions) -> Self {
-            <Self as #bombay::remote::FanOutCallOptions<#identity>>::with_options(self, options)
+            <Self as #bombay::remote::FanOutCallOptions>::with_options(self, options)
         }
 
         #(#methods)*
     };
     caller_client(client, &field, bombay, wire_mode, &items)
+}
+
+/// How far a method is visible. In an impl that mixes them, the narrower ones were not meant
+/// for peers.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Reach {
+    Private,
+    Restricted,
+    Public,
+}
+
+impl Reach {
+    const fn of(visibility: &Visibility) -> Self {
+        match visibility {
+            Visibility::Inherited => Self::Private,
+            Visibility::Restricted(_) => Self::Restricted,
+            Visibility::Public(_) => Self::Public,
+        }
+    }
 }
 
 fn validate_remote_methods<'a>(calls: &'a [CallMethod<'a>]) -> Result<Option<Type>> {
@@ -363,12 +369,10 @@ fn validate_remote_methods<'a>(calls: &'a [CallMethod<'a>]) -> Result<Option<Typ
             "`RemoteFanOutRef` has its own `with_options`, which would shadow this remote actor method; rename this method",
         ));
     }
-    if calls
+    let widest = calls.iter().map(|call| Reach::of(&call.method.vis)).max();
+    if let Some(call) = calls
         .iter()
-        .any(|call| matches!(call.method.vis, Visibility::Public(_)))
-        && let Some(call) = calls
-            .iter()
-            .find(|call| !matches!(call.method.vis, Visibility::Public(_)))
+        .find(|call| Some(Reach::of(&call.method.vis)) < widest)
     {
         return Err(Error::new_spanned(
             &call.method.sig.ident,
@@ -583,7 +587,6 @@ pub(crate) fn remote_actor(
     let local = names.local();
     let local_client = quote!(#local #ty_generics);
     let protocol = protocol_name(actor, remote)?;
-    let identity = mesh_identity();
     let wire_mode = remote.wire;
     let dispatched = calls
         .iter()
@@ -631,7 +634,7 @@ pub(crate) fn remote_actor(
 
         impl #protocol_generics #bombay::remote::RemoteProtocol for #actor {
             const PROTOCOL: &'static str = #protocol;
-            type RemoteClient<#identity: #bombay::remote::MeshIdentity> = #remote_name<#identity>;
+            type RemoteClient = #remote_name;
 
             fn operation_permission(
                 method: &str,
@@ -654,8 +657,7 @@ pub(crate) fn remote_actor(
         }
 
         impl #protocol_generics #bombay::remote::RemoteFanOutProtocol for #actor {
-            type RemoteFanOutClient<#identity: #bombay::remote::MeshIdentity> =
-                #fan_out_name<#identity>;
+            type RemoteFanOutClient = #fan_out_name;
         }
 
         impl #impl_generics #bombay::remote::RemoteActor for #actor #where_clause {

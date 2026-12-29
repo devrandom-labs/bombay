@@ -15,9 +15,13 @@ use super::{DurableRequest, Hosted, HostingEpoch, OrdinaryCommandId, Resolution,
 
 pub use commands::{Handled, Recorded};
 pub use error::{EntityError, Uncertainty};
+pub use forward::{RoutedAggregate, RoutedCommand};
+
+pub(crate) use forward::{list_aggregate_command, wire_family};
 
 mod commands;
 mod error;
+mod forward;
 
 /// [`EntityRef`] and [`Entities`](super::Entities) access that runs commands and
 /// controls the Entity's lifecycle. The default.

@@ -959,7 +959,8 @@ async fn keyed_pool_preserves_affinity_unknown_role_payload_and_exact_unbind() {
     )
     .unwrap_or_else(|_| panic!("baseline keyed pool builds"));
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app.launch(pool).await.expect("keyed pool launches");
     let pool_recipient = root.established_recipient();
     let mut customer = app
@@ -1094,7 +1095,8 @@ async fn keyed_pool_worker_replacement_preserves_binding_generation_and_fences_s
         activation_tx,
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -1172,7 +1174,8 @@ async fn keyed_pool_binding_capacity_saturation_rejects_and_unbind_releases_with
     )
     .unwrap_or_else(|_| panic!("capacity-1 keyed pool builds"));
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app.launch(pool).await.expect("keyed pool launches");
     let pool_recipient = root.established_recipient();
     let mut customer = app
@@ -1271,7 +1274,8 @@ async fn keyed_pool_interruption_retry_completes_under_original_binding_evidence
         activation_tx,
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -1344,7 +1348,8 @@ async fn keyed_pool_interruption_fail_fails_assigned_and_serves_next_job_with_sa
         activation_tx,
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -1544,7 +1549,8 @@ async fn keyed_pool_fences_stale_worker_generation_completion_to_diagnostics() {
     let stashed = Arc::new(Mutex::new(None));
     let stale_token = Arc::new(());
     let binding_token = Arc::new(());
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<StaleDiagnostics>()
         .expect("diagnostics mailbox established");
@@ -1664,7 +1670,8 @@ async fn keyed_pool_rebalance_during_inflight_preserves_admitted_evidence_and_ro
         activation_tx,
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -1839,7 +1846,8 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
         diagnostics: DiagnosticDisposition::terminate(),
     });
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -2063,7 +2071,8 @@ async fn keyed_pool_shutdown_returns_queued_fails_inflight_and_fences_retiring_s
     let binding_token = Arc::new(());
     let replacement_token = Arc::new(());
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<HeldPrepDiagnostics>()
         .expect("diagnostics mailbox established");

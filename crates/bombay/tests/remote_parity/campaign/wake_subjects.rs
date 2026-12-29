@@ -151,22 +151,26 @@ where
     Backend: DurableStoreBackend,
 {
     let raw = store.clone();
-    let app = App::new()
+    let mut app = App::begin()
         .store(
             StoreConfig::new(store)
                 .codec(CampaignCodec::new(CodecRelease::Corrected))
                 .namespace(namespace.clone()),
         )
-        .actor(RecipientLedger.namespace(namespace.clone()))
-        .start()
+        .open()
         .await
         .expect("the seeding application starts");
+    let entities = app
+        .entity(RecipientLedger.namespace(namespace.clone()))
+        .await
+        .expect("the seeding application starts");
+    let app = app.ready().await.expect("the seeding application starts");
     for (subject, mark) in [
         (WakeSubject::CorruptRecovered, SeedMark::Unreadable),
         (WakeSubject::FutureSchemaQuarantined, SeedMark::Plain),
     ] {
-        let seeded = app
-            .entity::<RecipientLedger, _>(subject_id(subject))
+        let seeded = entities
+            .get(subject_id(subject))
             .handle(Seed {
                 mark,
                 subject,
@@ -181,8 +185,8 @@ where
     }
 
     let future = subject_id(WakeSubject::FutureSchemaQuarantined);
-    let head = app
-        .entity::<RecipientLedger, _>(future)
+    let head = entities
+        .get(future)
         .version()
         .await
         .expect("the seeder reads its stream head")
@@ -454,17 +458,21 @@ mod tests {
             namespace: namespace.clone(),
             release: CodecRelease::Corrected,
         };
-        let app = App::new()
+        let mut app = App::begin()
             .store(
                 StoreConfig::new(store)
                     .codec(codec)
                     .namespace(namespace.clone()),
             )
-            .actor(RecipientLedger.namespace(namespace))
-            .start()
+            .open()
             .await
             .expect("the application starts");
-        let entity = app.entity::<RecipientLedger, _>(subject_id(subject));
+        let entities = app
+            .entity(RecipientLedger.namespace(namespace))
+            .await
+            .expect("the application starts");
+        let _app = app.ready().await.expect("the application starts");
+        let entity = entities.get(subject_id(subject));
         let credit = Credit {
             call: CallId(1),
             by: 1,

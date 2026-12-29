@@ -1,5 +1,5 @@
 //! Keyed publish/subscribe between the actors and tasks of one application
-//! ([`App::pubsub`]).
+//! ([`OpenApp::pubsub`](super::OpenApp::pubsub)).
 
 use core::any::type_name;
 use core::fmt;
@@ -8,19 +8,17 @@ use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
-use behavior::{Here, Inside, MessageProtocol, Never, ReplyRoute, User};
+use behavior::{MessageProtocol, Never, ReplyRoute, User};
 use behavior_actors::discovery::{
     PubSub, PubSubLimit, PubSubLimits, PubSubMessage, PubSubOutcome, Publication, PublicationId,
 };
 use behavior_actors::{Exit, StopOnShutdown};
 use communication::{Consumer, ControlSender, Mailbox, Received, mailbox_channel};
 
-use super::identity::{AppIdentity, ApplicationIdentity};
-use super::registration::{
-    RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
+use super::identity::AppIdentity;
+use super::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
 use super::root::{LaunchError, start_root};
-use super::{App, Custody, PreparedApp, RunningApp, StartupContext, actor_name};
+use super::{Custody, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::ExternalActorError;
 use crate::launch::dispose_unread;
@@ -73,28 +71,24 @@ impl<K, P> fmt::Debug for PubSubHosting<K, P> {
     }
 }
 
-/// One hub registered by [`App::pubsub`].
-pub struct HostedPubSub<K, P> {
+/// One hub an application starts; it hosts one per pair of topic and value types.
+pub(crate) struct HostedPubSub<K, P> {
     hosting: PubSubHosting<K, P>,
 }
 
-impl<K, P> fmt::Debug for HostedPubSub<K, P> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HostedPubSub")
-            .field("hosting", &self.hosting)
-            .finish()
+impl<K, P> HostedPubSub<K, P> {
+    pub(crate) const fn new(hosting: PubSubHosting<K, P>) -> Self {
+        Self { hosting }
     }
 }
 
-impl<K, P> RegistrationSlot for HostedPubSub<K, P>
+impl<K, P, Identity> Registration<Identity> for HostedPubSub<K, P>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     P: Clone + Send + Sync + 'static,
+    Identity: AppIdentity,
 {
-    type Key = Self;
     type Started = PubSubRef<K, P>;
-    type Start = Standalone;
 }
 
 impl<K, P, Identity> StartEntry<Identity> for HostedPubSub<K, P>
@@ -103,14 +97,14 @@ where
     P: Clone + Send + Sync + 'static,
     Identity: AppIdentity,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        Ok(())
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<Self>()]
     }
 
     async fn start(
         self,
         custody: &mut Custody,
-        _identity: &Identity::Running,
+        _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
         let name = actor_name::<Hub<K, P>>();
         let allocations = custody.host().allocations.clone();
@@ -235,9 +229,7 @@ where
             | PubSubOutcome::NotSubscribed { .. }
             | PubSubOutcome::Offered { .. }
             | PubSubOutcome::NoSubscribers { .. }
-            | PubSubOutcome::PublicationsExhausted { .. } => {
-                unreachable!("the hub answers a subscribe command with a subscription outcome")
-            }
+            | PubSubOutcome::PublicationsExhausted { .. } => Err(PubSubError::Misanswered),
         }
     }
 
@@ -270,9 +262,7 @@ where
             | PubSubOutcome::AlreadySubscribed { .. }
             | PubSubOutcome::SubscriptionRefused { .. }
             | PubSubOutcome::Unsubscribed { .. }
-            | PubSubOutcome::NotSubscribed { .. } => {
-                unreachable!("the hub answers a publish command with a publication outcome")
-            }
+            | PubSubOutcome::NotSubscribed { .. } => Err(PubSubError::Misanswered),
         }
     }
 
@@ -300,120 +290,6 @@ where
             },
             _ended = self.hub.termination() => Err(PubSubError::Stopped),
         }
-    }
-}
-
-/// Registrations that host a hub of topics `K` and values `P` at position
-/// `Index`.
-#[diagnostic::on_unimplemented(
-    message = "a pub/sub hub of `{P}` by `{K}` was not registered on this `App`",
-    label = "no hub of `{P}` by `{K}` is among these registrations",
-    note = "register it with `App::new().pubsub(PubSubHosting::<{K}, {P}>::default())` before `start`"
-)]
-#[allow(
-    private_bounds,
-    reason = "only the runtime reads a started hub out of the registration list"
-)]
-pub trait HasPubSub<K, P, Index>: SelectPubSub<K, P, Index> {}
-
-impl<K, P, Index, Actors: SelectPubSub<K, P, Index>> HasPubSub<K, P, Index> for Actors {}
-
-#[diagnostic::on_unimplemented(
-    message = "a pub/sub hub of `{P}` by `{K}` was not registered on this `App`",
-    label = "no hub of `{P}` by `{K}` is among these registrations",
-    note = "register it with `App::new().pubsub(PubSubHosting::<{K}, {P}>::default())` before `start`"
-)]
-pub(crate) trait SelectPubSub<K, P, Index>: StartRegistrations {
-    fn pubsub(running: &Self::Running) -> &PubSubRef<K, P>;
-}
-
-impl<K, P, Slot, Older> SelectPubSub<K, P, Here> for (Slot, Older)
-where
-    Slot: RegistrationSlot<Key = HostedPubSub<K, P>, Started = PubSubRef<K, P>>,
-    Older: StartRegistrations,
-{
-    fn pubsub(running: &Self::Running) -> &PubSubRef<K, P> {
-        &running.0
-    }
-}
-
-impl<K, P, Index, Slot, Older> SelectPubSub<K, P, Inside<Index>> for (Slot, Older)
-where
-    Slot: RegistrationSlot,
-    Older: SelectPubSub<K, P, Index>,
-{
-    fn pubsub(running: &Self::Running) -> &PubSubRef<K, P> {
-        Older::pubsub(&running.1)
-    }
-}
-
-impl<Actors, Store, Identity> App<Actors, Store, Identity> {
-    /// Host one bounded in-process hub that offers each value published on a
-    /// topic to every subscriber of that topic.
-    ///
-    /// It replaces a subscriber list kept by hand inside an actor. An
-    /// application hosts one hub per pair of topic and value types.
-    pub fn pubsub<K, P>(
-        self,
-        hosting: PubSubHosting<K, P>,
-    ) -> App<(HostedPubSub<K, P>, Actors), Store, Identity>
-    where
-        K: Clone + Eq + Hash + Send + Sync + 'static,
-        P: Clone + Send + Sync + 'static,
-    {
-        App {
-            actors: (HostedPubSub { hosting }, self.actors),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
-    /// The registered hub of topics `K` and values `P`.
-    #[must_use]
-    pub fn pubsub<K, P, Index>(&self) -> PubSubRef<K, P>
-    where
-        Actors: HasPubSub<K, P, Index>,
-    {
-        Actors::pubsub(&self.actors).clone()
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
-    PreparedApp<Actors, Store, Identity>
-{
-    /// The registered hub of topics `K` and values `P`.
-    #[must_use]
-    pub fn pubsub<K, P, Index>(&self) -> PubSubRef<K, P>
-    where
-        Actors: HasPubSub<K, P, Index>,
-    {
-        self.inner.pubsub::<K, P, Index>()
-    }
-}
-
-impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
-    StartupContext<'_, Actors, Store, Identity>
-{
-    /// The hub of topics `K` and values `P` of an earlier registration.
-    #[must_use]
-    pub fn pubsub<K, P, Index>(&self) -> PubSubRef<K, P>
-    where
-        Actors: HasPubSub<K, P, Index>,
-    {
-        Actors::pubsub(self.actors).clone()
     }
 }
 
@@ -451,6 +327,9 @@ pub enum PubSubError {
     /// may have been offered.
     #[error("the pub/sub hub stopped before it answered")]
     Stopped,
+    /// The hub answered with the outcome of another command.
+    #[error("the pub/sub hub answered another command")]
+    Misanswered,
 }
 
 /// A live subscription to one topic. Dropping it unsubscribes.

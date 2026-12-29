@@ -155,10 +155,9 @@ async fn b7_framed_process_port_credit_pacing_env_clear_and_oversize_rejection()
         .stop_on_shutdown()
         .with_interpreter(FramedProcessPort::<u64>::factory());
 
-    let app = within(App::new().actor(actor).start())
-        .await
-        .expect("app starts");
-    let port_actor = app.actor::<StopOnShutdown<ProcessHarnessActor>, _>();
+    let mut app = within(App::begin().open()).await.expect("app starts");
+    let port_actor = within(app.actor(actor)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
     let local = calls::local(&port_actor);
 
     // 1. Spawn `sh -c 'echo "$ALLOWED:$HOST_SECRET"; read l1; echo "got:$l1"; read l2; echo "got:$l2"'`
@@ -406,10 +405,9 @@ async fn fold_panic_reaps_the_group(isolation: ProcessIsolationSession) -> Obser
         .stop_on_shutdown()
         .with_interpreter(FramedProcessPort::<u64>::factory());
 
-    let app = within(App::new().actor(actor).start())
-        .await
-        .expect("app starts");
-    let port_actor = app.actor::<StopOnShutdown<ProcessHarnessActor>, _>();
+    let mut app = within(App::begin().open()).await.expect("app starts");
+    let port_actor = within(app.actor(actor)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
     let local = calls::local(&port_actor);
 
     // Child spawns a background grandchild (`sleep 60`), prints the grandchild PID, and waits.
@@ -612,10 +610,9 @@ async fn with_child(
     let actor = ProcessHarnessActor { observed: tx }
         .stop_on_shutdown()
         .with_interpreter(FramedProcessPort::<u64>::factory());
-    let app = within(App::new().actor(actor).start())
-        .await
-        .expect("app starts");
-    let port_actor = app.actor::<StopOnShutdown<ProcessHarnessActor>, _>();
+    let mut app = within(App::begin().open()).await.expect("app starts");
+    let port_actor = within(app.actor(actor)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
     let local = calls::local(&port_actor);
     within(local.send(PortActorCommand::Spawn {
         id: 1,
@@ -1003,6 +1000,7 @@ mod ipc_and_ingress {
     #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use bombay::ServeError;
     use bombay::http::axum::body::Body;
     use bombay::http::extract::Request;
     use bombay::http::types::StatusCode;
@@ -1017,7 +1015,6 @@ mod ipc_and_ingress {
     use bombay::prelude::*;
     use bombay::remote::{DeploymentId, Network, NodeAid};
     use bombay::testing::SimulatedMeshIdentity;
-    use bombay::{NoExposedActors, ServeError};
     use futures_util::stream;
     use hyper::rt::{Read, ReadBuf};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1028,7 +1025,7 @@ mod ipc_and_ingress {
     use tokio::time::{Instant, sleep, timeout};
 
     use crate::application_support::within;
-    use crate::network_support::certificates::{Holder, deployment_roots, endpoints};
+    use crate::network_support::network::endpoints;
     use crate::network_support::network::reserve_localhost_addresses;
 
     #[derive(Default)]
@@ -1046,8 +1043,6 @@ mod ipc_and_ingress {
         }
     }
 
-    const fn assert_no_exposed<T: NoExposedActors>() {}
-
     fn deployment(name: &str) -> DeploymentId {
         DeploymentId::try_from(Box::<str>::from(name)).expect("valid deployment")
     }
@@ -1060,11 +1055,7 @@ mod ipc_and_ingress {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b9_local_ipc_server_coexists_with_mesh_identity_secures_0600_and_unlinks() {
         let [mesh_addr] = reserve_localhost_addresses::<1>();
-        let server_net = Network::peer(
-            Some(endpoints(&Holder::Recipient, vec![mesh_addr])),
-            None,
-            deployment_roots(),
-        );
+        let server_net = Network::peer(Some(endpoints(vec![mesh_addr])), None);
         let server_aid = node_aid("EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
 
         let directory = PrivateDirectory::create("b9");
@@ -1073,31 +1064,34 @@ mod ipc_and_ingress {
         let (ready_tx, ready_rx) = oneshot::channel::<StopHandle>();
 
         let server_task = tokio::spawn(async move {
-            App::new()
+            let mut app = App::begin()
                 .test_identity(SimulatedMeshIdentity::new(
                     server_aid,
                     deployment("b9-local-ipc"),
                     server_net,
                     0x5eed,
                 ))
-                .actor(EchoActor::default().expose())
-                .serve_local_ipc(
-                    LocalIpcEndpoint::UnixDomainSocket(endpoint),
-                    move |app, bound| {
-                        assert!(matches!(bound, BoundLocalIpcAddr::UnixDomainSocket(_)));
-                        let echo = app.actor::<EchoActor, _>();
-                        let stop = app.stop_handle();
-                        drop(ready_tx.send(stop));
-                        Router::new().route(
-                            "/ping",
-                            routing::get(move || {
-                                let echo = echo.clone();
-                                async move { echo.echo("uds".to_string()).await.expect("echo") }
-                            }),
-                        )
-                    },
-                )
+                .open()
                 .await
+                .expect("ipc server opens");
+            let echo = app
+                .actor(EchoActor::default().expose())
+                .await
+                .expect("the echo actor starts");
+            let app = app.ready().await.expect("ipc server is ready");
+            let stop = app.stop_handle();
+            app.serve_local_ipc(LocalIpcEndpoint::UnixDomainSocket(endpoint), move |bound| {
+                assert!(matches!(bound, BoundLocalIpcAddr::UnixDomainSocket(_)));
+                drop(ready_tx.send(stop));
+                Router::new().route(
+                    "/ping",
+                    routing::get(move || {
+                        let echo = echo.clone();
+                        async move { echo.echo("uds".to_string()).await.expect("echo") }
+                    }),
+                )
+            })
+            .await
         });
 
         let stop_handle = within(ready_rx).await.expect("ipc server ready");
@@ -1340,19 +1334,25 @@ mod ipc_and_ingress {
             );
         }
 
-        let refused = within(App::new().serve_local_ipc(
-            LocalIpcEndpoint::UnixDomainSocket(of_length(104)),
-            |_, _| panic!("the router is built only after a successful bind"),
-        ))
+        let app = within(App::begin().open())
+            .await
+            .expect("the application opens");
+        let app = within(app.ready()).await.expect("the application is ready");
+        let refused = within(
+            app.serve_local_ipc(LocalIpcEndpoint::UnixDomainSocket(of_length(104)), |_| {
+                panic!("the router is built only after a successful bind")
+            }),
+        )
         .await;
         assert!(
             matches!(
                 refused,
-                Err(ServeError::LocalIpcBind(
-                    LocalIpcBindError::SocketPathTooLong {
+                Err(ServeError::LocalIpcBind {
+                    error: LocalIpcBindError::SocketPathTooLong {
                         observed_bytes: 104
-                    }
-                ))
+                    },
+                    shutdown: Ok(()),
+                })
             ),
             "the application must report the bind refusal, got {refused:?}"
         );
@@ -1518,16 +1518,17 @@ mod ipc_and_ingress {
         };
         let (ready, started) = oneshot::channel::<StopHandle>();
         let served = tokio::spawn(async move {
-            App::new()
-                .actor(EchoActor::default())
-                .serve_local_ipc(
-                    LocalIpcEndpoint::UnixDomainSocket(endpoint),
-                    move |app, _| {
-                        drop(ready.send(app.stop_handle()));
-                        ping_router()
-                    },
-                )
+            let mut app = App::begin().open().await.expect("local IPC server opens");
+            app.actor(EchoActor::default())
                 .await
+                .expect("the echo actor starts");
+            let app = app.ready().await.expect("local IPC server is ready");
+            let stop = app.stop_handle();
+            app.serve_local_ipc(LocalIpcEndpoint::UnixDomainSocket(endpoint), move |_| {
+                drop(ready.send(stop));
+                ping_router()
+            })
+            .await
         });
         let stop = within(started).await.expect("local IPC server is ready");
 
@@ -1803,38 +1804,33 @@ mod ipc_and_ingress {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b13_serve_client_ingress_serves_outbound_client_and_refuses_peer_layout() {
         let [mesh_addr] = reserve_localhost_addresses::<1>();
-        let router_net = Network::router(
-            endpoints(&Holder::Recipient, vec![mesh_addr.clone()]),
-            None,
-            deployment_roots(),
-        );
-        let client_net = Network::client(
-            endpoints(&Holder::Caller, vec![mesh_addr.clone()]),
-            deployment_roots(),
-        );
-        let peer_net = Network::peer(
-            None,
-            Some(endpoints(&Holder::Caller, vec![mesh_addr])),
-            deployment_roots(),
-        );
+        let router_net = Network::router(endpoints(vec![mesh_addr.clone()]));
+        let client_net = Network::client(endpoints(vec![mesh_addr.clone()]));
+        let exposing_net = Network::client(endpoints(vec![mesh_addr.clone()]));
+        let peer_net = Network::peer(None, Some(endpoints(vec![mesh_addr])));
         let router_aid = node_aid("EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
         let client_aid = node_aid("DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
         let dep = deployment("b13-client-ingress");
 
         // Start upstream mesh router hosting `EchoActor`.
-        let upstream = within(
-            App::new()
+        let mut upstream = within(
+            App::begin()
                 .test_identity(SimulatedMeshIdentity::new(
                     router_aid.clone(),
                     dep.clone(),
                     router_net,
                     0x5eed,
                 ))
-                .actor(EchoActor::default().expose())
-                .start(),
+                .open(),
         )
         .await
         .expect("upstream router starts");
+        within(upstream.actor(EchoActor::default().expose()))
+            .await
+            .expect("upstream router starts");
+        let upstream = within(upstream.ready())
+            .await
+            .expect("upstream router starts");
 
         // Reserve an ephemeral loopback port for the edge client ingress listener.
         let [ingress_tcp] = reserve_localhost_addresses::<1>();
@@ -1843,30 +1839,31 @@ mod ipc_and_ingress {
             .parse()
             .expect("valid SocketAddr");
         let (ready_tx, ready_rx) = oneshot::channel::<StopHandle>();
-        assert_no_exposed::<()>();
 
         let dep_for_client = dep.clone();
         let router_aid_for_client = router_aid.clone();
         let ingress_task = tokio::spawn(async move {
-            App::new()
+            let app = App::begin()
                 .test_identity(SimulatedMeshIdentity::new(
                     client_aid,
                     dep_for_client,
                     client_net,
                     0x5eed,
                 ))
-                .serve_client_ingress(ingress_addr, move |app| {
-                    let remote = Arc::new(app.remote::<EchoActor>(router_aid_for_client));
-                    drop(ready_tx.send(app.stop_handle()));
-                    Router::new().route(
-                        "/remote",
-                        routing::get(move || {
-                            let remote = Arc::clone(&remote);
-                            async move { remote.echo("edge".to_string()).await.expect("remote echo") }
-                        }),
-                    )
-                })
+                .open()
                 .await
+                .expect("ingress client opens");
+            let app = app.ready().await.expect("ingress client is ready");
+            let remote = Arc::new(app.remote::<EchoActor>(router_aid_for_client));
+            drop(ready_tx.send(app.stop_handle()));
+            let router = Router::new().route(
+                "/remote",
+                routing::get(move || {
+                    let remote = Arc::clone(&remote);
+                    async move { remote.echo("edge".to_string()).await.expect("remote echo") }
+                }),
+            );
+            app.serve_client_ingress(ingress_addr, router).await
         });
 
         let stop_handle = within(ready_rx).await.expect("ingress ready");
@@ -1883,7 +1880,9 @@ mod ipc_and_ingress {
             .expect("clean ingress shutdown");
 
         // Defect inversion: `Network::peer` MUST be refused with `RequiresClientLayout { observed: "peer" }`!
-        Box::pin(assert_peer_layout_refused(dep, peer_net)).await;
+        Box::pin(assert_peer_layout_refused(dep.clone(), peer_net)).await;
+        // Defect inversion: an application with an exposed actor MUST be refused!
+        Box::pin(assert_exposed_actor_refused(dep, exposing_net)).await;
 
         within(upstream.shutdown())
             .await
@@ -1891,9 +1890,16 @@ mod ipc_and_ingress {
     }
 
     async fn http_get_tcp(addr: SocketAddr, path: &str) -> String {
-        let mut conn = within(tokio::net::TcpStream::connect(addr))
-            .await
-            .expect("connect ingress");
+        // The stop handle is known before the ingress listens.
+        let mut conn = within(async {
+            loop {
+                if let Ok(conn) = TcpStream::connect(addr).await {
+                    return conn;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         within(conn.write_all(req.as_bytes()))
             .await
@@ -1906,15 +1912,21 @@ mod ipc_and_ingress {
     }
 
     async fn assert_peer_layout_refused(dep: DeploymentId, peer_net: Network) {
-        let peer_refusal = Box::pin(within(
-            App::new()
+        let app = within(
+            App::begin()
                 .test_identity(SimulatedMeshIdentity::new(
                     node_aid("EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
                     dep,
                     peer_net,
                     0x5eed,
                 ))
-                .serve_client_ingress(([127, 0, 0, 1], 0).into(), |_app| Router::new()),
+                .open(),
+        )
+        .await
+        .expect("the peer opens");
+        let app = within(app.ready()).await.expect("the peer is ready");
+        let peer_refusal = Box::pin(within(
+            app.serve_client_ingress(([127, 0, 0, 1], 0).into(), Router::new()),
         ))
         .await;
         assert!(
@@ -1926,6 +1938,33 @@ mod ipc_and_ingress {
                 })
             ),
             "expected RequiresClientLayout(Peer), got {peer_refusal:?}"
+        );
+    }
+
+    async fn assert_exposed_actor_refused(dep: DeploymentId, client_net: Network) {
+        let mut app = within(
+            App::begin()
+                .test_identity(SimulatedMeshIdentity::new(
+                    node_aid("EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                    dep,
+                    client_net,
+                    0x5eed,
+                ))
+                .open(),
+        )
+        .await
+        .expect("the client opens");
+        within(app.actor(EchoActor::default().expose()))
+            .await
+            .expect("the exposed actor starts");
+        let app = within(app.ready()).await.expect("the client is ready");
+        let refusal = Box::pin(within(
+            app.serve_client_ingress(([127, 0, 0, 1], 0).into(), Router::new()),
+        ))
+        .await;
+        assert!(
+            matches!(refusal, Err(ServeError::ExposesActors { shutdown: Ok(()) })),
+            "expected ExposesActors, got {refusal:?}"
         );
     }
 }

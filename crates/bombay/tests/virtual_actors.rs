@@ -1,7 +1,7 @@
 //! Integration and defect-inversion tests for Orleans/OTP Virtual Keyed Actors (`B15`):
 //! - `OneForOne` panic containment & restart budget isolation across keys
 //! - Raw `Behavior` + `WithStash` per-key mailbox isolation (stashing key X never delays key Y)
-//! - Declarative `idle_passivate_after` retirement & transparent reactivation + `StartupContext`
+//! - Declarative `idle_passivate_after` retirement & transparent reactivation
 //! - Key-routed `.expose_keyed()` over the mTLS mesh (`feature = "remote"`).
 
 mod application_support;
@@ -20,7 +20,7 @@ use behavior_actors::composition::{Stash, StashRoute};
 use bombay::prelude::*;
 use bombay::{LocalCallError, VirtualActorPolicy, VirtualActorRecovery, VirtualActors};
 #[cfg(feature = "remote")]
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 #[cfg(feature = "remote")]
 use network_support::network::reserve_localhost_addresses;
 #[cfg(feature = "remote")]
@@ -70,19 +70,16 @@ async fn b15_one_for_one_panic_containment_and_recovery_leaves_siblings_uninterr
         window: Duration::from_secs(10),
     });
 
-    let app = within(
-        App::new()
-            .virtual_actors::<KeyedSession, String>(policy)
-            .actor_with(|ctx| RouterActor {
-                sessions: ctx.virtual_actors::<KeyedSession, String, _>(),
-            })
-            .start(),
-    )
+    let mut app = within(App::begin().open()).await.expect("app starts");
+    let sessions = within(app.actor(VirtualActorsSpec::<KeyedSession, String>::new(policy)))
+        .await
+        .expect("app starts");
+    let router = within(app.actor(RouterActor {
+        sessions: sessions.clone(),
+    }))
     .await
     .expect("app starts");
-
-    let sessions: VirtualActors<KeyedSession, String> = app.virtual_actors();
-    let router: ActorRef<RouterActor> = app.actor();
+    let app = within(app.ready()).await.expect("app starts");
 
     assert_eq!(
         within(sessions.for_key("X").add(10)).await.expect("X=10"),
@@ -95,7 +92,7 @@ async fn b15_one_for_one_panic_containment_and_recovery_leaves_siblings_uninterr
     assert_eq!(
         within(router.add_via_context("Z".to_string(), 30))
             .await
-            .expect("Z=30 via StartupContext"),
+            .expect("Z=30 via the router's handle"),
         30
     );
     assert_eq!(sessions.active_count(), 3);
@@ -214,30 +211,29 @@ fn route_gate(actor: &StashingKeyActor, command: &GateCommand) -> StashRoute {
 
 #[tokio::test]
 async fn b15_stashed_message_in_key_x_never_delays_key_y() {
-    let app_builder = App::new();
+    let app_builder = App::begin();
     let refused = app_builder
         .external::<StashRefusalProtocol>()
         .expect("refusal mailbox");
     let refused_recipient = refused.recipient();
-    let app = within(
-        app_builder
-            .virtual_actors_with::<StashingVirtualActor, String, _>(
-                VirtualActorPolicy::standard(),
-                move |key| {
-                    let starts_unlocked = key != "X";
-                    StashingKeyActor {
-                        unlocked: starts_unlocked,
-                    }
-                    .with_stash(16, refused_recipient.clone(), route_gate)
-                    .stop_on_shutdown()
-                },
-            )
-            .start(),
-    )
+    let mut app = within(app_builder.open()).await.expect("app starts");
+    let actors = within(app.actor(
+        VirtualActorsSpec::<StashingVirtualActor, String, _>::with_factory(
+            VirtualActorPolicy::standard(),
+            move |key: &String| {
+                let starts_unlocked = key != "X";
+                StashingKeyActor {
+                    unlocked: starts_unlocked,
+                }
+                .with_stash(16, refused_recipient.clone(), route_gate)
+                .stop_on_shutdown()
+            },
+        ),
+    ))
     .await
     .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    let actors = app.virtual_actors::<StashingVirtualActor, String, _>();
     let x_ref = actors.for_key("X");
     let y_ref = actors.for_key("Y");
 
@@ -288,15 +284,12 @@ async fn b15_stashed_message_in_key_x_never_delays_key_y() {
 #[tokio::test]
 async fn b15_idle_passivation_retires_dormant_keys_and_reactivates_on_demand() {
     let policy = VirtualActorPolicy::standard().idle_passivate_after(Duration::from_millis(70));
-    let app = within(
-        App::new()
-            .virtual_actors::<KeyedSession, String>(policy)
-            .start(),
-    )
-    .await
-    .expect("app starts");
+    let mut app = within(App::begin().open()).await.expect("app starts");
+    let sessions = within(app.actor(VirtualActorsSpec::<KeyedSession, String>::new(policy)))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    let sessions: VirtualActors<KeyedSession, String> = app.virtual_actors();
     assert_eq!(
         within(sessions.for_key("hot").add(5)).await.expect("hot"),
         5
@@ -376,16 +369,8 @@ async fn b15_virtual_actors_expose_keyed_routes_authenticated_remote_calls() {
     let deployment = bombay::remote::DeploymentId::try_from(Box::<str>::from("b15-virtual-remote"))
         .expect("valid deployment");
     let [address] = reserve_localhost_addresses::<1>();
-    let server_net = bombay::remote::Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![address.clone()])),
-        None,
-        deployment_roots(),
-    );
-    let client_net = bombay::remote::Network::peer(
-        None,
-        Some(endpoints(&Holder::Caller, vec![address])),
-        deployment_roots(),
-    );
+    let server_net = bombay::remote::Network::peer(Some(endpoints(vec![address.clone()])), None);
+    let client_net = bombay::remote::Network::peer(None, Some(endpoints(vec![address])));
     let server_aid = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         .parse::<bombay::remote::NodeAid>()
         .expect("server AID");
@@ -394,34 +379,38 @@ async fn b15_virtual_actors_expose_keyed_routes_authenticated_remote_calls() {
         .expect("client AID");
     let secret = 0x5eed_u64;
 
-    let server = within(
-        App::new()
+    let mut server = within(
+        App::begin()
             .test_identity(bombay::testing::SimulatedMeshIdentity::new(
                 server_aid.clone(),
                 deployment.clone(),
                 server_net,
                 secret,
             ))
-            .actor(
-                VirtualActorsSpec::<RemoteVirtualLedger, String>::new(
-                    VirtualActorPolicy::standard(),
-                )
-                .expose_keyed(),
-            )
-            .start(),
+            .open(),
     )
     .await
     .expect("server starts");
+    within(
+        server.actor(
+            VirtualActorsSpec::<RemoteVirtualLedger, String>::new(VirtualActorPolicy::standard())
+                .expose_keyed(),
+        ),
+    )
+    .await
+    .expect("server starts");
+    let server = within(server.ready()).await.expect("server starts");
 
     let client = within(
-        App::new()
+        App::begin()
             .test_identity(bombay::testing::SimulatedMeshIdentity::new(
                 client_aid, deployment, client_net, secret,
             ))
-            .start(),
+            .open(),
     )
     .await
     .expect("client starts");
+    let client = within(client.ready()).await.expect("client starts");
 
     let ledger = client.remote::<RemoteVirtualLedger>(server_aid);
     assert_eq!(

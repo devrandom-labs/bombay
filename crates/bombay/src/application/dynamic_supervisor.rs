@@ -1,4 +1,4 @@
-//! First-class `DynamicSupervisor` registration and typed handle on [`App`] (`B10`).
+//! Keyed supervision of children started at runtime, and its typed handle.
 
 use core::any::type_name;
 use core::fmt;
@@ -9,37 +9,41 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use behavior::{
-    Behavior, BirthMode, Delivery, EstablishedRecipient, Here, Inside, InterpreterRequests,
+    Behavior, BirthMode, CreationRejection, Delivery, EstablishedRecipient, InterpreterRequests,
     MessageProtocol, Protocol, Recipient, SendEffects,
 };
 use behavior_actors::StopOnShutdown;
 use behavior_actors::composition::replies::ExactReplies;
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
-use behavior_actors::proxy::StableProxy;
+use behavior_actors::proxy::{InitialWorkerOutcome, ProxyDrain, StableProxy, WorkerStartResult};
 use behavior_actors::supervisor::directory::{
     self, CancelAuthority, CancellationReceipt, DynamicCommand, DynamicDiagnostic,
     DynamicLifecycle, DynamicStatus, DynamicSupervisor, DynamicSupervisorRequests, EntryCapacity,
-    QueryReply, ReplaceRejection, StartRejection, StopRejection, UnexpectedExit,
-    WorkerChangeReceipt, WorkerChangeRejection,
+    EntryRetirement, QueryReply, ReplaceRejection, ReplacementFailure, StartRejection,
+    StopRejection, UnexpectedExit, WorkerChangeInterruption, WorkerChangeReceipt,
+    WorkerChangeRejection,
 };
 use behavior_actors::worker::{ImmediateStartup, StartupLimit, StartupPlan, WorkerSubmission};
+use behavior_actors::{ChildStopped, Crash, Exit, WorkerCreationRejection};
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, ProtocolOf, RegisteredActor, closed,
+    takes_single_calls,
 };
 use super::custody::NodeVitalSigns;
 use super::endpoint::EndpointRef;
+use super::identity::AppIdentity;
 use super::inspect::ActorNodeKind;
-use super::registration::{
-    RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
+use super::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
 use super::root::{LaunchOn, Outermost, ShutdownLane, start_root};
 use super::supervision::{LifecycleObservation, SettleLifecycle, SettledSupervisor};
 use super::vital_signs::{
     DynamicChange, DynamicObservation, DynamicVitalSigns, ObserveLifecycle, Unobserved,
 };
-use super::{App, AppIdentity, Custody, RunningApp, actor_name};
+use super::{Custody, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::ExternalActor;
 use crate::launch::keep_unread;
@@ -47,7 +51,12 @@ use crate::observe::Observation;
 use crate::termination::Termination;
 use crate::topology::AppSpaces;
 
-/// Validated capacity, startup concurrency, and exit policy for [`App::dynamic_supervisor`].
+/// Child changes a supervisor remembers for the callers that wait for a child. A caller that
+/// falls further behind asks the supervisor again.
+const CHANGE_BACKLOG: usize = 64;
+
+/// Validated capacity, startup concurrency, and exit policy for
+/// [`OpenApp::dynamic_supervisor`](super::OpenApp::dynamic_supervisor).
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DynamicSupervisorPolicy {
@@ -127,22 +136,20 @@ impl Default for DynamicSupervisorPolicy {
 }
 
 /// Unique deduplication key for one registered `(Child, Key)` dynamic supervisor.
-pub struct DynamicSupervisorKey<Child, Key>(PhantomData<fn(Key) -> Child>);
+pub(crate) struct DynamicSupervisorKey<Child, Key>(PhantomData<fn(Key) -> Child>);
 
-/// Registration entry created by [`App::dynamic_supervisor`].
-pub struct DynamicSupervisorEntry<Child, Key> {
+/// The dynamic supervisor of children `Child` by `Key` an application starts.
+pub(crate) struct DynamicSupervisorEntry<Child, Key> {
     policy: DynamicSupervisorPolicy,
     marker: PhantomData<fn(Key) -> Child>,
 }
 
-impl<Child, Key> fmt::Debug for DynamicSupervisorEntry<Child, Key> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("DynamicSupervisorEntry")
-            .field("child", &type_name::<Child>())
-            .field("key", &type_name::<Key>())
-            .field("policy", &self.policy)
-            .finish()
+impl<Child, Key> DynamicSupervisorEntry<Child, Key> {
+    pub(crate) const fn new(policy: DynamicSupervisorPolicy) -> Self {
+        Self {
+            policy,
+            marker: PhantomData,
+        }
     }
 }
 
@@ -163,6 +170,235 @@ type RawDynamicSupervisor<Child, Key> = DynamicSupervisor<
 type SettledDynamicSupervisor<Child, Key> =
     StopOnShutdown<SettledSupervisor<RawDynamicSupervisor<Child, Key>, StartedChildren<Key>>>;
 
+/// Why a dynamic child did not become ready.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ChildNotReady {
+    /// The runtime refused to create the child.
+    #[error("the child could not be created")]
+    CreationRejected(#[source] CreationRejection),
+    /// The child was not created, for a reason that belongs to its supervisor.
+    #[error("the child was not created")]
+    Uncreated,
+    /// The proxy did not take the child.
+    #[error("the child's proxy refused the change")]
+    ProxyRefused,
+    /// The child ended by itself before it was ready.
+    #[error("the child ended before it was ready: {0:?}")]
+    Ended(Exit<MailAddr>),
+    /// The child failed or panicked before it was ready.
+    #[error("the child crashed before it was ready: {0:?}")]
+    Crashed(Crash),
+    /// A stop, a shutdown or the end of the proxy came first.
+    #[error("the change was interrupted: {0:?}")]
+    Interrupted(WorkerChangeInterruption),
+    /// The change was cancelled with its [`CancelAuthority`].
+    #[error("the change was cancelled")]
+    Cancelled,
+    /// The key was released.
+    #[error("the child's entry retired: {0:?}")]
+    Retired(EntryRetirement),
+}
+
+impl ChildNotReady {
+    fn stopped(stopped: &ChildStopped<MailAddr>) -> Self {
+        match stopped.outcome {
+            Ok(exit) => Self::Ended(exit),
+            Err(crash) => Self::Crashed(crash),
+        }
+    }
+
+    const fn uncreated<Worker: Behavior>(rejection: &WorkerCreationRejection<Worker>) -> Self {
+        match rejection {
+            WorkerCreationRejection::WorkerPanicked { .. } => Self::Crashed(Crash::Panicked),
+            WorkerCreationRejection::WorkerRejected { .. } => Self::Crashed(Crash::Failed),
+            WorkerCreationRejection::HostRejected { reason, .. }
+            | WorkerCreationRejection::CreationRejected { reason, .. } => {
+                Self::CreationRejected(*reason)
+            }
+            WorkerCreationRejection::Unavailable { .. }
+            | WorkerCreationRejection::NamespaceExhausted { .. }
+            | WorkerCreationRejection::InterpreterCorrupt { .. }
+            | WorkerCreationRejection::InterpretationSkipped { .. } => Self::Uncreated,
+        }
+    }
+
+    fn drained<Worker, Plan>(drain: &ProxyDrain<Worker, Plan>) -> Self
+    where
+        Worker: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+        Plan: StartupPlan,
+    {
+        match drain {
+            ProxyDrain::InitializationRejected { stopped, .. }
+            | ProxyDrain::InitializationStopped {
+                returned: stopped, ..
+            }
+            | ProxyDrain::InitializationCompleted { stopped, .. }
+            | ProxyDrain::StartupRefused { stopped, .. }
+            | ProxyDrain::StartupRejected { stopped, .. }
+            | ProxyDrain::StartupCompleted { stopped, .. } => Self::stopped(stopped),
+        }
+    }
+
+    fn started<Worker, Plan>(outcome: &InitialWorkerOutcome<Worker, Plan>) -> Self
+    where
+        Worker: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+        Plan: StartupPlan,
+    {
+        match outcome {
+            InitialWorkerOutcome::Resolved {
+                result: WorkerStartResult::CreationRejected { rejection, .. },
+            } => Self::uncreated(rejection),
+            InitialWorkerOutcome::Resolved {
+                result: WorkerStartResult::Unavailable { drain, .. },
+            } => Self::drained(drain),
+            _ => Self::ProxyRefused,
+        }
+    }
+
+    fn replaced<Worker, Plan>(failure: &ReplacementFailure<Worker, Plan>) -> Self
+    where
+        Worker: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+        Plan: StartupPlan,
+        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    {
+        match failure {
+            ReplacementFailure::ProxyRefused { .. }
+            | ReplacementFailure::WorkerAttemptsExhausted { .. } => Self::ProxyRefused,
+            ReplacementFailure::WorkerCreationRejected { rejection, .. } => {
+                Self::uncreated(rejection)
+            }
+            ReplacementFailure::WorkerUnavailable { drain } => Self::drained(drain),
+        }
+    }
+}
+
+/// What the supervisor tells the callers that wait for the child under `key`.
+#[derive(Clone, Debug)]
+pub(crate) struct ChildChange<Key> {
+    key: Key,
+    generation: u64,
+    obstacle: Option<ChildNotReady>,
+}
+
+impl<Key: Clone> ChildChange<Key> {
+    fn of<Worker, Plan>(message: &DynamicLifecycle<Key, Worker, Plan>) -> Self
+    where
+        Worker: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+        Plan: StartupPlan,
+        StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
+    {
+        let (key, generation, obstacle) = match message {
+            DynamicLifecycle::Started {
+                key, generation, ..
+            }
+            | DynamicLifecycle::Replaced {
+                key, generation, ..
+            }
+            | DynamicLifecycle::StopFinished {
+                key, generation, ..
+            }
+            | DynamicLifecycle::CommandUnavailable {
+                key, generation, ..
+            } => (key, generation, None),
+            DynamicLifecycle::StartCreationRejected {
+                key, generation, ..
+            } => (key, generation, Some(ChildNotReady::Uncreated)),
+            DynamicLifecycle::StartInputRejected { key, generation }
+            | DynamicLifecycle::ReplacementInputRejected {
+                key, generation, ..
+            } => (key, generation, Some(ChildNotReady::ProxyRefused)),
+            DynamicLifecycle::WorkerChangeInterrupted {
+                key,
+                generation,
+                interruption,
+                ..
+            } => (
+                key,
+                generation,
+                Some(ChildNotReady::Interrupted(*interruption)),
+            ),
+            DynamicLifecycle::StartOutcomeRejected {
+                key,
+                generation,
+                outcome,
+                ..
+            } => (key, generation, Some(ChildNotReady::started(outcome))),
+            DynamicLifecycle::ReplacementFailed {
+                key,
+                generation,
+                failure,
+                ..
+            } => (key, generation, Some(ChildNotReady::replaced(failure))),
+            DynamicLifecycle::UnexpectedWorkerStopped {
+                key,
+                generation,
+                stopped,
+                ..
+            } => (key, generation, Some(ChildNotReady::stopped(stopped))),
+            DynamicLifecycle::OperationCancelled {
+                key, generation, ..
+            } => (key, generation, Some(ChildNotReady::Cancelled)),
+            DynamicLifecycle::EntryRetired {
+                key,
+                generation,
+                cause,
+            } => (key, generation, Some(ChildNotReady::Retired(*cause))),
+        };
+        Self {
+            key: key.clone(),
+            generation: *generation,
+            obstacle,
+        }
+    }
+}
+
+/// The changes of one key, read by a caller that waits for its child.
+struct ChildNews<Key> {
+    changes: broadcast::Receiver<ChildChange<Key>>,
+    latest: Option<ChildChange<Key>>,
+}
+
+impl<Key: Clone + Eq> ChildNews<Key> {
+    /// Wait until the child under `key` may have another status.
+    async fn changed(&mut self, key: &Key) {
+        loop {
+            match self.changes.recv().await {
+                Ok(change) if change.key == *key => {
+                    self.note(change);
+                    return;
+                }
+                Ok(_other) => {}
+                // A change of this key may be among the missed ones. The reference holds a
+                // sender, so the channel outlives this wait.
+                Err(RecvError::Lagged(_) | RecvError::Closed) => return,
+            }
+        }
+    }
+
+    /// Why the child under `key` is not ready, as far as the supervisor has told.
+    fn obstacle(mut self, key: &Key) -> Option<ChildNotReady> {
+        loop {
+            match self.changes.try_recv() {
+                Ok(change) if change.key == *key => self.note(change),
+                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        self.latest.and_then(|change| change.obstacle)
+    }
+
+    /// Keep `change`, unless it only repeats that the child already known to have failed is
+    /// gone.
+    fn note(&mut self, change: ChildChange<Key>) {
+        let known = self.latest.as_ref().is_some_and(|latest| {
+            latest.generation == change.generation && latest.obstacle.is_some()
+        });
+        if !(known && matches!(change.obstacle, Some(ChildNotReady::Retired(_)))) {
+            self.latest = Some(change);
+        }
+    }
+}
+
 /// The keys whose child became ready and has not retired, kept by the
 /// supervisor so each retirement is counted against a child that started.
 ///
@@ -171,6 +407,7 @@ type SettledDynamicSupervisor<Child, Key> =
 pub(crate) struct StartedChildren<Key> {
     keys: BTreeSet<Key>,
     signs: Arc<DynamicVitalSigns>,
+    changes: broadcast::Sender<ChildChange<Key>>,
 }
 
 impl<Key, Worker, Plan> ObserveLifecycle<DynamicLifecycle<Key, Worker, Plan>>
@@ -181,9 +418,9 @@ where
     Plan: StartupPlan,
     StableProxy<Worker, Plan>: Behavior<Protocol = Worker::Protocol>,
 {
-    type Observation = DynamicObservation;
+    type Observation = DynamicObservation<ChildChange<Key>>;
 
-    fn observe(&mut self, message: &DynamicLifecycle<Key, Worker, Plan>) -> DynamicObservation {
+    fn observe(&mut self, message: &DynamicLifecycle<Key, Worker, Plan>) -> Self::Observation {
         let change = match message {
             DynamicLifecycle::Started { key, .. } => {
                 if self.keys.insert(key.clone()) {
@@ -214,10 +451,13 @@ where
         DynamicObservation {
             signs: Arc::clone(&self.signs),
             change,
+            // A caller subscribes before it submits, so none can miss its own child here.
+            news: (self.changes.receiver_count() > 0).then(|| ChildChange::of(message)),
+            audience: self.changes.clone(),
         }
     }
 
-    fn record(observation: DynamicObservation) {
+    fn record(observation: Self::Observation) {
         observation.record();
     }
 }
@@ -313,20 +553,26 @@ where
     }
 }
 
-pub(crate) struct StartedDynamicSupervisor<Child: RegisteredActor, Key> {
-    directory: EstablishedRecipient<DynamicManagementProtocol<Child, Key>>,
-    termination: Observation<Termination<MailAddr>>,
-    allocations: ApplicationAddresses,
-}
-
-impl<Child, Key> RegistrationSlot for DynamicSupervisorEntry<Child, Key>
+impl<Child, Key, Identity> Registration<Identity> for DynamicSupervisorEntry<Child, Key>
 where
     Child: RegisteredActor,
     Key: Clone + Ord + Send + Sync + 'static,
+    Identity: AppIdentity,
+    StableProxy<BehaviorOf<Child>, ImmediateStartup>: Behavior<
+            Protocol = ProtocolOf<Child>,
+            Event: Send,
+            Sends: Send,
+            Error: Send,
+            Ph: Send,
+            Birth: BirthMode<Child: Send>,
+        >,
+    SettledDynamicSupervisor<Child, Key>: LaunchOn<AppSpaces>
+        + ShutdownLane<Outermost>
+        + Behavior<Protocol = DynamicManagementProtocol<Child, Key>>,
+    DynamicManagementProtocol<Child, Key>:
+        Protocol<Addr = MailAddr, Msg = DynamicCommandOf<Child, Key>>,
 {
-    type Key = DynamicSupervisorKey<Child, Key>;
-    type Started = StartedDynamicSupervisor<Child, Key>;
-    type Start = Standalone;
+    type Started = DynamicSupervisorRef<Child, Key>;
 }
 
 impl<Child, Key, Identity> StartEntry<Identity> for DynamicSupervisorEntry<Child, Key>
@@ -348,16 +594,17 @@ where
     DynamicManagementProtocol<Child, Key>:
         Protocol<Addr = MailAddr, Msg = DynamicCommandOf<Child, Key>>,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        Ok(())
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<DynamicSupervisorKey<Child, Key>>()]
     }
 
     async fn start(
         self,
         custody: &mut Custody,
-        _identity: &Identity::Running,
+        _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
-        let name = actor_name::<<Self as RegistrationSlot>::Key>();
+        const { takes_single_calls::<Child>() };
+        let name = actor_name::<DynamicSupervisorKey<Child, Key>>();
         let inner = directory::new(directory::Config {
             entries: self.policy.entries,
             startup: self.policy.startup,
@@ -369,9 +616,11 @@ where
             )),
         });
         let signs = Arc::new(DynamicVitalSigns::default());
+        let changes = broadcast::Sender::new(CHANGE_BACKLOG);
         let started = StartedChildren {
             keys: BTreeSet::new(),
             signs: Arc::clone(&signs),
+            changes: changes.clone(),
         };
         let supervisor: SettledDynamicSupervisor<Child, Key> =
             StopOnShutdown::new(SettledSupervisor::new(inner, started));
@@ -385,109 +634,12 @@ where
             kind: ActorNodeKind::DynamicSupervisor,
             signs,
         }));
-        Ok(StartedDynamicSupervisor {
+        Ok(DynamicSupervisorRef {
             directory,
             termination,
             allocations,
+            changes,
         })
-    }
-}
-
-impl<Actors, Store, Identity> App<Actors, Store, Identity> {
-    /// Register a keyed [`DynamicSupervisor`] for children of type `Child`
-    /// indexed by `Key`.
-    #[allow(
-        private_bounds,
-        reason = "only the runtime starts registered dynamic supervisors"
-    )]
-    pub fn dynamic_supervisor<Child, Key>(
-        self,
-        policy: DynamicSupervisorPolicy,
-    ) -> App<(DynamicSupervisorEntry<Child, Key>, Actors), Store, Identity>
-    where
-        DynamicSupervisorEntry<Child, Key>: StartEntry,
-    {
-        App {
-            actors: (
-                DynamicSupervisorEntry {
-                    policy,
-                    marker: PhantomData,
-                },
-                self.actors,
-            ),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-}
-
-/// Static lookup witness for a registered [`DynamicSupervisor`] on [`RunningApp`] or [`StartupContext`](crate::StartupContext).
-#[diagnostic::on_unimplemented(
-    message = "dynamic supervisor for `{Child}` with key `{Key}` was not registered on this `App`",
-    label = "no dynamic supervisor for `{Child}` with key `{Key}` is among these registrations",
-    note = "register it with `App::new().dynamic_supervisor::<Child, Key>(policy)` before `start`"
-)]
-#[allow(
-    private_bounds,
-    reason = "only the runtime reads a started dynamic supervisor out of the registration list"
-)]
-pub trait HasDynamicSupervisor<Child, Key, Index>:
-    SelectDynamicSupervisor<Child, Key, Index>
-where
-    Child: RegisteredActor,
-    Key: Clone + Ord + Send + Sync + 'static,
-{
-}
-
-impl<Child, Key, Index, Actors> HasDynamicSupervisor<Child, Key, Index> for Actors
-where
-    Child: RegisteredActor,
-    Key: Clone + Ord + Send + Sync + 'static,
-    Actors: SelectDynamicSupervisor<Child, Key, Index>,
-{
-}
-
-#[diagnostic::on_unimplemented(
-    message = "dynamic supervisor for `{Child}` with key `{Key}` was not registered on this `App`",
-    label = "no dynamic supervisor for `{Child}` with key `{Key}` is among these registrations",
-    note = "register it with `App::new().dynamic_supervisor::<Child, Key>(policy)` before `start`"
-)]
-pub(crate) trait SelectDynamicSupervisor<Child, Key, Index>: StartRegistrations
-where
-    Child: RegisteredActor,
-    Key: Clone + Ord + Send + Sync + 'static,
-{
-    fn started(running: &Self::Running) -> &StartedDynamicSupervisor<Child, Key>;
-}
-
-impl<Child, Key, Slot, Older> SelectDynamicSupervisor<Child, Key, Here> for (Slot, Older)
-where
-    Child: RegisteredActor,
-    Key: Clone + Ord + Send + Sync + 'static,
-    Slot: RegistrationSlot<
-            Key = DynamicSupervisorKey<Child, Key>,
-            Started = StartedDynamicSupervisor<Child, Key>,
-        >,
-    Older: StartRegistrations,
-{
-    fn started(running: &Self::Running) -> &StartedDynamicSupervisor<Child, Key> {
-        &running.0
-    }
-}
-
-impl<Child, Key, Index, Slot, Older> SelectDynamicSupervisor<Child, Key, Inside<Index>>
-    for (Slot, Older)
-where
-    Child: RegisteredActor,
-    Key: Clone + Ord + Send + Sync + 'static,
-    Slot: RegistrationSlot,
-    Older: SelectDynamicSupervisor<Child, Key, Index>,
-{
-    fn started(running: &Self::Running) -> &StartedDynamicSupervisor<Child, Key> {
-        Older::started(&running.1)
     }
 }
 
@@ -507,6 +659,10 @@ pub enum DynamicSupervisorError<Key: fmt::Debug, Child: RegisteredActor, Reason:
         key: Key,
         /// Cancellation authority issued when startup was accepted.
         cancel: CancelAuthority<Key>,
+        /// Why it stopped. `None` when more children changed at once than the supervisor
+        /// remembers for its callers.
+        #[source]
+        cause: Option<ChildNotReady>,
     },
 }
 
@@ -521,9 +677,10 @@ impl<Key: fmt::Debug, Child: RegisteredActor, Reason: fmt::Debug> fmt::Debug
                 .field("key", &rejected.key)
                 .field("reason", &rejected.reason)
                 .finish_non_exhaustive(),
-            Self::StoppedBeforeReady { key, .. } => formatter
+            Self::StoppedBeforeReady { key, cause, .. } => formatter
                 .debug_struct("StoppedBeforeReady")
                 .field("key", key)
+                .field("cause", cause)
                 .finish_non_exhaustive(),
         }
     }
@@ -567,6 +724,7 @@ pub struct DynamicSupervisorRef<Child: RegisteredActor, Key> {
     directory: EstablishedRecipient<DynamicManagementProtocol<Child, Key>>,
     termination: Observation<Termination<MailAddr>>,
     allocations: ApplicationAddresses,
+    changes: broadcast::Sender<ChildChange<Key>>,
 }
 
 impl<Child: RegisteredActor, Key> Clone for DynamicSupervisorRef<Child, Key> {
@@ -575,6 +733,7 @@ impl<Child: RegisteredActor, Key> Clone for DynamicSupervisorRef<Child, Key> {
             directory: self.directory.clone(),
             termination: self.termination.clone(),
             allocations: self.allocations.clone(),
+            changes: self.changes.clone(),
         }
     }
 }
@@ -595,14 +754,6 @@ where
     ProtocolOf<Child>: Protocol<Addr = MailAddr>,
     Key: Clone + Ord + fmt::Debug + Send + Sync + 'static,
 {
-    pub(crate) fn from_started(started: &StartedDynamicSupervisor<Child, Key>) -> Self {
-        Self {
-            directory: started.directory.clone(),
-            termination: started.termination.clone(),
-            allocations: started.allocations.clone(),
-        }
-    }
-
     async fn exchange<ReplyMsg>(
         &self,
         build: impl FnOnce(
@@ -663,8 +814,9 @@ where
         key: Key,
         child: Child,
     ) -> Result<StartedChild<Child, Key>, DynamicSupervisorError<Key, Child, StartRejection>> {
+        let news = self.news();
         let receipt = self.start(key, child).await?;
-        self.await_ready(receipt).await
+        self.await_ready(receipt, news).await
     }
 
     /// Replace the child currently retained under `key`, returning the new
@@ -702,8 +854,9 @@ where
         child: Child,
     ) -> Result<StartedChild<Child, Key>, DynamicSupervisorError<Key, Child, ReplaceRejection>>
     {
+        let news = self.news();
         let receipt = self.replace(key, child).await?;
-        self.await_ready(receipt).await
+        self.await_ready(receipt, news).await
     }
 
     /// Request orderly stop of the child under `key`.
@@ -748,11 +901,20 @@ where
             .await
     }
 
+    fn news(&self) -> ChildNews<Key> {
+        ChildNews {
+            changes: self.changes.subscribe(),
+            latest: None,
+        }
+    }
+
     async fn await_ready<Reason: fmt::Debug>(
         &self,
         receipt: WorkerChangeReceipt<Key>,
+        mut news: ChildNews<Key>,
     ) -> Result<StartedChild<Child, Key>, DynamicSupervisorError<Key, Child, Reason>> {
         let WorkerChangeReceipt { key, cancel } = receipt;
+        let mut terminated = pin!(self.termination.clone().into_future());
         loop {
             match self.query(key.clone()).await? {
                 QueryReply::Known {
@@ -778,7 +940,8 @@ where
                         | DynamicStatus::Draining,
                     ..
                 } => {
-                    return Err(DynamicSupervisorError::StoppedBeforeReady { key, cancel });
+                    let cause = news.obstacle(&key);
+                    return Err(DynamicSupervisorError::StoppedBeforeReady { key, cancel, cause });
                 }
                 QueryReply::Known {
                     status:
@@ -787,27 +950,80 @@ where
                         | DynamicStatus::AwaitingProxy
                         | DynamicStatus::Replacing,
                     ..
-                } => tokio::task::yield_now().await,
+                } => tokio::select! {
+                    biased;
+                    () = news.changed(&key) => {}
+                    _stopped = &mut terminated => return Err(LocalCallError::Closed.into()),
+                },
             }
         }
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
-    /// Obtain the cloneable [`DynamicSupervisorRef`] for `(Child, Key)`.
-    #[must_use]
-    pub fn dynamic_supervisor<Child, Key, Index>(&self) -> DynamicSupervisorRef<Child, Key>
-    where
-        Child: RegisteredActor,
-        ProtocolOf<Child>: Protocol<Addr = MailAddr>,
-        Key: Clone + Ord + fmt::Debug + Send + Sync + 'static,
-        Actors: HasDynamicSupervisor<Child, Key, Index>,
-    {
-        let started = <Actors as SelectDynamicSupervisor<Child, Key, Index>>::started(&self.actors);
-        DynamicSupervisorRef::from_started(started)
+#[cfg(test)]
+mod tests {
+    use core::convert::Infallible;
+
+    use behavior::{
+        Actions, ActiveTurn, Behavior, BehaviorActed, InitializationTurn, MessageProtocol, Never,
+        NoBirths, User,
+    };
+    use behavior_actors::{Crash, Exit, StopOnShutdown};
+
+    use super::{ChildNotReady, DynamicSupervisorError, DynamicSupervisorPolicy};
+    use crate::address::MailAddr;
+    use crate::application::{App, ShutdownError};
+
+    /// A child that never becomes ready.
+    enum Doomed {
+        Panics,
+        Stops,
+    }
+
+    impl Behavior for Doomed {
+        type Protocol = MessageProtocol<MailAddr, ()>;
+        type Event = User<MailAddr, ()>;
+        type Sends = Vec<Never>;
+        type Ph = Never;
+        type Error = Infallible;
+        type Birth = NoBirths;
+
+        fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
+            match self {
+                Self::Panics => panic!("the child refuses to start"),
+                Self::Stops => Ok(Actions::stop()),
+            }
+        }
+
+        fn transition(&mut self, _: ActiveTurn, _: Self::Event) -> BehaviorActed<Self> {
+            Ok(Actions::cont())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_that_never_gets_ready_says_why() {
+        let mut app = App::begin().open().await.expect("the application opens");
+        let supervisor = app
+            .dynamic_supervisor::<StopOnShutdown<Doomed>, u8>(DynamicSupervisorPolicy::standard())
+            .await
+            .expect("the supervisor starts");
+        let app = app.ready().await.expect("the application starts");
+        for (key, child, expected) in [
+            (1, Doomed::Panics, ChildNotReady::Crashed(Crash::Panicked)),
+            (2, Doomed::Stops, ChildNotReady::Ended(Exit::Normal)),
+        ] {
+            let refused = supervisor
+                .start_ready(key, StopOnShutdown::new(child))
+                .await
+                .err();
+            let Some(DynamicSupervisorError::StoppedBeforeReady { cause, .. }) = refused else {
+                panic!("child {key} is not ready: {refused:?}");
+            };
+            assert_eq!(cause, Some(expected));
+        }
+        assert!(matches!(
+            app.shutdown().await,
+            Err(ShutdownError::Unclean { .. })
+        ));
     }
 }

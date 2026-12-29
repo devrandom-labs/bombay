@@ -28,11 +28,9 @@ impl Ledger {
 
 #[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
-    let app = App::new()
-        .actor(Ledger::default().supervise())
-        .start()
-        .await?;
-    let ledger: ActorRef<Ledger> = app.actor();
+    let mut app = App::begin().open().await?;
+    let ledger = app.actor(Ledger::default().supervise()).await?;
+    let app = app.ready().await?;
 
     assert_eq!(ledger.deposit(5).await?, 5);
     let failed = ledger.deposit(-10).await;

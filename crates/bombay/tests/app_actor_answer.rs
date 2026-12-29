@@ -155,12 +155,12 @@ impl Ledger {
 
 #[tokio::test]
 async fn a_staged_method_answers_only_after_its_awaited_value_folded_into_the_actor() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let ledger = app
         .actor(Ledger::new())
-        .start()
         .await
         .expect("the application starts");
-    let ledger: ActorRef<Ledger> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     within(ledger.add_awaited(42))
         .await
@@ -175,12 +175,9 @@ async fn a_staged_method_answers_only_after_its_awaited_value_folded_into_the_ac
 async fn a_nested_chain_finishes_before_the_steps_staged_after_it() {
     let state = Ledger::new();
     let journal = state.journal.clone();
-    let app = App::new()
-        .actor(state)
-        .start()
-        .await
-        .expect("the application starts");
-    let ledger: ActorRef<Ledger> = app.actor();
+    let mut app = App::begin().open().await.expect("the application starts");
+    let ledger = app.actor(state).await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     within(ledger.nested()).await.expect("the chain answers");
 
@@ -196,12 +193,12 @@ async fn a_nested_chain_finishes_before_the_steps_staged_after_it() {
 
 #[tokio::test]
 async fn batched_continuations_fold_strictly_in_order() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let ledger = app
         .actor(Ledger::new())
-        .start()
         .await
         .expect("the application starts");
-    let ledger: ActorRef<Ledger> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     within(ledger.batched()).await.expect("the batch answers");
 
@@ -212,12 +209,12 @@ async fn batched_continuations_fold_strictly_in_order() {
 
 #[tokio::test]
 async fn a_reply_handle_staged_by_a_continuation_answers_with_the_folded_state() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let ledger = app
         .actor(Ledger::new())
-        .start()
         .await
         .expect("the application starts");
-    let ledger: ActorRef<Ledger> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     let total = within(ledger.deferred_total(5)).await.ok();
     assert_eq!(total, Some(5));
@@ -230,12 +227,9 @@ async fn a_reply_handle_staged_by_a_continuation_answers_with_the_folded_state()
 async fn no_call_runs_between_an_awaited_value_and_its_fold() {
     let state = Ledger::new();
     let gate = Arc::clone(&state.gate);
-    let app = App::new()
-        .actor(state)
-        .start()
-        .await
-        .expect("the application starts");
-    let ledger: ActorRef<Ledger> = app.actor();
+    let mut app = App::begin().open().await.expect("the application starts");
+    let ledger = app.actor(state).await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     let mut adding = Box::pin(ledger.add_when_admitted(9));
     let polled = poll_once(&mut adding).await;
@@ -257,12 +251,9 @@ async fn a_graceful_shutdown_finishes_the_continuation_chain_in_flight() {
     let state = Ledger::new();
     let gate = Arc::clone(&state.gate);
     let awaiting = Arc::clone(&state.awaiting);
-    let app = App::new()
-        .actor(state)
-        .start()
-        .await
-        .expect("the application starts");
-    let ledger: ActorRef<Ledger> = app.actor();
+    let mut app = App::begin().open().await.expect("the application starts");
+    let ledger = app.actor(state).await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     let mut adding = Box::pin(ledger.add_when_admitted(3));
     let polled = poll_once(&mut adding).await;
@@ -318,12 +309,12 @@ async fn a_supervised_actor_retired_by_shutdown_drops_the_steps_after_the_one_in
     let folded = Arc::clone(&state.folded);
     let gate = Arc::clone(&state.gate);
     let awaiting = Arc::clone(&state.awaiting);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let gated = app
         .actor(state.supervise())
-        .start()
         .await
         .expect("the application starts");
-    let gated: ActorRef<Gated> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     let mut folding = Box::pin(gated.fold_when_admitted());
     let polled = poll_once(&mut folding).await;
@@ -355,12 +346,9 @@ async fn a_supervised_actor_retired_by_shutdown_drops_the_steps_after_the_one_in
 async fn a_fold_that_panics_drops_the_later_steps_and_leaves_the_call_unanswered() {
     let state = Ledger::new();
     let journal = state.journal.clone();
-    let app = App::new()
-        .actor(state)
-        .start()
-        .await
-        .expect("the application starts");
-    let ledger: ActorRef<Ledger> = app.actor();
+    let mut app = App::begin().open().await.expect("the application starts");
+    let ledger = app.actor(state).await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     let answered = within(ledger.fail_in_fold()).await;
 
@@ -377,12 +365,9 @@ async fn a_fold_that_panics_drops_the_later_steps_and_leaves_the_call_unanswered
 async fn a_future_that_panics_drops_the_later_steps_and_leaves_the_call_unanswered() {
     let state = Ledger::new();
     let journal = state.journal.clone();
-    let app = App::new()
-        .actor(state)
-        .start()
-        .await
-        .expect("the application starts");
-    let ledger: ActorRef<Ledger> = app.actor();
+    let mut app = App::begin().open().await.expect("the application starts");
+    let ledger = app.actor(state).await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     let answered = within(ledger.fail_in_future()).await;
 
@@ -441,12 +426,12 @@ async fn a_pool_worker_stays_busy_until_its_continuation_chain_ends() {
         served: 0,
         gate: Arc::clone(&gate),
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(lane.workers(1).backlog(0))
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     serving(&pool).await;
 
     let mut held = Box::pin(pool.serve_when_admitted());
@@ -477,12 +462,12 @@ async fn a_sequential_caller_never_races_the_completion_of_its_previous_call() {
         served: 0,
         gate: Arc::new(Semaphore::new(0)),
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(lane.workers(1).backlog(0))
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     serving(&pool).await;
 
     for call in 1..=500_u64 {
@@ -577,20 +562,20 @@ const ATTEMPT: Duration = Duration::from_millis(250);
 #[tokio::test]
 async fn an_unsupervised_immediate_first_tick_finishes_its_whole_chain_before_start_returns() {
     let warmups = Arc::new(AtomicU64::new(0));
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let warmed = app
         .actor(
             Warmed::new(&warmups)
                 .every(NEVER, Warmed::warm)
                 .immediately()
                 .unsupervised(),
         )
-        .start()
         .await
         .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     // Read before any call: start itself waited for the nested fold.
     assert_eq!(warmups.load(Ordering::Acquire), 1);
-    let warmed = app.actor::<Warmed, _>();
     let seed = within(warmed.seed()).await.ok();
     assert_eq!(seed, Some(Some(107)));
     app.shutdown().await.expect("the application retires");
@@ -600,24 +585,24 @@ async fn an_unsupervised_immediate_first_tick_finishes_its_whole_chain_before_st
 async fn an_unsupervised_immediate_first_tick_holds_the_start_until_its_awaited_effect_ends() {
     let warmups = Arc::new(AtomicU64::new(0));
     let ended = Arc::clone(&warmups);
-    let app = App::new()
-        .actor(
-            Warmed::new(&warmups)
-                .every(NEVER, move |_: &mut Warmed| {
-                    let ended = Arc::clone(&ended);
-                    Answer::effect(async move {
-                        for _ in 0..8 {
-                            tokio::task::yield_now().await;
-                        }
-                        ended.fetch_add(1, Ordering::AcqRel);
-                    })
+    let mut app = App::begin().open().await.expect("the application starts");
+    app.actor(
+        Warmed::new(&warmups)
+            .every(NEVER, move |_: &mut Warmed| {
+                let ended = Arc::clone(&ended);
+                Answer::effect(async move {
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    ended.fetch_add(1, Ordering::AcqRel);
                 })
-                .immediately()
-                .unsupervised(),
-        )
-        .start()
-        .await
-        .expect("the application starts");
+            })
+            .immediately()
+            .unsupervised(),
+    )
+    .await
+    .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     // Read before any call: start itself waited for the effect.
     assert_eq!(warmups.load(Ordering::Acquire), 1);
@@ -627,17 +612,17 @@ async fn an_unsupervised_immediate_first_tick_holds_the_start_until_its_awaited_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_supervised_immediate_first_tick_finishes_its_whole_chain_before_the_first_call() {
     let warmups = Arc::new(AtomicU64::new(0));
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let warmed = app
         .actor(
             Warmed::new(&warmups)
                 .every(NEVER, Warmed::warm)
                 .immediately(),
         )
-        .start()
         .await
         .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
-    let warmed = app.actor::<Warmed, _>();
     let seed = within(warmed.seed()).await.ok();
     assert_eq!(seed, Some(Some(107)));
     assert_eq!(warmups.load(Ordering::Acquire), 1);
@@ -648,9 +633,15 @@ async fn a_supervised_immediate_first_tick_finishes_its_whole_chain_before_the_f
 async fn a_supervised_immediate_first_tick_that_keeps_panicking_stops_the_actor() {
     let warmups = Arc::new(AtomicU64::new(0));
     let state = Warmed::panicking(&warmups);
-    let app = App::new()
-        .actor(state.every(NEVER, Warmed::warm).immediately())
-        .start()
+    let mut app = App::begin()
+        .open()
+        .await
+        .expect("a supervised actor starts once its supervisor bound it");
+    app.actor(state.every(NEVER, Warmed::warm).immediately())
+        .await
+        .expect("a supervised actor starts once its supervisor bound it");
+    let app = app
+        .ready()
         .await
         .expect("a supervised actor starts once its supervisor bound it");
 
@@ -662,13 +653,13 @@ async fn a_supervised_immediate_first_tick_that_keeps_panicking_stops_the_actor(
 #[tokio::test]
 async fn a_periodic_actor_waits_one_interval_for_its_first_tick_by_default() {
     let warmups = Arc::new(AtomicU64::new(0));
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let warmed = app
         .actor(Warmed::new(&warmups).every(NEVER, Warmed::warm))
-        .start()
         .await
         .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
-    let warmed = app.actor::<Warmed, _>();
     let seed = within(warmed.seed()).await.ok();
     assert_eq!(seed, Some(None));
     assert_eq!(warmups.load(Ordering::Acquire), 0);
@@ -680,15 +671,14 @@ async fn an_immediate_first_tick_whose_fold_panics_fails_the_start() {
     let warmups = Arc::new(AtomicU64::new(0));
     let state = Warmed::panicking(&warmups);
 
+    let mut app = App::begin().open().await.expect("the application opens");
     let started = within(
-        App::new()
-            .actor(
-                state
-                    .every(NEVER, Warmed::warm)
-                    .immediately()
-                    .unsupervised(),
-            )
-            .start(),
+        app.actor(
+            state
+                .every(NEVER, Warmed::warm)
+                .immediately()
+                .unsupervised(),
+        ),
     )
     .await;
 
@@ -702,16 +692,16 @@ async fn an_immediate_first_tick_whose_fold_panics_fails_the_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_supervisor_restart_folds_the_immediate_tick_again_before_serving() {
     let warmups = Arc::new(AtomicU64::new(0));
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let warmed = app
         .actor(
             Warmed::new(&warmups)
                 .every(NEVER, Warmed::warm)
                 .immediately(),
         )
-        .start()
         .await
         .expect("the application starts");
-    let warmed = app.actor::<Warmed, _>();
+    let app = app.ready().await.expect("the application starts");
     let seed = within(warmed.seed()).await.ok();
     assert_eq!(seed, Some(Some(107)));
     assert_eq!(warmups.load(Ordering::Acquire), 1);
@@ -741,20 +731,22 @@ async fn a_supervisor_restart_folds_the_immediate_tick_again_before_serving() {
 #[tokio::test]
 async fn a_tick_closure_may_return_unit_an_answer_or_an_actor_answer() {
     let warmups = Arc::new(AtomicU64::new(0));
-    let unit = App::new()
+    let mut unit = App::begin().open().await.expect("a unit tick starts");
+    let warmed = unit
         .actor(
             Warmed::new(&warmups)
                 .every(NEVER, |warmed: &mut Warmed| warmed.seed = Some(1))
                 .immediately(),
         )
-        .start()
         .await
         .expect("a unit tick starts");
-    let seed = within(unit.actor::<Warmed, _>().seed()).await.ok();
+    let unit = unit.ready().await.expect("a unit tick starts");
+    let seed = within(warmed.seed()).await.ok();
     assert_eq!(seed, Some(Some(1)));
     unit.shutdown().await.expect("the application retires");
 
-    let answer = App::new()
+    let mut answer = App::begin().open().await.expect("an answer tick starts");
+    let warmed = answer
         .actor(
             Warmed::new(&warmups)
                 .every(NEVER, |warmed: &mut Warmed| {
@@ -763,10 +755,10 @@ async fn a_tick_closure_may_return_unit_an_answer_or_an_actor_answer() {
                 })
                 .immediately(),
         )
-        .start()
         .await
         .expect("an answer tick starts");
-    let seed = within(answer.actor::<Warmed, _>().seed()).await.ok();
+    let answer = answer.ready().await.expect("an answer tick starts");
+    let seed = within(warmed.seed()).await.ok();
     assert_eq!(seed, Some(Some(2)));
     answer.shutdown().await.expect("the application retires");
 }

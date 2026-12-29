@@ -20,7 +20,7 @@ use bombay::remote::{
 use bombay::testing::SimulatedMeshIdentity;
 use tokio::time::{sleep, timeout};
 
-use super::network_support::certificates::{Holder, deployment_roots, endpoints};
+use super::network_support::network::endpoints;
 use super::network_support::network::reserve_localhost_addresses;
 use super::network_support::startup::ExpectStarted;
 
@@ -38,14 +38,6 @@ const SECRET: u64 = 0x476f;
 const BOUND: Duration = Duration::from_secs(30);
 const SHORT_TIMEOUT: Duration = Duration::from_millis(350);
 const READY_POLL: Duration = Duration::from_millis(15);
-
-type CallerApp =
-    bombay::RunningApp<(), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>>;
-type LedgerApp = bombay::RunningApp<
-    (bombay::remote::Exposed<Ledger>, ()),
-    (),
-    bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>,
->;
 
 #[derive(Clone, Debug, Default)]
 struct Ledger {
@@ -143,27 +135,21 @@ fn epoch(value: u64) -> OwnershipEpoch {
 }
 
 fn client_network(router_address: &str) -> Network {
-    Network::client(
-        endpoints(&Holder::Caller, vec![router_address.to_owned()]),
-        deployment_roots(),
-    )
+    Network::client(endpoints(vec![router_address.to_owned()]))
 }
 
-async fn start_router(router_address: &str) -> CallerApp {
-    App::new()
+async fn start_router(router_address: &str) -> RunningApp {
+    let app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             aid(ROUTER_AID),
             deployment(),
-            Network::router(
-                endpoints(&Holder::Router, vec![router_address.to_owned()]),
-                None,
-                deployment_roots(),
-            ),
+            Network::router(endpoints(vec![router_address.to_owned()])),
             SECRET,
         ))
-        .start()
+        .open()
         .await
-        .expect_started("router starts")
+        .expect_started("router starts");
+    app.ready().await.expect_started("router starts")
 }
 
 async fn start_ledger_peer(
@@ -171,21 +157,24 @@ async fn start_ledger_peer(
     router_address: &str,
     initial: u64,
     configure: impl FnOnce(SimulatedMeshIdentity) -> SimulatedMeshIdentity,
-) -> LedgerApp {
-    App::new()
+) -> RunningApp {
+    let mut app = App::begin()
         .test_identity(configure(SimulatedMeshIdentity::new(
             aid(node),
             deployment(),
             client_network(router_address),
             SECRET,
         )))
-        .actor(Ledger { value: initial }.expose())
-        .start()
+        .open()
         .await
-        .expect_started("ledger peer starts")
+        .expect_started("ledger peer starts");
+    app.actor(Ledger { value: initial }.expose())
+        .await
+        .expect_started("ledger peer starts");
+    app.ready().await.expect_started("ledger peer starts")
 }
 
-async fn await_ledger_ready(caller: &CallerApp, peer: NodeAid, expected: u64) {
+async fn await_ledger_ready(caller: &RunningApp, peer: NodeAid, expected: u64) {
     let probe = caller.remote::<Ledger>(peer).with_timeout(SHORT_TIMEOUT);
     loop {
         match probe.snapshot().await {
@@ -199,7 +188,7 @@ async fn await_ledger_ready(caller: &CallerApp, peer: NodeAid, expected: u64) {
     }
 }
 
-async fn await_ledger_denied_ready(caller: &CallerApp, peer: NodeAid) {
+async fn await_ledger_denied_ready(caller: &RunningApp, peer: NodeAid) {
     let probe = caller.remote::<Ledger>(peer).with_timeout(SHORT_TIMEOUT);
     loop {
         match probe.snapshot().await {
@@ -213,7 +202,7 @@ async fn await_ledger_denied_ready(caller: &CallerApp, peer: NodeAid) {
     }
 }
 
-async fn await_slow_ledger_ready(caller: &CallerApp, peer: NodeAid, expected: u64) {
+async fn await_slow_ledger_ready(caller: &RunningApp, peer: NodeAid, expected: u64) {
     let probe = caller
         .remote::<SlowLedger>(peer)
         .with_timeout(SHORT_TIMEOUT);
@@ -229,7 +218,7 @@ async fn await_slow_ledger_ready(caller: &CallerApp, peer: NodeAid, expected: u6
     }
 }
 
-async fn assert_pre_send_refusals(caller: &CallerApp, peers: &[NodeAid; 3]) {
+async fn assert_pre_send_refusals(caller: &RunningApp, peers: &[NodeAid; 3]) {
     assert_eq!(
         FanOutReadOptions::standard().with_timeout(Duration::ZERO),
         Err(FanOutOptionsError::ZeroTimeout)
@@ -268,7 +257,7 @@ async fn assert_pre_send_refusals(caller: &CallerApp, peers: &[NodeAid; 3]) {
     );
 }
 
-async fn assert_healthy_fan_out(caller: &CallerApp, peers: &[NodeAid; 3]) {
+async fn assert_healthy_fan_out(caller: &RunningApp, peers: &[NodeAid; 3]) {
     let all_matching = caller
         .remote_fan_out::<Ledger>(peers.to_vec())
         .expect("valid fan-out")
@@ -288,7 +277,7 @@ async fn assert_healthy_fan_out(caller: &CallerApp, peers: &[NodeAid; 3]) {
     assert_eq!(values.get(&aid(PEER_THREE_AID)), Some(&33));
 }
 
-async fn assert_all_complete_and_bounded_fan_out(caller: &CallerApp, peers: &[NodeAid; 3]) {
+async fn assert_all_complete_and_bounded_fan_out(caller: &RunningApp, peers: &[NodeAid; 3]) {
     let all_complete = caller
         .remote_fan_out::<Ledger>(peers.to_vec())
         .expect("valid fan-out")
@@ -319,7 +308,7 @@ async fn assert_all_complete_and_bounded_fan_out(caller: &CallerApp, peers: &[No
     assert_eq!(bounded.replies.len(), 2);
 }
 
-async fn assert_mixed_outcomes(caller: &CallerApp) {
+async fn assert_mixed_outcomes(caller: &RunningApp) {
     let mixed = caller
         .remote_fan_out::<Ledger>(vec![
             aid(PEER_ONE_AID),
@@ -349,7 +338,7 @@ async fn assert_mixed_outcomes(caller: &CallerApp) {
     );
 }
 
-async fn assert_fenced_and_remote_ref_builders(caller: &CallerApp) {
+async fn assert_fenced_and_remote_ref_builders(caller: &RunningApp) {
     let fenced_without_grant = caller
         .remote_fan_out::<Ledger>(vec![aid(PEER_ONE_AID)])
         .expect("valid 1-peer fan-out")
@@ -405,7 +394,7 @@ async fn fan_out_all_matching_all_complete_mixed_outcomes_limits_and_remote_ref_
             max_fan_out_responders: nz(4),
             ..QueryLimits::standard()
         };
-        let caller = App::new()
+        let caller = App::begin()
             .test_identity(
                 SimulatedMeshIdentity::new(
                     aid(CALLER_AID),
@@ -415,9 +404,10 @@ async fn fan_out_all_matching_all_complete_mixed_outcomes_limits_and_remote_ref_
                 )
                 .with_query_limits(caller_limits),
             )
-            .start()
+            .open()
             .await
             .expect_started("caller starts");
+        let caller = caller.ready().await.expect_started("caller starts");
 
         await_ledger_ready(&caller, aid(PEER_ONE_AID), 11).await;
         await_ledger_ready(&caller, aid(PEER_TWO_AID), 22).await;
@@ -442,7 +432,7 @@ async fn fan_out_all_matching_all_complete_mixed_outcomes_limits_and_remote_ref_
     .expect("fan-out scenario finishes in bound");
 }
 
-async fn assert_stalled_first_verified_and_bounded(caller: &CallerApp, targets: &[NodeAid; 3]) {
+async fn assert_stalled_first_verified_and_bounded(caller: &RunningApp, targets: &[NodeAid; 3]) {
     let long_timeout = Duration::from_secs(10);
 
     let started_first = Instant::now();
@@ -493,7 +483,7 @@ async fn assert_stalled_first_verified_and_bounded(caller: &CallerApp, targets: 
     assert!(two_of_three.failures.is_empty());
 }
 
-async fn assert_stalled_deadline_conservation(caller: &CallerApp, targets: &[NodeAid; 3]) {
+async fn assert_stalled_deadline_conservation(caller: &RunningApp, targets: &[NodeAid; 3]) {
     let deadline_outcome = caller
         .remote_fan_out::<Ledger>(targets.to_vec())
         .expect("valid fan-out")
@@ -524,13 +514,17 @@ async fn fan_out_blackholed_peer_does_not_starve_healthy_peers_and_deadline_cons
         let peer_one = start_ledger_peer(PEER_ONE_AID, &router_address, 101, |id| id).await;
         let peer_two = start_ledger_peer(PEER_TWO_AID, &router_address, 202, |id| id).await;
         let gate = SlowGate::blocked();
-        let peer_slow = App::new()
+        let mut peer_slow = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 aid(PEER_SLOW_AID),
                 deployment(),
                 client_network(&router_address),
                 SECRET,
             ))
+            .open()
+            .await
+            .expect_started("slow peer starts");
+        peer_slow
             .actor(
                 SlowLedger {
                     value: 303,
@@ -538,19 +532,20 @@ async fn fan_out_blackholed_peer_does_not_starve_healthy_peers_and_deadline_cons
                 }
                 .expose(),
             )
-            .start()
             .await
             .expect_started("slow peer starts");
-        let caller = App::new()
+        let peer_slow = peer_slow.ready().await.expect_started("slow peer starts");
+        let caller = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 aid(CALLER_AID),
                 deployment(),
                 client_network(&router_address),
                 SECRET,
             ))
-            .start()
+            .open()
             .await
             .expect_started("caller starts");
+        let caller = caller.ready().await.expect_started("caller starts");
 
         await_ledger_ready(&caller, aid(PEER_ONE_AID), 101).await;
         await_ledger_ready(&caller, aid(PEER_TWO_AID), 202).await;

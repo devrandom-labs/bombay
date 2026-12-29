@@ -410,7 +410,8 @@ async fn fifo_pool_assigns_fifo_and_completes_out_of_order_across_workers() {
     .build()
     .unwrap_or_else(|_| panic!("two-worker FIFO pool builds cleanly"));
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -611,7 +612,8 @@ async fn fifo_pool_queued_cancellation_releases_backlog_and_reports_exact_verdic
         DiagnosticDisposition::terminate(),
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -866,7 +868,8 @@ async fn fifo_pool_idle_worker_death_before_admission_routes_to_replacement_work
         activation_tx,
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -936,7 +939,8 @@ async fn fifo_pool_worker_death_after_admission_returns_outcome_unknown_without_
         activation_tx,
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -1110,7 +1114,8 @@ fn build_stale_fence_pool(
 async fn fifo_pool_fences_stale_worker_generation_completion_to_diagnostics() {
     let stashed = Arc::new(Mutex::new(None));
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<StaleDiagnostics>()
         .expect("diagnostics mailbox established");
@@ -1209,7 +1214,8 @@ async fn fifo_pool_shutdown_returns_queued_and_fails_inflight_jobs_and_rejects_n
     let (prep_release_tx, prep_release_rx) = oneshot::channel();
     let admitted = Arc::new(AtomicUsize::new(0));
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let diagnostics = app
         .external::<HoldDiagnostics>()
         .expect("diagnostics mailbox established");

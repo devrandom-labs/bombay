@@ -151,7 +151,12 @@ fn refusal_preserves_progress_and_each_original_input() {
 #[tokio::test(flavor = "current_thread")]
 async fn native_refusal_crashes_the_machine_and_reports_its_failure() {
     let capacity = MailboxCapacity::new(8).unwrap();
-    let mut app = App::new().mailbox_capacity(capacity).start().await.unwrap();
+    let app = App::begin()
+        .mailbox_capacity(capacity)
+        .open()
+        .await
+        .unwrap();
+    let mut app = app.ready().await.unwrap();
     let root = app
         .launch(
             Machine::<MailAddr, _, _, _, _>::new(Account::default(), Phase::Closed, receive)
@@ -216,7 +221,12 @@ async fn bounded_machine_reports_closed_customer_refusals_as_retirement_failures
 )]
 async fn deposits(customer: Customer) {
     let capacity = MailboxCapacity::new(8).unwrap();
-    let mut app = App::new().mailbox_capacity(capacity).start().await.unwrap();
+    let app = App::begin()
+        .mailbox_capacity(capacity)
+        .open()
+        .await
+        .unwrap();
+    let mut app = app.ready().await.unwrap();
     let mut refused = app
         .external::<MessageProtocol<MailAddr, User<MailAddr, Command>>>()
         .unwrap();

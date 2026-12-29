@@ -38,16 +38,16 @@ impl ShardLedger {
 
 #[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
-    let app = App::new()
+    let mut app = App::begin().open().await?;
+    let shards = app
         .actor(
             ShardLedger::default()
                 .keyed_workers::<String>(2)
                 .bindings(NonZeroUsize::new(16).expect("non-zero"))
                 .supervise(),
         )
-        .start()
         .await?;
-    let shards: KeyedPoolRef<ShardLedger, String> = app.keyed_pool();
+    let app = app.ready().await?;
 
     let alice = shards.for_key("alice");
     let bob = shards.for_key("bob");

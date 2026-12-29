@@ -76,8 +76,8 @@ use mnesis_store::{AppendError, RawEventStore, RepositoryError, Store};
 
 use crate::application::{App, RunningApp};
 use crate::durable::{
-    AdvanceError, AuthorityError, ConfiguredStore, DurableStoreBackend, EntityError, EventCodec,
-    Hosted, IssueError, Resolution, SharedError, StoreConfig, TransferError, Uncertainty,
+    AdvanceError, AuthorityError, DurableStoreBackend, Entities, EntityError, EventCodec, Hosted,
+    IssueError, Resolution, SharedError, StoreConfig, TransferError, Uncertainty,
 };
 use crate::{ShutdownError, StartupError};
 
@@ -546,13 +546,30 @@ fn extract_fault_entity_error<SetupError, StoreError: Error + 'static>(
     attribute_entity_error(context, err, extract_commit_fault_error)
 }
 
-type SingleLedgerApp<Backend, Codec> = RunningApp<
-    (crate::HostedAggregate<LedgerAccount, Backend, Codec>, ()),
-    ConfiguredStore<Backend, Codec>,
->;
+/// A live application hosting one aggregate, and the handle of its entities.
+struct AggregateApp<Agg: Hosted> {
+    app: RunningApp,
+    entities: Entities<Agg>,
+}
+
+impl<Agg: Hosted> AggregateApp<Agg> {
+    async fn start<Backend, Codec>(
+        store: StoreConfig<Backend, Codec>,
+        aggregate: Agg,
+    ) -> Result<Self, StartupError>
+    where
+        Backend: DurableStoreBackend,
+        Codec: EventCodec<Agg> + Send + Sync + 'static,
+    {
+        let mut app = App::begin().store(store).open().await?;
+        let entities = app.entity(aggregate).await?;
+        let app = app.ready().await?;
+        Ok(Self { app, entities })
+    }
+}
 
 /// Phase-scoped live-app runner guaranteeing `shutdown -> drop(store) -> instance.close()`
-/// on both `Ok` and `Err` outcomes, including `App::start` failures.
+/// on both `Ok` and `Err` outcomes, including startup failures.
 async fn with_app<Instance, Output, Work>(
     instance: &Instance,
     work: Work,
@@ -560,7 +577,7 @@ async fn with_app<Instance, Output, Work>(
 where
     Instance: DurableInstance,
     Work: AsyncFnOnce(
-        &SingleLedgerApp<Instance::Backend, mnesis_store::JsonCodec>,
+        &Entities<LedgerAccount>,
         &Store<Instance::Backend>,
     ) -> LawResult<Instance, Output>,
 {
@@ -585,25 +602,20 @@ where
     Instance: DurableInstance,
     Agg: Hosted,
     Codec: EventCodec<Agg> + Send + Sync + 'static,
-    Work: AsyncFnOnce(
-        &RunningApp<
-            (crate::HostedAggregate<Agg, Instance::Backend, Codec>, ()),
-            ConfiguredStore<Instance::Backend, Codec>,
-        >,
-        &Store<Instance::Backend>,
-    ) -> LawResult<Instance, Output>,
+    Work: AsyncFnOnce(&Entities<Agg>, &Store<Instance::Backend>) -> LawResult<Instance, Output>,
 {
     let store = instance.open().await.map_err(setup_failure)?;
     let config = StoreConfig::new(store.clone()).codec(codec);
-    let app = match App::new().store(config).actor(aggregate).start().await {
-        Ok(app) => app,
+    let AggregateApp { app, entities } = match AggregateApp::start(config, aggregate).await {
+        Ok(started) => started,
         Err(startup_err) => {
             drop(store);
             drop(instance.close().await);
             return Err(DurableConformanceFailure::AppStartup(Box::new(startup_err)));
         }
     };
-    let outcome = work(&app, &store).await;
+    let outcome = work(&entities, &store).await;
+    drop(entities);
     finish_phase(instance, app, store, outcome).await
 }
 
@@ -616,47 +628,37 @@ async fn with_two_apps<Instance, Output, Work>(
 where
     Instance: DurableInstance,
     Work: AsyncFnOnce(
-        &SingleLedgerApp<Instance::Backend, mnesis_store::JsonCodec>,
-        &SingleLedgerApp<Instance::Backend, mnesis_store::JsonCodec>,
+        &Entities<LedgerAccount>,
+        &Entities<LedgerAccount>,
         &Store<Instance::Backend>,
     ) -> LawResult<Instance, Output>,
 {
     let store = instance.open().await.map_err(setup_failure)?;
-    let app_a = match App::new()
-        .store(store.clone())
-        .actor(LedgerAccount)
-        .start()
-        .await
-    {
-        Ok(app) => app,
+    let first = match AggregateApp::start(StoreConfig::new(store.clone()), LedgerAccount).await {
+        Ok(started) => started,
         Err(startup_err) => {
             drop(store);
             drop(instance.close().await);
             return Err(DurableConformanceFailure::AppStartup(Box::new(startup_err)));
         }
     };
-    let app_b = match App::new()
-        .store(store.clone())
-        .actor(LedgerAccount)
-        .start()
-        .await
-    {
-        Ok(app) => app,
+    let second = match AggregateApp::start(StoreConfig::new(store.clone()), LedgerAccount).await {
+        Ok(started) => started,
         Err(startup_err) => {
-            drop(app_a.shutdown().await);
+            drop(first.app.shutdown().await);
             drop(store);
             drop(instance.close().await);
             return Err(DurableConformanceFailure::AppStartup(Box::new(startup_err)));
         }
     };
-    let outcome = work(&app_a, &app_b, &store).await;
-    let shutdown_b = app_b.shutdown().await;
-    let shutdown_a = app_a.shutdown().await;
-    drop(store);
+    let outcome = work(&first.entities, &second.entities, &store).await;
+    let shutdown_second = second.app.shutdown().await;
+    let shutdown_first = first.app.shutdown().await;
+    drop((first.entities, second.entities, store));
     let closed = instance.close().await;
     let value = outcome?;
-    shutdown_b.map_err(|err| DurableConformanceFailure::AppShutdown(Box::new(err)))?;
-    shutdown_a.map_err(|err| DurableConformanceFailure::AppShutdown(Box::new(err)))?;
+    shutdown_second.map_err(|err| DurableConformanceFailure::AppShutdown(Box::new(err)))?;
+    shutdown_first.map_err(|err| DurableConformanceFailure::AppShutdown(Box::new(err)))?;
     closed.map_err(setup_failure)?;
     Ok(value)
 }
@@ -671,8 +673,8 @@ async fn with_commit_fault_apps<Instance, Output, Work>(
 where
     Instance: DurableInstance,
     Work: AsyncFnOnce(
-        &SingleLedgerApp<CommitFaultStore<Instance::Backend>, mnesis_store::JsonCodec>,
-        &SingleLedgerApp<Instance::Backend, mnesis_store::JsonCodec>,
+        &Entities<LedgerAccount>,
+        &Entities<LedgerAccount>,
         &CommitFaultController,
         &Store<Instance::Backend>,
     ) -> LawResult<Instance, Output>,
@@ -680,38 +682,29 @@ where
     let raw_store = instance.open().await.map_err(setup_failure)?;
     let fault_store = CommitFaultStore::new(raw_store.clone());
     let controller = fault_store.controller();
-    let fault_app = match App::new()
-        .store(Store::new(fault_store))
-        .actor(LedgerAccount)
-        .start()
-        .await
-    {
-        Ok(app) => app,
+    let faulty = StoreConfig::new(Store::new(fault_store));
+    let faulty = match AggregateApp::start(faulty, LedgerAccount).await {
+        Ok(started) => started,
         Err(startup_err) => {
             drop(raw_store);
             drop(instance.close().await);
             return Err(DurableConformanceFailure::AppStartup(Box::new(startup_err)));
         }
     };
-    let cold_app = match App::new()
-        .store(raw_store.clone())
-        .actor(LedgerAccount)
-        .start()
-        .await
-    {
-        Ok(app) => app,
+    let cold = match AggregateApp::start(StoreConfig::new(raw_store.clone()), LedgerAccount).await {
+        Ok(started) => started,
         Err(startup_err) => {
-            drop(fault_app.shutdown().await);
+            drop(faulty.app.shutdown().await);
             drop(raw_store);
             drop(instance.close().await);
             return Err(DurableConformanceFailure::AppStartup(Box::new(startup_err)));
         }
     };
-    let outcome = work(&fault_app, &cold_app, &controller, &raw_store).await;
+    let outcome = work(&faulty.entities, &cold.entities, &controller, &raw_store).await;
     controller.disarm();
-    let shutdown_cold = cold_app.shutdown().await;
-    let shutdown_fault = fault_app.shutdown().await;
-    drop(raw_store);
+    let shutdown_cold = cold.app.shutdown().await;
+    let shutdown_fault = faulty.app.shutdown().await;
+    drop((faulty.entities, cold.entities, raw_store));
     let closed = instance.close().await;
     let value = outcome?;
     shutdown_cold.map_err(|err| DurableConformanceFailure::AppShutdown(Box::new(err)))?;
@@ -720,15 +713,14 @@ where
     Ok(value)
 }
 
-async fn finish_phase<Instance, Backend, Actors, StoreState, Output>(
+async fn finish_phase<Instance, Backend, Output>(
     instance: &Instance,
-    app: RunningApp<Actors, StoreState>,
+    app: RunningApp,
     store: Store<Backend>,
     outcome: LawResult<Instance, Output>,
 ) -> LawResult<Instance, Output>
 where
     Instance: DurableInstance,
-    Actors: crate::Registrations,
 {
     let shutdown = app.shutdown().await;
     drop(store);

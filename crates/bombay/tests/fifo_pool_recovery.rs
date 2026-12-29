@@ -261,7 +261,8 @@ async fn fifo_pool_prepares_one_replacement_and_drains_both_workers() {
         RetryOnInterruption,
         PreparationRelease::Immediate,
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -342,7 +343,8 @@ async fn fifo_pool_retries_the_exact_assigned_job_after_worker_stop() {
         RetryOnInterruption,
         PreparationRelease::Immediate,
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -395,7 +397,8 @@ async fn fifo_pool_fails_the_assigned_job_without_a_payload_when_its_worker_stop
         FailOnInterruption,
         PreparationRelease::Immediate,
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -474,7 +477,8 @@ async fn shutdown_while_worker_source_is_held_avoids_replacement() {
         RetryOnInterruption,
         PreparationRelease::Await(release),
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -554,7 +558,8 @@ async fn source_task_failure_terminates_the_active_pool() {
         RetryOnInterruption,
         PreparationRelease::Panic,
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -627,7 +632,8 @@ async fn fifo_factory_replaces_workers_and_drains_the_complete_graph() {
     )
     .build()
     .unwrap_or_else(|_| panic!("the first worker is prepared"));
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app

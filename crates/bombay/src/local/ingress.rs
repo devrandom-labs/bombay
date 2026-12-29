@@ -55,9 +55,13 @@ impl ResidentActivity {
         }
     }
 
-    pub(crate) fn deadline(&self, idle_after: Duration) -> tokio::time::Instant {
+    /// When the resident will have been idle for `idle_after`, or `None` when that is past
+    /// the clock's range, so never.
+    pub(crate) fn deadline(&self, idle_after: Duration) -> Option<tokio::time::Instant> {
         let nanos = self.last_activity_nanos.load(Ordering::Acquire);
-        self.epoch + Duration::from_nanos(nanos) + idle_after
+        self.epoch
+            .checked_add(Duration::from_nanos(nanos))?
+            .checked_add(idle_after)
     }
 }
 
@@ -299,6 +303,16 @@ pub(crate) enum LocalIngress<A, M> {
         work: InFlightWorkGuard,
     },
     Fence(Publisher<Result<(), FenceFailure>>),
+}
+
+impl<A, M> LocalIngress<A, M> {
+    /// The message of an ingress the mailbox refused.
+    pub(in crate::local) fn into_message(self) -> Option<M> {
+        match self {
+            Self::Message { user, .. } => Some(user.message),
+            Self::Fence(_) => None,
+        }
+    }
 }
 
 pub(crate) struct StandardIngress;

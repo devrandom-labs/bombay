@@ -1,5 +1,5 @@
-use bombay::KeyedPooled;
-use bombay::prelude::RunningApp;
+use bombay::MethodCalls;
+use bombay::prelude::{App, KeyedPoolRef, StartupError};
 
 #[derive(Clone, Default)]
 struct Counter {
@@ -13,8 +13,10 @@ impl Counter {
     }
 }
 
-fn wrong_key_type(app: &RunningApp<(KeyedPooled<Counter, String>, ())>) {
-    let _missing = app.keyed_pool::<Counter, u64, _>();
+async fn wrong_key_type() -> Result<KeyedPoolRef<Counter, u64>, StartupError> {
+    let mut app = App::begin().open().await?;
+    app.actor(Counter::default().keyed_workers::<String>(2))
+        .await
 }
 
 fn main() {}

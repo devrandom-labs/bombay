@@ -11,10 +11,9 @@
 )]
 mod network_support;
 
-use network_support::certificates::{Holder, deployment_roots, endpoints};
-
 use crate::App;
 use crate::ports::identity::{DeploymentId, NodeAid};
+use crate::remote::ConnectionEndpoints;
 use crate::remote::Network;
 use crate::testing::SimulatedMeshIdentity;
 
@@ -22,12 +21,8 @@ const NODE: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn listening() -> Network {
     Network::peer(
-        Some(endpoints(
-            &Holder::Recipient,
-            vec!["localhost:0".to_owned()],
-        )),
+        Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
         None,
-        deployment_roots(),
     )
 }
 
@@ -36,18 +31,26 @@ async fn entities_are_hosted_as_the_mesh_node_and_its_runtime() {
     let node = NODE.parse::<NodeAid>().unwrap();
     let deployment = DeploymentId::try_from(Box::<str>::from("whitebox")).unwrap();
     let identity = SimulatedMeshIdentity::new(node.clone(), deployment.clone(), listening(), 5);
-    let app = App::new().test_identity(identity).start().await.unwrap();
+    let app = App::begin().test_identity(identity).open().await.unwrap();
 
-    let host = app.custody.entities().identity.clone().unwrap();
+    let runtime = app.opened.mesh().runtime().clone();
+    let host = app
+        .started()
+        .unwrap()
+        .custody
+        .entities()
+        .identity
+        .clone()
+        .unwrap();
     assert_eq!(host.deployment, deployment);
     assert_eq!(host.holder.node, node);
-    assert_eq!(&host.holder.runtime, app.mesh.mesh.runtime());
-    app.shutdown().await.unwrap();
+    assert_eq!(host.holder.runtime, runtime);
+    app.ready().await.unwrap().shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn an_application_without_a_mesh_hosts_entities_without_an_identity() {
-    let app = App::new().start().await.unwrap();
-    assert!(app.custody.entities().identity.is_none());
-    app.shutdown().await.unwrap();
+    let app = App::begin().open().await.unwrap();
+    assert!(app.started().unwrap().custody.entities().identity.is_none());
+    app.ready().await.unwrap().shutdown().await.unwrap();
 }

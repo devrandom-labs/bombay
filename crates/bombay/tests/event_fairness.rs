@@ -140,7 +140,8 @@ async fn actual_actor_bounds_both_sources_and_returns_every_original_payload() {
             served: Served::default(),
             completed,
         };
-        let mut app = App::new().start().await.expect("the application starts");
+        let app = App::begin().open().await.expect("the application starts");
+        let mut app = app.ready().await.expect("the application starts");
         let root = app
             .launch(flood.stop_on_shutdown())
             .await

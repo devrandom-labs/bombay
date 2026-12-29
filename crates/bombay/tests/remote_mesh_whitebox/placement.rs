@@ -9,7 +9,6 @@
     reason = "whitebox placement tests assert setup and acquired live outcomes"
 )]
 
-use core::error::Error;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::BTreeMap;
@@ -21,14 +20,12 @@ use zenoh::handlers::FifoChannelHandler;
 use zenoh::query::{Query, Queryable};
 
 use super::super::super::query_execution::FanOutCaller;
-use super::super::{
-    DeploymentMode, Mesh, RemoteCallError, RemoteCaller, RemoteRefusal, actor_key, node_key,
-};
+use super::super::{DeploymentMode, Mesh, RemoteCallError, RemoteCaller, RemoteRefusal};
 use super::discovery_tests::sign_redirect_advertisement;
 use super::{
     BOUND, CALLER, GATEWAY, NODE, Node, OTHER, PROTOCOL, await_route_ready, bound_locator,
-    connecting_to, counter_operation_policy, deployment, listening, open, protocol, runtime,
-    sign_advertisement_for,
+    connecting_to, counter_operation_policy, deployment, listening, listening_router, open,
+    protocol, runtime, sign_advertisement_for,
 };
 use crate::domain::wire::query::ResponderGrantRefusal;
 use crate::local::placement_memory::InMemoryPlacementAuthority;
@@ -46,6 +43,8 @@ use crate::remote::{
     ControllerAuthorityFallback, PlacedMeshConfig, PlacedMeshIdentity, PlacedProtocolBinding,
 };
 use crate::remote_adapter::envelope::SignedDiscovery;
+use crate::remote_adapter::keys::{actor_key, node_key};
+use crate::remote_adapter::test_pool::pooled;
 use crate::testing::SimulatedMeshIdentity;
 
 const CONTROLLER: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -180,7 +179,7 @@ fn serve_counting(
     })
 }
 
-fn assert_unauthorized_host(error: &RemoteCallError<impl Error>) {
+fn assert_unauthorized_host(error: &RemoteCallError) {
     assert!(
         matches!(
             error,
@@ -209,8 +208,8 @@ impl WrongHostTarget {
         let address = bound_locator(&host).await;
         let native = host.session.native();
 
-        let target_key = String::from(node_key(&deployment(), &target).unwrap());
-        let actor = String::from(actor_key(&deployment(), &target, PROTOCOL).unwrap());
+        let target_key = String::from(node_key(&target).unwrap());
+        let actor = String::from(actor_key(&target, PROTOCOL).unwrap());
         let target_pulls = Arc::new(AtomicUsize::new(0));
         let executions = Arc::new(AtomicUsize::new(0));
         let serving = [
@@ -264,13 +263,13 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
     timeout(BOUND, async {
         let source: NodeAid = NODE.parse().unwrap();
         let target: NodeAid = OTHER.parse().unwrap();
-        let host = open(OTHER, listening(), |d| d).await;
+        let host = open(OTHER, listening_router(), |d| d).await;
         let address = bound_locator(&host).await;
         let native = host.session.native();
 
-        let source_key = String::from(node_key(&deployment(), &source).unwrap());
-        let target_key = String::from(node_key(&deployment(), &target).unwrap());
-        let actor = String::from(actor_key(&deployment(), &target, PROTOCOL).unwrap());
+        let source_key = String::from(node_key(&source).unwrap());
+        let target_key = String::from(node_key(&target).unwrap());
+        let actor = String::from(actor_key(&target, PROTOCOL).unwrap());
         let source_pulls = Arc::new(AtomicUsize::new(0));
         let target_pulls = Arc::new(AtomicUsize::new(0));
         let executions = Arc::new(AtomicUsize::new(0));
@@ -317,7 +316,7 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
         // Addressing the redirecting node: the first resolve pulls both hops, the stale
         // target forces invalidation of the target AND the redirecting hop, and the bounded
         // re-resolve pulls both again before the grant refuses the target.
-        let redirected = RemoteCaller::new(Arc::clone(&synced), source.clone(), PROTOCOL)
+        let redirected = RemoteCaller::new(pooled(&synced), source.clone(), PROTOCOL)
             .call::<_, u64>("increment", ())
             .await;
         assert_unauthorized_host(&redirected.unwrap_err());
@@ -325,7 +324,7 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
         assert_eq!(target_pulls.load(Ordering::Acquire), 2);
 
         // Addressing the cached target directly invalidates and re-pulls only that entry.
-        let direct = RemoteCaller::new(Arc::clone(&synced), target.clone(), PROTOCOL)
+        let direct = RemoteCaller::new(pooled(&synced), target.clone(), PROTOCOL)
             .call::<_, u64>("increment", ())
             .await;
         assert_unauthorized_host(&direct.unwrap_err());
@@ -338,7 +337,7 @@ async fn place11_stale_target_and_every_redirect_hop_are_invalidated_and_never_o
         for key in [&source_key, &target_key] {
             await_route_ready(unsynced.session.native(), key).await;
         }
-        let ungranted = RemoteCaller::new(Arc::clone(&unsynced), source, PROTOCOL)
+        let ungranted = RemoteCaller::new(pooled(&unsynced), source, PROTOCOL)
             .call::<_, u64>("increment", ())
             .await;
         assert_unauthorized_host(&ungranted.unwrap_err());
@@ -367,7 +366,7 @@ async fn a_direct_route_to_a_host_the_grant_does_not_name_is_rechecked_once_not_
         // against the grant; every later call reuses that rechecked entry.
         for _ in 0..CALLS {
             let direct = RemoteCaller::new(
-                Arc::clone(&wrong_host.caller),
+                pooled(&wrong_host.caller),
                 wrong_host.target.clone(),
                 PROTOCOL,
             )
@@ -394,7 +393,7 @@ async fn a_fan_out_read_to_a_host_the_grant_does_not_name_is_rechecked_once_not_
         // against the grant; every later read, on a fresh fan-out caller, reuses that entry.
         for _ in 0..READS {
             let outcome = FanOutCaller::new(
-                Arc::clone(&wrong_host.caller),
+                pooled(&wrong_host.caller),
                 vec![wrong_host.target.clone()],
                 PROTOCOL,
                 NonZeroU64::MIN,
@@ -414,7 +413,7 @@ async fn a_fan_out_read_to_a_host_the_grant_does_not_name_is_rechecked_once_not_
 
         // The recheck lives on the mesh, so a point call reuses the entry the reads recorded.
         let direct = RemoteCaller::new(
-            Arc::clone(&wrong_host.caller),
+            pooled(&wrong_host.caller),
             wrong_host.target.clone(),
             PROTOCOL,
         )

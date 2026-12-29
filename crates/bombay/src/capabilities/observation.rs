@@ -79,6 +79,14 @@ where
                         ));
                         ItemSettlement::Accepted(())
                     }
+                    Some(ChildAuthority::Ended(child)) => {
+                        self.inject_control_event::<_, Path>(CreationResolved::installed(
+                            request.creation,
+                            child.kind,
+                            child.address,
+                        ));
+                        ItemSettlement::Accepted(())
+                    }
                     Some(ChildAuthority::Unavailable(correlation)) => ItemSettlement::Blocked {
                         prerequisite: CreationCorrelation::new(correlation),
                         item: request,
@@ -89,7 +97,7 @@ where
                     },
                 }
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -149,6 +157,11 @@ where
                         self.inject_control_event::<_, Path>(EstablishedCreation::installed(child));
                         ItemSettlement::Accepted(())
                     }
+                    // No channel of an ended child is left to install.
+                    Some(ChildAuthority::Ended(_)) => ItemSettlement::Blocked {
+                        prerequisite: CreationCorrelation::new(request.creation),
+                        item: request,
+                    },
                     Some(ChildAuthority::Unavailable(correlation)) => ItemSettlement::Blocked {
                         prerequisite: CreationCorrelation::new(correlation),
                         item: request,
@@ -159,7 +172,7 @@ where
                     },
                 }
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -213,7 +226,7 @@ where
                     },
                 }
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -281,13 +294,16 @@ where
                 return;
             };
             let settlement = 'settlement: {
-                let child = match self
+                let termination = match self
                     .child_bindings
                     .as_ref()
                     .expect("live child bindings remain installed")
                     .creation(request.child)
                 {
-                    Some(ChildAuthority::Established { endpoint, .. }) => endpoint.clone(),
+                    Some(ChildAuthority::Established { endpoint, .. }) => {
+                        endpoint.termination_observation()
+                    }
+                    Some(ChildAuthority::Ended(child)) => child.termination_observation(),
                     Some(ChildAuthority::Unavailable(correlation)) => {
                         break 'settlement ItemSettlement::Blocked {
                             prerequisite: CreationCorrelation::new(correlation),
@@ -302,10 +318,10 @@ where
                     }
                 };
                 self.observations
-                    .insert_child::<Path>(request.child, child.termination_observation());
+                    .insert_child::<Path>(request.child, termination);
                 ItemSettlement::Accepted(())
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -352,6 +368,20 @@ where
                     Some(ChildAuthority::Established {
                         endpoint, control, ..
                     }) => (endpoint.clone(), control.clone()),
+                    Some(ChildAuthority::Ended(child)) => {
+                        if !self
+                            .observations
+                            .admit_child_shutdown::<Path>(child.address)
+                        {
+                            break 'settlement ItemSettlement::Rejected {
+                                item: request,
+                                reason: ChildShutdownRejection::AlreadyStopping,
+                            };
+                        }
+                        self.observations
+                            .insert_child::<Path>(request.child, child.termination_observation());
+                        break 'settlement ItemSettlement::Accepted(());
+                    }
                     Some(ChildAuthority::Unavailable(correlation)) => {
                         break 'settlement ItemSettlement::Blocked {
                             prerequisite: CreationCorrelation::new(correlation),
@@ -380,7 +410,7 @@ where
                     .insert_child::<Path>(request.child, child.termination_observation());
                 ItemSettlement::Accepted(())
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -416,9 +446,9 @@ where
             .exact_observations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(observations) = observation_admission.as_mut() else {
-            unreachable!("exclusive live capability interpretation precedes capability retirement");
-        };
+        let observations = observation_admission
+            .as_mut()
+            .expect("live capability interpretation precedes capability retirement");
         if observations.contains_key(&id) {
             drop(observation_admission);
             self.capabilities.inject_control_event::<_, Path>(
@@ -511,9 +541,9 @@ where
             .exact_observations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(observations) = observation_admission.as_mut() else {
-            unreachable!("exclusive live capability interpretation precedes capability retirement");
-        };
+        let observations = observation_admission
+            .as_mut()
+            .expect("live capability interpretation precedes capability retirement");
         let matching = observations.get(&id).is_some_and(|registration| {
             Arc::ptr_eq(&registration.identity, request.relationship().identity())
         });
@@ -572,7 +602,7 @@ where
                 request.interpret(&mut EstablishedObservationInterpreter::<_, Path>::new(self));
                 ItemSettlement::Accepted(())
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -610,7 +640,7 @@ where
                 request.interpret(&mut EstablishedObservationInterpreter::<_, Path>::new(self));
                 ItemSettlement::Accepted(())
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -664,7 +694,8 @@ where
                 return;
             };
             let shutdown = request.id;
-            *received = Some(request.settle(self));
+            let settlement = request.settle(self);
+            *received = Some(self.keep_refused(settlement));
             let resolution = match received.as_ref() {
                 Some(ItemSettlement::Accepted(_)) => {
                     EstablishedShutdownResolved::accepted(shutdown)
@@ -673,10 +704,8 @@ where
                     EstablishedShutdownResolved::rejected(shutdown, *reason)
                 }
                 Some(ItemSettlement::Blocked { prerequisite, .. }) => match *prerequisite {},
-                Some(ItemSettlement::Corrupt { .. }) => {
-                    unreachable!("exact shutdown settlement cannot create interpreter corruption")
-                }
-                None => return,
+                // A corrupt settlement ends the actor, which then learns nothing more.
+                Some(ItemSettlement::Corrupt { .. }) | None => return,
             };
             self.inject_control_event::<_, Path>(resolution);
         }

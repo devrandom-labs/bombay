@@ -217,7 +217,8 @@ impl Clients {
 }
 
 async fn application() -> RunningApp {
-    App::new().start().await.expect("the application starts")
+    let app = App::begin().open().await.expect("the application starts");
+    app.ready().await.expect("the application starts")
 }
 
 /// The next message of one publication stream; a missing one fails the test.

@@ -181,8 +181,12 @@ async fn actual_elapsed_reports_stop_each_parent_in_both_wrapper_orders() {
         Actions::cont().with_send(ReportToParent::new(worker.order))
     })
     .stop_on_shutdown();
-    let mut app = App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let timer_parent = app

@@ -1,12 +1,13 @@
 //! Zero-RAM-bloat, ACID checkpoint + state-table projections
-//! ([`App::table_projection`](crate::App::table_projection)).
+//! ([`OpenApp::table_projection`](crate::OpenApp::table_projection)).
 
 use core::any::type_name;
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
-use std::sync::OnceLock;
+use core::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use mnesis::DomainEvent;
 use mnesis_store::checkpoint::CheckpointStore;
@@ -24,13 +25,17 @@ use super::projection::{
     CheckpointId, ProjectionSchemaPolicy, ProjectionStreamFilter, StreamSelection,
     UnsupportedFilter, push_framed, store_scoped_key,
 };
-use super::projection_sink::ProjectedEvent;
+use super::projection_sink::{ProjectedEvent, SinkRef};
+use super::sharding::SystemTable;
 use super::state_table::{
     InvalidStateTableKey, ReadOnlyStateTable, StateTable, StateTableReadError, StateTableSchema,
     TableRoute, resolve_projected_table_key,
 };
 use crate::ports::identity::ProtocolName;
 
+pub(crate) use lease::{ProjectionLeader, ProjectionLease, ProjectionLeaseError};
+
+mod lease;
 pub(crate) mod worker;
 
 const TABLE_PROJECTION_CHECKPOINT_PREFIX: &[u8] = b"bombay/durable/table_projection/v1\0";
@@ -44,14 +49,75 @@ pub enum TableProjectionOwner {
     /// Per-replica durable checkpoint AND per-replica projected table keys
     /// (`0` frames both the checkpoint key and every owned table key).
     ReplicaScoped(ProtocolName),
+    /// Every replica shares one checkpoint and its tables, and one of them applies the
+    /// projection at a time.
+    ///
+    /// The others stand by. When the replica that applies it stops, or stops renewing its
+    /// lease for `lease_ttl`, another one goes on from the shared checkpoint. The checkpoint
+    /// is the one of [`Self::SharedSingleCheckpoint`], so a projection can change between
+    /// the two.
+    ClusterLease { lease_ttl: Duration },
 }
 
 impl TableProjectionOwner {
     pub(crate) const fn replica_name(&self) -> Option<&ProtocolName> {
         match self {
-            Self::SharedSingleCheckpoint => None,
+            Self::SharedSingleCheckpoint | Self::ClusterLease { .. } => None,
             Self::ReplicaScoped(replica) => Some(replica),
         }
+    }
+}
+
+/// Cloneable handle of a hosted [`TableProjector`] that writes `Tables`: its progress, and
+/// a reader of each projected table.
+pub struct TableProjectionRef<Tables> {
+    follower: SinkRef<Tables>,
+    channels: Arc<[DeclaredTableChannel]>,
+}
+
+impl<Tables> TableProjectionRef<Tables> {
+    pub(crate) fn new(follower: SinkRef<Tables>, channels: Vec<DeclaredTableChannel>) -> Self {
+        Self {
+            follower,
+            channels: channels.into(),
+        }
+    }
+
+    /// Read projected table `T`. Only its projector writes it.
+    #[must_use]
+    pub fn table<T, Index>(&self) -> ReadOnlyStateTable<T>
+    where
+        T: StateTableSchema,
+        Tables: HasDeclaredTable<T, Index>,
+    {
+        // The channels were opened from the declaration `POSITION` counts in.
+        let channel = &self.channels[<Tables as HasDeclaredTable<T, Index>>::POSITION];
+        StateTable::new(channel.route.clone())
+    }
+
+    /// The projection's progress and its causal
+    /// [`catch_up`](SinkRef::catch_up).
+    #[must_use]
+    pub const fn follower(&self) -> &SinkRef<Tables> {
+        &self.follower
+    }
+}
+
+impl<Tables> Clone for TableProjectionRef<Tables> {
+    fn clone(&self) -> Self {
+        Self {
+            follower: self.follower.clone(),
+            channels: Arc::clone(&self.channels),
+        }
+    }
+}
+
+impl<Tables> fmt::Debug for TableProjectionRef<Tables> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TableProjectionRef")
+            .field("follower", &self.follower)
+            .finish_non_exhaustive()
     }
 }
 
@@ -273,8 +339,11 @@ impl<'a, Tables: DeclaredProjectionTables> ProjectionTables<'a, Tables> {
             Err(StateTableReadError::Store(cause)) => Some(Setback::Failed(
                 ProjectionFailure::shared_store(cause.clone()),
             )),
-            Err(StateTableReadError::NotApplied(_)) => Some(Setback::Refused),
-            Ok(_) | Err(StateTableReadError::Rejected(_) | StateTableReadError::Stopped) => None,
+            // The projector saw no rows, so no event it was given may count as applied.
+            Err(StateTableReadError::NotApplied(_) | StateTableReadError::Stopped) => {
+                Some(Setback::Refused)
+            }
+            Ok(_) | Err(StateTableReadError::Rejected(_)) => None,
         };
         if let Some(setback) = setback {
             let _first_stays = self.interrupted.set(setback);
@@ -403,7 +472,7 @@ pub trait TableProjector: Send + Sync + 'static {
     ) -> impl Future<Output = Result<TableChangeset<Self::Tables>, Self::Error>> + Send;
 }
 
-/// Configuration of one [`TableProjector`] for [`App::table_projection`](crate::App::table_projection).
+/// Configuration of one [`TableProjector`] for [`OpenApp::table_projection`](crate::OpenApp::table_projection).
 pub struct TableProjectionHosting<P: TableProjector> {
     pub(crate) name: ProtocolName,
     pub(crate) owner: TableProjectionOwner,
@@ -463,7 +532,8 @@ impl<P: TableProjector> TableProjectionHosting<P> {
     pub(crate) fn checkpoint_id<Authority>(&self, streams: &Streams<Authority>) -> CheckpointId {
         let mut key = store_scoped_key(TABLE_PROJECTION_CHECKPOINT_PREFIX, streams);
         match &self.owner {
-            TableProjectionOwner::SharedSingleCheckpoint => key.push(0),
+            TableProjectionOwner::SharedSingleCheckpoint
+            | TableProjectionOwner::ClusterLease { .. } => key.push(0),
             TableProjectionOwner::ReplicaScoped(replica) => {
                 key.push(1);
                 push_framed(&mut key, replica.as_str().as_bytes());
@@ -472,6 +542,19 @@ impl<P: TableProjector> TableProjectionHosting<P> {
         push_framed(&mut key, self.name.as_str().as_bytes());
         key.extend_from_slice(&self.stream_filter.fingerprint());
         CheckpointId::new(&self.name, key)
+    }
+
+    /// This replica's part in the election for `checkpoint`, when replicas elect one.
+    pub(crate) fn lease<Authority>(
+        &self,
+        streams: &Streams<Authority>,
+        checkpoint: &CheckpointId,
+    ) -> Result<Option<ProjectionLease>, ProjectionLeaseError> {
+        let TableProjectionOwner::ClusterLease { lease_ttl } = self.owner else {
+            return Ok(None);
+        };
+        let table = SystemTable::ProjectionLeases.key(streams);
+        ProjectionLease::new(table, checkpoint, lease_ttl).map(Some)
     }
 
     pub(crate) fn selection<Authority>(

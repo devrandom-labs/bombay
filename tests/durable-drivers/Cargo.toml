@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [features]
+default = ["durable"]
 durable = ["dep:mnesis", "dep:mnesis-fjall", "dep:mnesis-inmemory", "dep:tempfile"]
 
 [dependencies]

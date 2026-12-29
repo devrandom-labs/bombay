@@ -111,10 +111,10 @@ pub(super) async fn verify_dur05<Instance: DurableInstance>(
     instance: &Instance,
 ) -> LawResult<Instance> {
     let v2 = version_two().map_err(invariant_violated)?;
-    with_app(instance, async |app, store| {
+    with_app(instance, async |entities, store| {
         let entity_id = String::from("dur-05-account");
         let stream = StreamKey::from_slice(entity_id.as_bytes());
-        let entity = app.entity::<LedgerAccount, _>(entity_id);
+        let entity = entities.get(entity_id);
         let expected_state = AccountState {
             balance: 30,
             applied: 2,
@@ -378,7 +378,7 @@ pub(super) async fn verify_dur07<Instance: DurableInstance>(
         async |fault_app, _cold_app, controller, raw_store| {
             let entity_id = String::from("dur-07-account");
             let stream = StreamKey::from_slice(entity_id.as_bytes());
-            let entity = fault_app.entity::<LedgerAccount, _>(entity_id);
+            let entity = fault_app.get(entity_id);
             let payload1 = b"dur-07-commit-then-fail";
 
             let cmd1_id =

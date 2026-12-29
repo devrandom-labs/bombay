@@ -160,11 +160,12 @@ struct Reading {
 }
 
 async fn reading() -> Reading {
-    let app = App::new()
+    let app = App::begin()
         .mailbox_capacity(capacity())
-        .start()
+        .open()
         .await
         .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     let replies = app
         .external::<Notices>()
         .expect("establish the exact reply recipient");

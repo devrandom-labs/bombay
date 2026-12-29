@@ -17,11 +17,12 @@ use crate::ports::identity::{
     DelegationLimits, DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId,
     GrantParent, GrantRefusal, HostingGrant, IdentifierError, IdentityAssurance, InvalidEvidence,
     IssuerAuthority, NodeAdvertisement, NodeAid, PrincipalAid, ProofEvidence, ProofPurpose,
-    ProofSubject, ProtectionInput, RequestBinding, RouteCacheConfig, TenantId, TopicContract,
-    TopicPublicationBinding, VerificationContext, VerificationEpoch, VerificationFailure,
-    VerificationInput,
+    ProofSubject, ProtectionInput, RequestBinding, RouteCacheConfig, TenantId, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput,
 };
-use crate::ports::topic::{TopicAuthorityRequest, TopicName};
+use crate::ports::topic::{
+    TopicAuthorityRequest, TopicContract, TopicName, TopicPublicationBinding,
+};
 use crate::remote::{
     DEFAULT_MESH_WIRE_LIMITS, EnvelopeError, ExpectedEpoch, MeshIdentity, MeshWireLimits, Network,
     OwnedResponderAuthority, OwnershipEpoch, QueryLimits, ResponderGrantRefusal, discovery,

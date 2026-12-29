@@ -351,9 +351,11 @@ where
         now: PersistentTimestamp,
         running: usize,
     ) -> Result<JudgedPage, ProjectionFailure> {
-        let Some(free_slots) = self.max_running.get().checked_sub(running) else {
-            unreachable!("only a free slot starts an attempt");
-        };
+        let free_slots = self
+            .max_running
+            .get()
+            .checked_sub(running)
+            .expect("no more attempts run than there are slots");
         let mut judged = JudgedPage {
             fates: vec![RowFate::Stayed; entries.len()],
             decisions: Vec::new(),

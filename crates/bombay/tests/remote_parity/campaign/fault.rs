@@ -189,7 +189,7 @@ pub(super) enum AclDirection {
 }
 
 /// One Zenoh `access_control` block scoped by non-empty `subject_zids` and `target_node_aid`
-/// covering both `bombay/v1/*/<target_node_aid>/**` and `bombay/v1-disc/*/<target_node_aid>`.
+/// covering both `bombay/v1/mesh/*/<target_node_aid>/**` and `bombay/v1-disc/*/<target_node_aid>`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct AclBlock {
     pub(super) subject_zids: Vec<String>,

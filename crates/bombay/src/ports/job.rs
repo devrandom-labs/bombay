@@ -272,9 +272,7 @@ pub trait JobWorker<Q: JobQueueSchema>: Send + Sync + 'static {
 /// It reads the operating system's clock unless a [`ManualPersistentClock`] lent
 /// it; clones of a lent clock read the one instant their lender moves.
 #[derive(Clone, Debug, Default)]
-pub struct PersistentClock {
-    reading: Reading,
-}
+pub struct PersistentClock(Reading);
 
 #[derive(Clone, Debug, Default)]
 enum Reading {
@@ -288,22 +286,27 @@ impl PersistentClock {
     /// clock is set before it.
     #[must_use]
     pub const fn system() -> Self {
-        Self {
-            reading: Reading::System,
-        }
+        Self(Reading::System)
     }
 
     /// The current instant in milliseconds since the Unix epoch.
     #[must_use]
     pub fn now(&self) -> PersistentTimestamp {
-        let millis = match &self.reading {
-            Reading::System => match SystemTime::now().duration_since(UNIX_EPOCH) {
-                Ok(elapsed) => u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                Err(_before_epoch) => 0,
-            },
+        self.passed_everywhere(Duration::ZERO)
+    }
+
+    /// The latest instant that has passed at every node, when their clocks differ by at most
+    /// `skew`. A lent clock is one instant for all its readers, so it has no skew.
+    pub(crate) fn passed_everywhere(&self, skew: Duration) -> PersistentTimestamp {
+        PersistentTimestamp::from_unix_millis(match &self.0 {
+            Reading::System => SystemTime::now()
+                .checked_sub(skew)
+                .and_then(|passed| passed.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |passed| {
+                    u64::try_from(passed.as_millis()).unwrap_or(u64::MAX)
+                }),
             Reading::Manual(millis) => millis.load(Ordering::Acquire),
-        };
-        PersistentTimestamp::from_unix_millis(millis)
+        })
     }
 }
 
@@ -336,9 +339,7 @@ impl ManualPersistentClock {
     /// The clock every durable component reads this instant through.
     #[must_use]
     pub fn clock(&self) -> PersistentClock {
-        PersistentClock {
-            reading: Reading::Manual(Arc::clone(&self.millis)),
-        }
+        PersistentClock(Reading::Manual(Arc::clone(&self.millis)))
     }
 
     /// Move the instant forward by `by` and return the instant now read.

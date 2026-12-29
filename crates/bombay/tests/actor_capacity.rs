@@ -141,14 +141,11 @@ fn capacity(minimum: usize) -> MailboxCapacity {
     MailboxCapacity::new(minimum).expect("a supported positive minimum")
 }
 
-async fn running_with<Actors: Registrations>(application: App<Actors>) -> RunningApp<Actors> {
-    within(application.start())
-        .await
-        .expect("the application starts")
-}
-
 async fn running(capacity: MailboxCapacity) -> RunningApp {
-    running_with(App::new().mailbox_capacity(capacity)).await
+    let app = within(App::begin().mailbox_capacity(capacity).open())
+        .await
+        .expect("the application opens");
+    within(app.ready()).await.expect("the application starts")
 }
 
 async fn retired_cleanly(application: RunningApp) {
@@ -158,8 +155,8 @@ async fn retired_cleanly(application: RunningApp) {
 }
 
 /// Read the heap address of every document `archive` holds.
-async fn held_addresses<Actors: Registrations>(
-    application: &RunningApp<Actors>,
+async fn held_addresses(
+    application: &RunningApp,
     archive: &EstablishedRecipient<ArchiveProtocol>,
 ) -> Vec<usize> {
     let mut listing = application

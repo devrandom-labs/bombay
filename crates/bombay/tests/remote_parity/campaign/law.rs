@@ -3,13 +3,13 @@
 
 use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ports::job::MissedTicks;
 use crate::remote::{RemoteCallError, RemoteRefusal, ResponderGrantRefusal};
+use crate::shared_error::SharedError;
 
 use super::durable_evidence::check_live_durable_evidence;
 use super::fault::{
@@ -117,7 +117,9 @@ impl From<&RemoteRefusal> for PreSendRefusal {
         match refusal {
             RemoteRefusal::Assurance => Self::Assurance,
             RemoteRefusal::Unreachable => Self::Unreachable,
-            RemoteRefusal::Transport(_) => Self::Transport,
+            RemoteRefusal::Transport(_)
+            | RemoteRefusal::NoIdentity
+            | RemoteRefusal::PoolStopped => Self::Transport,
             RemoteRefusal::Sequence(_)
             | RemoteRefusal::Encode(_)
             | RemoteRefusal::Envelope(_)
@@ -138,9 +140,7 @@ impl From<&RemoteRefusal> for PreSendRefusal {
 
 /// Total projection of a [`RemoteCallError`] result into [`CallerOutcome`].
 #[must_use]
-pub(super) fn classify_remote_call<ProviderError: Error + 'static>(
-    result: Result<u64, RemoteCallError<ProviderError>>,
-) -> CallerOutcome {
+pub(super) fn classify_remote_call(result: Result<u64, RemoteCallError>) -> CallerOutcome {
     match result {
         Ok(value) => CallerOutcome::Completed(value),
         Err(RemoteCallError::Protection(_)) => {
@@ -5271,24 +5271,19 @@ mod tests {
         #[error("stub provider error")]
         struct StubProviderError;
 
+        assert_eq!(classify_remote_call(Ok(7)), CallerOutcome::Completed(7));
         assert_eq!(
-            classify_remote_call::<StubProviderError>(Ok(7)),
-            CallerOutcome::Completed(7)
-        );
-        assert_eq!(
-            classify_remote_call(Err(RemoteCallError::Protection(StubProviderError))),
+            classify_remote_call(Err(RemoteCallError::Protection(SharedError::new(
+                StubProviderError
+            )))),
             CallerOutcome::RefusedPreSend(PreSendRefusal::Protection)
         );
         assert_eq!(
-            classify_remote_call::<StubProviderError>(Err(RemoteCallError::Denied(
-                AuthorizationDenial::Forbidden
-            ))),
+            classify_remote_call(Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))),
             CallerOutcome::Denied
         );
         assert_eq!(
-            classify_remote_call::<StubProviderError>(Err(RemoteCallError::Uncertain(
-                RemoteUncertainty::NoReply
-            ))),
+            classify_remote_call(Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))),
             CallerOutcome::Uncertain
         );
 
@@ -5335,6 +5330,8 @@ mod tests {
                 RemoteRefusal::Incompatible(CompatibilityRefusal::ProtocolNotAdvertised),
                 PreSendRefusal::Incompatible,
             ),
+            (RemoteRefusal::NoIdentity, PreSendRefusal::Transport),
+            (RemoteRefusal::PoolStopped, PreSendRefusal::Transport),
             (RemoteRefusal::RedirectLoop, PreSendRefusal::Redirect),
             (
                 RemoteRefusal::RedirectLimitExceeded,
@@ -5357,7 +5354,7 @@ mod tests {
         for (refusal, expected) in refusals {
             assert_eq!(PreSendRefusal::from(&refusal), expected);
             assert_eq!(
-                classify_remote_call::<StubProviderError>(Err(RemoteCallError::Refused(refusal))),
+                classify_remote_call(Err(RemoteCallError::Refused(refusal))),
                 CallerOutcome::RefusedPreSend(expected)
             );
         }

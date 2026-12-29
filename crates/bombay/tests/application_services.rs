@@ -299,7 +299,8 @@ async fn file_and_environment_services_compose_beside_native_timers() {
             actions
         })
         .stop_on_shutdown();
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = within(app.launch(root.with_interpreter(Recording(settled))))
         .await
         .expect("both initialization lanes finish before the real timer");
@@ -368,7 +369,8 @@ async fn native_interpreter_panic_settles_only_the_acquired_file_and_attempts_ne
     };
     let (settled, settlements) = mpsc::sync_channel(4);
     let (retired_with, unemitted) = mpsc::sync_channel(1);
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let documents = Documents {
         files: vec![],
         settings: vec![],
@@ -452,7 +454,8 @@ async fn shutdown_waits_for_the_inflight_effect_and_settles_its_complete_batch()
     };
     let (settled, settlements) = mpsc::sync_channel(4);
     let (retired_with, unemitted) = mpsc::sync_channel(1);
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let documents = Documents {
         files: vec![],
         settings: vec![],
@@ -547,7 +550,8 @@ async fn timer_outside_shutdown_keeps_io_receipts_and_unemitted_requests() {
     let root = documents
         .stop_on_shutdown()
         .with_one_shot(Duration::ZERO, |_| Actions::stop());
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = within(app.launch(root.with_interpreter(Recording(settled))))
         .await
         .expect("both initialization lanes finish before the real timer");

@@ -60,12 +60,12 @@ async fn a_burst_becomes_one_batch_per_partition() {
         linger: Some(HUNG),
         ..BatchLimits::standard()
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let writer: ActorRef<Writer> = app
         .actor(Writer.workers(1).batch_workers(limits))
-        .start()
         .await
         .expect("the application starts");
-    let writer: ActorRef<Writer> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     // Neither batch lingers: each is sent once it holds three rows.
     let burst = async {
         join!(
@@ -88,12 +88,12 @@ async fn a_burst_becomes_one_batch_per_partition() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_batch_releases_its_partition() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let writer: ActorRef<Writer> = app
         .actor(Writer.workers(1).batch_workers(BatchLimits::standard()))
-        .start()
         .await
         .expect("the application starts");
-    let writer: ActorRef<Writer> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     assert!(matches!(
         writer.write(FAILS).await,
         Err(LocalCallError::Unanswered)
@@ -111,17 +111,17 @@ async fn a_failed_batch_releases_its_partition() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_batch_the_pool_refuses_releases_its_partition() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let writer: ActorRef<Writer> = app
         .actor(
             Writer
                 .workers(1)
                 .max_queue_dwell(Duration::from_nanos(1))
                 .batch_workers(BatchLimits::standard()),
         )
-        .start()
         .await
         .expect("the application starts");
-    let writer: ActorRef<Writer> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     for _attempt in 0..3 {
         let outcome = timeout(HUNG, writer.write(1))
             .await
@@ -142,12 +142,12 @@ async fn a_call_held_at_shutdown_is_answered_unread() {
         max_partitions: positive(1),
         ..BatchLimits::standard()
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let writer: ActorRef<Writer> = app
         .actor(Writer.workers(1).batch_workers(limits))
-        .start()
         .await
         .expect("the application starts");
-    let writer: ActorRef<Writer> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let (held, (refused, stopped)) = join!(writer.write(1), async {
         let refused = writer.write(101).await;
         (refused, app.shutdown().await)

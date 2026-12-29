@@ -13,19 +13,21 @@ workspace = true
 [features]
 conformance = []
 default = ["remote"]
-durable = ["dep:mnesis", "dep:mnesis-store", "dep:backon", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "behavior-actors/serde"]
-remote = ["bytes/serde", "dep:ciborium", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "tokio/net"]
+durable = ["dep:mnesis", "dep:mnesis-store", "dep:backon", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "dep:jumphash", "behavior-actors/serde"]
+remote = ["bytes/serde", "dep:ciborium", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:keri-rs", "dep:keri-codec", "dep:cesr-stream", "dep:rustls", "dep:rustls-pki-types", "dep:rcgen", "dep:x509-parser", "dep:zeroize", "dep:time", "tokio/net"]
 
 [dependencies]
 arc-swap = { workspace = true }
 backon = { workspace = true, optional = true }
 behavior = { workspace = true }
 behavior-actors = { workspace = true }
+blake3 = { workspace = true }
 bombay-address = { workspace = true }
 bombay-engine = { workspace = true }
 bombay-macros = { version = "0.11.0", path = "../../../crates/bombay-macros" }
 bytes = { workspace = true }
 cesr = { workspace = true }
+cesr-stream = { workspace = true, optional = true }
 ciborium = { workspace = true, optional = true }
 communication = { workspace = true }
 foldhash = { workspace = true }
@@ -33,21 +35,31 @@ futures-util = { workspace = true }
 getrandom = { workspace = true, optional = true }
 hashlink = { workspace = true }
 json-event-parser = { workspace = true, optional = true }
+jumphash = { workspace = true, optional = true }
+keri-codec = { workspace = true, optional = true }
 keri-events = { workspace = true }
+keri-rs = { workspace = true, optional = true }
 mnesis = { workspace = true, optional = true, features = ["derive"] }
 mnesis-store = { workspace = true, optional = true, features = ["json", "projection", "subscription"] }
 parking_lot = { workspace = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
+time = { workspace = true, optional = true }
 timers = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "io-util"] }
 tokio-util = { workspace = true }
 triomphe = { workspace = true }
+x509-parser = { workspace = true, optional = true }
 zenoh = { workspace = true, optional = true }
 zenoh_config = { workspace = true, optional = true }
 zenoh_protocol = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

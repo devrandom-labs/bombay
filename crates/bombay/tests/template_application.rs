@@ -27,7 +27,10 @@ const OUTSIDE: MailAddr = MailAddr(u64::MAX);
 /// name the bound that admits every template stack.
 macro_rules! assert_completes_as_a_launched_actor {
     ($root:expr, |$endpoint:ident| $drive:expr) => {{
-        let mut application = within(App::new().start())
+        let application = within(App::begin().open())
+            .await
+            .expect("the application starts");
+        let mut application = within(application.ready())
             .await
             .expect("the application starts");
         let $endpoint = within(application.launch($root))

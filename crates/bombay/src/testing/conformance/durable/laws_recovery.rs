@@ -268,8 +268,8 @@ async fn dur10_verify_upcast<Instance: DurableInstance>(
         instance,
         LegacyAccount,
         JsonCodec::default(),
-        async |app, _store| {
-            let entity = app.entity::<LegacyAccount, _>(upcast_id.clone());
+        async |entities, _store| {
+            let entity = entities.get(upcast_id.clone());
             let decision = entity
                 .handle(LegacyDeposit(42))
                 .await
@@ -289,8 +289,8 @@ async fn dur10_verify_upcast<Instance: DurableInstance>(
         instance,
         LedgerAccount,
         V2UpcastCodec::default(),
-        async |app, _store| {
-            let entity = app.entity::<LedgerAccount, _>(upcast_id.clone());
+        async |entities, _store| {
+            let entity = entities.get(upcast_id.clone());
             let hydrated = entity
                 .state()
                 .await
@@ -323,10 +323,10 @@ async fn dur10_verify_upcast<Instance: DurableInstance>(
 async fn dur10_verify_quarantines<Instance: DurableInstance>(
     instance: &Instance,
 ) -> LawResult<Instance> {
-    with_app(instance, async |app, store| {
+    with_app(instance, async |entities, store| {
         let future_id = String::from("dur-10-future");
         let future_stream = StreamKey::from_slice(future_id.as_bytes());
-        let future_entity = app.entity::<LedgerAccount, _>(future_id);
+        let future_entity = entities.get(future_id);
         future_entity
             .advance_window(FIRST_GENERATION, None)
             .await
@@ -360,7 +360,7 @@ async fn dur10_verify_quarantines<Instance: DurableInstance>(
 
         let corrupt_id = String::from("dur-10-corrupt");
         let corrupt_stream = StreamKey::from_slice(corrupt_id.as_bytes());
-        let corrupt_entity = app.entity::<LedgerAccount, _>(corrupt_id);
+        let corrupt_entity = entities.get(corrupt_id);
         corrupt_entity
             .advance_window(FIRST_GENERATION, None)
             .await

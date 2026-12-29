@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::ActorExecutionOutcome;
-
+use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
 use crate::observe::Publisher;
 
 #[derive(Clone, Copy)]
@@ -60,25 +60,33 @@ impl<A: behavior::Address> TerminationPublication<A> {
         }
     }
 
-    pub(crate) fn publish<B, Residual, BehaviorError, Activation, Request>(
+    pub(crate) fn publish<B, Residual, BehaviorError, Activation>(
         mut self,
-        outcome: &ActorExecutionOutcome<B, Residual, BehaviorError, Activation, Request>,
+        outcome: &ActorExecutionOutcome<
+            B,
+            Residual,
+            BehaviorError,
+            Activation,
+            LocalRetirementRequest,
+        >,
     ) {
         let termination = match outcome {
             ActorExecutionOutcome::Completed {
                 completion: Completion::Stopped,
                 ..
-            } => Ok(Exit::Normal),
+            } => match self.selected_report.try_recv() {
+                Ok(selected) => selected,
+                Err(TryRecvError::Closed | TryRecvError::Empty) => Ok(Exit::Normal),
+            },
             ActorExecutionOutcome::Completed {
                 completion: Completion::Exhausted,
                 ..
             } => Ok(Exit::Collected),
             ActorExecutionOutcome::Completed {
-                completion: Completion::RetirementRequested(_),
+                completion:
+                    Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(_)),
                 ..
-            } => {
-                unreachable!("the local receiver publishes its exact retirement request separately")
-            }
+            } => Err(Crash::CapabilityFailed),
             ActorExecutionOutcome::BehaviorFailed { .. } => Err(Crash::Failed),
             ActorExecutionOutcome::InitializationPanicked { .. }
             | ActorExecutionOutcome::TransitionPanicked { .. }
@@ -88,43 +96,16 @@ impl<A: behavior::Address> TerminationPublication<A> {
             ActorExecutionOutcome::ActivationFailed { .. }
             | ActorExecutionOutcome::InterpreterContractFailed { .. }
             | ActorExecutionOutcome::SettlementFailed { .. } => Err(Crash::EnvironmentFailed),
-            ActorExecutionOutcome::Cancelled => Err(Crash::Cancelled),
-        };
-        let termination = match outcome {
             ActorExecutionOutcome::Completed {
-                completion: Completion::Stopped,
-                ..
-            } => match self.selected_report.try_recv() {
-                Ok(selected) => selected,
-                Err(TryRecvError::Closed) => termination,
-                Err(TryRecvError::Empty) => {
-                    unreachable!("the interpreter retires before terminal publication")
-                }
-            },
-            ActorExecutionOutcome::Completed {
-                completion: Completion::Exhausted | Completion::RetirementRequested(_),
+                completion:
+                    Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
+                        OwnerCancellation,
+                    )),
                 ..
             }
-            | ActorExecutionOutcome::BehaviorFailed { .. }
-            | ActorExecutionOutcome::InitializationPanicked { .. }
-            | ActorExecutionOutcome::TransitionPanicked { .. }
-            | ActorExecutionOutcome::HostExecutionPanicked { .. }
-            | ActorExecutionOutcome::ActivationPanicked { .. }
-            | ActorExecutionOutcome::ActivationFailed { .. }
-            | ActorExecutionOutcome::InterpreterContractFailed { .. }
-            | ActorExecutionOutcome::SettlementFailed { .. }
-            | ActorExecutionOutcome::Panicked
-            | ActorExecutionOutcome::Cancelled => termination,
+            | ActorExecutionOutcome::Cancelled => Err(Crash::Cancelled),
         };
         self.publisher.complete(termination);
-    }
-
-    pub(crate) fn publish_capability_failure(self) {
-        self.publisher.complete(Err(Crash::CapabilityFailed));
-    }
-
-    pub(crate) fn publish_owner_cancellation(self) {
-        self.publisher.complete(Err(Crash::Cancelled));
     }
 }
 
@@ -219,7 +200,7 @@ mod tests {
     use crate::observe;
 
     fn published_termination(
-        outcome: &ActorExecutionOutcome<(), (), (), ()>,
+        outcome: &ActorExecutionOutcome<(), (), (), (), LocalRetirementRequest>,
     ) -> Termination<MailAddr> {
         let (publisher, observed) = observe::pair();
         let (report, selected) = oneshot::channel();
@@ -271,7 +252,21 @@ mod tests {
             Ok(()) => {}
             Err(outcome) => panic!("retirement must own the report receiver: {outcome:?}"),
         }
-        TerminationPublication::new(publisher, selected).publish_owner_cancellation();
+        TerminationPublication::new(publisher, selected).publish(&ActorExecutionOutcome::<
+            (),
+            (),
+            (),
+            (),
+            LocalRetirementRequest,
+        >::Completed {
+            behavior: (),
+            residual: (),
+            additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
+            completion: Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
+                OwnerCancellation,
+            )),
+        });
         let termination = observed.wait();
         assert_eq!(termination, Err(Crash::Cancelled));
     }
@@ -291,6 +286,7 @@ mod tests {
             (),
             (),
             (),
+            LocalRetirementRequest,
         >::Completed {
             behavior: (),
             residual: (),

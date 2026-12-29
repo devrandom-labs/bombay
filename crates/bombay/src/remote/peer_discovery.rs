@@ -21,9 +21,10 @@ use super::envelope::{
 use super::forwarding::gateway_discover_key;
 use super::ingress::Charged;
 use super::key::{self, QueryKey};
+use super::keys::{discovery_push_key, node_key};
 use super::mesh::{
     Exposure, Mesh, MeshCloseError, MeshIdentity, MeshStartupError, RemoteCallError, RemoteRefusal,
-    Retaining, RouteCompleteness, node_key, retaining,
+    Retaining, RouteCompleteness, retaining,
 };
 pub(crate) use super::peer_subscriptions::PeerSubscriptions;
 use super::{discovery, json};
@@ -41,8 +42,6 @@ use crate::ports::identity::{
 /// Default discovery advertisement hint TTL (30 seconds).
 pub const DEFAULT_DISCOVERY_TTL_MILLIS: NonZeroU64 =
     const { NonZeroU64::new(30_000).expect("positive discovery ttl") };
-
-const DISCOVERY_PUSH_PREFIX: &str = "bombay/v1-disc";
 
 /// Why a discovery withdrawal could not be prepared or published during teardown.
 #[derive(Debug)]
@@ -81,19 +80,6 @@ impl std::error::Error for WithdrawalError {
             Self::Key(cause) => Some(cause),
         }
     }
-}
-
-/// Concrete Zenoh key for targeted per-peer discovery pushes and withdrawals:
-/// `bombay/v1-disc/<deployment>/<node>`.
-pub(crate) fn discovery_push_key(
-    deployment: &DeploymentId,
-    node: &NodeAid,
-) -> Result<QueryKey, key::Error> {
-    QueryKey::try_from(format!(
-        "{DISCOVERY_PUSH_PREFIX}/{}/{}",
-        deployment.as_str(),
-        node.to_qb64()
-    ))
 }
 
 /// Authorized and signed local node advertisement ready for Phase C publication.
@@ -269,8 +255,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             return Err(MeshStartupError::Identity(IdentityStartupError::Assurance));
         }
         let identity = self.identity_ref();
-        let endpoint_key =
-            node_key(identity.deployment(), identity.node_aid()).map_err(MeshStartupError::Key)?;
+        let endpoint_key = node_key(identity.node_aid()).map_err(MeshStartupError::Key)?;
         let endpoint =
             AdvertisementEndpoint::try_from(Box::<str>::from(String::from(endpoint_key)))
                 .map_err(|cause| MeshStartupError::Key(segment_error_to_key_error(cause)))?;
@@ -399,15 +384,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
             }
         };
         let identity = self.identity_ref();
-        let push_route = discovery_push_key(identity.deployment(), identity.node_aid())
-            .map_err(MeshStartupError::Key)?;
+        let push_route = discovery_push_key(identity.node_aid()).map_err(MeshStartupError::Key)?;
 
         if already_published {
             return self.update_published_discovery(push_route, prepared).await;
         }
 
-        let pull_route =
-            node_key(identity.deployment(), identity.node_aid()).map_err(MeshStartupError::Key)?;
+        let pull_route = node_key(identity.node_aid()).map_err(MeshStartupError::Key)?;
         let Retaining { queryable, queue } = retaining(
             self.session_ref(),
             pull_route,
@@ -546,7 +529,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         json::check(&protected, &proof, self.limits_ref()).map_err(|cause| {
             MeshCloseError::Withdraw(Box::new(WithdrawalError::WireLimits(cause)))
         })?;
-        let push_route = discovery_push_key(identity.deployment(), identity.node_aid())
+        let push_route = discovery_push_key(identity.node_aid())
             .map_err(|cause| MeshCloseError::Withdraw(Box::new(WithdrawalError::Key(cause))))?;
         self.session_ref()
             .native()
@@ -565,6 +548,20 @@ impl<Id: MeshIdentity> Mesh<Id> {
         payload: &[u8],
         proof: &[u8],
     ) -> Option<VerifiedDiscovery> {
+        let deployment = self.identity_ref().deployment();
+        self.verify_discovery_from(deployment, expected_peer, payload, proof)
+            .await
+    }
+
+    /// Verify a discovery message of a node that serves `deployment`, which for a dialed
+    /// node is not this node's own.
+    pub(super) async fn verify_discovery_from(
+        &self,
+        deployment: &DeploymentId,
+        expected_peer: &NodeAid,
+        payload: &[u8],
+        proof: &[u8],
+    ) -> Option<VerifiedDiscovery> {
         if !self.assurance_matches() {
             return None;
         }
@@ -575,7 +572,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
         json::check(payload, proof, limits).ok()?;
         let decoded =
             discovery::decode_discovery_message(payload, AdvertisementLimits::standard()).ok()?;
-        let deployment = self.identity_ref().deployment();
         match &decoded {
             discovery::DiscoveryMessage::Advertisement(advertisement) => {
                 if advertisement.node() != expected_peer || advertisement.deployment() != deployment
@@ -627,7 +623,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 ProofEvidence::NodeAdvertisement(claimed),
             ) if claimed == advertisement => {
                 if let AdvertisementRoute::Direct(direct) = advertisement.route() {
-                    let expected_endpoint = node_key(deployment, advertisement.node()).ok()?;
+                    let expected_endpoint = node_key(advertisement.node()).ok()?;
                     let expected_text = expected_endpoint.as_str();
                     if !direct
                         .endpoints()
@@ -686,7 +682,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         addressed: &NodeAid,
         requirement: &CompatibilityRequirement<'_>,
         timeout: Duration,
-    ) -> Result<ResolvedTarget, RemoteCallError<Id::Error>> {
+    ) -> Result<ResolvedTarget, RemoteCallError> {
         let max_pulls = self
             .identity_ref()
             .route_cache_config()
@@ -788,7 +784,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self,
         addressed: &NodeAid,
         redirect_path: &[NodeAid],
-    ) -> Result<(), RemoteCallError<Id::Error>> {
+    ) -> Result<(), RemoteCallError> {
         let identity = self.identity_ref();
         let mut previous = addressed;
         for hop in redirect_path {
@@ -813,8 +809,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
         self: &Arc<Self>,
         target: &NodeAid,
         timeout: Duration,
-    ) -> Result<PullAdmission, RemoteCallError<Id::Error>> {
-        let route = node_key(self.identity_ref().deployment(), target)
+    ) -> Result<PullAdmission, RemoteCallError> {
+        let route = node_key(target)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
         let guard = self.acquire_pull_subscription(target).await;
         let outcome = self.run_peer_discovery_pull(&route, target, timeout).await;
@@ -827,7 +823,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         route: &QueryKey,
         target: &NodeAid,
         timeout: Duration,
-    ) -> Result<PullAdmission, RemoteCallError<Id::Error>> {
+    ) -> Result<PullAdmission, RemoteCallError> {
         let replies = self
             .session_ref()
             .native()
@@ -918,7 +914,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         target: &NodeAid,
         requirement: &CompatibilityRequirement<'_>,
         timeout: Duration,
-    ) -> Result<DiscoveredForwardRoute, RemoteCallError<Id::Error>> {
+    ) -> Result<DiscoveredForwardRoute, RemoteCallError> {
         let now = self.route_time();
         let cached = {
             let cache = self
@@ -974,8 +970,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
         target: &NodeAid,
         requirement: &CompatibilityRequirement<'_>,
         timeout: Duration,
-    ) -> Result<DiscoveredForwardRoute, RemoteCallError<Id::Error>> {
-        let route = gateway_discover_key(self.identity_ref().deployment(), gateway)
+    ) -> Result<DiscoveredForwardRoute, RemoteCallError> {
+        let route = gateway_discover_key(gateway)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
         let gw_guard = self.acquire_pull_subscription(gateway).await;
         let tgt_guard = self.acquire_pull_subscription(target).await;
@@ -994,7 +990,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         target: &NodeAid,
         requirement: &CompatibilityRequirement<'_>,
         timeout: Duration,
-    ) -> Result<DiscoveredForwardRoute, RemoteCallError<Id::Error>> {
+    ) -> Result<DiscoveredForwardRoute, RemoteCallError> {
         let replies = self
             .session_ref()
             .native()

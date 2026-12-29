@@ -14,9 +14,10 @@ use crate::ports::identity::{
     IssuanceRefusal, IssuerAuthority, NodeAdvertisement, NodeAdvertisementInput, NodeAid,
     Operation, OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProofSubject,
     ProtectionInput, ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
-    TenantId, TopicContract, TopicName, TopicPublicationBinding, TopicPublisherId,
-    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    TenantId, TopicName, VerificationContext, VerificationEpoch, VerificationFailure,
+    VerificationInput,
 };
+use crate::ports::topic::{TopicContract, TopicPublicationBinding, TopicPublisherId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::{Future, ready};

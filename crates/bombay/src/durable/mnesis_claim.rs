@@ -72,6 +72,9 @@ where
         &self,
         id: &EntityId<IdOf<A>>,
     ) -> Result<PlacementScope, ScopeError<SharedError>> {
+        if self.reserves(id) {
+            return Err(ScopeError::Reserved);
+        }
         self.select_scope(id).map(|selected| selected.placement)
     }
 

@@ -18,6 +18,7 @@ where
     pub(crate) fn new() -> Self {
         Self {
             pending: Vec::new(),
+            stopped_children: Vec::new(),
             admitted_child_shutdowns: HashSet::new(),
         }
     }
@@ -42,8 +43,10 @@ where
     {
         self.insert(
             observation,
-            TerminationSource::Peer(address),
-            inject_peer::<A, E, Path>,
+            TerminationSource::Peer {
+                address,
+                inject: inject_peer::<A, E, Path>,
+            },
         );
     }
 
@@ -53,8 +56,8 @@ where
     /// has nothing to forget.
     pub(crate) fn remove_peer(&mut self, address: A) {
         self.pending.retain(|pending| match pending.source {
-            TerminationSource::Peer(peer) => peer != address,
-            TerminationSource::Child(_) => true,
+            TerminationSource::Peer { address: peer, .. } => peer != address,
+            TerminationSource::Child { .. } => true,
         });
     }
 
@@ -67,21 +70,21 @@ where
     {
         self.insert(
             observation,
-            TerminationSource::Child(creation),
-            inject_child::<A, E, Path>,
+            TerminationSource::Child {
+                creation,
+                inject: inject_child::<A, E, Path>,
+            },
         );
     }
 
     fn insert(
         &mut self,
         observation: Observation<Termination<A>>,
-        source: TerminationSource<A>,
-        inject: InjectTermination<A, E>,
+        source: TerminationSource<A, E>,
     ) {
         self.pending.push(PendingTermination {
             future: observation.into_future(),
             source,
-            inject,
         });
     }
 
@@ -91,11 +94,17 @@ where
                 if let Poll::Ready(outcome) =
                     Pin::new(&mut self.pending[index].future).poll(context)
                 {
-                    let pending = self.pending.remove(index);
-                    let event = (pending.inject)(pending.source, outcome);
-                    let event = match pending.source {
-                        TerminationSource::Peer(_) => TerminationEvent::Peer(event),
-                        TerminationSource::Child(_) => TerminationEvent::Child(event),
+                    let event = match self.pending.remove(index).source {
+                        TerminationSource::Peer { address, inject } => {
+                            TerminationEvent::Peer(inject(address, outcome))
+                        }
+                        TerminationSource::Child { creation, inject } => {
+                            let event = inject(creation, outcome);
+                            if !self.stopped_children.contains(&creation) {
+                                self.stopped_children.push(creation);
+                            }
+                            TerminationEvent::Child(event)
+                        }
                     };
                     return Poll::Ready(event);
                 }
@@ -106,10 +115,16 @@ where
     }
 }
 
-#[derive(Clone, Copy)]
-enum TerminationSource<A: Address> {
-    Peer(A),
-    Child(CreationId),
+/// Whose termination is pending, and how it enters the observer's event.
+enum TerminationSource<A: Address, E> {
+    Peer {
+        address: A,
+        inject: fn(A, Termination<A>) -> E,
+    },
+    Child {
+        creation: CreationId,
+        inject: fn(CreationId, Termination<A>) -> E,
+    },
 }
 
 /// Child lifecycle facts follow already-admitted parent reports in control FIFO.
@@ -132,18 +147,17 @@ impl<E> TerminationEvent<E> {
     }
 }
 
-type InjectTermination<A, E> = fn(TerminationSource<A>, Termination<A>) -> E;
-
 struct PendingTermination<A: Address, E> {
     future: ObservationFuture<Termination<A>>,
-    source: TerminationSource<A>,
-    inject: InjectTermination<A, E>,
+    source: TerminationSource<A, E>,
 }
 
 /// Pending observations owned by one actor's capability interpreter.
 /// Among observations ready at one poll, the earliest registration is delivered first.
 pub(crate) struct TerminationObservations<A: Address, E> {
     pending: Vec<PendingTermination<A, E>>,
+    /// Children whose stop was delivered and whose creator still holds their rows.
+    pub(crate) stopped_children: Vec<CreationId>,
     admitted_child_shutdowns: HashSet<ChildShutdownKey<A>>,
 }
 
@@ -153,25 +167,19 @@ struct ChildShutdownKey<A> {
     child: A,
 }
 
-fn inject_peer<A, E, Path>(source: TerminationSource<A>, outcome: Termination<A>) -> E
+fn inject_peer<A, E, Path>(address: A, outcome: Termination<A>) -> E
 where
     A: Address,
     E: InjectEvent<PeerStopped<A>, Path>,
 {
-    let TerminationSource::Peer(address) = source else {
-        unreachable!("peer fact mapper receives only peer sources");
-    };
     E::inject_at(PeerStopped::new(address, outcome))
 }
 
-fn inject_child<A, E, Path>(source: TerminationSource<A>, outcome: Termination<A>) -> E
+fn inject_child<A, E, Path>(creation: CreationId, outcome: Termination<A>) -> E
 where
     A: Address,
     E: InjectEvent<ChildStopped<A>, Path>,
 {
-    let TerminationSource::Child(creation) = source else {
-        unreachable!("child fact mapper receives only child sources");
-    };
     E::inject_at(ChildStopped::new(creation, outcome, Instant::now()))
 }
 

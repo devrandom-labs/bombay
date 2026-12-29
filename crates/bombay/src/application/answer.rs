@@ -400,8 +400,9 @@ impl Answer {
     ///
     /// # #[bombay::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let app = App::new().actor(Cache::default()).start().await?;
-    /// let cache: ActorRef<Cache> = app.actor();
+    /// let mut app = App::begin().open().await?;
+    /// let cache = app.actor(Cache::default()).await?;
+    /// let app = app.ready().await?;
     /// cache.load().await?;
     /// let loaded = cache.loaded().await?;
     /// assert_eq!(loaded, Some(42));

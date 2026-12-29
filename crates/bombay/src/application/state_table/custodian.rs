@@ -20,9 +20,9 @@ use tokio::time::{Instant, sleep_until};
 
 use super::super::Custody;
 use super::super::custody::RunningTable;
-use super::super::follower::{TaskStop, wait_stopped};
 use super::super::registration::StartupRefusal;
 use super::super::root::start_root;
+use super::super::task_stop::{TaskStop, wait_stopped};
 use crate::address::MailAddr;
 use crate::capabilities::interpreters::{CustodyRunnable, CustodyTask};
 use crate::durable::fault_escalation::StoreFaultMonitor;

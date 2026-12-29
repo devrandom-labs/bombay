@@ -27,6 +27,7 @@ use super::mnesis_port::{FIRST_GENERATION, IdOf, Mnesis};
 use super::namespace::StreamAddressing;
 use super::placement::Assignments;
 use super::replay::SnapshotPolicy;
+use super::sharding::ShardPlacement;
 use super::{
     CommandGeneration, CommandOffer, Decide, Decision, DurableRequest, DurableStoreBackend,
     EventCodec, Hosted, IssueError, OrdinaryCommandId, PolicyError, Resolution,
@@ -59,6 +60,9 @@ pub(crate) type DecidedAnswer<A> =
 pub(crate) trait EntityFamilyDispatch<A: Hosted>: Send + Sync + 'static {
     /// How this family maps an Entity ID onto its native stream.
     fn addressing(&self) -> &StreamAddressing;
+
+    /// Which node serves each Entity of this family.
+    fn placement(&self) -> &ShardPlacement;
 
     /// Run a read/recover/activate `request` in the actor of `id`.
     fn call<'a>(
@@ -272,6 +276,10 @@ where
 {
     fn addressing(&self) -> &StreamAddressing {
         &self.addressing
+    }
+
+    fn placement(&self) -> &ShardPlacement {
+        self.port.placement()
     }
 
     fn call<'a>(

@@ -30,7 +30,7 @@ use super::{
 use crate::address::MailAddr;
 use crate::domain::wire::topic as wire_topic;
 use crate::observe::Observation;
-use crate::ports::identity::{AuthorizationRefusal, ProtocolName};
+use crate::ports::identity::ProtocolName;
 use crate::ports::topic::{
     ScopedActorId, TopicName, TopicOperation, TopicPublisherConfig, TopicSubscriberGate,
 };
@@ -45,11 +45,6 @@ async fn next_publisher_recheck(ticker: &mut Option<tokio::time::Interval>) {
     }
 }
 
-/// The sequence slot of the session metadata an admission reply carries: a
-/// reply describes the session, and each replayed frame names its own
-/// sequence.
-const SESSION_SEQUENCE: u64 = 0;
-
 enum PublisherGateRoute {
     Pending(mpsc::Receiver<Retaining>),
     Active(Retaining),
@@ -60,9 +55,9 @@ struct PublisherAdmissionGate {
     gate_protocol: ProtocolName,
 }
 
-/// Handle returned when a declarative [`App::topic_publisher`](crate::App::topic_publisher)
+/// Handle returned when a declarative [`OpenApp::topic_publisher`](crate::OpenApp::topic_publisher)
 /// opens with `TopicSubscriberGate::Verified`, deferring Zenoh admission-gate declaration
-/// until [`PreparedApp::expose_mesh`](crate::PreparedApp::expose_mesh).
+/// until [`OpenApp::ready`](crate::OpenApp::ready).
 pub(crate) struct DeferredTopicGate {
     topic: TopicName,
     activate_tx: mpsc::Sender<Retaining>,
@@ -82,8 +77,8 @@ impl DeferredTopicGate {
             )));
         }
         let identity = mesh.identity_ref();
-        let gate_key = topic_admission_key(identity.deployment(), identity.node_aid(), &self.topic)
-            .map_err(MeshStartupError::Key)?;
+        let gate_key =
+            topic_admission_key(identity.node_aid(), &self.topic).map_err(MeshStartupError::Key)?;
         let retained =
             retaining(mesh.session_ref(), gate_key, RouteCompleteness::Incomplete).await?;
         if let Err(
@@ -158,6 +153,7 @@ fn check_publisher_authority<Id: MeshIdentity>(
     );
     mesh.identity_ref()
         .authorize_topic(&request)
+        .and_then(|()| mesh.check_publish_authority(&request))
         .err()
         .map(TopicPublisherLifecycle::Revoked)
 }
@@ -177,14 +173,8 @@ async fn handle_publisher_gate_event<Id: MeshIdentity>(
         }
         PublisherGateEvent::Query(retained) => {
             if let Some(live_mesh) = mesh.upgrade() {
-                answer_topic_admission_query(
-                    &live_mesh,
-                    &inner.binding(&live_mesh, SESSION_SEQUENCE),
-                    &active.gate_protocol,
-                    inner.replay.as_ref(),
-                    retained,
-                )
-                .await;
+                answer_topic_admission_query(&live_mesh, inner, &active.gate_protocol, retained)
+                    .await;
             }
         }
     }
@@ -282,16 +272,15 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let identity = self.identity_ref();
         let gate_protocol =
             topic_admission_protocol(topic).map_err(TopicPublishError::InvalidActorName)?;
-        let Ok(gate_key) = topic_admission_key(identity.deployment(), identity.node_aid(), topic)
-        else {
+        let Ok(gate_key) = topic_admission_key(identity.node_aid(), topic) else {
             return Err(TopicPublishError::Declaration(Box::new(
                 std::io::Error::other("invalid topic admission gate route key"),
             )));
         };
         let (route, deferred) = match activation {
             GateActivationMode::Immediate => {
-                if self.is_exposure_deferred() {
-                    return Err(TopicPublishError::Revoked(AuthorizationRefusal::Hosting));
+                if !self.boot().is_released() {
+                    return Err(TopicPublishError::NotReady);
                 }
                 let retained =
                     retaining(self.session_ref(), gate_key, RouteCompleteness::Incomplete)
@@ -354,7 +343,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
     }
 
     /// Open one authorized declarative [`TopicPublisher`] whose verified admission
-    /// gate is deferred until [`PreparedApp::expose_mesh`](crate::PreparedApp::expose_mesh).
+    /// gate is deferred until [`OpenApp::ready`](crate::OpenApp::ready).
     pub(crate) async fn open_topic_publisher_deferred<Payload>(
         self: &Arc<Self>,
         topic: TopicName,
@@ -401,6 +390,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         );
         identity
             .authorize_topic(&request)
+            .and_then(|()| self.check_publish_authority(&request))
             .map_err(TopicPublishError::Revoked)?;
 
         let OpenedPublisherGate {

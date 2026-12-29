@@ -10,19 +10,26 @@ use mnesis_store::StreamKey;
 use serde::de::Error as RefusedInput;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::durable::Hosted;
-use crate::durable::projection_sink::{ProjectedEvent, ProjectionSink, SinkCatchUp};
+use super::OpenApp;
+use super::mesh_identity::HasIdentity;
+use super::registration::StartupError;
+use super::store_state::HasStore;
+use crate::durable::namespace::StreamAddressing;
+use crate::durable::projection::{ProjectionOwner, ProjectionStreamFilter};
+use crate::durable::projection_sink::{
+    ProjectedEvent, ProjectionSink, ProjectionSinkBackend, ProjectionSinkCodec,
+    ProjectionSinkHosting, SinkCatchUp, SinkRef,
+};
+use crate::durable::{ConfiguredStore, DurableStoreBackend, Entities, Hosted};
+use crate::ports::identity::ProtocolName;
+use crate::ports::topic::{TopicName, TopicPublisherConfig};
 use crate::remote_adapter::{MeshIdentity, TopicPublishError, TopicPublisher};
 
 /// Publishes the committed events of aggregate family `A` to a topic.
 ///
 /// `Map` turns one event into the payload subscribers receive, or into `None`
-/// for an event that stays private. It is a [`ProjectionSink`]: register the
-/// publisher with `App::topic_publisher::<TopicEvent<Payload>>`, then the
-/// producer with [`App::projection_sink_with`](crate::App::projection_sink_with)
-/// around [`StartupContext::topic_publisher`](crate::StartupContext::topic_publisher).
-/// Its [`ProjectionStreamFilter`](crate::durable::ProjectionStreamFilter) must
-/// select only streams of `A`.
+/// for an event that stays private. [`OpenApp::topic_producer`] opens the publisher
+/// and hosts the producer over the streams of `A`.
 ///
 /// # Delivery
 /// At least once, in version order within each stream. A batch that fails is
@@ -47,13 +54,105 @@ where
     Map: Fn(&ProjectedEvent<EventOf<A>>) -> Option<Payload> + Send + Sync + 'static,
 {
     /// Publish what `map` makes of each event through `publisher`.
-    #[must_use]
-    pub const fn new(publisher: Arc<TopicPublisher<TopicEvent<Payload>, Id>>, map: Map) -> Self {
+    const fn new(publisher: Arc<TopicPublisher<TopicEvent<Payload>, Id>>, map: Map) -> Self {
         Self {
             publisher,
             map,
             family: PhantomData,
         }
+    }
+}
+
+/// Where a [`TopicProducer`] publishes, and the checkpoint it resumes from.
+#[derive(Clone, Debug)]
+pub struct TopicProducerHosting {
+    name: ProtocolName,
+    owner: ProjectionOwner,
+    topic: TopicName,
+    config: TopicPublisherConfig,
+}
+
+impl TopicProducerHosting {
+    /// Publish to `topic`, with the checkpoint stored as `name` and owned by `owner`.
+    ///
+    /// The publisher is [`TopicPublisherConfig::standard`] until [`Self::publisher`] says
+    /// otherwise.
+    #[must_use]
+    pub fn new(name: ProtocolName, owner: ProjectionOwner, topic: TopicName) -> Self {
+        Self {
+            name,
+            owner,
+            topic,
+            config: TopicPublisherConfig::standard(),
+        }
+    }
+
+    /// Open the publisher with `config`.
+    #[must_use]
+    pub fn publisher(mut self, config: TopicPublisherConfig) -> Self {
+        self.config = config;
+        self
+    }
+}
+
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+impl<Backend, Codec, Authority, Mig, Id>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, HasIdentity<Id>>
+where
+    Backend: DurableStoreBackend + ProjectionSinkBackend,
+    Codec: Send + Sync + 'static,
+    Authority: Send + Sync + 'static,
+    Mig: Send + Sync + 'static,
+    Id: MeshIdentity,
+{
+    /// Publish the committed events of `entities` to a topic, as `map` turns each into a
+    /// payload or into `None` for an event that stays private.
+    ///
+    /// Publishing starts once [`Self::ready`] declared the routes, so a subscriber can
+    /// reach the publisher before the first event leaves. See [`TopicProducer`] for what
+    /// subscribers may rely on.
+    ///
+    /// # Errors
+    /// As [`Self::topic_publisher`] and [`Self::projection_sink`].
+    pub async fn topic_producer<A, Payload, Map>(
+        &mut self,
+        hosting: TopicProducerHosting,
+        entities: &Entities<A>,
+        map: Map,
+    ) -> Result<SinkRef<TopicProducer<A, Payload, Id, Map>>, StartupError>
+    where
+        A: Hosted,
+        Payload: Serialize + Send + Sync + 'static,
+        Map: Fn(&ProjectedEvent<EventOf<A>>) -> Option<Payload> + Send + Sync + 'static,
+        Codec: ProjectionSinkCodec<TopicProducer<A, Payload, Id, Map>>,
+    {
+        let TopicProducerHosting {
+            name,
+            owner,
+            topic,
+            config,
+        } = hosting;
+        let filter = match entities.addressing() {
+            StreamAddressing::Namespaced(namespace) => {
+                ProjectionStreamFilter::Namespaces(vec![namespace.clone()])
+            }
+            StreamAddressing::DedicatedFamily(family) => {
+                ProjectionStreamFilter::Families(vec![family.clone()])
+            }
+            // The store holds the streams of `A` alone.
+            StreamAddressing::Dedicated | StreamAddressing::AssignedExisting => {
+                ProjectionStreamFilter::StoreScope
+            }
+        };
+        let publisher = self.topic_publisher(topic, config).await?;
+        self.projection_sink(
+            ProjectionSinkHosting::new(name, owner, TopicProducer::new(publisher, map))
+                .filter(filter),
+        )
+        .await
     }
 }
 

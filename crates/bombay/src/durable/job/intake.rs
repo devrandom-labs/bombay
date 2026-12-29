@@ -20,8 +20,7 @@ use super::super::projection::{CheckpointId, ProjectionSchemaPolicy};
 use super::super::projection_sink::LoadedCursor;
 use super::super::saga::DurableStoreBackend;
 use super::super::table_follower::{
-    ConflictAnswer, FollowedTables, PlannedBatch, PlannedSlice, SkippedCheckpoint, TableFollower,
-    TablePlan,
+    ConflictAnswer, FollowedTables, PlannedBatch, PlannedSlice, TableFollower, TablePlan,
 };
 use super::super::table_projection::PreRebuildMask;
 use super::change_plan::ChangePlan;
@@ -31,10 +30,6 @@ use super::recipient::INTAKE_SCHEMA;
 use super::sources::{JobSources, LoggedEvent};
 use crate::domain::durable::{KeyAdmission, KeyBudget, PersistentTimestamp, RetryPolicy};
 use crate::ports::job::{EventOrigin, JobOrigin, JobQueueSchema};
-
-/// How long a live intake keeps skipped positions to itself. A recipient waits at most
-/// 200 ms for the stored checkpoint to pass its own last event.
-const SKIPPED_LIMIT: Duration = Duration::from_millis(50);
 
 /// Where a queue's intake begins when the store holds no checkpoint for it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,7 +90,8 @@ where
 {
     type Staged = StagedChanges;
 
-    const SKIPPED: SkippedCheckpoint = SkippedCheckpoint::Within(SKIPPED_LIMIT);
+    /// A recipient waits at most 200 ms for the stored checkpoint to pass its own last event.
+    const SKIPPED_LIMIT: Duration = Duration::from_millis(50);
 
     fn stage(
         &self,

@@ -80,13 +80,7 @@ fn make_ns(dep: &str, tenant: &str, family: &str, ctrl: &str) -> Namespace {
     Namespace::new(d, t, pname(family), c)
 }
 
-async fn start_ok<Actors: Registrations, Store: Send>(
-    app: App<Actors, Store>,
-) -> RunningApp<Actors, Store> {
-    within(app.start()).await.expect("app starts")
-}
-
-async fn retire_ok<Actors: Registrations, Store>(app: RunningApp<Actors, Store>) {
+async fn retire_ok(app: RunningApp) {
     let report = retired_clean(app).await;
     assert_eq!(
         report.internal_failures(),
@@ -386,40 +380,45 @@ fn wide_orders_capacity() -> EntityCapacity {
 }
 
 async fn seed_capacity_orders(store: Store<InMemoryStore>, count: u64) {
-    let seeder = start_ok(
-        App::new().store(store).actor(
+    let mut seeder = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let handles = within(
+        seeder.entity(
             OrderLedger
                 .family(pname("orders"))
                 .capacity(wide_orders_capacity()),
         ),
     )
-    .await;
+    .await
+    .expect("app starts");
+    let seeder = within(seeder.ready()).await.expect("app starts");
     for idx in 0..count {
         let id = format!("cap-{idx:02}");
-        place_order(seeder.entity(&id), &id, 100 + idx).await;
+        place_order(handles.get(&id), &id, 100 + idx).await;
     }
     retire_ok(seeder).await;
 }
 
 async fn verify_rehydrated_evicted_origin(store: Store<InMemoryStore>) {
     let two = NonZeroUsize::new(2).expect("2");
-    let reopened = start_ok(
-        App::new().store(store).saga(
+    let mut reopened = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let fulfillment_saga = within(
+        reopened.saga(
             SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
                 .on_queue(fulfillment_queue(NoopWorker))
                 .capacity(EntityCapacity::new(two, two).expect("valid (2, 2) capacity"))
                 .react_from_family::<OrderEvent, 0>(pname("orders")),
         ),
     )
-    .await;
-    let first_state = within(
-        reopened
-            .saga::<FulfillmentSaga, _>()
-            .entity("cap-00")
-            .state(),
-    )
     .await
-    .expect("cap-00 rehydrated");
+    .expect("app starts");
+    let reopened = within(reopened.ready()).await.expect("app starts");
+    let first_state = within(fulfillment_saga.entity("cap-00").state())
+        .await
+        .expect("cap-00 rehydrated");
     assert_eq!(
         first_state,
         FulfillmentState {
@@ -443,29 +442,39 @@ async fn h1_resident_capacity_eviction_catches_up_35_and_follows_40_keys_under_c
         .capacity(tight_capacity)
         .react_from_family::<OrderEvent, 0>(pname("orders"));
 
-    let app = tokio::time::timeout(
+    let mut app = tokio::time::timeout(
         CAPACITY_STEP_TIMEOUT,
-        App::new()
-            .store(store.clone())
-            .actor(
-                OrderLedger
-                    .family(pname("orders"))
-                    .capacity(wide_orders_capacity()),
-            )
-            .saga(hosting)
-            .start(),
+        App::begin().store(store.clone()).open(),
     )
     .await
     .expect("H1: catch-up of 35 keys under EntityCapacity(1, 1) must not stall")
     .expect("app starts");
+    let handles = tokio::time::timeout(
+        CAPACITY_STEP_TIMEOUT,
+        app.entity(
+            OrderLedger
+                .family(pname("orders"))
+                .capacity(wide_orders_capacity()),
+        ),
+    )
+    .await
+    .expect("H1: catch-up of 35 keys under EntityCapacity(1, 1) must not stall")
+    .expect("app starts");
+    let saga = tokio::time::timeout(CAPACITY_STEP_TIMEOUT, app.saga(hosting))
+        .await
+        .expect("H1: catch-up of 35 keys under EntityCapacity(1, 1) must not stall")
+        .expect("app starts");
+    let app = tokio::time::timeout(CAPACITY_STEP_TIMEOUT, app.ready())
+        .await
+        .expect("H1: catch-up of 35 keys under EntityCapacity(1, 1) must not stall")
+        .expect("app starts");
 
-    let saga: SagaRef<FulfillmentSaga> = app.saga();
     assert_eq!(saga.status(), SagaCursorStatus::Active);
     assert_eq!(saga.processed_count(), 35);
 
     for idx in 35..40_u64 {
         let id = format!("cap-{idx:02}");
-        place_order(app.entity(&id), &id, 100 + idx).await;
+        place_order(handles.get(&id), &id, 100 + idx).await;
     }
     tokio::time::timeout(CAPACITY_STEP_TIMEOUT, async {
         while saga.processed_count() < 40 {
@@ -494,45 +503,57 @@ async fn h1_read_only_entity_lookup_does_not_stall_saga_cursor_at_capacity_one()
     let one = NonZeroUsize::MIN;
     let tight = EntityCapacity::new(one, one).expect("valid (1, 1) capacity");
 
-    let app_one = start_ok(
-        App::new()
-            .store(store.clone())
-            .actor(
-                OrderLedger
-                    .family(pname("orders"))
-                    .capacity(wide_orders_capacity()),
-            )
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
-                    .on_queue(fulfillment_queue(NoopWorker))
-                    .capacity(tight)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+    let mut app_one = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("app starts");
+    let handles = within(
+        app_one.entity(
+            OrderLedger
+                .family(pname("orders"))
+                .capacity(wide_orders_capacity()),
+        ),
     )
-    .await;
-    let saga_one: SagaRef<FulfillmentSaga> = app_one.saga();
-    place_order(app_one.entity("read-stall-1"), "read-stall-1", 150).await;
+    .await
+    .expect("app starts");
+    let saga_one = within(
+        app_one.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .capacity(tight)
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
+    )
+    .await
+    .expect("app starts");
+    let app_one = within(app_one.ready()).await.expect("app starts");
+    place_order(handles.get("read-stall-1"), "read-stall-1", 150).await;
     await_ready!(saga_one.processed_count() == 1);
     retire_ok(app_one).await;
 
     // Reopen with EntityCapacity(1, 1) and idle_passivate_after = None: cursor's own LRU is empty.
-    let app_two = start_ok(
-        App::new()
-            .store(store)
-            .actor(
-                OrderLedger
-                    .family(pname("orders"))
-                    .capacity(wide_orders_capacity()),
-            )
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
-                    .on_queue(fulfillment_queue(NoopWorker))
-                    .capacity(tight)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+    let mut app_two = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let handles = within(
+        app_two.entity(
+            OrderLedger
+                .family(pname("orders"))
+                .capacity(wide_orders_capacity()),
+        ),
     )
-    .await;
-    let saga_two: SagaRef<FulfillmentSaga> = app_two.saga();
+    .await
+    .expect("app starts");
+    let saga_two = within(
+        app_two.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .capacity(tight)
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
+    )
+    .await
+    .expect("app starts");
+    let app_two = within(app_two.ready()).await.expect("app starts");
     assert_eq!(saga_two.processed_count(), 1);
 
     // Read-only lookup activates "read-stall-1" into the single resident slot outside the cursor.
@@ -547,7 +568,7 @@ async fn h1_read_only_entity_lookup_does_not_stall_saga_cursor_at_capacity_one()
         }
     );
 
-    place_order(app_two.entity("read-stall-2"), "read-stall-2", 250).await;
+    place_order(handles.get("read-stall-2"), "read-stall-2", 250).await;
     tokio::time::timeout(CAPACITY_STEP_TIMEOUT, async {
         while saga_two.processed_count() < 2 {
             tokio::task::yield_now().await;
@@ -573,19 +594,21 @@ async fn m1_intent_encode_error_isolates_sibling_aggregate_and_shuts_down_cleanl
     let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
         .on_queue(fulfillment_queue(worker.clone()))
         .react_from_family::<OrderEvent, 0>(pname("orders"));
-    let builder = App::new()
-        .store(cfg)
-        .actor(OrderLedger.family(pname("orders")))
-        .saga(hosting);
-    let app = start_ok(builder).await;
-    let saga: SagaRef<FulfillmentSaga> = app.saga();
+    let mut app = within(App::begin().store(cfg).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga = within(app.saga(hosting)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    place_order(app.entity("ok-ord"), "ok-ord", 120).await;
+    place_order(orders.get("ok-ord"), "ok-ord", 120).await;
     await_ready!(saga.processed_count() == 1);
     await_ready!(worker.dispatched_count() == 1);
 
     place_order(
-        app.entity("bad-intent"),
+        orders.get("bad-intent"),
         "bad-intent",
         PAYLOAD_ENCODE_SENTINEL_CENTS,
     )
@@ -594,7 +617,7 @@ async fn m1_intent_encode_error_isolates_sibling_aggregate_and_shuts_down_cleanl
     assert!(!app.shutdown_signal().is_triggered());
 
     // Neither the sibling OrderLedger aggregate nor the saga's cursor is poisoned by the payload.
-    place_order(app.entity("still-writable"), "still-writable", 80).await;
+    place_order(orders.get("still-writable"), "still-writable", 80).await;
     await_ready!(saga.processed_count() == 3);
     assert_eq!(saga.status(), SagaCursorStatus::Active);
     let report = retired_clean(app).await;
@@ -626,18 +649,20 @@ async fn m1_event_encode_error_isolates_sibling_aggregate_and_shuts_down_cleanly
     let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
         .on_queue(fulfillment_queue(NoopWorker))
         .react_from_family::<OrderEvent, 0>(pname("orders"));
-    let builder = App::new()
-        .store(cfg)
-        .actor(OrderLedger.family(pname("orders")))
-        .saga(hosting);
-    let app = start_ok(builder).await;
-    let saga: SagaRef<FulfillmentSaga> = app.saga();
+    let mut app = within(App::begin().store(cfg).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga = within(app.saga(hosting)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    place_order(app.entity("ok-ord"), "ok-ord", 120).await;
+    place_order(orders.get("ok-ord"), "ok-ord", 120).await;
     await_ready!(saga.processed_count() == 1);
 
     place_order(
-        app.entity("bad-event"),
+        orders.get("bad-event"),
         "bad-event",
         EVENT_ENCODE_SENTINEL_CENTS,
     )
@@ -647,7 +672,7 @@ async fn m1_event_encode_error_isolates_sibling_aggregate_and_shuts_down_cleanly
     assert!(!app.shutdown_signal().is_triggered());
 
     // Sibling OrderLedger aggregate MUST NOT be poisoned by codec failure.
-    place_order(app.entity("still-writable"), "still-writable", 80).await;
+    place_order(orders.get("still-writable"), "still-writable", 80).await;
     within(app.shutdown())
         .await
         .expect("M1a: saga event codec failure must leave shutdown clean");
@@ -662,12 +687,14 @@ async fn m1_active_arm_decode_error_isolates_sibling_aggregate_and_shuts_down_cl
     let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
         .on_queue(fulfillment_queue(NoopWorker))
         .react_from_family::<OrderEvent, 0>(pname("orders"));
-    let builder = App::new()
-        .store(cfg)
-        .actor(OrderLedger.family(pname("orders")))
-        .saga(hosting);
-    let app = start_ok(builder).await;
-    let saga: SagaRef<FulfillmentSaga> = app.saga();
+    let mut app = within(App::begin().store(cfg).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga = within(app.saga(hosting)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
     let corrupt_stream = family_stream("orders", "corrupt-ord");
     let env = pending_envelope(Version::INITIAL)
@@ -687,7 +714,7 @@ async fn m1_active_arm_decode_error_isolates_sibling_aggregate_and_shuts_down_cl
     assert!(saga.failure().is_some());
     assert!(!app.shutdown_signal().is_triggered());
 
-    place_order(app.entity("after-decode-err"), "after-decode-err", 95).await;
+    place_order(orders.get("after-decode-err"), "after-decode-err", 95).await;
     within(app.shutdown())
         .await
         .expect("M1b: active reaction decode error must leave shutdown clean");
@@ -701,14 +728,16 @@ async fn l1_react_callback_panic_isolates_sibling_aggregate_and_reports_unclean_
     let hosting = SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
         .on_queue(fulfillment_queue(NoopWorker))
         .react_from_family::<OrderEvent, 0>(pname("orders"));
-    let builder = App::new()
-        .store(cfg)
-        .actor(OrderLedger.family(pname("orders")))
-        .saga(hosting);
-    let app = start_ok(builder).await;
-    let saga: SagaRef<FulfillmentSaga> = app.saga();
+    let mut app = within(App::begin().store(cfg).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga = within(app.saga(hosting)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    place_order(app.entity(PANIC_SENTINEL_ID), PANIC_SENTINEL_ID, 50).await;
+    place_order(orders.get(PANIC_SENTINEL_ID), PANIC_SENTINEL_ID, 50).await;
     await_ready!(saga.status() == SagaCursorStatus::Failed);
     let panic_detail = saga.failure().expect("panic cause").to_string();
     assert!(
@@ -718,7 +747,7 @@ async fn l1_react_callback_panic_isolates_sibling_aggregate_and_reports_unclean_
     assert!(!app.shutdown_signal().is_triggered());
 
     // StoreFaultMonitor MUST NOT be tripped by a user callback panic.
-    place_order(app.entity("after-panic-ord"), "after-panic-ord", 65).await;
+    place_order(orders.get("after-panic-ord"), "after-panic-ord", 65).await;
     let shutdown_res = within(app.shutdown()).await;
     assert!(matches!(shutdown_res, Err(ShutdownError::Unclean { .. })));
 }
@@ -733,37 +762,45 @@ async fn m3_cursor_takeover_runs_each_charge_once_while_superseded_owner_stays_o
     let tx_one = LoopbackPaymentWorker::default();
     let tx_two = LoopbackPaymentWorker::default();
 
-    let owner_one = start_ok(
-        App::new()
-            .store(StoreConfig::new(store.clone()))
-            .actor(OrderLedger.family(pname("orders")))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
-                    .on_queue(fulfillment_queue(tx_one.clone()))
-                    .checkpoint_every(NonZeroU64::MIN)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+    let mut owner_one = within(App::begin().store(StoreConfig::new(store.clone())).open())
+        .await
+        .expect("app starts");
+    let handles = within(owner_one.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga_one = within(
+        owner_one.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(tx_one.clone()))
+                .checkpoint_every(NonZeroU64::MIN)
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
     )
-    .await;
-    let saga_one: SagaRef<FulfillmentSaga> = owner_one.saga();
-    place_order(owner_one.entity("pre-fence-1"), "pre-fence-1", 110).await;
+    .await
+    .expect("app starts");
+    let owner_one = within(owner_one.ready()).await.expect("app starts");
+    place_order(handles.get("pre-fence-1"), "pre-fence-1", 110).await;
     await_ready!(tx_one.dispatched_count() == 1);
     assert_eq!(tx_one.dispatched_ids(), vec!["pre-fence-1".to_owned()]);
 
     // owner_two takes over cursor ownership while owner_one's RunningApp stays alive.
-    let owner_two = start_ok(
-        App::new().store(StoreConfig::new(store.clone())).saga(
+    let mut owner_two = within(App::begin().store(StoreConfig::new(store.clone())).open())
+        .await
+        .expect("app starts");
+    let saga_two = within(
+        owner_two.saga(
             SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
                 .on_queue(fulfillment_queue(tx_two.clone()))
                 .checkpoint_every(NonZeroU64::MIN)
                 .react_from_family::<OrderEvent, 0>(pname("orders")),
         ),
     )
-    .await;
-    let saga_two: SagaRef<FulfillmentSaga> = owner_two.saga();
+    .await
+    .expect("app starts");
+    let owner_two = within(owner_two.ready()).await.expect("app starts");
 
-    place_order(owner_one.entity("fence-post-1"), "fence-post-1", 210).await;
-    place_order(owner_one.entity("fence-post-2"), "fence-post-2", 310).await;
+    place_order(handles.get("fence-post-1"), "fence-post-1", 210).await;
+    place_order(handles.get("fence-post-2"), "fence-post-2", 310).await;
 
     await_ready!(saga_one.status() == SagaCursorStatus::Superseded);
     await_ready!(saga_two.processed_count() == 3);
@@ -801,40 +838,54 @@ async fn m2_cross_binary_store_namespace_default_family_fences_and_inherits_chec
     let tx_one = LoopbackPaymentWorker::default();
     let tx_two = LoopbackPaymentWorker::default();
 
-    let node_one = start_ok(
-        App::new()
+    let mut node_one = within(
+        App::begin()
             .store(StoreConfig::new(store.clone()).namespace(ns_node_one))
-            .actor(OrderLedger.family(pname("orders")))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment-saga"))
-                    .on_queue(fulfillment_queue(tx_one.clone()))
-                    .checkpoint_every(NonZeroU64::MIN)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+            .open(),
     )
-    .await;
-    let saga_one: SagaRef<FulfillmentSaga> = node_one.saga();
+    .await
+    .expect("app starts");
+    let handles = within(node_one.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga_one = within(
+        node_one.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment-saga"))
+                .on_queue(fulfillment_queue(tx_one.clone()))
+                .checkpoint_every(NonZeroU64::MIN)
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
+    )
+    .await
+    .expect("app starts");
+    let node_one = within(node_one.ready()).await.expect("app starts");
 
-    place_order(node_one.entity("norm-1"), "norm-1", 100).await;
-    place_order(node_one.entity("norm-2"), "norm-2", 200).await;
-    place_order(node_one.entity(NORM_REJECTED_ID), NORM_REJECTED_ID, 0).await;
+    place_order(handles.get("norm-1"), "norm-1", 100).await;
+    place_order(handles.get("norm-2"), "norm-2", 200).await;
+    place_order(handles.get(NORM_REJECTED_ID), NORM_REJECTED_ID, 0).await;
     await_ready!(saga_one.processed_count() == 2 && saga_one.rejected_count() == 1);
     await_ready!(tx_one.dispatched_count() == 2);
     assert_eq!(NORM_REJECTED_EVALS.load(Ordering::Acquire), 1);
 
     // Second binary shares (deployment, tenant, controller) with a different fallback namespace.family.
-    let node_two = start_ok(
-        App::new()
+    let mut node_two = within(
+        App::begin()
             .store(StoreConfig::new(store).namespace(ns_node_two))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment-saga"))
-                    .on_queue(fulfillment_queue(tx_two.clone()))
-                    .checkpoint_every(NonZeroU64::MIN)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+            .open(),
     )
-    .await;
-    let saga_two: SagaRef<FulfillmentSaga> = node_two.saga();
+    .await
+    .expect("app starts");
+    let saga_two = within(
+        node_two.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment-saga"))
+                .on_queue(fulfillment_queue(tx_two.clone()))
+                .checkpoint_every(NonZeroU64::MIN)
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
+    )
+    .await
+    .expect("app starts");
+    let node_two = within(node_two.ready()).await.expect("app starts");
     assert_eq!(saga_two.processed_count(), 2);
     assert_eq!(saga_two.rejected_count(), 1);
     assert_eq!(tx_two.dispatched_count(), 0);
@@ -845,7 +896,7 @@ async fn m2_cross_binary_store_namespace_default_family_fences_and_inherits_chec
     );
 
     // Emit one more event so node_one observes the cursor fence and node_two advances to 3.
-    place_order(node_one.entity("norm-3"), "norm-3", 300).await;
+    place_order(handles.get("norm-3"), "norm-3", 300).await;
     await_ready!(saga_one.status() == SagaCursorStatus::Superseded);
     await_ready!(saga_two.processed_count() == 3);
     // Both binaries host one queue, so the job of the last charge runs once, on either of them.

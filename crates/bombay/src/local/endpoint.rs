@@ -2,7 +2,7 @@ use crate::address::MailAddr;
 use crate::local::ingress::{
     Admission, AdmissionClosure, EndpointMailbox, FenceFailure, LocalIngress, ResidentActivity,
 };
-use crate::local::reply::{CallError, Reply, correlate};
+use crate::local::reply::{CallError, Reply, correlate_call};
 use crate::observe::{Observation, affine_pair};
 use crate::termination::ActorRetirementReport;
 use crate::termination::Termination;
@@ -382,7 +382,7 @@ impl<P: Protocol> ActorRef<P> {
         from: P::Addr,
         build: impl FnOnce(Reply<Value>) -> P::Msg,
     ) -> Result<Value, CallError<SendError<P::Msg>>> {
-        let (reply, awaited) = correlate();
+        let (reply, awaited) = correlate_call();
         self.send_from(from, build(reply))
             .await
             .map_err(CallError::Refused)?;
@@ -429,16 +429,8 @@ impl<P: Protocol> ActorRef<P> {
                     None => mailbox.try_send(ingress),
                 }
                 .map_err(|rejected| match rejected {
-                    TrySendError::Full(LocalIngress::Message { user, .. }) => {
-                        TrySendError::Full(user.message)
-                    }
-                    TrySendError::Closed(LocalIngress::Message { user, .. }) => {
-                        TrySendError::Closed(user.message)
-                    }
-                    TrySendError::Full(LocalIngress::Fence(_))
-                    | TrySendError::Closed(LocalIngress::Fence(_)) => {
-                        unreachable!("ordinary ActorRef delivery creates only message ingress")
-                    }
+                    TrySendError::Full(ingress) => TrySendError::Full(refused_message(ingress)),
+                    TrySendError::Closed(ingress) => TrySendError::Closed(refused_message(ingress)),
                 })
             }
         }
@@ -493,6 +485,13 @@ async fn fence_lane<A, M>(lane: &MailboxRef<LocalIngress<A, M>>) -> Result<(), F
     observation.await
 }
 
+/// The message a mailbox gave back to the reference that sent it.
+fn refused_message<A, M>(refused: LocalIngress<A, M>) -> M {
+    refused
+        .into_message()
+        .expect("a mailbox returns the message ingress it was given")
+}
+
 impl<M> fmt::Debug for SendError<M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("SendError").finish_non_exhaustive()
@@ -512,10 +511,8 @@ impl<M> SendError<M> {
     }
 
     fn from_entity_rejection<A>(rejected: UserClosed<LocalIngress<A, M>>) -> Self {
-        let UserClosed(LocalIngress::Message { user, .. }) = rejected else {
-            unreachable!("ordinary ActorRef delivery creates only message ingress");
-        };
-        Self(user.message)
+        let UserClosed(ingress) = rejected;
+        Self(refused_message(ingress))
     }
 }
 

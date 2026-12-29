@@ -1003,10 +1003,11 @@ fn record_provider_consumer_uses_exclusive_admission() {
     for (case, timing) in admission_cases() {
         let host = current_thread_host();
         let (observations, sender, counter) = host.block_on(async {
-            let mut app = App::new()
-                .start()
+            let app = App::begin()
+                .open()
                 .await
                 .expect("successful application startup");
+            let mut app = app.ready().await.expect("successful application startup");
             let root = app
                 .launch(Counter::default().stop_on_shutdown())
                 .await
@@ -1090,10 +1091,11 @@ fn scheduled_provider_consumer_uses_exclusive_admission() {
     for (case, timing) in admission_cases() {
         let host = current_thread_host();
         let (observations, sender, arithmetic) = host.block_on(async {
-            let mut app = App::new()
-                .start()
+            let app = App::begin()
+                .open()
                 .await
                 .expect("successful application startup");
+            let mut app = app.ready().await.expect("successful application startup");
             let root = app
                 .launch(
                     Arithmetic {
@@ -2918,7 +2920,8 @@ mod replay {
                 _ => None,
             };
             let (observations, target, counter) = host.block_on(async {
-                let mut app = App::new().start().await.expect("actual startup");
+                let app = App::begin().open().await.expect("actual startup");
+                let mut app = app.ready().await.expect("actual startup");
                 let root = app
                     .launch(Counter::default().stop_on_shutdown())
                     .await
@@ -3005,7 +3008,8 @@ mod replay {
                 _ => None,
             };
             let (observations, target, arithmetic) = host.block_on(async {
-                let mut app = App::new().start().await.expect("actual startup");
+                let app = App::begin().open().await.expect("actual startup");
+                let mut app = app.ready().await.expect("actual startup");
                 let root = app
                     .launch(
                         Arithmetic {

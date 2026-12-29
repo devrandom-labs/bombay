@@ -10,12 +10,11 @@ use std::collections::BTreeMap;
 use bombay::ports::identity::{AuthorizationDenial, DeploymentId, NodeAid};
 use bombay::prelude::*;
 use bombay::remote::{
-    CompatibilityRefusal, ConfiguredIdentity, ConnectionEndpoints, Exposed, Network, RemoteRefusal,
-    RemoteUncertainty,
+    CompatibilityRefusal, ConnectionEndpoints, Network, RemoteRefusal, RemoteUncertainty,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{ActorFailureAssessment, RetirementAssessment};
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::reserve_localhost_addresses;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -35,9 +34,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const PANIC_SETTLE_BOUND: Duration = Duration::from_secs(5);
 const PHASE_BOUND: Duration = Duration::from_secs(10);
 const READY_POLL: Duration = Duration::from_millis(10);
-
-type SimulatedMesh = ConfiguredIdentity<SimulatedMeshIdentity>;
-type CounterActors = (Exposed<MatrixCounter>, ());
 
 #[derive(Clone, Debug, Default)]
 struct MatrixCounter {
@@ -111,14 +107,15 @@ impl TopologyPlan {
     }
 }
 
-struct MeshMember<Actors: Registrations, Store = ()> {
+struct MeshMember {
     aid: NodeAid,
     role: NodeRole,
-    app: RunningApp<Actors, Store, SimulatedMesh>,
+    app: RunningApp,
+    counter: ActorRef<MatrixCounter>,
 }
 
-struct TopologyCluster<Actors: Registrations, Store = ()> {
-    members: Vec<MeshMember<Actors, Store>>,
+struct TopologyCluster {
+    members: Vec<MeshMember>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,8 +133,8 @@ fn deployment() -> DeploymentId {
         .expect("valid test deployment")
 }
 
-fn single_endpoint(holder: &Holder, address: String) -> ConnectionEndpoints {
-    endpoints(holder, vec![address])
+fn single_endpoint(address: String) -> ConnectionEndpoints {
+    endpoints(vec![address])
 }
 
 fn planned_peer(
@@ -148,7 +145,7 @@ fn planned_peer(
     PlannedNode {
         aid: aid(node),
         role: NodeRole::Peer,
-        network: Network::peer(listen, connect, deployment_roots()),
+        network: Network::peer(listen, connect),
     }
 }
 
@@ -157,10 +154,14 @@ fn planned_router(
     listen: ConnectionEndpoints,
     connect: Option<ConnectionEndpoints>,
 ) -> PlannedNode {
+    let network = Network::router(listen);
     PlannedNode {
         aid: aid(node),
         role: NodeRole::Router,
-        network: Network::router(listen, connect, deployment_roots()),
+        network: match connect {
+            Some(upstream) => network.with_upstream(upstream),
+            None => network,
+        },
     }
 }
 
@@ -168,7 +169,7 @@ fn planned_client(node: &'static str, connect: ConnectionEndpoints) -> PlannedNo
     PlannedNode {
         aid: aid(node),
         role: NodeRole::Client,
-        network: Network::client(connect, deployment_roots()),
+        network: Network::client(connect),
     }
 }
 
@@ -177,12 +178,8 @@ fn plan_topology(pattern: TopologyPattern) -> TopologyPlan {
         TopologyPattern::PeerAsymmetric => {
             let [addr_a] = reserve_localhost_addresses::<1>();
             vec![
-                planned_peer(
-                    PEER_A,
-                    Some(single_endpoint(&Holder::Recipient, addr_a.clone())),
-                    None,
-                ),
-                planned_peer(PEER_B, None, Some(single_endpoint(&Holder::Caller, addr_a))),
+                planned_peer(PEER_A, Some(single_endpoint(addr_a.clone())), None),
+                planned_peer(PEER_B, None, Some(single_endpoint(addr_a))),
             ]
         }
         TopologyPattern::PeerSymmetric => {
@@ -190,70 +187,54 @@ fn plan_topology(pattern: TopologyPattern) -> TopologyPlan {
             vec![
                 planned_peer(
                     PEER_A,
-                    Some(single_endpoint(&Holder::Recipient, addr_a.clone())),
-                    Some(single_endpoint(&Holder::Caller, addr_b.clone())),
+                    Some(single_endpoint(addr_a.clone())),
+                    Some(single_endpoint(addr_b.clone())),
                 ),
                 planned_peer(
                     PEER_B,
-                    Some(single_endpoint(&Holder::Router, addr_b)),
-                    Some(single_endpoint(&Holder::Recipient, addr_a)),
+                    Some(single_endpoint(addr_b)),
+                    Some(single_endpoint(addr_a)),
                 ),
             ]
         }
         TopologyPattern::ClientsViaRouter => {
             let [addr_r] = reserve_localhost_addresses::<1>();
             vec![
-                planned_router(
-                    ROUTER_A,
-                    single_endpoint(&Holder::Router, addr_r.clone()),
-                    None,
-                ),
-                planned_client(CLIENT_A, single_endpoint(&Holder::Caller, addr_r.clone())),
-                planned_client(CLIENT_B, single_endpoint(&Holder::Recipient, addr_r)),
+                planned_router(ROUTER_A, single_endpoint(addr_r.clone()), None),
+                planned_client(CLIENT_A, single_endpoint(addr_r.clone())),
+                planned_client(CLIENT_B, single_endpoint(addr_r)),
             ]
         }
         TopologyPattern::ClientAndRouter => {
             let [addr_r] = reserve_localhost_addresses::<1>();
             vec![
-                planned_router(
-                    ROUTER_A,
-                    single_endpoint(&Holder::Router, addr_r.clone()),
-                    None,
-                ),
-                planned_client(CLIENT_A, single_endpoint(&Holder::Caller, addr_r)),
+                planned_router(ROUTER_A, single_endpoint(addr_r.clone()), None),
+                planned_client(CLIENT_A, single_endpoint(addr_r)),
             ]
         }
         TopologyPattern::ClientRouterPeer => {
             let [addr_r, addr_p] = reserve_localhost_addresses::<2>();
             vec![
-                planned_router(
-                    ROUTER_A,
-                    single_endpoint(&Holder::Router, addr_r.clone()),
-                    None,
-                ),
-                planned_client(CLIENT_A, single_endpoint(&Holder::Caller, addr_r.clone())),
+                planned_router(ROUTER_A, single_endpoint(addr_r.clone()), None),
+                planned_client(CLIENT_A, single_endpoint(addr_r.clone())),
                 planned_peer(
                     PEER_A,
-                    Some(single_endpoint(&Holder::Recipient, addr_p)),
-                    Some(single_endpoint(&Holder::Recipient, addr_r)),
+                    Some(single_endpoint(addr_p)),
+                    Some(single_endpoint(addr_r)),
                 ),
             ]
         }
         TopologyPattern::MultiRouterFederation => {
             let [addr_r1, addr_r2] = reserve_localhost_addresses::<2>();
             vec![
-                planned_router(
-                    ROUTER_A,
-                    single_endpoint(&Holder::Router, addr_r1.clone()),
-                    None,
-                ),
+                planned_router(ROUTER_A, single_endpoint(addr_r1.clone()), None),
                 planned_router(
                     ROUTER_B,
-                    single_endpoint(&Holder::Recipient, addr_r2.clone()),
-                    Some(single_endpoint(&Holder::Caller, addr_r1.clone())),
+                    single_endpoint(addr_r2.clone()),
+                    Some(single_endpoint(addr_r1.clone())),
                 ),
-                planned_client(CLIENT_A, single_endpoint(&Holder::Caller, addr_r1)),
-                planned_client(CLIENT_B, single_endpoint(&Holder::Recipient, addr_r2)),
+                planned_client(CLIENT_A, single_endpoint(addr_r1)),
+                planned_client(CLIENT_B, single_endpoint(addr_r2)),
             ]
         }
     };
@@ -263,7 +244,7 @@ fn plan_topology(pattern: TopologyPattern) -> TopologyPlan {
 async fn start_counter_member(
     planned: PlannedNode,
     denied: Option<DeniedMethod>,
-) -> Result<MeshMember<CounterActors>, StartupError> {
+) -> Result<MeshMember, StartupError> {
     let mut identity =
         SimulatedMeshIdentity::new(planned.aid.clone(), deployment(), planned.network, SECRET);
     if let Some(rule) = denied
@@ -271,19 +252,18 @@ async fn start_counter_member(
     {
         identity = identity.deny(rule.method);
     }
-    let app = App::new()
-        .test_identity(identity)
-        .actor(MatrixCounter::default().expose())
-        .start()
-        .await?;
+    let mut app = App::begin().test_identity(identity).open().await?;
+    let counter = app.actor(MatrixCounter::default().expose()).await?;
+    let app = app.ready().await?;
     Ok(MeshMember {
         aid: planned.aid,
         role: planned.role,
         app,
+        counter,
     })
 }
 
-impl TopologyCluster<CounterActors> {
+impl TopologyCluster {
     async fn start_counters(plan: TopologyPlan, denied: Option<DeniedMethod>) -> Self {
         let members = match plan.pattern {
             TopologyPattern::PeerSymmetric => {
@@ -317,8 +297,8 @@ impl TopologyCluster<CounterActors> {
     }
 }
 
-impl<Actors: Registrations, Store> TopologyCluster<Actors, Store> {
-    fn member(&self, qb64: &str) -> &MeshMember<Actors, Store> {
+impl TopologyCluster {
+    fn member(&self, qb64: &str) -> &MeshMember {
         let expected = aid(qb64);
         self.members
             .iter()
@@ -339,7 +319,7 @@ impl<Actors: Registrations, Store> TopologyCluster<Actors, Store> {
 
 /// Wait for asynchronous `DeclareQueryable` propagation on a directed route
 /// using a read-only `value()` query before mutating or denial assertions.
-async fn await_counter_ready(counter: &RemoteRef<MatrixCounter, SimulatedMeshIdentity>) {
+async fn await_counter_ready(counter: &RemoteRef<MatrixCounter>) {
     let probe = counter.clone().with_timeout(PROBE_TIMEOUT);
     loop {
         match probe.value().await {
@@ -353,7 +333,7 @@ async fn await_counter_ready(counter: &RemoteRef<MatrixCounter, SimulatedMeshIde
     }
 }
 
-async fn run_directed_hops(cluster: &TopologyCluster<CounterActors>, hops: &[DirectedHop]) {
+async fn run_directed_hops(cluster: &TopologyCluster, hops: &[DirectedHop]) {
     for hop in hops {
         let remote = cluster
             .member(hop.caller)
@@ -655,15 +635,14 @@ async fn multi_router_federation_routes_three_hops_and_intermediate_routers() {
 }
 
 async fn assert_local_total(
-    cluster: &TopologyCluster<CounterActors>,
+    cluster: &TopologyCluster,
     node: &'static str,
     expected: u64,
     context: &str,
 ) {
     let local_value = cluster
         .member(node)
-        .app
-        .actor::<MatrixCounter, _>()
+        .counter
         .value()
         .await
         .expect("local actor value succeeds");
@@ -752,13 +731,14 @@ fn simulated_identity(planned: PlannedNode) -> SimulatedMeshIdentity {
     SimulatedMeshIdentity::new(planned.aid, deployment(), planned.network, SECRET)
 }
 
-async fn start_client_only_node(planned: PlannedNode) -> RunningApp<(), (), SimulatedMesh> {
+async fn start_client_only_node(planned: PlannedNode) -> RunningApp {
     let identity = simulated_identity(planned);
-    App::new()
+    let app = App::begin()
         .test_identity(identity)
-        .start()
+        .open()
         .await
-        .expect("client-only node starts")
+        .expect("client-only node starts");
+    app.ready().await.expect("client-only node starts")
 }
 
 // --- 2.1 Singleton method surface (`ShapeCatalog`) -------------------------
@@ -818,7 +798,7 @@ impl ShapeCatalog {
     }
 }
 
-async fn await_catalog_ready(catalog: &RemoteRef<ShapeCatalog, SimulatedMeshIdentity>) {
+async fn await_catalog_ready(catalog: &RemoteRef<ShapeCatalog>) {
     let probe = catalog.clone().with_timeout(PROBE_TIMEOUT);
     loop {
         match probe.count().await {
@@ -839,7 +819,7 @@ struct CatalogScenario {
     caller: &'static str,
 }
 
-async fn verify_shape_catalog_insertions(catalog: &RemoteRef<ShapeCatalog, SimulatedMeshIdentity>) {
+async fn verify_shape_catalog_insertions(catalog: &RemoteRef<ShapeCatalog>) {
     assert_eq!(catalog.count().await.expect("initial count"), 0);
     assert_eq!(
         catalog
@@ -871,7 +851,7 @@ async fn verify_shape_catalog_insertions(catalog: &RemoteRef<ShapeCatalog, Simul
     );
 }
 
-async fn verify_shape_catalog_reads(catalog: &RemoteRef<ShapeCatalog, SimulatedMeshIdentity>) {
+async fn verify_shape_catalog_reads(catalog: &RemoteRef<ShapeCatalog>) {
     assert_eq!(
         catalog
             .lookup("alpha".to_owned())
@@ -897,7 +877,7 @@ async fn verify_shape_catalog_reads(catalog: &RemoteRef<ShapeCatalog, SimulatedM
 }
 
 async fn verify_shape_catalog_clear(
-    catalog: &RemoteRef<ShapeCatalog, SimulatedMeshIdentity>,
+    catalog: &RemoteRef<ShapeCatalog>,
     local_catalog: &ActorRef<ShapeCatalog>,
 ) {
     catalog.clear().await.expect("clear returns unit");
@@ -914,7 +894,7 @@ async fn verify_shape_catalog_clear(
 }
 
 async fn verify_shape_catalog_surface(
-    catalog: &RemoteRef<ShapeCatalog, SimulatedMeshIdentity>,
+    catalog: &RemoteRef<ShapeCatalog>,
     local_catalog: &ActorRef<ShapeCatalog>,
 ) {
     verify_shape_catalog_insertions(catalog).await;
@@ -963,13 +943,17 @@ async fn shape_catalog_method_surface_holds_across_mesh_topologies() {
             for planned in plan.nodes {
                 if planned.aid == host_aid {
                     let identity = simulated_identity(planned);
-                    let app = App::new()
+                    let mut app = App::begin()
                         .test_identity(identity)
-                        .actor(ShapeCatalog::default().expose())
-                        .start()
+                        .open()
                         .await
                         .expect("ShapeCatalog host starts");
-                    host_app = Some(app);
+                    let catalog = app
+                        .actor(ShapeCatalog::default().expose())
+                        .await
+                        .expect("ShapeCatalog host starts");
+                    let app = app.ready().await.expect("ShapeCatalog host starts");
+                    host_app = Some((app, catalog));
                 } else {
                     let node_aid = planned.aid.clone();
                     let app = start_client_only_node(planned).await;
@@ -981,12 +965,11 @@ async fn shape_catalog_method_surface_holds_across_mesh_topologies() {
                 }
             }
 
-            let host = host_app.expect("host node started");
+            let (host, local_catalog) = host_app.expect("host node started");
             let caller = caller_app.expect("caller node started");
             let catalog = caller.remote::<ShapeCatalog>(host_aid);
             await_catalog_ready(&catalog).await;
 
-            let local_catalog = host.actor::<ShapeCatalog, _>();
             verify_shape_catalog_surface(&catalog, &local_catalog).await;
 
             caller.shutdown().await.expect("caller retires");
@@ -1068,7 +1051,7 @@ impl Drop for GateReleaseGuard {
     }
 }
 
-async fn await_gated_worker_ready(worker: &RemoteRef<GatedWorker, SimulatedMeshIdentity>) {
+async fn await_gated_worker_ready(worker: &RemoteRef<GatedWorker>) {
     let probe = worker.clone().with_timeout(PROBE_TIMEOUT);
     loop {
         match probe.fast(0).await {
@@ -1083,9 +1066,9 @@ async fn await_gated_worker_ready(worker: &RemoteRef<GatedWorker, SimulatedMeshI
 }
 
 async fn verify_non_hol_pool(
-    caller: RemoteRef<GatedWorker, SimulatedMeshIdentity>,
-    fast_one: &RemoteRef<GatedWorker, SimulatedMeshIdentity>,
-    fast_two: &RemoteRef<GatedWorker, SimulatedMeshIdentity>,
+    caller: RemoteRef<GatedWorker>,
+    fast_one: &RemoteRef<GatedWorker>,
+    fast_two: &RemoteRef<GatedWorker>,
     entered_rx: &mut mpsc::Receiver<u32>,
     release_guard: GateReleaseGuard,
     ticket: u32,
@@ -1126,12 +1109,16 @@ async fn verify_pool_on_router_host() {
     let (entered_tx, mut entered_rx) = mpsc::channel(4);
     let (release_guard, release_rx) = GateReleaseGuard::new();
 
-    let router = App::new()
+    let mut router = App::begin()
         .test_identity(simulated_identity(router_plan))
-        .actor(GatedWorker::new(entered_tx, release_rx).workers(2).expose())
-        .start()
+        .open()
         .await
         .expect("router pool host starts");
+    router
+        .actor(GatedWorker::new(entered_tx, release_rx).workers(2).expose())
+        .await
+        .expect("router pool host starts");
+    let router = router.ready().await.expect("router pool host starts");
     let client_a = start_client_only_node(holder_client_plan).await;
     let client_b = start_client_only_node(observer_client_plan).await;
 
@@ -1169,12 +1156,15 @@ async fn verify_pool_on_routed_client_host() {
 
     let router = start_client_only_node(router_plan).await;
     let client_a = start_client_only_node(caller_plan).await;
-    let host = App::new()
+    let mut host = App::begin()
         .test_identity(simulated_identity(host_plan))
-        .actor(GatedWorker::new(entered_tx, release_rx).workers(2).expose())
-        .start()
+        .open()
         .await
         .expect("client B pool host starts");
+    host.actor(GatedWorker::new(entered_tx, release_rx).workers(2).expose())
+        .await
+        .expect("client B pool host starts");
+    let host = host.ready().await.expect("client B pool host starts");
 
     let a_worker = client_a.remote::<GatedWorker>(host_aid.clone());
     let router_worker = router.remote::<GatedWorker>(host_aid.clone());
@@ -1207,12 +1197,16 @@ async fn verify_pool_on_peer_host() {
     let (entered_tx, mut entered_rx) = mpsc::channel(4);
     let (release_guard, release_rx) = GateReleaseGuard::new();
 
-    let peer_a = App::new()
+    let mut peer_a = App::begin()
         .test_identity(simulated_identity(listener_plan))
-        .actor(GatedWorker::new(entered_tx, release_rx).workers(2).expose())
-        .start()
+        .open()
         .await
         .expect("peer A pool host starts");
+    peer_a
+        .actor(GatedWorker::new(entered_tx, release_rx).workers(2).expose())
+        .await
+        .expect("peer A pool host starts");
+    let peer_a = peer_a.ready().await.expect("peer A pool host starts");
     let peer_b = start_client_only_node(dialer_plan).await;
 
     let b_worker = peer_b.remote::<GatedWorker>(peer_a_aid.clone());
@@ -1281,10 +1275,7 @@ impl SupervisedLedger {
     }
 }
 
-async fn await_ledger_ready(
-    ledger: &RemoteRef<SupervisedLedger, SimulatedMeshIdentity>,
-    expected_baseline: u64,
-) {
+async fn await_ledger_ready(ledger: &RemoteRef<SupervisedLedger>, expected_baseline: u64) {
     let probe = ledger.clone().with_timeout(PROBE_TIMEOUT);
     loop {
         match probe.read().await {
@@ -1298,10 +1289,7 @@ async fn await_ledger_ready(
     }
 }
 
-async fn await_ledger_restarted(
-    ledger: &RemoteRef<SupervisedLedger, SimulatedMeshIdentity>,
-    expected_baseline: u64,
-) {
+async fn await_ledger_restarted(ledger: &RemoteRef<SupervisedLedger>, expected_baseline: u64) {
     let probe = ledger.clone().with_timeout(PROBE_TIMEOUT);
     loop {
         match probe.read().await {
@@ -1326,8 +1314,8 @@ async fn within_phase<Output>(
 
 async fn verify_supervised_recovery(
     topology: TopologyPattern,
-    peer_one: &RemoteRef<SupervisedLedger, SimulatedMeshIdentity>,
-    peer_two: &RemoteRef<SupervisedLedger, SimulatedMeshIdentity>,
+    peer_one: &RemoteRef<SupervisedLedger>,
+    peer_two: &RemoteRef<SupervisedLedger>,
     baseline: u64,
 ) {
     within_phase(topology, "readiness", async {
@@ -1400,21 +1388,30 @@ async fn verify_supervised_recovery_via_router() {
         start_client_only_node(caller_plan),
     )
     .await;
-    let host = within_phase(
+    let mut host = within_phase(
         topology,
         "host startup",
-        App::new()
+        App::begin()
             .test_identity(simulated_identity(host_plan))
-            .actor(
-                SupervisedLedger::new(SUPERVISED_BASELINE)
-                    .supervise()
-                    .restart_limit(3, Duration::from_secs(30))
-                    .expose(),
-            )
-            .start(),
+            .open(),
     )
     .await
     .expect("supervised host starts on ClientsViaRouter");
+    within_phase(
+        topology,
+        "host startup",
+        host.actor(
+            SupervisedLedger::new(SUPERVISED_BASELINE)
+                .supervise()
+                .restart_limit(3, Duration::from_secs(30))
+                .expose(),
+        ),
+    )
+    .await
+    .expect("supervised host starts on ClientsViaRouter");
+    let host = within_phase(topology, "host startup", host.ready())
+        .await
+        .expect("supervised host starts on ClientsViaRouter");
 
     let peer_one = client_a.remote::<SupervisedLedger>(host_aid.clone());
     let peer_two = router.remote::<SupervisedLedger>(host_aid);
@@ -1448,21 +1445,30 @@ async fn verify_supervised_recovery_on_peer_host() {
     let dialer_plan = plan.take_node(PEER_B);
     let host_aid = listener_plan.aid.clone();
 
-    let host = within_phase(
+    let mut host = within_phase(
         topology,
         "host startup",
-        App::new()
+        App::begin()
             .test_identity(simulated_identity(listener_plan))
-            .actor(
-                SupervisedLedger::new(SUPERVISED_BASELINE)
-                    .supervise()
-                    .restart_limit(3, Duration::from_secs(30))
-                    .expose(),
-            )
-            .start(),
+            .open(),
     )
     .await
     .expect("supervised host starts on PeerAsymmetric");
+    within_phase(
+        topology,
+        "host startup",
+        host.actor(
+            SupervisedLedger::new(SUPERVISED_BASELINE)
+                .supervise()
+                .restart_limit(3, Duration::from_secs(30))
+                .expose(),
+        ),
+    )
+    .await
+    .expect("supervised host starts on PeerAsymmetric");
+    let host = within_phase(topology, "host startup", host.ready())
+        .await
+        .expect("supervised host starts on PeerAsymmetric");
     let peer_b = within_phase(
         topology,
         "peer B startup",
@@ -1550,16 +1556,13 @@ async fn multi_protocol_app_isolates_exposed_protocols_and_unexposed_local_actor
 
         let router = start_client_only_node(router_plan).await;
         let peer = start_client_only_node(peer_plan).await;
-        let host = App::new()
-            .test_identity(simulated_identity(host_plan))
-            .actor(ShapeCatalog::default().expose())
-            .actor(GatedWorker::new(entered_tx, release_rx).workers(2).expose())
-            .actor(SupervisedLedger::new(10).supervise().expose())
-            .actor(HiddenVault::default())
-            .actor(LocalAuditLedger::default())
-            .start()
-            .await
-            .expect("multi-protocol host starts");
+        let mut host = App::begin().test_identity(simulated_identity(host_plan)).open().await.expect("multi-protocol host starts");
+        host.actor(ShapeCatalog::default().expose()).await.expect("multi-protocol host starts");
+        host.actor(GatedWorker::new(entered_tx, release_rx).workers(2).expose()).await.expect("multi-protocol host starts");
+        host.actor(SupervisedLedger::new(10).supervise().expose()).await.expect("multi-protocol host starts");
+        let local_hidden = host.actor(HiddenVault::default()).await.expect("multi-protocol host starts");
+        let local_audit = host.actor(LocalAuditLedger::default()).await.expect("multi-protocol host starts");
+        let host = host.ready().await.expect("multi-protocol host starts");
 
         let remote_catalog = peer.remote::<ShapeCatalog>(host_aid.clone());
         let remote_worker = peer.remote::<GatedWorker>(host_aid.clone());
@@ -1615,7 +1618,6 @@ async fn multi_protocol_app_isolates_exposed_protocols_and_unexposed_local_actor
             "unexposed protocol called via self-call must be refused pre-send (DISC-03): {self_hidden:?}"
         );
 
-        let local_hidden = host.actor::<HiddenVault, _>();
         assert_eq!(
             local_hidden.touches().await.expect("local hidden touches"),
             0,
@@ -1623,7 +1625,6 @@ async fn multi_protocol_app_isolates_exposed_protocols_and_unexposed_local_actor
         );
         assert_eq!(local_hidden.touch().await.expect("local hidden touch"), 1);
 
-        let local_audit = host.actor::<LocalAuditLedger, _>();
         assert_eq!(
             local_audit
                 .record("local-only".to_owned())
@@ -2122,7 +2123,7 @@ mod durable_cohosting {
         }
     }
 
-    async fn await_gateway_ready(gateway: &RemoteRef<VaultGateway, SimulatedMeshIdentity>) {
+    async fn await_gateway_ready(gateway: &RemoteRef<VaultGateway>) {
         let probe = gateway.clone().with_timeout(PROBE_TIMEOUT);
         loop {
             match probe.balance("probe".to_owned()).await {
@@ -2204,7 +2205,7 @@ mod durable_cohosting {
         }
     }
 
-    async fn verify_gateway_operations(gateway: &RemoteRef<VaultGateway, SimulatedMeshIdentity>) {
+    async fn verify_gateway_operations(gateway: &RemoteRef<VaultGateway>) {
         assert_eq!(
             gateway
                 .deposit("alpha".to_owned(), 100)
@@ -2313,6 +2314,10 @@ mod durable_cohosting {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn cohosted_durable_store_bridges_remote_client_calls_with_live_host_identity() {
         timeout(BOUND, async {
             let mut plan = plan_topology(TopologyPattern::ClientsViaRouter);
@@ -2345,30 +2350,35 @@ mod durable_cohosting {
 
             let router = start_client_only_node(router_plan).await;
             let remote_client = start_client_only_node(remote_client_plan).await;
-            let host = App::new()
+            let mut host = App::begin()
                 .store(StoreConfig::new(Store::new(InMemoryStore::new())).assigned(
                     namespace.clone(),
                     authority.clone(),
                     AssignedKeys::Shared,
                 ))
                 .test_identity(host_identity)
-                .actor(DurableVault)
+                .open()
+                .await
+                .expect("co-hosted durable remote app starts");
+            let durable_vaults = host
+                .entity(DurableVault)
+                .await
+                .expect("co-hosted durable remote app starts");
+            let local_audit = host
                 .actor(LocalAuditLedger::default())
-                .actor(VaultGateway::new(command_tx).expose())
-                .start()
+                .await
+                .expect("co-hosted durable remote app starts");
+            host.actor(VaultGateway::new(command_tx).expose())
+                .await
+                .expect("co-hosted durable remote app starts");
+            let host = host
+                .ready()
                 .await
                 .expect("co-hosted durable remote app starts");
 
             let mut entities = BTreeMap::new();
-            entities.insert(
-                "alpha".to_owned(),
-                host.entity::<DurableVault, _>("alpha".to_owned()),
-            );
-            entities.insert(
-                "beta".to_owned(),
-                host.entity::<DurableVault, _>("beta".to_owned()),
-            );
-            let local_audit = host.actor::<LocalAuditLedger, _>();
+            entities.insert("alpha".to_owned(), durable_vaults.get("alpha".to_owned()));
+            entities.insert("beta".to_owned(), durable_vaults.get("beta".to_owned()));
             let bridge = tokio::spawn(run_vault_bridge(
                 entities,
                 local_audit.clone(),

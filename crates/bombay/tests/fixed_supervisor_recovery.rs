@@ -290,7 +290,8 @@ impl HeldSource {
 }
 
 async fn application() -> RunningApp {
-    App::new().start().await.expect("the application starts")
+    let app = App::begin().open().await.expect("the application starts");
+    app.ready().await.expect("the application starts")
 }
 
 /// Both declared roles activate once, in either order.

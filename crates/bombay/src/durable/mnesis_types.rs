@@ -22,6 +22,7 @@ use super::placement::{
     AdmissionRefusal, Assignment, FenceRefusal, Holder, PlacementClaim, PlacementScope,
 };
 use super::replay::{IncompatibleEvent, Quarantine};
+use super::sharding::ShardRefusal;
 use super::{
     Accepted, AdvanceError, DeduplicationStop, Hosted, HostingEpoch, InboxViolation, PolicyError,
     RecordedEvidence, TransferError, VersionedState,
@@ -349,6 +350,8 @@ pub enum AuthorityError {
         offered: HostingEpoch,
         current: Option<HostingEpoch>,
     },
+    /// This node does not hold the Entity's shard. The command did not run here.
+    Shard(ShardRefusal),
 }
 
 pub(super) enum Claim {
@@ -402,6 +405,15 @@ impl<A: Hosted> Writer<A> {
             floor,
             revision,
             cache: Cache::Reload,
+        }
+    }
+
+    /// The root that the last load left behind.
+    pub(super) fn verified_root(&self) -> Result<&AggregateRoot<A>, Resolution<A>> {
+        match &self.cache {
+            Cache::Ready(root) => Ok(root),
+            Cache::Reload => Err(Resolution::Prepare(PrepareError::Unloaded)),
+            Cache::Quarantined(record) => Err(Resolution::Quarantined(Arc::clone(record))),
         }
     }
 

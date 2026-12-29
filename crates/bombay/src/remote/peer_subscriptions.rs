@@ -8,8 +8,9 @@ use tokio::task::JoinHandle;
 use zenoh::pubsub::Subscriber;
 
 use super::discovery;
-use super::mesh::{IN_FLIGHT, Mesh, MeshCloseError, MeshIdentity};
-use super::peer_discovery::discovery_push_key;
+use super::exposure::IN_FLIGHT;
+use super::keys::discovery_push_key;
+use super::mesh::{Mesh, MeshCloseError, MeshIdentity};
 use crate::ports::identity::NodeAid;
 
 /// One active targeted per-peer discovery subscriber task.
@@ -101,7 +102,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         self: &Arc<Self>,
         target: &NodeAid,
     ) -> Option<PeerSubscription> {
-        let push_route = discovery_push_key(self.identity_ref().deployment(), target).ok()?;
+        let push_route = discovery_push_key(target).ok()?;
         let limits = *self.limits_ref();
         let (ingress, queue) = mpsc::channel(IN_FLIGHT);
         let subscriber = self
@@ -194,11 +195,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 PeerSubscriptions::Closed => (PullGuardState::Released, Some(candidate)),
             }
         };
+        // Before the wait below, whose cancellation would otherwise leak the reservation.
+        let reservation = self.pull_guard(target, state);
         if let Some(sub) = redundant {
             let _ended: Result<(), ()> = sub.stop.send(());
             let _joined = sub.serving.await;
         }
-        self.pull_guard(target, state)
+        reservation
     }
 
     /// Release one pull reservation and return the subscriber for awaiting if

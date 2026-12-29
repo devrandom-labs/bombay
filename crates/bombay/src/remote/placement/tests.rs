@@ -7,7 +7,7 @@ mod composition;
 mod control;
 mod views;
 
-use super::super::{CredentialSource, MeshIdentity, Network};
+use super::super::{MeshIdentity, Network};
 use super::discovery::next_advertisement_version;
 use super::*;
 use crate::domain::wire::query::{OwnedResponderAuthority, OwnershipEpoch};
@@ -52,12 +52,7 @@ fn protocol(name: &str) -> ProtocolName {
 }
 
 fn simulated(aid: &str) -> SimulatedMeshIdentity {
-    SimulatedMeshIdentity::new(
-        node(aid),
-        deployment(),
-        Network::peer(None, None, CredentialSource::Base64(Box::from(""))),
-        0x5eed,
-    )
+    SimulatedMeshIdentity::new(node(aid), deployment(), Network::peer(None, None), 0x5eed)
 }
 
 fn counter_scope() -> PlacementScope {

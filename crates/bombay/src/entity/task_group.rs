@@ -11,6 +11,9 @@ use tokio::task::{JoinError, JoinHandle};
 
 use crate::observe::{Observation, Publisher, pair};
 
+/// Fewer records than this are not worth looking through.
+const MIN_REAPED_RECORDS: usize = 16;
+
 struct IdleEpoch {
     publisher: Publisher<()>,
     observation: Observation<()>,
@@ -59,6 +62,8 @@ enum EntityTaskState<Task, TaskFailure, Family, Retirement> {
         idle_epoch: Option<IdleEpoch>,
         abandonment: Option<Publisher<()>>,
         tasks: Vec<EntityTaskRecord<Task, TaskFailure>>,
+        /// How many records there may be before the finished ones are looked for.
+        reap_above: usize,
         shutdown: ShutdownClaimPhase,
         drain: FamilyDrainPhase<Family>,
         retired: Vec<Family>,
@@ -117,6 +122,7 @@ impl<Task, TaskFailure, Family, Retirement> EntityTaskGroup<Task, TaskFailure, F
                 idle_epoch: None,
                 abandonment: Some(abandonment),
                 tasks: Vec::new(),
+                reap_above: MIN_REAPED_RECORDS,
                 shutdown: ShutdownClaimPhase::Available,
                 drain: FamilyDrainPhase::NotStarted,
                 retired: Vec::new(),
@@ -196,6 +202,40 @@ impl<Task, TaskFailure, Family, Retirement> EntityTaskGroup<Task, TaskFailure, F
                 panic!("entity lifecycle task registered after family shutdown")
             }
         }
+    }
+
+    /// Drop the records of tasks that ended well, and keep the failures of the others.
+    ///
+    /// `joined` is the result of a task that has ended. Only as many records as there were
+    /// unfinished tasks are added between two looks, so each task costs a constant share.
+    pub(super) fn reap(&self, joined: impl Fn(&mut Task) -> Option<Result<(), TaskFailure>>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let EntityTaskState::Open {
+            tasks, reap_above, ..
+        } = &mut *state
+        else {
+            return;
+        };
+        if tasks.len() <= *reap_above {
+            return;
+        }
+        tasks.retain_mut(|record| {
+            let EntityTaskRecord::Unjoined(task) = record else {
+                return matches!(record, EntityTaskRecord::Failed(_));
+            };
+            match joined(task) {
+                None => true,
+                Some(Ok(())) => false,
+                Some(Err(failure)) => {
+                    *record = EntityTaskRecord::Failed(failure);
+                    true
+                }
+            }
+        });
+        *reap_above = tasks
+            .len()
+            .checked_mul(2)
+            .map_or(usize::MAX, |twice| twice.max(MIN_REAPED_RECORDS));
     }
 
     /// Give up on every task that has not been joined: `abort` each one, and

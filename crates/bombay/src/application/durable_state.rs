@@ -1,45 +1,44 @@
-//! Entities stored whole, hosted on an application's store ([`App::durable_state`]).
+//! Entities stored whole, hosted on an application's store.
 
 use core::any::type_name;
 use core::convert::Infallible;
-use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
 use std::sync::Arc;
 
-use behavior::{Here, Inside};
 use mnesis_store::{JsonCodec, StateTableStore, StreamKey};
 
-use super::custody::{FamilyNode, StoreClaim};
+use super::custody::FamilyNode;
 use super::follower::{FaultReporting, FollowerEnd, LogFollower, start_follower};
 use super::identity::{AppIdentity, ApplicationIdentity};
 use super::inspect::EntityFamilyKind;
-use super::registration::{
-    RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
-use super::startup_context::{DeferredEntryApp, HostedOn, StartupContext, StoreHosting};
+use super::registration::{EntryKey, Registration, StartEntry, StartupError, StartupRefusal};
 use super::state_table::{StateTableRefusal, TableOpening};
-use super::subsystem::{BuiltBy, StartupBuilder};
-use super::{App, Custody, PreparedApp, RunningApp};
+use super::store_claim::StoreClaim;
+use super::store_state::HasStore;
+use super::{Custody, OpenApp};
 use crate::domain::durable::KeyBudget;
-use crate::durable::durable_state::{OpenedDurableState, StateSweeper};
-use crate::durable::fault_escalation::needs_fault_withdrawal;
+use crate::durable::durable_state::{OpenedDurableState, StateParts, StateSweeper};
 use crate::durable::mnesis_port::FamilyPort;
-use crate::durable::state_table::TableCapacity;
+use crate::durable::sharding::{
+    ForwardServer, GroupStore, JoinedGroup, LayoutRecord, OfferedFamily, ShardLayout,
+    ShardPlacement, ShardTables, ShardWorker, SystemTable, verify_shard_meta,
+};
+use crate::durable::state_table::{TableCapacity, TableRoute};
 use crate::durable::{
     ConfiguredStore, DurableState, DurableStateHosting, DurableStoreBackend, NoMigration,
-    SharedError, StateEntities, StoreFaultEscalation,
+    ShardLeaseConfig, SharedError, StateEntities, StoreFaultEscalation,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, EntityCapacity, InstalledEntityFamily};
 use crate::terminal::RetiredFamily;
 
-/// Compile-time lookup key for the hosted entities of [`DurableState`] `M`.
-pub struct DurableStateSlotKey<M>(PhantomData<fn() -> M>);
+/// What an application deduplicates by: the hosted entities of [`DurableState`] `M`.
+pub(crate) struct DurableStateSlotKey<M>(PhantomData<fn() -> M>);
 
-/// The entities of one [`DurableState`], registered by [`App::durable_state`].
-pub struct HostedDurableState<
+/// The entities of one [`DurableState`], hosted on one store.
+pub(crate) struct HostedDurableState<
     M: DurableState,
     Backend,
     Codec = JsonCodec,
@@ -50,6 +49,7 @@ pub struct HostedDurableState<
     hosting: DurableStateHosting<M>,
     directory: DirectoryConfig,
     capacity: EntityCapacity,
+    layout: ShardLayout,
 }
 
 impl<M, Backend, Codec, Authority, Mig> HostedDurableState<M, Backend, Codec, Authority, Mig>
@@ -64,6 +64,7 @@ where
             store_family: Arc::clone(&store.family),
             directory: store.directory,
             capacity: hosting.configured_capacity().unwrap_or(store.capacity),
+            layout: store.layout,
             hosting,
         }
     }
@@ -86,20 +87,7 @@ where
     }
 }
 
-impl<M, Backend, Codec, Authority, Mig> fmt::Debug
-    for HostedDurableState<M, Backend, Codec, Authority, Mig>
-where
-    M: DurableState,
-{
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HostedDurableState")
-            .field("hosting", &self.hosting)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<M, Backend, Codec, Authority, Mig> RegistrationSlot
+impl<M, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
     for HostedDurableState<M, Backend, Codec, Authority, Mig>
 where
     M: DurableState,
@@ -107,10 +95,9 @@ where
     Codec: Send + Sync + 'static,
     Authority: Send + Sync + 'static,
     Mig: 'static,
+    Identity: AppIdentity,
 {
-    type Key = DurableStateSlotKey<M>;
     type Started = StateEntities<M>;
-    type Start = Standalone;
 }
 
 impl<M, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
@@ -123,12 +110,12 @@ where
     Mig: 'static,
     Identity: AppIdentity,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        self.table_key().map(drop)
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<DurableStateSlotKey<M>>()]
     }
 
-    fn needs_fault_withdrawal(&self) -> bool {
-        needs_fault_withdrawal(self.policy())
+    fn check(&self) -> Result<(), StartupRefusal> {
+        self.table_key().map(drop)
     }
 
     fn store_claims(&self) -> Vec<StoreClaim> {
@@ -147,7 +134,7 @@ where
     async fn start(
         self,
         custody: &mut Custody,
-        _identity: &Identity::Running,
+        _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
         let label = type_name::<M>();
         let table = self.table_key()?;
@@ -170,13 +157,42 @@ where
         .await?;
         let idle_after = self.hosting.configured_idle_passivation();
         let budget = KeyBudget::new(self.store_family.store.point_lock_keys());
-        let OpenedDurableState { port, sweeper } =
-            self.hosting.open(served.callers, budget).map_err(|error| {
-                StartupRefusal::StateTable(StateTableRefusal::SweepPage {
-                    state: label,
-                    error,
-                })
-            })?;
+        let table = served.callers;
+        let parts = match self.hosting.configured_cluster() {
+            None => {
+                let meta = table.to(SystemTable::ShardMeta.key(&self.store_family.streams));
+                StateParts {
+                    table,
+                    budget,
+                    placement: ShardPlacement::Local(self.layout),
+                    layout: Some(LayoutRecord::new(meta, self.layout)),
+                }
+            }
+            Some(config) => {
+                let group = ShardGroupOpening {
+                    label,
+                    family: &self.store_family,
+                    layout: self.layout,
+                    config,
+                };
+                StateParts {
+                    table,
+                    budget,
+                    placement: group.join(custody).await?,
+                    layout: None,
+                }
+            }
+        };
+        let OpenedDurableState {
+            port,
+            sweeper,
+            routed,
+        } = self.hosting.open(parts).map_err(|error| {
+            StartupRefusal::StateTable(StateTableRefusal::SweepPage {
+                state: label,
+                error,
+            })
+        })?;
 
         let installed = InstalledEntityFamily::install(
             DurableEntity::new(port.clone()).with_idle_passivate_after(idle_after),
@@ -198,12 +214,118 @@ where
                 })
             }),
         );
-        start_follower(label, sweeper, FaultReporting { monitor, policy }, custody).await?;
-        Ok(StateEntities::new(
-            entities,
-            port,
-            custody.host().allocations.clone(),
-        ))
+        let faults = FaultReporting {
+            monitor: Arc::clone(&monitor),
+            policy,
+        };
+        start_follower(label, sweeper, faults, custody).await?;
+        let states = StateEntities::new(entities, port, custody.host().allocations.clone());
+        if let Some(OfferedFamily { server, offer }) = routed.serve(states.clone()) {
+            custody.shard_groups.offer(offer);
+            start_follower(label, server, FaultReporting { monitor, policy }, custody).await?;
+        }
+        Ok(states)
+    }
+}
+
+/// Takes one hosted family into the shard group it names.
+pub(super) struct ShardGroupOpening<'store, Backend, Codec, Authority, Mig> {
+    pub(super) label: &'static str,
+    pub(super) family: &'store FamilyPort<Backend, Codec, Authority, Mig>,
+    pub(super) layout: ShardLayout,
+    pub(super) config: &'store ShardLeaseConfig,
+}
+
+impl<Backend, Codec, Authority, Mig> ShardGroupOpening<'_, Backend, Codec, Authority, Mig>
+where
+    Backend: StateTableStore + 'static,
+{
+    /// Join the group, serving the store's shard tables and starting the group's worker for
+    /// the first family that needs them.
+    ///
+    /// A store whose recorded number of shards is not the configured one is refused.
+    pub(super) async fn join(
+        self,
+        custody: &mut Custody,
+    ) -> Result<ShardPlacement, StartupRefusal> {
+        let tables = if let Some(tables) = custody.shard_tables.clone() {
+            tables
+        } else {
+            let leases = self.serve(SystemTable::ShardLeases, custody).await?;
+            let meta = leases.to(SystemTable::ShardMeta.key(&self.family.streams));
+            verify_shard_meta(&meta, self.layout)
+                .await
+                .map_err(|error| {
+                    StartupRefusal::StateTable(StateTableRefusal::ShardMeta {
+                        state: self.label,
+                        error,
+                    })
+                })?;
+            let tables = ShardTables {
+                leases,
+                members: self.serve(SystemTable::ClusterMembers, custody).await?,
+                assigner: self.serve(SystemTable::ShardAssigner, custody).await?,
+            };
+            custody.shard_tables = Some(tables.clone());
+            tables
+        };
+        let store = GroupStore {
+            tables,
+            budget: KeyBudget::new(self.family.store.point_lock_keys()),
+        };
+        let JoinedGroup { clerk, worker } = custody
+            .shard_groups
+            .join(self.config, self.layout, store)
+            .map_err(|error| {
+                StartupRefusal::StateTable(StateTableRefusal::ShardGroup {
+                    state: self.label,
+                    error,
+                })
+            })?;
+        if let Some(worker) = worker {
+            let monitor = &self.family.fault_monitor;
+            let faults = || FaultReporting {
+                monitor: Arc::clone(monitor),
+                policy: monitor.default_policy(),
+            };
+            #[cfg(feature = "remote")]
+            if let Some(transport) = custody.shard_transport.take() {
+                start_follower("__bombay_shard_transport", transport, faults(), custody).await?;
+            }
+            start_follower("__bombay_shard_group", worker, faults(), custody).await?;
+        }
+        Ok(ShardPlacement::Clustered(clerk))
+    }
+
+    async fn serve(
+        &self,
+        table: SystemTable,
+        custody: &mut Custody,
+    ) -> Result<TableRoute, StartupRefusal> {
+        let monitor = Arc::clone(&self.family.fault_monitor);
+        let served = TableOpening {
+            label: table.name(),
+            store: self.family.store.clone(),
+            table: table.key(&self.family.streams),
+            policy: monitor.default_policy(),
+            monitor,
+            capacity: TableCapacity::callers_only(custody.host().mailbox_capacity),
+        }
+        .serve(custody)
+        .await?;
+        Ok(served.callers)
+    }
+}
+
+impl LogFollower for ShardWorker {
+    async fn follow_until(self, stopped: impl Future<Output = ()> + Send) -> FollowerEnd {
+        self.run(pin!(stopped)).await.into()
+    }
+}
+
+impl<Family: Clone + Send + Sync + 'static> LogFollower for ForwardServer<Family> {
+    async fn follow_until(self, stopped: impl Future<Output = ()> + Send) -> FollowerEnd {
+        self.run(pin!(stopped)).await.into()
     }
 }
 
@@ -213,172 +335,18 @@ impl LogFollower for StateSweeper {
     }
 }
 
-/// Registrations that host the entities of durable state `M` at position `Index`.
-#[diagnostic::on_unimplemented(
-    message = "durable state `{M}` was not registered on this `App`",
-    label = "`{M}` is not among these registrations",
-    note = "register it with `App::new().store(store).durable_state(DurableStateHosting::<M>::new())` before `start`"
-)]
 #[allow(
     private_bounds,
-    reason = "only the runtime reads a started durable state out of the registration list"
+    reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-pub trait HasDurableState<M: DurableState, Index>: SelectDurableState<M, Index> {}
-
-impl<M: DurableState, Index, Actors: SelectDurableState<M, Index>> HasDurableState<M, Index>
-    for Actors
-{
-}
-
-#[diagnostic::on_unimplemented(
-    message = "durable state `{M}` was not registered on this `App`",
-    label = "`{M}` is not among these registrations",
-    note = "register it with `App::new().store(store).durable_state(DurableStateHosting::<M>::new())` before `start`"
-)]
-pub(crate) trait SelectDurableState<M: DurableState, Index>: StartRegistrations {
-    fn durable_states(running: &Self::Running) -> &StateEntities<M>;
-}
-
-impl<M, Slot, Older> SelectDurableState<M, Here> for (Slot, Older)
-where
-    M: DurableState,
-    Slot: RegistrationSlot<Key = DurableStateSlotKey<M>, Started = StateEntities<M>>,
-    Older: StartRegistrations,
-{
-    fn durable_states(running: &Self::Running) -> &StateEntities<M> {
-        &running.0
-    }
-}
-
-impl<M, Index, Slot, Older> SelectDurableState<M, Inside<Index>> for (Slot, Older)
-where
-    M: DurableState,
-    Slot: RegistrationSlot,
-    Older: SelectDurableState<M, Index>,
-{
-    fn durable_states(running: &Self::Running) -> &StateEntities<M> {
-        Older::durable_states(&running.1)
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> RunningApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// Obtain the [`StateEntities<M>`] handle for registered durable state `M`.
-    #[must_use]
-    pub fn durable_states<M, Index>(&self) -> StateEntities<M>
-    where
-        M: DurableState,
-        Actors: HasDurableState<M, Index>,
-    {
-        Actors::durable_states(&self.actors).clone()
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> PreparedApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// Obtain the [`StateEntities<M>`] handle for registered durable state `M`.
-    #[must_use]
-    pub fn durable_states<M, Index>(&self) -> StateEntities<M>
-    where
-        M: DurableState,
-        Actors: HasDurableState<M, Index>,
-    {
-        self.inner.durable_states::<M, Index>()
-    }
-}
-
-impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
-    StartupContext<'_, Actors, Store, Identity>
-{
-    /// Obtain the [`StateEntities<M>`] handle of an earlier registered durable state `M`.
-    #[must_use]
-    pub fn durable_states<M, Index>(&self) -> StateEntities<M>
-    where
-        M: DurableState,
-        Actors: HasDurableState<M, Index>,
-    {
-        Actors::durable_states(self.actors).clone()
-    }
-}
-
-impl<M, Backend, Codec, Authority, Mig>
-    HostedOn<ConfiguredStore<Backend, Codec, Authority, Mig>, DurableStateHosting<M>>
-    for HostedDurableState<M, Backend, Codec, Authority, Mig>
-where
-    M: DurableState,
-{
-    fn hosted(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: DurableStateHosting<M>,
-    ) -> Self {
-        Self::new(store, hosting)
-    }
-}
-
-/// Application builder extended with one deferred [`App::durable_state_with`] or
-/// [`App::durable_state_built`] registration.
-pub type DeferredDurableStateApp<
-    Build,
-    M,
-    Backend,
-    Codec,
-    Actors,
-    Store,
-    Identity,
-    Authority = Infallible,
-    Mig = NoMigration,
-> = DeferredEntryApp<
-    Build,
-    StoreHosting,
-    HostedDurableState<M, Backend, Codec, Authority, Mig>,
-    Actors,
-    Store,
-    Identity,
->;
-
-type HostedStateOnStore<M, Backend, Codec, Authority, Mig, Actors, Identity> = App<
-    (
-        HostedDurableState<M, Backend, Codec, Authority, Mig>,
-        Actors,
-    ),
-    ConfiguredStore<Backend, Codec, Authority, Mig>,
-    Identity,
->;
-
-type DeferredStateOnStore<Build, M, Backend, Codec, Authority, Mig, Actors, Identity> =
-    DeferredDurableStateApp<
-        Build,
-        M,
-        Backend,
-        Codec,
-        Actors,
-        ConfiguredStore<Backend, Codec, Authority, Mig>,
-        Identity,
-        Authority,
-        Mig,
-    >;
-
-impl<Actors, Backend, Codec, Authority, Mig, Identity>
-    App<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
+impl<Backend, Codec, Authority, Mig, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
 where
     Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
     Authority: Send + Sync + 'static,
     Mig: 'static,
+    IdentityState: ApplicationIdentity,
 {
     /// Host the entities of durable state `M` on this application's store.
     ///
@@ -386,73 +354,14 @@ where
     /// other registration may claim. An entity runs its commands one after another and
     /// replaces its row under the revision it last saw. A command can enqueue jobs in the
     /// same write with [`StateEffect::with_job`](crate::durable::StateEffect::with_job).
-    pub fn durable_state<M>(
-        self,
+    ///
+    /// # Errors
+    /// As [`OpenApp::actor`].
+    pub async fn durable_state<M: DurableState>(
+        &mut self,
         hosting: DurableStateHosting<M>,
-    ) -> HostedStateOnStore<M, Backend, Codec, Authority, Mig, Actors, Identity>
-    where
-        M: DurableState,
-    {
-        App {
-            actors: (HostedDurableState::new(&self.store, hosting), self.actors),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-
-    /// [`Self::durable_state`], built from a [`StartupContext`] over earlier registrations.
-    pub fn durable_state_with<M, Build>(
-        self,
-        build: Build,
-    ) -> DeferredStateOnStore<Build, M, Backend, Codec, Authority, Mig, Actors, Identity>
-    where
-        M: DurableState,
-        Actors: Registrations<Identity>,
-        Identity: ApplicationIdentity,
-        Build: FnOnce(
-                &StartupContext<
-                    '_,
-                    <Actors as Registrations<Identity>>::Entries,
-                    ConfiguredStore<Backend, Codec, Authority, Mig>,
-                    Identity,
-                >,
-            ) -> DurableStateHosting<M>
-            + Send
-            + 'static,
-    {
-        self.deferred_entry(build)
-    }
-
-    /// [`Self::durable_state`], built by a named [`StartupBuilder`].
-    pub fn durable_state_built<M, Builder, Indices>(
-        self,
-        builder: Builder,
-    ) -> DeferredStateOnStore<
-        BuiltBy<Builder, Indices>,
-        M,
-        Backend,
-        Codec,
-        Authority,
-        Mig,
-        Actors,
-        Identity,
-    >
-    where
-        M: DurableState,
-        Actors: Registrations<Identity>,
-        Identity: ApplicationIdentity,
-        Builder: StartupBuilder<
-                Actors,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-                Indices,
-                Registration = DurableStateHosting<M>,
-            >,
-        Indices: 'static,
-    {
-        self.deferred_entry(BuiltBy::new(builder))
+    ) -> Result<StateEntities<M>, StartupError> {
+        let hosted = HostedDurableState::new(&self.store.configured, hosting);
+        self.start(hosted).await
     }
 }

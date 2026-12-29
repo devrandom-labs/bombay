@@ -1,4 +1,4 @@
-//! Durable job queues ([`App::job_queue`](crate::App::job_queue)).
+//! Durable job queues ([`OpenApp::job_queue`](crate::OpenApp::job_queue)).
 //!
 //! A queue is one state table. A row holds one job: what it carries, when it next needs
 //! attention, who runs it and how often it was tried. Jobs come from the committed events of

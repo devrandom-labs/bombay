@@ -4,35 +4,33 @@ use core::fmt;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::error::Error;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use futures_util::future::FutureExt as _;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use zenoh::qos::CongestionControl;
 use zenoh::query::ConsolidationMode;
 
-use super::super::binary_envelope::{
-    WireEncoding, check_wire_envelope, encode_binary_request_preencoded, encode_cbor_value,
-};
-use super::super::envelope::EnvelopeError;
+use super::super::binary_envelope::{WireEncoding, check_wire_envelope};
+use super::super::envelope::{EncodedArguments, EncodedReply};
 use super::super::key::QueryKey;
+use super::super::keys::{actor_complete_key, actor_key};
 use super::super::mesh::{
     DEFAULT_CALL_TIMEOUT, Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty,
-    actor_complete_key, actor_key,
 };
-use super::super::{discovery, envelope, json};
+use super::super::outbound::OutboundMesh;
+use super::super::{discovery, json};
 use super::recheck::CachedRouteCheck;
 use super::{
-    OperationPolicy, PreSendAuthority, QueryOperationKind, ReplyCollectionContext, ResolvedRoute,
-    bounded_deadline, build_preliminary_binding, check_cached_route, collect_replies,
-    finish_error_to_call_error, map_envelope_encode_error, map_target_policy,
-    settle_refreshed_route, validate_pre_send_authority,
+    Delivery, OperationPolicy, PreSendAuthority, QueryOperationKind, ReplyCollectionContext,
+    ReplyStream, ResolvedRoute, RouteDomain, bounded_deadline, build_preliminary_binding,
+    check_cached_route, collect_replies, finish_error_to_call_error, map_envelope_encode_error,
+    map_target_policy, settle_refreshed_route, validate_pre_send_authority,
 };
 use crate::domain::wire::query::{
     CollectedQuery, CollectionCompleteness, ExpectedEpoch, FanOutCollector, FanOutDecision,
@@ -44,6 +42,7 @@ use crate::ports::identity::{
     CompatibilityRequirement, NodeAid, OperationPermission, ProofSubject, ProtectionInput,
     ProtocolName, RequestBinding,
 };
+use crate::shared_error::SharedError;
 
 /// Why a [`FanOutReadOptions`] builder step was rejected (`QUERY-04`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -157,22 +156,22 @@ impl Default for FanOutReadOptions {
 
 /// Per-peer failure retained alongside healthy fan-out replies (Law 2 conservation).
 #[derive(Debug)]
-pub struct PeerReadFailure<ProviderError: Error + 'static> {
+pub struct PeerReadFailure {
     /// Peer node addressed by this fan-out branch.
     pub peer: NodeAid,
     /// Preserved refusal, protection failure, or uncertainty observed for `peer`.
-    pub error: RemoteCallError<ProviderError>,
+    pub error: RemoteCallError,
 }
 
 /// Aggregated bounded fan-out read result across targeted peers (`QUERY-01..06`).
 #[derive(Debug)]
-pub struct FanOutReadOutcome<Output, ProviderError: Error + 'static> {
+pub struct FanOutReadOutcome<Output> {
     /// Verified, grant-authorized read replies collected across peers.
     pub replies: Vec<ResponderReply<Output>>,
     /// Verified, grant-authorized denials collected across peers.
     pub denials: Vec<ResponderDenial>,
     /// Isolated per-peer failures conserved alongside healthy replies.
-    pub failures: Vec<PeerReadFailure<ProviderError>>,
+    pub failures: Vec<PeerReadFailure>,
     /// Whether all targeted peers settled, a responder bound was reached, or the deadline expired.
     pub completeness: CollectionCompleteness,
 }
@@ -183,32 +182,28 @@ enum FanOutTiming {
     AnyPeerTimedOut,
 }
 
-struct PeerResolveFailure<ProviderError: Error + 'static> {
-    error: RemoteCallError<ProviderError>,
+struct PeerResolveFailure {
+    error: RemoteCallError,
     timing: FanOutTiming,
 }
 
-enum PeerTaskResult<Output, ProviderError: Error + 'static> {
+enum PeerTaskResult {
     Outcome {
         peer: NodeAid,
-        outcome: PeerFanOutOutcome<Output>,
+        outcome: PeerFanOutOutcome<EncodedReply>,
         timing: FanOutTiming,
     },
     Failed {
         peer: NodeAid,
-        error: RemoteCallError<ProviderError>,
+        error: RemoteCallError,
         timing: FanOutTiming,
     },
 }
 
-enum PreparedFanOutArgs {
-    Json(Value),
-    Binary(Bytes),
-}
-
-/// Bounded multi-peer read caller projected by `RemoteFanOutRef` (`QUERY-01..06`).
-pub struct FanOutCaller<Id: MeshIdentity> {
-    mesh: Arc<Mesh<Id>>,
+/// Reads from every listed peer of one protocol, without a barrier between them.
+#[derive(Clone)]
+pub struct FanOutCaller {
+    mesh: OutboundMesh,
     peers: Box<[NodeAid]>,
     protocol: &'static str,
     schema_version: NonZeroU64,
@@ -217,9 +212,9 @@ pub struct FanOutCaller<Id: MeshIdentity> {
     wire_encoding: WireEncoding,
 }
 
-impl<Id: MeshIdentity> FanOutCaller<Id> {
+impl FanOutCaller {
     pub(crate) fn new(
-        mesh: Arc<Mesh<Id>>,
+        mesh: OutboundMesh,
         peers: Vec<NodeAid>,
         protocol: &'static str,
         schema_version: NonZeroU64,
@@ -228,15 +223,13 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
         if peers.is_empty() {
             return Err(RemoteRefusal::Query(QueryRefusal::EmptyFanOutTargets));
         }
-        let limits = mesh.identity_ref().query_limits();
+        let limits = mesh.pooled()?.limits();
         if peers.len() > limits.max_fan_out_responders.get() {
             return Err(RemoteRefusal::Query(QueryRefusal::TooManyFanOutTargets));
         }
         let mut seen = BTreeSet::new();
-        for peer in &peers {
-            if !seen.insert(peer.clone()) {
-                return Err(RemoteRefusal::Query(QueryRefusal::DuplicateFanOutTarget));
-            }
+        if !peers.iter().all(|peer| seen.insert(peer)) {
+            return Err(RemoteRefusal::Query(QueryRefusal::DuplicateFanOutTarget));
         }
         Ok(Self {
             mesh,
@@ -261,29 +254,26 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
         self
     }
 
-    /// Execute a bounded, barrier-free fan-out read across the validated target peers (`QUERY-01..06`).
+    /// Execute an idempotent fan-out read across the configured peers.
     ///
     /// # Errors
-    /// Returns [`RemoteRefusal`] if local assurance, capacity, operation mutability, or option bounds
-    /// fail pre-send. Per-peer failures are isolated inside [`FanOutReadOutcome::failures`].
+    /// Returns [`RemoteRefusal`] when local policy, limits, or operation
+    /// mutability refuses the query before sending.
     pub async fn read_fan_out<Arguments, Output>(
         &self,
         method: &'static str,
         arguments: Arguments,
-    ) -> Result<FanOutReadOutcome<Output, Id::Error>, RemoteRefusal>
+    ) -> Result<FanOutReadOutcome<Output>, RemoteRefusal>
     where
         Arguments: Serialize + Send,
-        Output: DeserializeOwned + Send + 'static,
+        Output: DeserializeOwned,
     {
-        if !self.mesh.assurance_matches() {
-            return Err(RemoteRefusal::Assurance);
-        }
-        let mesh_limits = self.mesh.identity_ref().query_limits();
-        let effective_max = self
+        let limits = self.mesh.pooled()?.limits();
+        let max_responders = self
             .options
             .max_responders()
-            .unwrap_or(mesh_limits.max_fan_out_responders);
-        if effective_max > mesh_limits.max_fan_out_responders {
+            .unwrap_or(limits.max_fan_out_responders);
+        if max_responders > limits.max_fan_out_responders {
             return Err(RemoteRefusal::Query(QueryRefusal::TooManyFanOutTargets));
         }
         let policy = (self.operation_policy)(method)
@@ -291,59 +281,134 @@ impl<Id: MeshIdentity> FanOutCaller<Id> {
         QueryWireKind::FanOutRead
             .check_operation(policy.mutability, policy.permission)
             .map_err(RemoteRefusal::Query)?;
-        let encoded_args = Arc::new(match self.wire_encoding {
-            WireEncoding::Json => PreparedFanOutArgs::Json(
-                serde_json::to_value(&arguments).map_err(RemoteRefusal::Encode)?,
-            ),
-            WireEncoding::Binary => PreparedFanOutArgs::Binary(
-                encode_cbor_value(&arguments)
-                    .map_err(|err| RemoteRefusal::Envelope(EnvelopeError::Binary(err)))?,
-            ),
-        });
-        let peer_count = u32::try_from(self.peers.len())
-            .map_err(|_overflow| RemoteRefusal::Query(QueryRefusal::TooManyFanOutTargets))?;
-
-        let mut bulk_permits = Some(
-            Arc::clone(self.mesh.outbound_queries_ref())
-                .try_acquire_many_owned(peer_count)
-                .map_err(|_exhausted| RemoteRefusal::QueryCapacity)?,
-        );
-
-        let deadline = bounded_deadline(self.options.timeout());
-        let explicit_peers: Arc<BTreeSet<NodeAid>> = Arc::new(self.peers.iter().cloned().collect());
-        let mut join_set = JoinSet::new();
-        for (index, peer) in self.peers.iter().enumerate() {
-            let permit = if index + 1 == self.peers.len() {
-                bulk_permits.take().ok_or(RemoteRefusal::QueryCapacity)?
-            } else {
-                bulk_permits
-                    .as_mut()
-                    .and_then(|bulk| bulk.split(1))
-                    .ok_or(RemoteRefusal::QueryCapacity)?
-            };
-            let task = PeerFanOutContext {
-                mesh: Arc::clone(&self.mesh),
-                peer: peer.clone(),
+        let arguments = EncodedArguments::encode(&arguments, self.wire_encoding)
+            .map_err(map_envelope_encode_error)?;
+        self.mesh
+            .fan_out(FanOutOperation {
+                peers: self.peers.clone(),
                 protocol: self.protocol,
                 schema_version: self.schema_version,
                 method,
-                encoded_args: Arc::clone(&encoded_args),
+                arguments,
                 options: self.options,
-                mesh_limits,
-                deadline,
-                explicit_peers: Arc::clone(&explicit_peers),
-            };
-            join_set.spawn(resolve_peer::<Id, Output>(task, permit));
-        }
+                max_responders,
+            })
+            .await
+            .map(FanOutReadOutcome::decode)
+    }
+}
 
-        let collector =
-            FanOutCollector::new(self.options.consolidation(), effective_max, mesh_limits);
+impl FanOutReadOutcome<EncodedReply> {
+    /// The outcome of a read whose pool stopped before any peer was heard.
+    pub(crate) fn unanswered(peers: &[NodeAid]) -> Self {
+        Self {
+            replies: Vec::new(),
+            denials: Vec::new(),
+            failures: peers
+                .iter()
+                .map(|peer| PeerReadFailure {
+                    peer: peer.clone(),
+                    error: RemoteCallError::Uncertain(RemoteUncertainty::PoolStopped),
+                })
+                .collect(),
+            completeness: CollectionCompleteness::Complete,
+        }
+    }
+
+    /// Decode every reply; one that does not decode becomes a failure of its peer alone.
+    fn decode<Output: DeserializeOwned>(self) -> FanOutReadOutcome<Output> {
+        let mut failures = self.failures;
+        let replies = self
+            .replies
+            .into_iter()
+            .filter_map(
+                |ResponderReply { responder, output }| match output.decode() {
+                    Ok(output) => Some(ResponderReply { responder, output }),
+                    Err(cause) => {
+                        failures.push(PeerReadFailure {
+                            peer: responder.host.node,
+                            error: RemoteCallError::Uncertain(RemoteUncertainty::Envelope(cause)),
+                        });
+                        None
+                    }
+                },
+            )
+            .collect();
+        FanOutReadOutcome {
+            replies,
+            denials: self.denials,
+            failures,
+            completeness: self.completeness,
+        }
+    }
+}
+
+/// One fan-out read, with its arguments already encoded.
+#[derive(Debug)]
+pub(crate) struct FanOutOperation {
+    pub(crate) peers: Box<[NodeAid]>,
+    protocol: &'static str,
+    schema_version: NonZeroU64,
+    method: &'static str,
+    arguments: EncodedArguments,
+    options: FanOutReadOptions,
+    max_responders: NonZeroUsize,
+}
+
+impl FanOutOperation {
+    pub(crate) async fn run<Id: MeshIdentity>(
+        self,
+        mesh: &Arc<Mesh<Id>>,
+    ) -> Result<FanOutReadOutcome<EncodedReply>, RemoteRefusal> {
+        let Self {
+            peers,
+            protocol,
+            schema_version,
+            method,
+            arguments,
+            options,
+            max_responders,
+        } = self;
+        if !mesh.assurance_matches() {
+            return Err(RemoteRefusal::Assurance);
+        }
+        let mesh_limits = mesh.identity_ref().query_limits();
+        let peer_count = u32::try_from(peers.len())
+            .map_err(|_overflow| RemoteRefusal::Query(QueryRefusal::TooManyFanOutTargets))?;
+        let mut permits = Arc::clone(mesh.outbound_queries_ref())
+            .try_acquire_many_owned(peer_count)
+            .map_err(|_exhausted| RemoteRefusal::QueryCapacity)?;
+        let arguments = Arc::new(arguments);
+        let deadline = bounded_deadline(options.timeout());
+        let explicit_peers: Arc<BTreeSet<NodeAid>> = Arc::new(peers.iter().cloned().collect());
+        let stages = peers
+            .into_iter()
+            .map(|peer| {
+                let permit = permits.split(1).ok_or(RemoteRefusal::QueryCapacity)?;
+                Ok(PeerStage::Resolve(Box::new(UnresolvedPeer {
+                    context: PeerFanOutContext {
+                        mesh: Arc::clone(mesh),
+                        peer,
+                        protocol,
+                        schema_version,
+                        method,
+                        arguments: Arc::clone(&arguments),
+                        options,
+                        mesh_limits,
+                        deadline,
+                        explicit_peers: Arc::clone(&explicit_peers),
+                    },
+                    permit,
+                })))
+            })
+            .collect::<Result<Vec<_>, RemoteRefusal>>()?;
+        let collector = FanOutCollector::new(options.consolidation(), max_responders, mesh_limits);
         let targets = FanOutTargets {
             in_flight: explicit_peers.as_ref().clone(),
             explicit: explicit_peers,
             claimed: BTreeSet::new(),
         };
-        Ok(collect_fan_out_tasks(join_set, targets, collector).await)
+        Ok(collect_fan_out(stages, targets, collector).await)
     }
 }
 
@@ -369,25 +434,24 @@ impl FanOutTargets {
     }
 }
 
-async fn collect_fan_out_tasks<Id, Output>(
-    mut join_set: JoinSet<PeerStage<Id, Output>>,
+async fn collect_fan_out<Id: MeshIdentity>(
+    stages: Vec<PeerStage<Id>>,
     mut targets: FanOutTargets,
-    mut collector: FanOutCollector<Output>,
-) -> FanOutReadOutcome<Output, Id::Error>
-where
-    Id: MeshIdentity,
-    Output: DeserializeOwned + Send + 'static,
-{
+    mut collector: FanOutCollector<EncodedReply>,
+) -> FanOutReadOutcome<EncodedReply> {
+    // One peer's panicking provider call fails that peer alone.
+    let advance = |stage: PeerStage<Id>| AssertUnwindSafe(stage.advance()).catch_unwind();
+    let mut running: FuturesUnordered<_> = stages.into_iter().map(advance).collect();
     let mut failures = Vec::new();
     let mut timing = FanOutTiming::WithinDeadline;
     let mut settled_early = FanOutDecision::Continue;
 
-    while let Some(joined) = join_set.join_next().await {
-        let settled = match joined {
-            Ok(PeerStage::Resolved(resolved)) => {
+    while let Some(advanced) = running.next().await {
+        let settled = match advanced {
+            Ok(PeerProgress::Resolved(resolved)) => {
                 match targets.claim(&resolved.context.peer, &resolved.route.resolved.target_node) {
                     Ok(()) => {
-                        join_set.spawn(query_resolved_peer(*resolved));
+                        running.push(advance(PeerStage::Query(resolved)));
                         continue;
                     }
                     Err(refusal) => PeerTaskResult::Failed {
@@ -397,8 +461,8 @@ where
                     },
                 }
             }
-            Ok(PeerStage::Settled(settled)) => settled,
-            Err(_join_error) => continue,
+            Ok(PeerProgress::Settled(settled)) => settled,
+            Err(_panic) => continue,
         };
         match settled {
             PeerTaskResult::Outcome {
@@ -410,10 +474,8 @@ where
                 if peer_timing == FanOutTiming::AnyPeerTimedOut {
                     timing = FanOutTiming::AnyPeerTimedOut;
                 }
-                if collector.ingest(outcome, join_set.len()) == FanOutDecision::SettleNow {
+                if collector.ingest(outcome, running.len()) == FanOutDecision::SettleNow {
                     settled_early = FanOutDecision::SettleNow;
-                    join_set.abort_all();
-                    while join_set.join_next().await.is_some() {}
                     break;
                 }
             }
@@ -458,7 +520,7 @@ struct PeerFanOutContext<Id: MeshIdentity> {
     protocol: &'static str,
     schema_version: NonZeroU64,
     method: &'static str,
-    encoded_args: Arc<PreparedFanOutArgs>,
+    arguments: Arc<EncodedArguments>,
     options: FanOutReadOptions,
     mesh_limits: QueryLimits,
     deadline: Instant,
@@ -466,7 +528,7 @@ struct PeerFanOutContext<Id: MeshIdentity> {
 }
 
 impl<Id: MeshIdentity> PeerFanOutContext<Id> {
-    async fn resolve_direct_route(&self) -> Result<ResolvedRoute, PeerResolveFailure<Id::Error>> {
+    async fn resolve_direct_route(&self) -> Result<ResolvedRoute, PeerResolveFailure> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(PeerResolveFailure {
@@ -513,23 +575,18 @@ impl<Id: MeshIdentity> PeerFanOutContext<Id> {
             }
         };
         let send_key = match self.options.target() {
-            FanOutTargetPolicy::AllMatching => actor_key(
-                self.mesh.identity_ref().deployment(),
-                &resolved.node,
-                self.protocol,
-            ),
-            FanOutTargetPolicy::AllComplete => actor_complete_key(
-                self.mesh.identity_ref().deployment(),
-                &resolved.node,
-                self.protocol,
-                &resolved.runtime,
-            ),
+            FanOutTargetPolicy::AllMatching => actor_key(&resolved.node, self.protocol),
+            FanOutTargetPolicy::AllComplete => {
+                actor_complete_key(&resolved.node, self.protocol, &resolved.runtime)
+            }
         }
         .map_err(|cause| PeerResolveFailure {
             error: RemoteCallError::Refused(RemoteRefusal::Key(cause)),
             timing: FanOutTiming::WithinDeadline,
         })?;
         Ok(ResolvedRoute {
+            domain: RouteDomain::Mesh,
+            delivery: Delivery::Mesh,
             target_node: resolved.node,
             host_runtime: resolved.runtime,
             target_epoch: resolved.target_epoch,
@@ -548,7 +605,7 @@ struct PreparedPeerFanOut {
     proof: Box<[u8]>,
 }
 
-fn within_deadline_err<E: Error + 'static>(error: RemoteCallError<E>) -> PeerResolveFailure<E> {
+const fn within_deadline_err(error: RemoteCallError) -> PeerResolveFailure {
     PeerResolveFailure {
         error,
         timing: FanOutTiming::WithinDeadline,
@@ -564,7 +621,7 @@ struct PeerRoute {
 
 async fn authorize_peer_route<Id: MeshIdentity>(
     context: &PeerFanOutContext<Id>,
-) -> Result<PeerRoute, PeerResolveFailure<Id::Error>> {
+) -> Result<PeerRoute, PeerResolveFailure> {
     let mut resolved = context.resolve_direct_route().await?;
     if resolved.target_node != context.peer
         && context.explicit_peers.contains(&resolved.target_node)
@@ -617,7 +674,7 @@ async fn authorize_peer_route<Id: MeshIdentity>(
 async fn prepare_peer_query<Id: MeshIdentity>(
     context: &PeerFanOutContext<Id>,
     peer_route: PeerRoute,
-) -> Result<PreparedPeerFanOut, PeerResolveFailure<Id::Error>> {
+) -> Result<PreparedPeerFanOut, PeerResolveFailure> {
     let PeerRoute {
         resolved,
         mut binding,
@@ -641,17 +698,12 @@ async fn prepare_peer_query<Id: MeshIdentity>(
     let directive = QueryWireDirective::FanOutRead {
         expected_epoch: validated.effective_expected,
     };
-    let protected = match &*context.encoded_args {
-        PreparedFanOutArgs::Json(json_args) => {
-            envelope::encode_request_with_directive(&binding, directive, json_args)
-        }
-        PreparedFanOutArgs::Binary(cbor_args) => {
-            encode_binary_request_preencoded(&binding, directive, cbor_args)
-        }
-    }
-    .map_err(|cause| {
-        within_deadline_err(RemoteCallError::Refused(map_envelope_encode_error(cause)))
-    })?;
+    let protected = context
+        .arguments
+        .request(&binding, directive)
+        .map_err(|cause| {
+            within_deadline_err(RemoteCallError::Refused(map_envelope_encode_error(cause)))
+        })?;
     if protected.len() > context.mesh.limits_ref().input_bytes.get() {
         return Err(within_deadline_err(RemoteCallError::Refused(
             RemoteRefusal::WireLimits(json::Error::InputBytes),
@@ -665,7 +717,9 @@ async fn prepare_peer_query<Id: MeshIdentity>(
             subject: ProofSubject::Request(&binding),
         })
         .await
-        .map_err(|cause| within_deadline_err(RemoteCallError::Protection(cause)))?;
+        .map_err(|cause| {
+            within_deadline_err(RemoteCallError::Protection(SharedError::new(cause)))
+        })?;
     if let Err(cause) = check_wire_envelope(&protected, &proof, context.mesh.limits_ref()) {
         return Err(within_deadline_err(RemoteCallError::Refused(
             RemoteRefusal::WireLimits(cause),
@@ -681,12 +735,12 @@ async fn prepare_peer_query<Id: MeshIdentity>(
     })
 }
 
-fn map_peer_collection_result<Id: MeshIdentity, Output>(
+fn map_peer_collection_result<Id: MeshIdentity>(
     mesh: &Mesh<Id>,
     peer: NodeAid,
     binding: &RequestBinding,
-    collected: Result<CollectedQuery<Output>, QueryFinishError<RemoteUncertainty<Id::Error>>>,
-) -> PeerTaskResult<Output, Id::Error> {
+    collected: Result<CollectedQuery<EncodedReply>, QueryFinishError<RemoteUncertainty>>,
+) -> PeerTaskResult {
     match collected {
         Ok(CollectedQuery::Read(read)) => PeerTaskResult::Outcome {
             peer,
@@ -745,39 +799,48 @@ struct ResolvedPeer<Id: MeshIdentity> {
     permit: OwnedSemaphorePermit,
 }
 
-/// What one task of the fan-out ended with.
-enum PeerStage<Id: MeshIdentity, Output> {
-    Resolved(Box<ResolvedPeer<Id>>),
-    Settled(PeerTaskResult<Output, Id::Error>),
-}
-
-async fn resolve_peer<Id: MeshIdentity, Output>(
+/// One peer whose route is still to be resolved.
+struct UnresolvedPeer<Id: MeshIdentity> {
     context: PeerFanOutContext<Id>,
     permit: OwnedSemaphorePermit,
-) -> PeerStage<Id, Output> {
-    match authorize_peer_route(&context).await {
-        Ok(route) => PeerStage::Resolved(Box::new(ResolvedPeer {
-            context,
-            route,
-            permit,
-        })),
-        Err(failure) => PeerStage::Settled(PeerTaskResult::Failed {
-            peer: context.peer,
-            error: failure.error,
-            timing: failure.timing,
-        }),
+}
+
+/// What one peer's read does next.
+enum PeerStage<Id: MeshIdentity> {
+    Resolve(Box<UnresolvedPeer<Id>>),
+    Query(Box<ResolvedPeer<Id>>),
+}
+
+/// How far one stage took its peer.
+enum PeerProgress<Id: MeshIdentity> {
+    Resolved(Box<ResolvedPeer<Id>>),
+    Settled(PeerTaskResult),
+}
+
+impl<Id: MeshIdentity> PeerStage<Id> {
+    async fn advance(self) -> PeerProgress<Id> {
+        match self {
+            Self::Resolve(unresolved) => {
+                let UnresolvedPeer { context, permit } = *unresolved;
+                match authorize_peer_route(&context).await {
+                    Ok(route) => PeerProgress::Resolved(Box::new(ResolvedPeer {
+                        context,
+                        route,
+                        permit,
+                    })),
+                    Err(failure) => PeerProgress::Settled(PeerTaskResult::Failed {
+                        peer: context.peer,
+                        error: failure.error,
+                        timing: failure.timing,
+                    }),
+                }
+            }
+            Self::Query(resolved) => PeerProgress::Settled(run_peer_query(*resolved).await),
+        }
     }
 }
 
-async fn query_resolved_peer<Id: MeshIdentity, Output: DeserializeOwned>(
-    resolved: ResolvedPeer<Id>,
-) -> PeerStage<Id, Output> {
-    PeerStage::Settled(run_peer_query(resolved).await)
-}
-
-async fn run_peer_query<Id: MeshIdentity, Output: DeserializeOwned>(
-    resolved: ResolvedPeer<Id>,
-) -> PeerTaskResult<Output, Id::Error> {
+async fn run_peer_query<Id: MeshIdentity>(resolved: ResolvedPeer<Id>) -> PeerTaskResult {
     let ResolvedPeer {
         context,
         route,
@@ -838,26 +901,13 @@ async fn run_peer_query<Id: MeshIdentity, Output: DeserializeOwned>(
         effective_expected: prepared.validated.effective_expected,
         deadline: context.deadline,
     };
-    let collected = collect_replies(&reply_context, replies, collector).await;
+    let collected =
+        collect_replies(&reply_context, ReplyStream::Transport(replies), collector).await;
     drop(permit);
     map_peer_collection_result(&context.mesh, context.peer, &prepared.binding, collected)
 }
 
-impl<Id: MeshIdentity> Clone for FanOutCaller<Id> {
-    fn clone(&self) -> Self {
-        Self {
-            mesh: Arc::clone(&self.mesh),
-            peers: self.peers.clone(),
-            protocol: self.protocol,
-            schema_version: self.schema_version,
-            operation_policy: self.operation_policy,
-            options: self.options,
-            wire_encoding: self.wire_encoding,
-        }
-    }
-}
-
-impl<Id: MeshIdentity> fmt::Debug for FanOutCaller<Id> {
+impl fmt::Debug for FanOutCaller {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FanOutCaller")

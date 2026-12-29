@@ -8,6 +8,8 @@ use communication::UserOccupancy;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::address::MailAddr;
+#[cfg(feature = "durable")]
+use crate::terminal::FollowerEndKind;
 
 #[cfg(any(feature = "remote", feature = "durable"))]
 #[expect(
@@ -324,6 +326,37 @@ pub struct SupervisionTreeSnapshot {
     pub nodes: Vec<ActorNodeSnapshot>,
     /// Every entity family, in start order.
     pub families: Vec<EntityFamilySnapshot>,
+    /// Every projection, sink, saga, job queue and other follower of the store, in start
+    /// order.
+    #[cfg(feature = "durable")]
+    pub followers: Vec<FollowerSnapshot>,
+}
+
+/// One task that follows the store beside the actors.
+///
+/// Under [`StoreFaultEscalation::ReturnErrorOnly`](crate::durable::StoreFaultEscalation) an
+/// application goes on after such a task has failed. Only this snapshot, and the report of
+/// the shutdown, tell that it did.
+#[cfg(feature = "durable")]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FollowerSnapshot {
+    /// The projection, saga, queue or table the task follows for.
+    pub name: String,
+    /// Why it no longer follows, or `None` while it does.
+    pub end: Option<FollowerEndKind>,
+}
+
+impl SupervisionTreeSnapshot {
+    /// The view of an application that has retired everything.
+    pub(super) const fn retired() -> Self {
+        Self {
+            stop_state: ApplicationStopState::StopRequested,
+            nodes: Vec::new(),
+            families: Vec::new(),
+            #[cfg(feature = "durable")]
+            followers: Vec::new(),
+        }
+    }
 }
 
 #[cfg(all(test, any(feature = "remote", feature = "durable")))]
@@ -337,6 +370,8 @@ mod tests {
         ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState,
         GroupMemberSnapshot, MailboxSnapshot, SupervisionTreeSnapshot,
     };
+    #[cfg(feature = "durable")]
+    use super::{FollowerEndKind, FollowerSnapshot};
     use crate::address::MailAddr;
 
     #[test]
@@ -375,6 +410,11 @@ mod tests {
                 }],
             }],
             families: Vec::new(),
+            #[cfg(feature = "durable")]
+            followers: vec![FollowerSnapshot {
+                name: String::from("ledger"),
+                end: Some(FollowerEndKind::StoreFault),
+            }],
         };
 
         let encoded = to_value(&snapshot).expect("the snapshot serializes");

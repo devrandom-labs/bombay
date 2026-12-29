@@ -1,9 +1,10 @@
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 use super::{
     AuthorityFloor, AuthorityRevision, AuthorizationRefusal, CallerSession, PrincipalAid,
-    RevocationFloors, RuntimeSessionId,
+    RequestBinding, RevocationFloors, RuntimeSessionId,
 };
 
 /// Why a sequence cannot claim a fresh admission.
@@ -52,36 +53,85 @@ pub struct PrincipalEviction {
     pub effective_floor: AuthorityFloor,
 }
 
+/// What a [`ReplayWindow`] does for a new caller session once it tracks its capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AtCapacity {
+    Refuse,
+    Reclaim,
+}
+
 /// Bounded replay state and principal revocation floor for one deployment and
 /// receiving runtime.
+///
+/// It proves only that a sequence is fresh and that no floor refuses its principal. That a
+/// request was admitted says nothing about which runtime a link leads to.
+///
+/// Requests that a gateway forwarded are tracked apart from direct ones: a gateway can
+/// neither create, advance nor displace what is known of a caller that calls directly.
 pub struct ReplayWindow {
-    sessions: BTreeMap<CallerSession, SequenceWindow>,
+    direct_sessions: TrackedSessions,
+    forwarded_sessions: TrackedSessions,
     revocation_floors: RevocationFloors<PrincipalAid>,
+}
+
+/// The sequences seen of a bounded number of caller sessions.
+struct TrackedSessions {
+    windows: BTreeMap<CallerSession, SequenceWindow>,
     capacity: NonZeroUsize,
+    at_capacity: AtCapacity,
+    /// Positions tracked per session, its highest sequence included.
+    width: u32,
+    /// Reservations made so far, which orders sessions by their last use.
+    reservations: u64,
 }
 
 #[derive(Clone, Copy)]
 struct SequenceWindow {
     highest: u64,
     // Bit zero is `highest`. Bit n is `highest - n`.
-    seen: u64,
+    seen: u128,
+    // The window's `reservations` when this session last reserved a sequence.
+    last_used: u64,
     // Highest `authority_revision` observed on this runtime session so duplicate
     // or out-of-order `evict_principal` calls never wipe post-rotation replay masks.
     max_seen_revision: AuthorityRevision,
 }
 
 impl ReplayWindow {
-    /// Configure the total number of caller sessions this receiver can track.
+    /// Configure how many direct, and as many forwarded, caller sessions this receiver can
+    /// track.
+    ///
+    /// It tracks 64 positions per session and refuses a new session at capacity.
     #[must_use]
     pub fn new(sessions: NonZeroUsize) -> Self {
+        let tracked = || TrackedSessions::new(sessions, AtCapacity::Refuse, u64::BITS);
         Self {
-            sessions: BTreeMap::new(),
+            direct_sessions: tracked(),
+            forwarded_sessions: tracked(),
             revocation_floors: RevocationFloors::new(sessions),
-            capacity: sessions,
         }
     }
 
-    /// Purge tracked replay sessions belonging to `revoked` that have only ever
+    /// Like [`Self::new`], for a receiver that outlives its callers' sessions.
+    ///
+    /// It tracks 128 positions per session, so that a caller's concurrent requests may
+    /// overtake each other. At capacity a new session takes the place of the least
+    /// recently used session of the principal that holds the most, so one principal's
+    /// restarts never lock out another.
+    ///
+    /// A reclaimed session's sequences are forgotten: until its requests' evidence
+    /// expires, one of them could be admitted again.
+    #[must_use]
+    pub fn reclaiming(sessions: NonZeroUsize) -> Self {
+        let tracked = || TrackedSessions::new(sessions, AtCapacity::Reclaim, u128::BITS);
+        Self {
+            direct_sessions: tracked(),
+            forwarded_sessions: tracked(),
+            revocation_floors: RevocationFloors::new(sessions),
+        }
+    }
+
+    /// Purge direct and forwarded replay sessions belonging to `revoked` that have only ever
     /// operated below the effective `min_authority_revision` floor, and record
     /// the monotonic floor (`B11`).
     ///
@@ -109,24 +159,30 @@ impl ReplayWindow {
         floor: AuthorityFloor,
     ) -> PrincipalEviction {
         let effective_floor = self.revocation_floors.raise(revoked.clone(), floor);
-        let before = self.sessions.len();
-        self.sessions.retain(|session, window| {
-            &session.principal != revoked || effective_floor.admits(window.max_seen_revision)
-        });
+        let evicted_sessions = [&mut self.direct_sessions, &mut self.forwarded_sessions]
+            .into_iter()
+            .flat_map(|tracked| {
+                tracked.windows.extract_if(.., |session, window| {
+                    &session.principal == revoked
+                        && !effective_floor.admits(window.max_seen_revision)
+                })
+            })
+            .count();
         PrincipalEviction {
-            evicted_sessions: before.saturating_sub(self.sessions.len()),
+            evicted_sessions,
             effective_floor,
         }
     }
 
-    /// Runtime sessions this receiver has admitted requests from under `principal`, but
-    /// never admitted by `floor`.
+    /// Runtime sessions this receiver has admitted direct requests from under `principal`,
+    /// but never admitted by `floor`.
     pub fn runtimes_of(
         &self,
         principal: &PrincipalAid,
         floor: AuthorityFloor,
     ) -> impl Iterator<Item = &RuntimeSessionId> {
-        self.sessions
+        self.direct_sessions
+            .windows
             .iter()
             .filter(move |(session, window)| {
                 &session.principal == principal && !floor.admits(window.max_seen_revision)
@@ -134,22 +190,24 @@ impl ReplayWindow {
             .map(|(session, _)| &session.runtime)
     }
 
-    /// Whether this receiver has admitted a request of `session` that `floor` admits.
+    /// Whether this receiver has admitted a direct request of `session` that `floor` admits.
     #[must_use]
     pub fn has_reached(&self, session: &CallerSession, floor: AuthorityFloor) -> bool {
-        self.sessions
+        self.direct_sessions
+            .windows
             .get(session)
             .is_some_and(|window| floor.admits(window.max_seen_revision))
     }
 
-    /// Whether a principal other than `principal` has also called as `runtime`.
+    /// Whether a principal other than `principal` has also called directly as `runtime`.
     #[must_use]
     pub fn is_runtime_claimed_by_other(
         &self,
         runtime: &RuntimeSessionId,
         principal: &PrincipalAid,
     ) -> bool {
-        self.sessions
+        self.direct_sessions
+            .windows
             .keys()
             .any(|session| &session.runtime == runtime && &session.principal != principal)
     }
@@ -184,16 +242,29 @@ impl ReplayWindow {
         self.revocation_floors.check(principal, authority_revision)
     }
 
-    /// Check whether a sequence could be reserved without changing replay state.
+    /// Check whether a direct sequence could be reserved without changing replay state.
     ///
     /// # Errors
     /// Returns the precise replay, age, exhaustion, or capacity refusal.
     pub fn inspect(&self, caller: &CallerSession, sequence: u64) -> Result<(), ReplayRefusal> {
-        self.after(caller, sequence, AuthorityRevision::ZERO)
-            .map(|_| ())
+        self.direct_sessions.inspect(caller, sequence)
     }
 
-    /// Claim an unseen sequence at revision `0`. A refused reservation leaves the window intact.
+    /// As [`Self::inspect`], for a request that came directly or through a gateway.
+    ///
+    /// # Errors
+    /// Returns the precise replay, age, exhaustion, or capacity refusal.
+    pub fn inspect_request(&self, binding: &RequestBinding) -> Result<(), ReplayRefusal> {
+        let tracked = if binding.forwarding.is_some() {
+            &self.forwarded_sessions
+        } else {
+            &self.direct_sessions
+        };
+        tracked.inspect(&binding.caller, binding.sequence)
+    }
+
+    /// Claim an unseen direct sequence at revision `0`. A refused reservation leaves the window
+    /// intact.
     ///
     /// # Errors
     /// Returns the precise replay, age, exhaustion, or capacity refusal.
@@ -201,7 +272,7 @@ impl ReplayWindow {
         self.reserve_at_revision(caller, sequence, AuthorityRevision::ZERO)
     }
 
-    /// Claim an unseen sequence while recording `authority_revision` on the
+    /// Claim an unseen direct sequence while recording `authority_revision` on the
     /// session's window so post-rotation replay masks survive duplicate evictions.
     ///
     /// # Errors
@@ -212,13 +283,91 @@ impl ReplayWindow {
         sequence: u64,
         authority_revision: AuthorityRevision,
     ) -> Result<(), ReplayRefusal> {
+        self.direct_sessions
+            .reserve(caller, sequence, authority_revision)
+    }
+
+    /// Claim the sequence of an authorized request that came directly or through a gateway.
+    ///
+    /// The session records the request's authority revision only when its caller issued the
+    /// grant itself: the revision of another issuer says nothing about the caller.
+    ///
+    /// # Errors
+    /// Returns the precise replay, age, exhaustion, or capacity refusal.
+    pub fn reserve_request(&mut self, binding: &RequestBinding) -> Result<(), ReplayRefusal> {
+        let caller_revision = if binding.caller.principal == binding.grant_issuer {
+            AuthorityRevision::new(binding.authority_revision)
+        } else {
+            AuthorityRevision::ZERO
+        };
+        let tracked = if binding.forwarding.is_some() {
+            &mut self.forwarded_sessions
+        } else {
+            &mut self.direct_sessions
+        };
+        tracked.reserve(&binding.caller, binding.sequence, caller_revision)
+    }
+}
+
+impl TrackedSessions {
+    const fn new(capacity: NonZeroUsize, at_capacity: AtCapacity, width: u32) -> Self {
+        Self {
+            windows: BTreeMap::new(),
+            capacity,
+            at_capacity,
+            width,
+            reservations: 0,
+        }
+    }
+
+    fn inspect(&self, caller: &CallerSession, sequence: u64) -> Result<(), ReplayRefusal> {
+        self.after(caller, sequence, AuthorityRevision::ZERO)
+            .map(|_| ())
+    }
+
+    fn reserve(
+        &mut self,
+        caller: &CallerSession,
+        sequence: u64,
+        authority_revision: AuthorityRevision,
+    ) -> Result<(), ReplayRefusal> {
         let next = self.after(caller, sequence, authority_revision)?;
-        if let Some(window) = self.sessions.get_mut(caller) {
+        let reservations = self
+            .reservations
+            .checked_add(1)
+            .ok_or(ReplayRefusal::Exhausted)?;
+        self.reservations = reservations;
+        let next = SequenceWindow {
+            last_used: reservations,
+            ..next
+        };
+        if let Some(window) = self.windows.get_mut(caller) {
             *window = next;
         } else {
-            self.sessions.insert(caller.clone(), next);
+            if self.windows.len() >= self.capacity.get()
+                && let Some(reclaimed) = self.reclaimable()
+            {
+                self.windows.remove(&reclaimed);
+            }
+            self.windows.insert(caller.clone(), next);
         }
         Ok(())
+    }
+
+    /// The least recently used session of the principal that holds the most sessions; of
+    /// principals that hold equally many, the one whose session was idle longest.
+    fn reclaimable(&self) -> Option<CallerSession> {
+        // Sessions are ordered by principal first, so each principal's are adjacent.
+        let sessions: Vec<_> = self.windows.iter().collect();
+        sessions
+            .chunk_by(|(one, _), (next, _)| one.principal == next.principal)
+            .filter_map(|held| {
+                held.iter()
+                    .min_by_key(|(_, window)| window.last_used)
+                    .map(|(session, window)| (held.len(), Reverse(window.last_used), *session))
+            })
+            .max_by_key(|(held, idle, _)| (*held, *idle))
+            .map(|(_, _, session)| session.clone())
     }
 
     fn after(
@@ -230,15 +379,16 @@ impl ReplayWindow {
         if sequence == u64::MAX {
             return Err(ReplayRefusal::Exhausted);
         }
-        if let Some(window) = self.sessions.get(caller) {
-            return window.after(sequence, authority_revision);
+        if let Some(window) = self.windows.get(caller) {
+            return window.after(sequence, authority_revision, self.width);
         }
-        if self.sessions.len() == self.capacity.get() {
+        if self.at_capacity == AtCapacity::Refuse && self.windows.len() >= self.capacity.get() {
             return Err(ReplayRefusal::SessionCapacity);
         }
         Ok(SequenceWindow {
             highest: sequence,
             seen: 1,
+            last_used: self.reservations,
             max_seen_revision: authority_revision,
         })
     }
@@ -249,33 +399,34 @@ impl SequenceWindow {
         self,
         sequence: u64,
         authority_revision: AuthorityRevision,
+        width: u32,
     ) -> Result<Self, ReplayRefusal> {
         let max_seen_revision = self.max_seen_revision.max(authority_revision);
         if sequence > self.highest {
             let distance = sequence - self.highest;
-            let seen = if distance < u64::from(u64::BITS) {
-                self.seen << distance
-            } else {
-                0
-            };
+            let seen = u32::try_from(distance)
+                .ok()
+                .and_then(|distance| self.seen.checked_shl(distance))
+                .unwrap_or(0);
             return Ok(Self {
                 highest: sequence,
                 seen: seen | 1,
                 max_seen_revision,
+                ..self
             });
         }
         let distance = self.highest - sequence;
-        if distance >= u64::from(u64::BITS) {
+        if distance >= u64::from(width) {
             return Err(ReplayRefusal::TooOld);
         }
-        let bit = 1 << distance;
+        let bit = 1_u128 << distance;
         if self.seen & bit != 0 {
             return Err(ReplayRefusal::Replayed);
         }
         Ok(Self {
-            highest: self.highest,
             seen: self.seen | bit,
             max_seen_revision,
+            ..self
         })
     }
 }
@@ -292,10 +443,14 @@ impl RequestSequence {
 mod tests {
     use std::num::NonZeroUsize;
 
-    use super::super::{AuthorityFloor, RevocationFloorState, RevocationFloors, RuntimeSessionId};
+    use super::super::{
+        ActorHost, ActorName, AuthorityFloor, DeploymentId, ForwardingProvenance, NodeAid,
+        Operation, OperationName, OperationPermission, ProtocolName, RequestScope,
+        RevocationFloorState, RevocationFloors, RuntimeSessionId, ScopedActorId, TenantId,
+    };
     use super::{
         AuthorityRevision, AuthorizationRefusal, CallerSession, PrincipalAid, PrincipalEviction,
-        ReplayWindow, RequestSequence, SequenceExhausted,
+        ReplayRefusal, ReplayWindow, RequestBinding, RequestSequence, SequenceExhausted,
     };
 
     const REVOKED_AID: &str = "DKxy2sgzfplyr-tgwIxS19f2OchFHtLwPWD3v4oYimBx";
@@ -472,6 +627,165 @@ mod tests {
                 claimed,
                 "{name} {aid}"
             );
+        }
+    }
+
+    fn session(principal: &str, runtime: &str) -> CallerSession {
+        CallerSession {
+            principal: PrincipalAid::try_from(principal).expect("valid AID"),
+            runtime: RuntimeSessionId::try_from(Box::<str>::from(runtime)).expect("runtime"),
+        }
+    }
+
+    #[test]
+    fn a_full_window_reclaims_the_session_that_was_idle_longest() {
+        let mut window = ReplayWindow::reclaiming(NonZeroUsize::new(2).expect("positive"));
+        let first = session(REVOKED_AID, "rt-first");
+        let second = session(SIBLING_AID, "rt-second");
+        window.reserve(&first, 0).expect("admitted");
+        window.reserve(&second, 0).expect("admitted");
+        // Its later use makes the first session the more recent of the two.
+        window.reserve(&first, 1).expect("admitted");
+        window
+            .reserve(&session(THIRD_AID, "rt-third"), 0)
+            .expect("admitted");
+        assert_eq!(window.inspect(&first, 0), Err(ReplayRefusal::Replayed));
+        assert_eq!(window.inspect(&second, 0), Ok(()));
+    }
+
+    #[test]
+    fn a_full_window_reclaims_from_the_principal_that_holds_the_most_sessions() {
+        let mut window = ReplayWindow::reclaiming(NonZeroUsize::new(3).expect("positive"));
+        let lone = session(SIBLING_AID, "rt-lone");
+        let older = session(REVOKED_AID, "rt-older");
+        let newer = session(REVOKED_AID, "rt-newer");
+        // The lone session is idle longest, yet its principal holds the fewest.
+        for held in [&lone, &older, &newer] {
+            window.reserve(held, 0).expect("admitted");
+        }
+        window
+            .reserve(&session(THIRD_AID, "rt-third"), 0)
+            .expect("admitted");
+        assert_eq!(window.inspect(&older, 0), Ok(()));
+        for kept in [&lone, &newer] {
+            assert_eq!(window.inspect(kept, 0), Err(ReplayRefusal::Replayed));
+        }
+    }
+
+    #[test]
+    fn a_sequence_that_arrives_late_still_raises_the_revision_its_session_reached() {
+        let mut window = ReplayWindow::new(NonZeroUsize::MIN);
+        let caller = session(REVOKED_AID, "rt-direct");
+        let rotated = AuthorityFloor::AtLeast(AuthorityRevision::new(3));
+        window
+            .reserve_at_revision(&caller, 5, AuthorityRevision::new(1))
+            .expect("admitted");
+        assert!(!window.has_reached(&caller, rotated));
+        window
+            .reserve_at_revision(&caller, 4, AuthorityRevision::new(3))
+            .expect("admitted");
+        assert!(window.has_reached(&caller, rotated));
+    }
+
+    fn request(principal: &str, session_name: &str, sequence: u64) -> RequestBinding {
+        let caller = PrincipalAid::try_from(principal).expect("valid AID");
+        let runtime = |name: &str| RuntimeSessionId::try_from(Box::from(name)).expect("runtime");
+        RequestBinding {
+            caller: CallerSession {
+                principal: caller.clone(),
+                runtime: runtime(session_name),
+            },
+            deployment: DeploymentId::try_from(Box::from("deployment")).expect("deployment"),
+            scope: RequestScope {
+                tenant: TenantId::try_from(Box::from("tenant")).expect("tenant"),
+                actor: ScopedActorId {
+                    controller: caller.clone(),
+                    name: ActorName::try_from(Box::from("counter")).expect("actor"),
+                },
+                protocol: ProtocolName::try_from(Box::from("counter-v1")).expect("protocol"),
+                operation: Operation {
+                    name: OperationName::try_from(Box::from("Read")).expect("operation"),
+                    permission: OperationPermission::Send,
+                },
+            },
+            target: ActorHost {
+                node: node(),
+                runtime: runtime("host-runtime"),
+                generation: 0,
+            },
+            sequence,
+            grant_issuer: caller,
+            authority_revision: 3,
+            forwarding: None,
+        }
+    }
+
+    fn node() -> NodeAid {
+        "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .expect("valid node AID")
+    }
+
+    fn through_a_gateway(binding: RequestBinding) -> RequestBinding {
+        let gateway = RuntimeSessionId::try_from(Box::from("gateway")).expect("runtime");
+        RequestBinding {
+            forwarding: Some(ForwardingProvenance::single_hop(node(), gateway)),
+            ..binding
+        }
+    }
+
+    #[test]
+    fn a_forwarded_request_proves_nothing_about_a_direct_session() {
+        let mut window = ReplayWindow::reclaiming(NonZeroUsize::MIN);
+        let direct = request(REVOKED_AID, "rt-direct", 4);
+        window.reserve_request(&direct).expect("admitted");
+
+        // Neither a far higher sequence nor another caller's session reaches the direct one.
+        let ahead = through_a_gateway(request(REVOKED_AID, "rt-direct", 1_000));
+        let other = through_a_gateway(request(SIBLING_AID, "rt-direct", 0));
+        for forwarded in [&ahead, &other] {
+            window.reserve_request(forwarded).expect("admitted");
+            assert_eq!(
+                window.inspect_request(forwarded),
+                Err(ReplayRefusal::Replayed)
+            );
+        }
+        assert_eq!(
+            window.inspect_request(&direct),
+            Err(ReplayRefusal::Replayed)
+        );
+        window
+            .reserve_request(&request(REVOKED_AID, "rt-direct", 5))
+            .expect("the next direct sequence is fresh");
+
+        let reached = AuthorityFloor::AtLeast(AuthorityRevision::new(3));
+        assert!(window.has_reached(&direct.caller, reached));
+        assert!(!window.has_reached(&other.caller, reached));
+        assert_eq!(
+            window
+                .runtimes_of(&other.caller.principal, AuthorityFloor::Revoked)
+                .count(),
+            0
+        );
+        assert!(
+            !window.is_runtime_claimed_by_other(&direct.caller.runtime, &direct.caller.principal)
+        );
+    }
+
+    #[test]
+    fn an_eviction_purges_direct_and_forwarded_sessions_of_the_principal() {
+        let mut window = ReplayWindow::new(NonZeroUsize::MIN);
+        let direct = request(REVOKED_AID, "rt-direct", 4);
+        let forwarded = through_a_gateway(direct.clone());
+        for binding in [&direct, &forwarded] {
+            window.reserve_request(binding).expect("admitted");
+        }
+        assert_eq!(
+            window.evict_principal(&direct.caller.principal, AuthorityRevision::new(4)),
+            eviction(2, 4)
+        );
+        for binding in [&direct, &forwarded] {
+            assert_eq!(window.inspect_request(binding), Ok(()));
         }
     }
 

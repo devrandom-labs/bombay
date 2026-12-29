@@ -24,7 +24,10 @@ async fn receive_timeout_replays_deferred_work_and_preserves_retirement() {
             }
         })
         .stop_on_shutdown();
-    let mut application = within(App::new().start())
+    let application = within(App::begin().open())
+        .await
+        .expect("the application starts");
+    let mut application = within(application.ready())
         .await
         .expect("the application starts");
     let processor = within(application.launch(actor))
@@ -51,7 +54,10 @@ async fn receive_timeout_replays_deferred_work_and_preserves_retirement() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn shutdown_preserves_the_complete_processor_retirement() {
-    let mut application = within(App::new().start())
+    let application = within(App::begin().open())
+        .await
+        .expect("the application starts");
+    let mut application = within(application.ready())
         .await
         .expect("the application starts");
     let processor = within(application.launch(

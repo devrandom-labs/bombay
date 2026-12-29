@@ -268,9 +268,10 @@ where
         AdmissionCase::Stale,
         AdmissionCase::Unavailable,
     ] {
-        let mut app = within(App::new().start())
+        let app = within(App::begin().open())
             .await
             .expect("the application starts");
+        let mut app = within(app.ready()).await.expect("the application starts");
         let ledger = within(app.launch(AdmissionLedger::default().stop_on_shutdown()))
             .await
             .expect("the admission ledger starts");

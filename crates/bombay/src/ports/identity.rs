@@ -36,14 +36,11 @@ pub use crate::domain::auth::{
     IdentityAssurance, IdentityNameError, InvalidEvidence, IssuerAuthority, NodeAdvertisement,
     NodeAdvertisementInput, NodeAid, OperationName, PrincipalAid, ProofEvidence, ProofPurpose,
     ProofSubject, ProtocolName, ReplayRefusal, RequestBinding, RequestScope, RevocationFloorState,
-    RouteCache, RouteCacheConfig, RouteRejectReason, RouteResolution, RouteTime, RouteUpdate,
-    RouteUpdateOutcome, RuntimeSessionId, ScopedActorId, SequenceExhausted,
-    SubscriberOverflowNotice, SubscriberOverflowPolicy, TenantId, TopicAuthorityRequest,
-    TopicCheckpointRevisionState, TopicContract, TopicIngressPush, TopicIngressState, TopicName,
-    TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker, TopicPublicationBinding,
-    TopicPublisherId, TopicSequenceProvenance, VerificationCache, VerificationContext,
-    VerificationEpoch, VerificationFailure, VerificationInput, VerificationKey, VerifiedEvidence,
-    WithdrawalOutcome, WithdrawalUpdate, check_compatibility, check_gateway_compatibility,
+    RevocationView, RouteCache, RouteCacheConfig, RouteRejectReason, RouteResolution, RouteTime,
+    RouteUpdate, RouteUpdateOutcome, RuntimeSessionId, ScopedActorId, SequenceExhausted, TenantId,
+    TopicName, VerificationCache, VerificationContext, VerificationEpoch, VerificationFailure,
+    VerificationInput, VerificationKey, VerifiedEvidence, WithdrawalOutcome, WithdrawalUpdate,
+    check_compatibility, check_gateway_compatibility,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -190,6 +187,8 @@ pub trait IdentityPort {
 
     /// Decide whether a verified subscriber session may subscribe to or replay `topic` (`B6`).
     ///
+    /// The default permits nobody, so a provider has to name who may read a topic.
+    ///
     /// # Errors
     /// Returns [`AuthorizationDenial`] when `subscriber` is not permitted to read `topic`.
     fn authorize_topic_subscribe(
@@ -197,7 +196,7 @@ pub trait IdentityPort {
         _subscriber: &CallerSession,
         _topic: &TopicName,
     ) -> Result<(), AuthorizationDenial> {
-        Ok(())
+        Err(AuthorizationDenial::Forbidden)
     }
 }
 

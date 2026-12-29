@@ -26,8 +26,8 @@ use bombay::ports::topic::{
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    ConfiguredIdentity, InMemoryTopicCheckpoints, TopicCheckpointCommitError, TopicDelivery,
-    TopicNotice, TopicPublisher, TopicSubscribeError, TopicSubscriberMatch,
+    InMemoryTopicCheckpoints, TopicCheckpointCommitError, TopicDelivery, TopicNotice,
+    TopicPublisher, TopicSubscribeError, TopicSubscriberMatch,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
 use network_support::network::{EndpointRole, configuration, reserve_localhost_addresses};
@@ -391,9 +391,6 @@ impl Feed {
     }
 }
 
-type Node = App<(), (), ConfiguredIdentity<SimulatedMeshIdentity>>;
-type FeedNode = RunningApp<(Feed, ()), (), ConfiguredIdentity<SimulatedMeshIdentity>>;
-
 /// One publisher node and the address its subscribers connect to.
 struct Deployment {
     address: String,
@@ -409,18 +406,17 @@ impl Deployment {
         }
     }
 
-    fn node(&self, aid: &str, role: &EndpointRole) -> Node {
-        let identity = SimulatedMeshIdentity::new(
+    fn node(&self, aid: &str, role: &EndpointRole) -> SimulatedMeshIdentity {
+        SimulatedMeshIdentity::new(
             aid.parse().expect("valid node AID"),
             DeploymentId::try_from(Box::<str>::from("topic-actor")).expect("valid deployment"),
             configuration(&self.address, role),
             SECRET,
         )
-        .with_topic_authority(self.authority.clone());
-        App::new().test_identity(identity)
+        .with_topic_authority(self.authority.clone())
     }
 
-    fn subscriber(&self) -> Node {
+    fn subscriber(&self) -> SimulatedMeshIdentity {
         self.node(SUBSCRIBER_AID, &EndpointRole::Caller)
     }
 
@@ -428,15 +424,18 @@ impl Deployment {
     async fn feed(
         &self,
         contract: TopicContract,
-    ) -> (FeedNode, TopicPublisher<Note, SimulatedMeshIdentity>) {
-        let feed = self
-            .node(PUBLISHER_AID, &EndpointRole::Receiver)
-            .actor(Feed)
-            .start()
+    ) -> (RunningApp, TopicPublisher<Note, SimulatedMeshIdentity>) {
+        let mut feed = App::begin()
+            .test_identity(self.node(PUBLISHER_AID, &EndpointRole::Receiver))
+            .open()
             .await
             .expect("the publisher node starts");
-        let publisher = feed
-            .topic_publisher::<Feed, Note, _>(
+        let owner = feed.actor(Feed).await.expect("the publisher node starts");
+        let topics = feed.topics();
+        let feed = feed.ready().await.expect("the publisher node starts");
+        let publisher = topics
+            .publisher::<Feed, Note>(
+                &owner,
                 topic(),
                 TopicPublisherConfig::standard()
                     .with_contract(contract)
@@ -538,8 +537,12 @@ async fn a_replayable_topic_actor_commits_after_each_answer_and_fetches_what_it_
         let checkpoints = ScriptedCheckpoints::new(&journal, []);
         let release = Arc::new(Notify::new());
 
-        let first = deployment
-            .subscriber()
+        let mut first = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the first subscriber starts");
+        first
             .actor(
                 Ledger::new(&journal)
                     .holding(4, HeldStep::First, &release)
@@ -554,9 +557,9 @@ async fn a_replayable_topic_actor_commits_after_each_answer_and_fetches_what_it_
                     // answer in flight then runs to its end.
                     .unsupervised(),
             )
-            .start()
             .await
             .expect("the first subscriber starts");
+        let first = first.ready().await.expect("the first subscriber starts");
         matched(&publisher).await;
         let sent = publish(&publisher, 1..=4).await;
 
@@ -596,8 +599,12 @@ async fn a_replayable_topic_actor_commits_after_each_answer_and_fetches_what_it_
         // does: the five are fetched and delivered first, each in order.
         unmatched(&publisher).await;
         let missed = publish(&publisher, 5..=9).await;
-        let second = deployment
-            .subscriber()
+        let mut second = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the second subscriber starts");
+        let ledger = second
             .actor(
                 Ledger::new(&journal)
                     .on_replayable_topic(
@@ -608,9 +615,9 @@ async fn a_replayable_topic_actor_commits_after_each_answer_and_fetches_what_it_
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the second subscriber starts");
+        let second = second.ready().await.expect("the second subscriber starts");
         matched(&publisher).await;
         let live = publish(&publisher, [10]).await;
 
@@ -625,7 +632,6 @@ async fn a_replayable_topic_actor_commits_after_each_answer_and_fetches_what_it_
         }
         let journaled = journal.until(last_is(&Step::Committed(live[0]))).await;
         assert_eq!(journaled, expected);
-        let ledger: ActorRef<Ledger> = second.actor();
         let numbers = ledger.numbers().await.expect("the ledger answers");
         assert_eq!(numbers, [5, 6, 7, 8, 9, 10]);
 
@@ -646,8 +652,12 @@ async fn a_delivery_whose_continuation_panics_stores_nothing_and_is_delivered_ag
         let (feed, publisher) = deployment.feed(TopicContract::ReplayableHistory).await;
         let journal = Journal::default();
         let checkpoints = ScriptedCheckpoints::new(&journal, []);
-        let subscriber = deployment
-            .subscriber()
+        let mut subscriber = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the subscriber starts");
+        let ledger = subscriber
             .actor(
                 Ledger::new(&journal)
                     .poisoned_at(2, PANICS)
@@ -659,9 +669,9 @@ async fn a_delivery_whose_continuation_panics_stores_nothing_and_is_delivered_ag
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the subscriber starts");
+        let subscriber = subscriber.ready().await.expect("the subscriber starts");
         matched(&publisher).await;
 
         let mut sent = publish(&publisher, [1]).await;
@@ -706,7 +716,6 @@ async fn a_delivery_whose_continuation_panics_stores_nothing_and_is_delivered_ag
             last_delivery < checkpointed,
             "nothing is stored for a delivery whose answer panicked"
         );
-        let ledger: ActorRef<Ledger> = subscriber.actor();
         let numbers = ledger
             .numbers()
             .await
@@ -728,8 +737,12 @@ async fn a_restarted_replayable_topic_actor_catches_up_while_its_publisher_stays
         let (feed, publisher) = deployment.feed(TopicContract::ReplayableHistory).await;
         let journal = Journal::default();
         let checkpoints = ScriptedCheckpoints::new(&journal, []);
-        let first = deployment
-            .subscriber()
+        let mut first = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the first subscriber starts");
+        first
             .actor(
                 Ledger::new(&journal)
                     .on_replayable_topic(
@@ -740,9 +753,9 @@ async fn a_restarted_replayable_topic_actor_catches_up_while_its_publisher_stays
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the first subscriber starts");
+        let first = first.ready().await.expect("the first subscriber starts");
         matched(&publisher).await;
         let mut sent = publish(&publisher, [1]).await;
         let _stored = journal.until(last_is(&Step::Committed(sent[0]))).await;
@@ -753,8 +766,12 @@ async fn a_restarted_replayable_topic_actor_catches_up_while_its_publisher_stays
         // Two publications nobody receives, and then the publisher says
         // nothing more: no later publication reveals them.
         sent.extend(publish(&publisher, 2..=3).await);
-        let second = deployment
-            .subscriber()
+        let mut second = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the second subscriber starts");
+        let ledger = second
             .actor(
                 Ledger::new(&journal)
                     .on_replayable_topic(
@@ -765,9 +782,9 @@ async fn a_restarted_replayable_topic_actor_catches_up_while_its_publisher_stays
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the second subscriber starts");
+        let second = second.ready().await.expect("the second subscriber starts");
 
         expected.extend([
             message(sent[1], TopicSequenceProvenance::InOrder),
@@ -778,7 +795,6 @@ async fn a_restarted_replayable_topic_actor_catches_up_while_its_publisher_stays
         expected.extend(in_order(sent[2]));
         let caught_up = journal.until(last_is(&Step::Committed(sent[2]))).await;
         assert_eq!(caught_up, expected);
-        let ledger: ActorRef<Ledger> = second.actor();
         let numbers = ledger.numbers().await.expect("the ledger answers");
         assert_eq!(numbers, [2, 3]);
 
@@ -799,8 +815,12 @@ async fn a_first_delivery_that_panics_is_fetched_again_ahead_of_the_next_publica
         let (feed, publisher) = deployment.feed(TopicContract::ReplayableHistory).await;
         let journal = Journal::default();
         let checkpoints = ScriptedCheckpoints::new(&journal, []);
-        let subscriber = deployment
-            .subscriber()
+        let mut subscriber = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the subscriber starts");
+        let ledger = subscriber
             .actor(
                 Ledger::new(&journal)
                     .poisoned_at(1, 1)
@@ -812,9 +832,9 @@ async fn a_first_delivery_that_panics_is_fetched_again_ahead_of_the_next_publica
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the subscriber starts");
+        let subscriber = subscriber.ready().await.expect("the subscriber starts");
         matched(&publisher).await;
 
         let mut sent = publish(&publisher, [1]).await;
@@ -858,7 +878,6 @@ async fn a_first_delivery_that_panics_is_fetched_again_ahead_of_the_next_publica
             sent,
             "each checkpoint is stored once, after its own delivery"
         );
-        let ledger: ActorRef<Ledger> = subscriber.actor();
         let numbers = ledger
             .numbers()
             .await
@@ -880,8 +899,12 @@ async fn a_publication_a_stored_checkpoint_already_covers_is_not_delivered_again
         let (feed, publisher) = deployment.feed(TopicContract::ReplayableHistory).await;
         let journal = Journal::default();
         let checkpoints = ScriptedCheckpoints::new(&journal, []);
-        let first = deployment
-            .subscriber()
+        let mut first = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the first subscriber starts");
+        first
             .actor(
                 Ledger::new(&journal)
                     .on_replayable_topic(
@@ -892,9 +915,9 @@ async fn a_publication_a_stored_checkpoint_already_covers_is_not_delivered_again
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the first subscriber starts");
+        let first = first.ready().await.expect("the first subscriber starts");
         matched(&publisher).await;
         let mut sent = publish(&publisher, [1]).await;
         let _stored = journal.until(last_is(&Step::Committed(sent[0]))).await;
@@ -905,8 +928,12 @@ async fn a_publication_a_stored_checkpoint_already_covers_is_not_delivered_again
         // The store already holds the place after the next two publications.
         let covered = sent[0] + 2;
         checkpoints.store_past_latest(covered).await;
-        let second = deployment
-            .subscriber()
+        let mut second = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the second subscriber starts");
+        let ledger = second
             .actor(
                 Ledger::new(&journal)
                     .on_replayable_topic(
@@ -917,9 +944,9 @@ async fn a_publication_a_stored_checkpoint_already_covers_is_not_delivered_again
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the second subscriber starts");
+        let second = second.ready().await.expect("the second subscriber starts");
         matched(&publisher).await;
         sent.extend(publish(&publisher, 2..=4).await);
         assert_eq!(sent[1..3], [covered - 1, covered]);
@@ -933,7 +960,6 @@ async fn a_publication_a_stored_checkpoint_already_covers_is_not_delivered_again
         ]);
         let resumed = journal.until(last_is(&Step::Committed(sent[3]))).await;
         assert_eq!(resumed, expected);
-        let ledger: ActorRef<Ledger> = second.actor();
         let numbers = ledger.numbers().await.expect("the ledger answers");
         assert_eq!(numbers, [4]);
 
@@ -955,8 +981,12 @@ async fn a_failed_checkpoint_reaches_the_notice_and_the_next_commit_recovers() {
         let journal = Journal::default();
         let checkpoints =
             ScriptedCheckpoints::new(&journal, [(2, Failure::Uncertain), (4, Failure::Conflict)]);
-        let subscriber = deployment
-            .subscriber()
+        let mut subscriber = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the subscriber starts");
+        subscriber
             .actor(
                 Ledger::new(&journal)
                     .on_replayable_topic(
@@ -967,9 +997,9 @@ async fn a_failed_checkpoint_reaches_the_notice_and_the_next_commit_recovers() {
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the subscriber starts");
+        let subscriber = subscriber.ready().await.expect("the subscriber starts");
         matched(&publisher).await;
         let sent = publish(&publisher, 1..=5).await;
 
@@ -1027,16 +1057,20 @@ async fn an_ephemeral_topic_actor_delivers_between_calls_and_stays_callable_by_p
         let deployment = Deployment::new();
         let (feed, publisher) = deployment.feed(TopicContract::Ephemeral).await;
         let journal = Journal::default();
-        let subscriber = deployment
-            .subscriber()
+        let mut subscriber = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the subscriber starts");
+        let local = subscriber
             .actor(
                 Ledger::new(&journal)
                     .on_topic(topic(), TopicSubscriberConfig::standard(), Ledger::on_note)
                     .expose(),
             )
-            .start()
             .await
             .expect("the subscriber starts");
+        let subscriber = subscriber.ready().await.expect("the subscriber starts");
         matched(&publisher).await;
         let sent = publish(&publisher, 1..=3).await;
 
@@ -1056,7 +1090,6 @@ async fn an_ephemeral_topic_actor_delivers_between_calls_and_stays_callable_by_p
             journaled, expected,
             "an ephemeral subscription stores no checkpoint"
         );
-        let local: ActorRef<Ledger> = subscriber.actor();
         let numbers = local.numbers().await.expect("a local call");
         assert_eq!(numbers, [1, 2, 3]);
         let peer = feed.remote::<Ledger>(SUBSCRIBER_AID.parse().expect("valid node AID"));
@@ -1078,8 +1111,12 @@ async fn an_answer_in_flight_leaves_later_publications_in_the_bounded_buffer() {
         let journal = Journal::default();
         let release = Arc::new(Notify::new());
         let buffered = NonZeroUsize::new(2).expect("a positive capacity");
-        let subscriber = deployment
-            .subscriber()
+        let mut subscriber = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the subscriber starts");
+        let ledger = subscriber
             .actor(
                 Ledger::new(&journal)
                     .holding(1, HeldStep::Last, &release)
@@ -1092,9 +1129,9 @@ async fn an_answer_in_flight_leaves_later_publications_in_the_bounded_buffer() {
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the subscriber starts");
+        let subscriber = subscriber.ready().await.expect("the subscriber starts");
         matched(&publisher).await;
         let mut sent = publish(&publisher, [1]).await;
         let held = [
@@ -1122,7 +1159,6 @@ async fn an_answer_in_flight_leaves_later_publications_in_the_bounded_buffer() {
         let [delivered, continued] = held;
         let journaled = journal.until(last_is(&ended)).await;
         assert_eq!(journaled, [delivered, continued, ended]);
-        let ledger: ActorRef<Ledger> = subscriber.actor();
         let numbers = ledger.numbers().await.expect("the ledger answers");
         assert_eq!(numbers, [1]);
 
@@ -1143,14 +1179,17 @@ async fn a_subscription_the_identity_refuses_fails_the_start() {
             AuthorizationDenial::Forbidden,
         );
         let journal = Journal::default();
-        let refused = deployment
-            .subscriber()
+        let mut subscriber = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the subscriber node opens");
+        let refused = subscriber
             .actor(Ledger::new(&journal).on_topic(
                 topic(),
                 TopicSubscriberConfig::standard(),
                 Ledger::on_note,
             ))
-            .start()
             .await;
         let Err(StartupError::TopicSubscriber {
             topic: refused_topic,
@@ -1178,8 +1217,12 @@ async fn a_subscription_that_ends_later_reaches_the_notice_and_leaves_the_actor_
         let deployment = Deployment::new();
         let (feed, publisher) = deployment.feed(TopicContract::Ephemeral).await;
         let journal = Journal::default();
-        let subscriber = deployment
-            .subscriber()
+        let mut subscriber = App::begin()
+            .test_identity(deployment.subscriber())
+            .open()
+            .await
+            .expect("the subscriber starts");
+        let ledger = subscriber
             .actor(
                 Ledger::new(&journal)
                     .on_topic(
@@ -1191,9 +1234,9 @@ async fn a_subscription_that_ends_later_reaches_the_notice_and_leaves_the_actor_
                     )
                     .on_notice(Ledger::on_notice),
             )
-            .start()
             .await
             .expect("the subscriber starts");
+        let subscriber = subscriber.ready().await.expect("the subscriber starts");
         matched(&publisher).await;
         let sent = publish(&publisher, [1]).await;
         let _delivered = journal.until(last_is(&Step::Continued(sent[0]))).await;
@@ -1213,7 +1256,6 @@ async fn a_subscription_that_ends_later_reaches_the_notice_and_leaves_the_actor_
             ),
             "the exact end reaches the notice, got {steps:?}"
         );
-        let ledger: ActorRef<Ledger> = subscriber.actor();
         let numbers = ledger.numbers().await.expect("the ledger answers");
         assert_eq!(numbers, [1]);
 
@@ -1235,8 +1277,12 @@ fn a_replayable_topic_actor_recovers_gaps_and_restarts_on_a_constrained_worker_s
             let (feed, publisher) = deployment.feed(TopicContract::ReplayableHistory).await;
             let journal = Journal::default();
             let checkpoints = ScriptedCheckpoints::new(&journal, []);
-            let first = deployment
-                .subscriber()
+            let mut first = App::begin()
+                .test_identity(deployment.subscriber())
+                .open()
+                .await
+                .expect("the first subscriber starts");
+            first
                 .actor(
                     Ledger::new(&journal)
                         .on_replayable_topic(
@@ -1247,9 +1293,9 @@ fn a_replayable_topic_actor_recovers_gaps_and_restarts_on_a_constrained_worker_s
                         )
                         .on_notice(Ledger::on_notice),
                 )
-                .start()
                 .await
                 .expect("the first subscriber starts");
+            let first = first.ready().await.expect("the first subscriber starts");
             matched(&publisher).await;
             let sent_first = publish(&publisher, [1]).await;
             let _stored = journal
@@ -1259,8 +1305,12 @@ fn a_replayable_topic_actor_recovers_gaps_and_restarts_on_a_constrained_worker_s
             unmatched(&publisher).await;
 
             let missed = publish(&publisher, 2..=3).await;
-            let second = deployment
-                .subscriber()
+            let mut second = App::begin()
+                .test_identity(deployment.subscriber())
+                .open()
+                .await
+                .expect("the second subscriber starts");
+            let ledger = second
                 .actor(
                     Ledger::new(&journal)
                         .poisoned_at(4, 1)
@@ -1272,14 +1322,13 @@ fn a_replayable_topic_actor_recovers_gaps_and_restarts_on_a_constrained_worker_s
                         )
                         .on_notice(Ledger::on_notice),
                 )
-                .start()
                 .await
                 .expect("the second subscriber starts");
+            let second = second.ready().await.expect("the second subscriber starts");
             matched(&publisher).await;
             let _caught_up = journal.until(last_is(&Step::Committed(missed[1]))).await;
             let live = publish(&publisher, 4..=5).await;
             let _recovered = journal.until(last_is(&Step::Committed(live[1]))).await;
-            let ledger: ActorRef<Ledger> = second.actor();
             let numbers = ledger.numbers().await.expect("the ledger answers");
             assert_eq!(numbers, [4, 5]);
 

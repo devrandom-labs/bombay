@@ -103,19 +103,20 @@ const fn member<const SLOT: u8>() -> Member<SLOT> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_for_one_replaces_only_the_member_that_stopped() {
     let builds = Builds::default();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let group = app
         .supervisor(
             SupervisorGroup::one_for_one()
                 .actor_factory(builds.counting(0, member::<0>))
                 .actor_factory(builds.counting(1, member::<1>))
                 .actor_factory(builds.counting(2, member::<2>)),
         )
-        .start()
         .await
         .expect("the application starts");
-    let first = app.actor::<Member<0>, _>();
-    let second = app.actor::<Member<1>, _>();
-    let third = app.actor::<Member<2>, _>();
+    let app = app.ready().await.expect("the application starts");
+    let first = group.actor::<Member<0>, _>();
+    let second = group.actor::<Member<1>, _>();
+    let third = group.actor::<Member<2>, _>();
     assert_eq!(builds.read(), [1, 1, 1]);
     let first_recorded = first.record().await.ok();
     let second_recorded = second.record().await.ok();
@@ -183,7 +184,8 @@ impl Echo {
 async fn one_for_all_replaces_every_member_and_mutual_sibling_refs_stay_live() {
     let builds = Builds::default();
     let (ping_built, echo_built) = (builds.counter(0), builds.counter(1));
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let group = app
         .supervisor(
             SupervisorGroup::one_for_all()
                 // `Ping` names `Echo`, which is declared after it.
@@ -202,11 +204,11 @@ async fn one_for_all_replaces_every_member_and_mutual_sibling_refs_stay_live() {
                     }
                 }),
         )
-        .start()
         .await
         .expect("the application starts");
-    let ping = app.actor::<Ping, _>();
-    let echo = app.actor::<Echo, _>();
+    let app = app.ready().await.expect("the application starts");
+    let ping = group.actor::<Ping, _>();
+    let echo = group.actor::<Echo, _>();
     let first_echo = ping.hit_echo().await.ok();
     let second_echo = ping.hit_echo().await.ok();
     let first_ping = echo.hit_ping().await.ok();
@@ -283,7 +285,8 @@ impl Last {
 async fn rest_for_one_keeps_earlier_members_and_replaces_the_member_and_the_rest() {
     let builds = Builds::default();
     let (middle_built, last_built) = (builds.counter(1), builds.counter(2));
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let group = app
         .supervisor(
             SupervisorGroup::rest_for_one()
                 .actor_factory(builds.counting(0, member::<0>))
@@ -302,12 +305,12 @@ async fn rest_for_one_keeps_earlier_members_and_replaces_the_member_and_the_rest
                     }
                 }),
         )
-        .start()
         .await
         .expect("the application starts");
-    let first = app.actor::<Member<0>, _>();
-    let middle = app.actor::<Middle, _>();
-    let last = app.actor::<Last, _>();
+    let app = app.ready().await.expect("the application starts");
+    let first = group.actor::<Member<0>, _>();
+    let middle = group.actor::<Middle, _>();
+    let last = group.actor::<Last, _>();
     let first_recorded = first.record().await.ok();
     let middle_recorded = middle.record().await.ok();
     let last_recorded = last.record().await.ok();
@@ -383,17 +386,18 @@ async fn next_beats(received: &mut Receiver<u64>, count: usize) -> Vec<u64> {
 async fn periodic_members_tick_independently_and_one_restart_leaves_the_other_ticking() {
     let (steady, mut steady_beats) = beat::<0>();
     let (fragile, mut fragile_beats) = beat::<1>();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let group = app
         .supervisor(
             SupervisorGroup::one_for_one()
                 .actor(steady.every(BEAT, Beat::<0>::beat))
                 .actor(fragile.every(BEAT, Beat::<1>::beat)),
         )
-        .start()
         .await
         .expect("the application starts");
-    let steady = app.actor::<Beat<0>, _>();
-    let fragile = app.actor::<Beat<1>, _>();
+    let app = app.ready().await.expect("the application starts");
+    let steady = group.actor::<Beat<0>, _>();
+    let fragile = group.actor::<Beat<1>, _>();
 
     // Each member's own timer counts its own beats from one.
     assert_eq!(next_beats(&mut steady_beats, 3).await, [1, 2, 3]);
@@ -431,14 +435,14 @@ async fn periodic_members_tick_independently_and_one_restart_leaves_the_other_ti
 
 #[tokio::test]
 async fn a_group_that_repeats_an_actor_type_is_refused_before_anything_starts() {
-    let refused = App::new()
+    let mut app = App::begin().open().await.expect("the application opens");
+    let refused = app
         .supervisor(
             SupervisorGroup::one_for_one()
                 .actor(member::<0>())
                 .actor(member::<1>())
                 .actor(member::<0>()),
         )
-        .start()
         .await
         .expect_err("a repeated member is refused");
     let StartupError::DuplicateActor { actor, started } = refused else {
@@ -450,37 +454,41 @@ async fn a_group_that_repeats_an_actor_type_is_refused_before_anything_starts() 
 
 #[tokio::test]
 async fn a_group_member_that_repeats_a_registered_actor_is_refused_in_either_order() {
-    let after = App::new()
-        .actor(member::<1>())
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(member::<1>())
+        .await
+        .expect("the earlier registrations start");
+    let after = app
         .supervisor(
             SupervisorGroup::one_for_all()
                 .actor(member::<0>())
                 .actor(member::<1>()),
         )
-        .start()
         .await
         .expect_err("a member repeating an earlier actor is refused");
     let StartupError::DuplicateActor { actor, started } = after else {
         panic!("expected a duplicate actor, got {after:?}");
     };
     assert_eq!(actor, type_name::<Member<1>>());
-    assert_eq!(started.actors().len(), 0);
+    assert_eq!(started.actors().len(), 1);
 
-    let before = App::new()
-        .supervisor(
-            SupervisorGroup::one_for_all()
-                .actor(member::<0>())
-                .actor(member::<1>()),
-        )
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.supervisor(
+        SupervisorGroup::one_for_all()
+            .actor(member::<0>())
+            .actor(member::<1>()),
+    )
+    .await
+    .expect("the earlier registrations start");
+    let before = app
         .actor(member::<0>())
-        .start()
         .await
         .expect_err("an actor repeating an earlier member is refused");
     let StartupError::DuplicateActor { actor, started } = before else {
         panic!("expected a duplicate actor, got {before:?}");
     };
     assert_eq!(actor, type_name::<Member<0>>());
-    assert_eq!(started.actors().len(), 0);
+    assert_eq!(started.actors().len(), 1);
 }
 
 /// A member that counts each run that fails.
@@ -502,7 +510,8 @@ async fn a_group_stops_the_app_once_its_restart_limit_is_exceeded() {
     let builds = Builds::default();
     let failed = Arc::new(AtomicU64::new(0));
     let one_restart = NonZeroUsize::new(1).expect("one is not zero");
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let group = app
         .supervisor(
             SupervisorGroup::one_for_one()
                 .restart_limit(one_restart, Duration::from_secs(60))
@@ -511,10 +520,10 @@ async fn a_group_stops_the_app_once_its_restart_limit_is_exceeded() {
                     failed: Arc::clone(&failed),
                 }),
         )
-        .start()
         .await
         .expect("the application starts");
-    let fragile = app.actor::<Fragile, _>();
+    let app = app.ready().await.expect("the application starts");
+    let fragile = group.actor::<Fragile, _>();
 
     let stopped = app.stopped();
     tokio::pin!(stopped);
@@ -544,13 +553,13 @@ async fn a_group_stops_the_app_once_its_restart_limit_is_exceeded() {
 #[tokio::test]
 async fn a_restart_limit_no_supervisor_counts_is_refused_before_anything_starts() {
     let uncountable = NonZeroUsize::MAX;
-    let refused = App::new()
+    let mut app = App::begin().open().await.expect("the application opens");
+    let refused = app
         .supervisor(
             SupervisorGroup::one_for_one()
                 .restart_limit(uncountable, Duration::from_secs(1))
                 .actor(member::<0>()),
         )
-        .start()
         .await
         .expect_err("the limit is refused");
     let StartupError::UncountableRestarts {
@@ -580,8 +589,12 @@ impl Outsider {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_members_resolve_from_later_registrations_and_a_group_resolves_earlier_actors() {
     let builds = Builds::default();
-    let prepared = App::new()
+    let mut prepared = App::begin().open().await.expect("the application starts");
+    let earlier = prepared
         .actor(member::<1>())
+        .await
+        .expect("the application starts");
+    let group = prepared
         .supervisor(
             SupervisorGroup::rest_for_one()
                 .actor_factory(builds.counting(0, member::<0>))
@@ -590,33 +603,33 @@ async fn group_members_resolve_from_later_registrations_and_a_group_resolves_ear
                     count: 0,
                 }),
         )
-        // A later registration resolves a member by its own type.
-        .actor_with(|context| Outsider {
-            middle: context.actor::<Middle, _>(),
-        })
-        // A group built at startup resolves an actor registered before it.
-        .actor_with(|context| {
-            let earlier = context.actor::<Member<1>, _>();
-            SupervisorGroup::one_for_one().actor_factory(move || Relay {
-                earlier: earlier.clone(),
-            })
-        })
-        .start()
         .await
         .expect("the application starts");
+    let outsider = prepared
+        .actor(Outsider {
+            middle: group.actor::<Middle, _>(),
+        })
+        .await
+        .expect("the application starts");
+    let relay = prepared
+        .supervisor(SupervisorGroup::one_for_one().actor_factory({
+            let earlier = earlier.clone();
+            move || Relay {
+                earlier: earlier.clone(),
+            }
+        }))
+        .await
+        .expect("the application starts");
+    let prepared = prepared.ready().await.expect("the application starts");
     assert_eq!(builds.read(), [1, 0, 0]);
 
-    let through_outsider = prepared
-        .actor::<Outsider, _>()
-        .middle()
-        .await
-        .expect("the outsider answers");
+    let through_outsider = outsider.middle().await.expect("the outsider answers");
     let recorded_middle = through_outsider.record().await.ok();
     assert_eq!(recorded_middle, Some(1));
-    assert_eq!(prepared.actor::<Middle, _>().count().await.ok(), Some(1));
-    let recorded_earlier = prepared.actor::<Relay, _>().record_earlier().await.ok();
+    assert_eq!(group.actor::<Middle, _>().count().await.ok(), Some(1));
+    let recorded_earlier = relay.actor::<Relay, _>().record_earlier().await.ok();
     assert_eq!(recorded_earlier, Some(Some(1)));
-    assert_eq!(prepared.actor::<Member<1>, _>().count().await.ok(), Some(1));
+    assert_eq!(earlier.count().await.ok(), Some(1));
     let report = retired_clean(prepared).await;
     // One root each for the lone actor, the outsider and the two groups.
     assert_eq!(report.actors().len(), 4);
@@ -637,7 +650,11 @@ impl Relay {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_member_one_for_all_recovers_three_times_by_default() {
-    let app = App::new()
+    let mut app = App::begin()
+        .open()
+        .await
+        .expect("4-member one_for_all starts");
+    let group = app
         .supervisor(
             SupervisorGroup::one_for_all()
                 .actor(member::<0>())
@@ -645,11 +662,11 @@ async fn four_member_one_for_all_recovers_three_times_by_default() {
                 .actor(member::<2>())
                 .actor(member::<3>()),
         )
-        .start()
         .await
         .expect("4-member one_for_all starts");
-    let first = app.actor::<Member<0>, _>();
-    let fourth = app.actor::<Member<3>, _>();
+    let app = app.ready().await.expect("4-member one_for_all starts");
+    let first = group.actor::<Member<0>, _>();
+    let fourth = group.actor::<Member<3>, _>();
     for recovery in 0_u64..3 {
         let recorded = fourth.record().await.ok();
         assert_eq!(recorded, Some(1));
@@ -657,7 +674,7 @@ async fn four_member_one_for_all_recovers_three_times_by_default() {
         assert!(matches!(failed_call, Err(LocalCallError::Unanswered)));
         let expected_restarts = (recovery + 1) * 4;
         within(async {
-            while app.inspect().nodes[0].restarts < expected_restarts {
+            while app.supervision_tree().nodes[0].restarts < expected_restarts {
                 tokio::task::yield_now().await;
             }
         })
@@ -676,8 +693,8 @@ async fn four_member_one_for_all_recovers_three_times_by_default() {
         }
     })
     .await;
-    assert_eq!(app.inspect().nodes[0].restarts, 12);
-    assert_eq!(app.inspect().nodes[0].failures, 4);
+    assert_eq!(app.supervision_tree().nodes[0].restarts, 12);
+    assert_eq!(app.supervision_tree().nodes[0].failures, 4);
     let _report = retired(app).await;
 }
 
@@ -685,7 +702,11 @@ async fn four_member_one_for_all_recovers_three_times_by_default() {
 async fn four_member_rest_for_one_recovers_three_times_by_default() {
     // 4-member rest_for_one: first member recovers 3 full cascades; tail member
     // under restart_limit(1, 60s) recovers 4 single-tail replacements and stops on the 5th.
-    let cascade = App::new()
+    let mut cascade = App::begin()
+        .open()
+        .await
+        .expect("4-member rest_for_one starts");
+    let group = cascade
         .supervisor(
             SupervisorGroup::rest_for_one()
                 .actor(member::<0>())
@@ -693,11 +714,11 @@ async fn four_member_rest_for_one_recovers_three_times_by_default() {
                 .actor(member::<2>())
                 .actor(member::<3>()),
         )
-        .start()
         .await
         .expect("4-member rest_for_one starts");
-    let head = cascade.actor::<Member<0>, _>();
-    let tail = cascade.actor::<Member<3>, _>();
+    let cascade = cascade.ready().await.expect("4-member rest_for_one starts");
+    let head = group.actor::<Member<0>, _>();
+    let tail = group.actor::<Member<3>, _>();
     for recovery in 0_u64..3 {
         let recorded = tail.record().await.ok();
         assert_eq!(recorded, Some(1));
@@ -705,7 +726,7 @@ async fn four_member_rest_for_one_recovers_three_times_by_default() {
         assert!(matches!(failed_call, Err(LocalCallError::Unanswered)));
         let expected_restarts = (recovery + 1) * 4;
         within(async {
-            while cascade.inspect().nodes[0].restarts < expected_restarts {
+            while cascade.supervision_tree().nodes[0].restarts < expected_restarts {
                 tokio::task::yield_now().await;
             }
         })
@@ -724,12 +745,16 @@ async fn four_member_rest_for_one_recovers_three_times_by_default() {
         }
     })
     .await;
-    assert_eq!(cascade.inspect().nodes[0].restarts, 12);
-    assert_eq!(cascade.inspect().nodes[0].failures, 4);
+    assert_eq!(cascade.supervision_tree().nodes[0].restarts, 12);
+    assert_eq!(cascade.supervision_tree().nodes[0].failures, 4);
     let _report = retired(cascade).await;
 
     let one_recovery = NonZeroUsize::new(1).expect("non-zero");
-    let tail_bound = App::new()
+    let mut tail_bound = App::begin()
+        .open()
+        .await
+        .expect("4-member rest_for_one with limit 1 starts");
+    let group = tail_bound
         .supervisor(
             SupervisorGroup::rest_for_one()
                 .restart_limit(one_recovery, Duration::from_secs(60))
@@ -738,10 +763,13 @@ async fn four_member_rest_for_one_recovers_three_times_by_default() {
                 .actor(member::<2>())
                 .actor(member::<3>()),
         )
-        .start()
         .await
         .expect("4-member rest_for_one with limit 1 starts");
-    let tail_only = tail_bound.actor::<Member<3>, _>();
+    let tail_bound = tail_bound
+        .ready()
+        .await
+        .expect("4-member rest_for_one with limit 1 starts");
+    let tail_only = group.actor::<Member<3>, _>();
     for replacement in 0_u64..4 {
         let recorded = tail_only.record().await.ok();
         assert_eq!(recorded, Some(1));
@@ -749,7 +777,7 @@ async fn four_member_rest_for_one_recovers_three_times_by_default() {
         assert!(matches!(failed_call, Err(LocalCallError::Unanswered)));
         let expected_restarts = replacement + 1;
         within(async {
-            while tail_bound.inspect().nodes[0].restarts < expected_restarts {
+            while tail_bound.supervision_tree().nodes[0].restarts < expected_restarts {
                 tokio::task::yield_now().await;
             }
         })
@@ -768,8 +796,8 @@ async fn four_member_rest_for_one_recovers_three_times_by_default() {
         }
     })
     .await;
-    assert_eq!(tail_bound.inspect().nodes[0].restarts, 4);
-    assert_eq!(tail_bound.inspect().nodes[0].failures, 5);
+    assert_eq!(tail_bound.supervision_tree().nodes[0].restarts, 4);
+    assert_eq!(tail_bound.supervision_tree().nodes[0].failures, 5);
     let _report = retired(tail_bound).await;
 }
 
@@ -777,14 +805,14 @@ async fn four_member_rest_for_one_recovers_three_times_by_default() {
 async fn scaled_group_restart_limit_overflowing_u32_is_refused_and_rolls_back_earlier_actors() {
     let half_u32_plus_one =
         NonZeroUsize::new((u32::MAX as usize / 2) + 1).expect("positive restart limit");
-    let direct_refused = App::new()
+    let mut app = App::begin().open().await.expect("the application opens");
+    let direct_refused = app
         .supervisor(
             SupervisorGroup::one_for_all()
                 .restart_limit(half_u32_plus_one, Duration::from_secs(5))
                 .actor(member::<0>())
                 .actor(member::<1>()),
         )
-        .start()
         .await
         .expect_err("scaled budget > u32::MAX must fail check before startup");
     let StartupError::UncountableRestarts {
@@ -799,15 +827,17 @@ async fn scaled_group_restart_limit_overflowing_u32_is_refused_and_rolls_back_ea
     assert_eq!(started.actors().len(), 0);
 
     // Deferred group check refusal retires earlier started registrations.
-    let deferred_refused = App::new()
-        .actor(member::<2>())
-        .actor_with(move |_ctx| {
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(member::<2>())
+        .await
+        .expect("the earlier actor starts");
+    let deferred_refused = app
+        .supervisor(
             SupervisorGroup::one_for_all()
                 .restart_limit(half_u32_plus_one, Duration::from_secs(5))
                 .actor(member::<0>())
-                .actor(member::<1>())
-        })
-        .start()
+                .actor(member::<1>()),
+        )
         .await
         .expect_err("deferred group refusal must roll back earlier actor");
     let StartupError::UncountableRestarts { started, .. } = deferred_refused else {
@@ -869,11 +899,9 @@ async fn group_members_start_and_recover_sequentially_in_declaration_order_and_f
     assert!(debug_text.contains("FromFactory"));
     assert!(debug_text.contains("FromGroup"));
 
-    let app = App::new()
-        .supervisor(group)
-        .start()
-        .await
-        .expect("ordered group starts");
+    let mut app = App::begin().open().await.expect("ordered group starts");
+    let group = app.supervisor(group).await.expect("ordered group starts");
+    let app = app.ready().await.expect("ordered group starts");
     let initial = [
         within(rx.recv()).await.expect("slot 0"),
         within(rx.recv()).await.expect("slot 1"),
@@ -881,7 +909,7 @@ async fn group_members_start_and_recover_sequentially_in_declaration_order_and_f
     ];
     assert_eq!(initial, [0, 1, 2]);
 
-    let failed_call = app.actor::<OrderedMember<2>, _>().fail().await;
+    let failed_call = group.actor::<OrderedMember<2>, _>().fail().await;
     assert!(matches!(failed_call, Err(LocalCallError::Unanswered)));
     let recovered = [
         within(rx.recv()).await.expect("recovered slot 0"),

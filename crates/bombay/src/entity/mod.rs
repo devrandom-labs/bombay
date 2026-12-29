@@ -54,6 +54,7 @@ pub use retirement::{
     EntityShutdown, EntityShutdownDisposition, FailedRetirement, FamilyRetirement,
     FamilyRetirementParts, UnsettledEntity,
 };
+pub(crate) use runtime::EntityStanding;
 pub use runtime::{
     Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, FenceFailure,
     LocalEntityRuntime, Passivation, Residency, Revocation,

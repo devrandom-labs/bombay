@@ -24,6 +24,10 @@ use crate::ports::job::PersistentClock;
 /// How long an expired row may stay before a sweep looks for it.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
+/// How far the clocks of two nodes may differ. A row that this node sees as expired may
+/// still be live at another one, which must not lose it.
+const MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
+
 /// Sweeps one [`DurableState`](super::DurableState) family's table.
 pub(crate) struct StateSweeper {
     table: TableRoute,
@@ -95,7 +99,7 @@ impl StateSweeper {
         &self,
         after: Option<ExpiredCursor>,
     ) -> Result<Option<ExpiredCursor>, Setback> {
-        let now = expiry_of(self.clock.now());
+        let now = expiry_of(self.clock.passed_everywhere(MAX_CLOCK_SKEW));
         let page = self
             .table
             .scan_expired(now, after, self.page)

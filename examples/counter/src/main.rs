@@ -24,8 +24,9 @@ impl Counter {
 
 #[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
-    let app = App::new().actor(Counter::default()).start().await?;
-    let counter: ActorRef<Counter> = app.actor();
+    let mut app = App::begin().open().await?;
+    let counter = app.actor(Counter::default()).await?;
+    let app = app.ready().await?;
 
     assert_eq!(counter.increment(2).await?, 2);
     assert_eq!(counter.increment(3).await?, 5);

@@ -11,7 +11,6 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::sync::Arc;
 
-use bombay_durable_drivers::memory::InMemoryStore;
 use mnesis_store::bytes::Bytes;
 use mnesis_store::{Decode, Encode, PersistedEnvelope, StreamKey};
 use parking_lot::Mutex;
@@ -19,15 +18,13 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-use crate::HostedJobQueue;
 use crate::application::{App, RunningApp};
 use crate::domain::durable::StreamVersion;
 use crate::domain::placement::{MigrationGateRefusal, QuiescenceRefusal};
 use crate::durable::placement::{FenceRefusal, InMemoryAssignmentError, PlacementClaim};
 use crate::durable::{
-    AuthorityError, ConfiguredStore, EntityError, FedBy, Handled, HostingEpoch, IntakeStart,
-    JobChange, JobDraft, JobQueue, JobQueueHosting, JobRefusal, JobSource, ProjectedEvent,
-    QuiesceError, Resolution, StoreConfig,
+    AuthorityError, EntityError, Handled, HostingEpoch, IntakeStart, JobChange, JobDraft, JobQueue,
+    JobQueueHosting, JobRefusal, JobSource, ProjectedEvent, QuiesceError, Resolution, StoreConfig,
 };
 use crate::ports::job::{
     JobAttempt, JobDelivery, JobId, JobOrigin, JobOutcome, JobPhase, JobQueueSchema, JobRow,
@@ -57,20 +54,6 @@ const IDLE_SCANS: Duration = Duration::from_millis(1_200);
 /// A lease that the paused runner renews, and so loses, while the test waits.
 const SHORT_LEASE: Duration = Duration::from_millis(400);
 const SHORT_SKEW: Duration = Duration::from_millis(50);
-
-type WalletQueueApp = RunningApp<
-    (
-        HostedJobQueue<
-            WalletJobs,
-            WalletWorker,
-            (FedBy<Wallet<String>, WalletSource>, ()),
-            InMemoryStore,
-            OwnedCodec,
-        >,
-        (),
-    ),
-    ConfiguredStore<InMemoryStore, OwnedCodec>,
->;
 
 fn hosting(value: u64) -> HostingEpoch {
     HostingEpoch::new(attempt(value))
@@ -384,17 +367,14 @@ impl QueueSetup {
 /// One host's runner of the shared queue. It runs one job at a time, so a paused attempt keeps it
 /// from claiming anything else.
 struct HostQueue {
-    app: WalletQueueApp,
+    app: RunningApp,
+    queue: JobQueue<WalletJobs>,
     log: Arc<DeliveryLog>,
 }
 
 impl HostQueue {
-    fn queue(&self) -> JobQueue<WalletJobs> {
-        self.app.job_queue::<WalletJobs, _>()
-    }
-
     async fn row(&self, id: &JobId) -> Option<JobRow> {
-        self.queue()
+        self.queue
             .status(id)
             .await
             .expect("the row reads")
@@ -468,23 +448,27 @@ impl PlannedScenario {
             pause: setup.pause,
             log: Arc::clone(&log),
         };
-        let app = App::new()
+        let mut app = App::begin()
             .store(
                 StoreConfig::new(self.raw.clone())
                     .codec(OwnedCodec)
                     .namespace(namespace()),
             )
+            .open()
+            .await
+            .expect("the queue starts");
+        let queue = app
             .job_queue(
                 JobQueueHosting::new(worker, setup.timings)
-                    .fed_by::<Wallet<String>, _>(setup.source)
+                    .fed_by_family::<Wallet<String>, _>(namespace().family().clone(), setup.source)
                     .intake_start(IntakeStart::Beginning)
                     .max_running(NonZeroUsize::MIN)
                     .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("the queue starts");
-        HostQueue { app, log }
+        let app = app.ready().await.expect("the queue starts");
+        HostQueue { app, queue, log }
     }
 
     /// REPLACEMENT applies the timer once at epoch 2 in the attempt and after the history that

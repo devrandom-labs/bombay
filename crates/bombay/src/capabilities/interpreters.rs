@@ -286,7 +286,7 @@ where
             if tasks.len() >= self.mailbox_capacity.get() {
                 *received = input
                     .take()
-                    .map(|item| ItemSettlement::Rejected { item, reason: () });
+                    .map(|item| self.keep_refused(ItemSettlement::Rejected { item, reason: () }));
                 return;
             }
             // Keep the request in the outer loan if provider preparation unwinds.
@@ -346,7 +346,7 @@ where
                 .expect("live activation tasks remain installed");
             let settlement =
                 port.interpret_command(command, &self.control, tasks, self.mailbox_capacity);
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -396,7 +396,7 @@ where
                 .expect("live activation tasks remain installed");
             let settlement =
                 port.interpret_command(command, &self.control, tasks, self.mailbox_capacity);
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -414,7 +414,7 @@ pub(crate) struct CustodyTask<R> {
 }
 
 impl<R> CustodyTask<R> {
-    #[cfg(feature = "durable")]
+    #[cfg(any(feature = "durable", feature = "remote"))]
     pub(crate) const fn new(runnable: R) -> Self {
         Self {
             runnable: Some(runnable),

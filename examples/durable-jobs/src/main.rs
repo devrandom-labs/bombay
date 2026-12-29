@@ -105,31 +105,29 @@ impl JobWorker<Payouts> for Payer {
 #[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
     let timings = JobTimings::standard(Duration::from_secs(30))?;
-    let app = App::new()
-        .store(InMemoryStore::new())
-        .actor(Account)
+    let store = InMemoryStore::new();
+    let mut app = App::begin().store(store).open().await?;
+    let accounts = app.entity(Account).await?;
+    let statements = app
         .durable_state(DurableStateHosting::<Statement>::new())
-        .pubsub(PubSubHosting::<String, u64>::default())
-        .job_queue_with(move |started| {
-            let payer = Payer {
-                accounts: started.entities(),
-                statements: started.durable_states(),
-                hub: started.pubsub(),
-            };
-            JobQueueHosting::<Payouts, _>::new(payer, timings)
-        })
-        .start()
         .await?;
+    let hub = app.pubsub(PubSubHosting::<String, u64>::default()).await?;
+    let payer = Payer {
+        accounts,
+        statements: statements.clone(),
+        hub: hub.clone(),
+    };
+    let payouts = app
+        .job_queue(JobQueueHosting::<Payouts, _>::new(payer, timings))
+        .await?;
+    let app = app.ready().await?;
 
-    let hub: PubSubRef<String, u64> = app.pubsub();
     let to = String::from("alice");
     let mut balances = hub.subscribe(to.clone(), NonZeroUsize::MIN).await?;
-    let payouts: JobQueue<Payouts> = app.job_queue();
     let queued = payouts.enqueue(JobDraft::new(Payout { to, cents: 500 }));
     assert!(matches!(queued.await?, Enqueued::Created(_)));
     let announced = timeout(Duration::from_secs(10), balances.recv()).await?;
     let balance = announced.expect("the hub is running").value;
-    let statements: StateEntities<Statement> = app.durable_states();
     let stored = statements.get("alice").read().await?;
     assert_eq!((balance, stored), (500, Some(Statement(500))));
     println!("alice holds {balance} cents");

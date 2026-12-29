@@ -1,8 +1,6 @@
 use core::convert::Infallible;
 
-use bombay::HostedAggregate;
-use bombay::durable::{ConfiguredStore, DurableStoreBackend};
-use bombay::prelude::RunningApp;
+use bombay::prelude::{Entities, EntityRef};
 use mnesis::{AggregateState, DomainEvent};
 use serde::{Deserialize, Serialize};
 
@@ -32,15 +30,12 @@ struct Counter;
 #[mnesis::aggregate(state = Total, error = Infallible, id = String)]
 struct Unregistered;
 
-type Running<Backend> =
-    RunningApp<(HostedAggregate<Counter, Backend>, ()), ConfiguredStore<Backend>>;
-
-fn registered<Backend: DurableStoreBackend>(app: &Running<Backend>) {
-    let _counter = app.entity::<Counter, _>("counter");
+fn registered(counters: &Entities<Counter>) {
+    let _counter: EntityRef<Counter> = counters.get("counter");
 }
 
-fn unregistered<Backend: DurableStoreBackend>(app: &Running<Backend>) {
-    let _missing = app.entity::<Unregistered, _>("missing");
+fn unregistered(counters: &Entities<Counter>) {
+    let _missing: EntityRef<Unregistered> = counters.get("missing");
 }
 
 fn main() {}

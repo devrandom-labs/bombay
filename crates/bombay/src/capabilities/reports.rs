@@ -55,7 +55,7 @@ where
                     reason: ParentReportReason::ClosedParentControlLane,
                 },
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -90,7 +90,7 @@ where
                 self.terminal_reports.report_outcome(request);
                 ItemSettlement::Accepted(())
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -123,15 +123,8 @@ where
             let Some(request) = input.take() else {
                 return;
             };
-            let settlement = {
-                match self.control.send(request.into_event()) {
-                    Ok(()) => ItemSettlement::Accepted(()),
-                    Err(ControlClosed(_)) => {
-                        unreachable!("the actor control lane remains live while its effects commit")
-                    }
-                }
-            };
-            *received = Some(settlement);
+            self.send_to_self(request.into_event());
+            *received = Some(ItemSettlement::Accepted(()));
         }
     }
 }

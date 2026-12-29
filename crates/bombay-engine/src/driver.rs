@@ -627,8 +627,10 @@ where
                     return;
                 }
             }
-            Some((_, SettlementTurn::Retained(_))) => {
-                unreachable!("retained source rows are not selected")
+            Some((index, retained @ SettlementTurn::Retained(_))) => {
+                self.settlements.insert(index, retained);
+                self.reject(DriverError::InterpreterContractFailed);
+                return;
             }
             None if matches!(self.phase, ExecutionPhase::SettlingInitialization) => {
                 self.publish_initialization();

@@ -9,15 +9,14 @@ use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use behavior::{Behavior, Never, NoBirths, SumBehavior};
+use behavior::{Behavior, Here, Inside, Never, NoBirths, SumBehavior};
 use behavior_actors::StopOnShutdown;
 pub use behavior_actors::supervisor::roster::Strategy as SupervisionStrategy;
 
 use roster::SharedProtocol;
-pub use roster::{GroupContext, GroupRoster, HasPeer, MorePeers, OnePeer};
-pub use start::{InGroup, SupervisorGroupRegistration};
+pub use roster::{GroupContext, GroupRoster, HasPeer, MorePeers, OnePeer, SupervisorGroupRef};
 
-use super::actor::{BehaviorOf, MethodActor, MethodCalls, ProtocolOf, RegisteredActor};
+use super::actor::{ActorRef, BehaviorOf, MethodActor, MethodCalls, ProtocolOf, RegisteredActor};
 use super::periodic::{PeriodicActor, PeriodicMember, TickAction};
 use super::registration::StartupRefusal;
 use super::supervision::RestartBudget;
@@ -37,7 +36,7 @@ pub struct EmptySupervisorGroup {
 }
 
 /// Several actors restarted together, registered with
-/// [`App::supervisor`](crate::App::supervisor).
+/// [`OpenApp::supervisor`](crate::OpenApp::supervisor).
 ///
 /// Members start and recover one at a time in declaration order, so an
 /// earlier member is ready before the next member begins starting. Each is
@@ -54,7 +53,10 @@ pub struct EmptySupervisorGroup {
 /// A member is replaced after it stops for any reason, including a method
 /// that panics. Calls a member received and did not answer, and calls that
 /// arrive while it has no ready replacement, end as
-/// [`LocalCallError::Unanswered`](crate::LocalCallError::Unanswered). When
+/// [`LocalCallError::Unanswered`](crate::LocalCallError::Unanswered). Every
+/// member one recovery replaces stops taking calls once its replacement is
+/// built, also one whose turn has not come, so a replacement never reaches
+/// the worker of a peer that is replaced with it. When
 /// restarts exceed the limit the whole group stops, which
 /// [`RunningApp::stopped`](crate::RunningApp::stopped) observes. The limit
 /// is checked once the replacements are built, so a factory or
@@ -84,7 +86,8 @@ pub struct EmptySupervisorGroup {
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let app = App::new()
+/// let mut app = App::begin().open().await?;
+/// let group = app
 ///     .supervisor(
 ///         SupervisorGroup::rest_for_one()
 ///             .actor(Sessions)
@@ -92,9 +95,10 @@ pub struct EmptySupervisorGroup {
 ///                 sessions: group.actor::<Sessions, _>(),
 ///             }),
 ///     )
-///     .start()
 ///     .await?;
-/// assert_eq!(app.actor::<Sessions, _>().open().await?, 7);
+/// let sessions = group.actor::<Sessions, _>();
+/// let app = app.ready().await?;
+/// assert_eq!(sessions.open().await?, 7);
 /// app.shutdown().await?;
 /// # Ok(())
 /// # }
@@ -431,10 +435,52 @@ impl<Member, Build, All> fmt::Debug for FromGroup<Member, Build, All> {
     }
 }
 
+/// A member built from a reference to its `Peer` at `Index` on every start.
+pub(crate) struct FromPeer<Member, Peer, Index, Build> {
+    build: Build,
+    member: PhantomData<fn(Peer, Index) -> Member>,
+}
+
+impl<Member, Peer, Index, Build> FromPeer<Member, Peer, Index, Build> {
+    const fn new(build: Build) -> Self {
+        Self {
+            build,
+            member: PhantomData,
+        }
+    }
+}
+
+/// The members of two actors that each hold a reference to the other.
+pub(crate) type CyclicMembers<First, Second, BuildFirst, BuildSecond> = NextMember<
+    FromPeer<Second, First, Inside<Here>, BuildSecond>,
+    FirstMember<FromPeer<First, Second, Here, BuildFirst>>,
+>;
+
+/// The roster of two actors that each hold a reference to the other.
+pub(crate) type CyclicRoster<First, Second> = MorePeers<Second, OnePeer<First>>;
+
+/// The group of two actors built from references to each other.
+pub(crate) const fn cyclic<First, Second, BuildFirst, BuildSecond>(
+    first: BuildFirst,
+    second: BuildSecond,
+) -> SupervisorGroup<CyclicMembers<First, Second, BuildFirst, BuildSecond>> {
+    let EmptySupervisorGroup { strategy, restarts } = EmptySupervisorGroup::one_for_one();
+    SupervisorGroup {
+        strategy,
+        restarts,
+        members: NextMember {
+            recipe: FromPeer::new(second),
+            earlier: FirstMember {
+                recipe: FromPeer::new(first),
+            },
+        },
+    }
+}
+
 /// What [`SupervisorGroup::actor`] accepts as one member: a `#[bombay::actor]`
 /// method actor or a [`PeriodicActor`], which keeps its timer.
 ///
-/// Raw `FinalizeOnShutdown` behaviors can register directly on [`App`](crate::App),
+/// Raw `FinalizeOnShutdown` behaviors can register directly on an [`OpenApp`](crate::OpenApp),
 ///
 /// ```no_run
 /// use bombay::behavior::{Actions, BehaviorActed, Never};
@@ -449,7 +495,11 @@ impl<Member, Build, All> fmt::Debug for FromGroup<Member, Build, All> {
 ///     }
 /// }
 ///
-/// let _app = App::new().actor(Raw.finalize_on_shutdown(|_raw, _req| Actions::stop()));
+/// # async fn register(app: &mut OpenApp) -> Result<(), StartupError> {
+/// app.actor(Raw.finalize_on_shutdown(|_raw, _req| Actions::stop()))
+///     .await?;
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// whereas [`SupervisorGroup`] rejects them at compile time because a group's
@@ -479,18 +529,12 @@ impl<Member, Build, All> fmt::Debug for FromGroup<Member, Build, All> {
     message = "`{Self}` cannot be a member of a supervisor group",
     label = "not a `#[bombay::actor]` or a periodic actor"
 )]
-#[allow(
-    private_bounds,
-    reason = "only the runtime turns a member into the behavior its group runs"
-)]
-pub trait GroupMember: StartMember {}
-
-impl<Member: StartMember> GroupMember for Member {}
-
-pub(crate) trait StartMember: Send + 'static {
+pub trait GroupMember {
     /// The actor type this member is looked up by.
     type Actor: RegisteredActor;
+}
 
+pub(crate) trait StartMember: GroupMember + Send + 'static {
     /// The behavior one start of this member runs.
     type Member: Behavior<Protocol = ProtocolOf<Self::Actor>, Ph = Never, Birth = NoBirths>
         + Send
@@ -499,17 +543,33 @@ pub(crate) trait StartMember: Send + 'static {
     fn into_member(self) -> Self::Member;
 }
 
-impl<A> StartMember for A
+impl<A> GroupMember for A
 where
     A: MethodCalls + RegisteredActor<Behavior = StopOnShutdown<MethodActor<Self>>>,
     BehaviorOf<Self>: Behavior<Ph = Never, Birth = NoBirths>,
 {
     type Actor = Self;
+}
+
+impl<A> StartMember for A
+where
+    A: MethodCalls + RegisteredActor<Behavior = StopOnShutdown<MethodActor<Self>>>,
+    BehaviorOf<Self>: Behavior<Ph = Never, Birth = NoBirths>,
+{
     type Member = BehaviorOf<Self>;
 
     fn into_member(self) -> BehaviorOf<Self> {
         self.into_behavior()
     }
+}
+
+impl<A, Tick> GroupMember for PeriodicActor<A, Tick>
+where
+    A: MethodCalls + RegisteredActor,
+    Tick: TickAction<A>,
+    PeriodicMember<A, Tick>: Behavior<Protocol = ProtocolOf<A>, Ph = Never, Birth = NoBirths>,
+{
+    type Actor = A;
 }
 
 impl<A, Tick> StartMember for PeriodicActor<A, Tick>
@@ -518,7 +578,6 @@ where
     Tick: TickAction<A>,
     PeriodicMember<A, Tick>: Behavior<Protocol = ProtocolOf<A>, Ph = Never, Birth = NoBirths>,
 {
-    type Actor = A;
     type Member = PeriodicMember<A, Tick>;
 
     fn into_member(self) -> PeriodicMember<A, Tick> {
@@ -528,8 +587,8 @@ where
 
 /// Names the member a recipe builds without naming the group it is built
 /// for, so a group's roster is known before any recipe is checked against it.
-pub(crate) trait RecipeOf: Send + 'static {
-    type Member: StartMember;
+pub trait RecipeOf: Send + 'static {
+    type Member: GroupMember;
 }
 
 impl<Member: StartMember + Clone> RecipeOf for Declared<Member> {
@@ -553,8 +612,18 @@ where
     type Member = Member;
 }
 
+impl<Member, Peer, Index, Build> RecipeOf for FromPeer<Member, Peer, Index, Build>
+where
+    Member: StartMember,
+    Peer: 'static,
+    Index: 'static,
+    Build: Send + 'static,
+{
+    type Member = Member;
+}
+
 /// Builds one member for a group whose roster is `All`.
-pub(crate) trait MemberRecipe<All: GroupRoster>: RecipeOf {
+pub(crate) trait MemberRecipe<All: GroupRoster>: RecipeOf<Member: StartMember> {
     fn fresh(&self, group: &GroupContext<'_, All>) -> Self::Member;
 }
 
@@ -590,11 +659,24 @@ where
     }
 }
 
-type ActorOf<Recipe> = <<Recipe as RecipeOf>::Member as StartMember>::Actor;
+impl<Member, Peer, Index, Build, All> MemberRecipe<All> for FromPeer<Member, Peer, Index, Build>
+where
+    Member: StartMember,
+    Peer: RegisteredActor,
+    Index: 'static,
+    Build: Fn(ActorRef<Peer>) -> Member + Send + 'static,
+    All: GroupRoster + HasPeer<Peer, Index>,
+{
+    fn fresh(&self, group: &GroupContext<'_, All>) -> Member {
+        (self.build)(group.actor::<Peer, Index>())
+    }
+}
+
+pub type ActorOf<Recipe> = <<Recipe as RecipeOf>::Member as GroupMember>::Actor;
 type MemberOf<Recipe> = <<Recipe as RecipeOf>::Member as StartMember>::Member;
 
 /// The roster a member list declares.
-pub(crate) trait MemberList: Send + 'static {
+pub trait MemberList: Send + 'static {
     type Roster: GroupRoster;
 }
 
@@ -611,7 +693,7 @@ where
 }
 
 /// The roster a member list declares.
-pub(crate) type RosterOf<Members> = <Members as MemberList>::Roster;
+pub type RosterOf<Members> = <Members as MemberList>::Roster;
 
 /// Builds the behavior of any one role of a group whose roster is `All`.
 ///

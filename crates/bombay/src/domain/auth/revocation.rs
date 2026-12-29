@@ -4,7 +4,7 @@ use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
 
-use super::AuthorizationRefusal;
+use super::{AuthorizationRefusal, PrincipalAid};
 
 /// Revision of one issuer's authority. It is not a message sequence: a
 /// revocation raises the lowest revision that is still accepted.
@@ -188,6 +188,15 @@ impl<Key: Ord + Clone> RevocationFloors<Key> {
         self.entries.contains_key(key) || !self.overflow_floor.is_open()
     }
 
+    /// The floors as an immutable value that links are checked against.
+    #[must_use]
+    pub fn view(&self) -> RevocationView<Key> {
+        RevocationView {
+            entries: self.entries.clone(),
+            overflow_floor: self.overflow_floor,
+        }
+    }
+
     /// Report whether any floor was displaced.
     pub const fn state(&self) -> RevocationFloorState {
         if self.overflow_floor.is_open() {
@@ -197,5 +206,47 @@ impl<Key: Ord + Clone> RevocationFloors<Key> {
                 overflow_floor: self.overflow_floor,
             }
         }
+    }
+}
+
+/// The revocation floors at one moment, shared with everything that admits a peer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevocationView<Key = PrincipalAid> {
+    entries: BTreeMap<Key, AuthorityFloor>,
+    overflow_floor: AuthorityFloor,
+}
+
+impl<Key> Default for RevocationView<Key> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            overflow_floor: AuthorityFloor::OPEN,
+        }
+    }
+}
+
+impl<Key: Ord> RevocationView<Key> {
+    /// The lowest authority accepted for `key`, the shared overflow floor included.
+    pub fn floor(&self, key: &Key) -> AuthorityFloor {
+        self.entries
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+            .max(self.overflow_floor)
+    }
+
+    /// Whether no floor was ever raised, so that every key is accepted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.overflow_floor == AuthorityFloor::OPEN
+    }
+
+    /// Whether `key` is revoked for good.
+    ///
+    /// A link carries no authority revision, so a finite floor leaves the decision to the
+    /// requests on it, which do.
+    #[must_use]
+    pub fn is_revoked(&self, key: &Key) -> bool {
+        self.floor(key) == AuthorityFloor::Revoked
     }
 }

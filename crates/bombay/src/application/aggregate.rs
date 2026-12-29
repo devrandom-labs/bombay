@@ -3,25 +3,24 @@
 use core::any::type_name;
 use core::convert::Infallible;
 use core::fmt;
-use core::future::ready;
-use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use core::time::Duration;
 use std::sync::Arc;
 
-use behavior::{Here, Inside};
+use mnesis::Handle;
 use mnesis_store::JsonCodec;
 
-use super::custody::{FamilyNode, StoreClaim};
-use super::identity::ApplicationIdentity;
+use super::custody::FamilyNode;
+use super::durable_state::ShardGroupOpening;
+use super::follower::{FaultReporting, start_follower};
+use super::identity::{AppIdentity, ApplicationIdentity};
 use super::inspect::EntityFamilyKind;
-use super::registration::{
-    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
-use super::{App, AppIdentity, Custody, RunningApp};
+use super::registration::{EntryKey, Registration, StartEntry, StartupError, StartupRefusal};
+use super::store_claim::StoreClaim;
+use super::store_state::HasStore;
+use super::{Custody, OpenApp};
 use crate::domain::auth::ProtocolName;
 use crate::durable::family_port::{FamilyHandle, HostedFamily};
-use crate::durable::fault_escalation::needs_fault_withdrawal;
 use crate::durable::migration::MigrationSupport;
 use crate::durable::mnesis_port::{
     FamilyPort, IdOf, Mnesis, Streams, compute_stream_scope, resolve_aggregate_partition,
@@ -29,58 +28,34 @@ use crate::durable::mnesis_port::{
 use crate::durable::placement::Assignments;
 use crate::durable::replay::SnapshotPolicy;
 pub use crate::durable::replay::{BackendSnapshots, CustomSnapshots, NoSnapshots};
+use crate::durable::sharding::{
+    ForwardServer, ForwardTerms, ForwardedCommands, OfferedFamily, ShardLayout, ShardPlacement,
+};
 use crate::durable::{
-    ConfiguredStore, DurableStoreBackend, Entities, EntityRef, EventCodec, Hosted, IntoEventStore,
-    Namespace, NoMigration, ReadOnlyEntities, ReadOnlyEntityRef, StoreOf,
+    ConfiguredStore, DurableStoreBackend, Entities, EventCodec, Hosted, Namespace, NoMigration,
+    RoutedAggregate, RoutedCommand, ShardLeaseConfig, list_aggregate_command, wire_family,
 };
 use crate::entity::durable::DurableEntity;
 use crate::entity::{DirectoryConfig, EntityCapacity, InstalledEntityFamily};
 use crate::terminal::RetiredFamily;
 
-impl<Actors, Identity> App<Actors, (), Identity> {
-    /// Host this application's aggregates on one Mnesis event store.
-    ///
-    /// Accepts a raw backend such as `InMemoryStore`, a `mnesis_store::Store`,
-    /// or a [`StoreConfig`](crate::durable::StoreConfig) for a custom codec,
-    /// capacity or shared [`Namespace`](crate::durable::Namespace). When more
-    /// than one aggregate is registered on the same store, give each its own
-    /// family name with [`Hosted::family`](crate::durable::Hosted::family) (or
-    /// its own [`Hosted::namespace`](crate::durable::Hosted::namespace)).
-    /// `Kind` is always inferred.
-    pub fn store<S, Kind>(self, store: S) -> App<Actors, StoreOf<S, Kind>, Identity>
-    where
-        S: IntoEventStore<Kind>,
-    {
-        App {
-            actors: self.actors,
-            store: store.into_config().configure(),
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-}
-
-/// [`Registration`] kind of an `#[mnesis::aggregate]` on an application
-/// with a store.
-pub enum AggregateRegistration {}
-
-/// Per-aggregate hosting overrides for [`App::actor`](crate::App::actor):
+/// Per-aggregate hosting overrides for [`OpenApp::entity`](crate::OpenApp::entity):
 /// family isolation, namespace, resident capacity, directory shards, snapshot
 /// cadence and idle passivation.
-pub struct AggregateHosting<A, Snap = NoSnapshots> {
+pub struct AggregateHosting<A: Hosted, Snap = NoSnapshots> {
     family: Option<ProtocolName>,
     namespace: Option<Namespace>,
     directory: Option<DirectoryConfig>,
     capacity: Option<EntityCapacity>,
     idle_passivate_after: Option<Duration>,
     snapshots: Snap,
-    aggregate: PhantomData<fn() -> A>,
+    cluster: Option<ShardLeaseConfig>,
+    routed: ForwardedCommands<Entities<A>>,
 }
 
-impl<A> AggregateHosting<A> {
-    /// Begin customizing aggregate `A` before passing it to [`App::actor`](crate::App::actor).
+impl<A: Hosted> AggregateHosting<A> {
+    /// Begin customizing aggregate `A` before passing it to
+    /// [`OpenApp::entity`](crate::OpenApp::entity).
     #[must_use]
     pub fn new(_aggregate: A) -> Self {
         Self {
@@ -89,13 +64,14 @@ impl<A> AggregateHosting<A> {
             directory: None,
             capacity: None,
             idle_passivate_after: None,
+            cluster: None,
             snapshots: NoSnapshots,
-            aggregate: PhantomData,
+            routed: ForwardedCommands::none(),
         }
     }
 }
 
-impl<A, Snap> AggregateHosting<A, Snap> {
+impl<A: Hosted, Snap> AggregateHosting<A, Snap> {
     /// Isolate this aggregate's stream keys and placement scope under `family`.
     #[must_use]
     pub fn family(mut self, family: ProtocolName) -> Self {
@@ -132,19 +108,39 @@ impl<A, Snap> AggregateHosting<A, Snap> {
         self
     }
 
+    /// Serve each Entity on the one node of a cluster that holds its shard.
+    ///
+    /// A command on any other node is refused with
+    /// [`AuthorityError::Shard`](crate::durable::AuthorityError::Shard), which names the
+    /// owner, and [`EntityRef::handle_routed`](crate::durable::EntityRef::handle_routed)
+    /// sends the command to it. When a shard moves, its new owner claims each stream before it
+    /// writes, so a node that lost the shard cannot append to it.
+    #[must_use]
+    pub fn cluster_sharded(mut self, config: ShardLeaseConfig) -> Self {
+        self.cluster = Some(config);
+        self
+    }
+
+    /// Accept `Command`, and reads of the state, from the other nodes of the cluster.
+    ///
+    /// `EXTRA` is that of the aggregate's [`Handle<Command, EXTRA>`](mnesis::Handle), and
+    /// may be written `_`. The nodes name the aggregate by its [`Self::family`], or else by
+    /// the path of its type, which then must be the same in every node's binary.
+    #[must_use]
+    pub fn route<Command, const EXTRA: usize>(mut self) -> Self
+    where
+        A: RoutedAggregate + Handle<Command, EXTRA>,
+        Command: RoutedCommand<A>,
+    {
+        list_aggregate_command::<A, Command, EXTRA>(&mut self.routed);
+        self
+    }
+
     /// Persist aggregate state snapshots every `cadence` events using the store
     /// backend's native [`SnapshotStore`](mnesis_store::SnapshotStore) (`B14`).
     #[must_use]
     pub fn snapshot_every(self, cadence: NonZeroU64) -> AggregateHosting<A, BackendSnapshots> {
-        AggregateHosting {
-            family: self.family,
-            namespace: self.namespace,
-            directory: self.directory,
-            capacity: self.capacity,
-            idle_passivate_after: self.idle_passivate_after,
-            snapshots: BackendSnapshots { cadence },
-            aggregate: PhantomData,
-        }
+        self.with_snapshot_policy(BackendSnapshots { cadence })
     }
 
     /// Persist aggregate state snapshots every `cadence` events into an explicit
@@ -155,18 +151,10 @@ impl<A, Snap> AggregateHosting<A, Snap> {
         cadence: NonZeroU64,
         snapshot_store: SS,
     ) -> AggregateHosting<A, CustomSnapshots<SS>> {
-        AggregateHosting {
-            family: self.family,
-            namespace: self.namespace,
-            directory: self.directory,
-            capacity: self.capacity,
-            idle_passivate_after: self.idle_passivate_after,
-            snapshots: CustomSnapshots {
-                cadence,
-                store: Arc::new(snapshot_store),
-            },
-            aggregate: PhantomData,
-        }
+        self.with_snapshot_policy(CustomSnapshots {
+            cadence,
+            store: Arc::new(snapshot_store),
+        })
     }
 
     /// Replace the snapshot policy with one the caller already built.
@@ -180,8 +168,9 @@ impl<A, Snap> AggregateHosting<A, Snap> {
             directory: self.directory,
             capacity: self.capacity,
             idle_passivate_after: self.idle_passivate_after,
+            cluster: self.cluster,
             snapshots,
-            aggregate: PhantomData,
+            routed: self.routed,
         }
     }
 
@@ -198,13 +187,15 @@ impl<A, Snap> AggregateHosting<A, Snap> {
             directory: self.directory.unwrap_or(store.directory),
             capacity: self.capacity.unwrap_or(store.capacity),
             idle_passivate_after: self.idle_passivate_after,
+            cluster: self.cluster,
             snapshots: self.snapshots,
-            aggregate: PhantomData,
+            layout: store.layout,
+            routed: self.routed,
         }
     }
 }
 
-impl<A, Snap> fmt::Debug for AggregateHosting<A, Snap> {
+impl<A: Hosted, Snap> fmt::Debug for AggregateHosting<A, Snap> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AggregateHosting")
@@ -228,8 +219,8 @@ pub(super) fn family_claim<Authority>(
 }
 
 /// One aggregate registered on an application, hosted as one actor per ID.
-pub struct HostedAggregate<
-    A,
+pub(crate) struct HostedAggregate<
+    A: Hosted,
     Backend,
     Codec = JsonCodec,
     Authority = Infallible,
@@ -243,56 +234,12 @@ pub struct HostedAggregate<
     capacity: EntityCapacity,
     idle_passivate_after: Option<Duration>,
     snapshots: Snap,
-    aggregate: PhantomData<fn() -> A>,
+    cluster: Option<ShardLeaseConfig>,
+    layout: ShardLayout,
+    routed: ForwardedCommands<Entities<A>>,
 }
 
-impl<A, Backend, Codec, Authority, Mig, Identity>
-    Registration<ConfiguredStore<Backend, Codec, Authority, Mig>, Identity, AggregateRegistration>
-    for A
-where
-    A: Hosted,
-    Backend: DurableStoreBackend,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-    Mig: MigrationSupport<Authority>,
-    Identity: ApplicationIdentity,
-{
-    type Entry = HostedAggregate<A, Backend, Codec, Authority, NoSnapshots, Mig>;
-
-    fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority, Mig>) -> Self::Entry {
-        HostedAggregate {
-            store_family: Arc::clone(&store.family),
-            family_override: None,
-            namespace_override: None,
-            directory: store.directory,
-            capacity: store.capacity,
-            idle_passivate_after: None,
-            snapshots: NoSnapshots,
-            aggregate: PhantomData,
-        }
-    }
-}
-
-impl<A, Backend, Codec, Authority, Mig, Identity, Snap>
-    Registration<ConfiguredStore<Backend, Codec, Authority, Mig>, Identity, AggregateRegistration>
-    for AggregateHosting<A, Snap>
-where
-    A: Hosted,
-    Backend: DurableStoreBackend,
-    Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
-    Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: MigrationSupport<Authority>,
-    Identity: ApplicationIdentity,
-{
-    type Entry = HostedAggregate<A, Backend, Codec, Authority, Snap, Mig>;
-
-    fn entry(self, store: &ConfiguredStore<Backend, Codec, Authority, Mig>) -> Self::Entry {
-        self.hosted_on(store)
-    }
-}
-
-impl<A, Backend, Codec, Authority, Snap, Mig> RegistrationSlot
+impl<A, Backend, Codec, Authority, Snap, Mig, Identity> Registration<Identity>
     for HostedAggregate<A, Backend, Codec, Authority, Snap, Mig>
 where
     A: Hosted,
@@ -301,10 +248,9 @@ where
     Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
     Mig: MigrationSupport<Authority>,
+    Identity: AppIdentity,
 {
-    type Key = A;
-    type Started = FamilyHandle<A>;
-    type Start = Standalone;
+    type Started = Entities<A>;
 }
 
 impl<A, Backend, Codec, Authority, Snap, Mig, Identity> StartEntry<Identity>
@@ -318,12 +264,8 @@ where
     Mig: MigrationSupport<Authority>,
     Identity: AppIdentity,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        Ok(())
-    }
-
-    fn needs_fault_withdrawal(&self) -> bool {
-        needs_fault_withdrawal(self.store_family.fault_monitor.default_policy())
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<A>()]
     }
 
     fn store_claims(&self) -> Vec<StoreClaim> {
@@ -337,18 +279,35 @@ where
         .collect()
     }
 
-    fn start<'a>(
+    async fn start(
         self,
-        custody: &'a mut Custody,
-        _identity: &'a Identity::Running,
-    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + 'a {
+        custody: &mut Custody,
+        _identity: &mut Identity::Opened,
+    ) -> Result<Self::Started, StartupRefusal> {
+        let label = type_name::<A>();
         custody.attach_store_fault_monitor(&self.store_family.fault_monitor);
+        let placement = match &self.cluster {
+            None => ShardPlacement::Local(self.layout),
+            Some(config) => {
+                let group = ShardGroupOpening {
+                    label,
+                    family: &self.store_family,
+                    layout: self.layout,
+                    config,
+                };
+                group.join(custody).await?
+            }
+        };
+        let monitor = Arc::clone(&self.store_family.fault_monitor);
+        let limit = self.cluster.as_ref().map(ShardLeaseConfig::forwards);
+        let group = placement.clerk().map(|clerk| clerk.group().clone());
         let port = Mnesis::hosted_with(
             self.store_family,
             self.family_override,
             self.namespace_override,
         )
-        .with_snapshots(self.snapshots);
+        .with_snapshots(self.snapshots)
+        .placed_by(placement);
 
         let installed = InstalledEntityFamily::install(
             DurableEntity::new(port.clone()).with_idle_passivate_after(self.idle_passivate_after),
@@ -375,115 +334,95 @@ where
             }),
         );
 
-        ready(Ok(FamilyHandle::new(HostedFamily::new(
+        let hosted = Entities::new(FamilyHandle::new(HostedFamily::new(
             entities,
             port,
             custody.host().allocations.clone(),
-        ))))
+        )));
+        if let Some((group, limit)) = group.zip(limit) {
+            let terms = ForwardTerms {
+                group,
+                family: wire_family::<A>(hosted.addressing()),
+                limit,
+            };
+            if let Some(OfferedFamily { server, offer }) =
+                ForwardServer::open(terms, hosted.clone(), self.routed)
+            {
+                custody.shard_groups.offer(offer);
+                let faults = FaultReporting {
+                    policy: monitor.default_policy(),
+                    monitor,
+                };
+                start_follower(label, server, faults, custody).await?;
+            }
+        }
+        Ok(hosted)
     }
 }
 
-/// Registrations that host aggregate `A`, at position `Index`, on any store.
-///
-/// The compiler infers `Index`; write `app.entity::<A, _>(id)`. A reusable
-/// [`AppSubsystem`](crate::AppSubsystem) requires it of the registrations it
-/// extends without naming their store, codec, authority or snapshot policy.
-#[diagnostic::on_unimplemented(
-    message = "aggregate `{A}` was not registered on this `App`",
-    label = "`{A}` is not among these registrations",
-    note = "register it with `App::new().store(store).actor(...)` before `start`"
-)]
+/// What [`OpenApp::entity`](crate::OpenApp::entity) hosts: an `#[mnesis::aggregate]`, or
+/// its [`AggregateHosting`].
+pub trait IntoAggregateHosting {
+    /// The aggregate, hosted as one actor per ID.
+    type Aggregate: Hosted;
+    /// Where its state snapshots go.
+    type Snapshots;
+
+    /// The complete configuration.
+    fn into_hosting(self) -> AggregateHosting<Self::Aggregate, Self::Snapshots>;
+}
+
+impl<A: Hosted> IntoAggregateHosting for A {
+    type Aggregate = Self;
+    type Snapshots = NoSnapshots;
+
+    fn into_hosting(self) -> AggregateHosting<Self> {
+        AggregateHosting::new(self)
+    }
+}
+
+impl<A: Hosted, Snap> IntoAggregateHosting for AggregateHosting<A, Snap> {
+    type Aggregate = A;
+    type Snapshots = Snap;
+
+    fn into_hosting(self) -> Self {
+        self
+    }
+}
+
 #[allow(
     private_bounds,
-    reason = "only the runtime reads an installed family out of the registration list"
+    reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-pub trait HasAggregate<A: Hosted, Index>: SelectAggregate<A, Index> {}
-
-impl<A: Hosted, Index, Actors: SelectAggregate<A, Index>> HasAggregate<A, Index> for Actors {}
-
-#[diagnostic::on_unimplemented(
-    message = "aggregate `{A}` was not registered on this `App`",
-    label = "`{A}` is not among these registrations",
-    note = "register it with `App::new().store(store).actor(...)` before `start`"
-)]
-pub(crate) trait SelectAggregate<A: Hosted, Index>: StartRegistrations {
-    fn family(running: &Self::Running) -> &FamilyHandle<A>;
-}
-
-impl<A, Slot, Older> SelectAggregate<A, Here> for (Slot, Older)
+impl<Backend, Codec, Authority, Mig, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
 where
-    A: Hosted,
-    Slot: RegistrationSlot<Key = A, Started = FamilyHandle<A>>,
-    Older: StartRegistrations,
+    Backend: DurableStoreBackend,
+    Codec: Send + Sync + 'static,
+    Authority: Send + Sync + 'static,
+    Mig: 'static,
+    IdentityState: ApplicationIdentity,
 {
-    fn family(running: &Self::Running) -> &FamilyHandle<A> {
-        &running.0
-    }
-}
-
-impl<A, Index, Slot, Older> SelectAggregate<A, Inside<Index>> for (Slot, Older)
-where
-    A: Hosted,
-    Slot: RegistrationSlot,
-    Older: SelectAggregate<A, Index>,
-{
-    fn family(running: &Self::Running) -> &FamilyHandle<A> {
-        Older::family(&running.1)
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> RunningApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// Obtain the cloneable [`Entities`] family handle for registered
-    /// aggregate `A` (`B1`).
-    #[must_use]
-    pub fn entities<A, Index>(&self) -> Entities<A>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        Entities::new(Actors::family(&self.actors).clone())
-    }
-
-    /// The Entity of registered aggregate `A` with this ID.
+    /// Host an event-sourced aggregate on this application's store, one serialized actor per
+    /// ID, and return the handle of its family.
     ///
-    /// Name the aggregate and the compiler infers the rest:
-    /// `app.entity::<Counter, _>("counter")`. Looking up an aggregate the
-    /// application did not register does not compile.
-    #[must_use]
-    pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A>
+    /// Pass the aggregate itself, or its [`Hosted::hosting`] with a family name, capacity,
+    /// idle passivation or snapshots of its own.
+    ///
+    /// # Errors
+    /// As [`OpenApp::actor`].
+    pub async fn entity<Host>(
+        &mut self,
+        aggregate: Host,
+    ) -> Result<Entities<Host::Aggregate>, StartupError>
     where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
+        Host: IntoAggregateHosting,
+        Host::Snapshots: SnapshotPolicy<Backend, Host::Aggregate, Codec>,
+        Codec: EventCodec<Host::Aggregate>,
+        Authority: Assignments<IdOf<Host::Aggregate>>,
+        Mig: MigrationSupport<Authority>,
     {
-        self.entities::<A, Index>().get(id)
-    }
-
-    /// Obtain the [`ReadOnlyEntities`] family handle for registered aggregate
-    /// `A`: it reads state and versions, and cannot run commands.
-    #[must_use]
-    pub fn entities_read_only<A, Index>(&self) -> ReadOnlyEntities<A>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.entities::<A, Index>().read_only()
-    }
-
-    /// Shorthand for `self.entities_read_only::<A, _>().get(id)`.
-    #[must_use]
-    pub fn entity_read_only<A, Index>(&self, id: impl Into<A::Id>) -> ReadOnlyEntityRef<A>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.entity::<A, Index>(id).read_only()
+        let hosted = aggregate.into_hosting().hosted_on(&self.store.configured);
+        self.start(hosted).await
     }
 }

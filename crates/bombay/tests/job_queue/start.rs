@@ -27,13 +27,14 @@ async fn order(ledger: &Entities<Ledger>, orders: u64) {
 
 /// Commit orders into `store` from an application that hosts no queue.
 async fn order_without_queue<Backend: DurableStoreBackend>(store: &Store<Backend>, orders: u64) {
-    let app = App::new()
+    let mut app = App::begin()
         .store(store.clone())
-        .actor(Ledger)
-        .start()
+        .open()
         .await
         .expect("the ledger starts alone");
-    order(&app.entities::<Ledger, _>(), orders).await;
+    let ledgers = app.entity(Ledger).await.expect("the ledger starts alone");
+    let app = app.ready().await.expect("the ledger starts alone");
+    order(&ledgers.clone(), orders).await;
     app.shutdown().await.expect("the ledger stops cleanly");
 }
 

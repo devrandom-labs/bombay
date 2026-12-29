@@ -16,6 +16,7 @@ mod failover;
 mod migration;
 mod model;
 mod restore;
+mod shards;
 
 fn positive(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()

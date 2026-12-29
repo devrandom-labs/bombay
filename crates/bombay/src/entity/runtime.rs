@@ -4,16 +4,19 @@ use core::future::Future;
 use core::hash::Hash;
 #[cfg(feature = "durable")]
 use core::num::NonZeroUsize;
+use futures_util::FutureExt;
 #[cfg(bombay_entity_loom)]
 use loom::sync::Arc as DirectoryArc;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 #[cfg(not(bombay_entity_loom))]
 use std::sync::Arc as DirectoryArc;
 #[cfg(feature = "durable")]
 use std::sync::Weak;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::task::unconstrained;
 use tokio::time::Instant;
 
-use crate::observe::{Publisher, affine_pair};
+use crate::observe::{Observation, Publisher, affine_pair};
 
 use super::directory::{
     InstalledEffectSource, InstalledSlotDecision, Slot, SlotRow, SlotSettlement,
@@ -31,11 +34,15 @@ mod dispatch;
 #[cfg(feature = "durable")]
 mod durable_work;
 mod eviction;
+#[cfg(feature = "durable")]
+mod receptionist;
 mod shutdown;
 use dispatch::DispatchWait;
 #[cfg(feature = "durable")]
 pub(super) use durable_work::{DrainRequest, DurableFamilyControl, FamilyJobs};
 pub(super) use eviction::Eviction;
+#[cfg(feature = "durable")]
+pub(crate) use receptionist::EntityReceptionist;
 
 /// Exact-incarnation capabilities returned by transactional activation.
 pub struct Activated<E, L> {
@@ -73,6 +80,16 @@ pub enum Passivation {
     ShuttingDown,
     /// The incarnation has work in flight. Nothing changed.
     Busy,
+}
+
+/// What a command for one entity would find.
+pub(crate) enum EntityStanding {
+    /// No incarnation, or one that is being activated.
+    Dormant,
+    /// This incarnation, which may have ended without the directory knowing yet.
+    Active(ActivationId),
+    /// An incarnation that admits nothing more. The next one follows its end.
+    Retiring(Observation<RetirementMode>),
 }
 
 /// Whether one active incarnation is waiting for work, as its runtime port sees it.
@@ -285,14 +302,6 @@ type RuntimeSlot<Id, Command, Port> = Slot<
     <Port as LocalEntityRuntime<Id, Command>>::Lease,
 >;
 
-#[cfg(feature = "durable")]
-pub(crate) struct EntityReceptionist<Id, Command, Port>
-where
-    Port: LocalEntityRuntime<Id, Command>,
-{
-    inner: Arc<Runtime<Id, Command, Port>>,
-}
-
 /// Classify one installed drain or revoke decision for the exact `requested` incarnation.
 ///
 /// `Activating` and `AlreadyRetiring` name the requested incarnation only; a
@@ -338,18 +347,6 @@ struct RetirementRecord<Id, DirectorySlot, Failure> {
 }
 
 impl<Id, Command, Port> Clone for EntityRuntime<Id, Command, Port>
-where
-    Port: LocalEntityRuntime<Id, Command>,
-{
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-#[cfg(feature = "durable")]
-impl<Id, Command, Port> Clone for EntityReceptionist<Id, Command, Port>
 where
     Port: LocalEntityRuntime<Id, Command>,
 {
@@ -539,6 +536,33 @@ where
         }
     }
 
+    /// What a command for `entity_id` would find now.
+    pub(crate) fn standing(&self, entity_id: &EntityId<Id>) -> EntityStanding {
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.inner.directory.settlement(entity_id) {
+            SlotSettlement::Settled | SlotSettlement::Activating => EntityStanding::Dormant,
+            SlotSettlement::Fence(_) | SlotSettlement::Delivering(_) => self
+                .inner
+                .directory
+                .current_activation(entity_id)
+                .map_or(EntityStanding::Dormant, EntityStanding::Active),
+            SlotSettlement::Retirement(retirement) => EntityStanding::Retiring(retirement),
+        }
+    }
+
+    /// Wait until the incarnation behind `retirement` has ended, or its family gave up on it.
+    pub(crate) async fn retired(&self, retirement: Observation<RetirementMode>) {
+        tokio::select! {
+            biased;
+            _mode = retirement.into_future() => {}
+            () = self.inner.tasks.abandoned().into_future() => {}
+        }
+    }
+
     /// Settle every turn admitted before this call without changing lifecycle state
     /// (`FAIL-07`): fence an active incarnation, wait out a retiring one, and report an
     /// activation in flight or a family shutdown. An absent or inactive slot is settled.
@@ -581,57 +605,6 @@ where
                 }
             }
         }
-    }
-}
-
-#[cfg(feature = "durable")]
-impl<Id, Command, Port> EntityReceptionist<Id, Command, Port>
-where
-    Id: Clone + Eq + Hash + Send + Sync + 'static,
-    Command: Send + 'static,
-    Port: LocalEntityRuntime<Id, Command>,
-{
-    pub(crate) async fn admit(
-        &self,
-        origin: Port::Origin,
-        entity_id: EntityId<Id>,
-        command: Command,
-    ) -> Result<(), AdmissionFailure<Command>> {
-        EntityRuntime {
-            inner: Arc::clone(&self.inner),
-        }
-        .admit(origin, entity_id, command)
-        .await
-    }
-
-    pub(crate) async fn retire_entity(
-        &self,
-        entity_id: &EntityId<Id>,
-    ) -> Result<RetirementMode, EntityRetirementError> {
-        EntityRuntime {
-            inner: Arc::clone(&self.inner),
-        }
-        .retire_entity(entity_id)
-        .await
-    }
-
-    pub(crate) fn passivate(&self, entity_id: &EntityId<Id>) -> Passivation {
-        EntityRuntime {
-            inner: Arc::clone(&self.inner),
-        }
-        .passivate(entity_id)
-    }
-
-    pub(crate) async fn barrier(&self, entity_id: &EntityId<Id>) -> Result<(), BarrierPending> {
-        EntityRuntime {
-            inner: Arc::clone(&self.inner),
-        }
-        .barrier(entity_id)
-        .await
-    }
-
-    pub(crate) fn port(&self) -> &Port {
-        &self.inner.port
     }
 }
 
@@ -778,12 +751,13 @@ where
             SlotEffect::StartActivation { activation_id } => {
                 let runtime = Arc::clone(self);
                 self.spawn_owned(async move {
-                    let result = runtime.port.activate((*id).clone(), activation_id).await;
+                    let activation = runtime.port.activate((*id).clone(), activation_id);
+                    let result = AssertUnwindSafe(activation).catch_unwind().await;
                     let Some(slot) = slot else {
                         panic!("activation without installed slot")
                     };
                     match result {
-                        Ok(activated) => {
+                        Ok(Ok(activated)) => {
                             slot.submit_owned(SlotEvent::ActivationSucceeded {
                                 activation_id,
                                 endpoint: activated.endpoint,
@@ -791,7 +765,7 @@ where
                             });
                             runtime.interpret_slot(id, slot);
                         }
-                        Err(error) => {
+                        Ok(Err(error)) => {
                             // Install all original command returns before a consuming
                             // user diagnostic callback can fail.
                             slot.submit_owned(SlotEvent::ActivationFailed { activation_id });
@@ -799,6 +773,13 @@ where
                             runtime
                                 .port
                                 .activation_failed((*id).clone(), activation_id, error);
+                        }
+                        Err(payload) => {
+                            // The entity stays usable, and the task still fails with the
+                            // panic, which family shutdown reports.
+                            slot.submit_owned(SlotEvent::ActivationFailed { activation_id });
+                            runtime.interpret_slot(id, slot);
+                            resume_unwind(payload);
                         }
                     }
                 });
@@ -962,6 +943,9 @@ where
             let _guard = guard;
             task.await;
         });
+        // Outside the cooperative budget a finished task always yields its result.
+        self.tasks
+            .reap(|task| unconstrained(Port::join(task)).now_or_never());
         self.tasks.track(scheduled, Port::abort);
     }
 }

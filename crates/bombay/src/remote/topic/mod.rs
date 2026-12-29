@@ -178,9 +178,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
             actor: actor.clone(),
         };
         let turns = Arc::clone(&self.topic_sequences().entry(key.clone()).or_default().turn);
-        let Ok(turn) = turns.acquire_owned().await else {
-            unreachable!("nothing closes the turn of a topic sequence");
-        };
+        let turn = turns
+            .acquire_owned()
+            .await
+            .expect("nothing closes the turn of a topic sequence");
         let next = {
             let mut sequences = self.topic_sequences();
             let TopicSequence {
@@ -220,8 +221,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
     }
 
     /// Register one active topic monitor/watchdog task while atomically checking
-    /// `TopicLifecycleRegistry::Closed`, `owner_termination` and, for a subscriber,
-    /// its topic floors (post-await open-vs-close and open-vs-evict TOCTOU fence).
+    /// `TopicLifecycleRegistry::Closed`, `owner_termination` and the revocation floors
+    /// (post-await open-vs-close and open-vs-evict TOCTOU fence).
     fn register_topic_task(
         &self,
         owner_termination: &Observation<Termination<MailAddr>>,
@@ -253,9 +254,15 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 entry: Box::new(TopicLifecycleEntry { owner, stop, task }),
             });
         }
-        if matches!(owner.target, TopicRevocationTarget::Subscriber(_))
-            && let Err(reason) = subscriber_floors.check_local(&owner.authority)
-        {
+        // An eviction publishes its floor before it ends the handles registered here, so one
+        // that misses this handle is seen by the check.
+        let standing = match owner.target {
+            TopicRevocationTarget::Subscriber(_) => subscriber_floors.check_local(&owner.authority),
+            TopicRevocationTarget::Publisher(_) => self
+                .check_publish_authority(&owner.authority)
+                .map_err(TopicRegistrationError::Revoked),
+        };
+        if let Err(reason) = standing {
             return Err(RejectedTopicTask {
                 reason,
                 entry: Box::new(TopicLifecycleEntry { owner, stop, task }),
@@ -265,6 +272,29 @@ impl<Id: MeshIdentity> Mesh<Id> {
         *next_id = next_id.saturating_add(1);
         active.insert(id, TopicLifecycleEntry { owner, stop, task });
         Ok(id)
+    }
+
+    /// The open publishers of `topic` on this node that keep a replay history.
+    ///
+    /// Each of them has a gate on the same key and only one of the gates answers a query, so
+    /// that one answers for all.
+    fn replaying_publishers(&self, topic: &TopicName) -> Vec<Arc<TopicPublisherInner>> {
+        let registry = self
+            .topics_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let TopicLifecycleRegistry::Open { active, .. } = &*registry else {
+            return Vec::new();
+        };
+        active
+            .values()
+            .filter_map(|entry| match &entry.owner.target {
+                TopicRevocationTarget::Publisher(inner) if inner.replays(topic) => {
+                    Some(Arc::clone(inner))
+                }
+                TopicRevocationTarget::Publisher(_) | TopicRevocationTarget::Subscriber(_) => None,
+            })
+            .collect()
     }
 
     /// Remove an active topic task for explicit async `close(self)`.

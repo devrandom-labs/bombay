@@ -1,33 +1,10 @@
-error[E0277]: aggregate `Unregistered` was not registered on this `App`
-  --> tests/compile/fail/aggregate_lookup_requires_registration.rs:43:24
+error[E0308]: mismatched types
+  --> tests/compile/fail/aggregate_lookup_requires_registration.rs:38:45
    |
-43 |     let _missing = app.entity::<Unregistered, _>("missing");
-   |                        ^^^^^^ `Unregistered` is not among these registrations
+38 |     let _missing: EntityRef<Unregistered> = counters.get("missing");
+   |                   -----------------------   ^^^^^^^^^^^^^^^^^^^^^^^ expected `EntityRef<Unregistered>`, found `EntityRef<Counter>`
+   |                   |
+   |                   expected due to this
    |
-   = help: the trait `bombay::application::aggregate::SelectAggregate<Unregistered, _>` is not implemented for `(HostedAggregate<Counter, Backend>, ())`
-   = note: register it with `App::new().store(store).actor(...)` before `start`
-help: `(Slot, Older)` implements trait `bombay::application::aggregate::SelectAggregate<A, Index>`
-  --> src/application/aggregate.rs
-   |
-   | / impl<A, Slot, Older> SelectAggregate<A, Here> for (Slot, Older)
-   | | where
-   | |     A: Hosted,
-   | |     Slot: RegistrationSlot<Key = A, Started = FamilyHandle<A>>,
-   | |     Older: StartRegistrations,
-   | |______________________________^ `bombay::application::aggregate::SelectAggregate<A, Here>`
-...
-   | / impl<A, Index, Slot, Older> SelectAggregate<A, Inside<Index>> for (Slot, Older)
-   | | where
-   | |     A: Hosted,
-   | |     Slot: RegistrationSlot,
-   | |     Older: SelectAggregate<A, Index>,
-   | |_____________________________________^ `bombay::application::aggregate::SelectAggregate<A, bombay::behavior::Inside<Index>>`
-   = note: required for `(HostedAggregate<Counter, Backend>, ())` to implement `HasAggregate<Unregistered, _>`
-note: required by a bound in `bombay::application::aggregate::<impl RunningApp<Actors, Store, Identity>>::entity`
-  --> src/application/aggregate.rs
-   |
-   |     pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A>
-   |            ------ required by a bound in this associated function
-...
-   |         Actors: HasAggregate<A, Index>,
-   |                 ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `bombay::application::aggregate::<impl RunningApp<Actors, Store, Identity>>::entity`
+   = note: expected struct `EntityRef<Unregistered>`
+              found struct `EntityRef<Counter>`

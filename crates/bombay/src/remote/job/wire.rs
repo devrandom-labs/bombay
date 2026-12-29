@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::super::key::{self, QueryKey};
 use super::JobDeliveryOutcome;
 use crate::domain::auth::validate_concrete_segments;
-use crate::ports::identity::{DeploymentId, IdentityNameError, NodeAid, ProtocolName};
+use crate::ports::identity::{IdentityNameError, NodeAid, ProtocolName};
 use crate::ports::job::{
     EventOrigin, IdempotencyKey, JobAttempt, JobDelivery, JobId, JobOrigin, JobOutcome,
     JobQueueName, Occurrence, PriorAttempt, RowOrigin,
@@ -20,7 +20,7 @@ use crate::ports::job::{
 pub const JOB_WIRE_SCHEMA_VERSION: NonZeroU64 =
     NonZeroU64::new(2).expect("the job frame succeeds the version 1 frame");
 
-const JOB_KEY_PREFIX: &str = "bombay/v1";
+const JOB_KEY_PREFIX: &str = "bombay/v1/mesh/node";
 const JOB_PROTOCOL_PREFIX: &str = "job/";
 
 pub(in super::super) const JOB_DELIVER_OPERATION: &str = "deliver";
@@ -81,20 +81,15 @@ pub(crate) fn is_job_protocol(protocol: &ProtocolName) -> bool {
         .is_some_and(|queue| concrete_queue(&queue).is_ok())
 }
 
-/// Build the validated concrete Zenoh route key `bombay/v1/<deployment>/<node>/job/<queue>`.
+/// Build the validated concrete Zenoh route key `bombay/v1/mesh/node/<node>/job/<queue>`.
 ///
 /// # Errors
 /// Returns [`JobRouteError::InvalidQueue`] when the queue's name is not a concrete segment, or
 /// [`JobRouteError::Key`] if wire key validation refuses the key.
-pub fn job_key(
-    deployment: &DeploymentId,
-    node: &NodeAid,
-    queue: &JobQueueName,
-) -> Result<QueryKey, JobRouteError> {
+pub fn job_key(node: &NodeAid, queue: &JobQueueName) -> Result<QueryKey, JobRouteError> {
     let name = concrete_queue(queue)?;
     QueryKey::try_from(format!(
-        "{JOB_KEY_PREFIX}/{}/{}/{JOB_PROTOCOL_PREFIX}{name}",
-        deployment.as_str(),
+        "{JOB_KEY_PREFIX}/{}/{JOB_PROTOCOL_PREFIX}{name}",
         node.to_qb64()
     ))
     .map_err(JobRouteError::Key)

@@ -17,11 +17,10 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
-use bombay::HostedAggregate;
 use bombay::durable::{
-    ConfiguredStore, Decision, DurableStoreBackend, Entities, EntityRef, Handled, Hosted,
-    IntakeStart, JobChange, JobDraft, JobQueue, JobQueueHosting, JobSource, JobStatus, Namespace,
-    ProjectedEvent, StoreConfig,
+    Decision, DurableStoreBackend, Entities, EntityRef, Handled, Hosted, IntakeStart, JobChange,
+    JobDraft, JobQueue, JobQueueHosting, JobSource, JobStatus, Namespace, ProjectedEvent,
+    StoreConfig,
 };
 use bombay::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput,
@@ -38,8 +37,8 @@ use bombay::ports::job::{
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    ConfiguredIdentity, InboundJobDelivery, JobDeliveryOutcome, JobPeerResolver, JobResponder,
-    Network, ResolvedJobPeer, ZenohJobError, ZenohJobTransport, job_protocol_name,
+    InboundJobDelivery, JobDeliveryOutcome, JobPeerResolver, JobResponder, MeshControl, Network,
+    ResolvedJobPeer, ZenohJobError, ZenohJobTransport, job_protocol_name,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay_durable_drivers::fjall::FjallStore;
@@ -47,7 +46,7 @@ use bombay_durable_drivers::memory::InMemoryStore;
 use bombay_durable_drivers::tempdir;
 use mnesis::{AggregateState, DomainEvent, Events, Handle};
 use mnesis_store::{RawEventStore, Store};
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::reserve_localhost_addresses;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, watch};
@@ -311,7 +310,7 @@ impl<Q: JobQueueSchema> JobPeerResolver<Q> for SinglePeerResolver {
 }
 
 type SenderTransport = ZenohJobTransport<SimulatedMeshIdentity, SinglePeerResolver>;
-type SendError = ZenohJobError<<SimulatedMeshIdentity as MeshIdentity>::Error, Infallible>;
+type SendError = ZenohJobError<Infallible>;
 
 /// How one attempt ended, as its worker saw it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -574,7 +573,7 @@ where
     let (log, attempts) = mpsc::channel(LOG_CAPACITY);
     let timings = JobTimings::standard(attempt_timeout).expect("a positive attempt timeout");
     let reading = clock.clock();
-    let app = App::new()
+    let mut app = App::begin()
         .store(StoreConfig::new(store).namespace(namespace(dep, "origin", sender_aid.clone())))
         .test_identity(SimulatedMeshIdentity::new(
             sender_aid,
@@ -582,12 +581,17 @@ where
             network,
             SECRET,
         ))
-        .actor(OriginAccount)
-        .job_queue_with(move |context| {
-            let transport = context
-                .job_transport(SinglePeerResolver::recipient())
-                .with_timeout(call_timeout)
-                .expect("a positive call timeout");
+        .open()
+        .await
+        .expect("start sender app");
+    let origin_accounts = app.entity(OriginAccount).await.expect("start sender app");
+    let mesh = app.mesh_control();
+    let transport = mesh
+        .job_transport(SinglePeerResolver::recipient())
+        .with_timeout(call_timeout)
+        .expect("a positive call timeout");
+    let queue = app
+        .job_queue(
             JobQueueHosting::<Q, _>::new(
                 ObservedTransport {
                     transport,
@@ -596,19 +600,19 @@ where
                 },
                 timings,
             )
-            .fed_by::<OriginAccount, _>(PlacedOrders)
+            .fed_by(&origin_accounts, PlacedOrders)
             .intake_start(IntakeStart::Beginning)
             .retry(retry)
             .max_running(max_running)
-            .clock(reading)
-        })
-        .start()
+            .clock(reading),
+        )
         .await
         .expect("start sender app");
+    let app = app.ready().await.expect("start sender app");
     let output = work(Sender {
-        origins: app.entities::<OriginAccount, _>(),
-        queue: app.job_queue::<Q, _>(),
-        probe: app
+        origins: origin_accounts,
+        queue,
+        probe: mesh
             .job_transport(SinglePeerResolver::recipient())
             .with_timeout(PROBE_TIMEOUT)
             .expect("a positive probe timeout"),
@@ -937,11 +941,7 @@ async fn job_recipient_child_worker() {
     let dep = "job-two-proc";
     let recipient_aid = aid(RECIPIENT_AID);
     let recipient_ns = namespace(dep, "recipient", recipient_aid.clone());
-    let network = Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![addr])),
-        None,
-        deployment_roots(),
-    );
+    let network = Network::peer(Some(endpoints(vec![addr])), None);
     let identity = SimulatedMeshIdentity::new(recipient_aid, deployment(dep), network, SECRET)
         .with_discovery_epoch(DiscoveryEpoch::Volatile);
 
@@ -949,23 +949,28 @@ async fn job_recipient_child_worker() {
         .open()
         .expect("child open fjall store")
         .into_store();
-    let app = App::new()
+    let mut app = App::begin()
         .store(store)
         .test_identity(identity)
-        .actor(RecipientAccount.namespace(recipient_ns))
-        .start()
+        .open()
         .await
         .expect("child start recipient app");
-    let entity = app.entity::<RecipientAccount, _>("acct-1".to_owned());
+    let recipient_accounts = app
+        .entity(RecipientAccount.namespace(recipient_ns))
+        .await
+        .expect("child start recipient app");
+    let app_mesh = app.mesh_control();
+    let app = app.ready().await.expect("child start recipient app");
+    let entity = recipient_accounts.get("acct-1".to_owned());
     // Warm up Fjall stream handle before signalling READY so Phase A commit is instant.
     let _warmed = entity.state().await.expect("warm entity state");
 
     if mode == "commit_then_stall" {
-        let _exposure = app
+        let _exposure = app_mesh
             .expose_jobs(
                 &queue_name::<RecipientQueue>(),
                 CommitThenStallResponder {
-                    entity: app.entity::<RecipientAccount, _>("acct-1".to_owned()),
+                    entity: recipient_accounts.get("acct-1".to_owned()),
                 },
             )
             .await
@@ -978,11 +983,11 @@ async fn job_recipient_child_worker() {
         let peak = Arc::new(AtomicUsize::new(0));
         let recorded = Arc::new(AtomicUsize::new(0));
         let (opened_tx, opened_rx) = watch::channel(false);
-        let exposure = app
+        let exposure = app_mesh
             .expose_jobs(
                 &queue_name::<RecipientQueue>(),
                 BarrierThreeResponder {
-                    entity: app.entity::<RecipientAccount, _>("acct-1".to_owned()),
+                    entity: recipient_accounts.get("acct-1".to_owned()),
                     in_flight,
                     peak: Arc::clone(&peak),
                     recorded: Arc::clone(&recorded),
@@ -1022,15 +1027,16 @@ async fn job_recipient_child_worker() {
 // Test 1: End-to-End mTLS Law 2 Classification & Exposure Lifecycle
 // =============================================================================
 
-type RecipientApp = RunningApp<
-    (HostedAggregate<RecipientAccount, InMemoryStore>, ()),
-    ConfiguredStore<InMemoryStore>,
-    ConfiguredIdentity<SimulatedMeshIdentity>,
->;
+/// A running recipient, its accounts and its mesh control.
+struct Recipient {
+    app: RunningApp,
+    accounts: Entities<RecipientAccount>,
+    mesh: MeshControl<SimulatedMeshIdentity>,
+}
 
-async fn start_recipient(dep: &str, network: Network) -> RecipientApp {
+async fn start_recipient(dep: &str, network: Network) -> Recipient {
     let recipient_aid = aid(RECIPIENT_AID);
-    App::new()
+    let mut app = App::begin()
         .store(Store::new(InMemoryStore::new()))
         .test_identity(SimulatedMeshIdentity::new(
             recipient_aid.clone(),
@@ -1038,26 +1044,28 @@ async fn start_recipient(dep: &str, network: Network) -> RecipientApp {
             network,
             SECRET,
         ))
-        .actor(RecipientAccount.namespace(namespace(dep, "recipient", recipient_aid)))
-        .start()
+        .open()
         .await
-        .expect("start recipient app")
+        .expect("start recipient app");
+    let accounts = app
+        .entity(RecipientAccount.namespace(namespace(dep, "recipient", recipient_aid)))
+        .await
+        .expect("start recipient app");
+    let mesh = app.mesh_control();
+    let app = app.ready().await.expect("start recipient app");
+    Recipient {
+        app,
+        accounts,
+        mesh,
+    }
 }
 
 fn recipient_listening(addr: &str) -> Network {
-    Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![addr.to_owned()])),
-        None,
-        deployment_roots(),
-    )
+    Network::peer(Some(endpoints(vec![addr.to_owned()])), None)
 }
 
 fn sender_connecting(addr: &str) -> Network {
-    Network::peer(
-        None,
-        Some(endpoints(&Holder::Caller, vec![addr.to_owned()])),
-        deployment_roots(),
-    )
+    Network::peer(None, Some(endpoints(vec![addr.to_owned()])))
 }
 
 fn retry_policy(max_attempts: u32, min_millis: u64, max_millis: u64) -> RetryPolicy {
@@ -1092,7 +1100,7 @@ fn two_attempts<'law>(
 struct LawMesh<'law> {
     dep: &'law str,
     addr: &'law str,
-    recipient: &'law RecipientApp,
+    recipient: &'law MeshControl<SimulatedMeshIdentity>,
 }
 
 async fn verify_initial_commit_and_reject_cycle(
@@ -1246,15 +1254,19 @@ async fn verify_unadvertised_protocol_keeps_the_job(mesh: &LawMesh<'_>) {
     .await;
 }
 
-type DenyRecipientApp = RunningApp<(), (), ConfiguredIdentity<ToggleDenyIdentity>>;
+/// A running node that hosts no actor and denies on command, and its mesh control.
+struct DenyingRecipient {
+    app: RunningApp,
+    mesh: MeshControl<ToggleDenyIdentity>,
+}
 
 async fn start_deny_recipient(
     dep: &str,
     addr: &str,
     deny_mode: &Arc<AtomicU8>,
     denials_observed: &Arc<AtomicUsize>,
-) -> DenyRecipientApp {
-    App::new()
+) -> DenyingRecipient {
+    let app = App::begin()
         .test_identity(ToggleDenyIdentity {
             inner: SimulatedMeshIdentity::new(
                 aid(RECIPIENT_AID),
@@ -1265,9 +1277,12 @@ async fn start_deny_recipient(
             mode: Arc::clone(deny_mode),
             denials_observed: Arc::clone(denials_observed),
         })
-        .start()
+        .open()
         .await
-        .expect("start deny recipient")
+        .expect("start deny recipient");
+    let mesh = app.mesh_control();
+    let app = app.ready().await.expect("start deny recipient");
+    DenyingRecipient { app, mesh }
 }
 
 async fn verify_authorization_denial_keeps_the_job() {
@@ -1279,6 +1294,7 @@ async fn verify_authorization_denial_keeps_the_job() {
     let release_stall = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
     let exposure = recipient
+        .mesh
         .expose_jobs(
             &queue_name::<RestrictedQueue>(),
             ScriptedResponder::stalling_first(
@@ -1329,7 +1345,11 @@ async fn verify_authorization_denial_keeps_the_job() {
     })
     .await;
     exposure.withdraw().await.expect("withdraw restricted");
-    recipient.shutdown().await.expect("shutdown deny recipient");
+    recipient
+        .app
+        .shutdown()
+        .await
+        .expect("shutdown deny recipient");
 }
 
 async fn verify_reexpose_after_withdraw(
@@ -1375,9 +1395,10 @@ async fn end_to_end_mtls_law2_classification_and_exposure_lifecycle() {
     timeout(TEST_BOUND, async {
         let dep = "job-law2";
         let [addr] = reserve_localhost_addresses::<1>();
-        let recipient_app = start_recipient(dep, recipient_listening(&addr)).await;
-        let recipient_entity = recipient_app.entity::<RecipientAccount, _>("r-1".to_owned());
-        let durable_exposure = recipient_app
+        let recipient_node = start_recipient(dep, recipient_listening(&addr)).await;
+        let recipient_entity = recipient_node.accounts.get("r-1".to_owned());
+        let durable_exposure = recipient_node
+            .mesh
             .expose_jobs(
                 &queue_name::<RecipientQueue>(),
                 DurableRecipientResponder {
@@ -1389,7 +1410,7 @@ async fn end_to_end_mtls_law2_classification_and_exposure_lifecycle() {
         let mesh = LawMesh {
             dep,
             addr: &addr,
-            recipient: &recipient_app,
+            recipient: &recipient_node.mesh,
         };
 
         verify_initial_commit_and_reject_cycle(&mesh, &recipient_entity).await;
@@ -1401,7 +1422,11 @@ async fn end_to_end_mtls_law2_classification_and_exposure_lifecycle() {
         verify_authorization_denial_keeps_the_job().await;
 
         drop(recipient_entity);
-        recipient_app.shutdown().await.expect("shutdown recipient");
+        recipient_node
+            .app
+            .shutdown()
+            .await
+            .expect("shutdown recipient");
     })
     .await
     .expect("test 1 completed within bound");
@@ -1534,14 +1559,18 @@ async fn verify_persisted_recipient_state(dep: &str, recipient_dir: &Path) {
         .open()
         .expect("reopen recipient fjall for verification")
         .into_store();
-    let verify_app = App::new()
+    let mut verify_app = App::begin()
         .store(verify_store)
-        .actor(RecipientAccount.namespace(namespace(dep, "recipient", aid(RECIPIENT_AID))))
-        .start()
+        .open()
         .await
         .expect("start verify app");
-    let persisted_state = verify_app
-        .entity::<RecipientAccount, _>("acct-1".to_owned())
+    let recipient_accounts = verify_app
+        .entity(RecipientAccount.namespace(namespace(dep, "recipient", aid(RECIPIENT_AID))))
+        .await
+        .expect("start verify app");
+    let verify_app = verify_app.ready().await.expect("start verify app");
+    let persisted_state = recipient_accounts
+        .get("acct-1".to_owned())
         .state()
         .await
         .expect("read persisted recipient state");
@@ -1623,101 +1652,99 @@ async fn two_node_os_mtls_crash_reconnect_job_drain_and_dedup() {
 // Test 3: True `Network::router` mTLS Outage & Reconnect (`C-05` Router Drop)
 // =============================================================================
 
-async fn start_mtls_router(
-    dep: &str,
-    addr: String,
-) -> RunningApp<(), (), ConfiguredIdentity<SimulatedMeshIdentity>> {
-    App::new()
+async fn start_mtls_router(dep: &str, addr: String) -> RunningApp {
+    let app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             aid(ROUTER_AID),
             deployment(dep),
-            Network::router(
-                endpoints(&Holder::Router, vec![addr]),
-                None,
-                deployment_roots(),
-            ),
+            Network::router(endpoints(vec![addr])),
             SECRET,
         ))
-        .start()
+        .open()
         .await
-        .expect("start router")
+        .expect("start router");
+    app.ready().await.expect("start router")
 }
 
-fn router_client(holder: &Holder, router_addr: &str) -> Network {
-    Network::client(
-        endpoints(holder, vec![router_addr.to_owned()]),
-        deployment_roots(),
-    )
+fn router_client(router_addr: &str) -> Network {
+    Network::client(endpoints(vec![router_addr.to_owned()]))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn network_router_mtls_outage_and_reconnect_drains_backlog_without_double_apply() {
-    timeout(TEST_BOUND, async {
-        let dep = "job-router";
-        let [router_addr] = reserve_localhost_addresses::<1>();
-        let router_1 = start_mtls_router(dep, router_addr.clone()).await;
-        let recipient_app =
-            start_recipient(dep, router_client(&Holder::Recipient, &router_addr)).await;
-        let recipient = recipient_app.entity::<RecipientAccount, _>("r-router".to_owned());
-        let exposure = recipient_app
-            .expose_jobs(
-                &queue_name::<RecipientQueue>(),
-                DurableRecipientResponder {
-                    entity: recipient.clone(),
-                },
-            )
-            .await
-            .expect("expose recipient over router");
-        let clock = ManualPersistentClock::starting_at(START);
-        let hosting = SenderHosting {
-            network: router_client(&Holder::Caller, &router_addr),
-            retry: retry_policy(20, 20, 100),
-            ..two_attempts(dep, &router_addr, &clock)
-        };
-        let router_2 = with_sender::<RecipientQueue, _, _>(hosting, async |mut sender| {
-            sender.await_route_ready::<RecipientQueue>().await;
-            sender.place("o-router", vec![Order::Credit(100)]).await;
-            let baseline = sender.next_attempt().await;
-            assert_eq!(baseline.sent, Sent::Reported(JobOutcome::Done));
+    timeout(
+        TEST_BOUND,
+        Box::pin(async {
+            let dep = "job-router";
+            let [router_addr] = reserve_localhost_addresses::<1>();
+            let router_1 = start_mtls_router(dep, router_addr.clone()).await;
+            let recipient_node = start_recipient(dep, router_client(&router_addr)).await;
+            let recipient = recipient_node.accounts.get("r-router".to_owned());
+            let exposure = recipient_node
+                .mesh
+                .expose_jobs(
+                    &queue_name::<RecipientQueue>(),
+                    DurableRecipientResponder {
+                        entity: recipient.clone(),
+                    },
+                )
+                .await
+                .expect("expose recipient over router");
+            let clock = ManualPersistentClock::starting_at(START);
+            let hosting = SenderHosting {
+                network: router_client(&router_addr),
+                retry: retry_policy(20, 20, 100),
+                ..two_attempts(dep, &router_addr, &clock)
+            };
+            let router_2 = with_sender::<RecipientQueue, _, _>(hosting, async |mut sender| {
+                sender.await_route_ready::<RecipientQueue>().await;
+                sender.place("o-router", vec![Order::Credit(100)]).await;
+                let baseline = sender.next_attempt().await;
+                assert_eq!(baseline.sent, Sent::Reported(JobOutcome::Done));
 
-            router_1.shutdown().await.expect("drop router");
-            for amount in [10, 20, 30, 40, 50] {
-                sender.place("o-router", vec![Order::Credit(amount)]).await;
-            }
-            let outage = sender.take_attempts(5).await;
-            assert!(
-                outage
+                router_1.shutdown().await.expect("drop router");
+                for amount in [10, 20, 30, 40, 50] {
+                    sender.place("o-router", vec![Order::Credit(amount)]).await;
+                }
+                let outage = sender.take_attempts(5).await;
+                assert!(
+                    outage
+                        .iter()
+                        .all(|attempt| attempt.sent != Sent::Reported(JobOutcome::Done)),
+                    "no job is done without a router: {outage:?}"
+                );
+                let backlog: Vec<JobId> = outage.iter().map(|attempt| attempt.id).collect();
+
+                let router_2 = start_mtls_router(dep, router_addr.clone()).await;
+                sender.drain(&backlog, Duration::from_millis(100)).await;
+                let done = sender
+                    .ended_attempts()
                     .iter()
-                    .all(|attempt| attempt.sent != Sent::Reported(JobOutcome::Done)),
-                "no job is done without a router: {outage:?}"
+                    .filter(|attempt| attempt.sent == Sent::Reported(JobOutcome::Done))
+                    .count();
+                assert_eq!(done, 5);
+                router_2
+            })
+            .await;
+            let final_state = recipient.state().await.expect("recipient final state");
+            assert_eq!(
+                final_state,
+                AccountState {
+                    balance: 250,
+                    applied: 6,
+                }
             );
-            let backlog: Vec<JobId> = outage.iter().map(|attempt| attempt.id).collect();
 
-            let router_2 = start_mtls_router(dep, router_addr.clone()).await;
-            sender.drain(&backlog, Duration::from_millis(100)).await;
-            let done = sender
-                .ended_attempts()
-                .iter()
-                .filter(|attempt| attempt.sent == Sent::Reported(JobOutcome::Done))
-                .count();
-            assert_eq!(done, 5);
-            router_2
-        })
-        .await;
-        let final_state = recipient.state().await.expect("recipient final state");
-        assert_eq!(
-            final_state,
-            AccountState {
-                balance: 250,
-                applied: 6,
-            }
-        );
-
-        exposure.withdraw().await.expect("withdraw exposure");
-        drop(recipient);
-        recipient_app.shutdown().await.expect("shutdown recipient");
-        router_2.shutdown().await.expect("shutdown router 2");
-    })
+            exposure.withdraw().await.expect("withdraw exposure");
+            drop(recipient);
+            recipient_node
+                .app
+                .shutdown()
+                .await
+                .expect("shutdown recipient");
+            router_2.shutdown().await.expect("shutdown router 2");
+        }),
+    )
     .await
     .expect("router outage/reconnect test completed within bound");
 }
@@ -1823,10 +1850,11 @@ async fn attempt_after_a_lost_one(
     first_end: Sent,
 ) -> SeenAttempt {
     let [addr] = reserve_localhost_addresses::<1>();
-    let recipient_app = start_recipient(dep, recipient_listening(&addr)).await;
+    let recipient_node = start_recipient(dep, recipient_listening(&addr)).await;
     let release_stall = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
-    let exposure = recipient_app
+    let exposure = recipient_node
+        .mesh
         .expose_jobs(
             &queue_name::<RejectQueue>(),
             ScriptedResponder::stalling_first(JobDeliveryOutcome::Rejected, &calls, &release_stall),
@@ -1860,7 +1888,11 @@ async fn attempt_after_a_lost_one(
     .await;
     assert_eq!(calls.load(Ordering::Acquire), 2);
     exposure.withdraw().await.expect("withdraw rejectlaw2");
-    recipient_app.shutdown().await.expect("shutdown recipient");
+    recipient_node
+        .app
+        .shutdown()
+        .await
+        .expect("shutdown recipient");
     second
 }
 

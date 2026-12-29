@@ -8,14 +8,11 @@ use core::fmt;
 
 use behavior::{EstablishedRecipient, Never, Protocol};
 
-use super::actor::{LocalCallError, LocalTrySendError, ProtocolOf, RegisteredActor, closed};
+use super::actor::{LocalCallError, LocalTrySendError, closed};
 use super::answer::CallReply;
-use super::calls;
-use super::registration::{HasActor, StartRegistrations};
-use super::{AppIdentity, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::{ExternalActorError, ExternalTarget, try_send_from};
-use crate::local::reply::{CallError, Reply, correlate};
+use crate::local::reply::{CallError, Reply, correlate_call};
 
 /// Cloneable, zero-`dyn` message endpoint parameterized strictly by [`Protocol`].
 ///
@@ -106,7 +103,7 @@ where
         Build: FnOnce(Reply<Value>) -> Proto::Msg + Send,
     {
         let origin = self.origin()?;
-        let (reply, awaited) = correlate();
+        let (reply, awaited) = correlate_call();
         self.recipient
             .send_from(origin, build(reply))
             .await
@@ -149,25 +146,5 @@ impl<Proto: Protocol<Addr = MailAddr>> fmt::Debug for EndpointRef<Proto> {
             .debug_struct("EndpointRef")
             .field("protocol", &core::any::type_name::<Proto>())
             .finish_non_exhaustive()
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
-    /// Project a flat [`EndpointRef`] for registered actor `Actor`, erasing its
-    /// internal behavior wrapper stack.
-    ///
-    /// Returns `None` if `Actor` was registered as a worker pool or keyed pool.
-    #[must_use]
-    pub fn endpoint<Actor, Index>(&self) -> Option<EndpointRef<ProtocolOf<Actor>>>
-    where
-        Actor: RegisteredActor,
-        Actors: HasActor<Actor, Index>,
-    {
-        let actor = self.actor::<Actor, Index>();
-        calls::endpoint::<Actor>(&actor)
     }
 }

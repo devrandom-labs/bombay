@@ -13,10 +13,14 @@ use behavior_actors::worker::{ImmediateStartup, RestartLimit};
 use behavior_actors::{Periodic, StopOnShutdown};
 
 use super::Custody;
-use super::actor::{MethodActor, MethodCalls, MethodEvent, ProtocolOf, RegisteredActor};
+use super::actor::{
+    MethodActor, MethodCalls, MethodEvent, ProtocolOf, RegisteredActor, takes_single_calls,
+};
 use super::answer::{ActorAnswer, Answer, IntoMethodAnswer};
 use super::inspect::ActorNodeKind;
-use super::registration::{StartRegistration, Started, StartupRefusal, register_behavior};
+use super::registration::{
+    ActorRegistration, StartRegistration, Started, StartupRefusal, register_behavior,
+};
 use super::root::{LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::stash::StashingActor;
 use super::supervision::{
@@ -107,7 +111,7 @@ impl<A, Tick> PeriodicActor<A, Tick> {
     /// replacement serves a call.
     ///
     /// An [`unsupervised`](Self::unsupervised) actor also holds
-    /// [`App::start`](crate::App::start) until that answer ended, and a first
+    /// [`OpenApp::actor`](crate::OpenApp::actor) until that answer ended, and a first
     /// tick that panics fails the start. A supervised actor, the default,
     /// starts once its supervisor bound it: a first tick that panics there is
     /// restarted within the restart limit like any later failure.
@@ -243,7 +247,7 @@ where
     }
 }
 
-impl<A, Tick> StartRegistration for PeriodicActor<A, Tick>
+impl<A, Tick> ActorRegistration for PeriodicActor<A, Tick>
 where
     A: MethodCalls + RegisteredActor + Clone,
     Tick: TickAction<A>,
@@ -266,8 +270,32 @@ where
         Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
     type Actor = A;
+}
 
+impl<A, Tick> StartRegistration for PeriodicActor<A, Tick>
+where
+    A: MethodCalls + RegisteredActor + Clone,
+    Tick: TickAction<A>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+    PeriodicMember<A, Tick>: RootBehavior
+        + Behavior<Protocol = ProtocolOf<A>>
+        + LaunchOn<AppSpaces>
+        + ShutdownLane<Outermost>,
+    StableProxy<PeriodicMember<A, Tick>, ImmediateStartup>: Behavior<
+            Protocol = ProtocolOf<A>,
+            Event: Send,
+            Sends: Send,
+            Error: Send,
+            Ph: Send,
+            Birth: BirthMode<Child: Send>,
+        >,
+    SupervisorOf<PeriodicMember<A, Tick>, Ticking<A, Tick>>:
+        LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    <SupervisorOf<PeriodicMember<A, Tick>, Ticking<A, Tick>> as Behavior>::Protocol:
+        Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
+{
     async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
+        const { takes_single_calls::<A>() };
         let Self { source, recovery } = self;
         match recovery {
             Some(budget) => {

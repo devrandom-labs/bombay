@@ -45,6 +45,8 @@ pub mod ports;
 pub mod remote;
 #[path = "../../../../crates/bombay/src/retirement.rs"]
 mod retirement;
+#[path = "../../../../crates/bombay/src/shared_error.rs"]
+mod shared_error;
 #[path = "../../../../crates/bombay/src/terminal.rs"]
 mod terminal;
 #[path = "../../../../crates/bombay/src/termination.rs"]

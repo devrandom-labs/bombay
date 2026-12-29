@@ -532,22 +532,29 @@ async fn mailbox_capacity_one_saturates_with_external_and_mutual_cross_calls_wit
     const HOPS_PER_CHAIN: u32 = 6;
 
     let hops = Arc::new(AtomicU64::new(0));
-    let app = within(
-        App::new()
+    let mut app = within(
+        App::begin()
             .mailbox_capacity(MailboxCapacity::new(1).expect("minimum capacity 1 is valid"))
-            .actor(CounterAlpha::default())
-            .actor(CounterBeta::default())
-            .actor(RelayPeer::new(Arc::clone(&hops)).stop_on_shutdown())
-            .actor(RelayMirror::new(Arc::clone(&hops)).stop_on_shutdown())
-            .start(),
+            .open(),
     )
     .await
     .expect("saturated capacity-1 app starts");
+    let alpha = within(app.actor(CounterAlpha::default()))
+        .await
+        .expect("saturated capacity-1 app starts");
+    let beta = within(app.actor(CounterBeta::default()))
+        .await
+        .expect("saturated capacity-1 app starts");
+    let relay_a = within(app.actor(RelayPeer::new(Arc::clone(&hops)).stop_on_shutdown()))
+        .await
+        .expect("saturated capacity-1 app starts");
+    let relay_b = within(app.actor(RelayMirror::new(Arc::clone(&hops)).stop_on_shutdown()))
+        .await
+        .expect("saturated capacity-1 app starts");
+    let app = within(app.ready())
+        .await
+        .expect("saturated capacity-1 app starts");
 
-    let alpha = app.actor::<CounterAlpha, _>();
-    let beta = app.actor::<CounterBeta, _>();
-    let relay_a = app.actor::<StopOnShutdown<RelayPeer>, _>();
-    let relay_b = app.actor::<StopOnShutdown<RelayMirror>, _>();
     let recipient_a = calls::local(&relay_a).recipient().expect("relay A");
     let recipient_b = calls::local(&relay_b).recipient().expect("relay B");
     within(relay_a.send(PeerSignal::Wire(recipient_b)))
@@ -619,18 +626,21 @@ async fn mailbox_capacity_one_saturates_with_external_and_mutual_cross_calls_wit
 async fn self_await_forwarding_cycle_under_mailbox_capacity_one_bounds_on_timeout_and_shuts_down_cleanly()
  {
     let hops = Arc::new(AtomicU64::new(0));
-    let app = within(
-        App::new()
+    let mut app = within(
+        App::begin()
             .mailbox_capacity(MailboxCapacity::new(1).expect("minimum capacity 1 is valid"))
-            .actor(RelayPeer::new(Arc::clone(&hops)).stop_on_shutdown())
-            .actor(RelayMirror::new(Arc::clone(&hops)).stop_on_shutdown())
-            .start(),
+            .open(),
     )
     .await
     .expect("cycle app starts");
+    let relay_a = within(app.actor(RelayPeer::new(Arc::clone(&hops)).stop_on_shutdown()))
+        .await
+        .expect("cycle app starts");
+    let relay_b = within(app.actor(RelayMirror::new(Arc::clone(&hops)).stop_on_shutdown()))
+        .await
+        .expect("cycle app starts");
+    let app = within(app.ready()).await.expect("cycle app starts");
 
-    let relay_a = app.actor::<StopOnShutdown<RelayPeer>, _>();
-    let relay_b = app.actor::<StopOnShutdown<RelayMirror>, _>();
     let recipient_a = calls::local(&relay_a)
         .recipient()
         .expect("single relay A has recipient");
@@ -685,15 +695,19 @@ async fn dropping_actor_and_pool_call_futures_mid_queue_and_mid_execution_preser
         mut entered,
         release,
     } = gate_fixture(8);
-    let app = within(
-        App::new()
+    let mut app = within(
+        App::begin()
             .mailbox_capacity(MailboxCapacity::new(1).expect("minimum capacity 1 is valid"))
-            .actor(gate)
-            .start(),
+            .open(),
     )
     .await
     .expect("singleton gate app starts");
-    let actor = app.actor::<SelectiveGate, _>();
+    let actor = within(app.actor(gate))
+        .await
+        .expect("singleton gate app starts");
+    let app = within(app.ready())
+        .await
+        .expect("singleton gate app starts");
 
     let mut held_call = Box::pin(actor.pass(1));
     let held_poll = poll_once(&mut held_call).await;
@@ -742,15 +756,17 @@ async fn dropping_actor_and_pool_call_futures_mid_queue_and_mid_execution_preser
         mut entered,
         release,
     } = gate_fixture(8);
-    let app = within(
-        App::new()
+    let mut app = within(
+        App::begin()
             .mailbox_capacity(MailboxCapacity::new(1).expect("minimum capacity 1 is valid"))
-            .actor(pool_gate.workers(1).backlog(1))
-            .start(),
+            .open(),
     )
     .await
     .expect("pooled gate app starts");
-    let pool = app.actor::<SelectiveGate, _>();
+    let pool = within(app.actor(pool_gate.workers(1).backlog(1)))
+        .await
+        .expect("pooled gate app starts");
+    let app = within(app.ready()).await.expect("pooled gate app starts");
 
     let mut running_pool_call = Box::pin(pool.pass(10));
     let running_poll = poll_once(&mut running_pool_call).await;
@@ -833,14 +849,13 @@ async fn pool_worker_panic_isolates_concurrent_healthy_workers_and_exhaustion_se
         mut entered,
         release,
     } = gate_fixture(16);
-    let app = within(
-        App::new()
-            .actor(gate.workers(3).backlog(4).unsupervised())
-            .start(),
-    )
-    .await
-    .expect("3-worker pool starts");
-    let pool = app.actor::<SelectiveGate, _>();
+    let mut app = within(App::begin().open())
+        .await
+        .expect("3-worker pool starts");
+    let pool = within(app.actor(gate.workers(3).backlog(4).unsupervised()))
+        .await
+        .expect("3-worker pool starts");
+    let app = within(app.ready()).await.expect("3-worker pool starts");
 
     // Hold 2 of the 3 workers in concurrent healthy calls.
     let healthy_one = tokio::spawn({
@@ -911,18 +926,19 @@ async fn pool_worker_panic_isolates_concurrent_healthy_workers_and_exhaustion_se
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supervision_recovers_within_restart_budget_and_classifies_exhaustion_cleanly() {
-    let app = within(
-        App::new()
-            .actor(
-                BudgetedActor { value: 100 }
-                    .supervise()
-                    .restart_limit(2, Duration::from_secs(60)),
-            )
-            .start(),
+    let mut app = within(App::begin().open())
+        .await
+        .expect("supervised app starts");
+    let supervised = within(
+        app.actor(
+            BudgetedActor { value: 100 }
+                .supervise()
+                .restart_limit(2, Duration::from_secs(60)),
+        ),
     )
     .await
     .expect("supervised app starts");
-    let supervised = app.actor::<BudgetedActor, _>();
+    let app = within(app.ready()).await.expect("supervised app starts");
     assert_eq!(within(supervised.add(5)).await.expect("initial add"), 105);
 
     // Crash #1 (within restart budget of 2): restarts to initial state 100.
@@ -1027,49 +1043,56 @@ async fn supervision_recovers_within_restart_budget_and_classifies_exhaustion_cl
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_startup_refusal_retires_local_singleton_pool_and_supervised_in_reverse_order() {
     let drop_order = DropOrder::default();
-    let refused_check = within(
-        App::new()
-            .actor(TrackedSingleton {
-                log: Arc::clone(&drop_order),
-                _liveness: Arc::new(()),
-            })
-            .actor(TrackedPoolMember::template(Arc::clone(&drop_order), Arc::new(())).workers(0))
-            .start(),
-    )
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(TrackedSingleton {
+        log: Arc::clone(&drop_order),
+        _liveness: Arc::new(()),
+    })
     .await
-    .expect_err("zero-worker pool refuses check before startup");
+    .expect("the earlier registrations start");
+    let refused_check = app
+        .actor(TrackedPoolMember::template(Arc::clone(&drop_order), Arc::new(())).workers(0))
+        .await
+        .expect_err("zero-worker pool refuses check before startup");
     let StartupError::NoWorkers { actor, started } = refused_check else {
         panic!("expected NoWorkers, got {refused_check:?}");
     };
     assert_eq!(actor, type_name::<TrackedPoolMember>());
-    assert!(started.actors().is_empty());
+    // Only the singleton started before the pool that was refused.
+    let [singleton] = started.actors() else {
+        panic!("one actor had started: {started:?}");
+    };
+    assert_eq!(singleton.actor(), type_name::<TrackedSingleton>());
 
     let drop_order = DropOrder::default();
     let singleton_live = Arc::new(());
     let pool_live = Arc::new(());
     let supervised_live = Arc::new(());
-    let refused_start = within(
-        App::new()
-            .actor(TrackedSingleton {
-                log: Arc::clone(&drop_order),
-                _liveness: Arc::clone(&singleton_live),
-            })
-            .actor(
-                TrackedPoolMember::template(Arc::clone(&drop_order), Arc::clone(&pool_live))
-                    .workers(2),
-            )
-            .actor(
-                TrackedSupervisedMember {
-                    log: Arc::clone(&drop_order),
-                    _liveness: Arc::clone(&supervised_live),
-                }
-                .supervise(),
-            )
-            .actor(InitRefuser.stop_on_shutdown())
-            .start(),
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(TrackedSingleton {
+        log: Arc::clone(&drop_order),
+        _liveness: Arc::clone(&singleton_live),
+    })
+    .await
+    .expect("the earlier registrations start");
+    app.actor(
+        TrackedPoolMember::template(Arc::clone(&drop_order), Arc::clone(&pool_live)).workers(2),
     )
     .await
-    .expect_err("4th registration refuses initialization");
+    .expect("the earlier registrations start");
+    app.actor(
+        TrackedSupervisedMember {
+            log: Arc::clone(&drop_order),
+            _liveness: Arc::clone(&supervised_live),
+        }
+        .supervise(),
+    )
+    .await
+    .expect("the earlier registrations start");
+    let refused_start = app
+        .actor(InitRefuser.stop_on_shutdown())
+        .await
+        .expect_err("4th registration refuses initialization");
     let StartupError::Actor {
         actor,
         phase,
@@ -1102,32 +1125,35 @@ async fn partial_startup_stopped_supervisor_retires_earlier_local_registrations(
     let singleton_live = Arc::new(());
     let pool_live = Arc::new(());
     let supervised_live = Arc::new(());
-    let refused_stopped = within(
-        App::new()
-            .actor(TrackedSingleton {
-                log: Arc::clone(&drop_order),
-                _liveness: Arc::clone(&singleton_live),
-            })
-            .actor(
-                TrackedPoolMember::template(Arc::clone(&drop_order), Arc::clone(&pool_live))
-                    .workers(2),
-            )
-            .actor(
-                TrackedSupervisedMember {
-                    log: Arc::clone(&drop_order),
-                    _liveness: Arc::clone(&supervised_live),
-                }
-                .supervise(),
-            )
-            .actor(
-                UnstartableSupervised
-                    .supervise()
-                    .restart_limit(0, Duration::from_secs(60)),
-            )
-            .start(),
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(TrackedSingleton {
+        log: Arc::clone(&drop_order),
+        _liveness: Arc::clone(&singleton_live),
+    })
+    .await
+    .expect("the earlier registrations start");
+    app.actor(
+        TrackedPoolMember::template(Arc::clone(&drop_order), Arc::clone(&pool_live)).workers(2),
     )
     .await
-    .expect_err("unstartable supervised registration stops before readiness");
+    .expect("the earlier registrations start");
+    app.actor(
+        TrackedSupervisedMember {
+            log: Arc::clone(&drop_order),
+            _liveness: Arc::clone(&supervised_live),
+        }
+        .supervise(),
+    )
+    .await
+    .expect("the earlier registrations start");
+    let refused_stopped = app
+        .actor(
+            UnstartableSupervised
+                .supervise()
+                .restart_limit(0, Duration::from_secs(60)),
+        )
+        .await
+        .expect_err("unstartable supervised registration stops before readiness");
     let StartupError::Stopped { actor, started } = refused_stopped else {
         panic!("expected StartupError::Stopped, got {refused_stopped:?}");
     };
@@ -1629,28 +1655,31 @@ mod durable_matrix {
     {
         const PIPELINES: usize = 16;
 
-        let app = Box::pin(within(
-            App::new()
-                .store(InMemoryStore::new())
-                .actor(KeywordActor::default())
-                .actor(AuditLedger::default())
-                .actor(TransformWorker { multiplier: 3 }.workers(3).backlog(16))
-                .actor(
-                    ResilientSink::default()
-                        .supervise()
-                        .restart_limit(3, Duration::from_secs(60)),
-                )
-                .actor(Vault)
-                .actor(loyalty_hosting())
-                .start(),
-        ))
+        let started = "full co-hosted App starts cleanly";
+        let mut app = within(App::begin().store(InMemoryStore::new()).open())
+            .await
+            .expect(started);
+        let keyword = within(app.actor(KeywordActor::default()))
+            .await
+            .expect(started);
+        let audit = within(app.actor(AuditLedger::default()))
+            .await
+            .expect(started);
+        let pool = within(app.actor(TransformWorker { multiplier: 3 }.workers(3).backlog(16)))
+            .await
+            .expect(started);
+        let sink = within(
+            app.actor(
+                ResilientSink::default()
+                    .supervise()
+                    .restart_limit(3, Duration::from_secs(60)),
+            ),
+        )
         .await
-        .expect("full co-hosted App starts cleanly");
-
-        let keyword = app.actor::<KeywordActor, _>();
-        let audit = app.actor::<AuditLedger, _>();
-        let pool = app.actor::<TransformWorker, _>();
-        let sink = app.actor::<ResilientSink, _>();
+        .expect(started);
+        let vaults = within(app.entity(Vault)).await.expect(started);
+        let loyalties = within(app.entity(loyalty_hosting())).await.expect(started);
+        let app = within(app.ready()).await.expect(started);
 
         assert_eq!(
             within(keyword.r#match(0)).await.expect("zero input"),
@@ -1668,8 +1697,8 @@ mod durable_matrix {
                 let audit = audit.clone();
                 let pool = pool.clone();
                 let sink = sink.clone();
-                let vault = app.entity::<Vault, _>("shared-account");
-                let loyalty = app.entity::<Loyalty, _>("shared-account");
+                let vault = vaults.get("shared-account");
+                let loyalty = loyalties.get("shared-account");
                 let barrier = Arc::clone(&barrier);
                 tokio::spawn(async move {
                     barrier.wait().await;
@@ -1701,13 +1730,13 @@ mod durable_matrix {
         let sum_inputs: u64 = (1..=(PIPELINES as u64)).sum();
         assert_cohosted_actor_state(&keyword, &audit, &sink, PIPELINES).await;
         assert_eq!(
-            within(app.entity::<Vault, _>("shared-account").state())
+            within(vaults.get("shared-account").state())
                 .await
                 .expect("vault final state"),
             VaultBalance(sum_inputs * 3)
         );
         assert_eq!(
-            within(app.entity::<Loyalty, _>("shared-account").state())
+            within(loyalties.get("shared-account").state())
                 .await
                 .expect("loyalty final state isolated from vault under same ID"),
             LoyaltyPoints(sum_inputs)
@@ -1731,16 +1760,21 @@ mod durable_matrix {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_entity_ref_futures_mid_commit_and_while_queued_preserves_entity_health() {
         let (holding_store, raw_store, arrived, release) = HoldingStore::new(b"alice");
-        let app = within(
-            App::new()
+        let mut app = within(
+            App::begin()
                 .mailbox_capacity(MailboxCapacity::new(1).expect("minimum capacity 1 is valid"))
                 .store(holding_store)
-                .actor(Vault)
-                .start(),
+                .open(),
         )
         .await
         .expect("durable holding app starts");
-        let alice = app.entity::<Vault, _>("alice");
+        let vaults = within(app.entity(Vault))
+            .await
+            .expect("durable holding app starts");
+        let app = within(app.ready())
+            .await
+            .expect("durable holding app starts");
+        let alice = vaults.get("alice");
 
         // Start commit #1 and wait until HoldingStore confirms it is mid-commit.
         let mut mid_commit = Box::pin(alice.handle(Credit(10)));
@@ -1813,9 +1847,7 @@ mod durable_matrix {
         );
     }
 
-    async fn arm_backoff_supervisor<Actors: Registrations, Store>(
-        app: &mut RunningApp<Actors, Store>,
-    ) {
+    async fn arm_backoff_supervisor(app: &mut RunningApp) {
         let mut lifecycle = app
             .external::<BackoffLifecycle>()
             .expect("lifecycle observer mailbox");
@@ -2010,24 +2042,29 @@ mod durable_matrix {
         .with_retention(ResidentRetention::RefuseWhenFull);
 
         let mut app = within(
-            App::new()
+            App::begin()
                 .mailbox_capacity(MailboxCapacity::new(1).expect("minimum capacity 1 is valid"))
                 .store(InMemoryStore::new())
-                .actor(pool_gate.workers(2).backlog(2))
-                .actor(ResilientSink::default().supervise())
-                .actor(Vault.capacity(tiny_capacity))
-                .start(),
+                .open(),
         )
         .await
         .expect("contention app starts");
+        let pool = within(app.actor(pool_gate.workers(2).backlog(2)))
+            .await
+            .expect("contention app starts");
+        let sink = within(app.actor(ResilientSink::default().supervise()))
+            .await
+            .expect("contention app starts");
+        let vaults = within(app.entity(Vault.capacity(tiny_capacity)))
+            .await
+            .expect("contention app starts");
+        let mut app = within(app.ready()).await.expect("contention app starts");
 
         arm_backoff_supervisor(&mut app).await;
 
-        let pool = app.actor::<SelectiveGate, _>();
-        let sink = app.actor::<ResilientSink, _>();
-        let entity_one = app.entity::<Vault, _>("e1");
-        let entity_two = app.entity::<Vault, _>("e2");
-        let entity_three = app.entity::<Vault, _>("e3");
+        let entity_one = vaults.get("e1");
+        let entity_two = vaults.get("e2");
+        let entity_three = vaults.get("e3");
 
         let held = hold_two_pool_workers(&pool, &mut entered).await;
         // Admitting queued calls 3 and 4 sequentially with `poll_once` places both
@@ -2047,11 +2084,7 @@ mod durable_matrix {
         let churn_stop = Arc::new(AtomicBool::new(false));
         let churn_commits = Arc::new(AtomicU64::new(0));
         let churn_task = spawn_entity_churn(
-            [
-                app.entity::<Vault, _>("e1"),
-                app.entity::<Vault, _>("e2"),
-                app.entity::<Vault, _>("e3"),
-            ],
+            [vaults.get("e1"), vaults.get("e2"), vaults.get("e3")],
             Arc::clone(&churn_stop),
             Arc::clone(&churn_commits),
         );
@@ -2115,31 +2148,45 @@ mod durable_matrix {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn partial_startup_refusal_with_durable_family_retires_all_started_registrations() {
         let drop_order = DropOrder::default();
-        let refused_scope = Box::pin(within(
-            App::new()
-                .store(InMemoryStore::new())
-                .actor(TrackedSingleton {
+        let mut app = within(App::begin().store(InMemoryStore::new()).open())
+            .await
+            .expect("the application opens");
+        within(app.actor(TrackedSingleton {
+            log: Arc::clone(&drop_order),
+            _liveness: Arc::new(()),
+        }))
+        .await
+        .expect("the earlier registrations start");
+        within(
+            app.actor(
+                TrackedPoolMember::template(Arc::clone(&drop_order), Arc::new(())).workers(2),
+            ),
+        )
+        .await
+        .expect("the earlier registrations start");
+        within(
+            app.actor(
+                TrackedSupervisedMember {
                     log: Arc::clone(&drop_order),
                     _liveness: Arc::new(()),
-                })
-                .actor(
-                    TrackedPoolMember::template(Arc::clone(&drop_order), Arc::new(())).workers(2),
-                )
-                .actor(
-                    TrackedSupervisedMember {
-                        log: Arc::clone(&drop_order),
-                        _liveness: Arc::new(()),
-                    }
-                    .supervise(),
-                )
-                .actor(Vault)
-                .actor(Loyalty)
-                .start(),
-        ))
+                }
+                .supervise(),
+            ),
+        )
         .await
-        .expect_err("unisolated second aggregate refuses check() before startup");
+        .expect("the earlier registrations start");
+        within(app.entity(Vault))
+            .await
+            .expect("the earlier registrations start");
+        let refused_scope = within(app.entity(Loyalty))
+            .await
+            .expect_err("an unisolated second aggregate is refused before it starts");
         let StartupError::SharedStreamSpace {
             first,
             second,
@@ -2150,37 +2197,48 @@ mod durable_matrix {
         };
         assert_eq!(first, type_name::<Vault>());
         assert_eq!(second, type_name::<Loyalty>());
-        assert!(started.actors().is_empty());
-        assert!(started.families().is_empty());
+        // The singleton, both pool workers, the supervised member and the first family had
+        // started before the aggregate that was refused, and have retired.
+        assert_eq!(started.actors().len(), 4);
+        assert_eq!(started.families().len(), 1);
+        assert!(started.families()[0].evidence::<Vault>().is_some());
+        assert_reverse_rollback_order(&drop_order);
 
         let drop_order = DropOrder::default();
         let singleton_live = Arc::new(());
         let pool_live = Arc::new(());
         let supervised_live = Arc::new(());
-        let refused_start = Box::pin(within(
-            App::new()
-                .store(InMemoryStore::new())
-                .actor(TrackedSingleton {
-                    log: Arc::clone(&drop_order),
-                    _liveness: Arc::clone(&singleton_live),
-                })
-                .actor(
-                    TrackedPoolMember::template(Arc::clone(&drop_order), Arc::clone(&pool_live))
-                        .workers(2),
-                )
-                .actor(
-                    TrackedSupervisedMember {
-                        log: Arc::clone(&drop_order),
-                        _liveness: Arc::clone(&supervised_live),
-                    }
-                    .supervise(),
-                )
-                .actor(Vault)
-                .actor(InitRefuser.stop_on_shutdown())
-                .start(),
+        let mut app = within(App::begin().store(InMemoryStore::new()).open())
+            .await
+            .expect("the application opens");
+        within(app.actor(TrackedSingleton {
+            log: Arc::clone(&drop_order),
+            _liveness: Arc::clone(&singleton_live),
+        }))
+        .await
+        .expect("the earlier registrations start");
+        within(app.actor(
+            TrackedPoolMember::template(Arc::clone(&drop_order), Arc::clone(&pool_live)).workers(2),
         ))
         .await
-        .expect_err("5th registration refuses init after actors and durable family started");
+        .expect("the earlier registrations start");
+        within(
+            app.actor(
+                TrackedSupervisedMember {
+                    log: Arc::clone(&drop_order),
+                    _liveness: Arc::clone(&supervised_live),
+                }
+                .supervise(),
+            ),
+        )
+        .await
+        .expect("the earlier registrations start");
+        within(app.entity(Vault))
+            .await
+            .expect("the earlier registrations start");
+        let refused_start = within(app.actor(InitRefuser.stop_on_shutdown()))
+            .await
+            .expect_err("5th registration refuses init after actors and durable family started");
         let StartupError::Actor {
             actor,
             phase,
@@ -2215,32 +2273,41 @@ mod durable_matrix {
         let singleton_live = Arc::new(());
         let pool_live = Arc::new(());
         let supervised_live = Arc::new(());
-        let refused_stopped = Box::pin(within(
-            App::new()
-                .store(InMemoryStore::new())
-                .actor(TrackedSingleton {
-                    log: Arc::clone(&drop_order),
-                    _liveness: Arc::clone(&singleton_live),
-                })
-                .actor(
-                    TrackedPoolMember::template(Arc::clone(&drop_order), Arc::clone(&pool_live))
-                        .workers(2),
-                )
-                .actor(
-                    TrackedSupervisedMember {
-                        log: Arc::clone(&drop_order),
-                        _liveness: Arc::clone(&supervised_live),
-                    }
-                    .supervise(),
-                )
-                .actor(Vault)
-                .actor(
-                    UnstartableSupervised
-                        .supervise()
-                        .restart_limit(0, Duration::from_secs(60)),
-                )
-                .start(),
+        let mut app = within(App::begin().store(InMemoryStore::new()).open())
+            .await
+            .expect("the application opens");
+        within(app.actor(TrackedSingleton {
+            log: Arc::clone(&drop_order),
+            _liveness: Arc::clone(&singleton_live),
+        }))
+        .await
+        .expect("the earlier registrations start");
+        within(app.actor(
+            TrackedPoolMember::template(Arc::clone(&drop_order), Arc::clone(&pool_live)).workers(2),
         ))
+        .await
+        .expect("the earlier registrations start");
+        within(
+            app.actor(
+                TrackedSupervisedMember {
+                    log: Arc::clone(&drop_order),
+                    _liveness: Arc::clone(&supervised_live),
+                }
+                .supervise(),
+            ),
+        )
+        .await
+        .expect("the earlier registrations start");
+        within(app.entity(Vault))
+            .await
+            .expect("the earlier registrations start");
+        let refused_stopped = within(
+            app.actor(
+                UnstartableSupervised
+                    .supervise()
+                    .restart_limit(0, Duration::from_secs(60)),
+            ),
+        )
         .await
         .expect_err("unstartable supervised #5 stops after durable family started");
         let StartupError::Stopped { actor, started } = refused_stopped else {

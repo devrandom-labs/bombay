@@ -69,11 +69,14 @@ syn = { version = "3.0.12", features = ["full"] }
 proc-macro-crate = "3.5.0"
 axum = { version = "0.8.9", features = ["ws"] }
 http-body = "1.1.0"
-zenoh = { package = "bombay-zenoh", version = "=1.13.1", default-features = false, features = ["transport_tls", "unstable"] }
+zenoh = { package = "bombay-zenoh", version = "=1.14.0", default-features = false, features = ["transport_tls", "unstable"] }
 zenoh_config = { package = "bombay-zenoh-config", version = "=1.10.7", default-features = false }
 zenoh_protocol = { package = "zenoh-protocol", version = "=1.10.1", default-features = false }
 cesr = { package = "cesr-rs", version = "0.14.0", default-features = false, features = ["std", "core"] }
 keri-events = { version = "0.8.0", default-features = false, features = ["std"] }
+keri-rs = { version = "0.3.0", default-features = false, features = ["std", "wire"] }
+keri-codec = { version = "0.12.0", default-features = false, features = ["std"] }
+cesr-stream = { version = "0.9.0", default-features = false, features = ["std"] }
 mnesis = { version = "0.9.0", default-features = false, features = ["std"] }
 mnesis-store = { version = "0.9.0", default-features = false, features = ["std"] }
 mnesis-inmemory = { version = "0.9.0" }
@@ -82,8 +85,17 @@ sha2 = { version = "0.11.3", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 libc = "0.2.192"
 backon = { version = "1.7.1", default-features = false }
+blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
+jumphash = "0.1.10"
 hashlink = { version = "0.12.3", default-features = false }
 foldhash = { version = "0.2.0", default-features = false, features = ["std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "logging", "std"] }
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
+rcgen = { version = "0.14.12", features = ["zeroize"] }
+x509-parser = "0.18.0"
+zeroize = { version = "1.9.2", features = ["derive"] }
+subtle = "2.6.1"
+time = "0.3.41"
 
 [patch.crates-io]
 bombay-communication = { path = "../bombay-communication/crates/communication" }
@@ -96,6 +108,16 @@ mnesis-store = { path = "../mnesis/crates/store" }
 mnesis-wake = { path = "../mnesis/crates/wake" }
 mnesis-inmemory = { path = "../mnesis/adapters/inmemory" }
 mnesis-fjall = { path = "../mnesis/adapters/fjall" }
+bombay-validated-struct = { path = "../bombay-zenoh/dependencies/validated-struct" }
+bombay-validated-struct-macros = { path = "../bombay-zenoh/dependencies/validated-struct-macros" }
+bombay-zenoh = { path = "../bombay-zenoh/zenoh" }
+bombay-zenoh-config = { path = "../bombay-zenoh/commons/zenoh-config" }
+bombay-zenoh-link = { path = "../bombay-zenoh/io/zenoh-link" }
+bombay-zenoh-link-commons = { path = "../bombay-zenoh/io/zenoh-link-commons" }
+bombay-zenoh-link-tls = { path = "../bombay-zenoh/io/zenoh-links/zenoh-link-tls" }
+bombay-zenoh-plugin-trait = { path = "../bombay-zenoh/plugins/zenoh-plugin-trait" }
+bombay-zenoh-transport = { path = "../bombay-zenoh/io/zenoh-transport" }
+zenoh-protocol = { path = "../bombay-zenoh/commons/zenoh-protocol" }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -125,3 +147,8 @@ incremental = false
 [profile.test]
 debug = 0
 incremental = false
+
+# Unoptimized, the library's test binary has 30 MB of unwind tables. The macOS
+# linker addresses them with 24 bits, so a panic past the first 16 MB crashes.
+[profile.test.package.bombay-rs]
+opt-level = 1

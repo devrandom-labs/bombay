@@ -24,9 +24,10 @@ pub enum LocalCallError {
     /// The actor no longer admits messages; nothing was delivered.
     #[error("the actor no longer admits messages")]
     Closed,
-    /// A pool that sheds on overload had no room in its mailbox; nothing was
-    /// delivered.
-    #[error("the shedding pool's mailbox is full")]
+    /// A pool that sheds on overload had no room in its mailbox, or a member of
+    /// a supervisor group was being replaced; nothing was delivered, and a
+    /// later attempt can succeed.
+    #[error("the actor cannot take the call now")]
     Full,
     /// The pool refused the call at admission; no worker received it.
     #[error("the pool refused the call at admission: {0:?}")]
@@ -112,7 +113,8 @@ pub enum LocalTrySendError<Message> {
     },
     /// The mailbox cannot take the message now; a later attempt can succeed.
     ///
-    /// A virtual actor also reports this while it activates or passivates.
+    /// A virtual actor also reports this while it activates or passivates,
+    /// and a member of a supervisor group while it is being replaced.
     #[error("the actor's mailbox is full")]
     Full(Message),
     /// The actor no longer admits messages.
@@ -128,8 +130,8 @@ impl<Message> LocalTrySendError<Message> {
         }
     }
 
-    /// Report a shedding pool's refused submission and dispose its call: a
-    /// non-generic error cannot carry the typed call back.
+    /// Report a refused waiting submission and dispose its call: a non-generic
+    /// error cannot carry the typed call back.
     pub(crate) fn shed(self) -> LocalCallError {
         match self {
             Self::Allocation { cause, .. } => LocalCallError::Allocation(cause),

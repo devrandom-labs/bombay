@@ -1,14 +1,14 @@
 //! Red-to-Green adversarial integration suite for `U7-2a`:
 //! 1. Zero-infrastructure concrete domain `Entities<A>`, `ReadOnlyEntities<A>`,
-//!    `EntityRef<A>`, `ReadOnlyEntityRef<A>`, `EntityError<A>`, and `AppSubsystem`
-//!    across distinct backends, namespaces, and snapshot policies without `A: Clone`
+//!    `EntityRef<A>`, `ReadOnlyEntityRef<A>`, `EntityError<A>`, and one
+//!    registration function across distinct backends, namespaces, and snapshot policies without `A: Clone`
 //!    or `A: Debug`.
 //! 2. `SharedError` `Law 2` cause conservation (`is`, `downcast_ref`, `Clone`,
 //!    `Display`, `Error::source()`) across injected store faults and non-`Clone`
 //!    quarantined codec decode errors.
 //! 3. Sealed `Mig` (`NoMigration` vs `WithMigration`) typestate on `StoreConfig`
 //!    and `EntityRef::quiesce`.
-//! 4. One `JobQueue<Q>` handle type from `StartupContext` and `RunningApp` across
+//! 4. One `JobQueue<Q>` handle type from `OpenApp` across
 //!    backends and namespaces, with no storage type parameter.
 #![cfg(feature = "durable")]
 
@@ -28,15 +28,14 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use application_support::within;
-use bombay::behavior::Here;
 use bombay::durable::placement::{
     Assignment, AssignmentRequest, Assignments, Holder, PlacementClaim, PlacementScope,
 };
 use bombay::durable::{
-    Accepted, AdvanceError, AssignedKeys, CommandGeneration, Decision, Enqueued, Entities,
-    EntityError, EntityRef, Handled, HostingEpoch, IncompatibleEvent, Namespace, NoMigration,
-    OrdinaryCommandId, QuiesceError, ReadOnlyEntities, ReadOnlyEntityRef, Recorded, Resolution,
-    SharedError, StoreConfig, Uncertainty, VersionedState, WithMigration,
+    Accepted, AdvanceError, AssignedKeys, CommandGeneration, ConfiguredStore, Decision, Enqueued,
+    Entities, EntityError, EntityRef, Handled, HostingEpoch, IncompatibleEvent, Namespace,
+    NoMigration, OrdinaryCommandId, QuiesceError, ReadOnlyEntities, ReadOnlyEntityRef, Recorded,
+    Resolution, SharedError, StoreConfig, Uncertainty, VersionedState, WithMigration,
 };
 use bombay::entity::{EntityId, EntityRetirementError, Passivation, RetirementMode};
 use bombay::placement::{InMemoryPlacementAuthority, StaticMembership};
@@ -46,10 +45,7 @@ use bombay::ports::identity::{
 use bombay::ports::job::{EventOrigin, JobId, JobOrigin, JobPhase, ManualPersistentClock};
 use bombay::ports::placement::{MemberEligibility, PlacementRead, SourceFreeze};
 use bombay::prelude::*;
-use bombay::{
-    ActorRegistration, AggregateRegistration, AppSubsystem, ApplicationIdentity, BuiltApp,
-    HasAggregate, Registration, StartupBuilder,
-};
+use bombay::{ApplicationIdentity, ApplicationStore, HasStore};
 use bombay_durable_drivers::fjall::FjallStore;
 use bombay_durable_drivers::memory::{
     InMemoryAllPos, InMemorySnapshotStore, InMemoryStore, InMemoryStoreError,
@@ -326,76 +322,40 @@ impl AccountClerk {
     }
 }
 
-/// Builds an `AccountClerk` on any application that registered `LedgerAccount`.
-struct AccountClerkBuilder;
-
-impl<Actors, Store, Identity, LedgerIndex> StartupBuilder<Actors, Store, Identity, LedgerIndex>
-    for AccountClerkBuilder
+/// Register the clerk of `accounts` on any application, whatever store it has and however
+/// it hosts the aggregate.
+async fn host_clerk<Store, Identity>(
+    app: &mut OpenApp<Store, Identity>,
+    accounts: &Entities<LedgerAccount>,
+) -> Result<ActorRef<AccountClerk>, StartupError>
 where
-    Actors: Registrations<Identity> + HasAggregate<LedgerAccount, LedgerIndex>,
+    Store: ApplicationStore,
     Identity: ApplicationIdentity,
 {
-    type Registration = AccountClerk;
-
-    fn build(self, ctx: &StartupContext<'_, Actors, Store, Identity>) -> Self::Registration {
-        AccountClerk {
-            accounts: ctx.entities::<LedgerAccount, LedgerIndex>(),
-            observer: ctx.entities::<LedgerAccount, LedgerIndex>().read_only(),
-        }
-    }
+    app.actor(AccountClerk {
+        accounts: accounts.clone(),
+        observer: accounts.read_only(),
+    })
+    .await
 }
 
-/// Concrete non-generic `AppSubsystem` wiring `AccountClerk` onto any application
-/// that registered `LedgerAccount` (whether with `NoSnapshots`, `BackendSnapshots`,
-/// or `CustomSnapshots`, and across any backend/namespace/codec/authority).
-struct LedgerSubsystem;
-
-impl<Actors, Store, Identity, LedgerIndex> AppSubsystem<Actors, Store, Identity, LedgerIndex>
-    for LedgerSubsystem
-where
-    Actors: Registrations<Identity> + HasAggregate<LedgerAccount, LedgerIndex>,
-    Store: Clone + Send + 'static,
-    Identity: ApplicationIdentity,
-    LedgerIndex: 'static,
-{
-    type Installed =
-        BuiltApp<AccountClerkBuilder, LedgerIndex, ActorRegistration, Actors, Store, Identity>;
-
-    fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
-        app.actor_built(AccountClerkBuilder)
-    }
+/// Handles of the aggregate and the clerk [`host_ledger`] registers.
+struct HostedLedger {
+    accounts: Entities<LedgerAccount>,
+    clerk: ActorRef<AccountClerk>,
 }
 
-/// Self-contained concrete non-generic `AppSubsystem` registering BOTH
-/// `LedgerAccount` and `AccountClerk` with zero infrastructure type parameters.
-struct FullLedgerSubsystem;
-
-impl<Actors, Store, Identity> AppSubsystem<Actors, Store, Identity> for FullLedgerSubsystem
+/// Register both `LedgerAccount` and its clerk on an application over any backend.
+async fn host_ledger<Backend, Identity>(
+    app: &mut OpenApp<HasStore<ConfiguredStore<Backend>>, Identity>,
+) -> Result<HostedLedger, StartupError>
 where
-    Actors: Registrations<Identity>,
-    Store: Clone + Send + 'static,
+    Backend: DurableStoreBackend,
     Identity: ApplicationIdentity,
-    LedgerAccount: Registration<Store, Identity, AggregateRegistration>,
-    (
-        <LedgerAccount as Registration<Store, Identity, AggregateRegistration>>::Entry,
-        Actors,
-    ): HasAggregate<LedgerAccount, Here>,
 {
-    type Installed = BuiltApp<
-        AccountClerkBuilder,
-        Here,
-        ActorRegistration,
-        (
-            <LedgerAccount as Registration<Store, Identity, AggregateRegistration>>::Entry,
-            Actors,
-        ),
-        Store,
-        Identity,
-    >;
-
-    fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
-        app.actor(LedgerAccount).actor_built(AccountClerkBuilder)
-    }
+    let accounts = app.entity(LedgerAccount).await?;
+    let clerk = host_clerk(app, &accounts).await?;
+    Ok(HostedLedger { accounts, clerk })
 }
 
 fn protocol_name(raw: &str) -> ProtocolName {
@@ -695,7 +655,12 @@ async fn verify_clerk_passivation_and_retirement(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concrete_subsystem_and_clerk_run_unchanged_across_backends_namespaces_and_snapshots() {
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the complete test scenario and its assertions together"
+)]
+async fn one_registration_function_and_clerk_run_unchanged_across_backends_namespaces_and_snapshots()
+ {
     const {
         assert!(core::mem::size_of::<EntityError<LedgerAccount>>() <= 64);
     }
@@ -706,79 +671,90 @@ async fn concrete_subsystem_and_clerk_run_unchanged_across_backends_namespaces_a
     assert_debug_and_error::<EntityError<LedgerAccount>>();
 
     // Configuration A: raw `InMemoryStore::new()`, default `JsonCodec`, `NoSnapshots`,
-    // `LedgerSubsystem` installed after `.actor(LedgerAccount)`.
-    let raw_app = within(
-        App::new()
-            .store(InMemoryStore::new())
-            .actor(LedgerAccount)
-            .install(LedgerSubsystem)
-            .start(),
-    )
-    .await
-    .expect("raw in-memory app starts");
-    let raw_clerk: ActorRef<AccountClerk> = raw_app.actor();
+    // `host_clerk` called after `.entity(LedgerAccount)`.
+    let mut raw_app = within(App::begin().store(InMemoryStore::new()).open())
+        .await
+        .expect("raw in-memory app starts");
+    let raw_accounts = within(raw_app.entity(LedgerAccount))
+        .await
+        .expect("raw in-memory app starts");
+    let raw_clerk = within(host_clerk(&mut raw_app, &raw_accounts))
+        .await
+        .expect("raw in-memory app starts");
+    let raw_app = within(raw_app.ready())
+        .await
+        .expect("raw in-memory app starts");
     verify_clerk_operations(&raw_clerk, "raw-mem").await;
     within(raw_app.shutdown())
         .await
         .expect("raw in-memory app retires");
 
     // Configuration B: namespaced `StoreConfig` + `.snapshot_every(2)` (`BackendSnapshots`),
-    // installing the EXACT SAME `LedgerSubsystem` and `AccountClerk`.
+    // calling the EXACT SAME `host_clerk`.
     let namespaced_config = StoreConfig::new(Store::new(InMemoryStore::new()))
         .namespace(ledger_namespace("prod", "acme", "ledger"));
-    let snapshotted_app = within(
-        App::new()
-            .store(namespaced_config)
-            .actor(
-                LedgerAccount
-                    .hosting()
-                    .snapshot_every(NonZeroU64::new(2).expect("cadence")),
-            )
-            .install(LedgerSubsystem)
-            .start(),
+    let mut snapshotted_app = within(App::begin().store(namespaced_config).open())
+        .await
+        .expect("namespaced snapshotted app starts");
+    let snapshotted_accounts = within(
+        snapshotted_app.entity(
+            LedgerAccount
+                .hosting()
+                .snapshot_every(NonZeroU64::new(2).expect("cadence")),
+        ),
     )
     .await
     .expect("namespaced snapshotted app starts");
-    let snapshotted_clerk: ActorRef<AccountClerk> = snapshotted_app.actor();
+    let snapshotted_clerk = within(host_clerk(&mut snapshotted_app, &snapshotted_accounts))
+        .await
+        .expect("namespaced snapshotted app starts");
+    let snapshotted_app = within(snapshotted_app.ready())
+        .await
+        .expect("namespaced snapshotted app starts");
     verify_clerk_operations(&snapshotted_clerk, "ns-backend-snap").await;
     within(snapshotted_app.shutdown())
         .await
         .expect("namespaced snapshotted app retires");
 
     // Configuration C: custom snapshot store `.snapshot_every_with(...)` (`CustomSnapshots`)
-    // plus direct `.actor_with(|ctx| ...)` `_`-inferred wiring.
-    let custom_snap_app = within(
-        App::new()
-            .store(InMemoryStore::new())
-            .actor(LedgerAccount.hosting().snapshot_every_with(
-                NonZeroU64::new(2).expect("cadence"),
-                InMemorySnapshotStore::<LedgerBalance, Version>::new(),
-            ))
-            .actor_with(|ctx| AccountClerk {
-                accounts: ctx.entities::<LedgerAccount, _>(),
-                observer: ctx.entities::<LedgerAccount, _>().read_only(),
-            })
-            .start(),
-    )
+    // plus an `AccountClerk` built from the handle in place.
+    let mut custom_snap_app = within(App::begin().store(InMemoryStore::new()).open())
+        .await
+        .expect("custom snapshot app starts");
+    let ledger_accounts = within(custom_snap_app.entity(
+        LedgerAccount.hosting().snapshot_every_with(
+            NonZeroU64::new(2).expect("cadence"),
+            InMemorySnapshotStore::<LedgerBalance, Version>::new(),
+        ),
+    ))
     .await
     .expect("custom snapshot app starts");
-    let custom_clerk: ActorRef<AccountClerk> = custom_snap_app.actor();
+    let custom_clerk = within(custom_snap_app.actor(AccountClerk {
+        accounts: ledger_accounts.clone(),
+        observer: ledger_accounts.read_only(),
+    }))
+    .await
+    .expect("custom snapshot app starts");
+    let custom_snap_app = within(custom_snap_app.ready())
+        .await
+        .expect("custom snapshot app starts");
     verify_clerk_operations(&custom_clerk, "custom-snap").await;
     within(custom_snap_app.shutdown())
         .await
         .expect("custom snapshot app retires");
 
-    // Configuration D: self-contained `FullLedgerSubsystem` (wiring BOTH `LedgerAccount`
-    // and `AccountClerk`) installed across raw `InMemoryStore` AND namespaced `FjallStore`.
-    let full_mem_app = within(
-        App::new()
-            .store(InMemoryStore::new())
-            .install(FullLedgerSubsystem)
-            .start(),
-    )
-    .await
-    .expect("full subsystem on InMemoryStore starts");
-    verify_clerk_operations(&full_mem_app.actor::<AccountClerk, _>(), "full-mem").await;
+    // Configuration D: self-contained `host_ledger` (registering BOTH `LedgerAccount`
+    // and `AccountClerk`) called across raw `InMemoryStore` AND namespaced `FjallStore`.
+    let mut full_mem_app = within(App::begin().store(InMemoryStore::new()).open())
+        .await
+        .expect("full subsystem on InMemoryStore starts");
+    let full_mem = within(host_ledger(&mut full_mem_app))
+        .await
+        .expect("full subsystem on InMemoryStore starts");
+    let full_mem_app = within(full_mem_app.ready())
+        .await
+        .expect("full subsystem on InMemoryStore starts");
+    verify_clerk_operations(&full_mem.clerk, "full-mem").await;
     within(full_mem_app.shutdown())
         .await
         .expect("full in-memory app retires");
@@ -787,15 +763,16 @@ async fn concrete_subsystem_and_clerk_run_unchanged_across_backends_namespaces_a
     let fjall = FjallStore::builder(dir.path()).open().expect("open fjall");
     let fjall_config =
         StoreConfig::new(Store::new(fjall)).namespace(ledger_namespace("prod", "acme", "fjall"));
-    let full_fjall_app = within(
-        App::new()
-            .store(fjall_config)
-            .install(FullLedgerSubsystem)
-            .start(),
-    )
-    .await
-    .expect("full subsystem on FjallStore starts");
-    verify_clerk_operations(&full_fjall_app.actor::<AccountClerk, _>(), "full-fjall").await;
+    let mut full_fjall_app = within(App::begin().store(fjall_config).open())
+        .await
+        .expect("full subsystem on FjallStore starts");
+    let full_fjall = within(host_ledger(&mut full_fjall_app))
+        .await
+        .expect("full subsystem on FjallStore starts");
+    let full_fjall_app = within(full_fjall_app.ready())
+        .await
+        .expect("full subsystem on FjallStore starts");
+    verify_clerk_operations(&full_fjall.clerk, "full-fjall").await;
     within(full_fjall_app.shutdown())
         .await
         .expect("full fjall app retires");
@@ -1032,16 +1009,20 @@ fn assert_shared_journal_fault(shared: &SharedError) {
 #[tokio::test]
 async fn shared_error_conserves_typed_store_and_decode_causes_across_clones() {
     let fail_commits = Arc::new(AtomicBool::new(true));
-    let app = within(
-        App::new()
+    let mut app = within(
+        App::begin()
             .store(FaultInjectingStore::new(Arc::clone(&fail_commits)))
-            .install(FullLedgerSubsystem)
-            .start(),
+            .open(),
     )
     .await
     .expect("fault-injecting app starts");
+    let HostedLedger { clerk, .. } = within(host_ledger(&mut app))
+        .await
+        .expect("fault-injecting app starts");
+    let app = within(app.ready())
+        .await
+        .expect("fault-injecting app starts");
 
-    let clerk: ActorRef<AccountClerk> = app.actor();
     let outcome = within(clerk.credit("faulty-acct".to_owned(), 10))
         .await
         .expect("clerk answers with erased EntityError<LedgerAccount>");
@@ -1086,20 +1067,16 @@ async fn shared_error_conserves_typed_store_and_decode_causes_across_clones() {
         .await
         .expect("append corrupt json payload");
 
-    let quarantine_app = within(
-        App::new()
-            .store(raw_store)
-            .install(FullLedgerSubsystem)
-            .start(),
-    )
-    .await
-    .expect("quarantine app starts");
-    let corrupt_read = within(
-        quarantine_app
-            .entity_read_only::<LedgerAccount, _>("corrupt-ledger")
-            .state(),
-    )
-    .await;
+    let mut quarantine_app = within(App::begin().store(raw_store).open())
+        .await
+        .expect("quarantine app starts");
+    let HostedLedger { accounts, .. } = within(host_ledger(&mut quarantine_app))
+        .await
+        .expect("quarantine app starts");
+    let quarantine_app = within(quarantine_app.ready())
+        .await
+        .expect("quarantine app starts");
+    let corrupt_read = within(accounts.read_only().get("corrupt-ledger").state()).await;
     let Err(EntityError::Store(resolution)) = corrupt_read else {
         panic!("expected quarantined store resolution, got {corrupt_read:?}");
     };
@@ -1200,9 +1177,6 @@ fn sample_freeze(ns: &Namespace, entity_id: &str) -> SourceFreeze {
     .expect("distinct source and target holders")
 }
 
-#[cfg(feature = "axum")]
-const fn assert_client_ingress_safe<Actors: bombay::NoExposedActors, S, I>(_: &App<Actors, S, I>) {}
-
 #[tokio::test]
 async fn mig_typestate_selects_migration_unsupported_vs_migration_quiesce() {
     let ns = ledger_namespace("mig-dep", "tenant-a", "ledger");
@@ -1215,20 +1189,16 @@ async fn mig_typestate_selects_migration_unsupported_vs_migration_quiesce() {
         AssignmentsOnlyAuthority,
         AssignedKeys::Shared,
     );
-    let assignments_only_app = within(
-        App::new()
-            .store(assignments_only_cfg)
-            .actor(LedgerAccount)
-            .start(),
-    )
-    .await
-    .expect("assignments-only app starts");
-    let unsupported_only = within(
-        assignments_only_app
-            .entity::<LedgerAccount, _>("acct-1")
-            .quiesce(&freeze),
-    )
-    .await;
+    let mut assignments_only_app = within(App::begin().store(assignments_only_cfg).open())
+        .await
+        .expect("assignments-only app starts");
+    let ledger_accounts = within(assignments_only_app.entity(LedgerAccount))
+        .await
+        .expect("assignments-only app starts");
+    let assignments_only_app = within(assignments_only_app.ready())
+        .await
+        .expect("assignments-only app starts");
+    let unsupported_only = within(ledger_accounts.get("acct-1").quiesce(&freeze)).await;
     assert!(
         matches!(unsupported_only, Err(QuiesceError::MigrationUnsupported)),
         "expected MigrationUnsupported on Assignments-only store, got {unsupported_only:?}"
@@ -1258,15 +1228,16 @@ async fn mig_typestate_selects_migration_unsupported_vs_migration_quiesce() {
             authority.clone(),
             AssignedKeys::Shared,
         );
-    let no_mig_app = within(App::new().store(no_mig_cfg).actor(LedgerAccount).start())
+    let mut no_mig_app = within(App::begin().store(no_mig_cfg).open())
         .await
         .expect("no-migration app starts");
-    let unsupported_err = within(
-        no_mig_app
-            .entity::<LedgerAccount, _>("acct-1")
-            .quiesce(&freeze),
-    )
-    .await;
+    let ledger_accounts = within(no_mig_app.entity(LedgerAccount))
+        .await
+        .expect("no-migration app starts");
+    let no_mig_app = within(no_mig_app.ready())
+        .await
+        .expect("no-migration app starts");
+    let unsupported_err = within(ledger_accounts.get("acct-1").quiesce(&freeze)).await;
     assert!(
         matches!(unsupported_err, Err(QuiesceError::MigrationUnsupported)),
         "expected MigrationUnsupported without .with_migration(), got {unsupported_err:?}"
@@ -1286,20 +1257,16 @@ async fn mig_typestate_selects_migration_unsupported_vs_migration_quiesce() {
     > = StoreConfig::new(Store::new(InMemoryStore::new()))
         .assigned(ns, authority, AssignedKeys::Shared)
         .with_migration();
-    let with_mig_app = {
-        let builder = App::new().store(with_mig_cfg).actor(LedgerAccount);
-        #[cfg(feature = "axum")]
-        assert_client_ingress_safe(&builder);
-        within(builder.start())
-            .await
-            .expect("with-migration app starts")
-    };
-    let reached_migration = within(
-        with_mig_app
-            .entity::<LedgerAccount, _>("acct-1")
-            .quiesce(&freeze),
-    )
-    .await;
+    let mut with_mig_app = within(App::begin().store(with_mig_cfg).open())
+        .await
+        .expect("with-migration app starts");
+    let ledger_accounts = within(with_mig_app.entity(LedgerAccount))
+        .await
+        .expect("with-migration app starts");
+    let with_mig_app = within(with_mig_app.ready())
+        .await
+        .expect("with-migration app starts");
+    let reached_migration = within(ledger_accounts.get("acct-1").quiesce(&freeze)).await;
     assert!(
         matches!(reached_migration, Err(QuiesceError::NotSource)),
         "expected WithMigration to reach migration::quiesce (NotSource without host identity), got {reached_migration:?}"
@@ -1327,7 +1294,7 @@ mod live_migration_quiescence {
     use mnesis_store::Store;
 
     use super::application_support::within;
-    use super::network_support::certificates::{Holder as CertHolder, deployment_roots, endpoints};
+    use super::network_support::network::endpoints;
     use super::network_support::network::reserve_localhost_addresses;
     use super::{Credit, LedgerAccount, ledger_namespace};
 
@@ -1363,26 +1330,25 @@ mod live_migration_quiescence {
             .assigned(ns.clone(), authority.clone(), AssignedKeys::Shared)
             .with_migration();
 
-        let app = within(
-            App::new()
+        let mut app = within(
+            App::begin()
                 .store(config)
                 .test_identity(SimulatedMeshIdentity::new(
                     host_aid,
                     ns.deployment().clone(),
-                    Network::peer(
-                        Some(endpoints(&CertHolder::Recipient, vec![host_addr])),
-                        None,
-                        deployment_roots(),
-                    ),
+                    Network::peer(Some(endpoints(vec![host_addr])), None),
                     0x5eed,
                 ))
-                .actor(LedgerAccount)
-                .start(),
+                .open(),
         )
         .await
         .expect("live source app starts");
+        let ledger_accounts = within(app.entity(LedgerAccount))
+            .await
+            .expect("live source app starts");
+        let app = within(app.ready()).await.expect("live source app starts");
 
-        let entity = app.entity::<LedgerAccount, _>("acct-migrating");
+        let entity = ledger_accounts.get("acct-migrating");
         let _first = within(entity.handle(Credit(40))).await.expect("credit 40");
         let _second = within(entity.handle(Credit(15))).await.expect("credit 15");
 
@@ -1545,6 +1511,10 @@ async fn job_queue_handle_works_across_backends() {
     verify_job_queue_handles(Store::new(fjall), &ns).await;
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_job_queue_handles<Backend: DurableStoreBackend>(
     store: Store<Backend>,
     ns: &Namespace,
@@ -1553,28 +1523,34 @@ async fn verify_job_queue_handles<Backend: DurableStoreBackend>(
     let due = PersistentTimestamp::from_unix_millis(5_000);
     let (ran, mut runs) = mpsc::channel(8);
     let timings = JobTimings::standard(Duration::from_secs(30)).expect("a whole attempt timeout");
-    let hosting = JobQueueHosting::<LedgerJobs, _>::new(ReportingWorker { ran }, timings)
-        .fed_by::<LedgerAccount, _>(CreditAudits)
-        .clock(clock.clock());
-
-    let running = within(
-        App::new()
+    let mut running = within(
+        App::begin()
             .store(StoreConfig::new(store).namespace(ns.clone()))
-            .actor(LedgerAccount)
-            .job_queue(hosting)
-            .actor_with(|ctx| StartupQueueProbe {
-                queue: ctx.job_queue::<LedgerJobs, _>(),
-            })
-            .start(),
+            .open(),
     )
     .await
     .expect("app with a job queue starts");
-    let probe: ActorRef<StartupQueueProbe> = running.actor();
-    let entity: EntityRef<LedgerAccount> = running.entity::<LedgerAccount, _>("acct-retained");
+    let ledger_accounts = within(running.entity(LedgerAccount))
+        .await
+        .expect("app with a job queue starts");
+    let hosting = JobQueueHosting::<LedgerJobs, _>::new(ReportingWorker { ran }, timings)
+        .fed_by(&ledger_accounts, CreditAudits)
+        .clock(clock.clock());
+    let queue = within(running.job_queue(hosting))
+        .await
+        .expect("app with a job queue starts");
+    let probe = within(running.actor(StartupQueueProbe {
+        queue: queue.clone(),
+    }))
+    .await
+    .expect("app with a job queue starts");
+    let running = within(running.ready())
+        .await
+        .expect("app with a job queue starts");
+    let entity: EntityRef<LedgerAccount> = ledger_accounts.get("acct-retained");
 
     credit_and_audit(&entity, &mut runs, ns).await;
 
-    let queue: JobQueue<LedgerJobs> = running.job_queue::<LedgerJobs, _>();
     let created = replace_scheduled_statement(&queue, &probe, due).await;
 
     let now = clock

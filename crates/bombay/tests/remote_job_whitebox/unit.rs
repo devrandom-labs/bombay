@@ -2,7 +2,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 
 use super::super::envelope::{self, EnvelopeError, request_binding};
 use super::super::key;
-use super::super::mesh::actor_key;
+use super::super::keys::actor_key;
 use super::wire::{
     JOB_WIRE_SCHEMA_VERSION, ReceivedJob, WireJobOrigin, WireJobReply, WireJobReplyKind,
     WireJobReplyOutcome, WireJobRequest, WireJobRequestKind, WireJobRun, WireOccurrence,
@@ -94,22 +94,21 @@ fn sample_wire_request() -> WireJobRequest {
 
 #[test]
 fn job_route_validation() {
-    let dep = deployment();
     let node = node_aid();
 
     assert_eq!(
         job_protocol_name(&queue("ledger")).expect("valid").as_str(),
         "job/ledger"
     );
-    let key = job_key(&dep, &node, &queue("ledger")).expect("valid job key");
+    let key = job_key(&node, &queue("ledger")).expect("valid job key");
     assert_eq!(
         key.as_str(),
-        format!("bombay/v1/job-unit/{NODE}/job/ledger")
+        format!("bombay/v1/mesh/node/{NODE}/job/ledger")
     );
 
     let longest = queue(&"q".repeat(JobQueueName::MAX_LEN));
     assert!(job_protocol_name(&longest).is_ok());
-    assert!(job_key(&dep, &node, &longest).is_ok());
+    assert!(job_key(&node, &longest).is_ok());
 
     for traversal in [".", ".."] {
         let refused = queue(traversal);
@@ -122,7 +121,7 @@ fn job_route_validation() {
         );
         assert!(
             matches!(
-                job_key(&dep, &node, &refused),
+                job_key(&node, &refused),
                 Err(JobRouteError::InvalidQueue { queue }) if queue == refused
             ),
             "job_key must refuse `{traversal}`"
@@ -132,26 +131,22 @@ fn job_route_validation() {
 
 #[test]
 fn actor_key_enforces_single_segment_and_preserves_refusal_variants() {
-    let dep = deployment();
     let node = node_aid();
     assert_eq!(
-        actor_key(&dep, &node, "job/ledger"),
+        actor_key(&node, "job/ledger"),
         Err(key::Error::ReservedCharacter)
     );
+    assert_eq!(actor_key(&node, "a//b"), Err(key::Error::EmptySegment));
     assert_eq!(
-        actor_key(&dep, &node, "a//b"),
-        Err(key::Error::EmptySegment)
-    );
-    assert_eq!(
-        actor_key(&dep, &node, "a/../b"),
+        actor_key(&node, "a/../b"),
         Err(key::Error::TraversalSegment)
     );
-    assert_eq!(actor_key(&dep, &node, "a/*/b"), Err(key::Error::Wildcard));
+    assert_eq!(actor_key(&node, "a/*/b"), Err(key::Error::Wildcard));
     assert_eq!(
-        actor_key(&dep, &node, "a/b?c"),
+        actor_key(&node, "a/b?c"),
         Err(key::Error::ReservedCharacter)
     );
-    assert!(actor_key(&dep, &node, "Counter").is_ok());
+    assert!(actor_key(&node, "Counter").is_ok());
 }
 
 #[test]
@@ -338,7 +333,7 @@ fn inbound_delivery_debug_redacts_payload_and_origin_bytes_and_types_are_send_sy
     assert_send_sync_unpin::<ResolvedJobPeer>();
     assert_send_sync_unpin::<JobRouteError>();
     assert_send_sync_unpin::<JobDeliveryOutcome>();
-    assert_send_sync_unpin::<ZenohJobError<std::io::Error, std::io::Error>>();
+    assert_send_sync_unpin::<ZenohJobError<std::io::Error>>();
 
     let binding = sample_binding("ledger");
     let secret_payload = b"TOP_SECRET_JOB_PAYLOAD_987654321";

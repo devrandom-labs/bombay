@@ -142,12 +142,12 @@ mod remote {
     }
 
     /// Caller-only references need no backend bound.
-    pub async fn reads<Id: MeshIdentity>(
-        shared: RemoteRef<SharedDir<dyn Names>, Id>,
-        fan_out: RemoteFanOutRef<SharedDir<dyn Names>, Id>,
-        engine: RemoteRef<Engine<()>, Id>,
-        directory: RemoteRef<Directory, Id>,
-    ) -> Result<u64, RemoteCallError<Id::Error>> {
+    pub async fn reads(
+        shared: RemoteRef<SharedDir<dyn Names>>,
+        fan_out: RemoteFanOutRef<SharedDir<dyn Names>>,
+        engine: RemoteRef<Engine<()>>,
+        directory: RemoteRef<Directory>,
+    ) -> Result<u64, RemoteCallError> {
         let _refused = fan_out.count().await;
         let advanced = engine.advance(mod_api::State(1)).await?;
         Ok(shared.count().await? + advanced.0 + directory.count().await?)

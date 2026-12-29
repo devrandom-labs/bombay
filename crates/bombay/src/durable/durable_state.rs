@@ -1,5 +1,5 @@
 //! Entities whose whole state is one stored row
-//! ([`App::durable_state`](crate::App::durable_state)).
+//! ([`OpenApp::durable_state`](crate::OpenApp::durable_state)).
 //!
 //! One resident per ID runs its commands in order and replaces the row under the revision
 //! it last read or wrote. A row another writer changed therefore fails the write instead of
@@ -8,29 +8,36 @@
 use core::error::Error;
 use core::hash::Hash;
 use core::num::{NonZeroU32, NonZeroU64};
+use std::borrow::Cow;
 
 use mnesis_store::table::TableKey;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::error_cause::SharedError;
+use super::sharding::ShardRefusal;
 use crate::entity::Refusal;
 use crate::entity::durable::InterruptedBy;
 use crate::interface::ExternalActorError;
 
 pub use effect::{StateCommand, StateEffect};
 pub use entities::{StateEntities, StateEntityRef};
+pub use forward::RoutedStateCommand;
 pub use hosting::DurableStateHosting;
 
-pub(crate) use hosting::OpenedDurableState;
+pub(crate) use hosting::{OpenedDurableState, StateParts};
+#[cfg(test)]
+pub(crate) use port::StateTablePort;
 pub(crate) use sweeper::StateSweeper;
 
 mod effect;
 mod entities;
+mod forward;
 mod hosting;
 mod port;
 mod row;
 mod sweeper;
+mod turn;
 
 /// The state of an entity that is stored whole.
 ///
@@ -51,6 +58,16 @@ pub trait DurableState: Serialize + DeserializeOwned + Send + Sync + Sized + 'st
 
     /// The row of `id`. Different IDs must give different keys.
     fn key(id: &Self::Id) -> TableKey;
+
+    /// What decides the virtual shard of `id`: entities with equal shard keys, also of
+    /// different families, are placed together and may take part in one transaction.
+    ///
+    /// By default it is the row key, which places every entity by itself. Return a common
+    /// prefix, such as the tenant, to keep entities together. It may never change for an
+    /// existing entity.
+    fn shard_key(id: &Self::Id) -> Cow<'_, [u8]> {
+        Cow::Owned(Self::key(id).as_bytes().to_vec())
+    }
 }
 
 /// Why a call to a [`StateEntityRef`] failed.
@@ -85,6 +102,9 @@ pub enum DurableStateError<E: Error + 'static> {
     /// The write may have committed.
     #[error("durable state write outcome is uncertain: {0}")]
     Uncertain(#[source] SharedError),
+    /// This node does not serve the entity. Nothing was written.
+    #[error(transparent)]
+    Shard(#[from] ShardRefusal),
     #[error("the application stopped before the command was admitted")]
     Stopped,
 }

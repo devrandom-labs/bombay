@@ -24,7 +24,6 @@ use zenoh::query::{ConsolidationMode, QueryTarget};
 )]
 mod network_support;
 
-use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_localhost_addresses;
 
 use super::super::discovery;
@@ -53,6 +52,7 @@ use crate::ports::job::{
     EventOrigin, JobAttempt, JobDelivery, JobId, JobOrigin, JobOutcome, JobQueueName,
     JobQueueSchema, JobWorker, Occurrence, PriorAttempt,
 };
+use crate::remote::ConnectionEndpoints;
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
 
 const SENDER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -145,7 +145,7 @@ async fn run_attempt<Q, Id>(
     job: &ClaimedJob,
     number: u32,
     prior: PriorAttempt,
-) -> Result<JobOutcome, ZenohJobError<Id::Error, FakeResolverError>>
+) -> Result<JobOutcome, ZenohJobError<FakeResolverError>>
 where
     Q: JobQueueSchema<Payload = Vec<u8>>,
     Id: MeshIdentity,
@@ -307,16 +307,8 @@ impl JobResponder for FixedOutcomeResponder {
 
 fn peer_pair() -> (Network, Network) {
     let [addr] = reserve_localhost_addresses::<1>();
-    let target = Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![addr.clone()])),
-        None,
-        deployment_roots(),
-    );
-    let sender = Network::peer(
-        None,
-        Some(endpoints(&Holder::Caller, vec![addr])),
-        deployment_roots(),
-    );
+    let target = Network::peer(Some(ConnectionEndpoints::new(vec![addr.clone()])), None);
+    let sender = Network::peer(None, Some(ConnectionEndpoints::new(vec![addr])));
     (target, sender)
 }
 
@@ -487,7 +479,10 @@ async fn verify_incompatible_and_conserved_errors(
     fail_protect.store(false, Ordering::Release);
     assert!(matches!(
         unprotected,
-        Err(ZenohJobError::Protection(SimulatedProofError::Mismatch))
+        Err(ZenohJobError::Protection(cause)) if matches!(
+            cause.downcast_ref::<SimulatedProofError>(),
+            Some(SimulatedProofError::Mismatch)
+        )
     ));
 }
 
@@ -690,7 +685,7 @@ async fn admit_job_enforces_full_security_matrix_and_shared_replay_window() {
 async fn pull_gateway_advertisement_summary(
     caller: &Mesh<SimulatedMeshIdentity>,
 ) -> (Vec<String>, ForwardingSupport, u64) {
-    let discover_key = gateway_discover_key(&deployment(), &aid(GATEWAY)).unwrap();
+    let discover_key = gateway_discover_key(&aid(GATEWAY)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let reply = loop {
         let replies = caller
@@ -834,9 +829,8 @@ async fn open_gateway_topology() -> GatewayTopology {
                 aid(TARGET),
                 deployment(),
                 Network::peer(
-                    Some(endpoints(&Holder::Recipient, vec![target_addr.clone()])),
+                    Some(ConnectionEndpoints::new(vec![target_addr.clone()])),
                     None,
-                    deployment_roots(),
                 ),
                 SECRET,
             ),
@@ -851,9 +845,8 @@ async fn open_gateway_topology() -> GatewayTopology {
                 aid(GATEWAY),
                 deployment(),
                 Network::peer(
-                    Some(endpoints(&Holder::Router, vec![gw_addr.clone()])),
-                    Some(endpoints(&Holder::Caller, vec![target_addr])),
-                    deployment_roots(),
+                    Some(ConnectionEndpoints::new(vec![gw_addr.clone()])),
+                    Some(ConnectionEndpoints::new(vec![target_addr])),
                 ),
                 SECRET,
             ),
@@ -867,11 +860,7 @@ async fn open_gateway_topology() -> GatewayTopology {
             SimulatedMeshIdentity::new(
                 aid(SENDER),
                 deployment(),
-                Network::peer(
-                    None,
-                    Some(endpoints(&Holder::Caller, vec![gw_addr])),
-                    deployment_roots(),
-                ),
+                Network::peer(None, Some(ConnectionEndpoints::new(vec![gw_addr]))),
                 SECRET,
             ),
             DeploymentMode::ExplicitTest,
@@ -1131,11 +1120,7 @@ async fn open_volatile_target(addr: String) -> Arc<Mesh<SimulatedMeshIdentity>> 
             SimulatedMeshIdentity::new(
                 aid(TARGET),
                 deployment(),
-                Network::peer(
-                    Some(endpoints(&Holder::Recipient, vec![addr])),
-                    None,
-                    deployment_roots(),
-                ),
+                Network::peer(Some(ConnectionEndpoints::new(vec![addr])), None),
                 SECRET,
             )
             .with_discovery_epoch(DiscoveryEpoch::Volatile),
@@ -1197,11 +1182,7 @@ async fn volatile_sender_invalidates_stale_runtime_and_recovers_onto_rt2_without
                 SimulatedMeshIdentity::new(
                     aid(SENDER),
                     deployment(),
-                    Network::peer(
-                        None,
-                        Some(endpoints(&Holder::Caller, vec![addr.clone()])),
-                        deployment_roots(),
-                    ),
+                    Network::peer(None, Some(ConnectionEndpoints::new(vec![addr.clone()]))),
                     SECRET,
                 )
                 .with_discovery_epoch(DiscoveryEpoch::Volatile),
@@ -1298,7 +1279,7 @@ async fn verify_anti_eclipse_reply(
     target: &Arc<Mesh<SimulatedMeshIdentity>>,
     transport: &ZenohJobTransport<SimulatedMeshIdentity, StaticResolver>,
 ) {
-    let key = job_key(&deployment(), &aid(TARGET), &queue("eclipse")).unwrap();
+    let key = job_key(&aid(TARGET), &queue("eclipse")).unwrap();
     let forged_queryable = target
         .session
         .native()
@@ -1363,7 +1344,7 @@ async fn verify_run_mismatch_rejected(
         .await
         .unwrap();
     target.publish_discovery(prep).await.unwrap();
-    let mismatch_key = job_key(&deployment(), &aid(TARGET), &mismatch).unwrap();
+    let mismatch_key = job_key(&aid(TARGET), &mismatch).unwrap();
     let mismatch_queryable = target
         .session
         .native()

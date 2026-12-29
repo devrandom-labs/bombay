@@ -11,7 +11,9 @@ use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::envelope::{DecodedReply, EnvelopeError, RequestHead, WireBinding, decode_directive};
+use super::envelope::{
+    DecodedReply, EncodedReply, EnvelopeError, RequestHead, WireBinding, decode_directive,
+};
 use crate::domain::wire::json;
 use crate::domain::wire::query::{
     CommittedFraming, CommittedReplyFrame, DecodedReplyFrame, QueryCodecError, QueryWireDirective,
@@ -162,15 +164,6 @@ pub(crate) fn encode_binary_request_preencoded(
     frame_binary_envelope(&header_json, cbor_payload)
 }
 
-pub(crate) fn encode_binary_request(
-    binding: &RequestBinding,
-    directive: QueryWireDirective,
-    arguments: &impl Serialize,
-) -> Result<Vec<u8>, EnvelopeError> {
-    let payload = encode_cbor_value(arguments).map_err(EnvelopeError::Binary)?;
-    encode_binary_request_preencoded(binding, directive, &payload)
-}
-
 pub(crate) struct DecodedBinaryRequest {
     pub(crate) binding: RequestBinding,
     pub(crate) directive: QueryWireDirective,
@@ -226,27 +219,22 @@ pub(crate) fn decode_binary_committed_reply<Output: DeserializeOwned>(
     expected: &RequestBinding,
 ) -> Result<DecodedReply<Output>, EnvelopeError> {
     let split = split_binary_frame(protected).map_err(|_err| EnvelopeError::ProofFrame)?;
-    let decoded = decode_domain_reply_frame::<WireBinding, ()>(split.header_json)
-        .map_err(map_reply_codec_error)?;
-    match decoded {
-        DecodedReplyFrame::Accepted { .. } | DecodedReplyFrame::Overloaded { .. } => {
-            Err(EnvelopeError::Binding)
-        }
-        DecodedReplyFrame::Committed {
-            bombay, responder, ..
-        } => {
-            if &RequestBinding::try_from(bombay)? != expected {
-                return Err(EnvelopeError::Binding);
-            }
-            let responder = responder.unwrap_or_else(|| ResponderIdentity {
-                host: expected.target.clone(),
-                epoch: None,
-            });
-            let output =
-                decode_cbor_value::<Output>(split.payload).map_err(EnvelopeError::Binary)?;
-            Ok(DecodedReply::Committed { responder, output })
-        }
-    }
+    let responder = peek_binary_reply_head(protected, expected)?;
+    let output = decode_cbor_value::<Output>(split.payload).map_err(EnvelopeError::Binary)?;
+    Ok(DecodedReply::Committed { responder, output })
+}
+
+/// Decode a committed binary reply bound to `expected`, leaving its output encoded.
+pub(crate) fn decode_binary_reply_encoded(
+    protected: &[u8],
+    expected: &RequestBinding,
+) -> Result<DecodedReply<EncodedReply>, EnvelopeError> {
+    let split = split_binary_frame(protected).map_err(|_err| EnvelopeError::ProofFrame)?;
+    let responder = peek_binary_reply_head(protected, expected)?;
+    Ok(DecodedReply::Committed {
+        responder,
+        output: EncodedReply::Binary(Bytes::copy_from_slice(split.payload)),
+    })
 }
 
 pub(crate) fn peek_binary_reply_head(

@@ -106,7 +106,10 @@ impl<A: MethodCalls> StashingActor<A> {
         if answer.holds_turn() {
             // Each open turn is one staged answer in memory, so this count
             // cannot reach its end.
-            self.open_turns = self.open_turns.saturating_add(1);
+            self.open_turns = self
+                .open_turns
+                .checked_add(1)
+                .expect("in-flight open turns cannot exceed usize::MAX");
         }
         answer
     }
@@ -180,8 +183,10 @@ impl<A: MethodCalls> Behavior for StashingActor<A> {
             EventLayer::Owned(continuation) => {
                 // A piped future ends between turns: only the continuation of
                 // an open turn closes it.
-                if continuation.holds_turn() {
-                    self.open_turns = self.open_turns.saturating_sub(1);
+                if continuation.holds_turn()
+                    && let Some(remaining) = self.open_turns.checked_sub(1)
+                {
+                    self.open_turns = remaining;
                 }
                 self.run_turn(|state| fold_method_event(state, EventLayer::Owned(continuation)))
             }

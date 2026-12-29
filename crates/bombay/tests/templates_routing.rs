@@ -26,8 +26,11 @@ use std::time::Instant;
 use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, reply};
 
 async fn started() -> RunningApp {
-    App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    app.ready()
         .await
         .expect("an application without registrations starts")
 }

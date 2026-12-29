@@ -10,6 +10,3 @@ workspace = true
 
 [dependencies]
 bombay-rs = { path = "../../crates/bombay", features = ["remote"] }
-
-[dev-dependencies]
-tempfile = "3.27.0"

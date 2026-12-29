@@ -4,7 +4,7 @@
 //! - Cloneable `ShutdownSignal` on `StopHandle::stop()` and actor fault termination (`M3`)
 //! - `bombay::http::extract::ws::WebSocketUpgrade` over `LocalIpcServer`.
 //!
-//! `remote_topic.rs` owns the `StartupContext::replayable_topic_capability_service` witness.
+//! `remote_topic.rs` owns the `MeshTopics::replayable_capability_service` witness.
 
 mod application_support;
 #[cfg(feature = "remote")]
@@ -27,11 +27,13 @@ use bombay::http::response::Response;
 use bombay::http::{LocalIpcEndpoint, LocalIpcServer, Router, UnixSocketEndpoint, routing};
 use bombay::prelude::*;
 #[cfg(feature = "remote")]
-use bombay::remote::{ConnectStrategy, DeploymentId, Network, NodeAid};
+use bombay::remote::{
+    ConnectStrategy, DeploymentId, MeshStartupError, Network, NodeAid, TransportStartupError,
+};
 #[cfg(feature = "remote")]
 use bombay::testing::SimulatedMeshIdentity;
 #[cfg(feature = "remote")]
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 #[cfg(feature = "remote")]
 use network_support::network::reserve_localhost_addresses;
 #[cfg(feature = "remote")]
@@ -143,7 +145,9 @@ async fn a_websocket_upgrades_and_echoes_a_frame_over_the_local_socket() {
 
 #[tokio::test]
 async fn shutdown_signal_clones_resolve_on_stop_and_on_actor_fault() {
-    let app = App::new().actor(PingActor).start().await.expect("start");
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(PingActor).await.expect("start");
+    let app = app.ready().await.expect("start");
     let sig_a: ShutdownSignal = app.shutdown_signal();
     let sig_b = sig_a.clone();
     assert!(!sig_a.is_triggered());
@@ -154,13 +158,10 @@ async fn shutdown_signal_clones_resolve_on_stop_and_on_actor_fault() {
     assert!(sig_b.is_triggered());
     app.shutdown().await.expect("clean shutdown");
 
-    let fault_app = App::new()
-        .actor(FaultingActor)
-        .start()
-        .await
-        .expect("start");
+    let mut fault_app = App::begin().open().await.expect("start");
+    let actor = fault_app.actor(FaultingActor).await.expect("start");
+    let fault_app = fault_app.ready().await.expect("start");
     let fault_sig = fault_app.shutdown_signal();
-    let actor: ActorRef<FaultingActor> = fault_app.actor();
     drop(actor.boom().await);
     within(fault_sig.wait()).await;
     assert!(fault_sig.is_triggered());
@@ -173,26 +174,21 @@ async fn boot_witness_router(
     dep: DeploymentId,
     addr: String,
     secret: u64,
-) -> RunningApp<
-    (bombay::remote::Exposed<PingActor>, ()),
-    (),
-    bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>,
-> {
-    App::new()
+) -> RunningApp {
+    let mut app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             aid,
             dep,
-            Network::router(
-                endpoints(&Holder::Router, vec![addr]),
-                None,
-                deployment_roots(),
-            ),
+            Network::router(endpoints(vec![addr])),
             secret,
         ))
-        .actor(PingActor.expose())
-        .start()
+        .open()
         .await
-        .expect("witness router starts")
+        .expect("witness router starts");
+    app.actor(PingActor.expose())
+        .await
+        .expect("witness router starts");
+    app.ready().await.expect("witness router starts")
 }
 
 #[cfg(feature = "remote")]
@@ -244,21 +240,19 @@ async fn five_app_mesh_boots_below_the_scouting_floor_with_immediate_upstream_rp
         SHARED_SECRET,
     )
     .await;
-    let hub = App::new()
+    let mut hub = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             aids[3].clone(),
             dep.clone(),
-            Network::router(
-                endpoints(&Holder::Router, vec![addrs[3].clone()]),
-                Some(endpoints(&Holder::Caller, vec![addrs[0].clone()])),
-                deployment_roots(),
-            ),
+            Network::router(endpoints(vec![addrs[3].clone()]))
+                .with_upstream(endpoints(vec![addrs[0].clone()])),
             SHARED_SECRET,
         ))
-        .actor(PingActor.expose())
-        .start()
+        .open()
         .await
         .expect("hub");
+    hub.actor(PingActor.expose()).await.expect("hub");
+    let hub = hub.ready().await.expect("hub");
     // Immediate RPC from hub router to upstream w0 router (`M5`)!
     assert_eq!(
         hub.remote::<PingActor>(aids[0].clone())
@@ -268,23 +262,23 @@ async fn five_app_mesh_boots_below_the_scouting_floor_with_immediate_upstream_rp
         11
     );
 
-    let gw = App::new()
+    let mut gw = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             aids[4].clone(),
             dep.clone(),
-            Network::client(
-                endpoints(&Holder::Caller, vec![addrs[3].clone()]),
-                deployment_roots(),
-            ),
+            Network::client(endpoints(vec![addrs[3].clone()])),
             SHARED_SECRET,
         ))
-        .actor_with(|ctx| {
-            let _sig: ShutdownSignal = ctx.shutdown_signal();
-            PingActor
-        })
-        .start()
+        .open()
         .await
         .expect("gw");
+    gw.actor({
+        let _sig: ShutdownSignal = gw.shutdown_signal();
+        PingActor
+    })
+    .await
+    .expect("gw");
+    let gw = gw.ready().await.expect("gw");
     assert_eq!(
         gw.remote::<PingActor>(aids[3].clone())
             .ping(99)
@@ -310,58 +304,57 @@ async fn five_app_mesh_boots_below_the_scouting_floor_with_immediate_upstream_rp
 async fn configurable_open_timeout_validates_bounds_and_fails_over_past_blackhole() {
     const SHARED_SECRET: u64 = 0x5101_u64;
 
-    let mut zero_net = Network::mobile_client(
-        endpoints(&Holder::Caller, vec!["127.0.0.1:7447".into()]),
-        deployment_roots(),
-    );
+    let mut zero_net = Network::mobile_client(endpoints(vec!["127.0.0.1:7447".into()]));
     assert_eq!(zero_net.open_timeout, Duration::from_secs(10));
     zero_net.open_timeout = Duration::ZERO;
-    assert!(
-        App::new()
-            .test_identity(SimulatedMeshIdentity::new(
-                "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                    .parse()
-                    .expect("aid"),
-                DeploymentId::try_from(Box::<str>::from("u4-zero")).expect("dep"),
-                zero_net,
-                SHARED_SECRET,
-            ))
-            .start()
-            .await
-            .is_err()
-    );
+    let refused = App::begin()
+        .test_identity(SimulatedMeshIdentity::new(
+            "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse()
+                .expect("aid"),
+            DeploymentId::try_from(Box::<str>::from("u4-zero")).expect("dep"),
+            zero_net,
+            SHARED_SECRET,
+        ))
+        .open()
+        .await;
+    assert!(matches!(
+        refused,
+        Err(StartupError::Mesh {
+            error: MeshStartupError::Transport(TransportStartupError::Unsupported {
+                field: "transport/unicast/open_timeout"
+            }),
+            ..
+        })
+    ));
 
     let addrs = reserve_localhost_addresses::<1>();
     let dep = DeploymentId::try_from(Box::<str>::from("u4-failover")).expect("dep");
     let host_aid: NodeAid = "EGhvc3QzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         .parse()
         .expect("host");
-    let hub = App::new()
+    let mut hub = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             host_aid.clone(),
             dep.clone(),
-            Network::router(
-                endpoints(&Holder::Router, vec![addrs[0].clone()]),
-                None,
-                deployment_roots(),
-            ),
+            Network::router(endpoints(vec![addrs[0].clone()])),
             SHARED_SECRET,
         ))
-        .actor(PingActor.expose())
-        .start()
+        .open()
         .await
         .expect("hub");
+    hub.actor(PingActor.expose()).await.expect("hub");
+    let hub = hub.ready().await.expect("hub");
 
     // Prove configurable `open_timeout` fails over past a blackholed `SilentPeer` in < 1.5s!
     let blackhole = SilentPeer::bind();
     let mut failover_net = Network::client_with_strategy(
-        endpoints(&Holder::Caller, vec![blackhole.locator(), addrs[0].clone()]),
+        endpoints(vec![blackhole.locator(), addrs[0].clone()]),
         ConnectStrategy::PriorityFailover,
-        deployment_roots(),
     );
     failover_net.open_timeout = Duration::from_millis(250);
     let tf = Instant::now();
-    let fast_client = App::new()
+    let fast_client = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             "EGhvc3Q1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
                 .parse()
@@ -370,9 +363,10 @@ async fn configurable_open_timeout_validates_bounds_and_fails_over_past_blackhol
             failover_net,
             SHARED_SECRET,
         ))
-        .start()
+        .open()
         .await
         .expect("fast failover client");
+    let fast_client = fast_client.ready().await.expect("fast failover client");
     assert!(tf.elapsed() < Duration::from_millis(1_500));
     assert_eq!(
         fast_client

@@ -93,7 +93,8 @@ fn notice(
 }
 
 async fn started() -> (RunningApp, ExternalActor<DocumentReady>) {
-    let app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     let replies = app
         .external::<DocumentReady>()
         .expect("the reply endpoint is established");

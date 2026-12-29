@@ -1,6 +1,6 @@
 //! Native binding from Entity lifecycle effects to Bombay incarnations.
 
-use core::future::{Future, IntoFuture, poll_fn};
+use core::future::{Future, IntoFuture, pending, poll_fn};
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
@@ -26,8 +26,9 @@ use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::children::{BindActor, ChildBindings, ChildBindingsIn, RetireChildTasks};
 use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction, NativeHost};
 use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs, NoParent};
-use crate::launch::{OwnedActor, SpawnError, spawn_owned_entity_with};
+use crate::launch::{OwnedActor, SpawnError, residual_mut, spawn_owned_entity_with};
 use crate::local::endpoint::{ActorRef, request_actor_shutdown};
+use crate::local::environment::LocalResidual;
 use crate::local::ingress::ResidentActivity;
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::settlement::{ActionSettlementOf, CommitActions};
@@ -55,6 +56,7 @@ pub(crate) struct EntityLaunch<B> {
     allocations: ApplicationAddresses,
     behavior: B,
     mailbox_capacity: MailboxCapacity,
+    activity: Arc<ResidentActivity>,
     #[cfg(feature = "durable")]
     work: Option<WorkLaunch>,
 }
@@ -118,6 +120,7 @@ where
             allocations,
             behavior,
             mailbox_capacity,
+            activity,
             #[cfg(feature = "durable")]
             work,
         } = launch;
@@ -150,7 +153,8 @@ where
                             terminal_reports,
                         },
                         bindings,
-                    );
+                    )
+                    .with_resident(activity);
                 #[cfg(feature = "durable")]
                 let capabilities = capabilities.with_entity_work(work);
                 ActionInterpreter::new(capabilities)
@@ -287,8 +291,15 @@ where
     activity: Arc<ResidentActivity>,
 }
 
+/// One command an incarnation still held when it ended.
+struct UnreadCommand<Command> {
+    origin: CommandOrigin,
+    command: Command,
+}
+
 struct ResidentWatch<Id> {
     watch_id: EntityId<Id>,
+    activation: ActivationId,
     termination: crate::observe::Observation<crate::termination::Termination<MailAddr>>,
     retiring: Arc<AtomicBool>,
     idle_after: Option<Duration>,
@@ -461,15 +472,23 @@ where
             let act = watch.activity;
             if let Some(after) = watch.idle_after {
                 loop {
-                    let deadline = act.deadline(after);
+                    let idle = async {
+                        match act.deadline(after) {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => pending().await,
+                        }
+                    };
                     tokio::select! {
                         _ended = &mut termination => break,
-                        () = tokio::time::sleep_until(deadline) => {
+                        () = idle => {
                             if act.has_in_flight_work() {
                                 act.touch();
                                 continue;
                             }
-                            if tokio::time::Instant::now() >= act.deadline(after) {
+                            if act
+                                .deadline(after)
+                                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                            {
                                 break;
                             }
                         }
@@ -481,9 +500,39 @@ where
             if !watch.retiring.load(Ordering::Acquire)
                 && let Some(entities) = target_cell.get().and_then(Weak::upgrade)
             {
-                let _passivation = entities.passivate(watch.watch_id.get());
+                // By now the entity may have a new incarnation, which has its own watcher.
+                let _passivation = entities.passivate_activation(&watch.watch_id, watch.activation);
             }
         });
+    }
+
+    /// Give the commands an ended incarnation never read to the next one.
+    fn move_unread(
+        &self,
+        id: &EntityId<D::Id>,
+        unread: Vec<UnreadCommand<BehaviorMessage<D::Behavior>>>,
+    ) {
+        let Some(entities) = self
+            .self_exit_target
+            .as_ref()
+            .and_then(|target| target.get().and_then(Weak::upgrade))
+        else {
+            return;
+        };
+        if unread.is_empty() {
+            return;
+        }
+        let entity = entities.entity(id.get().clone());
+        drop(self.spawn(async move {
+            for UnreadCommand { origin, command } in unread {
+                // A command that nobody takes any more is dropped and declines its reply.
+                drop(
+                    entity
+                        .admit_live(origin.priority, origin.address, command)
+                        .await,
+                );
+            }
+        }));
     }
 
     #[cfg(feature = "durable")]
@@ -541,12 +590,12 @@ where
 
     fn residency(lease: &Self::Lease) -> Residency {
         if lease.activity.has_in_flight_work() {
-            Residency::Busy
-        } else {
-            Residency::Idle {
-                since: lease.activity.deadline(Duration::ZERO),
-            }
+            return Residency::Busy;
         }
+        lease
+            .activity
+            .deadline(Duration::ZERO)
+            .map_or(Residency::Busy, |since| Residency::Idle { since })
     }
 
     async fn activate(
@@ -556,8 +605,6 @@ where
     ) -> Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError> {
         let resident = self.resident_permit(&entity_id).await?;
         let activity = Arc::new(ResidentActivity::new());
-        #[cfg(not(feature = "durable"))]
-        let _ = activation;
         #[cfg(feature = "durable")]
         let work = match self.definition.hydration_timing(HydrationHost(())) {
             HydrationTiming::Activation => None,
@@ -598,6 +645,7 @@ where
                 allocations: self.allocations.clone(),
                 behavior,
                 mailbox_capacity: self.definition.mailbox(self.mailbox_capacity),
+                activity: Arc::clone(&activity),
                 #[cfg(feature = "durable")]
                 work,
             },
@@ -612,6 +660,7 @@ where
         let retiring = Arc::new(AtomicBool::new(false));
         self.spawn_resident_watcher(ResidentWatch {
             watch_id,
+            activation,
             termination: actor.actor.termination_observation(),
             retiring: Arc::clone(&retiring),
             idle_after: self.definition.idle_timeout(),
@@ -698,8 +747,25 @@ where
         // and resident permit remain owned outside that user call.
 
         let failure = match joined {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
                 let retired = catch_unwind(AssertUnwindSafe(|| {
+                    let unread = residual_mut(&mut outcome)
+                        .map(LocalResidual::take_unread)
+                        .unwrap_or_default();
+                    let moved = unread
+                        .into_iter()
+                        .filter_map(|unread| {
+                            let priority = self.definition.moves_unread(&unread.message)?;
+                            Some(UnreadCommand {
+                                origin: CommandOrigin {
+                                    address: unread.from,
+                                    priority,
+                                },
+                                command: unread.message,
+                            })
+                        })
+                        .collect();
+                    self.move_unread(entity_id, moved);
                     drop(outcome);
                     self.definition
                         .retired(entity_id, activation_id, Ok(()), retirement_report);
@@ -827,6 +893,7 @@ mod tests {
                 allocations: addresses,
                 behavior: DeliveryLedger::default().stop_on_shutdown(),
                 mailbox_capacity: MailboxCapacity::new(2).expect("two native Entity slots"),
+                activity: Arc::new(ResidentActivity::new()),
                 #[cfg(feature = "durable")]
                 work: None,
             },
@@ -1418,6 +1485,7 @@ mod tests {
                     entries: Arc::clone(&inputs),
                 },
                 mailbox_capacity: MailboxCapacity::default(),
+                activity: Arc::new(ResidentActivity::new()),
                 #[cfg(feature = "durable")]
                 work: None,
             },

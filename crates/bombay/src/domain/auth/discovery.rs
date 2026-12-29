@@ -18,7 +18,7 @@ pub use route_cache::{
 /// Maximum UTF-8 byte length of one concrete advertisement endpoint string.
 ///
 /// Holds concrete slash-separated mesh route keys (e.g.
-/// `bombay/v1/<deployment>/<node>`, `<= 523` bytes) or concrete slash-separated
+/// `bombay/v1/mesh/discover/<node>`) or concrete slash-separated
 /// locators without `//`, `?`, `#`, or `*`.
 pub const MAX_ADVERTISEMENT_ENDPOINT_BYTES: usize = 1_024;
 

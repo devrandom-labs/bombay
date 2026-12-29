@@ -1,11 +1,15 @@
 //! The runtime resources and lifecycle custody of one application.
 
+#[cfg(feature = "remote")]
+use core::any::TypeId;
 use core::future::{Future, poll_fn};
 #[cfg(feature = "durable")]
 use core::num::NonZeroUsize;
 use core::pin::Pin;
 #[cfg(feature = "durable")]
 use core::sync::atomic::AtomicBool;
+#[cfg(feature = "remote")]
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 #[cfg(feature = "durable")]
@@ -19,41 +23,41 @@ use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::time::{Instant, timeout_at};
 
+use super::actor::RegisteredActor;
 #[cfg(feature = "durable")]
-use super::follower::{FollowerEndSlot, StopTurn, TaskStop};
+use super::follower::{FollowerEndSlot, StopTurn};
+#[cfg(feature = "durable")]
+use super::inspect::FollowerSnapshot;
 use super::inspect::{
     ActorNodeKind, ActorNodeSnapshot, ActorNodeStatus, ApplicationStopState, EntityFamilyKind,
     EntityFamilySnapshot, GroupMemberSnapshot, MailboxSnapshot, SupervisionTreeSnapshot,
 };
-#[cfg(feature = "durable")]
-use super::job_queue::JobQueueRefusal;
 use super::lifecycle::ShutdownSignal;
 #[cfg(feature = "durable")]
-use super::projection::ProjectionRefusal;
-#[cfg(feature = "durable")]
 use super::projection_sink::HeldSinks;
+#[cfg(feature = "remote")]
+use super::registration::EntryKey;
+use super::registration::Started;
 #[cfg(feature = "durable")]
 use super::registration::StartupRefusal;
 use super::root::RootHost;
-use super::shutdown_budget::ShutdownBudget;
+#[cfg(all(feature = "durable", feature = "remote"))]
+use super::shard_transport::ShardTransport;
+use super::shutdown_budget::{RetirementDeadlines, ShutdownBudget};
 #[cfg(feature = "durable")]
-use super::state_table::StateTableRefusal;
+use super::store_claim::StoreClaim;
+#[cfg(feature = "durable")]
+use super::task_stop::TaskStop;
 use super::vital_signs::{DynamicVitalSigns, PoolVitalSigns, RosterVitalSigns, stopped_status};
 use crate::address::MailAddr;
 #[cfg(feature = "durable")]
 use crate::durable::follow::DrainWindow;
 #[cfg(feature = "durable")]
-use crate::durable::job::JobQueueKeys;
-#[cfg(feature = "durable")]
-use crate::durable::mnesis_port::StreamScope;
-#[cfg(feature = "durable")]
-use crate::durable::projection::CheckpointId;
+use crate::durable::sharding::{ShardGroups, ShardTables};
 use crate::entity::{EntityHost, EntityMetricState};
 use crate::launch::ReportedJoin;
 use crate::local::endpoint::ActorRef as Endpoint;
 use crate::observe::Observation;
-#[cfg(feature = "durable")]
-use crate::ports::identity::ProtocolName;
 #[cfg(feature = "durable")]
 use crate::terminal::RetiredFollower;
 use crate::terminal::{
@@ -63,8 +67,6 @@ use crate::terminal::{
 use crate::termination::{
     ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, Termination,
 };
-#[cfg(feature = "durable")]
-use mnesis_store::StreamKey;
 
 pub(crate) type ShutdownRequest = Arc<dyn Fn() -> Result<(), ShutdownRejection> + Send + Sync>;
 /// Retires one family by the given instant.
@@ -240,6 +242,16 @@ pub(super) struct RunningFollower {
     pub(super) end: FollowerEndSlot,
 }
 
+#[cfg(feature = "durable")]
+impl RunningFollower {
+    fn snapshot(&self) -> FollowerSnapshot {
+        FollowerSnapshot {
+            name: self.custodian.actor.to_owned(),
+            end: self.end.get().copied(),
+        }
+    }
+}
+
 /// One state table's request custodian.
 #[cfg(feature = "durable")]
 pub(super) struct RunningTable {
@@ -248,182 +260,6 @@ pub(super) struct RunningTable {
     /// How many started store calls the custodian left unfinished at the
     /// deadline. Written before it stops and read after it was joined.
     pub(super) unfinished: Arc<OnceLock<NonZeroUsize>>,
-}
-
-/// The custodian that withdraws a faulted node from the mesh.
-#[cfg(all(feature = "durable", feature = "remote"))]
-pub(super) struct RunningWithdrawal {
-    pub(super) custodian: RunningActor,
-    pub(super) stop: TaskStop,
-}
-
-/// One durable table claimed exclusively by a state table or table projector.
-#[cfg(feature = "durable")]
-pub(crate) struct ClaimedTable {
-    pub(crate) owner: &'static str,
-    pub(crate) key: StreamKey,
-}
-
-/// What one durable registration holds exclusively in the application's store.
-#[cfg(feature = "durable")]
-pub(crate) enum StoreClaim {
-    /// The stream key space a hosted aggregate writes.
-    Streams {
-        aggregate: &'static str,
-        scope: StreamScope,
-    },
-    /// The checkpoint a hosted projection or sink replaces.
-    Checkpoint {
-        projection: &'static str,
-        name: ProtocolName,
-        checkpoint: CheckpointId,
-    },
-    /// An operational state table written directly through `StateTable<T>`.
-    StateTable {
-        schema: &'static str,
-        key: StreamKey,
-    },
-    /// The table and the intake checkpoint of a job queue.
-    JobQueue {
-        queue: &'static str,
-        keys: JobQueueKeys,
-    },
-    /// One checkpoint plus every state table owned exclusively by a `TableProjector`.
-    TableProjection {
-        projection: &'static str,
-        name: ProtocolName,
-        checkpoint: CheckpointId,
-        tables: Vec<ClaimedTable>,
-    },
-}
-
-#[cfg(feature = "durable")]
-impl StoreClaim {
-    fn checkpoint_entry(&self) -> Option<(&'static str, &ProtocolName, &CheckpointId)> {
-        match self {
-            Self::Checkpoint {
-                projection,
-                name,
-                checkpoint,
-            }
-            | Self::TableProjection {
-                projection,
-                name,
-                checkpoint,
-                ..
-            } => Some((projection, name, checkpoint)),
-            // An intake's checkpoint key has a prefix of its own, so only the same
-            // queue can hold it.
-            Self::Streams { .. } | Self::StateTable { .. } | Self::JobQueue { .. } => None,
-        }
-    }
-
-    fn visit_tables(
-        &self,
-        mut visit: impl FnMut(&'static str, &StreamKey) -> Result<(), StartupRefusal>,
-    ) -> Result<(), StartupRefusal> {
-        match self {
-            Self::StateTable { schema, key } => visit(schema, key),
-            Self::JobQueue { queue, keys } => visit(queue, &keys.table),
-            Self::TableProjection { tables, .. } => {
-                for claimed in tables {
-                    visit(claimed.owner, &claimed.key)?;
-                }
-                Ok(())
-            }
-            Self::Streams { .. } | Self::Checkpoint { .. } => Ok(()),
-        }
-    }
-
-    fn validate_internal(&self) -> Result<(), StartupRefusal> {
-        if let Self::TableProjection { tables, .. } = self {
-            for (idx, first) in tables.iter().enumerate() {
-                for second in &tables[idx + 1..] {
-                    if first.key == second.key {
-                        return Err(StartupRefusal::StateTable(
-                            StateTableRefusal::DuplicateTable {
-                                first: first.owner,
-                                second: second.owner,
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuse `later` when it claims what this earlier registration holds.
-    pub(crate) fn admit(&self, later: &Self) -> Result<(), StartupRefusal> {
-        if let (
-            Self::Streams {
-                aggregate: first,
-                scope: held,
-            },
-            Self::Streams {
-                aggregate: second,
-                scope,
-            },
-        ) = (self, later)
-            && held == scope
-        {
-            return Err(StartupRefusal::SharedStreamSpace { first, second });
-        }
-        if let (Some((_first_proj, _first_name, held)), Some((projection, name, checkpoint))) =
-            (self.checkpoint_entry(), later.checkpoint_entry())
-            && held == checkpoint
-        {
-            return Err(StartupRefusal::Projection(
-                ProjectionRefusal::DuplicateCheckpoint {
-                    projection,
-                    name: name.clone(),
-                },
-            ));
-        }
-        if let (Self::JobQueue { queue: first, keys }, Self::JobQueue { queue, keys: next }) =
-            (self, later)
-            && keys.name == next.name
-        {
-            return Err(StartupRefusal::JobQueue {
-                queue,
-                refusal: JobQueueRefusal::DuplicateQueue {
-                    name: next.name.clone(),
-                    first,
-                },
-            });
-        }
-        self.visit_tables(|first_owner, held_key| {
-            later.visit_tables(|second_owner, next_key| {
-                if held_key == next_key {
-                    return Err(self.shared_table(later, first_owner, second_owner));
-                }
-                Ok(())
-            })
-        })
-    }
-
-    /// The refusal of `later`, one of whose tables this registration holds.
-    const fn shared_table(
-        &self,
-        later: &Self,
-        first: &'static str,
-        second: &'static str,
-    ) -> StartupRefusal {
-        let (queue, owner) = match (self, later) {
-            (_, Self::JobQueue { queue, .. }) => (*queue, first),
-            (Self::JobQueue { queue, .. }, _) => (*queue, second),
-            _ => {
-                return StartupRefusal::StateTable(StateTableRefusal::DuplicateTable {
-                    first,
-                    second,
-                });
-            }
-        };
-        StartupRefusal::JobQueue {
-            queue,
-            refusal: JobQueueRefusal::TableClaimed { owner },
-        }
-    }
 }
 
 /// The runtime resources and lifecycle custody of one application, whatever
@@ -453,10 +289,6 @@ pub(crate) struct Custody {
     /// retirement begins.
     #[cfg(feature = "durable")]
     tables_deadline: watch::Sender<Option<Instant>>,
-    /// The mesh fault-withdrawal custodian. It outlives the tables, so a fault
-    /// while they drain still withdraws the node.
-    #[cfg(all(feature = "durable", feature = "remote"))]
-    mesh_withdraw: Option<RunningWithdrawal>,
     /// How long the retirement of all of these may take.
     budget: ShutdownBudget,
     /// Every hosted entity or aggregate family in start order; retires after every actor.
@@ -464,6 +296,14 @@ pub(crate) struct Custody {
     /// Exclusive store claims across eager and deferred registrations.
     #[cfg(feature = "durable")]
     store_claims: Vec<StoreClaim>,
+    /// The shard groups this node is in, and their tables once a family needed them.
+    #[cfg(feature = "durable")]
+    pub(super) shard_groups: ShardGroups,
+    #[cfg(feature = "durable")]
+    pub(super) shard_tables: Option<ShardTables>,
+    /// Carries the groups' frames over the mesh, until the first group starts it.
+    #[cfg(all(feature = "durable", feature = "remote"))]
+    pub(super) shard_transport: Option<ShardTransport>,
     /// Latched when a hosted store escalates under `StoreFaultEscalation::FailClosedShutdown` (`B5`).
     #[cfg(feature = "durable")]
     pub(super) store_faulted: Arc<AtomicBool>,
@@ -474,7 +314,15 @@ pub(crate) struct Custody {
     pub(crate) stop: watch::Sender<bool>,
     /// The termination of every tracked actor, for signals taken before it started.
     terminations: watch::Sender<Vec<Observation<Termination<MailAddr>>>>,
+    /// The termination of every registered actor by its type, for the topic handles that
+    /// end with it.
+    #[cfg(feature = "remote")]
+    owners: watch::Sender<ActorTerminations>,
 }
+
+/// When each registered actor type of one application terminates.
+#[cfg(feature = "remote")]
+pub(crate) type ActorTerminations = BTreeMap<TypeId, Observation<Termination<MailAddr>>>;
 
 impl Custody {
     /// Custody of an application that has started nothing yet.
@@ -495,19 +343,65 @@ impl Custody {
             internal_post_family: Vec::new(),
             #[cfg(feature = "durable")]
             tables_deadline: watch::channel(None).0,
-            #[cfg(all(feature = "durable", feature = "remote"))]
-            mesh_withdraw: None,
             budget,
             families: Vec::new(),
             #[cfg(feature = "durable")]
             store_claims: Vec::new(),
+            #[cfg(feature = "durable")]
+            shard_groups: ShardGroups::unreachable_node(),
+            #[cfg(feature = "durable")]
+            shard_tables: None,
+            #[cfg(all(feature = "durable", feature = "remote"))]
+            shard_transport: None,
             #[cfg(feature = "durable")]
             store_faulted: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "durable")]
             mesh_withdraw_tx: None,
             stop,
             terminations,
+            #[cfg(feature = "remote")]
+            owners: watch::channel(ActorTerminations::new()).0,
         }
+    }
+
+    /// Remember when a registered actor terminates, and give out its client.
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(
+            clippy::unused_self,
+            reason = "only the mesh asks for an owner's termination"
+        )
+    )]
+    pub(crate) fn own_actor<A: RegisteredActor>(&self, started: Started<A>) -> A::Client {
+        let Started {
+            client,
+            termination,
+        } = started;
+        #[cfg(feature = "remote")]
+        self.owners.send_modify(|owners| {
+            owners.insert(TypeId::of::<A>(), termination);
+        });
+        #[cfg(not(feature = "remote"))]
+        drop(termination);
+        client
+    }
+
+    /// Remember when the group member registered as `member` terminates.
+    #[cfg(feature = "remote")]
+    pub(super) fn own_as(
+        &self,
+        member: EntryKey,
+        termination: &Observation<Termination<MailAddr>>,
+    ) {
+        self.owners.send_modify(|owners| {
+            owners.insert(member.actor_type(), termination.clone());
+        });
+    }
+
+    /// Observe when each registered actor type terminates, also those started later.
+    #[cfg(feature = "remote")]
+    pub(crate) fn actor_terminations(&self) -> watch::Receiver<ActorTerminations> {
+        self.owners.subscribe()
     }
 
     /// The type name of every started root, in start order.
@@ -595,13 +489,6 @@ impl Custody {
         self.tables_deadline.subscribe()
     }
 
-    /// Own the mesh fault-withdrawal custodian and its trigger. The
-    /// application starts it at most once.
-    #[cfg(all(feature = "durable", feature = "remote"))]
-    pub(super) fn track_mesh_withdraw(&mut self, withdrawal: RunningWithdrawal) {
-        self.mesh_withdraw = Some(withdrawal);
-    }
-
     #[cfg(feature = "durable")]
     pub(crate) fn attach_store_fault_monitor(
         &self,
@@ -649,6 +536,12 @@ impl Custody {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "durable")]
+            followers: self
+                .internal_pre_family
+                .iter()
+                .map(RunningFollower::snapshot)
+                .collect(),
         }
     }
 
@@ -670,11 +563,21 @@ impl Custody {
     /// Retire everything in phases, each in reverse start order, within the
     /// shutdown budget. Any thread may poll it.
     pub(super) async fn retire(self) -> Retired {
-        on_runtime(self.runtime(), self.retire_in_phases()).await
+        let deadlines = self.deadlines();
+        self.retire_by(deadlines).await
     }
 
-    async fn retire_in_phases(self) -> Retired {
-        let deadlines = self.budget.deadlines(Instant::now());
+    /// The deadlines of a retirement that begins now.
+    pub(super) fn deadlines(&self) -> RetirementDeadlines {
+        self.budget.deadlines(Instant::now())
+    }
+
+    /// [`Self::retire`], as part of a retirement that has already begun.
+    pub(super) async fn retire_by(self, deadlines: RetirementDeadlines) -> Retired {
+        on_runtime(self.runtime(), self.retire_in_phases(deadlines)).await
+    }
+
+    async fn retire_in_phases(self, deadlines: RetirementDeadlines) -> Retired {
         let mut pass = RetirementPass::default();
         let mut rows = Vec::with_capacity(self.actors.len());
         for running in self.actors.into_iter().rev() {
@@ -728,16 +631,6 @@ impl Custody {
                     ));
                 }
             }
-        }
-        #[cfg(all(feature = "durable", feature = "remote"))]
-        if let Some(RunningWithdrawal {
-            custodian,
-            stop: _until_joined,
-        }) = self.mesh_withdraw
-        {
-            let _joined_or_abandoned = pass
-                .retire_internal_by(deadlines.total, RetirementPhase::MeshWithdrawal, custodian)
-                .await;
         }
         #[cfg(feature = "durable")]
         if self
@@ -939,6 +832,17 @@ impl RetirementPass {
     }
 }
 
+/// Ask a custodian that no phase retires to stop, and join it.
+#[cfg(feature = "remote")]
+pub(super) async fn retire_custodian(custodian: RunningActor) -> ActorFailureAssessment {
+    let mut pass = RetirementPass::default();
+    let retired = pass.retire_one_actor(custodian).await;
+    match pass.unjoined {
+        Some(_lost) => ActorFailureAssessment::FailuresFound,
+        None => retired.retirement().failures(),
+    }
+}
+
 pub(super) struct Unjoined {
     pub(super) actor: &'static str,
     pub(super) address: MailAddr,
@@ -953,15 +857,6 @@ pub(crate) struct Retired {
 }
 
 impl Retired {
-    /// Nothing started, so nothing retired.
-    pub(crate) fn empty() -> Self {
-        Self {
-            report: ShutdownReport::new(Vec::new()),
-            unjoined: None,
-            internal_failures: ActorFailureAssessment::NoFailuresFound,
-        }
-    }
-
     /// The report with every join failure on its actor's row.
     pub(crate) fn into_report(self) -> ShutdownReport {
         let Self {

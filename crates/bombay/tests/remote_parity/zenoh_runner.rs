@@ -14,11 +14,10 @@ use std::thread::{self, JoinHandle};
 
 use serde::Serialize;
 
-use super::network_support::certificates::directory as certs_directory;
 use super::network_support::network::reserve_localhost_addresses;
 use super::peer::{
-    CallerCommand, ENV_ADDR, ENV_CASE, ENV_CERTS, ENV_GENERATION, ENV_ROLE, EVENT_PREFIX,
-    HostCommand, PeerEvent, PeerReady, PeerReport, PeerRole, READY_PREFIX, REPORT_PREFIX,
+    CallerCommand, ENV_ADDR, ENV_CASE, ENV_GENERATION, ENV_ROLE, EVENT_PREFIX, HostCommand,
+    PeerEvent, PeerReady, PeerReport, PeerRole, READY_PREFIX, REPORT_PREFIX,
 };
 use super::scenario::{
     IsolationDomain, ParityCase, ParityRunner, ParityTranscript, RuntimeEpochTransition,
@@ -106,7 +105,6 @@ impl ChildGuard {
             (ENV_ROLE, role_str.to_owned()),
             (ENV_CASE, case_json),
             (ENV_ADDR, addr.to_owned()),
-            (ENV_CERTS, certs_directory().display().to_string()),
             (ENV_GENERATION, generation.to_string()),
         ]);
         Self::spawn_test(

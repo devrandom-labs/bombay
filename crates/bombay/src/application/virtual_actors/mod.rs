@@ -19,29 +19,28 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use behavior::{
-    BehaviorBase, BehaviorSettlements, BirthMode, ClassifySettlement, Here, InjectEvent, Inside,
-    Never, Protocol,
+    BehaviorBase, BehaviorSettlements, BirthMode, ClassifySettlement, Here, InjectEvent, Never,
+    Protocol,
 };
 use behavior_actors::ShutdownRequested;
+use communication::UserPriority;
 use tokio::task::JoinError;
 use tokio::time::Instant as TokioInstant;
 
+use super::Custody;
 use super::actor::{
     ActorRef, BehaviorOf, LocalCallError, LocalClient, LocalTrySendError, MessageOf, ProtocolOf,
-    RegisteredActor,
+    RegisteredActor, takes_single_calls,
 };
 use super::custody::FamilyNode;
-use super::identity::ApplicationIdentity;
+use super::identity::AppIdentity;
 use super::inspect::EntityFamilyKind;
-use super::registration::{
-    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
+use super::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
 use super::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
-use super::{App, AppIdentity, Custody, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, Entities, EntityCapacity, EntityDefinition,
-    EntityId, InstalledEntityFamily, NativeEntity, Passivation, Refusal,
+    EntityId, EntityStanding, InstalledEntityFamily, NativeEntity, Passivation, Refusal,
 };
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::reply::Reply;
@@ -313,13 +312,14 @@ where
             );
         }
     }
+
+    fn moves_unread(&self, call: &MessageOf<Actor>) -> Option<UserPriority> {
+        Some(Actor::message_priority(call))
+    }
 }
 
 /// Unique deduplication key for one registered `(Actor, Key)` virtual actor family.
-pub struct VirtualActorsKey<Actor, Key>(PhantomData<fn(Key) -> Actor>);
-
-/// [`Registration`] kind for [`VirtualActorsSpec`].
-pub enum VirtualActorsRegistration {}
+pub(crate) struct VirtualActorsKey<Actor, Key>(PhantomData<fn(Key) -> Actor>);
 
 /// Registration specification for a virtual keyed actor family (`B15`).
 pub struct VirtualActorsSpec<Actor, Key, Factory = DefaultVirtualFactory<Actor>> {
@@ -365,42 +365,17 @@ impl<Actor, Key, Factory> fmt::Debug for VirtualActorsSpec<Actor, Key, Factory> 
     }
 }
 
-impl<Actor, Key, Factory, Store, Identity> Registration<Store, Identity, VirtualActorsRegistration>
+impl<Actor, Key, Factory, Identity> Registration<Identity>
     for VirtualActorsSpec<Actor, Key, Factory>
 where
-    Self: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
-    Identity: ApplicationIdentity,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self {
-        self
-    }
-}
-
-pub(crate) struct StartedVirtualActors<Actor, Key, Factory>
-where
-    Factory: VirtualActorFactory<Actor, Key>,
-    Actor: RegisteredActor,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-    Key: Clone + Eq + Hash + Send + Sync + 'static,
-    BehaviorOf<Actor>: VirtualEntityBehavior,
-{
-    entities: Entities<VirtualEntityDefinition<Actor, Key, Factory>>,
-    allocations: ApplicationAddresses,
-}
-
-impl<Actor, Key, Factory> RegistrationSlot for VirtualActorsSpec<Actor, Key, Factory>
-where
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
     Factory: VirtualActorFactory<Actor, Key>,
     BehaviorOf<Actor>: VirtualEntityBehavior,
+    Identity: AppIdentity,
 {
-    type Key = VirtualActorsKey<Actor, Key>;
-    type Started = StartedVirtualActors<Actor, Key, Factory>;
-    type Start = Standalone;
+    type Started = VirtualActors<Actor, Key, Factory>;
 }
 
 impl<Actor, Key, Factory, Identity> StartEntry<Identity> for VirtualActorsSpec<Actor, Key, Factory>
@@ -412,15 +387,20 @@ where
     BehaviorOf<Actor>: VirtualEntityBehavior,
     Identity: AppIdentity,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        Ok(())
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<VirtualActorsKey<Actor, Key>>()]
     }
 
-    fn start<'a>(
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "a family starts its actors on their first call"
+    )]
+    async fn start(
         self,
-        custody: &'a mut Custody,
-        _identity: &'a Identity::Running,
-    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + 'a {
+        custody: &mut Custody,
+        _identity: &mut Identity::Opened,
+    ) -> Result<Self::Started, StartupRefusal> {
+        const { takes_single_calls::<Actor>() };
         let residents = self.policy.entry_capacity();
         let hydrations = residents.min(Self::MAX_CONCURRENT_HYDRATIONS);
         let definition = VirtualEntityDefinition {
@@ -432,15 +412,12 @@ where
             ),
             actor: PhantomData,
         };
-        let capacity = match EntityCapacity::new(hydrations, residents) {
-            Ok(capacity) => capacity,
-            Err(error) => {
-                return core::future::ready(Err(StartupRefusal::EntityCapacity {
-                    entity: type_name::<Actor>(),
-                    error,
-                }));
+        let capacity = EntityCapacity::new(hydrations, residents).map_err(|error| {
+            StartupRefusal::EntityCapacity {
+                entity: type_name::<Actor>(),
+                error,
             }
-        };
+        })?;
         let installed = InstalledEntityFamily::install(
             definition,
             DirectoryConfig::default(),
@@ -450,7 +427,7 @@ where
         );
         let entities = installed.entities();
         let allocations = custody.host().allocations.clone();
-        let family_name = type_name::<<Self as RegistrationSlot>::Key>();
+        let family_name = type_name::<VirtualActorsKey<Actor, Key>>();
         let family = FamilyNode {
             name: type_name::<Actor>(),
             kind: EntityFamilyKind::VirtualActors,
@@ -467,10 +444,10 @@ where
                 })
             }),
         );
-        core::future::ready(Ok(StartedVirtualActors {
+        Ok(VirtualActors {
             entities,
             allocations,
-        }))
+        })
     }
 }
 
@@ -560,21 +537,11 @@ where
                 call,
                 refusal,
             } = submission;
-            let entity = self.entities.entity(self.key.clone());
-            match entity.admit_at(priority, origin, call).await {
-                Ok(()) => Ok(()),
-                Err(AdmissionFailure::Refused {
-                    command,
-                    reason: Refusal::Unavailable,
-                }) => {
-                    let _passivate = self.entities.passivate(&self.key);
-                    entity
-                        .admit_at(priority, origin, command)
-                        .await
-                        .map_err(|refused| unadmitted(&refused, refusal))
-                }
-                Err(refused) => Err(unadmitted(&refused, refusal)),
-            }
+            self.entities
+                .entity(self.key.clone())
+                .admit_live(priority, origin, call)
+                .await
+                .map_err(|refused| unadmitted(&refused, refusal))
         })
     }
 }
@@ -598,6 +565,7 @@ where
             refusal: _,
         } = submission;
         let entity = self.entities.entity(self.key.clone());
+        let found = entity.standing();
         match entity.try_admit_at(priority, origin, call) {
             // An abandoned command left the caller's hands: like any later
             // activation failure, its loss is not reported here.
@@ -612,8 +580,8 @@ where
             ) => Err(LocalTrySendError::Closed(command)),
             // The key itself stays open: its next activation admits again.
             Err(AdmissionFailure::Refused { command, reason }) => {
-                if reason == Refusal::Unavailable {
-                    let _passivate = self.entities.passivate(&self.key);
+                if let (Refusal::Unavailable, EntityStanding::Active(ended)) = (reason, found) {
+                    let _passivation = entity.passivate_activation(ended);
                 }
                 Err(LocalTrySendError::Full(command))
             }
@@ -630,6 +598,13 @@ fn unadmitted<Command>(
     refusal: Reply<LocalCallError>,
 ) -> LocalCallError {
     match refused {
+        AdmissionFailure::Refused {
+            reason: Refusal::Busy,
+            ..
+        } => {
+            refusal.respond(LocalCallError::Full).publish();
+            LocalCallError::Full
+        }
         AdmissionFailure::Refused { .. }
         | AdmissionFailure::ActivationIdsExhausted(_)
         | AdmissionFailure::DispatchIdsExhausted(_) => {
@@ -653,13 +628,6 @@ where
     Key: Clone + Eq + Hash + Send + Sync + 'static,
     BehaviorOf<Actor>: VirtualEntityBehavior,
 {
-    pub(crate) fn from_started(started: &StartedVirtualActors<Actor, Key, Factory>) -> Self {
-        Self {
-            entities: started.entities.clone(),
-            allocations: started.allocations.clone(),
-        }
-    }
-
     /// Project a typed [`ActorRef<Actor>`] targeting `key`, activating an isolated
     /// actor instance on demand when `key` is dormant (`B15`).
     #[must_use]
@@ -702,212 +670,5 @@ where
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.entities.active_residents()
-    }
-}
-
-/// Application builder extended with one default-factory virtual actor family (`B15`).
-pub type VirtualActorsApp<Actor, Key, Actors, Store, Identity> = App<
-    (
-        VirtualActorsSpec<Actor, Key, DefaultVirtualFactory<Actor>>,
-        Actors,
-    ),
-    Store,
-    Identity,
->;
-
-impl<Actors, Store, Identity> App<Actors, Store, Identity> {
-    /// Register an Orleans/OTP virtual keyed actor family using `Actor::default()`
-    /// for each activated key (`B15`).
-    #[allow(
-        private_bounds,
-        reason = "only the runtime starts registered virtual actor families"
-    )]
-    pub fn virtual_actors<Actor, Key>(
-        self,
-        policy: VirtualActorPolicy,
-    ) -> VirtualActorsApp<Actor, Key, Actors, Store, Identity>
-    where
-        Actor: Default + RegisteredActor,
-        VirtualActorsSpec<Actor, Key, DefaultVirtualFactory<Actor>>: StartEntry,
-    {
-        App {
-            actors: (VirtualActorsSpec::new(policy), self.actors),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-
-    /// Register an Orleans/OTP virtual keyed actor family with an explicit per-key
-    /// `factory` closure (supporting both `#[bombay::actor]` and raw `Behavior`
-    /// stacks such as `.with_stash().stop_on_shutdown()`, `B15`).
-    #[allow(
-        private_bounds,
-        reason = "only the runtime starts registered virtual actor families"
-    )]
-    pub fn virtual_actors_with<Actor, Key, Factory>(
-        self,
-        policy: VirtualActorPolicy,
-        factory: Factory,
-    ) -> App<(VirtualActorsSpec<Actor, Key, Factory>, Actors), Store, Identity>
-    where
-        Actor: RegisteredActor,
-        Key: Clone + Eq + Hash + Send + Sync + 'static,
-        Factory: Fn(&Key) -> Actor + Send + Sync + 'static,
-        VirtualActorsSpec<Actor, Key, Factory>: StartEntry,
-    {
-        App {
-            actors: (
-                VirtualActorsSpec::with_factory(policy, factory),
-                self.actors,
-            ),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-}
-
-/// Compile-time lookup witness for a registered [`VirtualActors`] family (`B15`).
-#[diagnostic::on_unimplemented(
-    message = "virtual actor family for `{Actor}` with key `{Key}` was not registered on this `App`",
-    label = "no virtual actor family for `{Actor}` with key `{Key}` is among these registrations",
-    note = "register it with `App::new().virtual_actors::<Actor, Key>(policy)` before `start`"
-)]
-#[allow(
-    private_bounds,
-    reason = "only the runtime reads a started virtual actor family out of the registration list"
-)]
-pub trait HasVirtualActors<Actor, Key, Index>:
-    SelectVirtualActors<
-        Actor,
-        Key,
-        Index,
-        Factory = <Self as HasVirtualActors<Actor, Key, Index>>::Factory,
-    >
-where
-    Actor: RegisteredActor,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-    Key: Clone + Eq + Hash + Send + Sync + 'static,
-    BehaviorOf<Actor>: VirtualEntityBehavior,
-{
-    /// The factory the family was registered with.
-    type Factory: VirtualActorFactory<Actor, Key>;
-}
-
-#[allow(
-    private_bounds,
-    reason = "only the runtime reads a started virtual actor family out of the registration list"
-)]
-impl<Actor, Key, Factory, Slot, Older> HasVirtualActors<Actor, Key, Here> for (Slot, Older)
-where
-    Factory: VirtualActorFactory<Actor, Key>,
-    Actor: RegisteredActor,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-    Key: Clone + Eq + Hash + Send + Sync + 'static,
-    BehaviorOf<Actor>: VirtualEntityBehavior,
-    Slot: RegistrationSlot<
-            Key = VirtualActorsKey<Actor, Key>,
-            Started = StartedVirtualActors<Actor, Key, Factory>,
-        >,
-    Older: StartRegistrations,
-{
-    type Factory = Factory;
-}
-
-#[allow(
-    private_bounds,
-    reason = "only the runtime reads a started virtual actor family out of the registration list"
-)]
-impl<Actor, Key, Index, Slot, Older> HasVirtualActors<Actor, Key, Inside<Index>> for (Slot, Older)
-where
-    Actor: RegisteredActor,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-    Key: Clone + Eq + Hash + Send + Sync + 'static,
-    BehaviorOf<Actor>: VirtualEntityBehavior,
-    Slot: RegistrationSlot,
-    Older: HasVirtualActors<Actor, Key, Index>,
-{
-    type Factory = <Older as HasVirtualActors<Actor, Key, Index>>::Factory;
-}
-
-#[diagnostic::on_unimplemented(
-    message = "virtual actor family for `{Actor}` with key `{Key}` was not registered on this `App`",
-    label = "no virtual actor family for `{Actor}` with key `{Key}` is among these registrations",
-    note = "register it with `App::new().virtual_actors::<Actor, Key>(policy)` before `start`"
-)]
-pub(crate) trait SelectVirtualActors<Actor, Key, Index>: StartRegistrations
-where
-    Actor: RegisteredActor,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-    Key: Clone + Eq + Hash + Send + Sync + 'static,
-    BehaviorOf<Actor>: VirtualEntityBehavior,
-{
-    type Factory: VirtualActorFactory<Actor, Key>;
-
-    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key, Self::Factory>;
-}
-
-impl<Actor, Key, Factory, Slot, Older> SelectVirtualActors<Actor, Key, Here> for (Slot, Older)
-where
-    Factory: VirtualActorFactory<Actor, Key>,
-    Actor: RegisteredActor,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-    Key: Clone + Eq + Hash + Send + Sync + 'static,
-    BehaviorOf<Actor>: VirtualEntityBehavior,
-    Slot: RegistrationSlot<
-            Key = VirtualActorsKey<Actor, Key>,
-            Started = StartedVirtualActors<Actor, Key, Factory>,
-        >,
-    Older: StartRegistrations,
-{
-    type Factory = Factory;
-
-    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key, Factory> {
-        &running.0
-    }
-}
-
-impl<Actor, Key, Index, Slot, Older> SelectVirtualActors<Actor, Key, Inside<Index>>
-    for (Slot, Older)
-where
-    Actor: RegisteredActor,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-    Key: Clone + Eq + Hash + Send + Sync + 'static,
-    BehaviorOf<Actor>: VirtualEntityBehavior,
-    Slot: RegistrationSlot,
-    Older: SelectVirtualActors<Actor, Key, Index>,
-{
-    type Factory = Older::Factory;
-
-    fn started(running: &Self::Running) -> &StartedVirtualActors<Actor, Key, Older::Factory> {
-        Older::started(&running.1)
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
-    /// Obtain the cloneable [`VirtualActors<Actor, Key>`] handle for a registered
-    /// virtual keyed actor family (`B15`).
-    #[must_use]
-    pub fn virtual_actors<Actor, Key, Index>(
-        &self,
-    ) -> VirtualActors<Actor, Key, <Actors as HasVirtualActors<Actor, Key, Index>>::Factory>
-    where
-        Actor: RegisteredActor,
-        ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-        Key: Clone + Eq + Hash + Send + Sync + 'static,
-        BehaviorOf<Actor>: VirtualEntityBehavior,
-        Actors: HasVirtualActors<Actor, Key, Index>,
-    {
-        let started = <Actors as SelectVirtualActors<Actor, Key, Index>>::started(&self.actors);
-        VirtualActors::from_started(started)
     }
 }

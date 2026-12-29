@@ -5,6 +5,8 @@ use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use super::super::job::is_job_protocol;
 use super::super::mesh::MeshIdentity;
 use super::super::{Network, json};
@@ -13,6 +15,7 @@ use super::{
     ControllerAuthorityFallback, DiscoveryPublishPhase, PlacedMeshConfig, PlacementViewCache,
     StartupPlacementMode, belongs_to,
 };
+use crate::domain::auth::{AidSignature, AidSignatureRefusal, TransportBindingProof};
 use crate::domain::wire::query::{
     ExpectedEpoch, OwnedResponderAuthority, OwnershipEpoch, QueryLimits, ResponderGrantRefusal,
 };
@@ -339,6 +342,33 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
     ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + Send + 'a
     {
         self.inner.verify(input)
+    }
+
+    fn sign_transport_binding(&self, message: &[u8]) -> Result<Bytes, AidSignatureRefusal> {
+        self.inner.sign_transport_binding(message)
+    }
+
+    fn verify_transport_binding(
+        &self,
+        proof: &TransportBindingProof,
+    ) -> Result<(), AidSignatureRefusal> {
+        self.inner.verify_transport_binding(proof)
+    }
+
+    fn verify_aid_signature(&self, claimed: AidSignature<'_>) -> Result<(), AidSignatureRefusal> {
+        self.inner.verify_aid_signature(claimed)
+    }
+
+    fn key_events(&self) -> Option<Bytes> {
+        self.inner.key_events()
+    }
+
+    fn admission_grant(&self) -> Option<Bytes> {
+        self.inner.admission_grant()
+    }
+
+    fn authorize_router(&self, router: &NodeAid) -> Result<(), AuthorizationRefusal> {
+        self.inner.authorize_router(router)
     }
 
     fn authorize_inbound(

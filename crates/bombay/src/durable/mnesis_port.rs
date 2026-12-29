@@ -26,6 +26,7 @@ pub(crate) use super::namespace::{Assigned, FamilyPort, StreamAddressing, Stream
 pub use super::namespace::{AssignedKeys, Namespace, ScopeError};
 use super::placement::{Assignments, Holder, PlacementScope};
 use super::replay::{NoSnapshots, SnapshotPolicy};
+use super::sharding::{ShardLayout, ShardPlacement, ShardRefusal, TurnSeat};
 use super::{
     AdvanceError, CommandGeneration, CommandOffer, DurabilityMode, DurableRequest,
     DurableStoreBackend, EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError,
@@ -110,6 +111,7 @@ pub(crate) struct Mnesis<
     dedicated_family: Option<ProtocolName>,
     receipts: Receipts,
     snapshots: Snap,
+    placement: ShardPlacement,
     aggregate: PhantomData<fn() -> A>,
 }
 
@@ -123,6 +125,7 @@ impl<Backend, A: Hosted, Codec, Authority, Snap: Clone, Mig> Clone
             dedicated_family: self.dedicated_family.clone(),
             receipts: self.receipts,
             snapshots: self.snapshots.clone(),
+            placement: self.placement.clone(),
             aggregate: PhantomData,
         }
     }
@@ -152,6 +155,7 @@ impl<Backend, A: Hosted, Codec, Authority, Mig>
             dedicated_family,
             receipts: Receipts::Record,
             snapshots: NoSnapshots,
+            placement: ShardPlacement::Local(ShardLayout::UnshardedSingleton),
             aggregate: PhantomData,
         }
     }
@@ -170,8 +174,44 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
             dedicated_family: self.dedicated_family,
             receipts: self.receipts,
             snapshots,
+            placement: self.placement,
             aggregate: PhantomData,
         }
+    }
+
+    /// Serve only the Entities whose shard this node holds.
+    pub(crate) fn placed_by(mut self, placement: ShardPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    pub(crate) const fn placement(&self) -> &ShardPlacement {
+        &self.placement
+    }
+
+    /// Admit one turn of `session`'s Entity on this node.
+    ///
+    /// A writer from an earlier tenure of the shard is dropped, because another node may
+    /// have written since. The next command claims the stream again, and that claim fences
+    /// every older writer of it.
+    async fn admit_turn(&self, session: &mut Session<A>) -> Result<TurnSeat, ShardRefusal> {
+        let shard = self.placement.shard_of(session.id.get().as_ref());
+        let seat = self.placement.admit(shard).await?;
+        if session.tenure != seat.fence() {
+            session.writer = None;
+            session.tenure = seat.fence();
+        }
+        Ok(seat)
+    }
+
+    /// Check that no other node had claimed the shard of `seat`.
+    async fn confirm_seat(&self, seat: &TurnSeat) -> Result<(), RunOf<A>> {
+        seat.confirm().await.map_err(|refusal| {
+            if let Some(clerk) = self.placement.clerk() {
+                clerk.nudge();
+            }
+            Run::Done(Resolution::Authority(AuthorityError::Shard(refusal)))
+        })
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
@@ -211,6 +251,11 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
             .stream_key_for_entity_id(id.get().as_ref())
     }
 
+    /// Whether the Entity's key would name a stream another partition of the store frames.
+    pub(super) fn reserves(&self, id: &EntityId<IdOf<A>>) -> bool {
+        self.addressing().reserves(id.get().as_ref())
+    }
+
     /// Select recording before sharing the port with the Entity host.
     #[cfg(test)]
     pub(crate) const fn with_receipts(mut self, receipts: Receipts) -> Self {
@@ -232,6 +277,9 @@ impl<Backend: DurableStoreBackend, A: Hosted, Codec: EventCodec<A>, Authority, S
         issued: CommandGeneration,
         expired: Option<CommandGeneration>,
     ) -> Result<PolicyRevision, AdvanceError> {
+        if self.reserves(id) {
+            return Err(AdvanceError::ReservedId);
+        }
         let stream = self.stream_key(id);
         let next =
             Horizon::new(stream.as_bytes(), issued, expired).map_err(AdvanceError::Invalid)?;
@@ -251,6 +299,9 @@ impl<Backend: DurableStoreBackend, A: Hosted, Codec: EventCodec<A>, Authority, S
         id: &EntityId<IdOf<A>>,
         first: CommandGeneration,
     ) -> Result<(), AdvanceError> {
+        if self.reserves(id) {
+            return Err(AdvanceError::ReservedId);
+        }
         let stream = self.stream_key(id);
         let result = ledger::open_initial(self.family.store.raw(), &stream, first).await;
         if result
@@ -267,6 +318,9 @@ impl<Backend: DurableStoreBackend, A: Hosted, Codec: EventCodec<A>, Authority, S
     /// # Errors
     /// The current window must be readable and open. System randomness errors are retained.
     pub async fn issue(&self, id: &EntityId<IdOf<A>>) -> Result<OrdinaryCommandId, IssueError> {
+        if self.reserves(id) {
+            return Err(IssueError::ReservedId);
+        }
         let stream = self.stream_key(id);
         let read = match ledger::read_policy(self.family.store.raw(), &stream, None).await {
             Ok(read) => read,
@@ -306,11 +360,14 @@ pub(crate) struct Session<A: Hosted> {
     pub(super) id: EntityId<IdOf<A>>,
     pub(super) stream: StreamKey,
     pub(super) writer: Option<Writer<A>>,
+    /// The shard tenure `writer` was claimed in.
+    pub(super) tenure: Option<NonZeroU64>,
 }
 
 pub(super) struct Offer<'offer> {
     pub(super) command: &'offer CommandOffer,
     pub(super) key: CommandKey,
+    pub(super) seat: &'offer TurnSeat,
 }
 
 pub(super) struct Fresh {
@@ -364,6 +421,7 @@ where
             id,
             stream,
             writer: None,
+            tenure: None,
         }
     }
 
@@ -377,17 +435,31 @@ where
             progress.settle(Resolution::StorePoisoned);
             return SessionUpdate::Drain;
         }
+        if self.reserves(&session.id) {
+            progress.settle(Resolution::Authority(AuthorityError::Scope(
+                ScopeError::Reserved,
+            )));
+            return SessionUpdate::Resume(session);
+        }
+        let seat = match self.admit_turn(&mut session).await {
+            Ok(seat) => seat,
+            Err(refusal) => {
+                progress.settle(Resolution::Authority(AuthorityError::Shard(refusal)));
+                return SessionUpdate::Resume(session);
+            }
+        };
         let run = match request {
-            DurableRequest::Read => self.current(&mut session, progress).await,
-            DurableRequest::Version => self.version(&mut session, progress).await,
+            DurableRequest::Read => self.current(&mut session, &seat, progress).await,
+            DurableRequest::Version => self.version(&mut session, &seat, progress).await,
             DurableRequest::HostingEpoch => Run::Done(Resolution::HostingEpoch(
                 session.writer.as_ref().map(|writer| writer.claim.epoch()),
             )),
-            DurableRequest::Activate => self.activate(&mut session, progress).await,
+            DurableRequest::Activate => self.activate(&mut session, &seat, progress).await,
             DurableRequest::Recover(offer) => {
                 let offer = Offer {
                     key: ledger::key(&session.stream, &offer),
                     command: &offer,
+                    seat: &seat,
                 };
                 self.run(&mut session, &offer, Turn::Recover, progress)
                     .await
@@ -396,6 +468,7 @@ where
                 let offer = Offer {
                     key: ledger::key(&session.stream, &offer),
                     command: &offer,
+                    seat: &seat,
                 };
                 self.run(&mut session, &offer, Turn::Execute(command), progress)
                     .await
@@ -408,6 +481,7 @@ where
                 let offer = Offer {
                     key: ledger::key(&session.stream, &offer),
                     command: &offer,
+                    seat: &seat,
                 };
                 let turn = Turn::ExecuteOwnJob { queue, command };
                 self.run(&mut session, &offer, turn, progress).await
@@ -479,7 +553,9 @@ where
         turn: Turn<A>,
         progress: &mut ProgressOf<A>,
     ) -> RunOf<A> {
-        let Session { id, stream, writer } = session;
+        let Session {
+            id, stream, writer, ..
+        } = session;
         let selected = match self.check_scope(id, progress.host()) {
             Ok(scope) => scope,
             Err(cause) => return Run::Done(Resolution::Authority(cause)),
@@ -516,6 +592,9 @@ where
                             scope,
                             holder: &host.holder,
                         });
+                if let Err(run) = self.confirm_seat(offer.seat).await {
+                    return run;
+                }
                 let claim = match self.claim(id, stream, fresh.epoch, target).await {
                     Ok(claim) => claim,
                     Err(cause) => return Self::unclaimed(cause),
@@ -531,10 +610,8 @@ where
         if let Err(run) = self.load(writer, id, stream, &fresh, &progress.scans).await {
             return run;
         }
-        if let Some(queue) = &own_queue
-            && let Err(refused) = self.check_own_job(queue, offer.command).await
-        {
-            return Run::Done(refused);
+        if let Err(run) = self.keep_seat(offer, own_queue.as_ref()).await {
+            return run;
         }
         let execution = Execution {
             offer,
@@ -542,6 +619,23 @@ where
             revision: fresh.revision,
         };
         self.attempt(writer, execution, command, progress).await
+    }
+
+    /// Whether the loaded writer may still decide `offer`.
+    async fn keep_seat(
+        &self,
+        offer: &Offer<'_>,
+        own_queue: Option<&JobQueueName>,
+    ) -> Result<(), RunOf<A>> {
+        // A node that claimed the shard since fences this writer only once it uses the stream.
+        self.confirm_seat(offer.seat).await?;
+        match own_queue {
+            Some(queue) => self
+                .check_own_job(queue, offer.command)
+                .await
+                .map_err(Run::Done),
+            None => Ok(()),
+        }
     }
 
     /// Whether `queue` still runs the job in `offer`, which this Entity set for itself.

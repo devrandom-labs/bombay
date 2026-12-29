@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::application::{App, ShutdownBudget};
+use crate::application::{App, RunningApp, ShutdownBudget, StartupError};
 use crate::domain::durable::JobPhase;
 use crate::durable::mnesis_port::Streams;
 use crate::durable::state_table::resolve_projected_table_key;
@@ -373,34 +373,57 @@ where
         script: setup.script,
         seen,
     };
-    let hosting = JobQueueHosting::<LedgerQueue, _>::new(worker, queue_timings()?)
-        .fed_by::<LedgerAccount, _>(LedgerJobs)
-        .intake_start(IntakeStart::Beginning)
-        .retry(queue_retry()?)
-        .clock(setup.clock.clock());
-    let started = App::new()
-        .shutdown_budget(phase_budget()?)
-        .store(store.clone())
-        .actor(LedgerAccount)
-        .job_queue(hosting)
-        .start()
-        .await;
-    let app = match started {
-        Ok(app) => app,
-        Err(startup_err) => {
+    let started = QueueApp::start(store.clone(), worker, &setup.clock).await;
+    let QueueApp { app, ledger, queue } = match started {
+        Ok(started) => started,
+        Err(refusal) => {
             drop(store);
             drop(instance.close().await);
-            return Err(DurableConformanceFailure::AppStartup(Box::new(startup_err)));
+            return Err(refusal);
         }
     };
     let outcome = work(QueueScene {
-        ledger: app.entities::<LedgerAccount, _>(),
-        queue: app.job_queue::<LedgerQueue, _>(),
+        ledger,
+        queue,
         attempts: AttemptLog { seen: attempts },
         store: store.clone(),
     })
     .await;
     finish_phase(instance, app, store, outcome).await
+}
+
+/// A live application hosting the ledger and the queue its events feed.
+struct QueueApp {
+    app: RunningApp,
+    ledger: Entities<LedgerAccount>,
+    queue: JobQueue<LedgerQueue>,
+}
+
+impl QueueApp {
+    async fn start<Backend: DurableStoreBackend, SetupError, StoreError>(
+        store: Store<Backend>,
+        worker: RecordingWorker,
+        clock: &ManualPersistentClock,
+    ) -> Result<Self, DurableConformanceFailure<SetupError, StoreError>> {
+        let hosting = JobQueueHosting::<LedgerQueue, _>::new(worker, queue_timings()?)
+            .intake_start(IntakeStart::Beginning)
+            .retry(queue_retry()?)
+            .clock(clock.clock());
+        let budget = phase_budget()?;
+        async {
+            let mut app = App::begin()
+                .shutdown_budget(budget)
+                .store(store)
+                .open()
+                .await?;
+            let ledger = app.entity(LedgerAccount).await?;
+            let queue = app.job_queue(hosting.fed_by(&ledger, LedgerJobs)).await?;
+            let app = app.ready().await?;
+            Ok(Self { app, ledger, queue })
+        }
+        .await
+        .map_err(|error: StartupError| DurableConformanceFailure::AppStartup(Box::new(error)))
+    }
 }
 
 // =============================================================================

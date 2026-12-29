@@ -38,8 +38,15 @@ use crate::local::reply::{ApplicationCallResult, Reply};
 use super::replay::{ReplayError, lookup, read, replay};
 use super::{IncompatibleEvent, Quarantine, SharedError};
 
+pub(crate) mod cluster;
+mod clustered_aggregate;
 pub(crate) mod native;
+mod projection_election;
+#[path = "../scripted_store/mod.rs"]
+mod scripted_store;
+mod sharding;
 mod simulation;
+mod state_transactions;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const KEY: CommandKey = CommandKey {
@@ -501,8 +508,12 @@ impl<D: EntityDefinition> Live<D> {
         capacity: EntityCapacity,
         identity: Option<HostIdentity>,
     ) -> Self {
-        let callers = App::new()
-            .start()
+        let callers = App::begin()
+            .open()
+            .await
+            .expect("the caller application starts");
+        let callers = callers
+            .ready()
             .await
             .expect("the caller application starts");
         let host = callers.host();

@@ -1,7 +1,7 @@
-//! One node of the automatic mTLS mesh: its identity, session, calls and exposures.
+//! One node of the automatic mesh: its identity, session, calls and exposures.
 //!
 //! A call is addressed by the target node's AID and the actor's protocol on
-//! `bombay/v1/<deployment>/<node>/<protocol>`. The identity provider protects
+//! `bombay/v1/mesh/node/<node>/<protocol>`. The identity provider protects
 //! every request, reply, denial, discovery advertisement, and withdrawal; the
 //! receiving node checks the verified route and scope, its replay window and
 //! the provider's inbound authorization before any actor runs.
@@ -30,50 +30,54 @@ pub use identity::{
 pub(crate) use identity::{EncodedOutput, Responder, ResponderFailure};
 
 use core::fmt;
-use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
-use zenoh::query::{Query, Queryable, Reply};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use zenoh::query::Reply;
 
 use super::binary_envelope::check_wire_envelope;
+use super::boot::BootBarrier;
+use super::dial::DialedSessions;
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::discovery;
 use super::envelope::{self, DecodedRequest, EnvelopeError, ForwardedProofs};
-pub(crate) use super::exposure::Exposure;
-use super::exposure::{Route, serve};
-use super::ingress::{Charged, try_retain_charged};
+pub(crate) use super::exposure::{Exposure, Retaining, RouteCompleteness, retaining};
+use super::exposure::{LocalRoute, LocalRoutes};
 use super::job::JobExposures;
-use super::key::{self, QueryKey};
+use super::key::QueryKey;
 use super::peer_discovery::{DiscoveryPublication, PeerSubscriptions};
 use super::placement::{DeclaredDiscovery, PlacedSessionEnd};
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::query_execution::RemoteCaller;
 use super::query_execution::WrongHostRechecks;
+use super::session::SessionName;
+use super::tls::{CarrierError, MeshLinks};
 use super::topic::{TopicLifecycleRegistry, TopicSequence, TopicSequenceKey};
 use super::{TransportSession, TransportStartupError, json};
-use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
+use crate::domain::auth::{
+    ReplayRefusal, ReplayWindow, RequestSequence, RevocationView, SequenceExhausted,
+};
 use crate::domain::wire::query::{
     OperationMutability, OwnershipEpoch, QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
 };
 use crate::local::identity::check_assurance;
+use crate::local::snapshot::Snapshot;
 use crate::ports::identity::{
-    AuthorityRevision, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode,
-    EvidenceClaims, ForwardingRefusal, IdentityAssurance, NodeAid, OperationPermission,
-    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
-    RouteCache, RuntimeSessionId, VerificationContext, VerificationFailure, VerificationInput,
+    AuthorizationDenial, CallerSession, DeploymentMode, EvidenceClaims, ForwardingRefusal,
+    IdentityAssurance, OperationPermission, PrincipalAid, ProofEvidence, ProofSubject,
+    ProtectionInput, ProtocolName, RequestBinding, RouteCache, RuntimeSessionId,
+    VerificationContext, VerificationFailure, VerificationInput,
 };
+use crate::shared_error::SharedError;
 
-const KEY_PREFIX: &str = "bombay/v1";
-/// Caller runtime sessions one node tracks for replay over its lifetime.
+/// Caller runtime sessions one node tracks for replay at once.
 ///
-/// Only an authorized caller's admitted request claims a session.
+/// Only an authorized caller's admitted request claims a session, and at this bound it
+/// takes the place of one that [`ReplayWindow::reclaiming`] selects.
 const REPLAY_SESSIONS: NonZeroUsize = NonZeroUsize::new(4_096).unwrap();
-/// Queries one exposed actor, or runtime discovery, retains, queued or being answered.
-pub(super) const IN_FLIGHT: usize = 64;
 
 /// Why an inbound query was dropped unanswered.
 #[derive(Debug)]
@@ -94,6 +98,11 @@ pub(crate) enum InboundRefusal<ProviderError> {
     Forwarding(ForwardingRefusal),
     Unverified(VerificationFailure<ProviderError>),
     Claims,
+    /// The caller's node is linked directly and its links prove another runtime.
+    LinkRuntime,
+    /// The grant that let the caller's node into this mesh has expired, or its issuer's
+    /// authority was revoked.
+    MeshAdmission,
     Replay(ReplayRefusal),
     TopicsClosed,
 }
@@ -118,16 +127,12 @@ pub(super) struct Sealed {
     pub(super) proof: Box<[u8]>,
 }
 
-/// Whether a declared Zenoh queryable advertises itself as complete for `QueryTarget::AllComplete` (`QUERY-02`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RouteCompleteness {
-    Complete,
-    Incomplete,
-}
-
 /// One running mesh node.
 pub(crate) struct Mesh<Id: MeshIdentity> {
-    identity: Id,
+    identity: Arc<Id>,
+    links: MeshLinks<Id>,
+    // Outbound sessions to federated exposures, closed with this mesh.
+    dialed: DialedSessions,
     mode: DeploymentMode,
     pub(crate) session: TransportSession,
     runtime: RuntimeSessionId,
@@ -158,143 +163,9 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     job_exposures: Mutex<JobExposures>,
     // Unfiltered exposed protocols and forwarding declared once at startup, re-filtered on republish.
     declared_discovery: OnceLock<DeclaredDiscovery>,
-    // True while `PreparedApp` is running before `expose_mesh()`, preventing dynamic
-    // verified topic publishers from publishing discovery prematurely.
-    exposure_deferred: AtomicBool,
-}
-
-/// A declared route and the bounded queue of the queries it retains.
-pub(crate) struct Retaining {
-    pub(crate) queryable: Queryable<()>,
-    pub(super) queue: mpsc::Receiver<Charged<Query>>,
-}
-
-async fn declare_retained_queryable(
-    session: &TransportSession,
-    route: QueryKey,
-    completeness: RouteCompleteness,
-    ingress: mpsc::Sender<Charged<Query>>,
-    capacity: Arc<Semaphore>,
-) -> Result<Queryable<()>, MeshStartupError> {
-    session
-        .native()
-        .declare_queryable(String::from(route))
-        .complete(matches!(completeness, RouteCompleteness::Complete))
-        .callback(move |query| {
-            // shortcut: a query beyond the in-flight bound is dropped
-            // unanswered and its caller observes uncertainty.
-            drop(try_retain_charged(&ingress, &capacity, query));
-        })
-        .await
-        .map_err(MeshStartupError::Declaration)
-}
-
-/// Declare `route`, retaining at most [`IN_FLIGHT`] queries without
-/// blocking the transport's receive path.
-pub(crate) async fn retaining(
-    session: &TransportSession,
-    route: QueryKey,
-    completeness: RouteCompleteness,
-) -> Result<Retaining, MeshStartupError> {
-    let capacity = Arc::new(Semaphore::new(IN_FLIGHT));
-    let (ingress, queue) = mpsc::channel(IN_FLIGHT);
-    let queryable =
-        declare_retained_queryable(session, route, completeness, ingress, capacity).await?;
-    Ok(Retaining { queryable, queue })
-}
-
-pub(super) fn node_key(deployment: &DeploymentId, node: &NodeAid) -> Result<QueryKey, key::Error> {
-    QueryKey::try_from(format!(
-        "{KEY_PREFIX}/{}/{}",
-        deployment.as_str(),
-        node.to_qb64()
-    ))
-}
-
-pub(crate) fn actor_key(
-    deployment: &DeploymentId,
-    node: &NodeAid,
-    protocol: &str,
-) -> Result<QueryKey, key::Error> {
-    let key = QueryKey::try_from(format!(
-        "{KEY_PREFIX}/{}/{}/{protocol}",
-        deployment.as_str(),
-        node.to_qb64()
-    ))?;
-    if protocol.contains('/') {
-        return Err(key::Error::ReservedCharacter);
-    }
-    Ok(key)
-}
-
-/// Runtime-scoped complete actor route for [`QueryTarget::AllComplete`] fan-out reads (`QUERY-02`).
-///
-/// Scoping the `.complete(true)` queryable by concrete [`RuntimeSessionId`] ensures two hosts
-/// sharing a `NodeAid` during failover or collision never collide under Zenoh's `BestMatching`
-/// single-complete-queryable selection (and avoids `bombay-zenoh 1.11.0` broker `Noop` stale-route
-/// retention on undeclare), while keeping `QueryTarget::AllComplete` routed exclusively to live
-/// `.complete(true)` actors.
-pub(crate) fn actor_complete_key(
-    deployment: &DeploymentId,
-    node: &NodeAid,
-    protocol: &str,
-    runtime: &RuntimeSessionId,
-) -> Result<QueryKey, key::Error> {
-    let key = QueryKey::try_from(format!(
-        "{KEY_PREFIX}/{}/{}/{protocol}/{}",
-        deployment.as_str(),
-        node.to_qb64(),
-        runtime.as_str()
-    ))?;
-    if protocol.contains('/') {
-        return Err(key::Error::ReservedCharacter);
-    }
-    Ok(key)
-}
-
-/// Declare `route` (`.complete(false)`) and `complete_route` (`.complete(true)`) sharing one
-/// bounded [`IN_FLIGHT`] admission queue and semaphore.
-async fn retaining_actor_routes(
-    session: &TransportSession,
-    route: QueryKey,
-    complete_route: QueryKey,
-) -> Result<RetainingPair, MeshStartupError> {
-    let capacity = Arc::new(Semaphore::new(IN_FLIGHT));
-    let (ingress, queue) = mpsc::channel(IN_FLIGHT);
-    let queryable = declare_retained_queryable(
-        session,
-        route,
-        RouteCompleteness::Incomplete,
-        ingress.clone(),
-        Arc::clone(&capacity),
-    )
-    .await?;
-    let complete_queryable = match declare_retained_queryable(
-        session,
-        complete_route,
-        RouteCompleteness::Complete,
-        ingress,
-        capacity,
-    )
-    .await
-    {
-        Ok(complete_queryable) => complete_queryable,
-        Err(error) => {
-            drop(queryable.undeclare().await);
-            return Err(error);
-        }
-    };
-    Ok(RetainingPair {
-        queryable,
-        complete_queryable,
-        queue,
-    })
-}
-
-struct RetainingPair {
-    queryable: Queryable<()>,
-    complete_queryable: Queryable<()>,
-    queue: mpsc::Receiver<Charged<Query>>,
+    boot: BootBarrier,
+    // The actors whose routes are declared, for calls that stay on this node.
+    local_routes: LocalRoutes,
 }
 
 struct InboundAdmissionPolicy<Perm, Mutab, HostAuth, DomainAuth> {
@@ -305,13 +176,15 @@ struct InboundAdmissionPolicy<Perm, Mutab, HostAuth, DomainAuth> {
 }
 
 impl<Id: MeshIdentity> Mesh<Id> {
-    /// Check the identity against the independently selected `mode` and open
-    /// the mTLS session without publishing discovery yet (`DISC-02`).
+    /// Check the identity against the independently selected `mode`, issue the TLS carrier
+    /// that binds this session to it, and open the session without publishing discovery yet
+    /// (`DISC-02`).
     pub(crate) async fn open(identity: Id, mode: DeploymentMode) -> Result<Self, MeshStartupError> {
         let assurance = identity.assurance();
         check_assurance(mode, assurance).map_err(MeshStartupError::Identity)?;
-        let _validated_node_key =
-            node_key(identity.deployment(), identity.node_aid()).map_err(MeshStartupError::Key)?;
+        // Topic keys hold the deployment as one concrete segment.
+        let _validated_deployment =
+            QueryKey::try_from(identity.deployment().as_str()).map_err(MeshStartupError::Key)?;
         let limits = identity.wire_limits();
         let limit_bytes = limits
             .input_bytes
@@ -326,20 +199,19 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 },
             ));
         }
-        let session = TransportSession::open(identity.network())
+        // The carrier names the session, so the id is chosen before the session exists.
+        let name = SessionName::generate().map_err(|cause| MeshStartupError::Name {
+            field: "runtime",
+            cause,
+        })?;
+        let identity = Arc::new(identity);
+        let carrier = |cause| MeshStartupError::Transport(TransportStartupError::Carrier(cause));
+        let links = MeshLinks::issue(&identity, &name).map_err(carrier)?;
+        let credentials = links.mesh_credentials(&identity, &name).map_err(carrier)?;
+        let session = TransportSession::open(identity.network(), credentials)
             .await
             .map_err(MeshStartupError::Transport)?;
-        let runtime = match RuntimeSessionId::try_from(Box::<str>::from(session.runtime().as_str()))
-        {
-            Ok(runtime) => runtime,
-            Err(cause) => {
-                let _closed = session.close().await;
-                return Err(MeshStartupError::Name {
-                    field: "runtime",
-                    cause,
-                });
-            }
-        };
+        let runtime = name.runtime;
         let route_cache = RouteCache::new(
             identity.deployment().clone(),
             identity.tenant().clone(),
@@ -368,27 +240,67 @@ impl<Id: MeshIdentity> Mesh<Id> {
             discovery_update: AsyncMutex::new(()),
             job_exposures: Mutex::new(JobExposures::open()),
             declared_discovery: OnceLock::new(),
-            exposure_deferred: AtomicBool::new(false),
+            boot: BootBarrier::released(),
+            local_routes: LocalRoutes::default(),
             identity,
+            links,
+            dialed: DialedSessions::open(),
             mode,
             session,
             runtime,
             assurance,
             sequences: Mutex::default(),
-            replay: Mutex::new(ReplayWindow::new(REPLAY_SESSIONS)),
+            replay: Mutex::new(ReplayWindow::reclaiming(REPLAY_SESSIONS)),
         })
     }
 
-    pub(crate) const fn identity(&self) -> &Id {
+    /// Replace the TLS key and certificate that the next handshakes present. Open links stay.
+    pub(crate) fn rotate_tls_carrier(&self) -> Result<(), CarrierError> {
+        self.links.rotate()
+    }
+
+    /// The addresses this node listens on, each with the port the system assigned.
+    pub(crate) fn bound_locators(&self) -> Vec<String> {
+        self.session.bound_locators()
+    }
+
+    /// The revocations that every handshake, received frame and request is checked against.
+    pub(crate) const fn revocations(&self) -> &Snapshot<RevocationView> {
+        self.links.revocations()
+    }
+
+    pub(super) const fn links_ref(&self) -> &MeshLinks<Id> {
+        &self.links
+    }
+
+    pub(super) const fn dialed_ref(&self) -> &DialedSessions {
+        &self.dialed
+    }
+
+    pub(super) const fn shared_identity(&self) -> &Arc<Id> {
         &self.identity
     }
 
-    pub(crate) fn set_exposure_deferred(&self, deferred: bool) {
-        self.exposure_deferred.store(deferred, Ordering::Release);
+    pub(crate) fn identity(&self) -> &Id {
+        &self.identity
     }
 
-    pub(crate) fn is_exposure_deferred(&self) -> bool {
-        self.exposure_deferred.load(Ordering::Acquire)
+    pub(crate) const fn boot(&self) -> &BootBarrier {
+        &self.boot
+    }
+
+    pub(super) const fn local_routes_ref(&self) -> &LocalRoutes {
+        &self.local_routes
+    }
+
+    /// The way to `protocol` on this node, when its routes are declared with exactly
+    /// `schema_version`.
+    pub(super) fn local_route(
+        &self,
+        protocol: &ProtocolName,
+        schema_version: NonZeroU64,
+    ) -> Option<LocalRoute> {
+        self.local_routes.find(protocol, schema_version)
     }
 
     pub(crate) fn is_principal_evicted(&self, principal: &PrincipalAid) -> bool {
@@ -415,7 +327,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.caller
     }
 
-    pub(super) const fn identity_ref(&self) -> &Id {
+    pub(super) fn identity_ref(&self) -> &Id {
         &self.identity
     }
 
@@ -505,58 +417,20 @@ impl<Id: MeshIdentity> Mesh<Id> {
         if let Err(error) = self.close_topics().await {
             MeshCloseError::combine(&mut failure, error);
         }
+        if let Err(error) = self.dialed.close().await {
+            MeshCloseError::combine(&mut failure, error);
+        }
         if let Err(error) = self.session.close().await {
             MeshCloseError::combine(&mut failure, MeshCloseError::Close(error));
         }
         failure.map_or(Ok(()), Err)
     }
 
-    /// Route verified calls for `protocol` on this node to `responder`.
-    pub(crate) async fn expose<R: Responder>(
-        self: &Arc<Self>,
-        protocol: &'static str,
-        responder: R,
-    ) -> Result<Exposure, MeshStartupError> {
-        let name = ProtocolName::try_from(Box::from(protocol)).map_err(|cause| {
-            MeshStartupError::Name {
-                field: "protocol",
-                cause,
-            }
-        })?;
-        let route = actor_key(
-            self.identity.deployment(),
-            self.identity.node_aid(),
-            protocol,
-        )
-        .map_err(MeshStartupError::Key)?;
-        let complete_route = actor_complete_key(
-            self.identity.deployment(),
-            self.identity.node_aid(),
-            protocol,
-            &self.runtime,
-        )
-        .map_err(MeshStartupError::Key)?;
-        let RetainingPair {
-            queryable,
-            complete_queryable,
-            queue,
-        } = retaining_actor_routes(&self.session, route, complete_route).await?;
-        let (stop, stopped) = oneshot::channel();
-        let serving = tokio::spawn(serve(
-            Arc::clone(self),
-            Route {
-                protocol: name,
-                responder: Arc::new(responder),
-            },
-            queue,
-            stopped,
-        ));
-        Ok(Exposure::with_complete(
-            queryable,
-            complete_queryable,
-            stop,
-            serving,
-        ))
+    /// Close every session at once, without withdrawing routes or answering accepted calls.
+    pub(crate) async fn cut(&self) {
+        self.end_placed_session(PlacedSessionEnd::Closed);
+        let _dialed = self.dialed.close().await;
+        let _closed = self.session.close().await;
     }
 
     /// Check one inbound request in full before any actor runs (defaults mutability to `Mutating`).
@@ -708,12 +582,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let claims = self
             .verify_inbound_proofs(&binding, protected, proof)
             .await?;
+        self.check_link(&binding).await?;
         let hosting_epoch = authorize_hosting(&binding, directive.expected_epoch())
             .map_err(InboundRefusal::HostingEpoch)?;
         let (fresh, revision_ok) = {
             let replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
             (
-                replay.inspect(&binding.caller, binding.sequence),
+                replay.inspect_request(&binding),
                 check_request_authority_revision(&replay, &binding, &claims),
             )
         };
@@ -742,12 +617,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                     denial: AuthorizationDenial::Forbidden,
                 });
             }
-            let caller_revision = if binding.caller.principal == binding.grant_issuer {
-                AuthorityRevision::new(binding.authority_revision)
-            } else {
-                AuthorityRevision::ZERO
-            };
-            replay.reserve_at_revision(&binding.caller, binding.sequence, caller_revision)
+            replay.reserve_request(&binding)
         };
         reserved.map_err(InboundRefusal::Replay)?;
         Ok(Admission::Call {
@@ -801,6 +671,40 @@ impl<Id: MeshIdentity> Mesh<Id> {
         Ok(claims)
     }
 
+    /// Refuse a caller whose node lost its admission to this mesh, or whose own node is linked
+    /// to this one under another runtime.
+    ///
+    /// Only a caller that acts as its node, the default, can be compared with a link. Every
+    /// request is compared: one that another node relayed earlier proves nothing about the
+    /// links. A verified gateway vouches for the caller of a forwarded request, which need not
+    /// be linked under the runtime it calls from.
+    pub(super) async fn check_link(
+        &self,
+        binding: &RequestBinding,
+    ) -> Result<(), InboundRefusal<Id::Error>> {
+        let caller = &binding.caller;
+        if !self.links.is_admitted(&caller.principal) {
+            return Err(InboundRefusal::MeshAdmission);
+        }
+        if binding.forwarding.is_some() {
+            return Ok(());
+        }
+        let proven = self
+            .session
+            .proven_runtimes(&caller.principal.to_qb64())
+            .await;
+        // Without a direct link the request came through a router of this mesh.
+        if proven.is_empty()
+            || proven
+                .iter()
+                .any(|runtime| **runtime == *caller.runtime.as_str())
+        {
+            Ok(())
+        } else {
+            Err(InboundRefusal::LinkRuntime)
+        }
+    }
+
     /// Whether `binding` is a request to this node and runtime for `protocol`,
     /// scoped to this node's actor of that name, this tenant, and the declared
     /// operation permission.
@@ -822,12 +726,12 @@ impl<Id: MeshIdentity> Mesh<Id> {
             && required_permission == Some(scope.operation.permission)
     }
 
-    /// Verify one reply or denial sample against `binding` without decoding the reply payload.
+    /// Verify one reply or denial sample against `binding`.
     pub(super) async fn verify_reply_sample(
         &self,
         binding: &RequestBinding,
         reply: &Reply,
-    ) -> Result<VerifiedReply, RemoteUncertainty<Id::Error>> {
+    ) -> Result<VerifiedReply, RemoteUncertainty> {
         let sample = reply
             .result()
             .map_err(|_failed| RemoteUncertainty::Transport)?;
@@ -838,8 +742,18 @@ impl<Id: MeshIdentity> Mesh<Id> {
         if proof.len() > self.limits.proof_bytes.get() {
             return Err(RemoteUncertainty::WireLimits(json::Error::ProofBytes));
         }
-        let (protected, proof) = (sample.payload().to_bytes(), proof.to_bytes());
-        check_wire_envelope(&protected, &proof, &self.limits)
+        self.verify_reply(binding, &sample.payload().to_bytes(), &proof.to_bytes())
+            .await
+    }
+
+    /// Verify one reply or denial against `binding` without decoding the reply payload.
+    pub(super) async fn verify_reply(
+        &self,
+        binding: &RequestBinding,
+        protected: &[u8],
+        proof: &[u8],
+    ) -> Result<VerifiedReply, RemoteUncertainty> {
+        check_wire_envelope(protected, proof, &self.limits)
             .map_err(RemoteUncertainty::WireLimits)?;
         let denial = AuthorizationDenial::Forbidden;
         let expected_subject = if *protected == *denial.protected_bytes() {
@@ -850,12 +764,14 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let claims = self
             .identity
             .verify(VerificationInput {
-                protected: &protected,
-                proof: &proof,
+                protected,
+                proof,
                 context: VerificationContext::Expected(expected_subject),
             })
             .await
-            .map_err(RemoteUncertainty::Unverified)?;
+            .map_err(|failure| {
+                RemoteUncertainty::Unverified(failure.map_cause(SharedError::new))
+            })?;
         let kind = match (&claims.proof, expected_subject) {
             (ProofEvidence::Denial(claimed), ProofSubject::Denial(_)) if claimed == binding => {
                 VerifiedReplyKind::Denial(denial)
@@ -868,8 +784,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
         Ok(VerifiedReply {
             kind,
             claims,
-            protected: protected.into_owned(),
-            proof: proof.into_owned().into_boxed_slice(),
+            protected: protected.to_vec(),
+            proof: Box::from(proof),
         })
     }
 

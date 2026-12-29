@@ -738,19 +738,19 @@ where
     let (applied, answers) = mpsc::channel(LOG_CAPACITY);
     let gauge = Arc::new(RunningGauge::default());
     let watched = Arc::clone(&gauge);
-    let app = App::new()
-        .store(scripted.clone())
-        .actor(Ledger)
-        .job_queue_with(move |context| {
+    let mut app = App::begin().store(scripted.clone()).open().await?;
+    let ledgers = app.entity(Ledger).await?;
+    let transfers = app
+        .job_queue({
             let worker = TransferWorker {
                 decide: hosting.decide,
-                ledger: context.entities::<Ledger, _>(),
+                ledger: ledgers.clone(),
                 seen,
                 applied,
                 gauge: watched,
             };
             let queue = JobQueueHosting::<Transfers, _>::new(worker, hosting.timings)
-                .fed_by::<Ledger, _>(LedgerTransfers)
+                .fed_by(&ledgers, LedgerTransfers)
                 .retry(hosting.retry)
                 .max_running(hosting.max_running)
                 .clock(hosting.clock);
@@ -759,11 +759,11 @@ where
                 None => queue,
             }
         })
-        .start()
         .await?;
+    let app = app.ready().await?;
     let output = work(Scene {
-        ledger: app.entities::<Ledger, _>(),
-        queue: app.job_queue::<Transfers, _>(),
+        ledger: ledgers.clone(),
+        queue: transfers.clone(),
         attempts: Log { entries: attempts },
         applied: Log { entries: answers },
         script: script.clone(),

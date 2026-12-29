@@ -1,35 +1,120 @@
-error[E0277]: `Exposed<Counter>` cannot be registered on this `App`
-  --> tests/compile/fail/expose_requires_identity.rs:16:27
+error[E0277]: `Exposed<Counter>` cannot be registered on this `OpenApp`
+  --> tests/compile/fail/expose_requires_identity.rs:17:30
    |
-16 |     drop(App::new().actor(Counter::default().expose()));
-   |                     ----- ^^^^^^^^^^^^^^^^^^^^^^^^^^^ not an actor registration, an aggregate on an `App` without a store, or an exposed actor on an `App` without an identity
-   |                     |
-   |                     required by a bound introduced by this call
+17 |     let _counter = app.actor(Counter::default().expose()).await?;
+   |                        ----- ^^^^^^^^^^^^^^^^^^^^^^^^^^^ not an actor registration, or an exposed actor on an application without an identity
+   |                        |
+   |                        required by a bound introduced by this call
    |
-   = help: the trait `Registration<(), (), _>` is not implemented for `Exposed<Counter>`
-   = note: an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`
-   = note: an exposed remote actor requires `.identity(...)` on `App` before `.actor(actor.expose())`
-help: the trait `Registration<Store, Identity, ExposedRegistration>` is conditionally implemented for `Exposed<R>`
-  --> src/application/remote.rs
+   = help: the trait `bombay::RegisteredActor` is not implemented for `Exposed<Counter>`
+   = note: host an `#[mnesis::aggregate]` with `app.entity(Aggregate).await?`, after `App::begin().store(store)`
+   = note: an exposed remote actor requires `App::begin().identity(...)`
+help: the following other types implement trait `bombay::RegisteredActor`
+  --> tests/compile/fail/expose_requires_identity.rs:8:1
    |
-   | / impl<R, Store, Identity> Registration<Store, Identity, ExposedRegistration> for Exposed<R>
+ 8 |   #[bombay::actor(remote)]
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^ `Counter`
+   |
+  ::: src/application/actor.rs
+   |
+   | / impl<B> RegisteredActor for StopOnShutdown<B>
    | | where
-   | |     R: StartEntry<Identity> + RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
-   | |     R::Key: RemoteActor,
-   | |     Identity: Meshed,
-   | |_______________------^
-   |                 |
-   |                 unsatisfied requirement introduced here: `(): Meshed`
-note: required by a bound in `bombay::App::<Actors, Store, Identity>::actor`
-  --> src/application/mod.rs
+   | |     Self: RootBehavior,
+   | |_______________________^ `StopOnShutdown<B>`
+...
+   | / impl<B: Behavior> RegisteredActor for FinalizeOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `FinalizeOnShutdown<B>`
+   = note: required for `Exposed<Counter>` to implement `bombay::application::registration::ActorRegistration`
+   = note: required for `Exposed<Counter>` to implement `Registration`
+note: required by a bound in `OpenApp::<StoreState, IdentityState>::actor`
+  --> src/application/open_app.rs
    |
-   |     pub fn actor<R, Kind>(self, registration: R) -> App<(R::Entry, Actors), Store, Identity>
-   |            ----- required by a bound in this associated function
+   |     pub async fn actor<R>(&mut self, registration: R) -> Result<R::Started, StartupError>
+   |                  ----- required by a bound in this associated function
    |     where
-   |         R: Registration<Store, Identity, Kind>,
-   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `App::<Actors, Store, Identity>::actor`
-help: consider removing this method call, as the receiver has type `Counter` and `Counter: Registration<(), (), _>` trivially holds
+   |         R: Registration<IdentityState> + StartEntry<IdentityState>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `OpenApp::<StoreState, IdentityState>::actor`
+   = note: this error originates in the attribute macro `bombay::actor` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider removing this method call, as the receiver has type `Counter` and `Counter: bombay::RegisteredActor` trivially holds
    |
-16 -     drop(App::new().actor(Counter::default().expose()));
-16 +     drop(App::new().actor(Counter::default()));
+17 -     let _counter = app.actor(Counter::default().expose()).await?;
+17 +     let _counter = app.actor(Counter::default()).await?;
    |
+
+error[E0277]: `Exposed<Counter>` is not an actor this `App` can register
+  --> tests/compile/fail/expose_requires_identity.rs:17:20
+   |
+17 |     let _counter = app.actor(Counter::default().expose()).await?;
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not a registrable actor
+   |
+   = help: the trait `bombay::RegisteredActor` is not implemented for `Exposed<Counter>`
+   = note: an `#[mnesis::aggregate]` is hosted with `app.entity(Aggregate)` on an application with a store: `App::begin().store(store)`
+   = note: a raw behavior registers as `behavior.stop_on_shutdown()` or `behavior.finalize_on_shutdown(..)`
+help: the following other types implement trait `bombay::RegisteredActor`
+  --> tests/compile/fail/expose_requires_identity.rs:8:1
+   |
+ 8 |   #[bombay::actor(remote)]
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^ `Counter`
+   |
+  ::: src/application/actor.rs
+   |
+   | / impl<B> RegisteredActor for StopOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `StopOnShutdown<B>`
+...
+   | / impl<B: Behavior> RegisteredActor for FinalizeOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `FinalizeOnShutdown<B>`
+   = note: required for `Exposed<Counter>` to implement `bombay::application::registration::ActorRegistration`
+   = note: required for `Exposed<Counter>` to implement `Registration`
+note: required by a bound in `OpenApp::<StoreState, IdentityState>::actor`
+  --> src/application/open_app.rs
+   |
+   |     pub async fn actor<R>(&mut self, registration: R) -> Result<R::Started, StartupError>
+   |                  ----- required by a bound in this associated function
+   |     where
+   |         R: Registration<IdentityState> + StartEntry<IdentityState>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `OpenApp::<StoreState, IdentityState>::actor`
+   = note: this error originates in the attribute macro `bombay::actor` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `Exposed<Counter>` is not an actor this `App` can register
+  --> tests/compile/fail/expose_requires_identity.rs:17:59
+   |
+17 |     let _counter = app.actor(Counter::default().expose()).await?;
+   |                                                           ^^^^^ not a registrable actor
+   |
+   = help: the trait `bombay::RegisteredActor` is not implemented for `Exposed<Counter>`
+   = note: an `#[mnesis::aggregate]` is hosted with `app.entity(Aggregate)` on an application with a store: `App::begin().store(store)`
+   = note: a raw behavior registers as `behavior.stop_on_shutdown()` or `behavior.finalize_on_shutdown(..)`
+help: the following other types implement trait `bombay::RegisteredActor`
+  --> tests/compile/fail/expose_requires_identity.rs:8:1
+   |
+ 8 |   #[bombay::actor(remote)]
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^ `Counter`
+   |
+  ::: src/application/actor.rs
+   |
+   | / impl<B> RegisteredActor for StopOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `StopOnShutdown<B>`
+...
+   | / impl<B: Behavior> RegisteredActor for FinalizeOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `FinalizeOnShutdown<B>`
+   = note: required for `Exposed<Counter>` to implement `bombay::application::registration::ActorRegistration`
+   = note: required for `Exposed<Counter>` to implement `Registration`
+note: required by a bound in `OpenApp::<StoreState, IdentityState>::actor`
+  --> src/application/open_app.rs
+   |
+   |     pub async fn actor<R>(&mut self, registration: R) -> Result<R::Started, StartupError>
+   |                  ----- required by a bound in this associated function
+   |     where
+   |         R: Registration<IdentityState> + StartEntry<IdentityState>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `OpenApp::<StoreState, IdentityState>::actor`
+   = note: this error originates in the attribute macro `bombay::actor` (in Nightly builds, run with -Z macro-backtrace for more info)

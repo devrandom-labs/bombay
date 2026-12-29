@@ -14,8 +14,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use application_support::{retired, retired_clean, within};
-#[cfg(feature = "axum")]
-use bombay::NoExposedActors;
 use bombay::durable::{
     CommittedBatch, Decision, DurableStoreBackend, EntityRef, ExpectedEntry, ExpiredCursor,
     ExpiredPage, ExpiryTick, KeyConflict, MAX_TABLE_BATCH_MUTATIONS, Namespace, ProjectedEvent,
@@ -24,15 +22,13 @@ use bombay::durable::{
     ScanLimit, SingleTable, SinkCatchUpError, SinkRef, StateTable, StateTableError,
     StateTableHosting, StateTableReadError, StateTableSchema, StoreConfig, StoreFaultEscalation,
     TableBatch, TableBatchBuildError, TableChangeset, TableEntry, TableKey, TablePage,
-    TableProjectionBackend, TableProjectionHosting, TableProjectionOwner, TableProjector,
-    TableRange, TableRejection,
+    TableProjectionHosting, TableProjectionOwner, TableProjector, TableRange, TableRejection,
 };
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 use bombay::prelude::*;
 use bombay::{
-    ActorFailureAssessment, ApplicationIdentity, DeferredProjectionSinkApp, DeferredStateTableApp,
-    DeferredTableProjectionApp, HasStateTable, MailboxCapacity, PreparedApp, Registrations,
-    RetirementAssessment, RunningApp, ShutdownError, StartupBuilder, StartupContext, StartupError,
+    ActorFailureAssessment, MailboxCapacity, RetirementAssessment, RunningApp, ShutdownError,
+    StartupError,
 };
 use bombay_durable_drivers::fjall::FjallStore;
 use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
@@ -110,13 +106,7 @@ fn fail_closed_cfg<Backend>(store: Store<Backend>) -> StoreConfig<Backend> {
     StoreConfig::new(store).fault_escalation(StoreFaultEscalation::FailClosedShutdown)
 }
 
-async fn start_ok<Actors: Registrations, Store: Send>(
-    app: App<Actors, Store>,
-) -> RunningApp<Actors, Store> {
-    within(app.start()).await.expect("application starts")
-}
-
-async fn retire_ok<Actors: Registrations, Store>(app: RunningApp<Actors, Store>) {
+async fn retire_ok(app: RunningApp) {
     let report = retired_clean(app).await;
     assert_eq!(
         report.internal_failures(),
@@ -124,9 +114,7 @@ async fn retire_ok<Actors: Registrations, Store>(app: RunningApp<Actors, Store>)
     );
 }
 
-fn startup_err<Actors: Registrations, Store>(
-    res: Result<RunningApp<Actors, Store>, StartupError>,
-) -> StartupError {
+fn startup_err<Started>(res: Result<Started, StartupError>) -> StartupError {
     let Err(err) = res else {
         panic!("expected StartupError");
     };
@@ -225,7 +213,7 @@ impl StateTableSchema for HotCounterTable {
 }
 
 // =============================================================================
-// Actors & Builders Exercising StartupContext / PreparedApp
+// Actors & Builders That Hold Table Handles
 // =============================================================================
 
 #[derive(Clone, Debug, Default)]
@@ -289,23 +277,6 @@ impl LeaseCustodianActor {
             .await
             .expect("read succeeds")
             .map(|entry| entry.value.to_vec())
-    }
-}
-
-struct SecondaryLeaseTableBuilder;
-impl<Actors, Store, Identity, Idx> StartupBuilder<Actors, Store, Identity, Idx>
-    for SecondaryLeaseTableBuilder
-where
-    Actors: Registrations<Identity> + HasStateTable<LeaseTable, Idx>,
-    Identity: ApplicationIdentity,
-{
-    type Registration = StateTableHosting<LeaseCollisionTable>;
-
-    fn build(self, ctx: &StartupContext<'_, Actors, Store, Identity>) -> Self::Registration {
-        let _verified_rw: StateTable<LeaseTable> = ctx.state_table::<LeaseTable, Idx>();
-        let _verified_ro: ReadOnlyStateTable<LeaseTable> =
-            ctx.state_table_read_only::<LeaseTable, Idx>();
-        StateTableHosting::<LeaseCollisionTable>::new().with_name(pname("leases-secondary"))
     }
 }
 
@@ -639,36 +610,42 @@ impl AtomicProjectionStore<MemPos> for FaultyTableStore {
 // 1. StateTable<T> & ReadOnlyStateTable<T> End-to-End + Drain + Reopen
 // =============================================================================
 
-async fn exercise_state_table_crud<Backend: StateTableStore + PolicyInbox + 'static>(
-    store: Store<Backend>,
-) {
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
+async fn exercise_state_table_crud<Backend: DurableStoreBackend>(store: Store<Backend>) {
     let cap = MailboxCapacity::new(16).expect("capacity");
-    let base = App::new()
-        .store(store)
-        .state_table(StateTableHosting::<LeaseTable>::new().max_in_flight(cap));
-    let with_built = base.state_table_built(SecondaryLeaseTableBuilder);
-    let deferred: DeferredStateTableApp<_, _, _, _, _, _, _> = with_built.state_table_with(|ctx| {
-        let _check: StateTable<LeaseTable> = ctx.state_table();
-        StateTableHosting::<CustomerTotalsTable>::new()
-    });
-    let with_actor = deferred.actor_with(|ctx| LeaseCustodianActor {
-        writable: ctx.state_table::<LeaseTable, _>(),
-        readonly: ctx.state_table_read_only::<LeaseTable, _>(),
-    });
-
-    let prepared: PreparedApp<_, _, _> = within(with_actor.start_unexposed())
+    let mut app = within(App::begin().store(store).open())
         .await
-        .expect("prepared");
-    let prep_ro: ReadOnlyStateTable<LeaseTable> = prepared.state_table_read_only();
+        .expect("open");
+    let table: StateTable<LeaseTable> =
+        within(app.state_table(StateTableHosting::<LeaseTable>::new().max_in_flight(cap)))
+            .await
+            .expect("open");
+    let ro_table: ReadOnlyStateTable<LeaseTable> = table.read_only();
+    within(app.state_table(
+        StateTableHosting::<LeaseCollisionTable>::new().with_name(pname("leases-secondary")),
+    ))
+    .await
+    .expect("open");
+    within(app.state_table(StateTableHosting::<CustomerTotalsTable>::new()))
+        .await
+        .expect("open");
+    let actor: ActorRef<LeaseCustodianActor> = within(app.actor(LeaseCustodianActor {
+        writable: table.clone(),
+        readonly: ro_table.clone(),
+    }))
+    .await
+    .expect("open");
     assert!(
-        within(prep_ro.get(&tkey(b"lease/alpha")))
+        within(ro_table.get(&tkey(b"lease/alpha")))
             .await
             .expect("get")
             .is_none()
     );
-    let app = within(prepared.expose_mesh()).await.expect("exposed");
+    let app = within(app.ready()).await.expect("ready");
 
-    let actor: ActorRef<LeaseCustodianActor> = app.actor();
     let rev1_raw = within(actor.put_absent(b"lease/alpha".to_vec(), b"owner-1".to_vec(), Some(10)))
         .await
         .expect("actor put");
@@ -678,8 +655,6 @@ async fn exercise_state_table_crud<Backend: StateTableStore + PolicyInbox + 'sta
         .expect("actor get");
     assert_eq!(alpha_bytes.as_deref(), Some(&b"owner-1"[..]));
 
-    let table: StateTable<LeaseTable> = app.state_table();
-    let ro_table: ReadOnlyStateTable<LeaseTable> = app.state_table_read_only();
     assert_ne!(format!("{table:?}"), "");
 
     verify_cas_mutations_and_scans(&table, &ro_table).await;
@@ -833,17 +808,20 @@ async fn verify_stopped_handles(
 }
 
 #[bombay::test(worker_threads = 2)]
-async fn state_table_and_read_only_crud_startup_context_drain_reopen_and_post_shutdown_stopped() {
+async fn state_table_and_read_only_crud_open_phase_drain_reopen_and_post_shutdown_stopped() {
     let mem_store = Store::new(InMemoryStore::new());
     exercise_state_table_crud(mem_store.clone()).await;
 
-    let mem_reopen = start_ok(
-        App::new()
-            .store(mem_store)
-            .state_table(StateTableHosting::<LeaseTable>::new()),
-    )
-    .await;
-    let mem_ro: ReadOnlyStateTable<LeaseTable> = mem_reopen.state_table_read_only();
+    let mut mem_reopen = within(App::begin().store(mem_store).open())
+        .await
+        .expect("application starts");
+    let lease_table = within(mem_reopen.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let mem_reopen = within(mem_reopen.ready())
+        .await
+        .expect("application starts");
+    let mem_ro: ReadOnlyStateTable<LeaseTable> = lease_table.read_only();
     let mem_alpha = within(mem_ro.get(&tkey(b"lease/alpha")))
         .await
         .expect("get alpha")
@@ -866,13 +844,16 @@ async fn state_table_and_read_only_crud_startup_context_drain_reopen_and_post_sh
     let fjall_second = FjallStore::builder(dir.path())
         .open()
         .expect("reopen fjall");
-    let fjall_reopen = start_ok(
-        App::new()
-            .store(Store::new(fjall_second.clone()))
-            .state_table(StateTableHosting::<LeaseTable>::new()),
-    )
-    .await;
-    let fjall_ro: ReadOnlyStateTable<LeaseTable> = fjall_reopen.state_table_read_only();
+    let mut fjall_reopen = within(App::begin().store(Store::new(fjall_second.clone())).open())
+        .await
+        .expect("application starts");
+    let lease_table = within(fjall_reopen.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let fjall_reopen = within(fjall_reopen.ready())
+        .await
+        .expect("application starts");
+    let fjall_ro: ReadOnlyStateTable<LeaseTable> = lease_table.read_only();
     let fjall_alpha = within(fjall_ro.get(&tkey(b"lease/alpha")))
         .await
         .expect("fjall get alpha")
@@ -902,13 +883,13 @@ async fn verify_pre_family_shutdown_drain() {
         Arc::clone(&entered_commits),
         release_rx,
     ));
-    let app = start_ok(
-        App::new()
-            .store(store.clone())
-            .state_table(StateTableHosting::<LeaseTable>::new()),
-    )
-    .await;
-    let table: StateTable<LeaseTable> = app.state_table();
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("application starts");
+    let table = within(app.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let app = within(app.ready()).await.expect("application starts");
 
     let mut first_batch = TableBatch::builder();
     first_batch.put(tkey(b"drained/first"), Bytes::from_static(b"one"), None);
@@ -937,13 +918,14 @@ async fn verify_pre_family_shutdown_drain() {
     assert!(res1.is_ok());
     assert!(res2.is_ok());
 
-    let reopen = start_ok(
-        App::new()
-            .store(store)
-            .state_table(StateTableHosting::<LeaseTable>::new()),
-    )
-    .await;
-    let ro: ReadOnlyStateTable<LeaseTable> = reopen.state_table_read_only();
+    let mut reopen = within(App::begin().store(store).open())
+        .await
+        .expect("application starts");
+    let lease_table = within(reopen.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let reopen = within(reopen.ready()).await.expect("application starts");
+    let ro: ReadOnlyStateTable<LeaseTable> = lease_table.read_only();
     assert_eq!(
         within(ro.get(&tkey(b"drained/first")))
             .await
@@ -970,14 +952,16 @@ async fn verify_pre_family_shutdown_drain() {
 // =============================================================================
 
 async fn verify_conflict_does_not_escalate<Backend: DurableStoreBackend>(store: Store<Backend>) {
-    let app = start_ok(
-        App::new()
-            .store(fail_closed_cfg(store))
-            .actor(OrderLedger)
-            .state_table(StateTableHosting::<LeaseTable>::new()),
-    )
-    .await;
-    let table: StateTable<LeaseTable> = app.state_table();
+    let mut app = within(App::begin().store(fail_closed_cfg(store)).open())
+        .await
+        .expect("application starts");
+    let handles = within(app.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let table = within(app.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let app = within(app.ready()).await.expect("application starts");
     let rev1 = seed_and_check_present_conflict(&table).await;
     assert!(!app.shutdown_signal().is_triggered());
 
@@ -985,7 +969,7 @@ async fn verify_conflict_does_not_escalate<Backend: DurableStoreBackend>(store: 
     assert!(!app.shutdown_signal().is_triggered());
 
     append_event(
-        app.entity("ord-healthy"),
+        handles.get("ord-healthy"),
         CommerceEvent::OrderPlaced {
             customer: "alice".to_owned(),
             cents: 120,
@@ -1077,14 +1061,16 @@ async fn state_table_conflict_rejections_preserve_liveness_while_store_commit_fa
     // Store error in commit_table_batch -> Err(StateTableError::Uncertain(_)) AND FailClosedShutdown!
     let commit_mode = Arc::new(AtomicU8::new(TABLE_FAULT_NONE));
     let faulty_store = Store::new(FaultyTableStore::new(Arc::clone(&commit_mode)));
-    let app = start_ok(
-        App::new()
-            .store(fail_closed_cfg(faulty_store))
-            .actor(OrderLedger)
-            .state_table(StateTableHosting::<LeaseTable>::new()),
-    )
-    .await;
-    let table: StateTable<LeaseTable> = app.state_table();
+    let mut app = within(App::begin().store(fail_closed_cfg(faulty_store)).open())
+        .await
+        .expect("application starts");
+    within(app.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let table = within(app.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let app = within(app.ready()).await.expect("application starts");
     let stop_sig = app.shutdown_signal();
     assert!(!stop_sig.is_triggered());
 
@@ -1109,13 +1095,18 @@ async fn state_table_conflict_rejections_preserve_liveness_while_store_commit_fa
     // Store error in get_entry -> Err(StateTableReadError::Store(_)) AND FailClosedShutdown.
     let read_mode = Arc::new(AtomicU8::new(TABLE_FAULT_NONE));
     let faulty_read_store = Store::new(FaultyTableStore::new(Arc::clone(&read_mode)));
-    let read_app = start_ok(
-        App::new()
+    let mut read_app = within(
+        App::begin()
             .store(fail_closed_cfg(faulty_read_store))
-            .state_table(StateTableHosting::<LeaseTable>::new()),
+            .open(),
     )
-    .await;
-    let ro: ReadOnlyStateTable<LeaseTable> = read_app.state_table_read_only();
+    .await
+    .expect("application starts");
+    let lease_table = within(read_app.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let read_app = within(read_app.ready()).await.expect("application starts");
+    let ro: ReadOnlyStateTable<LeaseTable> = lease_table.read_only();
     read_mode.store(TABLE_FAULT_GET_STORE, Ordering::Release);
     let read_err = within(ro.get(&tkey(b"fault/get")))
         .await
@@ -1211,27 +1202,21 @@ impl TableProjector for DuplicateNameTupleProjector {
     }
 }
 
-async fn verify_store_claims_and_validation<Backend: TableProjectionBackend>(
-    store: Store<Backend>,
-) {
+async fn verify_store_claims_and_validation<Backend: DurableStoreBackend>(store: Store<Backend>) {
     verify_invalid_state_table_names_and_tuples(store.clone()).await;
     verify_tuple_table_validation(store.clone()).await;
     verify_duplicate_state_table_claims(store.clone()).await;
     verify_namespace_equivalence_and_claim_collision(store).await;
 }
 
-async fn verify_invalid_state_table_names_and_tuples<Backend: TableProjectionBackend>(
+async fn verify_invalid_state_table_names_and_tuples<Backend: DurableStoreBackend>(
     store: Store<Backend>,
 ) {
-    let empty_err = startup_err(
-        within(
-            App::new()
-                .store(store.clone())
-                .state_table(StateTableHosting::<EmptyNameTable>::new())
-                .start(),
-        )
-        .await,
-    );
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("the application opens");
+    let empty_err =
+        startup_err(within(app.state_table(StateTableHosting::<EmptyNameTable>::new())).await);
     let StartupError::InvalidStateTable {
         schema, started, ..
     } = empty_err
@@ -1246,36 +1231,26 @@ async fn verify_invalid_state_table_names_and_tuples<Backend: TableProjectionBac
         TableProjectionOwner::SharedSingleCheckpoint,
         EmptyTableProjector,
     );
-    let proj_empty_err = startup_err(
-        within(
-            App::new()
-                .store(store.clone())
-                .table_projection(proj_empty)
-                .start(),
-        )
-        .await,
-    );
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("the application opens");
+    let proj_empty_err = startup_err(within(app.table_projection(proj_empty)).await);
     assert!(matches!(
         proj_empty_err,
         StartupError::InvalidStateTable { schema, .. } if schema.contains("EmptyNameTable")
     ));
 }
 
-async fn verify_tuple_table_validation<Backend: TableProjectionBackend>(store: Store<Backend>) {
+async fn verify_tuple_table_validation<Backend: DurableStoreBackend>(store: Store<Backend>) {
     let dup_tuple = TableProjectionHosting::new(
         pname("dup-tuple-proj"),
         TableProjectionOwner::SharedSingleCheckpoint,
         DuplicateTupleProjector,
     );
-    let dup_tuple_err = startup_err(
-        within(
-            App::new()
-                .store(store.clone())
-                .table_projection(dup_tuple)
-                .start(),
-        )
-        .await,
-    );
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("the application opens");
+    let dup_tuple_err = startup_err(within(app.table_projection(dup_tuple)).await);
     assert!(matches!(
         dup_tuple_err,
         StartupError::InvalidStateTable { schema, .. } if schema.contains("LeaseTable")
@@ -1286,24 +1261,16 @@ async fn verify_tuple_table_validation<Backend: TableProjectionBackend>(store: S
         TableProjectionOwner::SharedSingleCheckpoint,
         DuplicateNameTupleProjector,
     );
-    let same_name_err = startup_err(
-        within(
-            App::new()
-                .store(store)
-                .table_projection(same_name_tuple)
-                .start(),
-        )
-        .await,
-    );
+    let mut app = within(App::begin().store(store).open())
+        .await
+        .expect("the application opens");
+    let same_name_err = startup_err(within(app.table_projection(same_name_tuple)).await);
     assert!(matches!(
         same_name_err,
         StartupError::DuplicateStateTable { first, second, .. }
             if first.contains("LeaseTable") && second.contains("LeaseCollisionTable")
     ));
 }
-
-#[cfg(feature = "axum")]
-const fn assert_no_exposed<Actors: NoExposedActors, Store, Id>(_: &App<Actors, Store, Id>) {}
 
 fn make_ns(dep: &str, tenant: &str, family: &str) -> Namespace {
     let d = DeploymentId::try_from(Box::<str>::from(dep)).expect("deployment");
@@ -1314,7 +1281,11 @@ fn make_ns(dep: &str, tenant: &str, family: &str) -> Namespace {
     Namespace::new(d, t, pname(family), c)
 }
 
-async fn verify_namespace_equivalence_and_claim_collision<Backend: TableProjectionBackend>(
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
+async fn verify_namespace_equivalence_and_claim_collision<Backend: DurableStoreBackend>(
     store: Store<Backend>,
 ) {
     let ns_a = make_ns("dep-alpha", "tenant-alpha", "leases-fam");
@@ -1323,16 +1294,20 @@ async fn verify_namespace_equivalence_and_claim_collision<Backend: TableProjecti
     // `StoreConfig::namespace(ns_a)` + `StateTableHosting::new()` and
     // `StoreConfig::namespace(ns_b)` + `StateTableHosting::new().in_namespace(ns_a)`
     // must resolve to the exact same durable table key AND collide in `StoreClaim`.
+    let mut app = within(
+        App::begin()
+            .store(StoreConfig::new(store.clone()).namespace(ns_a.clone()))
+            .open(),
+    )
+    .await
+    .expect("the application opens");
+    within(app.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("the earlier registrations start");
     let collision_err = startup_err(
-        within(
-            App::new()
-                .store(StoreConfig::new(store.clone()).namespace(ns_a.clone()))
-                .state_table(StateTableHosting::<LeaseTable>::new())
-                .state_table(
-                    StateTableHosting::<LeaseCollisionTable>::new().in_namespace(ns_a.clone()),
-                )
-                .start(),
-        )
+        within(app.state_table(
+            StateTableHosting::<LeaseCollisionTable>::new().in_namespace(ns_a.clone()),
+        ))
         .await,
     );
     assert!(matches!(
@@ -1341,13 +1316,17 @@ async fn verify_namespace_equivalence_and_claim_collision<Backend: TableProjecti
             if first.contains("LeaseTable") && second.contains("LeaseCollisionTable")
     ));
 
-    let app_one = start_ok(
-        App::new()
+    let mut app_one = within(
+        App::begin()
             .store(StoreConfig::new(store.clone()).namespace(ns_a.clone()))
-            .state_table(StateTableHosting::<LeaseTable>::new()),
+            .open(),
     )
-    .await;
-    let tbl_one: StateTable<LeaseTable> = app_one.state_table();
+    .await
+    .expect("application starts");
+    let tbl_one = within(app_one.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let app_one = within(app_one.ready()).await.expect("application starts");
     let mut batch = TableBatch::builder();
     batch.put(tkey(b"ns-key"), Bytes::from_static(b"shared-ns"), None);
     within(tbl_one.commit(batch.build().expect("batch")))
@@ -1355,13 +1334,19 @@ async fn verify_namespace_equivalence_and_claim_collision<Backend: TableProjecti
         .expect("commit in store namespace");
     retire_ok(app_one).await;
 
-    let app_two = start_ok(
-        App::new()
+    let mut app_two = within(
+        App::begin()
             .store(StoreConfig::new(store).namespace(ns_b))
-            .state_table(StateTableHosting::<LeaseTable>::new().in_namespace(ns_a)),
+            .open(),
     )
-    .await;
-    let tbl_two: ReadOnlyStateTable<LeaseTable> = app_two.state_table_read_only();
+    .await
+    .expect("application starts");
+    let lease_table =
+        within(app_two.state_table(StateTableHosting::<LeaseTable>::new().in_namespace(ns_a)))
+            .await
+            .expect("application starts");
+    let app_two = within(app_two.ready()).await.expect("application starts");
+    let tbl_two: ReadOnlyStateTable<LeaseTable> = lease_table.read_only();
     let loaded = within(tbl_two.get(&tkey(b"ns-key")))
         .await
         .expect("read via in_namespace(ns_a)")
@@ -1370,19 +1355,19 @@ async fn verify_namespace_equivalence_and_claim_collision<Backend: TableProjecti
     retire_ok(app_two).await;
 }
 
-async fn verify_duplicate_state_table_claims<Backend: TableProjectionBackend>(
-    store: Store<Backend>,
-) {
-    let dup_tables_err = startup_err(
-        within(
-            App::new()
-                .store(store.clone())
-                .state_table(StateTableHosting::<LeaseTable>::new())
-                .state_table(StateTableHosting::<LeaseCollisionTable>::new())
-                .start(),
-        )
-        .await,
-    );
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
+async fn verify_duplicate_state_table_claims<Backend: DurableStoreBackend>(store: Store<Backend>) {
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("the application opens");
+    within(app.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("the earlier registrations start");
+    let dup_tables_err =
+        startup_err(within(app.state_table(StateTableHosting::<LeaseCollisionTable>::new())).await);
     let StartupError::DuplicateStateTable {
         first,
         second,
@@ -1394,21 +1379,23 @@ async fn verify_duplicate_state_table_claims<Backend: TableProjectionBackend>(
     assert!(first.contains("LeaseTable") && second.contains("LeaseCollisionTable"));
     assert_eq!(started.actors().len(), 0);
 
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("the application opens");
+    within(app.actor(ProbeActor::default()))
+        .await
+        .expect("the earlier registrations start");
+    within(app.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("the earlier registrations start");
     let mixed_err = startup_err(
-        within(
-            App::new()
-                .store(store.clone())
-                .actor(ProbeActor::default())
-                .state_table(StateTableHosting::<LeaseTable>::new())
-                .table_projection_with(|_ctx| {
-                    TableProjectionHosting::new(
-                        pname("lease-proj"),
-                        TableProjectionOwner::SharedSingleCheckpoint,
-                        LeaseClaimProjector,
-                    )
-                })
-                .start(),
-        )
+        within(app.table_projection({
+            TableProjectionHosting::new(
+                pname("lease-proj"),
+                TableProjectionOwner::SharedSingleCheckpoint,
+                LeaseClaimProjector,
+            )
+        }))
         .await,
     );
     let StartupError::DuplicateStateTable {
@@ -1422,22 +1409,22 @@ async fn verify_duplicate_state_table_claims<Backend: TableProjectionBackend>(
     assert!(mix_first.contains("LeaseTable") && mix_second.contains("LeaseTable"));
     assert_probe_retired(&mix_started);
 
+    let mut app = within(App::begin().store(store).open())
+        .await
+        .expect("the application opens");
+    within(app.table_projection(TableProjectionHosting::new(
+        pname("lease-proj-a"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        LeaseClaimProjector,
+    )))
+    .await
+    .expect("the earlier registrations start");
     let two_projs_err = startup_err(
-        within(
-            App::new()
-                .store(store)
-                .table_projection(TableProjectionHosting::new(
-                    pname("lease-proj-a"),
-                    TableProjectionOwner::SharedSingleCheckpoint,
-                    LeaseClaimProjector,
-                ))
-                .table_projection(TableProjectionHosting::new(
-                    pname("lease-proj-b"),
-                    TableProjectionOwner::SharedSingleCheckpoint,
-                    SecondLeaseClaimProjector,
-                ))
-                .start(),
-        )
+        within(app.table_projection(TableProjectionHosting::new(
+            pname("lease-proj-b"),
+            TableProjectionOwner::SharedSingleCheckpoint,
+            SecondLeaseClaimProjector,
+        )))
         .await,
     );
     assert!(matches!(
@@ -1612,45 +1599,31 @@ async fn verify_table_projections_and_replicas<Backend: DurableStoreBackend>(
         MultiCommerceProjector,
     );
 
-    let builder = App::new()
-        .store(store.clone())
-        .actor(OrderLedger)
-        .table_projection(single_hosting)
-        .table_projection_with(|ctx| {
-            let _sink: SinkRef<SingleCustomerProjector> = ctx.table_projection();
-            let _ro: ReadOnlyStateTable<CustomerTotalsTable> = ctx.projected_table();
-            multi_hosting
-        });
-    let _: &DeferredTableProjectionApp<_, _, _, _, _, _, _> = &builder;
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("open");
+    let orders = within(app.entity(OrderLedger)).await.expect("open");
+    let single = within(app.table_projection(single_hosting))
+        .await
+        .expect("open");
+    let multi = within(app.table_projection(multi_hosting))
+        .await
+        .expect("open");
+    assert_eq!(single.follower().status(), ProjectionStatus::Live);
+    let totals: ReadOnlyStateTable<CustomerTotalsTable> = single.table();
+    let app = within(app.ready()).await.expect("ready");
 
-    let prepared = within(builder.start_unexposed()).await.expect("prepared");
-    assert_eq!(
-        prepared
-            .table_projection::<SingleCustomerProjector, _>()
-            .status(),
-        ProjectionStatus::Live
-    );
-    let _prep_tbl: ReadOnlyStateTable<OrderPrimaryTable> = prepared.projected_table();
-    let app = within(prepared.expose_mesh()).await.expect("exposed");
-
-    seed_ada_orders(app.entity("ord-100"), app.entity("ord-101")).await;
-    verify_projected_ada_views(
-        &app.table_projection::<SingleCustomerProjector, _>(),
-        &app.table_projection::<MultiCommerceProjector, _>(),
-        &app.projected_table::<CustomerTotalsTable, _>(),
-        &app.projected_table::<OrderPrimaryTable, _>(),
-        &app.projected_table::<TierSecondaryTable, _>(),
-    )
-    .await;
+    seed_ada_orders(orders.get("ord-100"), orders.get("ord-101")).await;
+    verify_projected_ada_views(&single, &multi).await;
     stress_concurrent_appends_and_catch_up(
-        app.entity("ord-stress"),
-        &app.table_projection::<SingleCustomerProjector, _>(),
-        &app.table_projection::<MultiCommerceProjector, _>(),
-        &app.projected_table::<CustomerTotalsTable, _>(),
+        orders.get("ord-stress"),
+        single.follower(),
+        multi.follower(),
+        &totals,
     )
     .await;
 
-    let stopped_sink: SinkRef<SingleCustomerProjector> = app.table_projection();
+    let stopped_sink = single.follower();
     retire_ok(app).await;
     assert!(matches!(
         stopped_sink.catch_up(CATCH_UP_LIMIT).await,
@@ -1681,12 +1654,13 @@ async fn seed_ada_orders(ord_a: EntityRef<OrderLedger>, ord_b: EntityRef<OrderLe
 }
 
 async fn verify_projected_ada_views(
-    single_sink: &SinkRef<SingleCustomerProjector>,
-    multi_sink: &SinkRef<MultiCommerceProjector>,
-    totals_ro: &ReadOnlyStateTable<CustomerTotalsTable>,
-    orders_ro: &ReadOnlyStateTable<OrderPrimaryTable>,
-    tiers_ro: &ReadOnlyStateTable<TierSecondaryTable>,
+    single: &TableProjectionRef<CustomerTotalsTable>,
+    multi: &TableProjectionRef<(OrderPrimaryTable, TierSecondaryTable)>,
 ) {
+    let (single_sink, multi_sink) = (single.follower(), multi.follower());
+    let totals_ro: ReadOnlyStateTable<CustomerTotalsTable> = single.table();
+    let orders_ro: ReadOnlyStateTable<OrderPrimaryTable> = multi.table();
+    let tiers_ro: ReadOnlyStateTable<TierSecondaryTable> = multi.table();
     assert_ne!(format!("{single_sink:?}"), "");
     let single_prog: ProjectionProgress = single_sink
         .catch_up(CATCH_UP_LIMIT)
@@ -1726,8 +1700,8 @@ async fn verify_projected_ada_views(
 
 async fn stress_concurrent_appends_and_catch_up(
     entity: EntityRef<OrderLedger>,
-    single_sink: &SinkRef<SingleCustomerProjector>,
-    multi_sink: &SinkRef<MultiCommerceProjector>,
+    single_sink: &SinkRef<CustomerTotalsTable>,
+    multi_sink: &SinkRef<(OrderPrimaryTable, TierSecondaryTable)>,
     totals_ro: &ReadOnlyStateTable<CustomerTotalsTable>,
 ) {
     // Exercise rapid interleaved appends + `catch_up` barriers so a pending
@@ -1760,54 +1734,57 @@ async fn stress_concurrent_appends_and_catch_up(
     }
 }
 
-async fn verify_replica_scoped_isolation<Backend: TableProjectionBackend>(store: Store<Backend>) {
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
+async fn verify_replica_scoped_isolation<Backend: DurableStoreBackend>(store: Store<Backend>) {
     let east_calls = Arc::new(AtomicUsize::new(0));
     let west_calls = Arc::new(AtomicUsize::new(0));
 
-    let east_app = start_ok(App::new().store(store.clone()).table_projection(
-        TableProjectionHosting::new(
-            pname("replica-totals"),
-            TableProjectionOwner::ReplicaScoped(pname("rep-east")),
-            SingleCustomerProjector::new(&east_calls, "east"),
-        ),
-    ))
-    .await;
-    let west_app = start_ok(App::new().store(store.clone()).table_projection(
-        TableProjectionHosting::new(
-            pname("replica-totals"),
-            TableProjectionOwner::ReplicaScoped(pname("rep-west")),
-            SingleCustomerProjector::new(&west_calls, "west"),
-        ),
-    ))
-    .await;
+    let mut east_app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("application starts");
+    let east = within(east_app.table_projection(TableProjectionHosting::new(
+        pname("replica-totals"),
+        TableProjectionOwner::ReplicaScoped(pname("rep-east")),
+        SingleCustomerProjector::new(&east_calls, "east"),
+    )))
+    .await
+    .expect("application starts");
+    let east_app = within(east_app.ready()).await.expect("application starts");
+    let mut west_app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("application starts");
+    let west = within(west_app.table_projection(TableProjectionHosting::new(
+        pname("replica-totals"),
+        TableProjectionOwner::ReplicaScoped(pname("rep-west")),
+        SingleCustomerProjector::new(&west_calls, "west"),
+    )))
+    .await
+    .expect("application starts");
+    let west_app = within(west_app.ready()).await.expect("application starts");
 
-    assert_replica_table_isolated(
-        &east_app.projected_table::<CustomerTotalsTable, _>(),
-        b"east:ada",
-        b"west:ada",
-        550,
-    )
-    .await;
-    assert_replica_table_isolated(
-        &west_app.projected_table::<CustomerTotalsTable, _>(),
-        b"west:ada",
-        b"east:ada",
-        550,
-    )
-    .await;
+    assert_replica_table_isolated(&east.table(), b"east:ada", b"west:ada", 550).await;
+    assert_replica_table_isolated(&west.table(), b"west:ada", b"east:ada", 550).await;
 
     retire_ok(east_app).await;
     retire_ok(west_app).await;
 
     let east_resume_calls = Arc::new(AtomicUsize::new(0));
-    let east_resumed = start_ok(App::new().store(store).table_projection(
-        TableProjectionHosting::new(
-            pname("replica-totals"),
-            TableProjectionOwner::ReplicaScoped(pname("rep-east")),
-            SingleCustomerProjector::new(&east_resume_calls, "east"),
-        ),
-    ))
-    .await;
+    let mut east_resumed = within(App::begin().store(store).open())
+        .await
+        .expect("application starts");
+    within(east_resumed.table_projection(TableProjectionHosting::new(
+        pname("replica-totals"),
+        TableProjectionOwner::ReplicaScoped(pname("rep-east")),
+        SingleCustomerProjector::new(&east_resume_calls, "east"),
+    )))
+    .await
+    .expect("application starts");
+    let east_resumed = within(east_resumed.ready())
+        .await
+        .expect("application starts");
     assert_eq!(east_resume_calls.load(Ordering::Acquire), 0);
     retire_ok(east_resumed).await;
 }
@@ -1847,22 +1824,27 @@ async fn table_projection_single_and_multi_table_causal_catch_up_and_replica_sco
         .open()
         .expect("reopen fjall");
     let resume_calls = Arc::new(AtomicUsize::new(0));
-    let app = start_ok(
-        App::new()
+    let mut app = within(
+        App::begin()
             .store(Store::new(fjall_reopened.clone()))
-            .table_projection(TableProjectionHosting::new(
-                pname("customer-totals"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                SingleCustomerProjector::new(&resume_calls, "shared"),
-            )),
+            .open(),
     )
-    .await;
+    .await
+    .expect("application starts");
+    let resumed = within(app.table_projection(TableProjectionHosting::new(
+        pname("customer-totals"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        SingleCustomerProjector::new(&resume_calls, "shared"),
+    )))
+    .await
+    .expect("application starts");
+    let app = within(app.ready()).await.expect("application starts");
     assert_eq!(
         resume_calls.load(Ordering::Acquire),
         0,
         "reopened FjallStore must resume from checkpoint without replaying backlog"
     );
-    let totals_ro: ReadOnlyStateTable<CustomerTotalsTable> = app.projected_table();
+    let totals_ro: ReadOnlyStateTable<CustomerTotalsTable> = resumed.table();
     let ada = within(totals_ro.get(&tkey(b"shared:ada")))
         .await
         .expect("get ada")
@@ -2001,8 +1983,14 @@ async fn verify_rebuild_masking_and_skipped_clear<Backend: DurableStoreBackend>(
 
 async fn seed_v1_legacy_projection<Backend: DurableStoreBackend>(store: Store<Backend>) {
     let v1 = NonZeroU32::MIN;
-    let app_v1 = start_ok(
-        App::new().store(store).actor(OrderLedger).table_projection(
+    let mut app_v1 = within(App::begin().store(store).open())
+        .await
+        .expect("application starts");
+    let handles = within(app_v1.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let evolving = within(
+        app_v1.table_projection(
             TableProjectionHosting::new(
                 pname("evolving-idx"),
                 TableProjectionOwner::SharedSingleCheckpoint,
@@ -2014,24 +2002,26 @@ async fn seed_v1_legacy_projection<Backend: DurableStoreBackend>(store: Store<Ba
             .schema_version(v1),
         ),
     )
-    .await;
+    .await
+    .expect("application starts");
+    let app_v1 = within(app_v1.ready()).await.expect("application starts");
     append_event(
-        app_v1.entity("ord-evo-1"),
+        handles.get("ord-evo-1"),
         CommerceEvent::OrderPlaced {
             customer: "grace".to_owned(),
             cents: 150,
         },
     )
     .await;
-    app_v1
-        .table_projection::<SchemaEvolutionTableProjector, _>()
+    evolving
+        .follower()
         .catch_up(CATCH_UP_LIMIT)
         .await
         .expect("v1 catch_up");
     assert!(
         within(
-            app_v1
-                .projected_table::<OrderPrimaryTable, _>()
+            evolving
+                .table::<OrderPrimaryTable, _>()
                 .get(&tkey(b"v1/grace"))
         )
         .await
@@ -2041,27 +2031,31 @@ async fn seed_v1_legacy_projection<Backend: DurableStoreBackend>(store: Store<Ba
     retire_ok(app_v1).await;
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_v2_fail_closed_and_masked_rebuild<Backend: DurableStoreBackend>(
     store: Store<Backend>,
 ) {
     let v2 = NonZeroU32::new(2).expect("v2");
     let flag = Arc::new(AtomicBool::new(false));
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("the application opens");
     let fail_closed_res = within(
-        App::new()
-            .store(store.clone())
-            .table_projection(
-                TableProjectionHosting::new(
-                    pname("evolving-idx"),
-                    TableProjectionOwner::SharedSingleCheckpoint,
-                    SchemaEvolutionTableProjector {
-                        phase: RebuildPhase::V2VerifyMaskedAndRewrite,
-                        saw_live_v2_on_follow_up: Arc::clone(&flag),
-                    },
-                )
-                .schema_version(v2)
-                .on_schema_mismatch(ProjectionSchemaPolicy::FailClosed),
+        app.table_projection(
+            TableProjectionHosting::new(
+                pname("evolving-idx"),
+                TableProjectionOwner::SharedSingleCheckpoint,
+                SchemaEvolutionTableProjector {
+                    phase: RebuildPhase::V2VerifyMaskedAndRewrite,
+                    saw_live_v2_on_follow_up: Arc::clone(&flag),
+                },
             )
-            .start(),
+            .schema_version(v2)
+            .on_schema_mismatch(ProjectionSchemaPolicy::FailClosed),
+        ),
     )
     .await;
     assert!(matches!(
@@ -2069,8 +2063,14 @@ async fn verify_v2_fail_closed_and_masked_rebuild<Backend: DurableStoreBackend>(
         StartupError::Projection { .. }
     ));
 
-    let app_v2 = start_ok(
-        App::new().store(store).actor(OrderLedger).table_projection(
+    let mut app_v2 = within(App::begin().store(store).open())
+        .await
+        .expect("application starts");
+    let handles = within(app_v2.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let evolving = within(
+        app_v2.table_projection(
             TableProjectionHosting::new(
                 pname("evolving-idx"),
                 TableProjectionOwner::SharedSingleCheckpoint,
@@ -2083,9 +2083,11 @@ async fn verify_v2_fail_closed_and_masked_rebuild<Backend: DurableStoreBackend>(
             .on_schema_mismatch(ProjectionSchemaPolicy::RebuildOnMismatch),
         ),
     )
-    .await;
-    let prim_v2: ReadOnlyStateTable<OrderPrimaryTable> = app_v2.projected_table();
-    let tier_v2: ReadOnlyStateTable<TierSecondaryTable> = app_v2.projected_table();
+    .await
+    .expect("application starts");
+    let app_v2 = within(app_v2.ready()).await.expect("application starts");
+    let prim_v2: ReadOnlyStateTable<OrderPrimaryTable> = evolving.table();
+    let tier_v2: ReadOnlyStateTable<TierSecondaryTable> = evolving.table();
     assert!(
         within(prim_v2.get(&tkey(b"v1/grace")))
             .await
@@ -2105,15 +2107,15 @@ async fn verify_v2_fail_closed_and_masked_rebuild<Backend: DurableStoreBackend>(
     assert_eq!(decode_u64_be(&grace_v2.value), 300);
 
     append_event(
-        app_v2.entity("ord-evo-2"),
+        handles.get("ord-evo-2"),
         CommerceEvent::OrderPlaced {
             customer: "hopper".to_owned(),
             cents: 90,
         },
     )
     .await;
-    app_v2
-        .table_projection::<SchemaEvolutionTableProjector, _>()
+    evolving
+        .follower()
         .catch_up(CATCH_UP_LIMIT)
         .await
         .expect("v2 live catch_up");
@@ -2122,13 +2124,16 @@ async fn verify_v2_fail_closed_and_masked_rebuild<Backend: DurableStoreBackend>(
 }
 
 async fn verify_v3_skipped_only_rebuild_clears_and_upgrades_checkpoint<
-    Backend: TableProjectionBackend,
+    Backend: DurableStoreBackend,
 >(
     store: Store<Backend>,
 ) {
     let v3 = NonZeroU32::new(3).expect("v3");
-    let app_v3 = start_ok(
-        App::new().store(store.clone()).table_projection(
+    let mut app_v3 = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("application starts");
+    let evolving = within(
+        app_v3.table_projection(
             TableProjectionHosting::new(
                 pname("evolving-idx"),
                 TableProjectionOwner::SharedSingleCheckpoint,
@@ -2141,9 +2146,11 @@ async fn verify_v3_skipped_only_rebuild_clears_and_upgrades_checkpoint<
             .on_schema_mismatch(ProjectionSchemaPolicy::RebuildOnMismatch),
         ),
     )
-    .await;
-    let prim_v3: ReadOnlyStateTable<OrderPrimaryTable> = app_v3.projected_table();
-    let tier_v3: ReadOnlyStateTable<TierSecondaryTable> = app_v3.projected_table();
+    .await
+    .expect("application starts");
+    let app_v3 = within(app_v3.ready()).await.expect("application starts");
+    let prim_v3: ReadOnlyStateTable<OrderPrimaryTable> = evolving.table();
+    let tier_v3: ReadOnlyStateTable<TierSecondaryTable> = evolving.table();
     assert_eq!(
         within(prim_v3.scan(TableRange::all(), ScanLimit::MAX))
             .await
@@ -2162,8 +2169,11 @@ async fn verify_v3_skipped_only_rebuild_clears_and_upgrades_checkpoint<
     );
     retire_ok(app_v3).await;
 
-    let app_v3_verify = start_ok(
-        App::new().store(store).table_projection(
+    let mut app_v3_verify = within(App::begin().store(store).open())
+        .await
+        .expect("application starts");
+    within(
+        app_v3_verify.table_projection(
             TableProjectionHosting::new(
                 pname("evolving-idx"),
                 TableProjectionOwner::SharedSingleCheckpoint,
@@ -2176,7 +2186,11 @@ async fn verify_v3_skipped_only_rebuild_clears_and_upgrades_checkpoint<
             .on_schema_mismatch(ProjectionSchemaPolicy::FailClosed),
         ),
     )
-    .await;
+    .await
+    .expect("application starts");
+    let app_v3_verify = within(app_v3_verify.ready())
+        .await
+        .expect("application starts");
     retire_ok(app_v3_verify).await;
 }
 
@@ -2284,15 +2298,21 @@ impl TableProjector for HotCounterProjector {
 }
 
 async fn seed_halving_backlog<Backend: DurableStoreBackend>(store: Store<Backend>) {
-    let seed_app = start_ok(App::new().store(store).actor(OrderLedger)).await;
+    let mut seed_app = within(App::begin().store(store).open())
+        .await
+        .expect("application starts");
+    let handles = within(seed_app.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let seed_app = within(seed_app.ready()).await.expect("application starts");
     for idx in 0..4_u64 {
         append_event(
-            seed_app.entity(format!("burst-{idx}")),
+            handles.get(format!("burst-{idx}")),
             CommerceEvent::BurstRecorded { fanout: 200 },
         )
         .await;
         append_event(
-            seed_app.entity(format!("hot-{idx}")),
+            handles.get(format!("hot-{idx}")),
             CommerceEvent::OrderPlaced {
                 customer: "shared".to_owned(),
                 cents: 25,
@@ -2311,35 +2331,38 @@ async fn verify_batch_halving_and_single_overshoot<Backend: DurableStoreBackend>
     let burst_slices = Arc::new(Mutex::new(Vec::new()));
     let hot_slices = Arc::new(Mutex::new(Vec::new()));
 
-    let app = start_ok(
-        App::new()
-            .store(fail_closed_cfg(store))
-            .actor(OrderLedger)
-            .table_projection(TableProjectionHosting::new(
-                pname("burst-fanout"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                BurstFanoutProjector {
-                    observed_slice_sizes: Arc::clone(&burst_slices),
-                },
-            ))
-            .table_projection(TableProjectionHosting::new(
-                pname("hot-counter"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                HotCounterProjector {
-                    observed_slice_sizes: Arc::clone(&hot_slices),
-                },
-            )),
-    )
-    .await;
+    let mut app = within(App::begin().store(fail_closed_cfg(store)).open())
+        .await
+        .expect("application starts");
+    let handles = within(app.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let burst_sink = within(app.table_projection(TableProjectionHosting::new(
+        pname("burst-fanout"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        BurstFanoutProjector {
+            observed_slice_sizes: Arc::clone(&burst_slices),
+        },
+    )))
+    .await
+    .expect("application starts");
+    let hot_sink = within(app.table_projection(TableProjectionHosting::new(
+        pname("hot-counter"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        HotCounterProjector {
+            observed_slice_sizes: Arc::clone(&hot_slices),
+        },
+    )))
+    .await
+    .expect("application starts");
+    let app = within(app.ready()).await.expect("application starts");
 
-    let burst_sink: SinkRef<BurstFanoutProjector> = app.table_projection();
-    let hot_sink: SinkRef<HotCounterProjector> = app.table_projection();
-    let burst_ro: ReadOnlyStateTable<BurstIndexTable> = app.projected_table();
-    let hot_ro: ReadOnlyStateTable<HotCounterTable> = app.projected_table();
+    let burst_ro: ReadOnlyStateTable<BurstIndexTable> = burst_sink.table();
+    let hot_ro: ReadOnlyStateTable<HotCounterTable> = hot_sink.table();
 
     let hot_rev = verify_halved_backlog_committed(
-        &burst_sink,
-        &hot_sink,
+        burst_sink.follower(),
+        hot_sink.follower(),
         &burst_ro,
         &hot_ro,
         &burst_slices,
@@ -2348,10 +2371,10 @@ async fn verify_batch_halving_and_single_overshoot<Backend: DurableStoreBackend>
     .await;
 
     verify_single_overshoot_isolates_from_store_and_siblings(
-        app.entity("burst-overshoot"),
-        app.entity("hot-after-overshoot"),
-        &burst_sink,
-        &hot_sink,
+        handles.get("burst-overshoot"),
+        handles.get("hot-after-overshoot"),
+        burst_sink.follower(),
+        hot_sink.follower(),
         &hot_ro,
         hot_rev,
     )
@@ -2363,8 +2386,8 @@ async fn verify_batch_halving_and_single_overshoot<Backend: DurableStoreBackend>
 }
 
 async fn verify_halved_backlog_committed(
-    burst_sink: &SinkRef<BurstFanoutProjector>,
-    hot_sink: &SinkRef<HotCounterProjector>,
+    burst_sink: &SinkRef<BurstIndexTable>,
+    hot_sink: &SinkRef<HotCounterTable>,
     burst_ro: &ReadOnlyStateTable<BurstIndexTable>,
     hot_ro: &ReadOnlyStateTable<HotCounterTable>,
     burst_slices: &Arc<Mutex<Vec<usize>>>,
@@ -2394,8 +2417,8 @@ async fn verify_halved_backlog_committed(
 async fn verify_single_overshoot_isolates_from_store_and_siblings(
     overshoot_entity: EntityRef<OrderLedger>,
     healthy_entity: EntityRef<OrderLedger>,
-    burst_sink: &SinkRef<BurstFanoutProjector>,
-    hot_sink: &SinkRef<HotCounterProjector>,
+    burst_sink: &SinkRef<BurstIndexTable>,
+    hot_sink: &SinkRef<HotCounterTable>,
     hot_ro: &ReadOnlyStateTable<HotCounterTable>,
     prior_hot_rev: NonZeroU64,
 ) {
@@ -2578,23 +2601,22 @@ where
     .max_state_bytes(max_bytes);
     assert_eq!(catalog_hosting.max_state_bytes_limit(), Some(max_bytes));
 
-    let builder = App::new()
-        .store(fail_closed_cfg(store))
-        .actor(OrderLedger)
-        .projection(catalog_hosting)
-        .projection_sink_with(|ctx| {
-            let _proj: ProjectionRef<BoundedCatalogProjector> = ctx.projection();
-            sink_hosting
-        });
-    let _: &DeferredProjectionSinkApp<_, _, _, _, _, _, _> = &builder;
+    let mut app = within(App::begin().store(fail_closed_cfg(store)).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(OrderLedger)).await.expect("app starts");
+    let catalog_ref: ProjectionRef<BoundedCatalogProjector> =
+        within(app.projection(catalog_hosting))
+            .await
+            .expect("app starts");
+    let sink_ref: SinkRef<ExternalAuditSink> = within(app.projection_sink(sink_hosting))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    let app = start_ok(builder).await;
-    let sink_ref: SinkRef<ExternalAuditSink> = app.projection_sink();
-    let catalog_ref: ProjectionRef<BoundedCatalogProjector> = app.projection();
-
-    exercise_live_sink_delivery(app.entity("sink-ord-1"), &sink_ref, &delivered_first).await;
+    exercise_live_sink_delivery(orders.get("sink-ord-1"), &sink_ref, &delivered_first).await;
     exercise_sink_catch_up_timeout(
-        app.entity("sink-pause"),
+        orders.get("sink-pause"),
         &sink_ref,
         &paused_in,
         &paused_out_tx,
@@ -2602,8 +2624,8 @@ where
     .await;
 
     exercise_max_state_bytes_live_overshoot(
-        app.entity("cat-1"),
-        app.entity("sink-ord-after-catalog-fail"),
+        orders.get("cat-1"),
+        orders.get("sink-ord-after-catalog-fail"),
         &catalog_ref,
         &sink_ref,
     )
@@ -2736,18 +2758,18 @@ where
     // 1. Reopening the ALREADY-CHECKPOINTED `"bounded-catalog"` projection under a
     //    tighter `max_state_bytes` must fail closed during `BoundedStateCodec::decode`
     //    even with zero new `$all` events after that checkpoint.
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("the application opens");
     let decode_overshoot = within(
-        App::new()
-            .store(store.clone())
-            .projection(
-                ProjectionHosting::new(
-                    pname("bounded-catalog"),
-                    ProjectionOwner::SingleProcess,
-                    BoundedCatalogProjector,
-                )
-                .max_state_bytes(tiny_limit),
+        app.projection(
+            ProjectionHosting::new(
+                pname("bounded-catalog"),
+                ProjectionOwner::SingleProcess,
+                BoundedCatalogProjector,
             )
-            .start(),
+            .max_state_bytes(tiny_limit),
+        ),
     )
     .await;
     let StartupError::Projection {
@@ -2764,18 +2786,18 @@ where
     );
 
     // 2. Fresh checkpoint startup overshoot during catch-up encode (`BoundedStateCodec::encode`).
+    let mut app = within(App::begin().store(store).open())
+        .await
+        .expect("the application opens");
     let startup_overshoot = within(
-        App::new()
-            .store(store)
-            .projection(
-                ProjectionHosting::new(
-                    pname("bounded-catalog-startup"),
-                    ProjectionOwner::SingleProcess,
-                    BoundedCatalogProjector,
-                )
-                .max_state_bytes(tiny_limit),
+        app.projection(
+            ProjectionHosting::new(
+                pname("bounded-catalog-startup"),
+                ProjectionOwner::SingleProcess,
+                BoundedCatalogProjector,
             )
-            .start(),
+            .max_state_bytes(tiny_limit),
+        ),
     )
     .await;
     let StartupError::Projection { error, .. } = startup_err(startup_overshoot) else {
@@ -2794,24 +2816,26 @@ where
     Backend::AllStream: Unpin,
 {
     let delivered_resumed = Arc::new(Mutex::new(Vec::new()));
-    let app = start_ok(
-        App::new()
-            .store(fail_closed_cfg(store))
-            .actor(OrderLedger)
-            .projection_sink(ProjectionSinkHosting::new(
-                pname("audit-sink"),
-                ProjectionOwner::SingleProcess,
-                ExternalAuditSink::new(&delivered_resumed),
-            )),
-    )
-    .await;
-    let sink_ref: SinkRef<ExternalAuditSink> = app.projection_sink();
+    let mut app = within(App::begin().store(fail_closed_cfg(store)).open())
+        .await
+        .expect("application starts");
+    let handles = within(app.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let sink_ref = within(app.projection_sink(ProjectionSinkHosting::new(
+        pname("audit-sink"),
+        ProjectionOwner::SingleProcess,
+        ExternalAuditSink::new(&delivered_resumed),
+    )))
+    .await
+    .expect("application starts");
+    let app = within(app.ready()).await.expect("application starts");
     assert_eq!(sink_ref.status(), ProjectionStatus::Live);
     assert_eq!(sink_ref.progress().applied_events, 0);
     assert_eq!(delivered_resumed.lock().len(), 0);
 
     append_event(
-        app.entity("sink-resumed-1"),
+        handles.get("sink-resumed-1"),
         CommerceEvent::OrderPlaced {
             customer: "resumed".to_owned(),
             cents: 75,
@@ -2826,8 +2850,8 @@ where
     assert_eq!(delivered_resumed.lock().len(), 1);
 
     verify_sink_error_leaves_writes_healthy(
-        app.entity("sink-reject"),
-        app.entity("still-writable"),
+        handles.get("sink-reject"),
+        handles.get("still-writable"),
         &sink_ref,
     )
     .await;
@@ -2927,41 +2951,45 @@ async fn renamed_table_projection_over_populated_table_fails_closed() {
     let mem = Store::new(InMemoryStore::new());
     let seen = Arc::new(AtomicUsize::new(0));
 
-    let app_v1 = start_ok(
-        App::new()
-            .store(mem.clone())
-            .actor(OrderLedger)
-            .table_projection(TableProjectionHosting::new(
-                pname("totals"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                SingleCustomerProjector::new(&seen, "shared"),
-            )),
-    )
-    .await;
+    let mut app_v1 = within(App::begin().store(mem.clone()).open())
+        .await
+        .expect("application starts");
+    let handles = within(app_v1.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let sink_v1 = within(app_v1.table_projection(TableProjectionHosting::new(
+        pname("totals"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        SingleCustomerProjector::new(&seen, "shared"),
+    )))
+    .await
+    .expect("application starts");
+    let app_v1 = within(app_v1.ready()).await.expect("application starts");
     append_event(
-        app_v1.entity("ord-1"),
+        handles.get("ord-1"),
         CommerceEvent::OrderPlaced {
             customer: "alice".to_owned(),
             cents: 300,
         },
     )
     .await;
-    let sink_v1: SinkRef<SingleCustomerProjector> = app_v1.table_projection();
-    sink_v1.catch_up(CATCH_UP_LIMIT).await.expect("v1 catch_up");
+    sink_v1
+        .follower()
+        .catch_up(CATCH_UP_LIMIT)
+        .await
+        .expect("v1 catch_up");
     retire_ok(app_v1).await;
 
     // Renaming the checkpoint without `RebuildOnMismatch` over a populated table
     // must fail closed at `App::start()` instead of replaying `$all` (`300 -> 600`).
-    let renamed_res = within(
-        App::new()
-            .store(mem)
-            .table_projection(TableProjectionHosting::new(
-                pname("totals-v2"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                SingleCustomerProjector::new(&seen, "shared"),
-            ))
-            .start(),
-    )
+    let mut app = within(App::begin().store(mem).open())
+        .await
+        .expect("the application opens");
+    let renamed_res = within(app.table_projection(TableProjectionHosting::new(
+        pname("totals-v2"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        SingleCustomerProjector::new(&seen, "shared"),
+    )))
     .await;
     let StartupError::Projection { error, .. } = startup_err(renamed_res) else {
         panic!("expected StartupError::Projection for uncheckpointed populated table");
@@ -2979,15 +3007,19 @@ async fn state_table_panics_and_swallowed_projector_read_faults_conserve_law_two
     // 1. Adapter panic on `get_entry` escalates `StoreFaultMonitor`, returns
     //    `StateTableReadError::Store` (never `Stopped`), and marks `internal_failures`.
     let mode_get = Arc::new(AtomicU8::new(TABLE_FAULT_PANIC_GET));
-    let app_get = start_ok(
-        App::new()
+    let mut app_get = within(
+        App::begin()
             .store(fail_closed_cfg(Store::new(FaultyTableStore::new(
                 Arc::clone(&mode_get),
             ))))
-            .state_table(StateTableHosting::<LeaseTable>::new()),
+            .open(),
     )
-    .await;
-    let tbl_get: StateTable<LeaseTable> = app_get.state_table();
+    .await
+    .expect("application starts");
+    let tbl_get = within(app_get.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let app_get = within(app_get.ready()).await.expect("application starts");
     let get_err = within(tbl_get.get(&tkey(b"k")))
         .await
         .expect_err("panicked get_entry must fail");
@@ -3004,15 +3036,21 @@ async fn state_table_panics_and_swallowed_projector_read_faults_conserve_law_two
 
     // 2. Adapter panic on `commit_table_batch` returns `StateTableError::Uncertain`.
     let mode_commit = Arc::new(AtomicU8::new(TABLE_FAULT_PANIC_COMMIT));
-    let app_commit = start_ok(
-        App::new()
+    let mut app_commit = within(
+        App::begin()
             .store(fail_closed_cfg(Store::new(FaultyTableStore::new(
                 Arc::clone(&mode_commit),
             ))))
-            .state_table(StateTableHosting::<LeaseTable>::new()),
+            .open(),
     )
-    .await;
-    let tbl_commit: StateTable<LeaseTable> = app_commit.state_table();
+    .await
+    .expect("application starts");
+    let tbl_commit = within(app_commit.state_table(StateTableHosting::<LeaseTable>::new()))
+        .await
+        .expect("application starts");
+    let app_commit = within(app_commit.ready())
+        .await
+        .expect("application starts");
     let mut batch = TableBatch::builder();
     batch.put(tkey(b"k"), Bytes::from_static(b"v"), None);
     let commit_err = within(tbl_commit.commit(batch.build().expect("batch")))
@@ -3031,28 +3069,34 @@ async fn state_table_panics_and_swallowed_projector_read_faults_conserve_law_two
     // 3. Under default `ReturnErrorOnly`, a store read fault swallowed inside
     //    `TableProjector::plan_batch` still short-circuits as `FailureOrigin::Store`.
     let mode_proj = Arc::new(AtomicU8::new(TABLE_FAULT_NONE));
-    let app_proj = start_ok(
-        App::new()
+    let mut app_proj = within(
+        App::begin()
             .store(Store::new(FaultyTableStore::new(Arc::clone(&mode_proj))))
-            .actor(OrderLedger)
-            .table_projection(TableProjectionHosting::new(
-                pname("swallow-probe"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                SwallowingReadFaultProjector,
-            )),
+            .open(),
     )
-    .await;
+    .await
+    .expect("application starts");
+    let handles = within(app_proj.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let sink = within(app_proj.table_projection(TableProjectionHosting::new(
+        pname("swallow-probe"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        SwallowingReadFaultProjector,
+    )))
+    .await
+    .expect("application starts");
+    let app_proj = within(app_proj.ready()).await.expect("application starts");
     mode_proj.store(TABLE_FAULT_GET_STORE, Ordering::Release);
     append_event(
-        app_proj.entity("ord-fault"),
+        handles.get("ord-fault"),
         CommerceEvent::OrderPlaced {
             customer: "bob".to_owned(),
             cents: 10,
         },
     )
     .await;
-    let sink: SinkRef<SwallowingReadFaultProjector> = app_proj.table_projection();
-    await_ready!(sink.status() == ProjectionStatus::Failed);
+    await_ready!(sink.follower().status() == ProjectionStatus::Failed);
     let proj_report = retired(app_proj).await;
     assert_eq!(
         proj_report.internal_failures(),
@@ -3060,6 +3104,10 @@ async fn state_table_panics_and_swallowed_projector_read_faults_conserve_law_two
     );
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_in_flight_cap_and_mid_read_shutdown() {
     let mode = Arc::new(AtomicU8::new(TABLE_FAULT_PAUSE_COMMIT));
     let entered = Arc::new(AtomicUsize::new(0));
@@ -3070,19 +3118,24 @@ async fn verify_in_flight_cap_and_mid_read_shutdown() {
         release_rx,
     ));
     let cap_two = MailboxCapacity::new(2).expect("cap 2");
-    let app = start_ok(
-        App::new()
-            .store(store)
-            .actor(OrderLedger)
-            .state_table(StateTableHosting::<LeaseTable>::new().max_in_flight(cap_two))
-            .table_projection(TableProjectionHosting::new(
-                pname("lifo-totals"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                SingleCustomerProjector::new(&Arc::new(AtomicUsize::new(0)), "lifo"),
-            )),
-    )
-    .await;
-    let tbl: StateTable<LeaseTable> = app.state_table();
+    let mut app = within(App::begin().store(store).open())
+        .await
+        .expect("application starts");
+    let handles = within(app.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let tbl =
+        within(app.state_table(StateTableHosting::<LeaseTable>::new().max_in_flight(cap_two)))
+            .await
+            .expect("application starts");
+    within(app.table_projection(TableProjectionHosting::new(
+        pname("lifo-totals"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        SingleCustomerProjector::new(&Arc::new(AtomicUsize::new(0)), "lifo"),
+    )))
+    .await
+    .expect("application starts");
+    let app = within(app.ready()).await.expect("application starts");
     let mk_commit = |k: &'static [u8]| {
         let tbl_cl = tbl.clone();
         tokio::spawn(async move {
@@ -3112,7 +3165,7 @@ async fn verify_in_flight_cap_and_mid_read_shutdown() {
     release_tx.send_replace(false);
     mode.store(TABLE_FAULT_PAUSE_GET, Ordering::Release);
     append_event(
-        app.entity("ord-lifo"),
+        handles.get("ord-lifo"),
         CommerceEvent::OrderPlaced {
             customer: "lifo".to_owned(),
             cents: 99,
@@ -3129,26 +3182,7 @@ async fn verify_in_flight_cap_and_mid_read_shutdown() {
 }
 
 #[bombay::test(worker_threads = 2)]
-async fn shutdown_checkpoint_conflict_retry_caps_in_flight_and_no_exposed_hold() {
-    #[cfg(feature = "axum")]
-    {
-        let delivered = Arc::new(Mutex::new(Vec::new()));
-        let check_app = App::new()
-            .store(Store::new(InMemoryStore::new()))
-            .state_table(StateTableHosting::<LeaseTable>::new())
-            .table_projection(TableProjectionHosting::new(
-                pname("no-exposed-proj"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                SingleCustomerProjector::new(&Arc::new(AtomicUsize::new(0)), "nx"),
-            ))
-            .projection_sink(ProjectionSinkHosting::new(
-                pname("no-exposed-sink"),
-                ProjectionOwner::SingleProcess,
-                ExternalAuditSink::new(&delivered),
-            ));
-        assert_no_exposed(&check_app);
-    }
-
+async fn shutdown_checkpoint_conflict_retry_and_in_flight_cap_hold() {
     verify_in_flight_cap_and_mid_read_shutdown().await;
 
     // Runtime checkpoint-conflict reload + shutdown checkpoint conflict after skipped event
@@ -3162,28 +3196,32 @@ async fn shutdown_checkpoint_conflict_retry_caps_in_flight_and_no_exposed_hold()
         rx,
     ));
     let delivered = Arc::new(Mutex::new(Vec::new()));
-    let app = start_ok(
-        App::new()
-            .store(store.clone())
-            .actor(OrderLedger)
-            .table_projection(TableProjectionHosting::new(
-                pname("conflict-totals"),
-                TableProjectionOwner::SharedSingleCheckpoint,
-                SingleCustomerProjector::new(&Arc::new(AtomicUsize::new(0)), "cf"),
-            ))
-            .projection_sink(ProjectionSinkHosting::new(
-                pname("conflict-sink"),
-                ProjectionOwner::SingleProcess,
-                ExternalAuditSink::new(&delivered),
-            )),
-    )
-    .await;
-    let table_sink: SinkRef<SingleCustomerProjector> = app.table_projection();
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("application starts");
+    let handles = within(app.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let table_sink = within(app.table_projection(TableProjectionHosting::new(
+        pname("conflict-totals"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        SingleCustomerProjector::new(&Arc::new(AtomicUsize::new(0)), "cf"),
+    )))
+    .await
+    .expect("application starts");
+    within(app.projection_sink(ProjectionSinkHosting::new(
+        pname("conflict-sink"),
+        ProjectionOwner::SingleProcess,
+        ExternalAuditSink::new(&delivered),
+    )))
+    .await
+    .expect("application starts");
+    let app = within(app.ready()).await.expect("application starts");
 
     // Runtime CheckpointRejection::Conflict reloads cursor and applies cleanly.
     mode.store(TABLE_FAULT_ATOMIC_CKPT_CONFLICT_ONCE, Ordering::Release);
     append_event(
-        app.entity("ord-ckpt-reload"),
+        handles.get("ord-ckpt-reload"),
         CommerceEvent::OrderPlaced {
             customer: "reload".to_owned(),
             cents: 50,
@@ -3191,6 +3229,7 @@ async fn shutdown_checkpoint_conflict_retry_caps_in_flight_and_no_exposed_hold()
     )
     .await;
     table_sink
+        .follower()
         .catch_up(CATCH_UP_LIMIT)
         .await
         .expect("reloaded after checkpoint conflict");
@@ -3199,7 +3238,7 @@ async fn shutdown_checkpoint_conflict_retry_caps_in_flight_and_no_exposed_hold()
     // so both `TableProjectionWorker` and `ProjectionSinkWorker` hit `Conflict` during
     // `FollowEnd::StopRequested` final checkpoint commit without panicking!
     append_event(
-        app.entity("ord-skipped-stop"),
+        handles.get("ord-skipped-stop"),
         CommerceEvent::CatalogTagged {
             tag: "skip".to_owned(),
         },
@@ -3211,26 +3250,34 @@ async fn shutdown_checkpoint_conflict_retry_caps_in_flight_and_no_exposed_hold()
 
     // Unchanged `TableRejection::Conflict` stops after 8 retries (9 total attempts) as ReadSideError.
     mode.store(TABLE_FAULT_NONE, Ordering::Release);
-    let app_exhaust = start_ok(App::new().store(store).actor(OrderLedger).table_projection(
-        TableProjectionHosting::new(
-            pname("conflict-totals"),
-            TableProjectionOwner::SharedSingleCheckpoint,
-            SingleCustomerProjector::new(&Arc::new(AtomicUsize::new(0)), "cf"),
-        ),
-    ))
-    .await;
+    let mut app_exhaust = within(App::begin().store(store).open())
+        .await
+        .expect("application starts");
+    let handles = within(app_exhaust.entity(OrderLedger))
+        .await
+        .expect("application starts");
+    let exhaust_sink = within(app_exhaust.table_projection(TableProjectionHosting::new(
+        pname("conflict-totals"),
+        TableProjectionOwner::SharedSingleCheckpoint,
+        SingleCustomerProjector::new(&Arc::new(AtomicUsize::new(0)), "cf"),
+    )))
+    .await
+    .expect("application starts");
+    let app_exhaust = within(app_exhaust.ready())
+        .await
+        .expect("application starts");
     attempts.store(0, Ordering::Release);
     mode.store(TABLE_FAULT_ATOMIC_TABLE_CONFLICT, Ordering::Release);
     append_event(
-        app_exhaust.entity("ord-exhaust"),
+        handles.get("ord-exhaust"),
         CommerceEvent::OrderPlaced {
             customer: "exhaust".to_owned(),
             cents: 10,
         },
     )
     .await;
-    let exhaust_sink: SinkRef<SingleCustomerProjector> = app_exhaust.table_projection();
     let exhaust_err = exhaust_sink
+        .follower()
         .catch_up(CATCH_UP_LIMIT)
         .await
         .expect_err("unchanged table conflict must fail after 8 retries");

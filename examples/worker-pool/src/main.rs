@@ -33,11 +33,9 @@ impl Search {
 
 #[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
-    let app = App::new()
-        .actor(Search.workers(2).supervise())
-        .start()
-        .await?;
-    let search: ActorRef<Search> = app.actor();
+    let mut app = App::begin().open().await?;
+    let search = app.actor(Search.workers(2).supervise()).await?;
+    let app = app.ready().await?;
 
     let matches = search.matches(String::from("bombay behavior"), 'b').await?;
     assert_eq!(matches, 3);

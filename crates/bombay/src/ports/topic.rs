@@ -755,6 +755,10 @@ pub struct TopicPublishReceipt {
 pub enum TopicPublishRefusal {
     /// Local publish authority refused or revoked.
     Revoked(AuthorizationRefusal),
+    /// The application does not run yet, so no peer could authorize against it.
+    NotReady,
+    /// This application did not start the owning actor.
+    UnknownOwner,
     /// Owning actor already retired.
     OwnerRetired,
     /// Mesh is closing or closed.
@@ -814,23 +818,27 @@ pub struct TopicSubscriptionReceipt {
 
 /// Definitive pre-subscription refusal of a [`SubscribeTopicEffect`].
 #[must_use]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum TopicSubscribeRefusal {
     /// [`TopicContract::ReplayableHistory`] requested without a
     /// [`TopicCheckpointPort`].
     CheckpointsRequired,
     /// Local subscribe authority refused or revoked.
     Revoked(AuthorizationRefusal),
+    /// This application did not start the owning actor.
+    UnknownOwner,
     /// Owning actor already retired.
     OwnerRetired,
     /// Mesh is closing or closed.
     MeshClosed,
     /// Identity provider assurance changed since startup.
     Assurance,
+    /// The identity provider failed to answer whether the subscription is allowed.
+    Provider(Arc<dyn Error + Send + Sync>),
     /// Topic key failed single-segment concrete key construction.
     InvalidKey,
     /// Initial checkpoint load failed definitively before subscription opened.
-    CheckpointLoadFailed,
+    CheckpointLoadFailed(Arc<dyn Error + Send + Sync>),
     /// Transport refused to declare the subscriber.
     TransportUnavailable,
 }

@@ -1,128 +1,92 @@
-//! Distributed topic publishers, subscribers, capability services, and job
-//! mesh exposure on [`App`], [`RunningApp`], and [`StartupContext`] (`feature = "remote"`).
+//! Distributed topic publishers, subscribers and capability services of an application
+//! (`feature = "remote"`).
 
+use core::any::TypeId;
 use core::fmt;
 use core::marker::PhantomData;
-use core::time::Duration;
 use std::sync::Arc;
 
-use behavior::{EstablishedRecipient, Here, Inside, Protocol};
+use behavior::{EstablishedRecipient, Protocol};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::watch;
 
-use super::actor::RegisteredActor;
-use super::identity::{AppIdentity, ApplicationIdentity};
-use super::registration::{
-    HasActor, RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations,
-    StartupRefusal,
-};
-use super::remote::{Meshed, resolve_topic_actor};
-use super::{App, Custody, RunningApp, StartupContext};
+use super::actor::{ActorRef, RegisteredActor};
+use super::custody::ActorTerminations;
+use super::mesh_identity::{HasIdentity, OpenedMesh};
+use super::registration::{EntryKey, Registration, StartEntry, StartupError, StartupRefusal};
+use super::remote::resolve_topic_actor;
+use super::store_state::ApplicationStore;
+use super::{Custody, OpenApp, actor_name};
 use crate::address::MailAddr;
-use crate::observe;
-use crate::ports::identity::{ActorName, IdentityNameError, NodeAid, ScopedActorId};
-use crate::ports::job::JobQueueName;
+use crate::observe::{self, Observation};
+use crate::ports::identity::{ActorName, IdentityNameError, ScopedActorId};
 use crate::ports::topic::{
     TopicCheckpointPort, TopicEffectEvent, TopicName, TopicPublisherConfig, TopicSubscriberConfig,
 };
 use crate::remote_adapter::{
-    DeferredTopicGate, Exposure, JobExposure, JobResponder, Mesh, MeshIdentity, MeshStartupError,
-    RemoteCallError, TopicCapabilityService, TopicPublishError, TopicPublisher,
-    TopicSubscribeError, TopicSubscriber, TopicSubscriberOpenRequest, TopicSubscriptionAdmission,
-    ZenohJobTransport,
+    Mesh, MeshIdentity, TopicCapabilityService, TopicPublishError, TopicPublisher,
+    TopicSubscribeError, TopicSubscriber, TopicSubscriberOpenRequest,
 };
 use crate::termination::Termination;
 
-/// Startup deduplication key for a declaratively registered [`TopicPublisher`]
-/// carrying `Payload` (enforced before startup begins).
-pub struct TopicPublisherKey<Payload>(PhantomData<fn() -> Payload>);
+/// What an application deduplicates by: one publisher for each `Payload`.
+pub(crate) struct TopicPublisherKey<Payload>(PhantomData<fn() -> Payload>);
 
-/// Declarative distributed topic-publisher registration added via
-/// [`App::topic_publisher`].
-///
-/// Opened during application startup (after the mesh opens and before
-/// downstream `App::actor_with` registrations activate and before remote routes
-/// are exposed), making `Arc<TopicPublisher<Payload, Id>>` available in
-/// [`StartupContext::topic_publisher`] and [`RunningApp::registered_topic_publisher`].
-pub struct TopicPublisherRegistration<Payload, Id: MeshIdentity> {
+/// A publisher that lives as long as the application, see [`OpenApp::topic_publisher`].
+pub(super) struct ApplicationPublisher<Payload> {
     topic: TopicName,
     config: TopicPublisherConfig,
-    marker: PhantomData<fn() -> (Payload, Id)>,
+    payload: PhantomData<fn() -> Payload>,
 }
 
-impl<Payload, Id: MeshIdentity> fmt::Debug for TopicPublisherRegistration<Payload, Id> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TopicPublisherRegistration")
-            .field("topic", &self.topic)
-            .field("payload", &core::any::type_name::<Payload>())
-            .finish_non_exhaustive()
+impl<Payload> ApplicationPublisher<Payload> {
+    pub(super) const fn new(topic: TopicName, config: TopicPublisherConfig) -> Self {
+        Self {
+            topic,
+            config,
+            payload: PhantomData,
+        }
     }
 }
 
-pub(crate) struct StartedTopicPublisher<Payload, Id: MeshIdentity> {
-    pub(crate) publisher: Arc<TopicPublisher<Payload, Id>>,
-    /// Deferred `TopicSubscriberGate::Verified` admission gate activated during
-    /// [`PreparedApp::expose_mesh`](super::PreparedApp::expose_mesh).
-    pub(crate) deferred_gate: Option<DeferredTopicGate>,
-}
-
-impl<Payload, Id> RegistrationSlot for TopicPublisherRegistration<Payload, Id>
+impl<Payload, Id> Registration<HasIdentity<Id>> for ApplicationPublisher<Payload>
 where
     Payload: Serialize + Send + Sync + 'static,
     Id: MeshIdentity,
 {
-    type Key = TopicPublisherKey<Payload>;
-    type Started = StartedTopicPublisher<Payload, Id>;
-    type Start = Standalone;
-
-    fn has_deferred_topic_gate(started: &Self::Started) -> bool {
-        started.deferred_gate.is_some()
-    }
-
-    async fn expose<ExposeId: MeshIdentity>(
-        started: &Self::Started,
-        mesh: &Arc<Mesh<ExposeId>>,
-    ) -> Result<Option<Exposure>, MeshStartupError> {
-        if let Some(gate) = &started.deferred_gate {
-            gate.activate(mesh).await?;
-        }
-        Ok(None)
-    }
+    type Started = Arc<TopicPublisher<Payload, Id>>;
 }
 
-impl<Payload, Identity> StartEntry<Identity>
-    for TopicPublisherRegistration<Payload, <Identity as Meshed>::Id>
+impl<Payload, Id> StartEntry<HasIdentity<Id>> for ApplicationPublisher<Payload>
 where
     Payload: Serialize + Send + Sync + 'static,
-    Identity: Meshed,
+    Id: MeshIdentity,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        Ok(())
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<TopicPublisherKey<Payload>>()]
     }
 
     async fn start(
         self,
         _custody: &mut Custody,
-        identity: &Identity::Running,
+        opened: &mut OpenedMesh<Id>,
     ) -> Result<Self::Started, StartupRefusal> {
-        let live_mesh = Arc::clone(Identity::mesh(identity));
+        let mesh = Arc::clone(opened.mesh());
         let actor_name = match self.config.actor_name().cloned() {
             Some(name) => name,
             None => ActorName::try_from(Box::<str>::from(core::any::type_name::<Payload>()))
                 .map_err(|cause| StartupRefusal::TopicPublisher {
                     topic: self.topic.clone(),
-                    error: Box::new(TopicPublishError::<
-                        <<Identity as Meshed>::Id as MeshIdentity>::Error,
-                    >::InvalidActorName(cause)),
+                    error: Box::new(TopicPublishError::<Id::Error>::InvalidActorName(cause)),
                 })?,
         };
         let scoped_actor = ScopedActorId {
-            controller: live_mesh.controller_ref().clone(),
+            controller: mesh.controller_ref().clone(),
             name: actor_name,
         };
         let (_never_published, termination) = observe::pair::<Termination<MailAddr>>();
-        let opened = live_mesh
+        let published = mesh
             .open_topic_publisher_deferred::<Payload>(
                 self.topic.clone(),
                 self.config,
@@ -134,425 +98,235 @@ where
                 topic: self.topic,
                 error: Box::new(error),
             })?;
-        Ok(StartedTopicPublisher {
-            publisher: Arc::new(opened.publisher),
-            deferred_gate: opened.gate,
-        })
+        if let Some(gate) = published.gate {
+            opened.open_gate_when_ready(gate);
+        }
+        Ok(Arc::new(published.publisher))
     }
 }
-
-/// Compile-time proof that an [`App`] declaratively registered a
-/// [`TopicPublisher`] for `Payload` at position `Index`.
-#[diagnostic::on_unimplemented(
-    message = "topic publisher for `{Payload}` was not registered on this `App`",
-    label = "`{Payload}` has no declarative `App::topic_publisher` registration",
-    note = "register it with `.topic_publisher::<{Payload}>(topic, config)` before `actor_with` or `start`"
-)]
-#[allow(
-    private_bounds,
-    reason = "only the runtime reads a started topic publisher out of the registration list"
-)]
-pub trait HasTopicPublisher<Payload, Id: MeshIdentity, Index>:
-    SelectTopicPublisher<Payload, Id, Index>
-{
-}
-
-impl<Payload, Id, Index, Actors> HasTopicPublisher<Payload, Id, Index> for Actors
-where
-    Payload: Serialize + Send + Sync + 'static,
-    Id: MeshIdentity,
-    Actors: SelectTopicPublisher<Payload, Id, Index>,
-{
-}
-
-pub(crate) trait SelectTopicPublisher<Payload, Id: MeshIdentity, Index>:
-    StartRegistrations
-{
-    fn started(running: &Self::Running) -> &StartedTopicPublisher<Payload, Id>;
-}
-
-impl<Payload, Id, Slot, Older> SelectTopicPublisher<Payload, Id, Here> for (Slot, Older)
-where
-    Payload: Serialize + Send + Sync + 'static,
-    Id: MeshIdentity,
-    Slot: RegistrationSlot<
-            Key = TopicPublisherKey<Payload>,
-            Started = StartedTopicPublisher<Payload, Id>,
-        >,
-    Older: StartRegistrations,
-{
-    fn started(running: &Self::Running) -> &StartedTopicPublisher<Payload, Id> {
-        &running.0
-    }
-}
-
-impl<Payload, Id, Index, Slot, Older> SelectTopicPublisher<Payload, Id, Inside<Index>>
-    for (Slot, Older)
-where
-    Payload: Serialize + Send + Sync + 'static,
-    Id: MeshIdentity,
-    Slot: RegistrationSlot,
-    Older: SelectTopicPublisher<Payload, Id, Index>,
-{
-    fn started(running: &Self::Running) -> &StartedTopicPublisher<Payload, Id> {
-        Older::started(&running.1)
-    }
-}
-
-/// Application builder extended with one declarative [`App::topic_publisher`].
-pub type TopicPublisherApp<Payload, Actors, Store, Identity> = App<
-    (
-        TopicPublisherRegistration<Payload, <Identity as Meshed>::Id>,
-        Actors,
-    ),
-    Store,
-    Identity,
->;
 
 #[allow(
     private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
+    reason = "the runtime alone opens and closes an application's store"
 )]
-impl<Actors, Store, Identity> App<Actors, Store, Identity>
-where
-    Actors: Registrations<Identity>,
-    Identity: Meshed,
-{
-    /// Declaratively open an authorized distributed [`TopicPublisher`] during
-    /// application startup — before later [`App::actor_with`] registrations
-    /// activate and before any `.expose()` remote mesh route accepts traffic.
+impl<StoreState: ApplicationStore, Id: MeshIdentity> OpenApp<StoreState, HasIdentity<Id>> {
+    /// Open an authorized publisher that lives as long as the application, to hand to the
+    /// actors that publish through it.
     ///
-    /// Downstream actors retrieve the shared handle via
-    /// [`StartupContext::topic_publisher`] and callers retrieve it via
-    /// [`RunningApp::registered_topic_publisher`] or
-    /// [`PreparedApp::registered_topic_publisher`](super::PreparedApp::registered_topic_publisher).
-    pub fn topic_publisher<Payload>(
-        self,
+    /// A verified topic opens its admission gate with the exposed routes, in
+    /// [`Self::ready`]. An application opens one such publisher for each `Payload`.
+    ///
+    /// # Errors
+    /// As [`Self::actor`], and [`StartupError::TopicPublisher`] when naming, authorization or
+    /// the declaration of the publisher fails.
+    pub async fn topic_publisher<Payload>(
+        &mut self,
         topic: TopicName,
         config: TopicPublisherConfig,
-    ) -> TopicPublisherApp<Payload, Actors, Store, Identity>
+    ) -> Result<Arc<TopicPublisher<Payload, Id>>, StartupError>
     where
         Payload: Serialize + Send + Sync + 'static,
     {
-        App {
-            actors: (
-                TopicPublisherRegistration {
-                    topic,
-                    config,
-                    marker: PhantomData,
-                },
-                self.actors,
+        self.start(ApplicationPublisher::new(topic, config)).await
+    }
+
+    /// The topic handles that end with one of this application's actors.
+    ///
+    /// Take it before [`Self::ready`]: a [`RunningApp`](super::RunningApp) does not name its
+    /// identity provider. It stays valid while the application runs, and also covers actors
+    /// started after it was taken.
+    #[must_use]
+    pub fn topics(&self) -> MeshTopics<Id> {
+        MeshTopics {
+            mesh: Arc::clone(self.opened.mesh()),
+            owners: self.started().map_or_else(
+                || watch::channel(ActorTerminations::new()).1,
+                |started| started.custody.actor_terminations(),
             ),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
         }
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
-    /// Obtain a declaratively registered [`TopicPublisher`] opened during startup
-    /// via [`App::topic_publisher`].
-    #[must_use]
-    pub fn registered_topic_publisher<Payload, Index>(
-        &self,
-    ) -> Arc<TopicPublisher<Payload, <Identity as Meshed>::Id>>
-    where
-        Identity: Meshed,
-        Payload: Serialize + Send + Sync + 'static,
-        Actors: HasTopicPublisher<Payload, <Identity as Meshed>::Id, Index>,
-    {
-        Arc::clone(
-            &<Actors as SelectTopicPublisher<Payload, <Identity as Meshed>::Id, Index>>::started(
-                &self.actors,
-            )
-            .publisher,
-        )
-    }
+/// Opens topic publishers and subscribers that end with the actor owning them; see
+/// [`OpenApp::topics`].
+pub struct MeshTopics<Id: MeshIdentity> {
+    mesh: Arc<Mesh<Id>>,
+    owners: watch::Receiver<ActorTerminations>,
+}
 
-    /// Open an authorized, actor-scoped distributed [`TopicPublisher`] bound to
-    /// registered actor `A`'s lifecycle (`TOPIC-01`, `TOPIC-02`, `TOPIC-04`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TopicPublishError`] if actor naming, authorization, or mesh declaration fails.
-    pub async fn topic_publisher<A, Payload, Index>(
-        &self,
-        topic: TopicName,
-        config: TopicPublisherConfig,
-    ) -> Result<
-        TopicPublisher<Payload, <Identity as Meshed>::Id>,
-        TopicPublishError<<<Identity as Meshed>::Id as MeshIdentity>::Error>,
-    >
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        Payload: Serialize + Send + Sync + 'static,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, config.actor_name().cloned())
-            .map_err(TopicPublishError::InvalidActorName)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        mesh.open_topic_publisher(topic, config, actor, termination)
-            .await
-    }
-
-    /// Open an authorized, actor-scoped ephemeral [`TopicSubscriber`] bound to
-    /// registered actor `A`'s lifecycle (`TOPIC-01..04`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TopicSubscribeError`] if actor naming, authorization, or mesh declaration fails.
-    pub async fn topic_subscriber<A, Payload, Index>(
-        &self,
-        topic: TopicName,
-        config: TopicSubscriberConfig,
-    ) -> Result<
-        TopicSubscriber<Payload, <Identity as Meshed>::Id>,
-        TopicSubscribeError<<<Identity as Meshed>::Id as MeshIdentity>::Error>,
-    >
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        Payload: DeserializeOwned + Send + 'static,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, config.actor_name().cloned())
-            .map_err(TopicSubscribeError::InvalidActorName)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        mesh.open_ephemeral_topic_subscriber(TopicSubscriberOpenRequest {
-            topic,
-            config,
-            actor,
-            owner_termination: termination,
-        })
-        .await
-    }
-
-    /// Open an authorized, actor-scoped replayable [`TopicSubscriber`] seeded
-    /// from `checkpoints` before Zenoh declaration (`TOPIC-01..05`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TopicSubscribeError`] if checkpoint loading, authorization, or mesh declaration fails.
-    pub async fn replayable_topic_subscriber<A, Payload, Index, Checkpoints>(
-        &self,
-        topic: TopicName,
-        config: TopicSubscriberConfig,
-        checkpoints: Arc<Checkpoints>,
-    ) -> Result<
-        TopicSubscriber<Payload, <Identity as Meshed>::Id, Checkpoints>,
-        TopicSubscribeError<<<Identity as Meshed>::Id as MeshIdentity>::Error, Checkpoints::Error>,
-    >
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        Payload: DeserializeOwned + Send + 'static,
-        Checkpoints: TopicCheckpointPort,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, config.actor_name().cloned())
-            .map_err(TopicSubscribeError::InvalidActorName)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        mesh.open_replayable_topic_subscriber(
-            TopicSubscriberOpenRequest {
-                topic,
-                config,
-                actor,
-                owner_termination: termination,
-            },
-            checkpoints,
-        )
-        .await
-    }
-
-    /// Query a publisher node's signed topic subscriber admission & replay gate
-    /// (`B6`), evaluated on the publisher boundary via
-    /// [`MeshIdentity::authorize_topic_subscribe`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RemoteCallError`] if the peer is unreachable, denies admission, or times out.
-    pub async fn request_topic_subscription_admission(
-        &self,
-        publisher: &NodeAid,
-        topic: &TopicName,
-        after_sequence: Option<u64>,
-        timeout: Duration,
-    ) -> Result<
-        TopicSubscriptionAdmission,
-        RemoteCallError<<<Identity as Meshed>::Id as MeshIdentity>::Error>,
-    >
-    where
-        Identity: Meshed,
-    {
-        Arc::clone(Identity::mesh(&self.mesh))
-            .request_topic_subscription_admission(publisher, topic, after_sequence, timeout)
-            .await
-    }
-
-    /// Construct a wired Layer 3 [`TopicCapabilityService`] bound to registered
-    /// actor `A` and delivery recipient `recipient` (`TOPIC-05`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IdentityNameError`] if `actor_name` is invalid.
-    pub fn topic_capability_service<A, P, Index>(
-        &self,
-        recipient: EstablishedRecipient<P>,
-        actor_name: Option<ActorName>,
-    ) -> Result<TopicCapabilityService<<Identity as Meshed>::Id, P>, IdentityNameError>
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        P: Protocol<Addr = MailAddr> + 'static,
-        P::Msg: From<TopicEffectEvent> + Send + 'static,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, actor_name)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        Ok(TopicCapabilityService::new_ephemeral(
-            mesh,
-            actor,
-            termination,
-            MailAddr::APPLICATION_ROOT,
-            recipient,
-        ))
-    }
-
-    /// Construct a wired Layer 3 replayable [`TopicCapabilityService`] backed
-    /// by `checkpoints` and bound to registered actor `A` and `recipient`
-    /// (`TOPIC-05`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IdentityNameError`] if `actor_name` is invalid.
-    pub fn replayable_topic_capability_service<A, P, Index, Checkpoints>(
-        &self,
-        recipient: EstablishedRecipient<P>,
-        actor_name: Option<ActorName>,
-        checkpoints: Arc<Checkpoints>,
-    ) -> Result<TopicCapabilityService<<Identity as Meshed>::Id, P, Checkpoints>, IdentityNameError>
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
-        P: Protocol<Addr = MailAddr> + 'static,
-        P::Msg: From<TopicEffectEvent<Checkpoints::Error>> + Send + 'static,
-        Checkpoints: TopicCheckpointPort,
-    {
-        let mesh = Arc::clone(Identity::mesh(&self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, actor_name)?;
-        let termination = Actors::started(&self.actors).termination.clone();
-        Ok(TopicCapabilityService::new_replayable(
-            mesh,
-            actor,
-            termination,
-            MailAddr::APPLICATION_ROOT,
-            recipient,
-            checkpoints,
-        ))
-    }
-
-    /// The worker that sends each job to the peer `resolver` names, over this
-    /// application's mesh.
-    #[must_use]
-    pub fn job_transport<Resolver>(
-        &self,
-        resolver: Resolver,
-    ) -> ZenohJobTransport<<Identity as Meshed>::Id, Resolver>
-    where
-        Identity: Meshed,
-    {
-        ZenohJobTransport::new(Arc::clone(Identity::mesh(&self.mesh)), resolver)
-    }
-
-    /// Let peers send jobs of `queue` to `responder` over this application's mesh.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MeshStartupError`] if the route key or Zenoh queryable declaration fails.
-    pub async fn expose_jobs<R: JobResponder>(
-        &self,
-        queue: &JobQueueName,
-        responder: R,
-    ) -> Result<JobExposure<<Identity as Meshed>::Id>, MeshStartupError>
-    where
-        Identity: Meshed,
-    {
-        Identity::mesh(&self.mesh)
-            .expose_jobs(queue, responder)
-            .await
-    }
-
-    /// Re-filter declared exposed protocols and republish the signed discovery advertisement.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MeshStartupError`] if signing or publishing the discovery advertisement fails.
-    pub async fn republish_discovery(&self) -> Result<(), MeshStartupError>
-    where
-        Identity: Meshed,
-    {
-        Identity::mesh(&self.mesh).republish_discovery().await
+impl<Id: MeshIdentity> Clone for MeshTopics<Id> {
+    fn clone(&self) -> Self {
+        Self {
+            mesh: Arc::clone(&self.mesh),
+            owners: self.owners.clone(),
+        }
     }
 }
 
-impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
-    StartupContext<'_, Actors, Store, Identity>
-{
-    /// Obtain a declaratively registered [`TopicPublisher`] opened before this
-    /// actor started via [`App::topic_publisher`].
-    #[must_use]
-    pub fn topic_publisher<Payload, Index>(
-        &self,
-    ) -> Arc<TopicPublisher<Payload, <Identity as Meshed>::Id>>
-    where
-        Identity: Meshed,
-        Payload: Serialize + Send + Sync + 'static,
-        Actors: HasTopicPublisher<Payload, <Identity as Meshed>::Id, Index>,
-    {
-        Arc::clone(
-            &<Actors as SelectTopicPublisher<Payload, <Identity as Meshed>::Id, Index>>::started(
-                self.actors,
-            )
-            .publisher,
-        )
+impl<Id: MeshIdentity> fmt::Debug for MeshTopics<Id> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MeshTopics")
+            .field("node", self.mesh.identity().node_aid())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a [`TopicCapabilityService`] was not built.
+#[derive(Debug, thiserror::Error)]
+pub enum TopicServiceError {
+    /// The owning actor was not started by this application.
+    #[error("actor `{actor}` owns no topic handle: this application did not start it")]
+    UnknownOwner {
+        /// The actor's type name.
+        actor: &'static str,
+    },
+    /// The actor's name in the mesh is invalid.
+    #[error("topic capability service actor name is invalid: {0:?}")]
+    InvalidActorName(IdentityNameError),
+}
+
+impl<Id: MeshIdentity> MeshTopics<Id> {
+    fn termination_of<A: RegisteredActor>(&self) -> Option<Observation<Termination<MailAddr>>> {
+        self.owners.borrow().get(&TypeId::of::<A>()).cloned()
     }
 
-    /// Construct a wired Layer 3 [`TopicCapabilityService`] bound to earlier
-    /// registered actor `A` and delivery recipient `recipient` (`B1`, `TOPIC-05`).
+    /// Open an authorized distributed [`TopicPublisher`] that ends with `owner`
+    /// (`TOPIC-01`, `TOPIC-02`, `TOPIC-04`).
     ///
     /// # Errors
-    ///
-    /// Returns [`IdentityNameError`] if `actor_name` is invalid.
-    pub fn topic_capability_service<A, P, Index>(
+    /// Returns [`TopicPublishError`] if actor naming, authorization, or mesh declaration
+    /// fails, or if this application did not start `owner`.
+    pub async fn publisher<A, Payload>(
         &self,
-        recipient: EstablishedRecipient<P>,
-        actor_name: Option<ActorName>,
-    ) -> Result<TopicCapabilityService<<Identity as Meshed>::Id, P>, IdentityNameError>
+        _owner: &ActorRef<A>,
+        topic: TopicName,
+        config: TopicPublisherConfig,
+    ) -> Result<TopicPublisher<Payload, Id>, TopicPublishError<Id::Error>>
     where
         A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
+        Payload: Serialize + Send + Sync + 'static,
+    {
+        let actor = resolve_topic_actor::<A, _>(&self.mesh, config.actor_name().cloned())
+            .map_err(TopicPublishError::InvalidActorName)?;
+        let termination =
+            self.termination_of::<A>()
+                .ok_or_else(|| TopicPublishError::UnknownOwner {
+                    actor: actor_name::<A>(),
+                })?;
+        Arc::clone(&self.mesh)
+            .open_topic_publisher(topic, config, actor, termination)
+            .await
+    }
+
+    /// Open an authorized ephemeral [`TopicSubscriber`] that ends with `owner`
+    /// (`TOPIC-01..04`).
+    ///
+    /// # Errors
+    /// Returns [`TopicSubscribeError`] if actor naming, authorization, or mesh declaration
+    /// fails, or if this application did not start `owner`.
+    pub async fn subscriber<A, Payload>(
+        &self,
+        _owner: &ActorRef<A>,
+        topic: TopicName,
+        config: TopicSubscriberConfig,
+    ) -> Result<TopicSubscriber<Payload, Id>, TopicSubscribeError<Id::Error>>
+    where
+        A: RegisteredActor,
+        Payload: DeserializeOwned + Send + 'static,
+    {
+        let actor = resolve_topic_actor::<A, _>(&self.mesh, config.actor_name().cloned())
+            .map_err(TopicSubscribeError::InvalidActorName)?;
+        let owner_termination =
+            self.termination_of::<A>()
+                .ok_or_else(|| TopicSubscribeError::UnknownOwner {
+                    actor: actor_name::<A>(),
+                })?;
+        Arc::clone(&self.mesh)
+            .open_ephemeral_topic_subscriber(TopicSubscriberOpenRequest {
+                topic,
+                config,
+                actor,
+                owner_termination,
+            })
+            .await
+    }
+
+    /// Open an authorized replayable [`TopicSubscriber`] that ends with `owner`, seeded from
+    /// `checkpoints` before Zenoh declaration (`TOPIC-01..05`).
+    ///
+    /// # Errors
+    /// Returns [`TopicSubscribeError`] if checkpoint loading, authorization, or mesh
+    /// declaration fails, or if this application did not start `owner`.
+    pub async fn replayable_subscriber<A, Payload, Checkpoints>(
+        &self,
+        _owner: &ActorRef<A>,
+        topic: TopicName,
+        config: TopicSubscriberConfig,
+        checkpoints: Arc<Checkpoints>,
+    ) -> Result<
+        TopicSubscriber<Payload, Id, Checkpoints>,
+        TopicSubscribeError<Id::Error, Checkpoints::Error>,
+    >
+    where
+        A: RegisteredActor,
+        Payload: DeserializeOwned + Send + 'static,
+        Checkpoints: TopicCheckpointPort,
+    {
+        let actor = resolve_topic_actor::<A, _>(&self.mesh, config.actor_name().cloned())
+            .map_err(TopicSubscribeError::InvalidActorName)?;
+        let owner_termination =
+            self.termination_of::<A>()
+                .ok_or_else(|| TopicSubscribeError::UnknownOwner {
+                    actor: actor_name::<A>(),
+                })?;
+        Arc::clone(&self.mesh)
+            .open_replayable_topic_subscriber(
+                TopicSubscriberOpenRequest {
+                    topic,
+                    config,
+                    actor,
+                    owner_termination,
+                },
+                checkpoints,
+            )
+            .await
+    }
+
+    fn service_owner<A: RegisteredActor>(
+        &self,
+        name: Option<ActorName>,
+    ) -> Result<ServiceOwner, TopicServiceError> {
+        Ok(ServiceOwner {
+            actor: resolve_topic_actor::<A, _>(&self.mesh, name)
+                .map_err(TopicServiceError::InvalidActorName)?,
+            termination: self.termination_of::<A>().ok_or_else(|| {
+                TopicServiceError::UnknownOwner {
+                    actor: actor_name::<A>(),
+                }
+            })?,
+        })
+    }
+
+    /// Construct a Layer 3 [`TopicCapabilityService`] that ends with `owner` and delivers to
+    /// `recipient` (`B1`, `TOPIC-05`).
+    ///
+    /// # Errors
+    /// Returns [`TopicServiceError`].
+    pub fn capability_service<A, P>(
+        &self,
+        _owner: &ActorRef<A>,
+        recipient: EstablishedRecipient<P>,
+        name: Option<ActorName>,
+    ) -> Result<TopicCapabilityService<Id, P>, TopicServiceError>
+    where
+        A: RegisteredActor,
         P: Protocol<Addr = MailAddr> + 'static,
         P::Msg: From<TopicEffectEvent> + Send + 'static,
     {
-        let mesh = Arc::clone(Identity::mesh(self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, actor_name)?;
-        let termination = Actors::started(self.actors).termination.clone();
+        let ServiceOwner { actor, termination } = self.service_owner::<A>(name)?;
         Ok(TopicCapabilityService::new_ephemeral(
-            mesh,
+            Arc::clone(&self.mesh),
             actor,
             termination,
             MailAddr::APPLICATION_ROOT,
@@ -560,32 +334,27 @@ impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
         ))
     }
 
-    /// Construct a wired Layer 3 replayable [`TopicCapabilityService`] backed by
-    /// `checkpoints` and bound to earlier registered actor `A` and `recipient`
-    /// (`B1`, `TOPIC-05`).
+    /// Construct a Layer 3 replayable [`TopicCapabilityService`] backed by `checkpoints`
+    /// that ends with `owner` and delivers to `recipient` (`B1`, `TOPIC-05`).
     ///
     /// # Errors
-    ///
-    /// Returns [`IdentityNameError`] if `actor_name` is invalid.
-    pub fn replayable_topic_capability_service<A, P, Index, Checkpoints>(
+    /// Returns [`TopicServiceError`].
+    pub fn replayable_capability_service<A, P, Checkpoints>(
         &self,
+        _owner: &ActorRef<A>,
         recipient: EstablishedRecipient<P>,
-        actor_name: Option<ActorName>,
+        name: Option<ActorName>,
         checkpoints: Arc<Checkpoints>,
-    ) -> Result<TopicCapabilityService<<Identity as Meshed>::Id, P, Checkpoints>, IdentityNameError>
+    ) -> Result<TopicCapabilityService<Id, P, Checkpoints>, TopicServiceError>
     where
         A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-        Identity: Meshed,
         P: Protocol<Addr = MailAddr> + 'static,
         P::Msg: From<TopicEffectEvent<Checkpoints::Error>> + Send + 'static,
         Checkpoints: TopicCheckpointPort,
     {
-        let mesh = Arc::clone(Identity::mesh(self.mesh));
-        let actor = resolve_topic_actor::<A, _>(&mesh, actor_name)?;
-        let termination = Actors::started(self.actors).termination.clone();
+        let ServiceOwner { actor, termination } = self.service_owner::<A>(name)?;
         Ok(TopicCapabilityService::new_replayable(
-            mesh,
+            Arc::clone(&self.mesh),
             actor,
             termination,
             MailAddr::APPLICATION_ROOT,
@@ -593,17 +362,9 @@ impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
             checkpoints,
         ))
     }
+}
 
-    /// The worker that sends each job to the peer `resolver` names, over this
-    /// application's mesh. Give it to a queue registered with `App::job_queue_with`.
-    #[must_use]
-    pub fn job_transport<Resolver>(
-        &self,
-        resolver: Resolver,
-    ) -> ZenohJobTransport<<Identity as Meshed>::Id, Resolver>
-    where
-        Identity: Meshed,
-    {
-        ZenohJobTransport::new(Arc::clone(Identity::mesh(self.mesh)), resolver)
-    }
+struct ServiceOwner {
+    actor: ScopedActorId,
+    termination: Observation<Termination<MailAddr>>,
 }

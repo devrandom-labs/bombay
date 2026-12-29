@@ -22,14 +22,14 @@ use behavior_actors::worker::{ImmediateStartup, RestartLimit};
 use serde::de::DeserializeOwned;
 
 use super::Custody;
-use super::actor::{MethodActor, MethodCalls, ProtocolOf, RegisteredActor};
+use super::actor::{ActorRef, MethodActor, MethodCalls, ProtocolOf, RegisteredActor};
 use super::answer::{ActorAnswer, ActorContinuation, Answer, IntoMethodAnswer, PipeRefusal};
 use super::inspect::ActorNodeKind;
+use super::mesh_identity::{HasIdentity, OpenedMesh};
 use super::registration::{
-    Registration, RegistrationSlot, Standalone, StartEntry, Started, StartupRefusal,
-    register_behavior,
+    ActorRegistration, EntryKey, StartEntry, StartupRefusal, register_behavior,
 };
-use super::remote::{Meshed, resolve_topic_actor};
+use super::remote::resolve_topic_actor;
 use super::root::{InterpretedHost, LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::supervision::{
     MemberSource, RestartBudget, Restarts, Supervised, SupervisorCommand, SupervisorOf,
@@ -183,7 +183,7 @@ where
 /// again after the next start.
 ///
 /// A subscription that the application's identity refuses fails
-/// [`App::start`](crate::App::start). One that ends later, or does not open
+/// [`OpenApp::actor`](crate::OpenApp::actor). One that ends later, or does not open
 /// after a restart, reaches [`Self::on_notice`] and leaves the actor
 /// serving its calls.
 pub struct TopicActor<
@@ -844,39 +844,16 @@ where
     }
 }
 
-impl<A, Payload, OnMessage, Checkpoints, OnNotice> RegistrationSlot
+impl<A, Payload, OnMessage, Checkpoints, OnNotice> ActorRegistration
     for TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
 where
     A: RegisteredActor,
-    Payload: 'static,
-    OnMessage: Send + 'static,
     Checkpoints: TopicCheckpointPort,
-    OnNotice: Send + 'static,
 {
-    type Key = A;
-    type Started = Started<A>;
-    type Start = Standalone;
+    type Actor = A;
 }
 
-/// [`Registration`] kind of a [`TopicActor`].
-pub enum TopicActorRegistration {}
-
-impl<A, Payload, OnMessage, Checkpoints, OnNotice, Store, Identity>
-    Registration<Store, Identity, TopicActorRegistration>
-    for TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
-where
-    Checkpoints: TopicCheckpointPort,
-    Identity: Meshed,
-    Self: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self {
-        self
-    }
-}
-
-impl<A, Payload, OnMessage, Checkpoints, OnNotice, Identity> StartEntry<Identity>
+impl<A, Payload, OnMessage, Checkpoints, OnNotice, Id> StartEntry<HasIdentity<Id>>
     for TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
 where
     A: MethodCalls + RegisteredActor + Clone,
@@ -884,53 +861,50 @@ where
     OnMessage: TopicAction<A, TopicDelivery<Payload>>,
     Checkpoints: TopicCheckpointPort,
     OnNotice: TopicAction<A, TopicNotice<Checkpoints::Error>>,
-    Identity: Meshed,
+    Id: MeshIdentity,
     ProtocolOf<A>: Protocol<Msg = A::Call>,
-    TopicMember<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>: RootBehavior
+    TopicMember<A, Payload, Id, OnMessage, Checkpoints, OnNotice>: RootBehavior
         + Behavior<Protocol = ProtocolOf<A>>
-        + LaunchOn<TopicHost<Payload, Identity::Id, Checkpoints>>
+        + LaunchOn<TopicHost<Payload, Id, Checkpoints>>
         + ShutdownLane<Outermost>,
-    StableProxy<
-        TopicMember<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
-        ImmediateStartup,
-    >: Behavior<
-            Protocol = ProtocolOf<A>,
-            Event: Send,
-            Sends: Send,
-            Error: Send,
-            Ph: Send,
-            Birth: BirthMode<Child: Send>,
-        >,
+    StableProxy<TopicMember<A, Payload, Id, OnMessage, Checkpoints, OnNotice>, ImmediateStartup>:
+        Behavior<
+                Protocol = ProtocolOf<A>,
+                Event: Send,
+                Sends: Send,
+                Error: Send,
+                Ph: Send,
+                Birth: BirthMode<Child: Send>,
+            >,
     SupervisorOf<
-        TopicMember<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
-        Subscribed<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
-    >: LaunchOn<TopicHost<Payload, Identity::Id, Checkpoints>> + ShutdownLane<Outermost>,
+        TopicMember<A, Payload, Id, OnMessage, Checkpoints, OnNotice>,
+        Subscribed<A, Payload, Id, OnMessage, Checkpoints, OnNotice>,
+    >: LaunchOn<TopicHost<Payload, Id, Checkpoints>> + ShutdownLane<Outermost>,
     <SupervisorOf<
-        TopicMember<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
-        Subscribed<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
+        TopicMember<A, Payload, Id, OnMessage, Checkpoints, OnNotice>,
+        Subscribed<A, Payload, Id, OnMessage, Checkpoints, OnNotice>,
     > as Behavior>::Protocol: Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        Ok(())
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<A>()]
     }
 
     async fn start(
         self,
         custody: &mut Custody,
-        identity: &Identity::Running,
-    ) -> Result<Started<A>, StartupRefusal> {
+        opened: &mut OpenedMesh<Id>,
+    ) -> Result<ActorRef<A>, StartupRefusal> {
         let Self {
             subscribing,
             recovery,
         } = self;
-        let mesh = Arc::clone(Identity::mesh(identity));
+        let mesh = Arc::clone(opened.mesh());
         let topic = subscribing.topic.clone();
-        let refuse = |error: TopicSubscribeError<
-            <Identity::Id as MeshIdentity>::Error,
-            Checkpoints::Error,
-        >| StartupRefusal::TopicSubscriber {
-            topic: topic.clone(),
-            error: Box::new(error),
+        let refuse = |error: TopicSubscribeError<Id::Error, Checkpoints::Error>| {
+            StartupRefusal::TopicSubscriber {
+                topic: topic.clone(),
+                error: Box::new(error),
+            }
         };
         let subscribed = Subscribed {
             subscriber: resolve_topic_actor::<A, _>(
@@ -947,11 +921,11 @@ where
             .mesh
             .validate_subscriber_open(&subscribed.request(), subscribed.contract())
             .map_err(refuse)?;
-        let host: Arc<TopicHost<Payload, Identity::Id, Checkpoints>> = Arc::new((
+        let host: Arc<TopicHost<Payload, Id, Checkpoints>> = Arc::new((
             Arc::clone(&custody.host().spaces),
             Runtime::with_interpreter(StreamSubscription::factory()),
         ));
-        match recovery {
+        let started = match recovery {
             Some(budget) => {
                 let restarts = Restarts {
                     budget,
@@ -976,7 +950,8 @@ where
                 )
                 .await
             }
-        }
+        }?;
+        Ok(custody.own_actor(started))
     }
 }
 

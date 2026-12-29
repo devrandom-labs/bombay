@@ -20,6 +20,8 @@ use super::placement::PlacementScope;
 
 const NAMESPACED_STREAM_PREFIX: &[u8] = b"bombay/durable/stream/v1\0";
 const FAMILY_STREAM_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
+/// Every key this crate frames itself starts with it.
+const RESERVED_KEY_PREFIX: &[u8] = b"bombay/durable/";
 
 /// Split one `len_be8 || component` frame off `cursor`.
 fn split_component(cursor: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -180,6 +182,8 @@ impl Namespace {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScopeError<ProviderError = Infallible> {
+    #[error("the canonical ID starts with the key prefix the store reserves for framed streams")]
+    Reserved,
     #[error("the canonical ID is not a textual placement name")]
     Utf8(#[source] str::Utf8Error),
     #[error("the selected placement actor name is invalid")]
@@ -292,15 +296,24 @@ impl StreamAddressing {
         }
     }
 
+    /// Whether `entity_id` would name a stream that another partition of the store frames.
+    ///
+    /// Only an unframed key can: every other one starts with its own prefix.
+    pub(crate) fn reserves(&self, entity_id: &[u8]) -> bool {
+        match self {
+            Self::Dedicated | Self::AssignedExisting => entity_id.starts_with(RESERVED_KEY_PREFIX),
+            Self::DedicatedFamily(_) | Self::Namespaced(_) => false,
+        }
+    }
+
     /// The entity ID `stream` carries, or `None` when the stream belongs to
     /// another partition of the store.
     pub(crate) fn entity_id_of<'key>(&self, stream: &'key StreamKey) -> Option<&'key [u8]> {
         let bytes = stream.as_bytes();
         let entity_id = match self {
-            Self::Dedicated => (!bytes.starts_with(FAMILY_STREAM_PREFIX)
-                && !bytes.starts_with(NAMESPACED_STREAM_PREFIX))
-            .then_some(bytes),
-            Self::AssignedExisting => Some(bytes),
+            Self::Dedicated | Self::AssignedExisting => {
+                (!bytes.starts_with(RESERVED_KEY_PREFIX)).then_some(bytes)
+            }
             Self::DedicatedFamily(family) => {
                 let (component, entity_id) =
                     split_component(bytes.strip_prefix(FAMILY_STREAM_PREFIX)?)?;

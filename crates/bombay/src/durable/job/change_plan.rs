@@ -150,9 +150,10 @@ impl<Content: Clone> PlannedRows<Content> {
 
     /// Give the loaded row at `key` new content, or remove it.
     fn write(&mut self, key: &TableKey, content: Option<Content>) {
-        let Some(row) = self.rows.get_mut(key) else {
-            unreachable!("a plan writes only rows it has read");
-        };
+        let row = self
+            .rows
+            .get_mut(key)
+            .expect("a plan writes only rows it has read");
         self.overwritten.push(Overwritten {
             key: key.clone(),
             before: row.clone(),

@@ -1,8 +1,8 @@
 //! Live mTLS transport witnesses for `ConnectStrategy::PriorityFailover`.
 
 use super::super::super::TransportSession;
-use super::super::{ConnectStrategy, Network};
-use super::network_support::certificates::{Holder, deployment_roots, endpoints};
+use super::super::super::tls::test_credentials::credentials;
+use super::super::{ConnectStrategy, ConnectionEndpoints, Network};
 use super::network_support::network::reserve_localhost_addresses;
 use super::network_support::silent_peer::SilentPeer;
 use std::time::Duration;
@@ -15,15 +15,14 @@ const TRANSPORT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const NO_DIAL_WINDOW: Duration = Duration::from_millis(100);
 
 async fn open_router() -> (TransportSession, String) {
-    let router_network = Network::router(
-        endpoints(&Holder::Router, vec!["localhost:0".into()]),
-        None,
-        deployment_roots(),
-    );
-    let router = timeout(STARTUP_DEADLINE, TransportSession::open(&router_network))
-        .await
-        .expect("router startup finishes within deadline")
-        .expect("router opens cleanly");
+    let router_network = Network::router(ConnectionEndpoints::new(vec!["localhost:0".into()]));
+    let router = timeout(
+        STARTUP_DEADLINE,
+        TransportSession::open(&router_network, credentials(&router_network)),
+    )
+    .await
+    .expect("router startup finishes within deadline")
+    .expect("router opens cleanly");
     let [locator]: [_; 1] = router
         .native()
         .info()
@@ -65,14 +64,16 @@ async fn priority_failover_immediately_falls_over_on_connection_refused() {
     );
 
     let client_network = Network::client_with_strategy(
-        endpoints(&Holder::Caller, vec![unused_primary, secondary_addr]),
+        ConnectionEndpoints::new(vec![unused_primary, secondary_addr]),
         ConnectStrategy::PriorityFailover,
-        deployment_roots(),
     );
-    let client = timeout(STARTUP_DEADLINE, TransportSession::open(&client_network))
-        .await
-        .expect("ECONNREFUSED failover finishes well before open_timeout")
-        .expect("client falls over to secondary router");
+    let client = timeout(
+        STARTUP_DEADLINE,
+        TransportSession::open(&client_network, credentials(&client_network)),
+    )
+    .await
+    .expect("ECONNREFUSED failover finishes well before open_timeout")
+    .expect("client falls over to secondary router");
 
     wait_for_transport(&secondary_router, client.native().zid()).await;
 
@@ -88,17 +89,17 @@ async fn priority_failover_stops_at_primary_without_dialing_secondary() {
     let (primary_router, primary_addr) = open_router().await;
     let silent_secondary = SilentPeer::bind();
 
-    let client_network = Network::mobile_client(
-        endpoints(
-            &Holder::Caller,
-            vec![primary_addr, silent_secondary.locator()],
-        ),
-        deployment_roots(),
-    );
-    let client = timeout(STARTUP_DEADLINE, TransportSession::open(&client_network))
-        .await
-        .expect("priority failover connects to primary immediately without stalling on secondary")
-        .expect("client connects to primary router");
+    let client_network = Network::mobile_client(ConnectionEndpoints::new(vec![
+        primary_addr,
+        silent_secondary.locator(),
+    ]));
+    let client = timeout(
+        STARTUP_DEADLINE,
+        TransportSession::open(&client_network, credentials(&client_network)),
+    )
+    .await
+    .expect("priority failover connects to primary immediately without stalling on secondary")
+    .expect("client connects to primary router");
 
     wait_for_transport(&primary_router, client.native().zid()).await;
     silent_secondary.assert_no_dial_within(NO_DIAL_WINDOW).await;

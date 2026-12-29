@@ -636,6 +636,31 @@ pub enum VerificationFailure<Cause = Infallible> {
     Unavailable(Option<Cause>),
 }
 
+impl<Cause> InvalidEvidence<Cause> {
+    fn map_cause<Mapped>(self, map: impl FnOnce(Cause) -> Mapped) -> InvalidEvidence<Mapped> {
+        match self {
+            Self::Proof(cause) => InvalidEvidence::Proof(cause.map(map)),
+            Self::Binding => InvalidEvidence::Binding,
+            Self::Purpose => InvalidEvidence::Purpose,
+            Self::Assurance => InvalidEvidence::Assurance,
+        }
+    }
+}
+
+impl<Cause> VerificationFailure<Cause> {
+    /// The same verdict with its provider cause converted by `map`.
+    pub fn map_cause<Mapped>(
+        self,
+        map: impl FnOnce(Cause) -> Mapped,
+    ) -> VerificationFailure<Mapped> {
+        match self {
+            Self::Invalid(evidence) => VerificationFailure::Invalid(evidence.map_cause(map)),
+            Self::Stale(cause) => VerificationFailure::Stale(cause.map(map)),
+            Self::Unavailable(cause) => VerificationFailure::Unavailable(cause.map(map)),
+        }
+    }
+}
+
 impl<Cause> fmt::Debug for InvalidEvidence<Cause> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

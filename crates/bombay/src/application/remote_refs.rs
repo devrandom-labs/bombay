@@ -7,8 +7,8 @@ use core::time::Duration;
 
 use crate::ports::identity::{NodeAid, OperationPermission};
 use crate::remote_adapter::{
-    DuplicateResponderPolicy, ExpectedEpoch, FanOutCaller, FanOutReadOptions, MeshIdentity,
-    MilestoneMode, OperationMutability, OperationPolicy, ReadConsolidation, RemoteCaller,
+    DuplicateResponderPolicy, ExpectedEpoch, FanOutCaller, FanOutReadOptions, MilestoneMode,
+    OperationMutability, OperationPolicy, ReadConsolidation, RemoteCaller,
 };
 
 /// Wire protocol metadata and client projection callable over the mesh via [`RemoteRef`].
@@ -26,8 +26,8 @@ pub trait RemoteProtocol {
     const SCHEMA_VERSION: NonZeroU64 = NonZeroU64::MIN;
 
     /// The typed client [`RemoteRef`] names.
-    type RemoteClient<Id: MeshIdentity>: From<RemoteCaller<Id>>
-        + AsRef<RemoteCaller<Id>>
+    type RemoteClient: From<RemoteCaller>
+        + AsRef<RemoteCaller>
         + Clone
         + fmt::Debug
         + Send
@@ -54,8 +54,8 @@ pub trait RemoteProtocol {
 /// Implemented automatically by `#[bombay::actor(remote)]`.
 pub trait RemoteFanOutProtocol: RemoteProtocol {
     /// Typed fan-out client containing only `ReadOnly` methods.
-    type RemoteFanOutClient<Id: MeshIdentity>: From<FanOutCaller<Id>>
-        + AsRef<FanOutCaller<Id>>
+    type RemoteFanOutClient: From<FanOutCaller>
+        + AsRef<FanOutCaller>
         + Clone
         + fmt::Debug
         + Send
@@ -65,19 +65,17 @@ pub trait RemoteFanOutProtocol: RemoteProtocol {
 
 /// Live typed authority over one actor protocol on one peer node: the actor's
 /// generated remote client, whose methods mirror the actor's own and return
-/// `Result<Output, RemoteCallError<_>>`.
+/// `Result<Output, RemoteCallError>`.
 ///
-/// Clones share the node's mesh and the target's discovered runtime. Options
+/// Clones share the application's outbound mesh pool and the target's discovered runtime. Options
 /// such as a call timeout are the methods of [`RemoteCallOptions`].
-pub type RemoteRef<A, Id> = <A as RemoteProtocol>::RemoteClient<Id>;
+pub type RemoteRef<A> = <A as RemoteProtocol>::RemoteClient;
 
 /// Options of a remote client, each returning the client with one changed.
 ///
 /// `#[bombay::actor(remote)]` also gives each generated client these methods
 /// directly, so only code generic over the client imports this trait.
-pub trait RemoteCallOptions<Id: MeshIdentity>:
-    From<RemoteCaller<Id>> + AsRef<RemoteCaller<Id>> + Sized
-{
+pub trait RemoteCallOptions: From<RemoteCaller> + AsRef<RemoteCaller> + Sized {
     /// This client with every call waiting at most `timeout` for its reply.
     ///
     /// An expired wait leaves the call uncertain, never refused.
@@ -130,22 +128,15 @@ pub trait RemoteCallOptions<Id: MeshIdentity>:
     /// Borrow the underlying [`RemoteCaller`] for explicit milestone commands
     /// (`call_command_with_milestones`) or full read collection (`query_read`).
     #[must_use]
-    fn remote_caller(&self) -> &RemoteCaller<Id> {
+    fn remote_caller(&self) -> &RemoteCaller {
         self.as_ref()
     }
 }
 
-impl<Id, Client> RemoteCallOptions<Id> for Client
-where
-    Id: MeshIdentity,
-    Client: From<RemoteCaller<Id>> + AsRef<RemoteCaller<Id>>,
-{
-}
+impl<Client> RemoteCallOptions for Client where Client: From<RemoteCaller> + AsRef<RemoteCaller> {}
 
 /// Options of a fan-out client.
-pub trait FanOutCallOptions<Id: MeshIdentity>:
-    From<FanOutCaller<Id>> + AsRef<FanOutCaller<Id>> + Sized
-{
+pub trait FanOutCallOptions: From<FanOutCaller> + AsRef<FanOutCaller> + Sized {
     /// Apply explicit fan-out target, consolidation, responder bound, epoch, and timeout options.
     #[must_use]
     fn with_options(self, options: FanOutReadOptions) -> Self {
@@ -153,16 +144,11 @@ pub trait FanOutCallOptions<Id: MeshIdentity>:
     }
 }
 
-impl<Id, Client> FanOutCallOptions<Id> for Client
-where
-    Id: MeshIdentity,
-    Client: From<FanOutCaller<Id>> + AsRef<FanOutCaller<Id>>,
-{
-}
+impl<Client> FanOutCallOptions for Client where Client: From<FanOutCaller> + AsRef<FanOutCaller> {}
 
 /// Live typed fan-out read handle across a validated bounded set of peer nodes (`QUERY-01..04`).
 ///
-/// The generated `A::RemoteFanOutClient<Id>` projects only `ReadOnly`
+/// The generated `A::RemoteFanOutClient` projects only `ReadOnly`
 /// methods with `OperationPermission::Send`: a synchronous `&self` method, or an
 /// `async fn(&self)` marked `#[bombay(read_only)]`. Mutating (`&mut self`,
 /// unmarked `async fn(&self)` or `#[bombay(mutating)]`) and lifecycle (`stop` /
@@ -184,7 +170,7 @@ where
 ///     const fn value(&self) -> u64 { self.value }
 /// }
 ///
-/// async fn cannot_fan_out_mutating<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Counter, Id>) {
+/// async fn cannot_fan_out_mutating(fan_out: RemoteFanOutRef<Counter>) {
 ///     let _ = fan_out.increment(1).await;
 /// }
 /// ```
@@ -203,7 +189,7 @@ where
 ///     const fn value(&self) -> u64 { self.value }
 /// }
 ///
-/// async fn cannot_fan_out_stop<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Guarded, Id>) {
+/// async fn cannot_fan_out_stop(fan_out: RemoteFanOutRef<Guarded>) {
 ///     let _ = fan_out.halt().await;
 /// }
 /// ```
@@ -222,7 +208,7 @@ where
 ///     const fn value(&self) -> u64 { self.value }
 /// }
 ///
-/// async fn cannot_fan_out_administer<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Admin, Id>) {
+/// async fn cannot_fan_out_administer(fan_out: RemoteFanOutRef<Admin>) {
 ///     let _ = fan_out.inspect_admin().await;
 /// }
 /// ```
@@ -241,7 +227,7 @@ where
 ///     async fn balance(&self) -> u64 { self.value }
 /// }
 ///
-/// async fn cannot_fan_out_unmarked_async<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Audited, Id>) {
+/// async fn cannot_fan_out_unmarked_async(fan_out: RemoteFanOutRef<Audited>) {
 ///     let _ = fan_out.balance().await;
 ///     let _ = fan_out.audit().await;
 /// }
@@ -261,12 +247,12 @@ where
 ///     const fn value(&self) -> u64 { self.value }
 /// }
 ///
-/// async fn cannot_fan_out_marked_mutating<Id: MeshIdentity>(fan_out: RemoteFanOutRef<Touched, Id>) {
+/// async fn cannot_fan_out_marked_mutating(fan_out: RemoteFanOutRef<Touched>) {
 ///     let _ = fan_out.value().await;
 ///     let _ = fan_out.touch().await;
 /// }
 /// ```
-pub type RemoteFanOutRef<A, Id> = <A as RemoteFanOutProtocol>::RemoteFanOutClient<Id>;
+pub type RemoteFanOutRef<A> = <A as RemoteFanOutProtocol>::RemoteFanOutClient;
 
 pub(crate) fn actor_operation_policy<A: RemoteProtocol>(method: &str) -> Option<OperationPolicy> {
     Some(OperationPolicy {

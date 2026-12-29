@@ -118,8 +118,12 @@ async fn conversion_panic_crashes_the_actor(clock: ReminderClock) {
             ],
         },
     };
-    let mut app = App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let root = app

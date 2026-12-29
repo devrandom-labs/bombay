@@ -536,11 +536,12 @@ async fn keyed_pool_backpressures_slow_exact_customer_without_dropping_outcomes(
     // MailboxCapacity::new(1) rounds up to the runtime minimum of 2 slots.
     let min_capacity = MailboxCapacity::new(1).expect("minimum capacity");
     let slots = min_capacity.get();
-    let mut app = App::new()
+    let app = App::begin()
         .mailbox_capacity(min_capacity)
-        .start()
+        .open()
         .await
         .expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<ShardDiagnostics>()
         .expect("diagnostics mailbox");
@@ -620,11 +621,12 @@ async fn keyed_pool_backpressures_slow_logical_customer_without_dropping_outcome
     // MailboxCapacity::new(1) rounds up to the runtime minimum of 2 slots.
     let min_capacity = MailboxCapacity::new(1).expect("minimum capacity");
     let slots = min_capacity.get();
-    let mut app = App::new()
+    let app = App::begin()
         .mailbox_capacity(min_capacity)
-        .start()
+        .open()
         .await
         .expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<ShardDiagnostics>()
         .expect("diagnostics mailbox");
@@ -900,6 +902,10 @@ async fn trigger_closed_logical_rejected(
 /// so rejected customer deliveries surface through `ItemSettlement::Rejected` ->
 /// `ActorFailureAssessment::FailuresFound` rather than `KeyedDiagnostic` (verified: only the
 /// expected `BindingRemoved` shutdown diagnostics arrive).
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_isolated_closed_variant(variant: ClosedVariant) {
     let CapabilityHost {
         sender,
@@ -907,7 +913,8 @@ async fn verify_isolated_closed_variant(variant: ClosedVariant) {
     } = capability_host::<HoldKeyedJob, Never>(
         MailboxCapacity::new(8).expect("positive capability host capacity"),
     );
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<HoldShardDiagnostics>()
         .expect("diagnostics mailbox");
@@ -1044,7 +1051,8 @@ async fn launch_and_retire_original_logical_customer(
 
 #[tokio::test]
 async fn keyed_pool_never_misroutes_stopped_logical_customer_to_replacement() {
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<ShardDiagnostics>()
         .expect("diagnostics mailbox");
@@ -1137,7 +1145,8 @@ async fn keyed_pool_never_misroutes_stopped_logical_customer_to_replacement() {
 
 #[tokio::test]
 async fn keyed_pool_never_misroutes_closed_exact_customer_to_replacement() {
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<ShardDiagnostics>()
         .expect("diagnostics mailbox");

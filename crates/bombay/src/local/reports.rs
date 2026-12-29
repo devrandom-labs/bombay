@@ -46,9 +46,6 @@ impl LocalTerminalReports {
             .take()
             .expect("the original selected report owns its sender");
         *publication = Some(report.send(outcome));
-        if matches!(publication, Some(Err(_))) {
-            unreachable!("the incarnation retirement owns the report receiver");
-        }
     }
 
     /// Retirement is complete when the original selection and sender are gone.

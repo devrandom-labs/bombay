@@ -123,8 +123,13 @@ fn without_revision_conditions(batch: &TableBatch) -> TableBatch {
             TableMutation::Put {
                 key,
                 value,
-                expires_at,
-            } => rebuilt.put(key, value, expires_at),
+                expiry: Some(expiry),
+            } => rebuilt.put_expiring(key, value, expiry),
+            TableMutation::Put {
+                key,
+                value,
+                expiry: None,
+            } => rebuilt.put(key, value, None),
             TableMutation::Delete { key } => rebuilt.delete(key),
             TableMutation::DeleteRange { range } => rebuilt.delete_range(range),
         };

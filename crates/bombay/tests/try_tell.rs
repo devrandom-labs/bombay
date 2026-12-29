@@ -12,7 +12,7 @@ use std::thread;
 
 use application_support::{retired_clean, within};
 use bombay::prelude::*;
-use bombay::{MailboxCapacity, Pooled};
+use bombay::{MailboxCapacity, Pooled, VirtualActorsSpec};
 use tokio::runtime::Handle;
 
 /// The mailbox slots `MailboxCapacity::new(1)` provides: the runtime minimum.
@@ -123,15 +123,13 @@ async fn assert_refuses_only_while_full(inbox: &ActorRef<Inbox>) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_single_actor_refuses_at_once_while_full_and_after_retiring() {
-    let app = within(
-        App::new()
-            .mailbox_capacity(smallest_mailbox())
-            .actor(Inbox::default())
-            .start(),
-    )
-    .await
-    .expect("the application starts");
-    let inbox: ActorRef<Inbox> = app.actor();
+    let mut app = within(App::begin().mailbox_capacity(smallest_mailbox()).open())
+        .await
+        .expect("the application starts");
+    let inbox = within(app.actor(Inbox::default()))
+        .await
+        .expect("the application starts");
+    let app = within(app.ready()).await.expect("the application starts");
     assert_refuses_only_while_full(&inbox).await;
     let _report = retired_clean(app).await;
     assert_closed(&inbox);
@@ -139,15 +137,13 @@ async fn a_single_actor_refuses_at_once_while_full_and_after_retiring() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_endpoint_refuses_at_once_and_returns_the_exact_message() {
-    let app = within(
-        App::new()
-            .mailbox_capacity(smallest_mailbox())
-            .actor(Inbox::default())
-            .start(),
-    )
-    .await
-    .expect("the application starts");
-    let inbox: ActorRef<Inbox> = app.actor();
+    let mut app = within(App::begin().mailbox_capacity(smallest_mailbox()).open())
+        .await
+        .expect("the application starts");
+    let inbox = within(app.actor(Inbox::default()))
+        .await
+        .expect("the application starts");
+    let app = within(app.ready()).await.expect("the application starts");
     let endpoint = calls::endpoint(&inbox).expect("a single actor has an endpoint");
     for slot in 0..SLOTS {
         let admitted = endpoint.try_send(record(format!("admitted {slot}")));
@@ -182,15 +178,13 @@ async fn an_endpoint_refuses_at_once_and_returns_the_exact_message() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_fifo_pool_refuses_at_once_while_full_and_after_retiring() {
     let pool: Pooled<Inbox> = Inbox::default().workers(1).backlog(8);
-    let app = within(
-        App::new()
-            .mailbox_capacity(smallest_mailbox())
-            .actor(pool)
-            .start(),
-    )
-    .await
-    .expect("the application starts");
-    let inbox: ActorRef<Inbox> = app.actor();
+    let mut app = within(App::begin().mailbox_capacity(smallest_mailbox()).open())
+        .await
+        .expect("the application starts");
+    let inbox = within(app.actor(pool))
+        .await
+        .expect("the application starts");
+    let app = within(app.ready()).await.expect("the application starts");
     assert_refuses_only_while_full(&inbox).await;
     let _report = retired_clean(app).await;
     assert_closed(&inbox);
@@ -198,15 +192,13 @@ async fn a_fifo_pool_refuses_at_once_while_full_and_after_retiring() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_keyed_pool_refuses_at_once_while_full_and_after_retiring() {
-    let app = within(
-        App::new()
-            .mailbox_capacity(smallest_mailbox())
-            .actor(Inbox::default().keyed_workers::<String>(1).backlog(8))
-            .start(),
-    )
-    .await
-    .expect("the application starts");
-    let pool: KeyedPoolRef<Inbox, String> = app.keyed_pool();
+    let mut app = within(App::begin().mailbox_capacity(smallest_mailbox()).open())
+        .await
+        .expect("the application starts");
+    let pool = within(app.actor(Inbox::default().keyed_workers::<String>(1).backlog(8)))
+        .await
+        .expect("the application starts");
+    let app = within(app.ready()).await.expect("the application starts");
     let inbox = pool.for_key("alice");
     assert_refuses_only_while_full(&inbox).await;
     let _report = retired_clean(app).await;
@@ -215,15 +207,15 @@ async fn a_keyed_pool_refuses_at_once_while_full_and_after_retiring() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_virtual_actor_keeps_its_activating_message_and_never_lets_a_later_one_overtake() {
-    let app = within(
-        App::new()
-            .mailbox_capacity(smallest_mailbox())
-            .virtual_actors::<Inbox, String>(VirtualActorPolicy::standard())
-            .start(),
-    )
+    let mut app = within(App::begin().mailbox_capacity(smallest_mailbox()).open())
+        .await
+        .expect("the application starts");
+    let family = within(app.actor(VirtualActorsSpec::<Inbox, String>::new(
+        VirtualActorPolicy::standard(),
+    )))
     .await
     .expect("the application starts");
-    let family: VirtualActors<Inbox, String> = app.virtual_actors();
+    let app = within(app.ready()).await.expect("the application starts");
     let inbox = family.for_key("alice");
     let admitted = calls::try_tell(&inbox).record("activating".to_owned());
     assert!(
@@ -282,14 +274,15 @@ async fn racing_attempts_on_a_dormant_key_admit_only_the_one_that_activates_it()
     const ROUNDS: usize = 500;
     const RACERS: usize = 4;
 
-    let app = within(
-        App::new()
-            .virtual_actors::<Inbox, String>(VirtualActorPolicy::standard())
-            .start(),
-    )
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the application starts");
+    let family = within(app.actor(VirtualActorsSpec::<Inbox, String>::new(
+        VirtualActorPolicy::standard(),
+    )))
     .await
     .expect("the application starts");
-    let family: VirtualActors<Inbox, String> = app.virtual_actors();
+    let app = within(app.ready()).await.expect("the application starts");
     let runtime = Handle::current();
     for round in 0..ROUNDS {
         let key = format!("key {round}");
@@ -362,15 +355,15 @@ impl Overtaker {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_virtual_actor_attempt_never_overtakes_an_undelivered_call() {
-    let app = within(
-        App::new()
-            .mailbox_capacity(smallest_mailbox())
-            .virtual_actors::<Overtaker, String>(VirtualActorPolicy::standard())
-            .start(),
-    )
+    let mut app = within(App::begin().mailbox_capacity(smallest_mailbox()).open())
+        .await
+        .expect("the application starts");
+    let family = within(app.actor(VirtualActorsSpec::<Overtaker, String>::new(
+        VirtualActorPolicy::standard(),
+    )))
     .await
     .expect("the application starts");
-    let family: VirtualActors<Overtaker, String> = app.virtual_actors();
+    let app = within(app.ready()).await.expect("the application starts");
     let actor = family.for_key("alice");
     let before = within(actor.notes()).await.expect("the key activates");
     assert_eq!(before, Vec::<&str>::new());

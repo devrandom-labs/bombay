@@ -5,10 +5,18 @@ edition = "2024"
 publish = false
 
 [dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
 bombay = { package = "bombay-rs", path = "../../crates/bombay" }
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+rcgen = "0.14.12"
+rustls = { version = "0.23.46", default-features = false, features = [
+  "aws-lc-rs",
+  "std",
+] }
 tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "time"] }
-zenoh = { package = "bombay-zenoh", version = "=1.13.1", default-features = false, features = [
+zenoh = { package = "bombay-zenoh", version = "=1.14.0", default-features = false, features = [
   "transport_tls",
+  "unstable",
 ] }
 
 [features]
@@ -31,3 +39,13 @@ mnesis-store = { path = "../../../mnesis/crates/store" }
 mnesis-wake = { path = "../../../mnesis/crates/wake" }
 mnesis-inmemory = { path = "../../../mnesis/adapters/inmemory" }
 mnesis-fjall = { path = "../../../mnesis/adapters/fjall" }
+bombay-validated-struct = { path = "../../../bombay-zenoh/dependencies/validated-struct" }
+bombay-validated-struct-macros = { path = "../../../bombay-zenoh/dependencies/validated-struct-macros" }
+bombay-zenoh = { path = "../../../bombay-zenoh/zenoh" }
+bombay-zenoh-config = { path = "../../../bombay-zenoh/commons/zenoh-config" }
+bombay-zenoh-link = { path = "../../../bombay-zenoh/io/zenoh-link" }
+bombay-zenoh-link-commons = { path = "../../../bombay-zenoh/io/zenoh-link-commons" }
+bombay-zenoh-link-tls = { path = "../../../bombay-zenoh/io/zenoh-links/zenoh-link-tls" }
+bombay-zenoh-plugin-trait = { path = "../../../bombay-zenoh/plugins/zenoh-plugin-trait" }
+bombay-zenoh-transport = { path = "../../../bombay-zenoh/io/zenoh-transport" }
+zenoh-protocol = { path = "../../../bombay-zenoh/commons/zenoh-protocol" }

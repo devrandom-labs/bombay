@@ -1,6 +1,7 @@
 //! Compile-time and runtime linear-scaling proof (`U7-2c`) for the Bombay Durable Triad
-//! (`App::actor` Aggregates + `App::projection` Projectors + `App::saga` Sagas) composed via
-//! concrete `AppSubsystem` bounded contexts at `N = 8`, `N = 16`, and `N = 32` registrations.
+//! (`OpenApp::entity` Aggregates + `OpenApp::projection` Projectors + `OpenApp::saga` Sagas)
+//! composed via one plain function per bounded context at `N = 8`, `N = 16`, and `N = 32`
+//! registrations.
 //!
 //! ## Measured Compile & Execution Profile (`debug = 0`, `incremental = false`)
 //!
@@ -21,21 +22,28 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use application_support::{retired_clean, within};
-use bombay::behavior::{Here, Inside};
-use bombay::durable::{ConfiguredStore, Decision, PayloadRouter, SagaJobs};
+use bombay::durable::{ConfiguredStore, Decision};
 use bombay::ports::identity::ProtocolName;
 use bombay::prelude::*;
-use bombay::{
-    ActorFailureAssessment, AppSubsystem, ApplicationIdentity, BuiltBy, DeferredProjectionApp,
-    DeferredSagaApp, HasAggregate, HostedAggregate, HostedProjection, HostedSaga, Registrations,
-    StartupBuilder,
-};
+use bombay::{ActorFailureAssessment, ApplicationIdentity, HasStore};
 use bombay_durable_drivers::memory::InMemoryStore;
 use mnesis::{AggregateState, DomainEvent, Events, Handle, Message, React, Saga};
-use mnesis_store::JsonCodec;
 use mnesis_store::Store;
 use mnesis_store::projection::Projector;
 use serde::{Deserialize, Serialize};
+
+/// The handles of one hosted bounded context.
+struct HostedTriad<Agg: Hosted, Flow: Saga + Hosted, View: Projector> {
+    entities: Entities<Agg>,
+    saga: SagaRef<Flow>,
+    projection: ProjectionRef<View>,
+}
+
+/// The handles of an aggregate and the projection that reads it.
+struct HostedPair<Agg: Hosted, View: Projector> {
+    entities: Entities<Agg>,
+    projection: ProjectionRef<View>,
+}
 
 macro_rules! await_ready {
     ($cond:expr) => {
@@ -112,7 +120,7 @@ struct TriadReadView {
 }
 
 macro_rules! define_triad_domain {
-    ($Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $SagaHost:ident) => {
+    ($Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident) => {
         #[derive(Clone, Copy, Debug, Deserialize, Serialize, DomainEvent, PartialEq, Eq)]
         enum $Event {
             CommandRecorded(u64),
@@ -226,181 +234,99 @@ macro_rules! define_triad_domain {
                 Ok(state)
             }
         }
-
-        type $SagaHost = SagaHosting<
-            $Saga,
-            JobQueueHosting<
-                IntentJobs<$Saga>,
-                ScaleJobSink,
-                (FedBy<$Saga, SagaJobs<$Saga, PayloadRouter>>, ()),
-            >,
-            (SagaReactionArm<$Event>, ()),
-        >;
     };
 }
 
-macro_rules! define_triad_deferred_projection {
-    ($Subsys:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $SagaHost:ident, $Builder:ident, $agg_fam:literal, $saga_fam:literal, $proj_name:literal) => {
-        define_triad_domain!($Agg, $Cmd, $Event, $State, $Saga, $Intent, $Proj, $SagaHost);
+macro_rules! define_triad_saga_first {
+    ($Install:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $agg_fam:literal, $saga_fam:literal, $proj_name:literal) => {
+        define_triad_domain!($Agg, $Cmd, $Event, $State, $Saga, $Intent, $Proj);
 
         impl NamesIntentQueue for $Saga {
             const QUEUE: &'static str = $saga_fam;
         }
 
-        struct $Builder;
-
-        impl<Actors, Store, Identity, SagaIndex, AggregateIndex>
-            StartupBuilder<Actors, Store, Identity, (SagaIndex, AggregateIndex)> for $Builder
+        /// Host the whole bounded context.
+        async fn $Install<Backend, Identity>(
+            app: &mut OpenApp<HasStore<ConfiguredStore<Backend>>, Identity>,
+            sink: &ScaleJobSink,
+        ) -> Result<HostedTriad<$Agg, $Saga, $Proj>, StartupError>
         where
-            Actors: Registrations<Identity>
-                + HasSaga<$Saga, SagaIndex>
-                + HasAggregate<$Agg, AggregateIndex>,
-            Identity: ApplicationIdentity,
-        {
-            type Registration = ProjectionHosting<$Proj>;
-
-            fn build(
-                self,
-                ctx: &StartupContext<'_, Actors, Store, Identity>,
-            ) -> Self::Registration {
-                let _saga_ref: SagaRef<$Saga> = ctx.saga::<$Saga, SagaIndex>();
-                let _agg_ref: Entities<$Agg> = ctx.entities::<$Agg, AggregateIndex>();
-                ProjectionHosting::new(pname($proj_name), ProjectionOwner::SingleProcess, $Proj)
-                    .from_families([pname($agg_fam), pname($saga_fam)])
-            }
-        }
-
-        struct $Subsys {
-            sink: ScaleJobSink,
-        }
-
-        impl $Subsys {
-            fn new(sink: &ScaleJobSink) -> Self {
-                Self { sink: sink.clone() }
-            }
-        }
-
-        impl<Actors, Backend, Identity>
-            AppSubsystem<Actors, ConfiguredStore<Backend, JsonCodec>, Identity> for $Subsys
-        where
-            Actors: Registrations<Identity>,
             Backend: DurableStoreBackend,
             Identity: ApplicationIdentity,
         {
-            type Installed = DeferredProjectionApp<
-                BuiltBy<$Builder, (Here, Inside<Here>)>,
-                $Proj,
-                Backend,
-                JsonCodec,
-                (
-                    HostedSaga<$SagaHost, Backend, JsonCodec>,
-                    (HostedAggregate<$Agg, Backend, JsonCodec>, Actors),
-                ),
-                ConfiguredStore<Backend, JsonCodec>,
-                Identity,
-            >;
-
-            fn install(
-                self,
-                app: App<Actors, ConfiguredStore<Backend, JsonCodec>, Identity>,
-            ) -> Self::Installed {
-                app.actor($Agg.family(pname($agg_fam)))
-                    .saga(
-                        SagaHosting::new($Saga, pname($saga_fam))
-                            .on_queue(intent_queue::<$Saga>(self.sink))
-                            .react_from_family::<$Event, 0>(pname($agg_fam)),
+            let entities = app.entity($Agg.family(pname($agg_fam))).await?;
+            let saga = app
+                .saga(
+                    SagaHosting::new($Saga, pname($saga_fam))
+                        .on_queue(intent_queue::<$Saga>(sink.clone()))
+                        .react_from_family::<$Event, 0>(pname($agg_fam)),
+                )
+                .await?;
+            let projection = app
+                .projection(
+                    ProjectionHosting::new(
+                        pname($proj_name),
+                        ProjectionOwner::SingleProcess,
+                        $Proj,
                     )
-                    .projection_built($Builder)
-            }
+                    .from_families([pname($agg_fam), pname($saga_fam)]),
+                )
+                .await?;
+            Ok(HostedTriad {
+                entities,
+                saga,
+                projection,
+            })
         }
     };
 }
 
-macro_rules! define_triad_deferred_saga {
-    ($Subsys:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $SagaHost:ident, $Builder:ident, $agg_fam:literal, $saga_fam:literal, $proj_name:literal) => {
-        define_triad_domain!($Agg, $Cmd, $Event, $State, $Saga, $Intent, $Proj, $SagaHost);
+macro_rules! define_triad_projection_first {
+    ($Install:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Saga:ident, $Intent:ident, $Proj:ident, $agg_fam:literal, $saga_fam:literal, $proj_name:literal) => {
+        define_triad_domain!($Agg, $Cmd, $Event, $State, $Saga, $Intent, $Proj);
 
         impl NamesIntentQueue for $Saga {
             const QUEUE: &'static str = $saga_fam;
         }
 
-        struct $Builder {
-            sink: ScaleJobSink,
-        }
-
-        impl<Actors, Store, Identity, ProjectionIndex, AggregateIndex>
-            StartupBuilder<Actors, Store, Identity, (ProjectionIndex, AggregateIndex)> for $Builder
+        /// Host the whole bounded context.
+        async fn $Install<Backend, Identity>(
+            app: &mut OpenApp<HasStore<ConfiguredStore<Backend>>, Identity>,
+            sink: &ScaleJobSink,
+        ) -> Result<HostedTriad<$Agg, $Saga, $Proj>, StartupError>
         where
-            Actors: Registrations<Identity>
-                + HasProjection<$Proj, ProjectionIndex>
-                + HasAggregate<$Agg, AggregateIndex>,
-            Identity: ApplicationIdentity,
-        {
-            type Registration = $SagaHost;
-
-            fn build(
-                self,
-                ctx: &StartupContext<'_, Actors, Store, Identity>,
-            ) -> Self::Registration {
-                let _proj_ref: ProjectionRef<$Proj> = ctx.projection::<$Proj, ProjectionIndex>();
-                let _agg_ref: Entities<$Agg> = ctx.entities::<$Agg, AggregateIndex>();
-                SagaHosting::new($Saga, pname($saga_fam))
-                    .on_queue(intent_queue::<$Saga>(self.sink))
-                    .react_from_family::<$Event, 0>(pname($agg_fam))
-            }
-        }
-
-        struct $Subsys {
-            sink: ScaleJobSink,
-        }
-
-        impl $Subsys {
-            fn new(sink: &ScaleJobSink) -> Self {
-                Self { sink: sink.clone() }
-            }
-        }
-
-        impl<Actors, Backend, Identity>
-            AppSubsystem<Actors, ConfiguredStore<Backend, JsonCodec>, Identity> for $Subsys
-        where
-            Actors: Registrations<Identity>,
             Backend: DurableStoreBackend,
             Identity: ApplicationIdentity,
         {
-            type Installed = DeferredSagaApp<
-                BuiltBy<$Builder, (Here, Inside<Here>)>,
-                $SagaHost,
-                Backend,
-                JsonCodec,
-                (
-                    HostedProjection<$Proj, Backend, JsonCodec>,
-                    (HostedAggregate<$Agg, Backend, JsonCodec>, Actors),
-                ),
-                ConfiguredStore<Backend, JsonCodec>,
-                Identity,
-            >;
-
-            fn install(
-                self,
-                app: App<Actors, ConfiguredStore<Backend, JsonCodec>, Identity>,
-            ) -> Self::Installed {
-                app.actor($Agg.family(pname($agg_fam)))
-                    .projection(
-                        ProjectionHosting::new(
-                            pname($proj_name),
-                            ProjectionOwner::SingleProcess,
-                            $Proj,
-                        )
-                        .from_families([pname($agg_fam), pname($saga_fam)]),
+            let entities = app.entity($Agg.family(pname($agg_fam))).await?;
+            let projection = app
+                .projection(
+                    ProjectionHosting::new(
+                        pname($proj_name),
+                        ProjectionOwner::SingleProcess,
+                        $Proj,
                     )
-                    .saga_built($Builder { sink: self.sink })
-            }
+                    .from_families([pname($agg_fam), pname($saga_fam)]),
+                )
+                .await?;
+            let saga = app
+                .saga(
+                    SagaHosting::new($Saga, pname($saga_fam))
+                        .on_queue(intent_queue::<$Saga>(sink.clone()))
+                        .react_from_family::<$Event, 0>(pname($agg_fam)),
+                )
+                .await?;
+            Ok(HostedTriad {
+                entities,
+                saga,
+                projection,
+            })
         }
     };
 }
 
-macro_rules! define_pair_subsystem {
-    ($Subsys:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Proj:ident, $agg_fam:literal, $proj_name:literal) => {
+macro_rules! define_pair {
+    ($Install:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $Proj:ident, $agg_fam:literal, $proj_name:literal) => {
         #[derive(Clone, Copy, Debug, Deserialize, Serialize, DomainEvent, PartialEq, Eq)]
         enum $Event {
             Recorded(u64),
@@ -459,29 +385,16 @@ macro_rules! define_pair_subsystem {
             }
         }
 
-        struct $Subsys;
-
-        impl<Actors, Backend, Identity>
-            AppSubsystem<Actors, ConfiguredStore<Backend, JsonCodec>, Identity> for $Subsys
+        async fn $Install<Backend, Identity>(
+            app: &mut OpenApp<HasStore<ConfiguredStore<Backend>>, Identity>,
+        ) -> Result<HostedPair<$Agg, $Proj>, StartupError>
         where
-            Actors: Registrations<Identity>,
             Backend: DurableStoreBackend,
             Identity: ApplicationIdentity,
         {
-            type Installed = App<
-                (
-                    HostedProjection<$Proj, Backend, JsonCodec>,
-                    (HostedAggregate<$Agg, Backend, JsonCodec>, Actors),
-                ),
-                ConfiguredStore<Backend, JsonCodec>,
-                Identity,
-            >;
-
-            fn install(
-                self,
-                app: App<Actors, ConfiguredStore<Backend, JsonCodec>, Identity>,
-            ) -> Self::Installed {
-                app.actor($Agg.family(pname($agg_fam))).projection(
+            let entities = app.entity($Agg.family(pname($agg_fam))).await?;
+            let projection = app
+                .projection(
                     ProjectionHosting::new(
                         pname($proj_name),
                         ProjectionOwner::SingleProcess,
@@ -489,13 +402,17 @@ macro_rules! define_pair_subsystem {
                     )
                     .from_families([pname($agg_fam)]),
                 )
-            }
+                .await?;
+            Ok(HostedPair {
+                entities,
+                projection,
+            })
         }
     };
 }
 
-macro_rules! define_solo_aggregate_subsystem {
-    ($Subsys:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $agg_fam:literal) => {
+macro_rules! define_solo_aggregate {
+    ($Install:ident, $Agg:ident, $Cmd:ident, $Event:ident, $State:ident, $agg_fam:literal) => {
         #[derive(Clone, Copy, Debug, Deserialize, Serialize, DomainEvent, PartialEq, Eq)]
         enum $Event {
             Stamped(u64),
@@ -531,33 +448,20 @@ macro_rules! define_solo_aggregate_subsystem {
             }
         }
 
-        struct $Subsys;
-
-        impl<Actors, Backend, Identity>
-            AppSubsystem<Actors, ConfiguredStore<Backend, JsonCodec>, Identity> for $Subsys
+        async fn $Install<Backend, Identity>(
+            app: &mut OpenApp<HasStore<ConfiguredStore<Backend>>, Identity>,
+        ) -> Result<Entities<$Agg>, StartupError>
         where
-            Actors: Registrations<Identity>,
             Backend: DurableStoreBackend,
             Identity: ApplicationIdentity,
         {
-            type Installed = App<
-                (HostedAggregate<$Agg, Backend, JsonCodec>, Actors),
-                ConfiguredStore<Backend, JsonCodec>,
-                Identity,
-            >;
-
-            fn install(
-                self,
-                app: App<Actors, ConfiguredStore<Backend, JsonCodec>, Identity>,
-            ) -> Self::Installed {
-                app.actor($Agg.family(pname($agg_fam)))
-            }
+            app.entity($Agg.family(pname($agg_fam))).await
         }
     };
 }
 
-define_triad_deferred_projection!(
-    Ctx01Subsystem,
+define_triad_saga_first!(
+    host_ctx01,
     Agg01,
     Cmd01,
     Ev01,
@@ -565,14 +469,12 @@ define_triad_deferred_projection!(
     Saga01,
     Intent01,
     Proj01,
-    SagaHost01,
-    Builder01,
     "ctx01-agg",
     "ctx01-saga",
     "ctx01-proj"
 );
-define_triad_deferred_saga!(
-    Ctx02Subsystem,
+define_triad_projection_first!(
+    host_ctx02,
     Agg02,
     Cmd02,
     Ev02,
@@ -580,14 +482,12 @@ define_triad_deferred_saga!(
     Saga02,
     Intent02,
     Proj02,
-    SagaHost02,
-    Builder02,
     "ctx02-agg",
     "ctx02-saga",
     "ctx02-proj"
 );
-define_triad_deferred_projection!(
-    Ctx03Subsystem,
+define_triad_saga_first!(
+    host_ctx03,
     Agg03,
     Cmd03,
     Ev03,
@@ -595,14 +495,12 @@ define_triad_deferred_projection!(
     Saga03,
     Intent03,
     Proj03,
-    SagaHost03,
-    Builder03,
     "ctx03-agg",
     "ctx03-saga",
     "ctx03-proj"
 );
-define_triad_deferred_saga!(
-    Ctx04Subsystem,
+define_triad_projection_first!(
+    host_ctx04,
     Agg04,
     Cmd04,
     Ev04,
@@ -610,14 +508,12 @@ define_triad_deferred_saga!(
     Saga04,
     Intent04,
     Proj04,
-    SagaHost04,
-    Builder04,
     "ctx04-agg",
     "ctx04-saga",
     "ctx04-proj"
 );
-define_triad_deferred_projection!(
-    Ctx05Subsystem,
+define_triad_saga_first!(
+    host_ctx05,
     Agg05,
     Cmd05,
     Ev05,
@@ -625,14 +521,12 @@ define_triad_deferred_projection!(
     Saga05,
     Intent05,
     Proj05,
-    SagaHost05,
-    Builder05,
     "ctx05-agg",
     "ctx05-saga",
     "ctx05-proj"
 );
-define_triad_deferred_saga!(
-    Ctx06Subsystem,
+define_triad_projection_first!(
+    host_ctx06,
     Agg06,
     Cmd06,
     Ev06,
@@ -640,14 +534,12 @@ define_triad_deferred_saga!(
     Saga06,
     Intent06,
     Proj06,
-    SagaHost06,
-    Builder06,
     "ctx06-agg",
     "ctx06-saga",
     "ctx06-proj"
 );
-define_triad_deferred_projection!(
-    Ctx07Subsystem,
+define_triad_saga_first!(
+    host_ctx07,
     Agg07,
     Cmd07,
     Ev07,
@@ -655,14 +547,12 @@ define_triad_deferred_projection!(
     Saga07,
     Intent07,
     Proj07,
-    SagaHost07,
-    Builder07,
     "ctx07-agg",
     "ctx07-saga",
     "ctx07-proj"
 );
-define_triad_deferred_saga!(
-    Ctx08Subsystem,
+define_triad_projection_first!(
+    host_ctx08,
     Agg08,
     Cmd08,
     Ev08,
@@ -670,14 +560,12 @@ define_triad_deferred_saga!(
     Saga08,
     Intent08,
     Proj08,
-    SagaHost08,
-    Builder08,
     "ctx08-agg",
     "ctx08-saga",
     "ctx08-proj"
 );
-define_triad_deferred_projection!(
-    Ctx09Subsystem,
+define_triad_saga_first!(
+    host_ctx09,
     Agg09,
     Cmd09,
     Ev09,
@@ -685,14 +573,12 @@ define_triad_deferred_projection!(
     Saga09,
     Intent09,
     Proj09,
-    SagaHost09,
-    Builder09,
     "ctx09-agg",
     "ctx09-saga",
     "ctx09-proj"
 );
-define_triad_deferred_saga!(
-    Ctx10Subsystem,
+define_triad_projection_first!(
+    host_ctx10,
     Agg10,
     Cmd10,
     Ev10,
@@ -700,15 +586,13 @@ define_triad_deferred_saga!(
     Saga10,
     Intent10,
     Proj10,
-    SagaHost10,
-    Builder10,
     "ctx10-agg",
     "ctx10-saga",
     "ctx10-proj"
 );
 
-define_pair_subsystem!(
-    Pair01Subsystem,
+define_pair!(
+    host_pair01,
     PairAgg01,
     PairCmd01,
     PairEv01,
@@ -717,16 +601,16 @@ define_pair_subsystem!(
     "pair01-agg",
     "pair01-proj"
 );
-define_solo_aggregate_subsystem!(
-    Solo01Subsystem,
+define_solo_aggregate!(
+    host_solo01,
     SoloAgg01,
     SoloCmd01,
     SoloEv01,
     SoloState01,
     "solo01-agg"
 );
-define_solo_aggregate_subsystem!(
-    Solo02Subsystem,
+define_solo_aggregate!(
+    host_solo02,
     SoloAgg02,
     SoloCmd02,
     SoloEv02,
@@ -735,12 +619,12 @@ define_solo_aggregate_subsystem!(
 );
 
 macro_rules! verify_triad {
-    ($app:expr, $Agg:ty, $Cmd:ident, $Saga:ty, $State:ident, $Proj:ty, $weight:expr) => {{
-        let decision = within($app.entity::<$Agg, _>("unit-1").handle($Cmd($weight))).await;
+    ($hosted:expr, $Cmd:ident, $State:ident, $weight:expr) => {{
+        let decision = within($hosted.entities.get("unit-1").handle($Cmd($weight))).await;
         assert!(matches!(decision, Ok(Decision::Changed(_))));
 
-        let saga_ref: SagaRef<$Saga> = $app.saga();
-        let proj_ref: ProjectionRef<$Proj> = $app.projection();
+        let saga_ref = &$hosted.saga;
+        let proj_ref = &$hosted.projection;
         await_ready!(saga_ref.processed_count() == 1);
         await_ready!(proj_ref.state().applied_events == 2);
 
@@ -760,7 +644,7 @@ macro_rules! verify_triad {
     }};
 }
 
-async fn retire_scale_app<Actors: Registrations, Store>(app: RunningApp<Actors, Store>) {
+async fn retire_scale_app(app: RunningApp) {
     let report = retired_clean(app).await;
     assert_eq!(
         report.internal_failures(),
@@ -768,13 +652,12 @@ async fn retire_scale_app<Actors: Registrations, Store>(app: RunningApp<Actors, 
     );
 }
 
-async fn verify_solo<Actors, Store, Agg, Cmd, AggIdx>(app: &RunningApp<Actors, Store>, cmd: Cmd)
+async fn verify_solo<Agg, Cmd>(entities: &Entities<Agg>, cmd: Cmd)
 where
-    Actors: Registrations + HasAggregate<Agg, AggIdx>,
     Agg: Hosted<Id = String> + Handle<Cmd>,
     Cmd: Send + 'static,
 {
-    let res = within(app.entity::<Agg, _>("unit-1").handle(cmd)).await;
+    let res = within(entities.get("unit-1").handle(cmd)).await;
     assert!(matches!(res, Ok(Decision::Changed(_))));
 }
 
@@ -782,22 +665,27 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_triad_scale_n08_executes_3_aggregates_3_projections_2_sagas() {
     let sink = ScaleJobSink::default();
-    let app = within(
-        App::new()
-            .store(Store::new(InMemoryStore::new()))
-            .install(Ctx01Subsystem::new(&sink))
-            .install(Ctx02Subsystem::new(&sink))
-            .install(Pair01Subsystem)
-            .start(),
-    )
-    .await
-    .expect("N=8 durable triad app starts");
+    let mut app = within(App::begin().store(Store::new(InMemoryStore::new())).open())
+        .await
+        .expect("N=8 durable triad app starts");
+    let ctx01 = within(host_ctx01(&mut app, &sink))
+        .await
+        .expect("N=8 durable triad app starts");
+    let ctx02 = within(host_ctx02(&mut app, &sink))
+        .await
+        .expect("N=8 durable triad app starts");
+    let pair01 = within(host_pair01(&mut app))
+        .await
+        .expect("N=8 durable triad app starts");
+    let app = within(app.ready())
+        .await
+        .expect("N=8 durable triad app starts");
 
-    verify_triad!(app, Agg01, Cmd01, Saga01, State01, Proj01, 10);
-    verify_triad!(app, Agg02, Cmd02, Saga02, State02, Proj02, 20);
+    verify_triad!(ctx01, Cmd01, State01, 10);
+    verify_triad!(ctx02, Cmd02, State02, 20);
 
-    verify_solo::<_, _, PairAgg01, _, _>(&app, PairCmd01(77)).await;
-    let pair_proj: ProjectionRef<PairProj01> = app.projection();
+    verify_solo(&pair01.entities, PairCmd01(77)).await;
+    let pair_proj = &pair01.projection;
     await_ready!(pair_proj.state().applied_events == 1);
     assert_eq!(pair_proj.state().command_total, 77);
 
@@ -810,26 +698,37 @@ async fn durable_triad_scale_n08_executes_3_aggregates_3_projections_2_sagas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_triad_scale_n16_executes_6_aggregates_5_projections_5_sagas() {
     let sink = ScaleJobSink::default();
-    let app = within(
-        App::new()
-            .store(Store::new(InMemoryStore::new()))
-            .install(Ctx01Subsystem::new(&sink))
-            .install(Ctx02Subsystem::new(&sink))
-            .install(Ctx03Subsystem::new(&sink))
-            .install(Ctx04Subsystem::new(&sink))
-            .install(Ctx05Subsystem::new(&sink))
-            .install(Solo01Subsystem)
-            .start(),
-    )
-    .await
-    .expect("N=16 durable triad app starts");
+    let mut app = within(App::begin().store(Store::new(InMemoryStore::new())).open())
+        .await
+        .expect("N=16 durable triad app starts");
+    let ctx01 = within(host_ctx01(&mut app, &sink))
+        .await
+        .expect("N=16 durable triad app starts");
+    let ctx02 = within(host_ctx02(&mut app, &sink))
+        .await
+        .expect("N=16 durable triad app starts");
+    let ctx03 = within(host_ctx03(&mut app, &sink))
+        .await
+        .expect("N=16 durable triad app starts");
+    let ctx04 = within(host_ctx04(&mut app, &sink))
+        .await
+        .expect("N=16 durable triad app starts");
+    let ctx05 = within(host_ctx05(&mut app, &sink))
+        .await
+        .expect("N=16 durable triad app starts");
+    let solo01 = within(host_solo01(&mut app))
+        .await
+        .expect("N=16 durable triad app starts");
+    let app = within(app.ready())
+        .await
+        .expect("N=16 durable triad app starts");
 
-    verify_triad!(app, Agg01, Cmd01, Saga01, State01, Proj01, 10);
-    verify_triad!(app, Agg02, Cmd02, Saga02, State02, Proj02, 20);
-    verify_triad!(app, Agg03, Cmd03, Saga03, State03, Proj03, 30);
-    verify_triad!(app, Agg04, Cmd04, Saga04, State04, Proj04, 40);
-    verify_triad!(app, Agg05, Cmd05, Saga05, State05, Proj05, 50);
-    verify_solo::<_, _, SoloAgg01, _, _>(&app, SoloCmd01(99)).await;
+    verify_triad!(ctx01, Cmd01, State01, 10);
+    verify_triad!(ctx02, Cmd02, State02, 20);
+    verify_triad!(ctx03, Cmd03, State03, 30);
+    verify_triad!(ctx04, Cmd04, State04, 40);
+    verify_triad!(ctx05, Cmd05, State05, 50);
+    verify_solo(&solo01, SoloCmd01(99)).await;
 
     await_ready!(sink.count() == 5);
     assert_eq!(sink.sum(), 150);
@@ -840,38 +739,61 @@ async fn durable_triad_scale_n16_executes_6_aggregates_5_projections_5_sagas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_triad_scale_n32_executes_12_aggregates_10_projections_10_sagas() {
     let sink = ScaleJobSink::default();
-    let app = within(
-        App::new()
-            .store(Store::new(InMemoryStore::new()))
-            .install(Ctx01Subsystem::new(&sink))
-            .install(Ctx02Subsystem::new(&sink))
-            .install(Ctx03Subsystem::new(&sink))
-            .install(Ctx04Subsystem::new(&sink))
-            .install(Ctx05Subsystem::new(&sink))
-            .install(Ctx06Subsystem::new(&sink))
-            .install(Ctx07Subsystem::new(&sink))
-            .install(Ctx08Subsystem::new(&sink))
-            .install(Ctx09Subsystem::new(&sink))
-            .install(Ctx10Subsystem::new(&sink))
-            .install(Solo01Subsystem)
-            .install(Solo02Subsystem)
-            .start(),
-    )
-    .await
-    .expect("N=32 durable triad app starts");
+    let mut app = within(App::begin().store(Store::new(InMemoryStore::new())).open())
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx01 = within(host_ctx01(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx02 = within(host_ctx02(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx03 = within(host_ctx03(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx04 = within(host_ctx04(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx05 = within(host_ctx05(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx06 = within(host_ctx06(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx07 = within(host_ctx07(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx08 = within(host_ctx08(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx09 = within(host_ctx09(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let ctx10 = within(host_ctx10(&mut app, &sink))
+        .await
+        .expect("N=32 durable triad app starts");
+    let solo01 = within(host_solo01(&mut app))
+        .await
+        .expect("N=32 durable triad app starts");
+    let solo02 = within(host_solo02(&mut app))
+        .await
+        .expect("N=32 durable triad app starts");
+    let app = within(app.ready())
+        .await
+        .expect("N=32 durable triad app starts");
 
-    verify_triad!(app, Agg01, Cmd01, Saga01, State01, Proj01, 1);
-    verify_triad!(app, Agg02, Cmd02, Saga02, State02, Proj02, 2);
-    verify_triad!(app, Agg03, Cmd03, Saga03, State03, Proj03, 3);
-    verify_triad!(app, Agg04, Cmd04, Saga04, State04, Proj04, 4);
-    verify_triad!(app, Agg05, Cmd05, Saga05, State05, Proj05, 5);
-    verify_triad!(app, Agg06, Cmd06, Saga06, State06, Proj06, 6);
-    verify_triad!(app, Agg07, Cmd07, Saga07, State07, Proj07, 7);
-    verify_triad!(app, Agg08, Cmd08, Saga08, State08, Proj08, 8);
-    verify_triad!(app, Agg09, Cmd09, Saga09, State09, Proj09, 9);
-    verify_triad!(app, Agg10, Cmd10, Saga10, State10, Proj10, 10);
-    verify_solo::<_, _, SoloAgg01, _, _>(&app, SoloCmd01(101)).await;
-    verify_solo::<_, _, SoloAgg02, _, _>(&app, SoloCmd02(202)).await;
+    verify_triad!(ctx01, Cmd01, State01, 1);
+    verify_triad!(ctx02, Cmd02, State02, 2);
+    verify_triad!(ctx03, Cmd03, State03, 3);
+    verify_triad!(ctx04, Cmd04, State04, 4);
+    verify_triad!(ctx05, Cmd05, State05, 5);
+    verify_triad!(ctx06, Cmd06, State06, 6);
+    verify_triad!(ctx07, Cmd07, State07, 7);
+    verify_triad!(ctx08, Cmd08, State08, 8);
+    verify_triad!(ctx09, Cmd09, State09, 9);
+    verify_triad!(ctx10, Cmd10, State10, 10);
+    verify_solo(&solo01, SoloCmd01(101)).await;
+    verify_solo(&solo02, SoloCmd02(202)).await;
 
     await_ready!(sink.count() == 10);
     assert_eq!(sink.sum(), 55);

@@ -27,14 +27,14 @@ use bombay::ports::identity::{
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    AuthorizationDenial, AuthorizationRefusal, ConfiguredIdentity, ConnectEndpoints, DeploymentId,
-    EndpointSelectionReport, Exposed, MeshControl, MeshControlError, Network, NodeAid,
-    RemoteCallError, RemoteRefusal, TopicName, TopicOperation, TopicPublishError, TopicPublisher,
-    TopicPublisherConfig, TopicRecv, TopicReplayCapacity, TopicReplayError, TopicSubscriberConfig,
-    TopicSubscriberGate, TopicSubscriptionEnd,
+    AuthorizationDenial, AuthorizationRefusal, ConnectEndpoints, DeploymentId,
+    EndpointSelectionReport, MeshControl, MeshControlError, MeshTopics, Network, NodeAid,
+    RemoteCallError, RemoteRefusal, RemoteUncertainty, TopicName, TopicOperation,
+    TopicPublishError, TopicPublisher, TopicPublisherConfig, TopicRecv, TopicReplayCapacity,
+    TopicReplayError, TopicSubscriberConfig, TopicSubscriberGate, TopicSubscriptionEnd,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError, SimulatedTopicAuthority};
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::reserve_localhost_addresses;
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
@@ -71,9 +71,6 @@ impl RouterCounter {
     }
 }
 
-type RouterApp =
-    RunningApp<(Exposed<RouterCounter>, ()), (), ConfiguredIdentity<SimulatedMeshIdentity>>;
-
 fn node_aid(qb64: &str) -> NodeAid {
     qb64.parse().expect("valid test NodeAid")
 }
@@ -82,34 +79,30 @@ fn deployment() -> DeploymentId {
     DeploymentId::try_from(Box::<str>::from("b11-mesh-control")).expect("valid deployment")
 }
 
-async fn start_router(aid_qb64: &str, listen_addr: &str, tag: &str) -> RouterApp {
-    App::new()
+async fn start_router(aid_qb64: &str, listen_addr: &str, tag: &str) -> RunningApp {
+    let mut app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(aid_qb64),
             deployment(),
-            Network::router(
-                endpoints(&Holder::Router, vec![listen_addr.to_owned()]),
-                None,
-                deployment_roots(),
-            ),
+            Network::router(endpoints(vec![listen_addr.to_owned()])),
             SECRET,
         ))
-        .actor(
-            RouterCounter {
-                tag: tag.to_owned(),
-                count: 0,
-            }
-            .expose(),
-        )
-        .start()
+        .open()
         .await
-        .expect("router starts")
+        .expect("router starts");
+    app.actor(
+        RouterCounter {
+            tag: tag.to_owned(),
+            count: 0,
+        }
+        .expose(),
+    )
+    .await
+    .expect("router starts");
+    app.ready().await.expect("router starts")
 }
 
-async fn wait_for_bump(
-    remote: &RemoteRef<RouterCounter, SimulatedMeshIdentity>,
-    delta: u64,
-) -> BumpReceipt {
+async fn wait_for_bump(remote: &RemoteRef<RouterCounter>, delta: u64) -> BumpReceipt {
     let mut last_err = None;
     for _ in 0..60 {
         match remote.bump(delta).await {
@@ -144,28 +137,29 @@ async fn b11_mesh_control_reprobes_priority_failover_and_updates_connect_endpoin
         let [lan_addr, cloud_addr, third_addr] = reserve_localhost_addresses::<3>();
         let cloud_router = start_router(CLOUD_ROUTER_AID, &cloud_addr, "cloud").await;
 
-        let client_app = App::new()
+        let mut client_app = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 node_aid(CLIENT_AID),
                 deployment(),
-                Network::mobile_client(
-                    endpoints(&Holder::Caller, vec![lan_addr.clone(), cloud_addr.clone()]),
-                    deployment_roots(),
-                ),
+                Network::mobile_client(endpoints(vec![lan_addr.clone(), cloud_addr.clone()])),
                 SECRET,
             ))
-            .actor_with(|ctx| {
-                let _startup_control = ctx.mesh_control();
-                RouterCounter {
-                    tag: "client".to_owned(),
-                    count: 0,
-                }
+            .open()
+            .await
+            .expect("roaming client starts via fallback cloud router");
+        client_app
+            .actor(RouterCounter {
+                tag: "client".to_owned(),
+                count: 0,
             })
-            .start()
+            .await
+            .expect("roaming client starts via fallback cloud router");
+        let control = client_app.mesh_control();
+        let client_app = client_app
+            .ready()
             .await
             .expect("roaming client starts via fallback cloud router");
 
-        let control = client_app.mesh_control();
         let to_cloud = client_app
             .remote::<RouterCounter>(node_aid(CLOUD_ROUTER_AID))
             .with_timeout(CALL_TIMEOUT);
@@ -235,30 +229,21 @@ async fn b11_mesh_control_reprobes_priority_failover_and_updates_connect_endpoin
     .expect("b11 endpoint reprobe and update test finishes within bound");
 }
 
-async fn start_peer(
-    aid_qb64: &str,
-    listen_addr: String,
-    connect_addr: String,
-    tag: &str,
-    revision: Option<Arc<AtomicU64>>,
-    topic_auth: SimulatedTopicAuthority,
-) -> RouterApp {
-    let mut identity = SimulatedMeshIdentity::new(
-        node_aid(aid_qb64),
-        deployment(),
-        Network::peer(
-            Some(endpoints(&Holder::Recipient, vec![listen_addr])),
-            Some(endpoints(&Holder::Caller, vec![connect_addr])),
-            deployment_roots(),
-        ),
-        SECRET,
-    )
-    .with_topic_authority(topic_auth);
-    if let Some(rev) = revision {
-        identity = identity.with_authority_revision(rev);
-    }
-    App::new()
+/// A running node, the counter it exposes and its mesh handles.
+struct PeerNode {
+    app: RunningApp,
+    counter: ActorRef<RouterCounter>,
+    mesh: MeshControl<SimulatedMeshIdentity>,
+    topics: MeshTopics<SimulatedMeshIdentity>,
+}
+
+async fn start_exposed(identity: SimulatedMeshIdentity, tag: &str) -> PeerNode {
+    let mut app = App::begin()
         .test_identity(identity)
+        .open()
+        .await
+        .expect("peer starts");
+    let counter = app
         .actor(
             RouterCounter {
                 tag: tag.to_owned(),
@@ -266,13 +251,43 @@ async fn start_peer(
             }
             .expose(),
         )
-        .start()
         .await
-        .expect("peer starts")
+        .expect("peer starts");
+    let (mesh, topics) = (app.mesh_control(), app.topics());
+    PeerNode {
+        app: app.ready().await.expect("peer starts"),
+        counter,
+        mesh,
+        topics,
+    }
+}
+
+async fn start_peer(
+    aid_qb64: &str,
+    listen_addr: String,
+    connect_addr: String,
+    tag: &str,
+    revision: Option<Arc<AtomicU64>>,
+    topic_auth: SimulatedTopicAuthority,
+) -> PeerNode {
+    let mut identity = SimulatedMeshIdentity::new(
+        node_aid(aid_qb64),
+        deployment(),
+        Network::peer(
+            Some(endpoints(vec![listen_addr])),
+            Some(endpoints(vec![connect_addr])),
+        ),
+        SECRET,
+    )
+    .with_topic_authority(topic_auth);
+    if let Some(rev) = revision {
+        identity = identity.with_authority_revision(rev);
+    }
+    start_exposed(identity, tag).await
 }
 
 async fn assert_stale_revisions_denied(
-    peer_to_host: &RemoteRef<RouterCounter, SimulatedMeshIdentity>,
+    peer_to_host: &RemoteRef<RouterCounter>,
     caller_rev: &AtomicU64,
 ) {
     for stale_rev in [0_u64, 1_u64] {
@@ -289,6 +304,10 @@ async fn assert_stale_revisions_denied(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_handles() {
     timeout(BOUND, async {
         let [host_addr, peer_addr, sibling_addr] = reserve_localhost_addresses::<3>();
@@ -296,7 +315,7 @@ async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_han
         let caller_rev = Arc::new(AtomicU64::new(0));
         let peer_topic_auth = SimulatedTopicAuthority::new();
 
-        let host_app = start_peer(
+        let host = start_peer(
             LAN_ROUTER_AID,
             host_addr.clone(),
             peer_addr.clone(),
@@ -305,7 +324,7 @@ async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_han
             SimulatedTopicAuthority::new(),
         )
         .await;
-        let peer_app = start_peer(
+        let peer = start_peer(
             PEER_PUB_AID,
             peer_addr,
             host_addr.clone(),
@@ -314,7 +333,7 @@ async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_han
             peer_topic_auth.clone(),
         )
         .await;
-        let sibling_app = start_peer(
+        let sibling = start_peer(
             THIRD_ROUTER_AID,
             sibling_addr,
             host_addr,
@@ -324,24 +343,30 @@ async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_han
         )
         .await;
 
-        let peer_to_host = peer_app
+        let peer_to_host = peer
+            .app
             .remote::<RouterCounter>(node_aid(LAN_ROUTER_AID))
             .with_timeout(CALL_TIMEOUT);
         assert_eq!(wait_for_bump(&peer_to_host, 1).await.count, 1);
-        let host_to_peer = host_app
+        let host_to_peer = host
+            .app
             .remote::<RouterCounter>(node_aid(PEER_PUB_AID))
             .with_timeout(CALL_TIMEOUT);
         assert_eq!(wait_for_bump(&host_to_peer, 1).await.count, 1);
 
-        let mut host_sub = host_app
-            .topic_subscriber::<RouterCounter, String, _>(
+        let mut host_sub = host
+            .topics
+            .subscriber::<RouterCounter, String>(
+                &host.counter,
                 topic.clone(),
                 TopicSubscriberConfig::standard(),
             )
             .await
             .expect("host opens subscriber");
-        let peer_pub = peer_app
-            .topic_publisher::<RouterCounter, String, _>(
+        let peer_pub = peer
+            .topics
+            .publisher::<RouterCounter, String>(
+                &peer.counter,
                 topic.clone(),
                 TopicPublisherConfig::standard(),
             )
@@ -362,8 +387,8 @@ async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_han
         assert_eq!(first.payload(), "before-revoke");
 
         let revoked_principal = PrincipalAid::from(node_aid(PEER_PUB_AID));
-        let report = host_app
-            .mesh_control()
+        let report = host
+            .mesh
             .evict_principal(revoked_principal.clone(), AuthorityRevision::new(2))
             .await;
         assert_eq!(report.evicted_replay_sessions, 1);
@@ -381,8 +406,8 @@ async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_han
         )
         .await;
         verify_post_rotation_and_local_eviction(
-            &host_app,
-            &sibling_app,
+            &host,
+            &sibling,
             &peer_to_host,
             &caller_rev,
             &mut host_sub,
@@ -390,9 +415,9 @@ async fn b11_mesh_control_evict_principal_fences_stale_rpcs_routes_and_topic_han
         .await;
 
         peer_pub.close().await.expect("peer publisher closes");
-        sibling_app.shutdown().await.expect("sibling shuts down");
-        peer_app.shutdown().await.expect("peer shuts down");
-        host_app.shutdown().await.expect("host shuts down");
+        sibling.app.shutdown().await.expect("sibling shuts down");
+        peer.app.shutdown().await.expect("peer shuts down");
+        host.app.shutdown().await.expect("host shuts down");
     })
     .await
     .expect("b11 evict_principal test finishes within bound");
@@ -421,9 +446,9 @@ async fn assert_rotated_topic_publication(
 }
 
 async fn verify_post_rotation_and_local_eviction(
-    host_app: &RouterApp,
-    sibling_app: &RouterApp,
-    peer_to_host: &RemoteRef<RouterCounter, SimulatedMeshIdentity>,
+    host: &PeerNode,
+    sibling: &PeerNode,
+    peer_to_host: &RemoteRef<RouterCounter>,
     caller_rev: &AtomicU64,
     host_sub: &mut bombay::remote::TopicSubscriber<String, SimulatedMeshIdentity>,
 ) {
@@ -432,8 +457,8 @@ async fn verify_post_rotation_and_local_eviction(
         peer_to_host.bump(10).await.expect("rev 2 admitted").count,
         11
     );
-    let dup_report = host_app
-        .mesh_control()
+    let dup_report = host
+        .mesh
         .evict_principal(
             PrincipalAid::from(node_aid(PEER_PUB_AID)),
             AuthorityRevision::new(2),
@@ -441,8 +466,8 @@ async fn verify_post_rotation_and_local_eviction(
         .await;
     assert_eq!(dup_report.evicted_replay_sessions, 0);
 
-    let local_evict = host_app
-        .mesh_control()
+    let local_evict = host
+        .mesh
         .evict_principal(
             PrincipalAid::from(node_aid(LAN_ROUTER_AID)),
             AuthorityRevision::new(1),
@@ -456,7 +481,8 @@ async fn verify_post_rotation_and_local_eviction(
 
     // H1 defect inversion: evicting the local host principal at rev 1 must NEVER lock out
     // an innocent remote peer (`THIRD_ROUTER_AID`) operating at its own authority_revision = 0!
-    let sibling_to_host = sibling_app
+    let sibling_to_host = sibling
+        .app
         .remote::<RouterCounter>(node_aid(LAN_ROUTER_AID))
         .with_timeout(CALL_TIMEOUT);
     assert_eq!(
@@ -485,7 +511,7 @@ async fn b11_evict_principal_fences_delegated_leaf_replay_sessions_and_grant_iss
         let leaf_topic_auth = SimulatedTopicAuthority::new();
         leaf_topic_auth.set_grant_issuer(topic.clone(), issuer_principal.clone(), 5);
 
-        let host_app = start_peer(
+        let host = start_peer(
             LAN_ROUTER_AID,
             host_addr.clone(),
             leaf_addr.clone(),
@@ -499,9 +525,8 @@ async fn b11_evict_principal_fences_delegated_leaf_replay_sessions_and_grant_iss
             node_aid(PEER_PUB_AID),
             deployment(),
             Network::peer(
-                Some(endpoints(&Holder::Recipient, vec![leaf_addr])),
-                Some(endpoints(&Holder::Caller, vec![host_addr])),
-                deployment_roots(),
+                Some(endpoints(vec![leaf_addr])),
+                Some(endpoints(vec![host_addr])),
             ),
             SECRET,
         )
@@ -509,27 +534,17 @@ async fn b11_evict_principal_fences_delegated_leaf_replay_sessions_and_grant_iss
         .with_authority_revision(Arc::new(AtomicU64::new(5)))
         .with_topic_authority(leaf_topic_auth.clone());
 
-        let leaf_app = App::new()
-            .test_identity(leaf_identity)
-            .actor(
-                RouterCounter {
-                    tag: "leaf".to_owned(),
-                    count: 0,
-                }
-                .expose(),
-            )
-            .start()
-            .await
-            .expect("delegated leaf starts");
+        let leaf = start_exposed(leaf_identity, "leaf").await;
 
-        let leaf_to_host = leaf_app
+        let leaf_to_host = leaf
+            .app
             .remote::<RouterCounter>(node_aid(LAN_ROUTER_AID))
             .with_timeout(CALL_TIMEOUT);
         assert_eq!(wait_for_bump(&leaf_to_host, 4).await.count, 4);
 
         // M-1B: evict the leaf principal at floor 1 even though its request carried issuer rev 5!
-        let leaf_rpc_evict = host_app
-            .mesh_control()
+        let leaf_rpc_evict = host
+            .mesh
             .evict_principal(leaf_principal.clone(), AuthorityRevision::new(1))
             .await;
         assert_eq!(
@@ -546,7 +561,7 @@ async fn b11_evict_principal_fences_delegated_leaf_replay_sessions_and_grant_iss
         ));
 
         assert_delegated_topic_evictions(
-            &leaf_app,
+            &leaf,
             &leaf_topic_auth,
             topic.clone(),
             issuer_principal.clone(),
@@ -554,36 +569,38 @@ async fn b11_evict_principal_fences_delegated_leaf_replay_sessions_and_grant_iss
         )
         .await;
         assert_a_lower_eviction_applies_the_recorded_floor(
-            &leaf_app,
+            &leaf,
             &leaf_topic_auth,
             topic,
             issuer_principal,
         )
         .await;
 
-        leaf_app.shutdown().await.expect("leaf shuts down");
-        host_app.shutdown().await.expect("host shuts down");
+        leaf.app.shutdown().await.expect("leaf shuts down");
+        host.app.shutdown().await.expect("host shuts down");
     })
     .await
     .expect("delegated eviction test finishes within bound");
 }
 
 async fn assert_delegated_topic_evictions(
-    leaf_app: &RouterApp,
+    leaf: &PeerNode,
     leaf_topic_auth: &SimulatedTopicAuthority,
     topic: TopicName,
     issuer_principal: PrincipalAid,
     leaf_principal: PrincipalAid,
 ) {
-    let delegated_pub_v5 = leaf_app
-        .topic_publisher::<RouterCounter, String, _>(
+    let delegated_pub_v5 = leaf
+        .topics
+        .publisher::<RouterCounter, String>(
+            &leaf.counter,
             topic.clone(),
             TopicPublisherConfig::standard(),
         )
         .await
         .expect("opens rev-5 delegated publisher");
-    let issuer_topic_evict = leaf_app
-        .mesh_control()
+    let issuer_topic_evict = leaf
+        .mesh
         .evict_principal(issuer_principal.clone(), AuthorityRevision::new(6))
         .await;
     assert_eq!(
@@ -598,12 +615,13 @@ async fn assert_delegated_topic_evictions(
     ));
 
     leaf_topic_auth.set_grant_issuer(topic.clone(), issuer_principal, 7);
-    let delegated_pub_v7 = leaf_app
-        .topic_publisher::<RouterCounter, String, _>(topic, TopicPublisherConfig::standard())
+    let delegated_pub_v7 = leaf
+        .topics
+        .publisher::<RouterCounter, String>(&leaf.counter, topic, TopicPublisherConfig::standard())
         .await
         .expect("opens rev-7 delegated publisher");
-    let leaf_topic_evict = leaf_app
-        .mesh_control()
+    let leaf_topic_evict = leaf
+        .mesh
         .evict_principal(leaf_principal, AuthorityRevision::new(1))
         .await;
     assert_eq!(
@@ -620,7 +638,7 @@ async fn assert_delegated_topic_evictions(
 }
 
 async fn assert_a_lower_eviction_applies_the_recorded_floor(
-    leaf_app: &RouterApp,
+    leaf: &PeerNode,
     leaf_topic_auth: &SimulatedTopicAuthority,
     topic: TopicName,
     issuer_principal: PrincipalAid,
@@ -628,12 +646,13 @@ async fn assert_a_lower_eviction_applies_the_recorded_floor(
     // The recorded floor of 6 outlives a later, lower eviction, which must therefore still
     // end a handle that rests on revision 5.
     leaf_topic_auth.set_grant_issuer(topic.clone(), issuer_principal.clone(), 5);
-    let delegated_pub_stale = leaf_app
-        .topic_publisher::<RouterCounter, String, _>(topic, TopicPublisherConfig::standard())
+    let delegated_pub_stale = leaf
+        .topics
+        .publisher::<RouterCounter, String>(&leaf.counter, topic, TopicPublisherConfig::standard())
         .await
         .expect("opens another rev-5 delegated publisher");
-    let out_of_order_evict = leaf_app
-        .mesh_control()
+    let out_of_order_evict = leaf
+        .mesh
         .evict_principal(issuer_principal, AuthorityRevision::new(2))
         .await;
     assert_eq!(out_of_order_evict.evicted_topic_handles, 1);
@@ -766,7 +785,7 @@ async fn assert_permanent_eviction_refuses_max_revision(
     peer_control: &MeshControl<SimulatedMeshIdentity>,
     peer_topic_auth: &SimulatedTopicAuthority,
     subscriber: &bombay::remote::TopicSubscriber<BumpReceipt, SimulatedMeshIdentity>,
-    remote_after: &RemoteRef<RouterCounter, SimulatedMeshIdentity>,
+    remote_after: &RemoteRef<RouterCounter>,
     topic: &TopicName,
 ) {
     let peer_principal = PrincipalAid::from(node_aid(PEER_PUB_AID));
@@ -787,10 +806,15 @@ async fn assert_permanent_eviction_refuses_max_revision(
         .evict_principal_permanently(peer_principal)
         .await;
     assert_eq!(principal_eviction.floor_state, RevocationFloorState::Exact);
-    assert!(matches!(
-        remote_after.bump(1).await,
-        Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))
-    ));
+    // The eviction also cuts the peer's link, so its call ends without a signed denial.
+    let cut = remote_after.bump(1).await;
+    assert!(
+        matches!(
+            cut,
+            Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
+        ),
+        "{cut:?}"
+    );
 
     assert_local_replay_revocations(peer_control, peer_topic_auth, subscriber, topic).await;
 }
@@ -841,9 +865,8 @@ fn peer_identity(
         node_aid(aid_qb64),
         deployment(),
         Network::peer(
-            Some(endpoints(&Holder::Recipient, vec![listen])),
-            Some(endpoints(&Holder::Caller, vec![connect])),
-            deployment_roots(),
+            Some(endpoints(vec![listen])),
+            Some(endpoints(vec![connect])),
         ),
         SECRET,
     );
@@ -858,7 +881,7 @@ fn peer_identity(
 
 async fn assert_pre_expose_publish_and_unreachable(
     consumer: ActorRef<PublisherConsumer>,
-    remote_before: RemoteRef<RouterCounter, SimulatedMeshIdentity>,
+    remote_before: RemoteRef<RouterCounter>,
 ) -> Arc<TopicPublisher<BumpReceipt, SimulatedMeshIdentity>> {
     let pre_expose_pub = consumer
         .publisher()
@@ -872,8 +895,8 @@ async fn assert_pre_expose_publish_and_unreachable(
         .await
         .expect("pre-expose publish succeeds");
     assert_eq!(receipt.sequence, 0);
-    // Defect inversion (M3): unexposed PreparedApp publishes ZERO discovery and
-    // accepts ZERO inbound RPCs until expose_mesh().
+    // Defect inversion (M3): an OpenApp publishes ZERO discovery and accepts ZERO
+    // inbound RPCs until `ready`.
     assert!(matches!(
         remote_before.bump(1).await,
         Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
@@ -882,7 +905,7 @@ async fn assert_pre_expose_publish_and_unreachable(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn prepared_app_declarative_topic_publisher_lifecycle_replay_and_permanent_eviction() {
+async fn open_app_declarative_topic_publisher_lifecycle_replay_and_permanent_eviction() {
     timeout(BOUND, async {
         let [host_addr, peer_addr] = reserve_localhost_addresses::<2>();
         let topic = TopicName::try_from("wave4/receipts").expect("valid topic");
@@ -899,12 +922,20 @@ async fn prepared_app_declarative_topic_publisher_lifecycle_replay_and_permanent
             None,
             None,
         );
-        let prepared = App::new()
+        let mut open = App::begin()
             .test_identity(host_id)
+            .open()
+            .await
+            .expect("the host opens");
+        let publisher = open
             .topic_publisher::<BumpReceipt>(topic.clone(), pub_config)
-            .actor_with(|ctx| PublisherConsumer {
-                publisher: ctx.topic_publisher::<BumpReceipt, _>(),
-            })
+            .await
+            .expect("the declarative publisher opens");
+        let consumer = open
+            .actor(PublisherConsumer { publisher })
+            .await
+            .expect("the consumer starts");
+        let _exposed = open
             .actor(
                 RouterCounter {
                     tag: "prepared".to_owned(),
@@ -912,9 +943,8 @@ async fn prepared_app_declarative_topic_publisher_lifecycle_replay_and_permanent
                 }
                 .expose(),
             )
-            .start_unexposed()
             .await
-            .expect("prepared app starts unexposed");
+            .expect("the counter starts before its route is declared");
 
         let peer_id = peer_identity(
             PEER_PUB_AID,
@@ -923,42 +953,44 @@ async fn prepared_app_declarative_topic_publisher_lifecycle_replay_and_permanent
             Some(Arc::new(AtomicU64::new(u64::MAX))),
             Some(peer_topic_auth.clone()),
         );
-        let peer_app = App::new()
+        let mut peer_app = App::begin()
             .test_identity(peer_id)
-            .actor(RouterCounter::default())
-            .start()
+            .open()
             .await
             .expect("peer starts");
+        let peer_counter = peer_app
+            .actor(RouterCounter::default())
+            .await
+            .expect("peer starts");
+        let peer_control = peer_app.mesh_control();
+        let peer_topics = peer_app.topics();
+        let peer_app = peer_app.ready().await.expect("peer starts");
 
         let pre_expose_pub = assert_pre_expose_publish_and_unreachable(
-            prepared.actor::<PublisherConsumer, _>(),
+            consumer,
             peer_app
                 .remote::<RouterCounter>(node_aid(LAN_ROUTER_AID))
                 .with_timeout(Duration::from_millis(300)),
         )
         .await;
 
-        let host_app = prepared.expose_mesh().await.expect("expose_mesh succeeds");
-        let host_control = host_app.mesh_control();
-        let host_stop = host_app.stop_handle();
-        let host_lifecycle: AppLifecycle<ConfiguredIdentity<SimulatedMeshIdentity>> =
-            host_app.into_lifecycle();
+        let host_control = open.mesh_control();
+        let host = open.ready().await.expect("the routes are declared");
+        let host_stop = host.stop_handle();
 
         let remote_after = peer_app
             .remote::<RouterCounter>(node_aid(LAN_ROUTER_AID))
             .with_timeout(CALL_TIMEOUT);
         assert_eq!(wait_for_bump(&remote_after, 2).await.tag, "prepared");
 
-        let subscriber = peer_app
-            .topic_subscriber::<RouterCounter, BumpReceipt, _>(
+        let subscriber = peer_topics
+            .subscriber::<RouterCounter, BumpReceipt>(
+                &peer_counter,
                 topic.clone(),
                 TopicSubscriberConfig::standard(),
             )
             .await
             .expect("subscriber opens");
-        let peer_control = peer_app.mesh_control();
-        let peer_lifecycle: AppLifecycle<ConfiguredIdentity<SimulatedMeshIdentity>> =
-            peer_app.into_lifecycle();
 
         assert_replay_without_running_app(&peer_control, &subscriber, &topic).await;
         assert_permanent_eviction_refuses_max_revision(
@@ -974,9 +1006,9 @@ async fn prepared_app_declarative_topic_publisher_lifecycle_replay_and_permanent
         subscriber.close().await.expect("subscriber closes");
         drop(pre_expose_pub);
         host_stop.stop();
-        host_lifecycle.stopped().await;
-        host_lifecycle.shutdown().await.expect("host retires");
-        peer_lifecycle.shutdown().await.expect("peer retires");
+        host.stopped().await;
+        host.shutdown().await.expect("host retires");
+        peer_app.shutdown().await.expect("peer retires");
     })
     .await
     .expect("wave4 lifecycle/prepared/replay/permanent-eviction test finishes within bound");
@@ -989,42 +1021,34 @@ async fn protocol_scoped_grant_issuer_and_revision_vary_per_protocol_on_one_node
         let alt_issuer = PrincipalAid::from(node_aid(THIRD_ROUTER_AID));
         let default_caller_principal = PrincipalAid::from(node_aid(CLIENT_AID));
         let caller_recorded = Arc::new(Mutex::new(Vec::new()));
-        let host = App::new()
-            .test_identity(SimulatedMeshIdentity::new(
+        let mut host = App::begin().test_identity(SimulatedMeshIdentity::new(
                 node_aid(LAN_ROUTER_AID),
                 deployment(),
                 Network::peer(
-                    Some(endpoints(&Holder::Recipient, vec![host_addr.clone()])),
-                    Some(endpoints(&Holder::Caller, vec![caller_addr.clone()])),
-                    deployment_roots(),
+                    Some(endpoints(vec![host_addr.clone()])),
+                    Some(endpoints(vec![caller_addr.clone()])),
                 ),
                 SECRET,
-            ))
-            .actor(RouterCounter::default().expose())
-            .actor(AltCounter.expose())
-            .start()
-            .await
-            .expect("host starts with two protocols");
+            )).open().await.expect("host starts with two protocols");
+        host.actor(RouterCounter::default().expose()).await.expect("host starts with two protocols");
+        host.actor(AltCounter.expose()).await.expect("host starts with two protocols");
+        let host = host.ready().await.expect("host starts with two protocols");
 
-        let caller = App::new()
-            .test_identity(ProtocolScopedIdentity {
+        let caller = App::begin().test_identity(ProtocolScopedIdentity {
                 inner: SimulatedMeshIdentity::new(
                     node_aid(CLIENT_AID),
                     deployment(),
                     Network::peer(
-                        Some(endpoints(&Holder::Recipient, vec![caller_addr])),
-                        Some(endpoints(&Holder::Caller, vec![host_addr])),
-                        deployment_roots(),
+                        Some(endpoints(vec![caller_addr])),
+                        Some(endpoints(vec![host_addr])),
                     ),
                     SECRET,
                 ),
                 alt_issuer: alt_issuer.clone(),
                 alt_revision: 42,
                 recorded_requests: Arc::clone(&caller_recorded),
-            })
-            .start()
-            .await
-            .expect("caller starts");
+            }).open().await.expect("caller starts");
+        let caller = caller.ready().await.expect("caller starts");
 
         let alt = caller
             .remote::<AltCounter>(node_aid(LAN_ROUTER_AID))
@@ -1081,7 +1105,7 @@ async fn deferred_verified_gate_fails_closed_if_publisher_revoked_before_expose_
             .with_subscriber_gate(TopicSubscriberGate::Verified {
                 replay_capacity: None,
             });
-        let prepared = App::new()
+        let mut open = App::begin()
             .test_identity(peer_identity(
                 LAN_ROUTER_AID,
                 host_addr.clone(),
@@ -1089,55 +1113,59 @@ async fn deferred_verified_gate_fails_closed_if_publisher_revoked_before_expose_
                 None,
                 Some(host_topic_auth.clone()),
             ))
-            .topic_publisher::<BumpReceipt>(topic.clone(), pub_config)
-            .start_unexposed()
+            .open()
             .await
-            .expect("prepared starts unexposed");
+            .expect("the host opens");
+        let _publisher = open
+            .topic_publisher::<BumpReceipt>(topic.clone(), pub_config)
+            .await
+            .expect("the declarative publisher opens");
 
-        // Defect inversion (Gemini H1): revoking publisher authority during PreparedApp
-        // stops the publisher monitor before expose_mesh(); expose_mesh() MUST fail closed
-        // instead of returning Ok(()) with no admission gate running.
+        // Defect inversion (Gemini H1): revoking publisher authority before `ready`
+        // stops the publisher monitor; `ready` MUST fail closed instead of returning a
+        // running application with no admission gate.
         host_topic_auth.revoke_local(
             topic.clone(),
             TopicOperation::Publish,
             AuthorizationRefusal::Stale,
         );
         sleep(Duration::from_millis(80)).await;
-        let refused = prepared.expose_mesh().await;
+        let refused = open.ready().await;
         assert!(
             matches!(refused, Err(StartupError::Mesh { .. })),
-            "expose_mesh must fail closed when deferred topic gate monitor already stopped"
+            "ready must fail closed when deferred topic gate monitor already stopped"
         );
 
         // Defect inversion (M-B / Gemini M2): Open topic_publisher on a Client-layout node
         // publishes ZERO discovery and succeeds cleanly, whereas Verified gate is refused.
-        let router = App::new()
+        let router = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 node_aid(THIRD_ROUTER_AID),
                 deployment(),
-                Network::router(
-                    endpoints(&Holder::Recipient, vec![peer_addr.clone()]),
-                    None,
-                    deployment_roots(),
-                ),
+                Network::router(endpoints(vec![peer_addr.clone()])),
                 SECRET,
             ))
-            .start()
+            .open()
             .await
             .expect("router starts");
+        let router = router.ready().await.expect("router starts");
 
-        let open_client = App::new()
+        let mut open_client = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 node_aid(CLIENT_AID),
                 deployment(),
-                Network::client(
-                    endpoints(&Holder::Caller, vec![peer_addr.clone()]),
-                    deployment_roots(),
-                ),
+                Network::client(endpoints(vec![peer_addr.clone()])),
                 SECRET,
             ))
+            .open()
+            .await
+            .expect("open declarative topic_publisher on Client layout skips discovery");
+        open_client
             .topic_publisher::<BumpReceipt>(topic.clone(), TopicPublisherConfig::standard())
-            .start()
+            .await
+            .expect("open declarative topic_publisher on Client layout skips discovery");
+        let open_client = open_client
+            .ready()
             .await
             .expect("open declarative topic_publisher on Client layout skips discovery");
         open_client
@@ -1145,16 +1173,17 @@ async fn deferred_verified_gate_fails_closed_if_publisher_revoked_before_expose_
             .await
             .expect("open client shuts down");
 
-        let verified_client = App::new()
+        let mut verified_client = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 node_aid(CLIENT_AID),
                 deployment(),
-                Network::client(
-                    endpoints(&Holder::Caller, vec![peer_addr]),
-                    deployment_roots(),
-                ),
+                Network::client(endpoints(vec![peer_addr])),
                 SECRET,
             ))
+            .open()
+            .await
+            .expect("the client opens");
+        let _publisher = verified_client
             .topic_publisher::<BumpReceipt>(
                 topic,
                 TopicPublisherConfig::standard().with_subscriber_gate(
@@ -1163,8 +1192,9 @@ async fn deferred_verified_gate_fails_closed_if_publisher_revoked_before_expose_
                     },
                 ),
             )
-            .start()
-            .await;
+            .await
+            .expect("the gate opens with the routes");
+        let verified_client = verified_client.ready().await;
         assert!(
             matches!(verified_client, Err(StartupError::Mesh { .. })),
             "verified topic admission gate must be refused on Client layout"

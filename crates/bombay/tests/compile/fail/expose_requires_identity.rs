@@ -12,6 +12,12 @@ impl Counter {
     }
 }
 
+async fn expose() -> Result<(), StartupError> {
+    let mut app = App::begin().open().await?;
+    let _counter = app.actor(Counter::default().expose()).await?;
+    Ok(())
+}
+
 fn main() {
-    drop(App::new().actor(Counter::default().expose()));
+    drop(expose);
 }

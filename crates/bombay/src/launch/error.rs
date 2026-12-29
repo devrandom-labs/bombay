@@ -234,6 +234,13 @@ pub(crate) enum LaunchRefusal<B> {
     },
 }
 
+/// How an actor retired whose launch failed after its allocation.
+struct RetiredLaunch {
+    phase: LaunchPhase,
+    retirement_report: ActorRetirementReport,
+    termination_notification: Result<(), RetirementNotificationError>,
+}
+
 impl<B, Descendants> SpawnError<B, Descendants>
 where
     B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>>,
@@ -248,10 +255,28 @@ where
             }
             retained => retained,
         };
-        let (phase, retirement_report, termination_notification) = match &mut retained {
-            Self::AllocationRejected { .. } => {
-                unreachable!("an unallocated launch returned its behavior above")
-            }
+        let RetiredLaunch {
+            phase,
+            retirement_report,
+            termination_notification,
+        } = retained
+            .take_retirement()
+            .expect("only an unallocated launch has nothing to retire");
+        let disposal = match catch_unwind(AssertUnwindSafe(|| drop(retained))) {
+            Ok(()) => ActorFailureAssessment::NoFailuresFound,
+            Err(_destructor_panic) => ActorFailureAssessment::FailuresFound,
+        };
+        LaunchRefusal::Retired {
+            phase,
+            retirement_report: retirement_report.with_failures(disposal),
+            termination_notification,
+        }
+    }
+
+    /// Take how the launched actor retired, or `None` when it was never allocated.
+    const fn take_retirement(&mut self) -> Option<RetiredLaunch> {
+        let (phase, retirement_report, termination_notification) = match self {
+            Self::AllocationRejected { .. } => return None,
             Self::InitializationRejected {
                 retirement_report,
                 termination_notification,
@@ -317,17 +342,11 @@ where
                 termination_notification,
             ),
         };
-        let retirement_report = *retirement_report;
-        let termination_notification = core::mem::replace(termination_notification, Ok(()));
-        let disposal = match catch_unwind(AssertUnwindSafe(|| drop(retained))) {
-            Ok(()) => ActorFailureAssessment::NoFailuresFound,
-            Err(_destructor_panic) => ActorFailureAssessment::FailuresFound,
-        };
-        LaunchRefusal::Retired {
+        Some(RetiredLaunch {
             phase,
-            retirement_report: retirement_report.with_failures(disposal),
-            termination_notification,
-        }
+            retirement_report: *retirement_report,
+            termination_notification: core::mem::replace(termination_notification, Ok(())),
+        })
     }
 }
 

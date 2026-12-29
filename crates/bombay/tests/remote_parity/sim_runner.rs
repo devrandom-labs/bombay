@@ -37,7 +37,7 @@ use crate::ports::identity::{
     VerificationInput, check_compatibility,
 };
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use crate::remote::{CredentialSource, MeshIdentity, Network};
+use crate::remote::{MeshIdentity, Network};
 use crate::remote_adapter::envelope;
 use crate::sim::{
     ClusterSimulator, DropReason, HostId, HostInput, HostStep, LinkState, PacketAction, PacketId,
@@ -97,7 +97,7 @@ pub(super) fn sim_deployment() -> DeploymentId {
 }
 
 pub(super) fn sim_network() -> Network {
-    Network::peer(None, None, CredentialSource::Base64(Box::from("")))
+    Network::peer(None, None)
 }
 
 pub(super) fn protocol_name(name: &str) -> ProtocolName {

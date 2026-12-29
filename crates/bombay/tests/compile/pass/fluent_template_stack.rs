@@ -35,7 +35,14 @@ const fn route(_: &Root, message: &Never) -> StashRoute {
     match *message {}
 }
 
-fn main() {
+async fn register() -> Result<(), StartupError> {
     let root = bombay::composition::UnlimitedStash::new(Root, route).stop_on_shutdown();
-    let _application = App::new().actor(root);
+    let mut app = App::begin().open().await?;
+    let _root = app.actor(root).await?;
+    app.ready().await?;
+    Ok(())
+}
+
+fn main() {
+    let _ = register;
 }

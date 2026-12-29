@@ -1,5 +1,5 @@
 //! Driver-custodied, backend-erased operational state tables
-//! ([`App::state_table`](crate::App::state_table)).
+//! ([`OpenApp::state_table`](crate::OpenApp::state_table)).
 //!
 //! Operational state that is inherently mutable, ephemeral, or range-indexed
 //! (counters, leases, replay nonces, TTL queues, secondary indexes) shares the
@@ -29,8 +29,9 @@ use crate::local::mailbox::MailboxCapacity;
 use crate::ports::identity::ProtocolName;
 
 pub(crate) use requests::{
-    ExecutedOperation, OpenedTable, PendingReply, RoutedBatch, StateTableRequest, TableCapacity,
-    TableCapacityOverflow, TableRoute, TableSlots, commit_routed, execute,
+    CommitEnd, CommitPresence, ExecutedOperation, OpenedTable, PendingReply, RoutedBatch,
+    StateTableRequest, TableCapacity, TableCapacityOverflow, TableRoute, TableSlots,
+    commit_present, commit_routed, execute,
 };
 
 pub(crate) const STATE_TABLE_KEY_PREFIX: &[u8] = b"bombay/durable/state_table/v1\0";
@@ -256,7 +257,7 @@ impl From<CommitTablesError> for StateTableError {
 
 /// Error returned by a commit over several state tables.
 #[derive(Debug, thiserror::Error)]
-pub enum CommitTablesError {
+pub(crate) enum CommitTablesError {
     #[error("state table `{table}` appears twice in one atomic commit")]
     DuplicateTable { table: StreamKey },
     /// Proven non-mutating rejection by one table; no table changed.
@@ -276,43 +277,6 @@ pub enum CommitTablesError {
     Uncertain(#[source] SharedError),
     #[error("the application stopped before the commit was admitted")]
     Stopped,
-}
-
-/// Batches for several state tables of one store, committed atomically.
-#[derive(Default)]
-#[must_use = "a set of table changes does nothing until it is committed"]
-pub struct TableChanges {
-    batches: Vec<RoutedBatch>,
-}
-
-impl TableChanges {
-    pub const fn new() -> Self {
-        Self {
-            batches: Vec::new(),
-        }
-    }
-
-    /// Add `batch` for `table`. A table added twice is refused at commit.
-    pub fn with<T: StateTableSchema>(mut self, table: &StateTable<T>, batch: TableBatch) -> Self {
-        self.batches.push(RoutedBatch {
-            route: table.route.clone(),
-            batch,
-        });
-        self
-    }
-
-    pub(crate) async fn commit(self) -> Result<Vec<CommittedBatch>, CommitTablesError> {
-        commit_routed(self.batches).await
-    }
-}
-
-impl fmt::Debug for TableChanges {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_list()
-            .entries(self.batches.iter().map(|change| change.route.table()))
-            .finish()
-    }
 }
 
 /// Backend-erased, Driver-custodied handle to operational state table `T`.
@@ -341,6 +305,10 @@ impl<T: StateTableSchema, Access> fmt::Debug for StateTable<T, Access> {
 }
 
 impl<T: StateTableSchema, Access> StateTable<T, Access> {
+    pub(crate) const fn route(&self) -> &TableRoute {
+        &self.route
+    }
+
     pub(crate) const fn new(route: TableRoute) -> Self {
         Self {
             route,

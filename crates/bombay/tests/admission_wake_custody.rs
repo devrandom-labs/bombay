@@ -85,7 +85,8 @@ async fn notification_unwind_preserves_the_admitted_original_and_independent_act
     let original_message = vec![17, 23].into_boxed_slice();
     let message_allocation = original_message.as_ptr();
 
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app
         .launch(Counter.stop_on_shutdown())
         .await

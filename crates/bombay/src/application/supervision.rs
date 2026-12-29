@@ -30,11 +30,13 @@ use behavior_actors::worker::{
     WorkerSubmission,
 };
 
-use super::actor::{BehaviorOf, FlowCalls, LocalClient, MessageOf, ProtocolOf, RegisteredActor};
+use super::actor::{
+    BehaviorOf, FlowCalls, LocalClient, MessageOf, ProtocolOf, RegisteredActor, takes_single_calls,
+};
 use super::custody::NodeVitalSigns;
 use super::inspect::ActorNodeKind;
 use super::rate_limited::{FlowOf, RateLimited};
-use super::registration::{StartRegistration, Started, StartupRefusal};
+use super::registration::{ActorRegistration, StartRegistration, Started, StartupRefusal};
 use super::root::{
     LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot, start_root_with_host,
 };
@@ -505,7 +507,7 @@ pub(crate) type SupervisorCommand<A> = RosterCommand<ProtocolOf<A>>;
 
 const MEMBER: usize = 0;
 
-impl<A> StartRegistration for Supervised<A>
+impl<A> ActorRegistration for Supervised<A>
 where
     A: RegisteredActor + Clone,
     StableProxy<BehaviorOf<A>, ImmediateStartup>: Behavior<
@@ -521,11 +523,28 @@ where
         Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
     type Actor = A;
+}
 
+impl<A> StartRegistration for Supervised<A>
+where
+    A: RegisteredActor + Clone,
+    StableProxy<BehaviorOf<A>, ImmediateStartup>: Behavior<
+            Protocol = ProtocolOf<A>,
+            Event: Send,
+            Sends: Send,
+            Error: Send,
+            Ph: Send,
+            Birth: BirthMode<Child: Send>,
+        >,
+    SupervisorOf<BehaviorOf<A>, Fresh<A>>: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    <SupervisorOf<BehaviorOf<A>, Fresh<A>> as Behavior>::Protocol:
+        Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
+{
     fn start(
         self,
         custody: &mut Custody,
     ) -> impl Future<Output = Result<Started<A>, StartupRefusal>> + Send + '_ {
+        const { takes_single_calls::<A>() };
         let Self { state, budget } = self;
         let host = Arc::clone(&custody.host().spaces);
         let restarts = Restarts {

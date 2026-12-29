@@ -13,17 +13,17 @@ use mnesis_store::{PersistedEnvelope, Store, StreamKey};
 
 use super::{
     DeclaredTableChannel, DeclaredTableSpec, PreRebuildMask, ProjectionTables,
-    TableProjectionBackend, TableProjectionCodec, TableProjectionHosting, TableProjector,
+    TableProjectionBackend, TableProjectionCodec, TableProjectionHosting, TableProjectionOwner,
+    TableProjector,
 };
 use crate::durable::follow::Setback;
 use crate::durable::projection::worker::ProjectionFailure;
 use crate::durable::projection::{CheckpointId, StreamSelection};
 use crate::durable::projection_sink::{
-    ProjectedEvent, SinkRef, accepts_stream_event, decode_stream_event, sink_panicked,
+    LoadedCursor, ProjectedEvent, SinkRef, accepts_stream_event, decode_stream_event, sink_panicked,
 };
 use crate::durable::table_follower::{
-    ConflictAnswer, FollowedTables, PlannedBatch, PlannedSlice, SkippedCheckpoint, TableFollower,
-    TablePlan,
+    ConflictAnswer, FollowedTables, PlannedBatch, PlannedSlice, TableFollower, TablePlan,
 };
 
 const MAX_UNCHANGED_CONFLICT_RETRIES: u32 = 8;
@@ -95,7 +95,7 @@ impl<P: TableProjector, Codec: TableProjectionCodec<P>> ProjectorPlan<P, Codec> 
 impl<P: TableProjector, Codec: TableProjectionCodec<P>> TablePlan for ProjectorPlan<P, Codec> {
     type Staged = ProjectedEvent<P::Event>;
 
-    const SKIPPED: SkippedCheckpoint = SkippedCheckpoint::ByCount;
+    const SKIPPED_LIMIT: Duration = Duration::from_secs(1);
 
     fn stage(
         &self,
@@ -190,10 +190,17 @@ where
             schema_version: hosting.schema_version,
             schema_policy: hosting.schema_policy,
         };
-        Self::open_tables(followed, stop).await
+        match hosting.owner {
+            // The checkpoint is the elected replica's, so it is read with the election.
+            TableProjectionOwner::ClusterLease { .. } => {
+                Ok(Some(Self::resume(followed, LoadedCursor::unread())))
+            }
+            TableProjectionOwner::SharedSingleCheckpoint
+            | TableProjectionOwner::ReplicaScoped(_) => Self::open_tables(followed, stop).await,
+        }
     }
 
-    pub(crate) fn reader(&self) -> SinkRef<P> {
+    pub(crate) fn reader(&self) -> SinkRef<P::Tables> {
         self.sink_ref()
     }
 }

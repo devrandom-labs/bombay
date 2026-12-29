@@ -29,7 +29,7 @@ use bombay::remote::{
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use tokio::time::{sleep, timeout};
 
-use super::network_support::certificates::{Holder, deployment_roots, endpoints};
+use super::network_support::network::endpoints;
 use super::network_support::network::reserve_localhost_addresses;
 use super::network_support::startup::ExpectStarted;
 
@@ -313,7 +313,7 @@ impl DelegatedIdentity {
             inner: SimulatedMeshIdentity::new(
                 aid(node),
                 deployment(),
-                Network::peer(None, None, deployment_roots()),
+                Network::peer(None, None),
                 SECRET,
             ),
             issuer: issuer.clone(),
@@ -486,7 +486,7 @@ fn default_grants() -> BTreeSet<(PrincipalAid, OperationPermission)> {
     ])
 }
 
-async fn await_vault_ready(vault: &RemoteRef<Vault, DelegatedIdentity>) {
+async fn await_vault_ready(vault: &RemoteRef<Vault>) {
     let probe = vault.clone().with_timeout(SHORT_TIMEOUT);
     loop {
         match probe.balance().await {
@@ -500,56 +500,53 @@ async fn await_vault_ready(vault: &RemoteRef<Vault, DelegatedIdentity>) {
     }
 }
 
-type TargetApp = RunningApp<
-    (bombay::remote::Exposed<Vault>, ()),
-    (),
-    bombay::remote::ConfiguredIdentity<DelegatedIdentity>,
->;
-type PeerApp = RunningApp<(), (), bombay::remote::ConfiguredIdentity<DelegatedIdentity>>;
+/// A running target and the vault it exposes.
+struct VaultNode {
+    app: RunningApp,
+    vault: ActorRef<Vault>,
+}
 
 async fn start_target(
     node: &str,
     listen_addr: String,
     grants: BTreeSet<(PrincipalAid, OperationPermission)>,
     observed: Arc<Mutex<Vec<ObservedInbound>>>,
-) -> TargetApp {
-    App::new()
+) -> VaultNode {
+    let mut app = App::begin()
         .test_identity(
             DelegatedIdentity::new(
                 node,
-                Network::peer(
-                    Some(endpoints(&Holder::Recipient, vec![listen_addr])),
-                    None,
-                    deployment_roots(),
-                ),
+                Network::peer(Some(endpoints(vec![listen_addr])), None),
                 grants,
             )
             .with_observed(observed),
         )
-        .actor(Vault::default().expose())
-        .start()
+        .open()
         .await
-        .expect_started("target starts")
+        .expect_started("target starts");
+    let vault = app
+        .actor(Vault::default().expose())
+        .await
+        .expect_started("target starts");
+    let app = app.ready().await.expect_started("target starts");
+    VaultNode { app, vault }
 }
 
 async fn start_caller(
     node: &str,
     connect_addr: String,
     grants: BTreeSet<(PrincipalAid, OperationPermission)>,
-) -> PeerApp {
-    App::new()
+) -> RunningApp {
+    let app = App::begin()
         .test_identity(DelegatedIdentity::new(
             node,
-            Network::peer(
-                None,
-                Some(endpoints(&Holder::Caller, vec![connect_addr])),
-                deployment_roots(),
-            ),
+            Network::peer(None, Some(endpoints(vec![connect_addr]))),
             grants,
         ))
-        .start()
+        .open()
         .await
-        .expect_started("caller starts")
+        .expect_started("caller starts");
+    app.ready().await.expect_started("caller starts")
 }
 
 async fn start_gateway(
@@ -559,23 +556,23 @@ async fn start_gateway(
     config: Option<ForwardingConfig>,
     policy: GatewayPolicy,
     refusals: Arc<AtomicUsize>,
-) -> PeerApp {
+) -> RunningApp {
     let identity = DelegatedIdentity::new(
         GATEWAY_AID,
         Network::peer(
-            Some(endpoints(&Holder::Router, vec![listen_addr])),
-            Some(endpoints(&Holder::Caller, connect_addrs)),
-            deployment_roots(),
+            Some(endpoints(vec![listen_addr])),
+            Some(endpoints(connect_addrs)),
         ),
         grants,
     )
     .with_policy(policy, refusals);
-    let app = App::new().test_identity(identity);
-    match config {
-        Some(cfg) => app.with_forwarding(cfg).start().await,
-        None => app.start().await,
+    let app = App::begin().test_identity(identity);
+    let app = match config {
+        Some(cfg) => app.with_forwarding(cfg).open().await,
+        None => app.open().await,
     }
-    .expect_started("gateway starts")
+    .expect_started("gateway starts");
+    app.ready().await.expect_started("gateway starts")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -631,7 +628,7 @@ async fn direct_call_and_disabled_gateway_are_unreachable_without_direct_link() 
 
         caller.shutdown().await.expect("caller retires");
         non_gateway.shutdown().await.expect("non-gateway retires");
-        target.shutdown().await.expect("target retires");
+        target.app.shutdown().await.expect("target retires");
     })
     .await
     .expect("physical isolation test finishes in bound");
@@ -651,20 +648,20 @@ async fn three_node_mtls_forwarding_enforces_caller_delegation_and_permissions()
             Arc::clone(&observed),
         )
         .await;
-        let gateway = App::new()
+        let gateway = App::begin()
             .test_identity(DelegatedIdentity::new(
                 GATEWAY_AID,
                 Network::peer(
-                    Some(endpoints(&Holder::Router, vec![gw_addr.clone()])),
-                    Some(endpoints(&Holder::Caller, vec![target_addr])),
-                    deployment_roots(),
+                    Some(endpoints(vec![gw_addr.clone()])),
+                    Some(endpoints(vec![target_addr])),
                 ),
                 grants.clone(),
             ))
             .enable_forwarding()
-            .start()
+            .open()
             .await
             .expect_started("gateway starts");
+        let gateway = gateway.ready().await.expect_started("gateway starts");
         let caller = start_caller(CALLER_AID, gw_addr.clone(), grants.clone()).await;
         let admin = start_caller(ADMIN_AID, gw_addr, grants).await;
 
@@ -711,14 +708,7 @@ async fn three_node_mtls_forwarding_enforces_caller_delegation_and_permissions()
             ),
             "caller must not inherit gateway Administer authority: {denied_admin:?}"
         );
-        assert_eq!(
-            target
-                .actor::<Vault, _>()
-                .balance()
-                .await
-                .expect("local balance"),
-            5
-        );
+        assert_eq!(target.vault.balance().await.expect("local balance"), 5);
 
         let halted = admin_vault.halt().await.expect("admin Stop succeeds");
         assert_eq!(halted, 5);
@@ -727,19 +717,12 @@ async fn three_node_mtls_forwarding_enforces_caller_delegation_and_permissions()
             .await
             .expect("admin Administer succeeds");
         assert_eq!(reset, 42);
-        assert_eq!(
-            target
-                .actor::<Vault, _>()
-                .balance()
-                .await
-                .expect("local balance"),
-            42
-        );
+        assert_eq!(target.vault.balance().await.expect("local balance"), 42);
 
         caller.shutdown().await.expect("caller retires");
         admin.shutdown().await.expect("admin retires");
         gateway.shutdown().await.expect("gateway retires");
-        target.shutdown().await.expect("target retires");
+        target.app.shutdown().await.expect("target retires");
     })
     .await
     .expect("three-node delegation test finishes in bound");
@@ -803,16 +786,12 @@ async fn gateway_policy_refusal_drops_unanswered_never_fabricating_denial() {
             refusals.load(Ordering::Acquire) >= 1,
             "forwarded request must have reached authorize_forwarding"
         );
-        let balance = target
-            .actor::<Vault, _>()
-            .balance()
-            .await
-            .expect("local balance");
+        let balance = target.vault.balance().await.expect("local balance");
         assert_eq!(balance, 0);
 
         caller.shutdown().await.expect("caller retires");
         policy_gw.shutdown().await.expect("policy gateway retires");
-        target.shutdown().await.expect("target retires");
+        target.app.shutdown().await.expect("target retires");
     })
     .await
     .expect("gateway policy test finishes in bound");
@@ -865,7 +844,7 @@ async fn two_hop_gateway_routes_same_sequence_to_distinct_targets_and_recovers_a
         assert_eq!(t2_balance, 22);
 
         // Shut down target_one -> next call ends Uncertain and clears cached route runtimes.
-        target_one.shutdown().await.expect("target one retires");
+        target_one.app.shutdown().await.expect("target one retires");
         let lost = ref_one.clone().with_timeout(SHORT_TIMEOUT).deposit(1).await;
         assert!(
             matches!(
@@ -891,10 +870,11 @@ async fn two_hop_gateway_routes_same_sequence_to_distinct_targets_and_recovers_a
         caller.shutdown().await.expect("caller retires");
         gateway.shutdown().await.expect("gateway retires");
         target_one_restarted
+            .app
             .shutdown()
             .await
             .expect("restarted target one retires");
-        target_two.shutdown().await.expect("target two retires");
+        target_two.app.shutdown().await.expect("target two retires");
     })
     .await
     .expect("multi-target and restart recovery test finishes in bound");

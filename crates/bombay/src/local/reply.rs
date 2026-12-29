@@ -15,14 +15,25 @@ use behavior_actors::ReplySink;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// One caller's non-cloneable publication capability for a correlated call.
 ///
 /// A responder answers by emitting [`Reply::respond`] or [`Reply::decline`]
-/// in its actions. Dropping or retaining an unused token publishes nothing
-/// and never wakes the caller, whose call then stays pending.
+/// in its actions. Dropping the token of a call declines that call. Retaining
+/// it leaves the call pending.
 pub struct Reply<Value> {
-    publish: Publisher<Option<Value>>,
+    publish: Option<Publisher<Option<Value>>>,
+    unused: Unused,
+}
+
+/// What dropping an unpublished token tells whoever awaits it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Unused {
+    /// The awaited value may never come, and its absence reports nothing.
+    Silent,
+    /// The awaited answer can no longer come.
+    Declines,
 }
 
 /// One terminal answer for a correlated call, interpreted outside the fold.
@@ -51,8 +62,21 @@ impl<Value> Reply<Value> {
 }
 
 impl<Value> ReplyToCaller<Value> {
-    pub(crate) fn publish(self) {
-        self.reply.publish.complete(self.value);
+    pub(crate) fn publish(mut self) {
+        if let Some(publish) = self.reply.publish.take() {
+            publish.complete(self.value);
+        }
+    }
+}
+
+impl<Value> Drop for Reply<Value> {
+    fn drop(&mut self) {
+        if let (Some(publish), Unused::Declines) = (self.publish.take(), self.unused) {
+            // This drop can run while a failed transition unwinds; a caller's
+            // panicking waker must not turn that into a double panic.
+            let publication = catch_unwind(AssertUnwindSafe(|| publish.complete(None)));
+            drop(publication);
+        }
     }
 }
 
@@ -191,10 +215,26 @@ pub(crate) struct AwaitedReply<Value> {
     observation: AffineObservation<Option<Value>>,
 }
 
-/// Open one fresh correlation slot for a single call attempt.
+/// Open one fresh slot for a report that may never come, such as a refusal
+/// decided after admission.
 pub(crate) fn correlate<Value>() -> (Reply<Value>, AwaitedReply<Value>) {
+    open_slot(Unused::Silent)
+}
+
+/// Open one fresh slot for the answer of a single call attempt.
+pub(crate) fn correlate_call<Value>() -> (Reply<Value>, AwaitedReply<Value>) {
+    open_slot(Unused::Declines)
+}
+
+fn open_slot<Value>(unused: Unused) -> (Reply<Value>, AwaitedReply<Value>) {
     let (publish, observation) = affine_pair();
-    (Reply { publish }, AwaitedReply { observation })
+    (
+        Reply {
+            publish: Some(publish),
+            unused,
+        },
+        AwaitedReply { observation },
+    )
 }
 
 impl<Value> AwaitedReply<Value> {

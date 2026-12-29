@@ -112,7 +112,8 @@ mod stopped_child {
         .shutdown_phase(SystemChild::SelfStopping)
         .shutdown_phase(SystemChild::Steady)
         .finish();
-        let mut app = App::new().start().await.expect("the application starts");
+        let app = App::begin().open().await.expect("the application starts");
+        let mut app = app.ready().await.expect("the application starts");
         let root = app.launch(system).await.expect("the system launches");
         tokio::time::sleep(Duration::from_millis(300)).await;
         let termination = root.termination();
@@ -319,7 +320,8 @@ mod repeated_request {
         let repeated = creations.issue().expect("first creation ID");
         let other = creations.issue().expect("second creation ID");
         let (reported, reports) = mpsc::sync_channel(1);
-        let mut app = App::new().start().await.expect("the application starts");
+        let app = App::begin().open().await.expect("the application starts");
+        let mut app = app.ready().await.expect("the application starts");
         let root = app
             .launch(
                 Repeater {

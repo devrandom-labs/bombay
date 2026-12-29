@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedRecipient, Here, Inside,
+    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedRecipient,
     InterpreterRequests, MessageProtocol, Never, NoBirths, Protocol, User,
 };
 use behavior_actors::StopOnShutdown;
@@ -34,31 +34,26 @@ use foldhash::fast::RandomState;
 
 use super::actor::{
     ActorRef, FlowCalls, LocalCallError, LocalClient, LocalTrySendError, MessageOf, MethodCalls,
-    ProtocolOf, RegisteredActor, closed,
+    ProtocolOf, RegisteredActor, closed, takes_single_calls,
 };
 use super::answer::{Answer, SyncPublish};
 use super::custody::NodeVitalSigns;
-use super::identity::ApplicationIdentity;
+use super::identity::AppIdentity;
 use super::inspect::ActorNodeKind;
 use super::pool::{OverloadPolicy, pool_recovery, queue_dwell};
 use super::pool_job::{PoolJob, PoolRefusal, PoolWorker, RestartPoolWorker, settle_each};
 use super::pool_lifecycle::{RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle};
 use super::rate_limited::{FlowOf, Gated, RateLimit, RateLimited, RateRoute};
-use super::registration::{
-    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
+use super::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
 use super::root::{LaunchError, LaunchOn, Outermost, RootHost, ShutdownLane, start_root_with_host};
 use super::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
 use super::supervision::{SettledSupervisor, Supervised};
 use super::vital_signs::PoolVitalSigns;
-use super::{AppIdentity, Custody, RunningApp, actor_name};
+use super::{Custody, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::exact_endpoint;
 use crate::local::reply::Reply;
 use crate::topology::AppSpaces;
-
-/// [`Registration`] kind of a keyed worker pool.
-pub enum KeyedPoolRegistration {}
 
 /// One method actor run as several workers with per-worker bounded queues and
 /// generation-exact affinity for a bounded keyspace.
@@ -289,9 +284,8 @@ impl<Key> RoleSelector<Key> {
 
 impl<Key: Hash> SelectRole<Key, usize> for RoleSelector<Key> {
     fn select(&self, key: &Key) -> usize {
-        usize::try_from(self.hasher.hash_one(key) % self.workers).unwrap_or_else(|_wide| {
-            unreachable!("a remainder is below the worker count, which came from a usize")
-        })
+        usize::try_from(self.hasher.hash_one(key) % self.workers)
+            .expect("a remainder is below the worker count, which came from a usize")
     }
 }
 
@@ -301,11 +295,6 @@ pub(crate) struct KeyedPoolRoute<Key, Call> {
     outcomes: EstablishedRecipient<MessageProtocol<MailAddr, KeyedPoolOutcome<Key, Call>>>,
     overload: OverloadPolicy,
     signs: Arc<PoolVitalSigns>,
-    #[cfg_attr(
-        not(feature = "remote"),
-        allow(dead_code, reason = "read by remote .expose_keyed() responders")
-    )]
-    allocations: ApplicationAddresses,
 }
 
 impl<Key, Call> Clone for KeyedPoolRoute<Key, Call> {
@@ -315,17 +304,16 @@ impl<Key, Call> Clone for KeyedPoolRoute<Key, Call> {
             outcomes: self.outcomes.clone(),
             overload: self.overload,
             signs: Arc::clone(&self.signs),
-            allocations: self.allocations.clone(),
         }
     }
 }
 
 /// The call of a submission the pool's mailbox gave back.
 fn submitted_call<Key, Call>(command: KeyedPoolCommand<Key, Call>) -> Call {
-    let Some(job) = command.into_payload() else {
-        unreachable!("a keyed route sends submissions only, and a mailbox returns them whole")
-    };
-    job.into_call()
+    command
+        .into_payload()
+        .expect("a mailbox returns the submission it was given")
+        .into_call()
 }
 
 impl<Key, Call> KeyedPoolRoute<Key, Call>
@@ -563,33 +551,6 @@ fn settle_unread_submissions<Key, Call>(
     });
 }
 
-/// Started keyed pool kept in the application's registration list.
-pub(crate) struct StartedKeyedPool<Actor: RegisteredActor, Key> {
-    route: KeyedPoolRoute<Key, MessageOf<Actor>>,
-    gate: KeyedGate<Key, MessageOf<Actor>>,
-    actor: PhantomData<fn() -> Actor>,
-}
-
-impl<Actor: RegisteredActor, Key> StartedKeyedPool<Actor, Key> {
-    #[cfg(feature = "remote")]
-    pub(crate) const fn allocations(&self) -> &ApplicationAddresses {
-        &self.route.allocations
-    }
-}
-
-impl<Actor, Key, Store, Identity> Registration<Store, Identity, KeyedPoolRegistration>
-    for KeyedPooled<Actor, Key>
-where
-    Self: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
-    Identity: ApplicationIdentity,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self::Entry {
-        self
-    }
-}
-
 /// What a [`KeyedPooled`] needs before it can start.
 struct KeyedPoolLimits {
     workers: NonZeroUsize,
@@ -612,16 +573,6 @@ impl<Actor: 'static, Key> KeyedPooled<Actor, Key> {
     }
 }
 
-impl<Actor, Key> RegistrationSlot for KeyedPooled<Actor, Key>
-where
-    Actor: MethodCalls + RegisteredActor + Clone,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-{
-    type Key = Actor;
-    type Started = StartedKeyedPool<Actor, Key>;
-    type Start = Standalone;
-}
-
 /// The keyed pools the runtime can start.
 pub(crate) trait LaunchKeyedPool<Key>: MethodCalls + RegisteredActor + Clone {
     /// Start the keyed pool `plan` describes and the actor that settles its
@@ -629,7 +580,7 @@ pub(crate) trait LaunchKeyedPool<Key>: MethodCalls + RegisteredActor + Clone {
     fn launch(
         plan: KeyedPooled<Self, Key>,
         custody: &mut Custody,
-    ) -> impl Future<Output = Result<StartedKeyedPool<Self, Key>, StartupRefusal>> + Send + '_;
+    ) -> impl Future<Output = Result<KeyedPoolRef<Self, Key>, StartupRefusal>> + Send + '_;
 }
 
 impl<Actor, Key> LaunchKeyedPool<Key> for Actor
@@ -646,7 +597,8 @@ where
     async fn launch(
         plan: KeyedPooled<Actor, Key>,
         custody: &mut Custody,
-    ) -> Result<StartedKeyedPool<Actor, Key>, StartupRefusal> {
+    ) -> Result<KeyedPoolRef<Actor, Key>, StartupRefusal> {
+        const { takes_single_calls::<Actor>() };
         let actor = actor_name::<Actor>();
         let KeyedPoolLimits {
             workers,
@@ -666,9 +618,8 @@ where
         } = plan;
         let startup = StartupLimit::new(workers.get())
             .map_err(|_zero| StartupRefusal::NoWorkers { actor })?;
-        let Ok(bindings) = BindingCapacity::new(raw_bindings.get()) else {
-            unreachable!("NonZeroUsize guarantees a positive binding capacity")
-        };
+        let bindings = BindingCapacity::new(raw_bindings.get())
+            .expect("a NonZeroUsize is a positive binding capacity");
         // Each role is one worker with its own queue.
         let backlog = overload.backlog(backlog, 1, custody.host());
         let held = backlog
@@ -719,7 +670,6 @@ where
             outcomes,
             overload,
             signs: Arc::clone(&signs),
-            allocations: custody.host().allocations.clone(),
         };
         custody.track(root.running.reported_as(NodeVitalSigns::Pool {
             kind: ActorNodeKind::KeyedPool {
@@ -729,12 +679,22 @@ where
             },
             signs,
         }));
-        Ok(StartedKeyedPool {
+        Ok(KeyedPoolRef {
             route,
             gate: KeyedGate::Ungated,
+            allocations: custody.host().allocations.clone(),
             actor: PhantomData,
         })
     }
+}
+
+impl<Actor, Key, Identity> Registration<Identity> for KeyedPooled<Actor, Key>
+where
+    Actor: LaunchKeyedPool<Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    Identity: AppIdentity,
+{
+    type Started = KeyedPoolRef<Actor, Key>;
 }
 
 impl<Actor, Key, Identity> StartEntry<Identity> for KeyedPooled<Actor, Key>
@@ -743,6 +703,10 @@ where
     Key: Ord + Hash + Clone + Send + Sync + 'static,
     Identity: AppIdentity,
 {
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<Actor>()]
+    }
+
     fn check(&self) -> Result<(), StartupRefusal> {
         self.limits().map(|_limits| ())
     }
@@ -750,7 +714,7 @@ where
     async fn start(
         self,
         custody: &mut Custody,
-        _identity: &Identity::Running,
+        _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
         Actor::launch(self, custody).await
     }
@@ -784,28 +748,17 @@ impl<Actor, Key> KeyedPooled<Actor, Key> {
     }
 }
 
-impl<Actor, Key, Select, Store, Identity> Registration<Store, Identity, KeyedPoolRegistration>
+impl<Actor, Key, Part, Select, Identity> Registration<Identity>
     for RateLimited<KeyedPooled<Actor, Key>, Select>
 where
-    Self: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
-    Identity: ApplicationIdentity,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self::Entry {
-        self
-    }
-}
-
-impl<Actor, Key, Select> RegistrationSlot for RateLimited<KeyedPooled<Actor, Key>, Select>
-where
-    Actor: MethodCalls + RegisteredActor + Clone,
+    Actor: LaunchKeyedPool<Key>,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    Select: Send + 'static,
+    Part: Clone + Eq + Hash + Send + 'static,
+    Select: Fn(&Actor::Call) -> Part + Send + Sync + 'static,
+    Identity: AppIdentity,
 {
-    type Key = Actor;
-    type Started = StartedKeyedPool<Actor, Key>;
-    type Start = Standalone;
+    type Started = KeyedPoolRef<Actor, Key>;
 }
 
 impl<Actor, Key, Part, Select, Identity> StartEntry<Identity>
@@ -818,6 +771,10 @@ where
     Select: Fn(&Actor::Call) -> Part + Send + Sync + 'static,
     Identity: AppIdentity,
 {
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<Actor>()]
+    }
+
     fn check(&self) -> Result<(), StartupRefusal> {
         self.target().limits().map(|_limits| ())
     }
@@ -825,7 +782,7 @@ where
     async fn start(
         self,
         custody: &mut Custody,
-        _identity: &Identity::Running,
+        _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
         let RateLimit {
             target,
@@ -834,72 +791,10 @@ where
         } = self.into_parts();
         let started = Actor::launch(target, custody).await?;
         let limiter = RateRoute::start::<Actor, _, _>(policy, partition, custody).await?;
-        Ok(StartedKeyedPool {
+        Ok(KeyedPoolRef {
             gate: KeyedGate::RateLimited(limiter),
             ..started
         })
-    }
-}
-
-/// Static lookup witness for a registered keyed pool on [`RunningApp`].
-#[diagnostic::on_unimplemented(
-    message = "keyed pool for `{Actor}` with key `{Key}` was not registered on this `App`",
-    label = "no keyed pool for `{Actor}` with key `{Key}` is among these registrations",
-    note = "register it with `App::new().actor(actor.keyed_workers::<Key>(count))` before `start`"
-)]
-#[allow(
-    private_bounds,
-    reason = "only the runtime reads a started keyed pool out of the registration list"
-)]
-pub trait HasKeyedPool<Actor, Key, Index>: SelectKeyedPool<Actor, Key, Index>
-where
-    Actor: MethodCalls + RegisteredActor,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-{
-}
-
-impl<Actor, Key, Index, Actors> HasKeyedPool<Actor, Key, Index> for Actors
-where
-    Actor: MethodCalls + RegisteredActor,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-    Actors: SelectKeyedPool<Actor, Key, Index>,
-{
-}
-
-#[diagnostic::on_unimplemented(
-    message = "keyed pool for `{Actor}` with key `{Key}` was not registered on this `App`",
-    label = "no keyed pool for `{Actor}` with key `{Key}` is among these registrations",
-    note = "register it with `App::new().actor(actor.keyed_workers::<Key>(count))` before `start`"
-)]
-pub(crate) trait SelectKeyedPool<Actor, Key, Index>: StartRegistrations
-where
-    Actor: MethodCalls + RegisteredActor,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-{
-    fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key>;
-}
-
-impl<Actor, Key, Slot, Older> SelectKeyedPool<Actor, Key, Here> for (Slot, Older)
-where
-    Actor: MethodCalls + RegisteredActor,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-    Slot: RegistrationSlot<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
-    Older: StartRegistrations,
-{
-    fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key> {
-        &running.0
-    }
-}
-
-impl<Actor, Key, Index, Slot, Older> SelectKeyedPool<Actor, Key, Inside<Index>> for (Slot, Older)
-where
-    Actor: MethodCalls + RegisteredActor,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-    Slot: RegistrationSlot,
-    Older: SelectKeyedPool<Actor, Key, Index>,
-{
-    fn started(running: &Self::Running) -> &StartedKeyedPool<Actor, Key> {
-        Older::started(&running.1)
     }
 }
 
@@ -909,20 +804,6 @@ pub struct KeyedPoolRef<Actor: RegisteredActor, Key> {
     gate: KeyedGate<Key, MessageOf<Actor>>,
     allocations: ApplicationAddresses,
     actor: PhantomData<fn() -> Actor>,
-}
-
-impl<Actor: RegisteredActor, Key> KeyedPoolRef<Actor, Key> {
-    pub(crate) fn from_started(
-        started: &StartedKeyedPool<Actor, Key>,
-        allocations: ApplicationAddresses,
-    ) -> Self {
-        Self {
-            route: started.route.clone(),
-            gate: started.gate.clone(),
-            allocations,
-            actor: PhantomData,
-        }
-    }
 }
 
 impl<Actor: RegisteredActor, Key> Clone for KeyedPoolRef<Actor, Key> {
@@ -971,36 +852,13 @@ where
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
-    /// The typed handle of a registered keyed worker pool.
-    ///
-    /// Name the actor and key type in the binding and the compiler infers the
-    /// rest: `let shards: KeyedPoolRef<Shard, String> = app.keyed_pool();`.
-    /// Looking up an unregistered keyed pool or the wrong key type does not
-    /// compile.
-    #[must_use]
-    pub fn keyed_pool<Actor, Key, Index>(&self) -> KeyedPoolRef<Actor, Key>
-    where
-        Actor: MethodCalls + RegisteredActor,
-        Key: Ord + Hash + Clone + Send + Sync + 'static,
-        Actors: HasKeyedPool<Actor, Key, Index>,
-    {
-        let started = <Actors as SelectKeyedPool<Actor, Key, Index>>::started(&self.actors);
-        KeyedPoolRef::from_started(started, self.custody.host().allocations.clone())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use core::num::{NonZeroU64, NonZeroUsize};
 
     use behavior_actors::pool::router::SelectRole as _;
 
-    use super::{KeyedPoolRef, KeyedPooled, MethodCalls, RoleSelector};
+    use super::{KeyedPooled, MethodCalls, RoleSelector};
     use crate::application::actor::{LocalCallError, LocalTrySendError};
     use crate::application::calls;
     use crate::application::{App, MailboxCapacity};
@@ -1044,13 +902,16 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_refused_attempt_returns_its_call_and_admits_later_ones() {
-        let app = App::new()
+        let mut app = App::begin()
             .mailbox_capacity(MailboxCapacity::new(1).expect("one slot is a valid capacity"))
-            .actor(Sink.keyed_workers::<u8>(1))
-            .start()
+            .open()
             .await
-            .expect("the application starts");
-        let pool: KeyedPoolRef<Sink, u8> = app.keyed_pool();
+            .expect("the application opens");
+        let pool = app
+            .actor(Sink.keyed_workers::<u8>(1))
+            .await
+            .expect("the pool starts");
+        let app = app.ready().await.expect("the application runs");
         let sink = pool.for_key(7);
         // One requested slot rounds up to the runtime minimum of two.
         for _admitted in 0..2 {
@@ -1075,12 +936,9 @@ mod tests {
         let registration: KeyedPooled<Sink, u8> = Sink
             .keyed_workers::<u8>(1)
             .bindings(NonZeroUsize::new(2).expect("two bindings"));
-        let app = App::new()
-            .actor(registration)
-            .start()
-            .await
-            .expect("the application starts");
-        let pool: KeyedPoolRef<Sink, u8> = app.keyed_pool();
+        let mut app = App::begin().open().await.expect("the application opens");
+        let pool = app.actor(registration).await.expect("the pool starts");
+        let app = app.ready().await.expect("the application runs");
         for key in 0..3 {
             let settled: Result<bool, LocalCallError> = pool.for_key(key).settled().await;
             assert!(matches!(settled, Ok(true)), "key {key} was refused");

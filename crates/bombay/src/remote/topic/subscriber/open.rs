@@ -1,15 +1,18 @@
 //! Opening a [`TopicSubscriber`] and the watchdog that undeclares it.
 
+use core::convert::Infallible;
 use core::error::Error;
-use core::future::IntoFuture as _;
+use core::future::{IntoFuture as _, pending};
 use core::marker::PhantomData;
 use core::time::Duration;
 use std::sync::{Arc, Weak};
 
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 use zenoh::pubsub::Subscriber;
+use zenoh::sample::Sample;
 
+use super::super::super::ingress::Charged;
 use super::super::super::key::QueryKey;
 use super::super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
 use super::super::subscriber_ingress::{TopicIngressShared, admit_filtered_sample};
@@ -17,20 +20,20 @@ use super::super::{
     RejectedTopicTask, TopicRegistrationError, TopicRevocationTarget, TopicTaskOwner,
     bounded_deadline, build_topic_authority_request, join_topic_entry,
 };
-use super::{NoCheckpoint, TopicSubscribeError, TopicSubscriber};
+use super::{NoCheckpoint, SubscribedRoute, TopicSubscribeError, TopicSubscriber};
 use crate::address::MailAddr;
 use crate::domain::wire::topic as wire_topic;
 use crate::observe::Observation;
 use crate::ports::topic::{
-    AuthorizationRefusal, ScopedActorId, SequenceExhausted, TopicCheckpoint, TopicCheckpointError,
-    TopicCheckpointPort, TopicCheckpointRevisionState, TopicCheckpointScope, TopicContract,
-    TopicIngressState, TopicName, TopicOperation, TopicProvenanceTracker, TopicSubscriberConfig,
+    AuthorizationRefusal, ScopedActorId, SequenceExhausted, SubscriberOverflowPolicy,
+    TopicCheckpoint, TopicCheckpointError, TopicCheckpointPort, TopicCheckpointRevisionState,
+    TopicCheckpointScope, TopicContract, TopicIngressState, TopicName, TopicOperation,
+    TopicProvenanceTracker, TopicSubscriberConfig,
 };
 use crate::termination::Termination;
 
 struct SubscriberWatchdogContext {
-    topic: TopicName,
-    contract: TopicContract,
+    route: SubscribedRoute,
     actor: ScopedActorId,
     owner_termination: Observation<Termination<MailAddr>>,
     shared: Arc<TopicIngressShared>,
@@ -49,8 +52,8 @@ fn evaluate_watchdog_tick<Id: MeshIdentity>(
     }
     let request = build_topic_authority_request(
         &mesh,
-        &context.topic,
-        context.contract,
+        &context.route.topic,
+        context.route.contract,
         TopicOperation::Subscribe,
         &context.actor,
     );
@@ -59,7 +62,7 @@ fn evaluate_watchdog_tick<Id: MeshIdentity>(
     }
     if mesh
         .identity_ref()
-        .authorize_topic_subscribe(mesh.caller_ref(), &context.topic)
+        .authorize_topic_subscribe(mesh.caller_ref(), &context.route.topic)
         .is_err()
     {
         return Some(TopicIngressState::Revoked(AuthorizationRefusal::Hosting));
@@ -76,12 +79,55 @@ async fn next_recheck_tick(ticker: &mut Option<tokio::time::Interval>) {
     }
 }
 
+/// Buffer the samples that pass every check, for as long as the subscription lasts. Without
+/// `unscreened` samples the buffer takes them as they arrive.
+async fn screen_samples<Id: MeshIdentity>(
+    mesh: &Weak<Mesh<Id>>,
+    context: &SubscriberWatchdogContext,
+    unscreened: Option<mpsc::Receiver<Charged<Sample>>>,
+) -> Infallible {
+    if let Some(mut unscreened) = unscreened {
+        while let Some(charged) = unscreened.recv().await {
+            let Some(mesh) = mesh.upgrade() else {
+                break;
+            };
+            // Receiving it checks it again: its authority may lapse while it is buffered.
+            if mesh
+                .verify_topic_sample(&context.route, &charged.original)
+                .await
+                .is_some()
+            {
+                context.shared.admit_screened(charged);
+            }
+        }
+    }
+    pending().await
+}
+
 async fn run_subscriber_watchdog<Id: MeshIdentity>(
     mesh: Weak<Mesh<Id>>,
     subscriber: Subscriber<()>,
     context: SubscriberWatchdogContext,
-    mut stop: oneshot::Receiver<()>,
+    unscreened: Option<mpsc::Receiver<Charged<Sample>>>,
+    stop: oneshot::Receiver<()>,
 ) -> Result<(), MeshCloseError> {
+    let terminal_reason = tokio::select! {
+        reason = subscription_end(&mesh, &context, stop) => reason,
+        never = screen_samples(&mesh, &context, unscreened) => match never {},
+    };
+    let _ended = context.shared.latch_terminal(terminal_reason);
+    subscriber
+        .undeclare()
+        .await
+        .map_err(MeshCloseError::Withdraw)
+}
+
+/// Wait until the subscription has to end, and say why.
+async fn subscription_end<Id: MeshIdentity>(
+    mesh: &Weak<Mesh<Id>>,
+    context: &SubscriberWatchdogContext,
+    mut stop: oneshot::Receiver<()>,
+) -> TopicIngressState {
     let owner_retired = context.owner_termination.clone().into_future();
     tokio::pin!(owner_retired);
     let mut ticker = context.recheck_interval.map(|duration| {
@@ -89,7 +135,7 @@ async fn run_subscriber_watchdog<Id: MeshIdentity>(
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         interval
     });
-    let terminal_reason = loop {
+    loop {
         if context.owner_termination.try_get().is_some() {
             break TopicIngressState::OwnerRetired;
         }
@@ -108,17 +154,12 @@ async fn run_subscriber_watchdog<Id: MeshIdentity>(
             _retired = &mut owner_retired => break TopicIngressState::OwnerRetired,
             () = &mut terminal_wait => {}
             () = next_recheck_tick(&mut ticker) => {
-                if let Some(reason) = evaluate_watchdog_tick(&mesh, &context) {
+                if let Some(reason) = evaluate_watchdog_tick(mesh, context) {
                     break reason;
                 }
             }
         }
-    };
-    let _ended = context.shared.latch_terminal(terminal_reason);
-    subscriber
-        .undeclare()
-        .await
-        .map_err(MeshCloseError::Withdraw)
+    }
 }
 
 pub(crate) struct TopicSubscriberOpenRequest {
@@ -203,6 +244,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
             request.config.capacity(),
             request.config.overflow_policy(),
         ));
+        // Only here does an overflow end the subscription, which no forged sample may do.
+        let unscreened = (request.config.overflow_policy()
+            == SubscriberOverflowPolicy::FailSubscription)
+            .then(|| shared.screen());
         let subscriber = self
             .declare_topic_subscriber(route_key, Arc::clone(&shared))
             .await?;
@@ -216,8 +261,11 @@ impl<Id: MeshIdentity> Mesh<Id> {
         );
         let (stop, stopped) = oneshot::channel();
         let watchdog_context = SubscriberWatchdogContext {
-            topic: request.topic.clone(),
-            contract,
+            route: SubscribedRoute {
+                topic: request.topic.clone(),
+                contract,
+                schema_version: request.config.schema_version(),
+            },
             actor: request.actor.clone(),
             owner_termination: request.owner_termination.clone(),
             shared: Arc::clone(&shared),
@@ -227,6 +275,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             Arc::downgrade(self),
             subscriber,
             watchdog_context,
+            unscreened,
             stopped,
         ));
         let owner = TopicTaskOwner {

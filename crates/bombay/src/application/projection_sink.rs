@@ -1,28 +1,22 @@
-//! External projection sinks hosted on an application's store ([`App::projection_sink`]).
+//! External projection sinks hosted on an application's store.
 
 use core::any::type_name;
 use core::convert::Infallible;
-use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
 use std::sync::Arc;
 
-use behavior::{Here, Inside};
 use mnesis_store::JsonCodec;
 use tokio::sync::{oneshot, watch};
 
-use super::custody::StoreClaim;
 use super::follower::{FaultReporting, FollowerEnd, LogFollower, start_follower};
 use super::identity::{AppIdentity, ApplicationIdentity};
 use super::projection::ProjectionRefusal;
-use super::registration::{
-    RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
-use super::startup_context::{DeferredEntryApp, HostedOn, StartupContext, StoreHosting};
-use super::subsystem::{BuiltBy, StartupBuilder};
-use super::{App, Custody, PreparedApp, RunningApp};
-use crate::durable::fault_escalation::needs_fault_withdrawal;
+use super::registration::{EntryKey, Registration, StartEntry, StartupError, StartupRefusal};
+use super::store_claim::StoreClaim;
+use super::store_state::HasStore;
+use super::{Custody, OpenApp};
 use crate::durable::mnesis_port::FamilyPort;
 use crate::durable::projection::worker::{FollowEnd, FollowGoal};
 use crate::durable::projection::{CheckpointId, StreamSelection};
@@ -30,14 +24,14 @@ use crate::durable::projection_sink::{
     ProjectionSink, ProjectionSinkBackend, ProjectionSinkCodec, ProjectionSinkHosting,
     ProjectionSinkWorker, SinkCatchUp, SinkRef,
 };
-use crate::durable::{ConfiguredStore, NoMigration, SharedError};
+use crate::durable::{ConfiguredStore, DurableStoreBackend, NoMigration, SharedError};
 use crate::ports::identity::ProtocolName;
 
-/// Compile-time lookup key for a hosted [`ProjectionSink`] `S`.
-pub struct ProjectionSinkSlotKey<S>(PhantomData<fn() -> S>);
+/// What an application deduplicates by: the [`ProjectionSink`] `S`.
+pub(crate) struct ProjectionSinkSlotKey<S>(PhantomData<fn() -> S>);
 
-/// One external projection sink registered by [`App::projection_sink`].
-pub struct HostedProjectionSink<
+/// One external projection sink, hosted on one store.
+pub(crate) struct HostedProjectionSink<
     S: ProjectionSink,
     Backend,
     Codec = JsonCodec,
@@ -77,20 +71,7 @@ where
     }
 }
 
-impl<S, Backend, Codec, Authority, Mig> fmt::Debug
-    for HostedProjectionSink<S, Backend, Codec, Authority, Mig>
-where
-    S: ProjectionSink,
-{
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HostedProjectionSink")
-            .field("hosting", &self.hosting)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<S, Backend, Codec, Authority, Mig> RegistrationSlot
+impl<S, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
     for HostedProjectionSink<S, Backend, Codec, Authority, Mig>
 where
     S: ProjectionSink,
@@ -98,10 +79,9 @@ where
     Codec: ProjectionSinkCodec<S>,
     Authority: Send + Sync + 'static,
     Mig: 'static,
+    Identity: AppIdentity,
 {
-    type Key = ProjectionSinkSlotKey<S>;
     type Started = SinkRef<S>;
-    type Start = Standalone;
 }
 
 impl<S, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
@@ -114,12 +94,12 @@ where
     Mig: 'static,
     Identity: AppIdentity,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        self.selection().map(drop)
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<ProjectionSinkSlotKey<S>>()]
     }
 
-    fn needs_fault_withdrawal(&self) -> bool {
-        needs_fault_withdrawal(self.store_family.fault_monitor.default_policy())
+    fn check(&self) -> Result<(), StartupRefusal> {
+        self.selection().map(drop)
     }
 
     fn store_claims(&self) -> Vec<StoreClaim> {
@@ -133,7 +113,7 @@ where
     async fn start(
         self,
         custody: &mut Custody,
-        _identity: &Identity::Running,
+        _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
         let streams = self.selection()?;
         let fault_monitor = Arc::clone(&self.store_family.fault_monitor);
@@ -323,245 +303,36 @@ where
     }
 }
 
-/// Registrations that host external projection sink `S` at position `Index`.
-#[diagnostic::on_unimplemented(
-    message = "projection sink `{S}` was not registered on this `App`",
-    label = "`{S}` is not among these registrations",
-    note = "register it with `App::new().store(store).projection_sink(...)` before `start`"
-)]
 #[allow(
     private_bounds,
-    reason = "only the runtime reads a started projection sink out of the registration list"
+    reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-pub trait HasProjectionSink<S: ProjectionSink, Index>: SelectProjectionSink<S, Index> {}
-
-impl<S: ProjectionSink, Index, Actors: SelectProjectionSink<S, Index>> HasProjectionSink<S, Index>
-    for Actors
-{
-}
-
-#[diagnostic::on_unimplemented(
-    message = "projection sink `{S}` was not registered on this `App`",
-    label = "`{S}` is not among these registrations",
-    note = "register it with `App::new().store(store).projection_sink(...)` before `start`"
-)]
-pub(crate) trait SelectProjectionSink<S: ProjectionSink, Index>: StartRegistrations {
-    fn projection_sink(running: &Self::Running) -> &SinkRef<S>;
-}
-
-impl<S, Slot, Older> SelectProjectionSink<S, Here> for (Slot, Older)
+impl<Backend, Codec, Authority, Mig, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
 where
-    S: ProjectionSink,
-    Slot: RegistrationSlot<Key = ProjectionSinkSlotKey<S>, Started = SinkRef<S>>,
-    Older: StartRegistrations,
-{
-    fn projection_sink(running: &Self::Running) -> &SinkRef<S> {
-        &running.0
-    }
-}
-
-impl<S, Index, Slot, Older> SelectProjectionSink<S, Inside<Index>> for (Slot, Older)
-where
-    S: ProjectionSink,
-    Slot: RegistrationSlot,
-    Older: SelectProjectionSink<S, Index>,
-{
-    fn projection_sink(running: &Self::Running) -> &SinkRef<S> {
-        Older::projection_sink(&running.1)
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> RunningApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// Obtain the [`SinkRef<S>`] handle for registered projection sink `S`.
-    #[must_use]
-    pub fn projection_sink<S, Index>(&self) -> SinkRef<S>
-    where
-        S: ProjectionSink,
-        Actors: HasProjectionSink<S, Index>,
-    {
-        Actors::projection_sink(&self.actors).clone()
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> PreparedApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// Obtain the [`SinkRef<S>`] handle for registered projection sink `S`, already caught up
-    /// unless it catches up [`SinkCatchUp::AfterExposure`].
-    #[must_use]
-    pub fn projection_sink<S, Index>(&self) -> SinkRef<S>
-    where
-        S: ProjectionSink,
-        Actors: HasProjectionSink<S, Index>,
-    {
-        self.inner.projection_sink::<S, Index>()
-    }
-}
-
-impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
-    StartupContext<'_, Actors, Store, Identity>
-{
-    /// Obtain the [`SinkRef<S>`] handle of an earlier registered projection sink `S`.
-    #[must_use]
-    pub fn projection_sink<S, Index>(&self) -> SinkRef<S>
-    where
-        S: ProjectionSink,
-        Actors: HasProjectionSink<S, Index>,
-    {
-        Actors::projection_sink(self.actors).clone()
-    }
-}
-
-impl<S, Backend, Codec, Authority, Mig>
-    HostedOn<ConfiguredStore<Backend, Codec, Authority, Mig>, ProjectionSinkHosting<S>>
-    for HostedProjectionSink<S, Backend, Codec, Authority, Mig>
-where
-    S: ProjectionSink,
-{
-    fn hosted(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: ProjectionSinkHosting<S>,
-    ) -> Self {
-        Self::new(store, hosting)
-    }
-}
-
-/// Application builder extended with one deferred [`App::projection_sink_with`]
-/// or [`App::projection_sink_built`] registration.
-pub type DeferredProjectionSinkApp<
-    Build,
-    S,
-    Backend,
-    Codec,
-    Actors,
-    Store,
-    Identity,
-    Authority = Infallible,
-    Mig = NoMigration,
-> = DeferredEntryApp<
-    Build,
-    StoreHosting,
-    HostedProjectionSink<S, Backend, Codec, Authority, Mig>,
-    Actors,
-    Store,
-    Identity,
->;
-
-type HostedSinkOnStore<S, Backend, Codec, Authority, Mig, Actors, Identity> = App<
-    (
-        HostedProjectionSink<S, Backend, Codec, Authority, Mig>,
-        Actors,
-    ),
-    ConfiguredStore<Backend, Codec, Authority, Mig>,
-    Identity,
->;
-
-type DeferredSinkOnStore<Build, S, Backend, Codec, Authority, Mig, Actors, Identity> =
-    DeferredProjectionSinkApp<
-        Build,
-        S,
-        Backend,
-        Codec,
-        Actors,
-        ConfiguredStore<Backend, Codec, Authority, Mig>,
-        Identity,
-        Authority,
-        Mig,
-    >;
-
-impl<Actors, Backend, Codec, Authority, Mig, Identity>
-    App<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
-where
-    Backend: ProjectionSinkBackend,
+    Backend: DurableStoreBackend,
+    Codec: Send + Sync + 'static,
     Authority: Send + Sync + 'static,
     Mig: 'static,
+    IdentityState: ApplicationIdentity,
 {
     /// Host an external at-least-once [`ProjectionSink`] following `$all` with
     /// `O(1)` RAM watermark custody.
-    pub fn projection_sink<S>(
-        self,
+    ///
+    /// It returns once the sink caught up, unless the sink catches up
+    /// [`SinkCatchUp::AfterExposure`]: then [`OpenApp::ready`] waits for it.
+    ///
+    /// # Errors
+    /// As [`OpenApp::actor`].
+    pub async fn projection_sink<S>(
+        &mut self,
         hosting: ProjectionSinkHosting<S>,
-    ) -> HostedSinkOnStore<S, Backend, Codec, Authority, Mig, Actors, Identity>
+    ) -> Result<SinkRef<S>, StartupError>
     where
         S: ProjectionSink,
         Codec: ProjectionSinkCodec<S>,
     {
-        App {
-            actors: (HostedProjectionSink::new(&self.store, hosting), self.actors),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-
-    /// [`Self::projection_sink`], built from a [`StartupContext`] over earlier registrations.
-    pub fn projection_sink_with<S, Build>(
-        self,
-        build: Build,
-    ) -> DeferredSinkOnStore<Build, S, Backend, Codec, Authority, Mig, Actors, Identity>
-    where
-        S: ProjectionSink,
-        Codec: ProjectionSinkCodec<S>,
-        Actors: Registrations<Identity>,
-        Identity: ApplicationIdentity,
-        Build: FnOnce(
-                &StartupContext<
-                    '_,
-                    <Actors as Registrations<Identity>>::Entries,
-                    ConfiguredStore<Backend, Codec, Authority, Mig>,
-                    Identity,
-                >,
-            ) -> ProjectionSinkHosting<S>
-            + Send
-            + 'static,
-    {
-        self.deferred_entry(build)
-    }
-
-    /// [`Self::projection_sink`], built by a named [`StartupBuilder`].
-    pub fn projection_sink_built<S, Builder, Indices>(
-        self,
-        builder: Builder,
-    ) -> DeferredSinkOnStore<
-        BuiltBy<Builder, Indices>,
-        S,
-        Backend,
-        Codec,
-        Authority,
-        Mig,
-        Actors,
-        Identity,
-    >
-    where
-        S: ProjectionSink,
-        Codec: ProjectionSinkCodec<S>,
-        Actors: Registrations<Identity>,
-        Identity: ApplicationIdentity,
-        Builder: StartupBuilder<
-                Actors,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-                Indices,
-                Registration = ProjectionSinkHosting<S>,
-            >,
-        Indices: 'static,
-    {
-        self.deferred_entry(BuiltBy::new(builder))
+        let hosted = HostedProjectionSink::new(&self.store.configured, hosting);
+        self.start(hosted).await
     }
 }

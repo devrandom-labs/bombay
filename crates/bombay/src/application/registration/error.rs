@@ -1,5 +1,5 @@
-//! Why an application did not start: one registration's refusal, and the error
-//! `App::start` returns once the registrations started before it have retired.
+//! Why an application did not start: one registration's refusal, and the error the
+//! application returns once everything started before it has retired.
 
 use core::num::NonZeroUsize;
 
@@ -18,7 +18,7 @@ use super::super::saga::SagaRefusal;
 #[cfg(feature = "durable")]
 use super::super::state_table::StateTableRefusal;
 #[cfg(feature = "durable")]
-use crate::durable::SharedError;
+use crate::durable::{ShardMetaError, SharedError};
 use crate::entity::EntityCapacityError;
 use crate::launch::LaunchPhase;
 use crate::local::mailbox::MailboxCapacityError;
@@ -92,6 +92,9 @@ pub(crate) enum StartupRefusal {
     Stopped {
         actor: &'static str,
     },
+    /// An exposed actor cannot be served under its protocol name.
+    #[cfg(feature = "remote")]
+    Mesh(MeshStartupError),
     #[cfg(feature = "remote")]
     TopicPublisher {
         topic: TopicName,
@@ -180,6 +183,8 @@ impl StartupRefusal {
             },
             Self::Stopped { actor } => StartupError::Stopped { actor, started },
             #[cfg(feature = "remote")]
+            Self::Mesh(error) => StartupError::Mesh { error, started },
+            #[cfg(feature = "remote")]
             Self::TopicPublisher { topic, error } => StartupError::TopicPublisher {
                 topic,
                 error,
@@ -203,20 +208,22 @@ impl StartupRefusal {
 /// [`RetiredActor::join_error`](crate::RetiredActor::join_error).
 #[derive(Debug, thiserror::Error)]
 pub enum StartupError {
-    /// `App::start` was awaited outside a Tokio runtime; nothing was started.
-    #[error("the application was started outside a Tokio runtime")]
+    /// The application was opened outside a Tokio runtime; nothing was started.
+    #[error("the application was opened outside a Tokio runtime")]
     NoRuntime(#[source] TryCurrentError),
-    /// The same actor or aggregate type was registered twice; nothing was
-    /// started.
+    /// An earlier registration was refused, or its future was dropped, and everything
+    /// that had started was retired.
+    #[error("the application was already rolled back")]
+    RolledBack,
+    /// The same actor or aggregate type was registered twice.
     #[error("actor `{actor}` is registered more than once")]
     DuplicateActor {
         /// The registered actor's type name.
         actor: &'static str,
-        /// Empty: the registrations are checked before anything starts.
+        /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
-    /// Two aggregates registered on the same store share one stream key space;
-    /// nothing was started.
+    /// Two aggregates registered on the same store share one stream key space.
     #[cfg(feature = "durable")]
     #[error(
         "aggregates `{first}` and `{second}` share one stream key space; isolate each with `.family(..)` or `.namespace(..)`"
@@ -226,7 +233,7 @@ pub enum StartupError {
         first: &'static str,
         /// The conflicting aggregate's type name.
         second: &'static str,
-        /// Empty: the registrations are checked before anything starts.
+        /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
     /// A projection could not load its checkpoint or fold the log's backlog.
@@ -268,7 +275,7 @@ pub enum StartupError {
         started: ShutdownReport,
     },
     /// Two registrations claim the same durable state table key (either two
-    /// `App::state_table` registrations or a state table also owned by a
+    /// `OpenApp::state_table` registrations or a state table also owned by a
     /// `TableProjector`).
     #[cfg(feature = "durable")]
     #[error(
@@ -307,6 +314,24 @@ pub enum StartupError {
         /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
+    #[cfg(feature = "durable")]
+    #[error("durable state `{state}` cannot use its store: {error}")]
+    ShardLayout {
+        state: &'static str,
+        #[source]
+        error: ShardMetaError,
+        started: ShutdownReport,
+    },
+    /// The store is an unsharded singleton, or another family configured the group
+    /// differently.
+    #[cfg(feature = "durable")]
+    #[error("durable family `{state}` cannot join its shard group: {error}")]
+    ShardGroup {
+        state: &'static str,
+        #[source]
+        error: SharedError,
+        started: ShutdownReport,
+    },
     /// A job queue was refused, or did not turn the log's backlog into jobs.
     #[cfg(feature = "durable")]
     #[error("job queue `{queue}` did not start: {refusal}")]
@@ -327,9 +352,7 @@ pub enum StartupError {
         saga: &'static str,
         /// The saga's Entity family.
         family: ProtocolName,
-        /// Empty for an eager registration (checked before anything starts);
-        /// joined evidence of earlier registrations when built inside
-        /// [`App::saga_with`](crate::App::saga_with).
+        /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
     /// Two reactions of one saga read the same event type of one upstream family, or
@@ -380,7 +403,7 @@ pub enum StartupError {
         /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
-    /// Two exposed actors share one mesh protocol name; nothing was started.
+    /// Two exposed actors share one mesh protocol name.
     #[cfg(feature = "remote")]
     #[error(
         "actors `{first}` and `{second}` are both exposed as protocol `{protocol}`; give one its own `remote = \"name\"`"
@@ -392,7 +415,7 @@ pub enum StartupError {
         first: &'static str,
         /// The conflicting exposed actor's type name.
         second: &'static str,
-        /// Empty: the registrations are checked before anything starts.
+        /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
     /// The application's local address space is exhausted.
@@ -418,16 +441,16 @@ pub enum StartupError {
         /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
-    /// A pool was registered with zero workers; nothing was started.
+    /// A pool was registered with zero workers.
     #[error("actor `{actor}` was registered as a pool of zero workers")]
     NoWorkers {
         /// The registered actor's type name.
         actor: &'static str,
-        /// Empty: the registrations are checked before anything starts.
+        /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
     /// A pool was registered with a queue dwell of zero, which would return
-    /// every queued call; nothing was started.
+    /// every queued call.
     #[error("the pool of actor `{actor}` was registered with a queue dwell of zero")]
     ZeroQueueDwell {
         /// The registered actor's type name.
@@ -436,7 +459,7 @@ pub enum StartupError {
         started: ShutdownReport,
     },
     /// A keyed pool was registered with more workers than a key's hash can
-    /// select among; nothing was started.
+    /// select among.
     #[error("the keyed pool of actor `{actor}` cannot select among {workers} workers")]
     TooManyWorkers {
         /// The registered actor's type name.
@@ -447,7 +470,7 @@ pub enum StartupError {
         started: ShutdownReport,
     },
     /// A batching pool was registered with more partitions than its batcher's
-    /// mailbox can have slots; nothing was started.
+    /// mailbox can have slots.
     #[error("the batching pool of actor `{actor}` cannot track that many partitions")]
     BatchPartitions {
         /// The registered actor's type name.
@@ -479,8 +502,7 @@ pub enum StartupError {
         actor: &'static str,
         /// The declared restart limit.
         max_restarts: NonZeroUsize,
-        /// Empty for an eager registration (checked before anything starts);
-        /// joined evidence of earlier registrations when built inside [`App::actor_with`](crate::App::actor_with).
+        /// Joined evidence of the registrations started before this one.
         started: ShutdownReport,
     },
     /// A supervisor stopped before its actor became ready.

@@ -26,7 +26,7 @@ use bombay::ports::identity::{
     VerificationContext, VerificationInput, WithdrawalOutcome,
 };
 use bombay::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use bombay::remote::{CredentialSource, MeshIdentity, Network, discovery, json};
+use bombay::remote::{MeshIdentity, Network, discovery, json};
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::testing::sim::{
     ClusterSimulator, HostId, HostInput, HostStep, PacketAction, PacketId, ScenarioEvent,
@@ -179,7 +179,7 @@ struct DiscoveryHost {
 
 impl DiscoveryHost {
     fn dummy_network() -> Network {
-        Network::peer(None, None, CredentialSource::Base64(Box::from("")))
+        Network::peer(None, None)
     }
 
     fn route_time(&self, authority: AuthorityTime) -> RouteTime {

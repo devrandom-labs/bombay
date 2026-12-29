@@ -3,7 +3,6 @@ use crate::ports::identity::{
     ActorHost, ActorName, CallerSession, ForwardingProvenance, Operation, OperationName,
     OperationPermission, ProofSubject, ProtocolName, RequestScope, RuntimeSessionId, ScopedActorId,
 };
-use crate::remote::CredentialSource;
 
 const CALLER_AID: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const HOST_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -11,7 +10,7 @@ const GATEWAY_AID: &str = "EGdhdGV3YXktMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const OTHER_GATEWAY_AID: &str = "EGdhdGV3YXktMgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn sample_identity() -> SimulatedMeshIdentity {
-    let network = Network::peer(None, None, CredentialSource::Base64(Box::from("")));
+    let network = Network::peer(None, None);
     SimulatedMeshIdentity::new(
         HOST_AID.parse().expect("valid host AID"),
         DeploymentId::try_from(Box::from("mesh-test")).expect("valid deployment"),
@@ -153,7 +152,7 @@ fn discovery_advertisement_proofs_reject_same_secret_foreign_spoofing() {
     let foreign = SimulatedMeshIdentity::new(
         foreign_aid,
         DeploymentId::try_from(Box::from("mesh-test")).expect("valid deployment"),
-        Network::peer(None, None, CredentialSource::Base64(Box::from(""))),
+        Network::peer(None, None),
         0x5eed,
     );
     let advertisement = crate::ports::identity::NodeAdvertisement::new(
@@ -243,7 +242,7 @@ fn discovery_withdrawal_proofs_reject_same_secret_foreign_spoofing() {
     let foreign = SimulatedMeshIdentity::new(
         foreign_aid,
         DeploymentId::try_from(Box::from("mesh-test")).expect("valid deployment"),
-        Network::peer(None, None, CredentialSource::Base64(Box::from(""))),
+        Network::peer(None, None),
         0x5eed,
     );
     let withdrawal = AdvertisementWithdrawal {
@@ -581,7 +580,7 @@ fn expired_advertisement_and_withdrawal_fail_verification_as_stale() {
 
 fn sample_topic_binding(
     host: &SimulatedMeshIdentity,
-    topic: &crate::ports::identity::TopicName,
+    topic: &crate::ports::topic::TopicName,
 ) -> TopicPublicationBinding {
     let node_principal = PrincipalAid::from(host.node.clone());
     TopicPublicationBinding {
@@ -590,7 +589,7 @@ fn sample_topic_binding(
         topic: topic.clone(),
         contract: TopicContract::ReplayableHistory,
         schema_version: core::num::NonZeroU64::MIN,
-        publisher: crate::ports::identity::TopicPublisherId {
+        publisher: crate::ports::topic::TopicPublisherId {
             node: host.node.clone(),
             principal: node_principal.clone(),
             runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid"),
@@ -615,12 +614,12 @@ fn topic_publication_proofs_enforce_signer_principal_scope_and_expiry() {
     let foreign = SimulatedMeshIdentity::new(
         GATEWAY_AID.parse().expect("valid foreign AID"),
         host.deployment.clone(),
-        Network::peer(None, None, CredentialSource::Base64(Box::from(""))),
+        Network::peer(None, None),
         0x5eed,
     )
     .with_authority_time(AuthorityTime(50));
-    let topic_name = crate::ports::identity::TopicName::try_from("orders/v1").expect("valid");
-    let other_topic = crate::ports::identity::TopicName::try_from("orders/v2").expect("valid");
+    let topic_name = crate::ports::topic::TopicName::try_from("orders/v1").expect("valid");
+    let other_topic = crate::ports::topic::TopicName::try_from("orders/v2").expect("valid");
     let binding = sample_topic_binding(&host, &topic_name);
     let bytes =
         topic::encode_topic_publication(&binding, &serde_json::json!({"n": 1})).expect("encode");
@@ -700,7 +699,7 @@ fn topic_publication_proofs_enforce_signer_principal_scope_and_expiry() {
 #[test]
 fn topic_publication_proofs_check_controller_deployment_tenant_and_expected() {
     let host = sample_identity().with_authority_time(AuthorityTime(99));
-    let topic_name = crate::ports::identity::TopicName::try_from("orders/v1").expect("valid");
+    let topic_name = crate::ports::topic::TopicName::try_from("orders/v1").expect("valid");
     let binding = sample_topic_binding(&host, &topic_name);
     let bytes = topic::encode_topic_publication(&binding, &serde_json::json!(1)).expect("enc");
     let proof = host

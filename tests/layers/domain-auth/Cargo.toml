@@ -13,9 +13,19 @@ workspace = true
 [lib]
 path = "../../../crates/bombay/src/domain/auth/mod.rs"
 
+[features]
+default = ["remote"]
+remote = []
+
 [dependencies]
+blake3 = { workspace = true }
+bytes = { workspace = true, features = ["serde"] }
 cesr = { workspace = true }
+ciborium = { workspace = true }
 keri-events = { workspace = true }
+serde = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

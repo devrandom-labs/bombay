@@ -743,8 +743,7 @@ where
         if let Some(request) = take_owner_cancellation(&mut self.owner_cancellation) {
             return ControlFlow::Break(request);
         }
-        let publication = self.publication.take();
-        match publication {
+        match self.publication.take() {
             Some(Publication::Pending {
                 reservation,
                 publication_notice,
@@ -756,11 +755,8 @@ where
                     notice(endpoint);
                 }
             }
-            Some(Publication::Published(lease)) => {
-                self.publication = Some(Publication::Published(lease));
-                unreachable!("the Driver publishes one installed incarnation exactly once")
-            }
-            None => unreachable!("publication requires its original pending or published fact"),
+            // One incarnation is published once, and its lease is kept.
+            settled @ (Some(Publication::Published(_)) | None) => self.publication = settled,
         }
         ControlFlow::Continue(())
     }

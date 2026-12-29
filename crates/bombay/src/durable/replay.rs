@@ -310,7 +310,7 @@ where
     Snap: SnapshotPolicy<Backend, A, Codec>,
 {
     if let Some((snap_version, snap_state)) = snapshots.hydrate(store, codec, stream).await
-        && expected_head.is_none_or(|head| snap_version <= head)
+        && expected_head.is_some_and(|head| snap_version <= head)
     {
         let mut root = AggregateRoot::<A>::restore(id, snap_state, snap_version);
         if expected_head == Some(snap_version) {

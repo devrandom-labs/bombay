@@ -1,7 +1,7 @@
 //! Bounded local active placement grant table (`PLACE-05`, `PLACE-06`).
 
 use core::error::Error;
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroU64;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -18,44 +18,8 @@ use crate::ports::placement::{
     PlacementPortError, PlacementRead, PlacementRow, RestoreReadiness,
 };
 
-/// Validated bounds for [`ActiveGrantTable`].
-#[must_use]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ActiveGrantConfig {
-    max_active_grants: NonZeroUsize,
-}
-
-impl ActiveGrantConfig {
-    /// Default ceiling on simultaneously tracked local active grants and per-scope watermarks.
-    pub const DEFAULT_MAX_ACTIVE_GRANTS: NonZeroUsize =
-        const { NonZeroUsize::new(1_024).expect("positive default active grant limit") };
-
-    /// Standard active grant table bounds.
-    pub const fn standard() -> Self {
-        Self {
-            max_active_grants: Self::DEFAULT_MAX_ACTIVE_GRANTS,
-        }
-    }
-
-    /// Override the active grant ceiling.
-    pub const fn with_max_active_grants(mut self, max_active_grants: NonZeroUsize) -> Self {
-        self.max_active_grants = max_active_grants;
-        self
-    }
-
-    /// Maximum simultaneously tracked active grants plus restored floors without a grant
-    /// (and per-scope high-water entries).
-    #[must_use]
-    pub const fn max_active_grants(self) -> NonZeroUsize {
-        self.max_active_grants
-    }
-}
-
-impl Default for ActiveGrantConfig {
-    fn default() -> Self {
-        Self::standard()
-    }
-}
+mod config;
+pub use config::ActiveGrantConfig;
 
 /// Refusal returned by mutating operations on [`ActiveGrantTable`].
 #[must_use]
@@ -228,6 +192,9 @@ enum SlotEntry {
     Live {
         grant: Box<PlacementGrant>,
         restriction: ActiveRestriction,
+        /// When the authority answered the latest read that found the grant frozen, until a
+        /// later read lifts the freeze.
+        frozen_at: Option<AuthorityTime>,
     },
 }
 
@@ -417,7 +384,10 @@ impl ActiveGrantState {
         now: AuthorityTime,
         epoch_fence: PlacementEpochFence,
     ) -> Result<PlacementGrant, PlacementAdmissionRefusal> {
-        let Some(SlotEntry::Live { grant, restriction }) = self.entries.get(scope) else {
+        let Some(SlotEntry::Live {
+            grant, restriction, ..
+        }) = self.entries.get(scope)
+        else {
             return Err(PlacementAdmissionRefusal::Vacant {
                 last_issued: self
                     .high_water_by_scope
@@ -463,16 +433,49 @@ impl ActiveGrantState {
         }
     }
 
-    fn update_live(
+    fn freeze_live(
         &mut self,
         scope: &PlacementScope,
-        next_grant: PlacementGrant,
-        next_restriction: ActiveRestriction,
+        retained_grant: PlacementGrant,
+        migration: MigrationId,
+        read_at: AuthorityTime,
     ) {
-        if let Some(SlotEntry::Live { grant, restriction }) = self.entries.get_mut(scope) {
-            **grant = next_grant;
-            *restriction = next_restriction;
+        if let Some(SlotEntry::Live {
+            grant,
+            restriction,
+            frozen_at,
+        }) = self.entries.get_mut(scope)
+        {
+            **grant = retained_grant;
+            *restriction = ActiveRestriction::Frozen(migration);
+            *frozen_at = (*frozen_at).max(Some(read_at));
         }
+    }
+
+    /// Admit commands again, unless the read that shows the grant open, answered at `read_at`,
+    /// is older than one that found it frozen: two reads can arrive out of order.
+    fn open_live(
+        &mut self,
+        scope: &PlacementScope,
+        updated: PlacementGrant,
+        read_at: AuthorityTime,
+    ) -> ReconcileOutcome {
+        let Some(SlotEntry::Live {
+            grant,
+            restriction,
+            frozen_at,
+        }) = self.entries.get_mut(scope)
+        else {
+            return ReconcileOutcome::Unchanged;
+        };
+        let overtaken = frozen_at.is_some_and(|frozen_at| read_at < frozen_at);
+        if overtaken || (**grant == updated && *restriction == ActiveRestriction::Open) {
+            return ReconcileOutcome::Unchanged;
+        }
+        **grant = updated.clone();
+        *restriction = ActiveRestriction::Open;
+        *frozen_at = None;
+        ReconcileOutcome::Updated(updated)
     }
 
     fn reconcile_held_lease(
@@ -481,7 +484,6 @@ impl ActiveGrantState {
         read: &PlacementRead,
         lease: &crate::domain::placement::Lease,
         current_grant: &PlacementGrant,
-        current_restriction: ActiveRestriction,
     ) -> ReconcileOutcome {
         let scope = &row.scope;
         let now = row.now;
@@ -537,11 +539,7 @@ impl ActiveGrantState {
                     },
                 );
                 let migration = freeze.id();
-                self.update_live(
-                    scope,
-                    retained_grant.clone(),
-                    ActiveRestriction::Frozen(migration),
-                );
+                self.freeze_live(scope, retained_grant.clone(), migration, now);
                 return ReconcileOutcome::Frozen {
                     grant: retained_grant,
                     migration,
@@ -558,14 +556,7 @@ impl ActiveGrantState {
             &self.local_holder,
             PlacementEpochFence::Exact(current_grant.claim().epoch),
         ) {
-            Ok(updated) => {
-                if &updated == current_grant && current_restriction == ActiveRestriction::Open {
-                    ReconcileOutcome::Unchanged
-                } else {
-                    self.update_live(scope, updated.clone(), ActiveRestriction::Open);
-                    ReconcileOutcome::Updated(updated)
-                }
-            }
+            Ok(updated) => self.open_live(scope, updated, now),
             Err(
                 PlacementAdmissionRefusal::GateUnavailable
                 | PlacementAdmissionRefusal::WrongGate
@@ -727,6 +718,7 @@ impl ActiveGrantTable {
             SlotEntry::Live {
                 grant: Box::new(grant),
                 restriction: ActiveRestriction::Open,
+                frozen_at: None,
             },
         );
         state.record_high_water(&scope, ScopeEpochFloor::LocalObserved(epoch));
@@ -813,8 +805,8 @@ impl ActiveGrantTable {
     /// vacant, or expired grants.
     pub fn reconcile_read(&self, scope: &PlacementScope, read: &PlacementRead) -> ReconcileOutcome {
         let mut state = self.inner.lock();
-        let (current_grant, current_restriction) = match state.entries.get(scope) {
-            Some(SlotEntry::Live { grant, restriction }) => (grant.as_ref().clone(), *restriction),
+        let current_grant = match state.entries.get(scope) {
+            Some(SlotEntry::Live { grant, .. }) => grant.as_ref().clone(),
             Some(SlotEntry::Acquiring) | None => {
                 if let Some(row) = read.row()
                     && &row.scope == scope
@@ -871,9 +863,7 @@ impl ActiveGrantTable {
                     .evict_live(scope)
                     .map_or(ReconcileOutcome::Unchanged, ReconcileOutcome::Evicted)
             }
-            Ownership::Held(lease) => {
-                state.reconcile_held_lease(row, read, lease, &current_grant, current_restriction)
-            }
+            Ownership::Held(lease) => state.reconcile_held_lease(row, read, lease, &current_grant),
         }
     }
 
@@ -1056,6 +1046,7 @@ impl ReservedScopeSlot {
                     SlotEntry::Live {
                         grant: Box::new(grant),
                         restriction: ActiveRestriction::Open,
+                        frozen_at: None,
                     },
                 );
                 state.record_high_water(&self.scope, ScopeEpochFloor::LocalObserved(epoch));
@@ -1084,5 +1075,94 @@ impl Drop for ReservedScopeSlot {
                 state.mark_inactive_if_watermarked(&self.scope);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU64;
+
+    use super::{ActiveGrantConfig, ActiveGrantTable, ReconcileOutcome};
+    use crate::ports::identity::ActorName;
+    use crate::ports::placement::{
+        AuthorityTime, DeploymentId, Holder, Lease, MigrationId, Ownership, OwnershipEpoch,
+        PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementRow,
+        PlacementScope, RuntimeSessionId, ScopedActorId, SourceFreeze, TenantId,
+    };
+
+    const SOURCE: &str = "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const TARGET: &str = "EC5vZGViAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const CONTROLLER: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn holder(node: &str) -> Holder {
+        Holder {
+            node: node.parse().expect("a node AID"),
+            runtime: RuntimeSessionId::try_from(Box::<str>::from("session")).expect("a session"),
+        }
+    }
+
+    fn scope() -> PlacementScope {
+        PlacementScope {
+            deployment: DeploymentId::try_from(Box::<str>::from("prod")).expect("a deployment"),
+            tenant: TenantId::try_from(Box::<str>::from("tenant")).expect("a tenant"),
+            actor: ScopedActorId {
+                controller: CONTROLLER.parse().expect("a controller AID"),
+                name: ActorName::try_from(Box::<str>::from("account")).expect("an actor name"),
+            },
+        }
+    }
+
+    fn held_until_fifty(now: u64) -> PlacementRow {
+        PlacementRow {
+            scope: scope(),
+            ownership: Ownership::Held(Lease::from_stored(
+                holder(SOURCE),
+                OwnershipEpoch::new(NonZeroU64::MIN),
+                NonZeroU64::new(50).expect("a positive expiry"),
+            )),
+            now: AuthorityTime(now),
+        }
+    }
+
+    #[test]
+    fn a_late_read_from_before_a_migration_froze_the_grant_does_not_open_it() {
+        let scope = scope();
+        let table = ActiveGrantTable::new(holder(SOURCE), ActiveGrantConfig::standard());
+        let grant = PlacementRead::source_unavailable(held_until_fifty(10))
+            .grant()
+            .expect("the lease is live");
+        table
+            .install_live(grant.clone())
+            .expect("the grant is live");
+        let migration = NonZeroU64::new(7).expect("a positive migration");
+        let freeze = SourceFreeze::new(migration, grant.claim().clone(), holder(TARGET))
+            .expect("another node takes over");
+        let frozen = PlacementRead::frozen(held_until_fifty(25), freeze).expect("the same scope");
+        let open = |now| {
+            PlacementRead::open(held_until_fifty(now), grant.claim().clone())
+                .expect("the same scope")
+        };
+        let admitted = || table.check_live(&scope, AuthorityTime(26), PlacementEpochFence::Any);
+
+        assert!(matches!(
+            table.reconcile_read(&scope, &frozen),
+            ReconcileOutcome::Frozen { .. }
+        ));
+        assert_eq!(
+            table.reconcile_read(&scope, &open(20)),
+            ReconcileOutcome::Unchanged
+        );
+        assert_eq!(
+            admitted(),
+            Err(PlacementAdmissionRefusal::Frozen(MigrationId::new(
+                migration
+            )))
+        );
+
+        assert_eq!(
+            table.reconcile_read(&scope, &open(26)),
+            ReconcileOutcome::Updated(grant.clone())
+        );
+        assert_eq!(admitted(), Ok(grant.clone()));
     }
 }

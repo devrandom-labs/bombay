@@ -26,16 +26,16 @@ use crate::remote::{
     CallOutput, DispatchError, InboundCall, OperationMutability, RemoteActor, RemoteProtocol,
     RemoteRef,
 };
-use crate::remote_adapter::mesh::node_key;
+use crate::remote_adapter::keys::{actor_key, node_key};
 use crate::remote_adapter::{
-    InboundJobDelivery, JobDeliveryOutcome, JobPeerResolver, JobResponder, MeshIdentity, Network,
-    ResolvedJobPeer, actor_key, job_key,
+    InboundJobDelivery, JobDeliveryOutcome, JobPeerResolver, JobResponder, Network,
+    ResolvedJobPeer, job_key,
 };
 use crate::{ActorRef, App, LocalCallError, LocalClient, RegisteredActor};
 
 use super::super::super::peer::{
     CALLER_AID, HOST_AID, HostPolicy, ParityCallerIdentity, ParityHostIdentity, ProofMode,
-    endpoints_for, host_identity, parity_deployment, parse_aid, roots_for, spawn_stdin_lines,
+    endpoint, host_identity, parity_deployment, parse_aid, spawn_stdin_lines,
 };
 use super::super::credit_jobs::{CreditJobs, CreditOrigin, commit_credit, credit_of, credit_queue};
 use super::super::durable_evidence::Credit;
@@ -93,7 +93,7 @@ impl RegisteredActor for HostedLedgerReader {
 impl RemoteProtocol for HostedLedgerReader {
     const PROTOCOL: &'static str = <LedgerReader as RemoteProtocol>::PROTOCOL;
     const SCHEMA_VERSION: NonZeroU64 = <LedgerReader as RemoteProtocol>::SCHEMA_VERSION;
-    type RemoteClient<Id: MeshIdentity> = <LedgerReader as RemoteProtocol>::RemoteClient<Id>;
+    type RemoteClient = <LedgerReader as RemoteProtocol>::RemoteClient;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
         <LedgerReader as RemoteProtocol>::operation_permission(method)
@@ -184,27 +184,20 @@ impl JobPeerResolver<CreditJobs> for HostResolver {
 /// The routes the ledger host declares: its reader, its queue and its discovery pull.
 #[must_use]
 pub(in super::super) fn ledger_host_routes() -> Vec<String> {
-    let deployment = parity_deployment();
     let host = parse_aid(HOST_AID);
     vec![
         String::from(
-            actor_key(
-                &deployment,
-                &host,
-                <LedgerReader as RemoteProtocol>::PROTOCOL,
-            )
-            .expect("valid ledger reader route"),
+            actor_key(&host, <LedgerReader as RemoteProtocol>::PROTOCOL)
+                .expect("valid ledger reader route"),
         ),
-        String::from(
-            job_key(&deployment, &host, &credit_queue()).expect("valid ledger queue route"),
-        ),
-        String::from(node_key(&deployment, &host).expect("valid ledger host discovery route")),
+        String::from(job_key(&host, &credit_queue()).expect("valid ledger queue route")),
+        String::from(node_key(&host).expect("valid ledger host discovery route")),
     ]
 }
 
 /// The identity of a durable caller child.
-pub(super) fn caller_identity(addr: &str, certs: &Path) -> ParityCallerIdentity {
-    let network = Network::client(endpoints_for(certs, "caller", addr), roots_for(certs));
+pub(super) fn caller_identity(addr: &str) -> ParityCallerIdentity {
+    let network = Network::client(endpoint(addr));
     ParityCallerIdentity::new(
         parse_aid(CALLER_AID),
         network,
@@ -216,12 +209,11 @@ pub(super) fn caller_identity(addr: &str, certs: &Path) -> ParityCallerIdentity 
 /// The identity of a durable host child, which records each refusal in `observed`.
 pub(super) fn recording_identity(
     addr: &str,
-    certs: &Path,
     generation: u8,
     observed: &Arc<Mutex<Vec<CampaignLine>>>,
 ) -> RecordingHostIdentity<ParityHostIdentity> {
     RecordingHostIdentity {
-        inner: host_identity(addr, certs, HostPolicy::AllowAll),
+        inner: host_identity(addr, HostPolicy::AllowAll),
         observed: Arc::clone(observed),
         generation: NonZeroU64::new(u64::from(generation))
             .expect("durable host generations start at one"),
@@ -237,28 +229,35 @@ pub(in super::super) fn open_store(directory: &Path) -> Store<FjallStore> {
         .into_store()
 }
 
-pub(super) async fn run_host(addr: &str, certs: &Path, launch: &LedgerHostLaunch) {
+pub(super) async fn run_host(addr: &str, launch: &LedgerHostLaunch) {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(DeliveryGate::new(()));
     let host = parse_aid(HOST_AID);
-    let identity = recording_identity(addr, certs, launch.generation, &observed);
-    let app = App::new()
+    let identity = recording_identity(addr, launch.generation, &observed);
+    let mut app = App::begin()
         .store(open_store(&launch.store))
         .test_identity(identity)
-        .actor(RecipientLedger.namespace(ledger_namespace(
+        .open()
+        .await
+        .expect("the ledger host starts");
+    let entities = app
+        .entity(RecipientLedger.namespace(ledger_namespace(
             parity_deployment(),
             RECIPIENT_FAMILY,
             &host,
         )))
-        .actor(HostedLedgerReader(LedgerReader::default()).expose())
-        .start()
         .await
         .expect("the ledger host starts");
-    let recipient = app.entity::<RecipientLedger, _>(LEDGER_ID);
+    app.actor(HostedLedgerReader(LedgerReader::default()).expose())
+        .await
+        .expect("the ledger host starts");
+    let mesh = app.mesh_control();
+    let _app = app.ready().await.expect("the ledger host starts");
+    let recipient = entities.get(LEDGER_ID);
     RECIPIENT
         .set(recipient.clone())
         .expect("one recipient ledger per process");
-    let _exposure = app
+    let _exposure = mesh
         .expose_jobs(
             &credit_queue(),
             LedgerResponder {
@@ -269,7 +268,7 @@ pub(super) async fn run_host(addr: &str, certs: &Path, launch: &LedgerHostLaunch
         )
         .await
         .expect("the ledger host exposes its queue");
-    emit_peer_ready(app.remote_runtime_id(), HOST_AID);
+    emit_peer_ready(mesh.runtime(), HOST_AID);
     let mut lines = spawn_stdin_lines();
     while let Some(command) = next_command::<LiveHostCommand>(&mut lines).await {
         match command {
@@ -288,7 +287,7 @@ pub(super) async fn run_host(addr: &str, certs: &Path, launch: &LedgerHostLaunch
                 ));
             }
             LiveHostCommand::RepublishDiscovery => {
-                app.republish_discovery()
+                mesh.republish_discovery()
                     .await
                     .expect("the ledger host republishes discovery");
                 emit(&CampaignLine::Synced);
@@ -314,7 +313,7 @@ pub(super) const fn call_timeout(budget: CallBudget) -> Duration {
 }
 
 async fn read_settled(
-    reader: &RemoteRef<LedgerReader, ParityCallerIdentity>,
+    reader: &RemoteRef<LedgerReader>,
     call: CallId,
     budget: CallBudget,
 ) -> Result<Option<u64>, CallerOutcome> {
@@ -344,28 +343,33 @@ pub(super) async fn warm_route<Value>(
     }
 }
 
-pub(super) async fn run_caller(addr: &str, certs: &Path, store: &Path) {
+pub(super) async fn run_caller(addr: &str, store: &Path) {
     let caller = parse_aid(CALLER_AID);
     let host = parse_aid(HOST_AID);
-    let identity = caller_identity(addr, certs);
+    let identity = caller_identity(addr);
     let credits = CreditOrigin {
         store: open_store(store),
         namespace: ledger_namespace(parity_deployment(), ORIGIN_FAMILY, &caller),
     };
-    let app = App::new()
+    let mut app = App::begin()
         .store(StoreConfig::new(credits.store.clone()).namespace(credits.namespace.clone()))
         .test_identity(identity)
-        .actor(OriginLedger.namespace(credits.namespace.clone()))
-        .start()
+        .open()
         .await
         .expect("the ledger caller starts");
-    let origin = app.entity::<OriginLedger, _>(LEDGER_ID);
-    let transport = app
+    let entities = app
+        .entity(OriginLedger.namespace(credits.namespace.clone()))
+        .await
+        .expect("the ledger caller starts");
+    let mesh = app.mesh_control();
+    let app = app.ready().await.expect("the ledger caller starts");
+    let origin = entities.get(LEDGER_ID);
+    let transport = mesh
         .job_transport(HostResolver { host: host.clone() })
         .with_timeout(CAMPAIGN_CALL_TIMEOUT)
         .expect("a positive delivery timeout");
     let reader = app.remote::<LedgerReader>(host);
-    emit_peer_ready(app.remote_runtime_id(), CALLER_AID);
+    emit_peer_ready(mesh.runtime(), CALLER_AID);
     let mut lines = spawn_stdin_lines();
     while let Some(command) = next_command::<LiveCallerCommand>(&mut lines).await {
         match command {

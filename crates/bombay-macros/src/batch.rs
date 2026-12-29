@@ -167,6 +167,19 @@ pub(crate) fn reject_second_batch(calls: &[CallMethod<'_>]) -> Result<()> {
         })
 }
 
+/// The `RegisteredActor::DISPATCH` of an actor with a batch method.
+pub(crate) fn batch_dispatch(
+    calls: &[CallMethod<'_>],
+    bombay: &TokenStream2,
+) -> Option<TokenStream2> {
+    let call = calls.iter().find(|call| call.batch.is_some())?;
+    let conditions = &call.conditions;
+    Some(quote! {
+        #(#conditions)*
+        const DISPATCH: #bombay::CallDispatch = #bombay::CallDispatch::Batched;
+    })
+}
+
 /// The `MethodCalls::answer` arms of a batch method.
 ///
 /// The batcher in front of the pool turns requests into batches. A request

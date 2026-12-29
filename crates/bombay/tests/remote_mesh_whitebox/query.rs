@@ -22,6 +22,7 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{sleep, timeout};
@@ -31,9 +32,8 @@ use zenoh::query::{ConsolidationMode, QueryTarget};
 use super::super::super::forwarding::{ForwardingConfig, gateway_forward_key};
 use super::super::{
     CallOutput, InboundCall, InboundRefusal, Mesh, MeshIdentity, RemoteCallError, RemoteCaller,
-    RemoteRefusal, RemoteUncertainty, Responder, actor_key, node_key,
+    RemoteRefusal, RemoteUncertainty, Responder,
 };
-use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::{
     BOUND, CALLER, Double, GATEWAY, Meshes, NODE, OTHER, PROTOCOL, await_route_ready,
     await_route_withdrawn, await_two_hop_routes_ready, bound_locator, connecting_to,
@@ -52,8 +52,14 @@ use crate::ports::identity::{
     OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, RequestBinding,
     RouteCacheConfig, TenantId, VerificationFailure, VerificationInput,
 };
-use crate::remote::{DEFAULT_MESH_WIRE_LIMITS, Network};
+use crate::remote::ConnectionEndpoints;
+use crate::remote::{
+    AidSignatureRefusal, DEFAULT_MESH_WIRE_LIMITS, Network, TransportBindingProof,
+};
+use crate::remote_adapter::ExposureReach;
 use crate::remote_adapter::envelope;
+use crate::remote_adapter::keys::{actor_key, node_key};
+use crate::remote_adapter::test_pool::{pooled, steps};
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError, SimulatedResponderGrant};
 
 const SHORT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -229,6 +235,17 @@ impl MeshIdentity for StatefulIdentity {
 
     fn assurance(&self) -> IdentityAssurance {
         self.control.assurance
+    }
+
+    fn sign_transport_binding(&self, message: &[u8]) -> Result<Bytes, AidSignatureRefusal> {
+        self.inner.sign_transport_binding(message)
+    }
+
+    fn verify_transport_binding(
+        &self,
+        proof: &TransportBindingProof,
+    ) -> Result<(), AidSignatureRefusal> {
+        self.inner.verify_transport_binding(proof)
     }
 
     fn wire_limits(&self) -> crate::remote::json::Limits {
@@ -447,7 +464,7 @@ async fn query01_admit_rejects_forged_mutating_reads_gateway_rejects_fan_out_and
 }
 
 async fn assert_at_least_fails_fast_pre_permit(caller: &Arc<Mesh<Double>>) {
-    let unlinked_caller = RemoteCaller::new(Arc::clone(caller), OTHER.parse().unwrap(), PROTOCOL)
+    let unlinked_caller = RemoteCaller::new(pooled(caller), OTHER.parse().unwrap(), PROTOCOL)
         .with_expected_epoch(ExpectedEpoch::AtLeast(epoch(2)));
     let at_least_err = unlinked_caller.call::<_, u64>("increment", (1_u64,)).await;
     assert!(
@@ -467,18 +484,24 @@ async fn send_forged_fan_out_over_gateway(
     target: &Arc<Mesh<Double>>,
     gw_fwd_key: String,
 ) {
-    let fwd_binding = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), PROTOCOL)
-        .binding(
-            "value",
-            OperationPermission::Send,
-            NODE.parse().unwrap(),
-            target.runtime.clone(),
-            Some(ForwardingProvenance::single_hop(
-                GATEWAY.parse().unwrap(),
-                gateway.runtime.clone(),
-            )),
-        )
-        .unwrap();
+    let fwd_binding = steps(
+        caller,
+        &RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), PROTOCOL),
+    )
+    .binding(
+        "value",
+        OperationPermission::Send,
+        ActorHost {
+            node: NODE.parse().unwrap(),
+            runtime: target.runtime.clone(),
+            generation: 0,
+        },
+        Some(ForwardingProvenance::single_hop(
+            GATEWAY.parse().unwrap(),
+            gateway.runtime.clone(),
+        )),
+    )
+    .unwrap();
     let fan_out_bytes = envelope::encode_request_with_directive(
         &fwd_binding,
         QueryWireDirective::FanOutRead {
@@ -513,12 +536,8 @@ async fn assert_gateway_rejects_forged_fan_out_read() {
     let target = open(NODE, listening(), |d| d).await;
     let target_addr = bound_locator(&target).await;
     let gw_net = Network::peer(
-        Some(endpoints(
-            &Holder::Recipient,
-            vec!["localhost:0".to_owned()],
-        )),
-        Some(endpoints(&Holder::Caller, vec![target_addr])),
-        deployment_roots(),
+        Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
+        Some(ConnectionEndpoints::new(vec![target_addr])),
     );
     let gateway = open(GATEWAY, gw_net, |d| d).await;
     let gw_addr = bound_locator(&gateway).await;
@@ -538,6 +557,7 @@ async fn run_gateway_fan_out_rejection_check(
     let target_exp = target
         .expose(
             PROTOCOL,
+            ExposureReach::Cluster,
             SimpleEpochResponder {
                 value: Arc::clone(&target_calls),
             },
@@ -551,8 +571,7 @@ async fn run_gateway_fan_out_rejection_check(
         .await
         .unwrap();
     await_two_hop_routes_ready(caller, gateway, target).await;
-    let gw_fwd_key =
-        String::from(gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
+    let gw_fwd_key = String::from(gateway_forward_key(&GATEWAY.parse().unwrap()).unwrap());
 
     send_forged_fan_out_over_gateway(caller, gateway, target, gw_fwd_key).await;
     assert_eq!(target_calls.load(Ordering::Acquire), 0);
@@ -573,12 +592,8 @@ async fn query03_and_05_milestones_direct_and_gateway_and_caller_deadline_vs_ser
         .await;
         let host_addr = bound_locator(&host).await;
         let gw_net = Network::peer(
-            Some(endpoints(
-                &Holder::Recipient,
-                vec!["localhost:0".to_owned()],
-            )),
-            Some(endpoints(&Holder::Caller, vec![host_addr.clone()])),
-            deployment_roots(),
+            Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
+            Some(ConnectionEndpoints::new(vec![host_addr.clone()])),
         );
         let gateway = open(GATEWAY, gw_net, |d| d).await;
         let gw_addr = bound_locator(&gateway).await;
@@ -619,6 +634,7 @@ async fn query03_and_05_milestones_direct_and_gateway_and_caller_deadline_vs_ser
         let host_exp = host
             .expose(
                 PROTOCOL,
+                ExposureReach::Cluster,
                 GatedCommitResponder {
                     entered: entered_tx,
                     release: Arc::clone(&release),
@@ -634,9 +650,8 @@ async fn query03_and_05_milestones_direct_and_gateway_and_caller_deadline_vs_ser
             .await
             .unwrap();
 
-        let route_str =
-            String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
-        let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+        let route_str = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
+        let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
         await_route_ready(caller_direct.session.native(), &node_disc).await;
         await_route_ready(caller_direct.session.native(), &route_str).await;
         await_two_hop_routes_ready(&caller_gw, &gateway, &host).await;
@@ -675,7 +690,7 @@ async fn assert_direct_milestone_round_trip(
     release: &Arc<Notify>,
     committed: &Arc<AtomicU64>,
 ) {
-    let direct_ref = RemoteCaller::new(Arc::clone(caller_direct), NODE.parse().unwrap(), PROTOCOL)
+    let direct_ref = RemoteCaller::new(pooled(caller_direct), NODE.parse().unwrap(), PROTOCOL)
         .with_expected_epoch(ExpectedEpoch::Exact(epoch(4)));
     let direct_task = tokio::spawn(async move {
         direct_ref
@@ -700,7 +715,7 @@ async fn assert_direct_deadline_after_accepted(
     release: &Arc<Notify>,
     committed: &Arc<AtomicU64>,
 ) {
-    let timed_ref = RemoteCaller::new(Arc::clone(caller_direct), NODE.parse().unwrap(), PROTOCOL)
+    let timed_ref = RemoteCaller::new(pooled(caller_direct), NODE.parse().unwrap(), PROTOCOL)
         .with_expected_epoch(ExpectedEpoch::Exact(epoch(4)))
         .with_timeout(SHORT_TIMEOUT);
     let timed_task = tokio::spawn(async move {
@@ -740,7 +755,7 @@ async fn assert_gateway_milestones_and_timeout(
     committed: &Arc<AtomicU64>,
 ) {
     // 3. Gateway (C -> G -> T) Accepted -> Committed milestone delivery.
-    let gw_ref = RemoteCaller::new(Arc::clone(caller_gw), NODE.parse().unwrap(), PROTOCOL)
+    let gw_ref = RemoteCaller::new(pooled(caller_gw), NODE.parse().unwrap(), PROTOCOL)
         .via(GATEWAY.parse().unwrap())
         .with_expected_epoch(ExpectedEpoch::Exact(epoch(4)));
     let gw_task = tokio::spawn(async move {
@@ -755,7 +770,7 @@ async fn assert_gateway_milestones_and_timeout(
     assert!(gw_outcome.accepted.is_some());
 
     // 4. Gateway caller deadline expires AFTER Accepted while server commits 20 + 3 = 23.
-    let gw_timed = RemoteCaller::new(Arc::clone(caller_gw), NODE.parse().unwrap(), PROTOCOL)
+    let gw_timed = RemoteCaller::new(pooled(caller_gw), NODE.parse().unwrap(), PROTOCOL)
         .via(GATEWAY.parse().unwrap())
         .with_expected_epoch(ExpectedEpoch::Exact(epoch(4)))
         .with_timeout(SHORT_TIMEOUT);
@@ -795,12 +810,8 @@ async fn query02_and_04_overlapping_responders_single_stale_law2_reply_flood_and
         let host = open(NODE, listening(), |d| d).await;
         let host_addr = bound_locator(&host).await;
         let gw_net = Network::peer(
-            Some(endpoints(
-                &Holder::Recipient,
-                vec!["localhost:0".to_owned()],
-            )),
-            Some(endpoints(&Holder::Caller, vec![host_addr.clone()])),
-            deployment_roots(),
+            Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
+            Some(ConnectionEndpoints::new(vec![host_addr.clone()])),
         );
         let gateway = open(GATEWAY, gw_net, |d| d).await;
         let gw_addr = bound_locator(&gateway).await;
@@ -851,9 +862,9 @@ async fn query02_and_04_overlapping_responders_single_stale_law2_reply_flood_and
             .await
             .unwrap();
 
-        let route = actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap();
+        let route = actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap();
         let route_str = route.as_str().to_owned();
-        let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+        let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
         let queryable = host
             .session
             .native()
@@ -984,10 +995,9 @@ async fn assert_query02_and_04_assertions(
 }
 
 async fn assert_query02_conflicts(caller: &Arc<Mesh<Double>>, caller_gw: &Arc<Mesh<Double>>) {
-    let direct_conflict_caller =
-        RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), PROTOCOL)
-            .with_duplicate_responder_policy(DuplicateResponderPolicy::RefuseConflict)
-            .with_expected_epoch(ExpectedEpoch::Exact(epoch(5)));
+    let direct_conflict_caller = RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), PROTOCOL)
+        .with_duplicate_responder_policy(DuplicateResponderPolicy::RefuseConflict)
+        .with_expected_epoch(ExpectedEpoch::Exact(epoch(5)));
     let direct_conflict = direct_conflict_caller
         .call::<_, u64>("increment", (1_u64,))
         .await;
@@ -1001,11 +1011,10 @@ async fn assert_query02_conflicts(caller: &Arc<Mesh<Double>>, caller_gw: &Arc<Me
         "direct overlapping responder under RefuseConflict must abort DuplicateResponder: {direct_conflict:?}"
     );
 
-    let gw_conflict_caller =
-        RemoteCaller::new(Arc::clone(caller_gw), NODE.parse().unwrap(), PROTOCOL)
-            .via(GATEWAY.parse().unwrap())
-            .with_duplicate_responder_policy(DuplicateResponderPolicy::RefuseConflict)
-            .with_expected_epoch(ExpectedEpoch::Exact(epoch(5)));
+    let gw_conflict_caller = RemoteCaller::new(pooled(caller_gw), NODE.parse().unwrap(), PROTOCOL)
+        .via(GATEWAY.parse().unwrap())
+        .with_duplicate_responder_policy(DuplicateResponderPolicy::RefuseConflict)
+        .with_expected_epoch(ExpectedEpoch::Exact(epoch(5)));
     let gw_conflict = gw_conflict_caller
         .call::<_, u64>("increment", (1_u64,))
         .await;
@@ -1041,7 +1050,7 @@ async fn assert_query04_flood_and_capacity(
     hold_entered_rx: &mut mpsc::Receiver<()>,
     hold_release: &Arc<Notify>,
 ) {
-    let flood_err = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), PROTOCOL)
+    let flood_err = RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), PROTOCOL)
         .with_expected_epoch(ExpectedEpoch::Exact(epoch(5)))
         .call::<_, u64>("increment", (1_u64,))
         .await;
@@ -1055,12 +1064,12 @@ async fn assert_query04_flood_and_capacity(
         "reply flood exceeding max_replies_per_query must abort ReplyLimitExceeded: {flood_err:?}"
     );
 
-    let held_caller = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), PROTOCOL)
+    let held_caller = RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), PROTOCOL)
         .with_expected_epoch(ExpectedEpoch::Exact(epoch(5)));
     let held_task =
         tokio::spawn(async move { held_caller.call::<_, u64>("increment", (1_u64,)).await });
     hold_entered_rx.recv().await.unwrap();
-    let overflow_err = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), PROTOCOL)
+    let overflow_err = RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), PROTOCOL)
         .with_expected_epoch(ExpectedEpoch::Exact(epoch(5)))
         .call::<_, u64>("increment", (1_u64,))
         .await;
@@ -1107,6 +1116,7 @@ async fn query06_pre_send_fail_closed_stale_discovery_mid_flight_revocation_and_
         let exp_counter = host_mesh
             .expose(
                 PROTOCOL,
+                ExposureReach::Cluster,
                 SimpleEpochResponder {
                     value: Arc::clone(&counter_calls),
                 },
@@ -1116,6 +1126,7 @@ async fn query06_pre_send_fail_closed_stale_discovery_mid_flight_revocation_and_
         let exp_sibling = host_mesh
             .expose(
                 SIBLING_PROTOCOL,
+                ExposureReach::Cluster,
                 SimpleEpochResponder {
                     value: Arc::clone(&sibling_calls),
                 },
@@ -1129,12 +1140,10 @@ async fn query06_pre_send_fail_closed_stale_discovery_mid_flight_revocation_and_
         )
         .await;
 
-        let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
-        let counter_route =
-            String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
-        let sibling_route = String::from(
-            actor_key(&deployment(), &NODE.parse().unwrap(), SIBLING_PROTOCOL).unwrap(),
-        );
+        let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
+        let counter_route = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
+        let sibling_route =
+            String::from(actor_key(&NODE.parse().unwrap(), SIBLING_PROTOCOL).unwrap());
         assert_production_and_stale_discovery_pre_send(
             &host_mesh,
             &host_addr,
@@ -1181,10 +1190,9 @@ async fn assert_production_and_stale_discovery_pre_send(
     await_route_ready(prod_caller.session.native(), node_disc).await;
     await_route_ready(prod_caller.session.native(), counter_route).await;
 
-    let prod_none_err =
-        RemoteCaller::new(Arc::clone(&prod_caller), NODE.parse().unwrap(), PROTOCOL)
-            .call::<_, u64>("increment", (1_u64,))
-            .await;
+    let prod_none_err = RemoteCaller::new(pooled(&prod_caller), NODE.parse().unwrap(), PROTOCOL)
+        .call::<_, u64>("increment", (1_u64,))
+        .await;
     assert!(
         matches!(
             prod_none_err,
@@ -1209,10 +1217,9 @@ async fn assert_production_and_stale_discovery_pre_send(
         controller: valid_counter_grant.controller,
         authoritative_epoch: Some(epoch(3)),
     }));
-    let stale_disc_err =
-        RemoteCaller::new(Arc::clone(&prod_caller), NODE.parse().unwrap(), PROTOCOL)
-            .call::<_, u64>("increment", (1_u64,))
-            .await;
+    let stale_disc_err = RemoteCaller::new(pooled(&prod_caller), NODE.parse().unwrap(), PROTOCOL)
+        .call::<_, u64>("increment", (1_u64,))
+        .await;
     assert!(
         matches!(
             stale_disc_err,
@@ -1288,6 +1295,7 @@ async fn assert_volatile_grant_and_hosting_lifecycle(
     let vexp_c = vhost
         .expose(
             PROTOCOL,
+            ExposureReach::Cluster,
             SimpleEpochResponder {
                 value: Arc::clone(&vcounter_calls),
             },
@@ -1297,6 +1305,7 @@ async fn assert_volatile_grant_and_hosting_lifecycle(
     let vexp_s = vhost
         .expose(
             SIBLING_PROTOCOL,
+            ExposureReach::Cluster,
             SimpleEpochResponder {
                 value: Arc::clone(&vsibling_calls),
             },
@@ -1357,7 +1366,7 @@ async fn assert_local_pre_send_grant_refusals(
         authoritative_epoch: Some(epoch(3)),
     }));
     assert!(matches!(
-        RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
+        RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL)
             .call::<_, u64>("increment", (1_u64,))
             .await,
         Err(RemoteCallError::Refused(RemoteRefusal::ResponderGrant(
@@ -1373,7 +1382,7 @@ async fn assert_local_pre_send_grant_refusals(
         authoritative_epoch: Some(epoch(3)),
     }));
     assert!(matches!(
-        RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
+        RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL)
             .call::<_, u64>("increment", (1_u64,))
             .await,
         Err(RemoteCallError::Refused(RemoteRefusal::ResponderGrant(
@@ -1387,7 +1396,7 @@ async fn assert_local_pre_send_grant_refusals(
         authoritative_epoch: Some(epoch(3)),
     }));
     assert!(matches!(
-        RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
+        RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL)
             .call::<_, u64>("increment", (1_u64,))
             .await,
         Err(RemoteCallError::Refused(RemoteRefusal::ResponderGrant(
@@ -1401,7 +1410,7 @@ async fn assert_local_pre_send_grant_refusals(
         authoritative_epoch: None,
     }));
     assert!(matches!(
-        RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
+        RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL)
             .with_expected_epoch(ExpectedEpoch::Exact(epoch(3)))
             .call::<_, u64>("increment", (1_u64,))
             .await,
@@ -1424,7 +1433,7 @@ async fn assert_actor_scoped_and_mid_flight_revocation(
         authoritative_epoch: Some(epoch(3)),
     }));
     assert_eq!(
-        RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
+        RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL)
             .with_expected_epoch(ExpectedEpoch::Exact(epoch(3)))
             .call::<_, u64>("increment", (2_u64,))
             .await
@@ -1445,7 +1454,7 @@ async fn assert_actor_scoped_and_mid_flight_revocation(
         authoritative_epoch: Some(epoch(9)),
     }));
     assert_eq!(
-        RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), SIBLING_PROTOCOL)
+        RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), SIBLING_PROTOCOL)
             .with_expected_epoch(ExpectedEpoch::Exact(epoch(9)))
             .call::<_, u64>("increment", (4_u64,))
             .await
@@ -1466,7 +1475,7 @@ async fn assert_actor_scoped_and_mid_flight_revocation(
     vcaller_control
         .withdraw_after_call
         .store(current_calls + 1, Ordering::Release);
-    let withdrawn_reply = RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
+    let withdrawn_reply = RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL)
         .call::<_, u64>("increment", (1_u64,))
         .await;
     assert!(
@@ -1490,7 +1499,7 @@ async fn assert_actor_scoped_and_mid_flight_revocation(
     vcaller_control
         .evidence_expires_at
         .store(10, Ordering::Release);
-    let expired_denial = RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
+    let expired_denial = RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL)
         .with_expected_epoch(ExpectedEpoch::Exact(epoch(3)))
         .call_with_permission::<_, u64>("halt", OperationPermission::Stop, ())
         .await;
@@ -1517,15 +1526,21 @@ async fn assert_admit_revocation_and_mid_call_transition(
     counter_route: &str,
 ) {
     volatile_host_control.set_actor_policy(PROTOCOL, DynamicHostPolicy::Revoked);
-    let rev_binding = RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
-        .binding(
-            "increment",
-            OperationPermission::Send,
-            NODE.parse().unwrap(),
-            vhost.runtime.clone(),
-            None,
-        )
-        .unwrap();
+    let rev_binding = steps(
+        vcaller,
+        &RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL),
+    )
+    .binding(
+        "increment",
+        OperationPermission::Send,
+        ActorHost {
+            node: NODE.parse().unwrap(),
+            runtime: vhost.runtime.clone(),
+            generation: 0,
+        },
+        None,
+    )
+    .unwrap();
     let rev_bytes = envelope::encode_request_with_directive(
         &rev_binding,
         QueryWireDirective::default_command(),
@@ -1565,6 +1580,7 @@ async fn assert_admit_revocation_and_mid_call_transition(
     let mid_exp = vhost
         .expose(
             PROTOCOL,
+            ExposureReach::Cluster,
             GatedCommitResponder {
                 entered: mid_tx,
                 release: Arc::clone(&mid_release),
@@ -1574,7 +1590,7 @@ async fn assert_admit_revocation_and_mid_call_transition(
         .await
         .unwrap();
     await_route_ready(vcaller.session.native(), counter_route).await;
-    let mid_caller = RemoteCaller::new(Arc::clone(vcaller), NODE.parse().unwrap(), PROTOCOL)
+    let mid_caller = RemoteCaller::new(pooled(vcaller), NODE.parse().unwrap(), PROTOCOL)
         .with_timeout(SHORT_TIMEOUT);
     let mid_task = tokio::spawn(async move {
         mid_caller

@@ -76,14 +76,14 @@ pub(super) async fn verify_dur13<Instance: DurableInstance>(
 ) -> LawResult<Instance> {
     with_two_apps(instance, async |app_a, app_b, store| {
         let write_id = String::from("dur-13-write");
-        let entity_a = app_a.entity::<LedgerAccount, _>(write_id.clone());
-        let entity_b = app_b.entity::<LedgerAccount, _>(write_id.clone());
+        let entity_a = app_a.get(write_id.clone());
+        let entity_b = app_b.get(write_id.clone());
         let fenced =
             dur13_fence_mutating_writer::<Instance>(&entity_a, &entity_b, &write_id).await?;
 
         let noop_id = String::from("dur-13-noop");
-        let noop_writer_a = app_a.entity::<LedgerAccount, _>(noop_id.clone());
-        let noop_writer_b = app_b.entity::<LedgerAccount, _>(noop_id);
+        let noop_writer_a = app_a.get(noop_id.clone());
+        let noop_writer_b = app_b.get(noop_id);
         dur13_fence_noop_writer::<Instance>(&noop_writer_a, &noop_writer_b).await?;
 
         dur13_verify_storage_probes::<Instance>(store, &entity_b, &fenced).await
@@ -666,8 +666,8 @@ async fn dur17_seed_with_faults<Instance: DurableInstance>(
     v2: Version,
     snapshot_store: &FailingSnapshotStore,
 ) -> LawResult<Instance, OrdinaryCommandId> {
-    with_app(instance, async |app, _store| {
-        let entity = app.entity::<LedgerAccount, _>(entity_id.to_owned());
+    with_app(instance, async |entities, _store| {
+        let entity = entities.get(entity_id.to_owned());
         let first = entity
             .handle(Credit(10))
             .await
@@ -728,8 +728,8 @@ async fn dur17_verify_recovery<Instance: DurableInstance>(
     cmd2_id: OrdinaryCommandId,
     snapshot_store: &FailingSnapshotStore,
 ) -> LawResult<Instance> {
-    with_app(instance, async |app, store| {
-        let entity = app.entity::<LedgerAccount, _>(entity_id.to_owned());
+    with_app(instance, async |entities, store| {
+        let entity = entities.get(entity_id.to_owned());
         let expected = AccountState {
             balance: 35,
             applied: 2,

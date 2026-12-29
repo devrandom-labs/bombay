@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 conformance = []
-durable = ["dep:mnesis", "dep:mnesis-store", "dep:backon", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "behavior-actors/serde"]
+durable = ["dep:mnesis", "dep:mnesis-store", "dep:backon", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "dep:jumphash", "behavior-actors/serde"]
 # Compile feature-gated runtime code without pulling in any transport.
 remote = []
 
@@ -21,6 +21,7 @@ arc-swap = { workspace = true }
 backon = { workspace = true, optional = true }
 behavior = { workspace = true }
 behavior-actors = { workspace = true }
+blake3 = { workspace = true }
 bombay-address = { workspace = true }
 bombay-engine = { workspace = true }
 bombay-macros = { version = "0.11.0", path = "../../../crates/bombay-macros" }
@@ -32,6 +33,7 @@ foldhash = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true, optional = true }
 hashlink = { workspace = true }
+jumphash = { workspace = true, optional = true }
 keri-events = { workspace = true }
 mnesis = { workspace = true, optional = true, features = ["derive"] }
 mnesis-store = { workspace = true, optional = true, features = ["json", "projection", "subscription"] }
@@ -39,6 +41,7 @@ parking_lot = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 timers = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "io-util"] }

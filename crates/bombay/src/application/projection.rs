@@ -1,44 +1,38 @@
-//! Projections hosted on an application's store ([`App::projection`]).
+//! Projections hosted on an application's store.
 
 use core::any::type_name;
 use core::convert::Infallible;
-use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::pin;
 use std::sync::Arc;
 
-use behavior::{Here, Inside};
 use mnesis_store::JsonCodec;
 use mnesis_store::projection::Projector;
 
-use super::custody::StoreClaim;
 use super::follower::{FaultReporting, FollowerEnd, LogFollower, start_follower};
 use super::identity::{AppIdentity, ApplicationIdentity};
-use super::registration::{
-    RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
-use super::startup_context::{DeferredEntryApp, HostedOn, StartupContext, StoreHosting};
-use super::subsystem::{BuiltBy, StartupBuilder};
-use super::{App, Custody, PreparedApp, RunningApp, StartupError};
-use crate::durable::fault_escalation::needs_fault_withdrawal;
+use super::registration::{EntryKey, Registration, StartEntry, StartupError, StartupRefusal};
+use super::store_claim::StoreClaim;
+use super::store_state::HasStore;
+use super::{Custody, OpenApp};
 use crate::durable::mnesis_port::FamilyPort;
 use crate::durable::projection::worker::{
     FollowEnd, FollowGoal, ProjectionSource, ProjectionWorker,
 };
 use crate::durable::projection::{CheckpointId, StreamSelection};
 use crate::durable::{
-    ConfiguredStore, NoMigration, ProjectionBackend, ProjectionCodec, ProjectionHosting,
-    ProjectionRef, SharedError,
+    ConfiguredStore, DurableStoreBackend, NoMigration, ProjectionBackend, ProjectionCodec,
+    ProjectionHosting, ProjectionRef, SharedError,
 };
 use crate::ports::identity::ProtocolName;
 use crate::terminal::ShutdownReport;
 
-/// The key a projection is looked up and deduplicated by: its projector type.
-pub struct ProjectionSlotKey<P>(PhantomData<fn() -> P>);
+/// The key a projection is deduplicated by: its projector type.
+pub(crate) struct ProjectionSlotKey<P>(PhantomData<fn() -> P>);
 
-/// One projection registered on an application by [`App::projection`].
-pub struct HostedProjection<
+/// One projection, hosted on one store.
+pub(crate) struct HostedProjection<
     P,
     Backend,
     Codec = JsonCodec,
@@ -77,19 +71,6 @@ where
                     reason: unsupported.reason(),
                 })
             })
-    }
-}
-
-impl<P, Backend, Codec, Authority, Mig> fmt::Debug
-    for HostedProjection<P, Backend, Codec, Authority, Mig>
-where
-    P: Projector<State: Clone>,
-{
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HostedProjection")
-            .field("hosting", &self.hosting)
-            .finish_non_exhaustive()
     }
 }
 
@@ -143,7 +124,7 @@ impl ProjectionRefusal {
     }
 }
 
-impl<P, Backend, Codec, Authority, Mig> RegistrationSlot
+impl<P, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
     for HostedProjection<P, Backend, Codec, Authority, Mig>
 where
     P: Projector<State: Clone>,
@@ -151,10 +132,9 @@ where
     Codec: ProjectionCodec<P>,
     Authority: Send + Sync + 'static,
     Mig: 'static,
+    Identity: AppIdentity,
 {
-    type Key = ProjectionSlotKey<P>;
     type Started = ProjectionRef<P>;
-    type Start = Standalone;
 }
 
 impl<P, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
@@ -167,12 +147,12 @@ where
     Mig: 'static,
     Identity: AppIdentity,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        self.selection().map(drop)
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<ProjectionSlotKey<P>>()]
     }
 
-    fn needs_fault_withdrawal(&self) -> bool {
-        needs_fault_withdrawal(self.store_family.fault_monitor.default_policy())
+    fn check(&self) -> Result<(), StartupRefusal> {
+        self.selection().map(drop)
     }
 
     fn store_claims(&self) -> Vec<StoreClaim> {
@@ -188,7 +168,7 @@ where
     async fn start(
         self,
         custody: &mut Custody,
-        _identity: &Identity::Running,
+        _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
         let streams = self.selection()?;
         let fault_monitor = Arc::clone(&self.store_family.fault_monitor);
@@ -252,179 +232,24 @@ where
     }
 }
 
-/// Registrations that host the projection of `P`, at position `Index`, on any
-/// store.
-///
-/// The compiler infers `Index`; write `app.projection::<P, _>()`.
-#[diagnostic::on_unimplemented(
-    message = "projection `{P}` was not registered on this `App`",
-    label = "`{P}` is not among these registrations",
-    note = "register it with `App::new().store(store).projection(...)` before `start`"
-)]
 #[allow(
     private_bounds,
-    reason = "only the runtime reads a started projection out of the registration list"
+    reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-pub trait HasProjection<P: Projector, Index>: SelectProjection<P, Index> {}
-
-impl<P: Projector, Index, Actors: SelectProjection<P, Index>> HasProjection<P, Index> for Actors {}
-
-#[diagnostic::on_unimplemented(
-    message = "projection `{P}` was not registered on this `App`",
-    label = "`{P}` is not among these registrations",
-    note = "register it with `App::new().store(store).projection(...)` before `start`"
-)]
-pub(crate) trait SelectProjection<P: Projector, Index>: StartRegistrations {
-    fn projection(running: &Self::Running) -> &ProjectionRef<P>;
-}
-
-impl<P, Slot, Older> SelectProjection<P, Here> for (Slot, Older)
+impl<Backend, Codec, Authority, Mig, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
 where
-    P: Projector,
-    Slot: RegistrationSlot<Key = ProjectionSlotKey<P>, Started = ProjectionRef<P>>,
-    Older: StartRegistrations,
-{
-    fn projection(running: &Self::Running) -> &ProjectionRef<P> {
-        &running.0
-    }
-}
-
-impl<P, Index, Slot, Older> SelectProjection<P, Inside<Index>> for (Slot, Older)
-where
-    P: Projector,
-    Slot: RegistrationSlot,
-    Older: SelectProjection<P, Index>,
-{
-    fn projection(running: &Self::Running) -> &ProjectionRef<P> {
-        Older::projection(&running.1)
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> RunningApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// The [`ProjectionRef`] of registered projector `P`:
-    /// `app.projection::<Balances, _>()`.
-    #[must_use]
-    pub fn projection<P, Index>(&self) -> ProjectionRef<P>
-    where
-        P: Projector,
-        Actors: HasProjection<P, Index>,
-    {
-        Actors::projection(&self.actors).clone()
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> PreparedApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// The [`ProjectionRef`] of registered projector `P`, already caught up.
-    #[must_use]
-    pub fn projection<P, Index>(&self) -> ProjectionRef<P>
-    where
-        P: Projector,
-        Actors: HasProjection<P, Index>,
-    {
-        self.inner.projection::<P, Index>()
-    }
-}
-
-impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
-    StartupContext<'_, Actors, Store, Identity>
-{
-    /// The [`ProjectionRef`] of an earlier registered projector `P`, already
-    /// caught up.
-    #[must_use]
-    pub fn projection<P, Index>(&self) -> ProjectionRef<P>
-    where
-        P: Projector,
-        Actors: HasProjection<P, Index>,
-    {
-        Actors::projection(self.actors).clone()
-    }
-}
-
-impl<P, Backend, Codec, Authority, Mig>
-    HostedOn<ConfiguredStore<Backend, Codec, Authority, Mig>, ProjectionHosting<P>>
-    for HostedProjection<P, Backend, Codec, Authority, Mig>
-where
-    P: Projector<State: Clone>,
-{
-    fn hosted(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: ProjectionHosting<P>,
-    ) -> Self {
-        Self::new(store, hosting)
-    }
-}
-
-/// Application builder extended with one deferred [`App::projection_with`] or
-/// [`App::projection_built`] registration.
-pub type DeferredProjectionApp<
-    Build,
-    P,
-    Backend,
-    Codec,
-    Actors,
-    Store,
-    Identity,
-    Authority = Infallible,
-    Mig = NoMigration,
-> = DeferredEntryApp<
-    Build,
-    StoreHosting,
-    HostedProjection<P, Backend, Codec, Authority, Mig>,
-    Actors,
-    Store,
-    Identity,
->;
-
-/// An application extended with one projection on the store it was configured with.
-type HostedOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity> = App<
-    (HostedProjection<P, Backend, Codec, Authority, Mig>, Actors),
-    ConfiguredStore<Backend, Codec, Authority, Mig>,
-    Identity,
->;
-
-/// A deferred projection on the store `App` was configured with.
-type DeferredOnStore<Build, P, Backend, Codec, Authority, Mig, Actors, Identity> =
-    DeferredProjectionApp<
-        Build,
-        P,
-        Backend,
-        Codec,
-        Actors,
-        ConfiguredStore<Backend, Codec, Authority, Mig>,
-        Identity,
-        Authority,
-        Mig,
-    >;
-
-impl<Actors, Backend, Codec, Authority, Mig, Identity>
-    App<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
-where
-    Backend: ProjectionBackend,
+    Backend: DurableStoreBackend,
+    Codec: Send + Sync + 'static,
     Authority: Send + Sync + 'static,
     Mig: 'static,
+    IdentityState: ApplicationIdentity,
 {
     /// Host a checkpointed read model folded from this application's store.
     ///
-    /// Startup folds the whole backlog and checkpoints it before any later
-    /// registration starts, so a later actor reads a caught-up state through
-    /// [`StartupContext::projection`]. The projection then follows new commits
-    /// until shutdown, which joins its final checkpoint.
+    /// It returns once the whole backlog is folded and checkpointed, so whatever starts
+    /// later reads a caught-up state. The projection then follows new commits until
+    /// shutdown, which joins its final checkpoint.
     ///
     /// A projector or codec error after startup stops only the projection: it
     /// publishes [`ProjectionStatus::Failed`](crate::durable::ProjectionStatus::Failed),
@@ -434,80 +259,18 @@ where
     /// on [`ProjectionRef::failure`], while reporting the crash as an internal
     /// failure at shutdown. A store error follows the store's
     /// [`StoreFaultEscalation`](crate::durable::StoreFaultEscalation) and makes shutdown unclean.
-    pub fn projection<P>(
-        self,
-        hosting: ProjectionHosting<P>,
-    ) -> HostedOnStore<P, Backend, Codec, Authority, Mig, Actors, Identity>
-    where
-        P: Projector<State: Clone>,
-        Codec: ProjectionCodec<P>,
-    {
-        App {
-            actors: (HostedProjection::new(&self.store, hosting), self.actors),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-
-    /// [`Self::projection`], built from a [`StartupContext`] over every earlier
-    /// registration.
-    pub fn projection_with<P, Build>(
-        self,
-        build: Build,
-    ) -> DeferredOnStore<Build, P, Backend, Codec, Authority, Mig, Actors, Identity>
-    where
-        P: Projector<State: Clone>,
-        Codec: ProjectionCodec<P>,
-        Actors: Registrations<Identity>,
-        Identity: ApplicationIdentity,
-        Build: FnOnce(
-                &StartupContext<
-                    '_,
-                    <Actors as Registrations<Identity>>::Entries,
-                    ConfiguredStore<Backend, Codec, Authority, Mig>,
-                    Identity,
-                >,
-            ) -> ProjectionHosting<P>
-            + Send
-            + 'static,
-    {
-        self.deferred_entry(build)
-    }
-
-    /// [`Self::projection`], built by a named [`StartupBuilder`].
     ///
-    /// The named counterpart of [`Self::projection_with`]. `Indices` is always
-    /// inferred.
-    pub fn projection_built<P, Builder, Indices>(
-        self,
-        builder: Builder,
-    ) -> DeferredOnStore<
-        BuiltBy<Builder, Indices>,
-        P,
-        Backend,
-        Codec,
-        Authority,
-        Mig,
-        Actors,
-        Identity,
-    >
+    /// # Errors
+    /// As [`OpenApp::actor`].
+    pub async fn projection<P>(
+        &mut self,
+        hosting: ProjectionHosting<P>,
+    ) -> Result<ProjectionRef<P>, StartupError>
     where
         P: Projector<State: Clone>,
         Codec: ProjectionCodec<P>,
-        Actors: Registrations<Identity>,
-        Identity: ApplicationIdentity,
-        Builder: StartupBuilder<
-                Actors,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-                Indices,
-                Registration = ProjectionHosting<P>,
-            >,
-        Indices: 'static,
     {
-        self.deferred_entry(BuiltBy::new(builder))
+        let hosted = HostedProjection::new(&self.store.configured, hosting);
+        self.start(hosted).await
     }
 }

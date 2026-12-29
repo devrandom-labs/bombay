@@ -21,7 +21,7 @@ use behavior::{
     User,
 };
 use bombay_engine::Driver;
-use bombay_engine::{Completion, DriverError};
+use bombay_engine::DriverError;
 use communication::Config;
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle};
@@ -288,7 +288,7 @@ type OutcomeResidual<B, Descendants> =
     LocalResidual<B, User<behavior::BehaviorAddr<B>, BehaviorMessage<B>>, Descendants>;
 
 /// The retained residual of an outcome that kept one.
-const fn residual_mut<B, Descendants>(
+pub(crate) const fn residual_mut<B, Descendants>(
     outcome: &mut LocalOutcome<B, Descendants>,
 ) -> Option<&mut OutcomeResidual<B, Descendants>>
 where
@@ -428,6 +428,11 @@ where
 
     /// Request the exact reported child's retirement and acquire the whole
     /// actor/disposal result before the borrowing join producer is disposed.
+    /// Whether joining this task now neither waits for it nor cancels it.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub(crate) async fn receive_retirement(
         owned: &mut Option<Self>,
         received: &mut Option<Result<Result<(), JoinError>, JoinError>>,
@@ -936,21 +941,7 @@ where
             // The startup rejection was selected before the cleanup attempt.
             additional_failures.insert(0, DriverError::Activation(rejection));
         }
-        let publication = catch_unwind(AssertUnwindSafe(|| match &outcome {
-            ActorExecutionOutcome::Completed {
-                completion:
-                    Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
-                        OwnerCancellation,
-                    )),
-                ..
-            } => self.termination.publish_owner_cancellation(),
-            ActorExecutionOutcome::Completed {
-                completion:
-                    Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(_)),
-                ..
-            } => self.termination.publish_capability_failure(),
-            _ => self.termination.publish(&outcome),
-        }));
+        let publication = catch_unwind(AssertUnwindSafe(|| self.termination.publish(&outcome)));
         let notification =
             publication.map_err(|payload| RetirementNotificationError::Panicked { payload });
         let refused_notification = match self.termination_notification.send(notification) {

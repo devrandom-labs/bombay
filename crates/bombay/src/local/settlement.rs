@@ -2,8 +2,9 @@ use crate::address::MailAddr;
 use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
 use crate::termination::{ActorFailureAssessment, ActorRetirementReport, Termination};
 use behavior::{
-    ActionSettlement, BehaviorAddr, BehaviorSettlements, CreationSettlements,
-    InterpretationProgress, Never, SendSettlements, SourceCustody, SourceProgress,
+    ActionSettlement, BehaviorAddr, BehaviorSettlements, ClassifySettlement, CreationSettlements,
+    InterpretationProgress, Never, SendSettlements, SettlementStatus, SourceCustody,
+    SourceProgress,
 };
 use bombay_address::{Lease, Reservation};
 use bombay_engine::ActionsOf;
@@ -110,6 +111,33 @@ pub(crate) fn admit_continuation<Settlement, Custody>(
             settlement,
         ))),
         retained => retained,
+    };
+}
+
+/// Give up sends their actor asked no settlement for, once a target refused them.
+///
+/// The interpreter already counted the failure. Holding every refused message
+/// until the actor retires would grow with the life of the actor. A turn that
+/// still holds a creation keeps its whole settlement.
+pub(crate) fn release_refused_sends<Creations, CreationCustody, Sends, SendCustody>(
+    creations: Option<&SourceProgress<Creations, CreationCustody>>,
+    sends: &mut Option<SourceProgress<Sends, SendCustody>>,
+) where
+    Sends: ClassifySettlement,
+{
+    if !matches!(
+        creations,
+        Some(SourceProgress::Completed(SourceCustody::Exhausted(_)))
+    ) {
+        return;
+    }
+    *sends = match sends.take() {
+        Some(SourceProgress::Completed(SourceCustody::Retained(refused)))
+            if refused.settlement_status() == SettlementStatus::Rejected =>
+        {
+            Some(SourceProgress::Completed(SourceCustody::Exhausted(refused)))
+        }
+        kept => kept,
     };
 }
 

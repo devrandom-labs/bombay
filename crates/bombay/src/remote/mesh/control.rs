@@ -8,18 +8,22 @@ use std::sync::{Arc, PoisonError};
 
 use zenoh::session::EndpointReprobeOutcome;
 
+use super::super::job::{JobExposure, JobResponder, ZenohJobTransport};
 use super::super::network::ConnectEndpoints;
 use super::super::topic::TopicSubscriptionAdmission;
-use super::errors::RemoteCallError;
+use super::errors::{MeshStartupError, RemoteCallError};
 use super::{Mesh, MeshIdentity};
 use crate::domain::auth::{
     EvidenceClaims, PrincipalEviction, ProofEvidence, ReplayWindow, RevocationFloors,
 };
+#[cfg(all(test, not(bombay_layer_check)))]
+use crate::ports::identity::RuntimeSessionId;
 use crate::ports::identity::{
     AuthorityFloor, AuthorityRevision, AuthorizationRefusal, NodeAid, PrincipalAid, RequestBinding,
-    RevocationFloorState, TopicPublicationBinding,
+    RevocationFloorState,
 };
-use crate::ports::topic::TopicName;
+use crate::ports::job::JobQueueName;
+use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 
 /// Outcome of probing higher-priority connect endpoints on a live mesh session (`B11`).
 #[must_use]
@@ -84,7 +88,8 @@ pub enum MeshControlError {
 
 /// Cloneable runtime control handle for an application's live mTLS mesh (`B11`).
 ///
-/// Obtained via `RunningApp::mesh_control` or `StartupContext::mesh_control`.
+/// Obtained via [`OpenApp::mesh_control`](crate::OpenApp::mesh_control); it stays valid while
+/// the application runs.
 pub struct MeshControl<Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
 }
@@ -220,6 +225,10 @@ impl<Id: MeshIdentity> MeshControl<Id> {
     /// [`RevocationFloorState::Saturated`] for what it refuses beyond that bound, and
     /// [`Self::replay_floor_state`] to watch for it.
     ///
+    /// A finite floor does not touch the links of `revoked`, which carry no revision. A
+    /// permanent one does ([`Self::evict_principal_permanently`]). When `revoked` issues this
+    /// mesh's admission grants, any floor cuts off every member that it admitted.
+    ///
     /// Floors live in memory and start empty when the node restarts. Your identity
     /// provider must therefore refuse revoked authority on its own; an eviction only
     /// makes a running node refuse it at once.
@@ -235,6 +244,10 @@ impl<Id: MeshIdentity> MeshControl<Id> {
 
     /// Permanently evict `revoked` on this running node, refusing every authority
     /// revision including `AuthorityRevision::new(u64::MAX)` (`AuthorityFloor::Revoked`).
+    ///
+    /// If `revoked` is a node, this node also refuses its next TLS handshake and drops every
+    /// frame it sends over a link that is already open. It gets no signed denial: its calls
+    /// end without a reply.
     ///
     /// Floors are bounded to 4,096 distinct principals per node; finite floors are
     /// displaced before permanent ones, and if every slot holds a permanent revocation
@@ -325,8 +338,42 @@ impl<Id: MeshIdentity> MeshControl<Id> {
             .await
     }
 
-    /// Query a publisher node's signed topic subscriber admission & replay gate (`B6`),
-    /// without needing a reference to `RunningApp`.
+    /// This run of the node, as its peers name it.
+    #[cfg(all(test, not(bombay_layer_check)))]
+    pub(crate) fn runtime(&self) -> &RuntimeSessionId {
+        self.mesh.runtime()
+    }
+
+    /// The worker that sends each job to the peer `resolver` names, over this
+    /// application's mesh.
+    #[must_use]
+    pub fn job_transport<Resolver>(&self, resolver: Resolver) -> ZenohJobTransport<Id, Resolver> {
+        ZenohJobTransport::new(Arc::clone(&self.mesh), resolver)
+    }
+
+    /// Let peers send jobs of `queue` to `responder` over this application's mesh.
+    ///
+    /// # Errors
+    /// Returns [`MeshStartupError::NotReady`] before the application runs, or why the route
+    /// was not declared.
+    pub async fn expose_jobs<R: JobResponder>(
+        &self,
+        queue: &JobQueueName,
+        responder: R,
+    ) -> Result<JobExposure<Id>, MeshStartupError> {
+        self.mesh.expose_jobs(queue, responder).await
+    }
+
+    /// Filter the exposed protocols by this node's authority again and publish the signed
+    /// discovery advertisement anew.
+    ///
+    /// # Errors
+    /// Returns [`MeshStartupError`] if signing or publishing the advertisement fails.
+    pub async fn republish_discovery(&self) -> Result<(), MeshStartupError> {
+        self.mesh.republish_discovery().await
+    }
+
+    /// Query a publisher node's signed topic subscriber admission & replay gate (`B6`).
     ///
     /// # Errors
     /// Returns [`RemoteCallError`] if the peer is unreachable, denies admission, or times out.
@@ -336,7 +383,7 @@ impl<Id: MeshIdentity> MeshControl<Id> {
         topic: &TopicName,
         after_sequence: Option<u64>,
         timeout: Duration,
-    ) -> Result<TopicSubscriptionAdmission, RemoteCallError<Id::Error>> {
+    ) -> Result<TopicSubscriptionAdmission, RemoteCallError> {
         Arc::clone(&self.mesh)
             .request_topic_subscription_admission(publisher, topic, after_sequence, timeout)
             .await
@@ -436,6 +483,32 @@ impl<Id: MeshIdentity> Mesh<Id> {
         Ok(())
     }
 
+    /// Whether this node itself revoked an identifier that `request` would publish under.
+    ///
+    /// A finite floor leaves the decision to the peers that receive a publication, and to the
+    /// next eviction, which ends the handles below the floor.
+    pub(crate) fn check_publish_authority(
+        &self,
+        request: &TopicAuthorityRequest,
+    ) -> Result<(), AuthorizationRefusal> {
+        let node = PrincipalAid::from(self.identity_ref().node_aid().clone());
+        let revoked = self.revocations().reader.with(|revocations| {
+            [
+                &request.grant_issuer,
+                &request.principal,
+                &request.actor.controller,
+                &node,
+            ]
+            .into_iter()
+            .any(|principal| revocations.is_revoked(principal))
+        });
+        if revoked {
+            Err(AuthorizationRefusal::Stale)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) async fn evict_principal(
         &self,
         revoked: &PrincipalAid,
@@ -445,18 +518,36 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let PrincipalEviction {
             evicted_sessions,
             effective_floor,
-        } = self
-            .replay_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .evict_principal_floor(revoked, floor);
-        let evicted_node = self
-            .route_cache_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .evict_principal(revoked);
-        let evicted_routes = usize::from(evicted_node.is_some());
-        if let Some(node) = evicted_node {
+        } = {
+            let mut replay = self
+                .replay_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let eviction = replay.evict_principal_floor(revoked, floor);
+            // Published under the lock, so that a slower eviction never hides a newer one.
+            self.revocations()
+                .writer
+                .publish(replay.revocation_floors().view());
+            eviction
+        };
+        if effective_floor == AuthorityFloor::Revoked {
+            self.dialed_ref().retire_node(revoked).await;
+        }
+        // Members keep no place in a mesh whose issuer is no longer trusted to admit them.
+        let mut cut_off = self.links_ref().admitted_by(revoked);
+        cut_off.push(revoked.clone());
+        let evicted_nodes: Vec<_> = {
+            let mut routes = self
+                .route_cache_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cut_off
+                .iter()
+                .filter_map(|principal| routes.evict_principal(principal))
+                .collect()
+        };
+        let evicted_routes = evicted_nodes.len();
+        for node in evicted_nodes {
             self.retire_peer_subscription_if_evicted_await(&node).await;
         }
         // An earlier or displaced floor can be higher than this call's.

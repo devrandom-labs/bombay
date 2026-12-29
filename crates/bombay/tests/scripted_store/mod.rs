@@ -331,11 +331,10 @@ impl<Backend: DurableStoreBackend> ScriptedStore<Backend> {
         }
         for mutation in batch.mutations() {
             match mutation.clone() {
-                TableMutation::Put {
-                    key,
-                    value,
-                    expires_at,
-                } => weakened.put(key, value, expires_at),
+                TableMutation::Put { key, value, expiry } => match expiry {
+                    Some(expiry) => weakened.put_expiring(key, value, expiry),
+                    None => weakened.put(key, value, None),
+                },
                 TableMutation::Delete { key } => weakened.delete(key),
                 TableMutation::DeleteRange { range } => weakened.delete_range(range),
             };

@@ -1250,23 +1250,26 @@ mod reference_models {
             nz32(5),
         )
         .expect("valid fast retry");
-        let app = App::new()
+        let mut app = App::begin()
             .store(InMemoryStore::new())
-            .actor(VaultAccount)
-            .job_queue_with(move |ctx| {
+            .open()
+            .await
+            .expect("model app starts");
+        let vault_accounts = app.entity(VaultAccount).await.expect("model app starts");
+        let queue = app
+            .job_queue({
                 let worker = ModelWorker {
-                    vaults: ctx.entities::<VaultAccount, _>(),
+                    vaults: vault_accounts.clone(),
                     runs: runs_w,
                     snooze_counts: snooze_w,
                     fail_counts: fail_w,
                 };
                 JobQueueHosting::<ModelQueue, _>::new(worker, timings).retry(retry)
             })
-            .start()
             .await
             .expect("model app starts");
-        let queue = app.job_queue::<ModelQueue, _>();
-        let vault = app.entity::<VaultAccount, _>("target");
+        let app = app.ready().await.expect("model app starts");
+        let vault = vault_accounts.get("target");
         let mut oracle = QueueOracle::default();
 
         for (idx, op) in ops.iter().enumerate() {
@@ -1349,21 +1352,24 @@ mod reference_models {
         let (wrapped1, _probe1, weak1) = InstrumentedStore::wrap_tracked(Store::new(store.clone()));
         let timings = JobTimings::standard(Duration::from_secs(30)).expect("valid timings");
         let clock_r = clock.clock();
-        let app1 = App::new()
+        let mut app1 = App::begin()
             .store(wrapped1)
-            .actor(VaultAccount)
-            .job_queue_with(move |ctx| {
+            .open()
+            .await
+            .expect("app1 starts");
+        let vault_accounts = app1.entity(VaultAccount).await.expect("app1 starts");
+        let model_queue = app1
+            .job_queue({
                 let worker = CrashAfterApply {
-                    vaults: ctx.entities::<VaultAccount, _>(),
+                    vaults: vault_accounts.clone(),
                     notified: applied_notify,
                 };
                 JobQueueHosting::<ModelQueue, _>::new(worker, timings).clock(clock_r)
             })
-            .start()
             .await
             .expect("app1 starts");
-        let Enqueued::Created(job_id) = app1
-            .job_queue::<ModelQueue, _>()
+        let app1 = app1.ready().await.expect("app1 starts");
+        let Enqueued::Created(job_id) = model_queue
             .enqueue(JobDraft::new(ModelTask {
                 seq: 1,
                 script: StepScript::SnoozeThenDone {
@@ -1378,7 +1384,7 @@ mod reference_models {
         };
         applied_tx.notified().await;
         // Ungraceful drop simulates node crash mid-lease after entity commit.
-        drop(app1);
+        drop((app1, model_queue, vault_accounts));
         close_fjall_after_drop(store, weak1).await;
 
         // Advance past 60s lease + 5s skew so the reopened node rescues the lapsed claim.
@@ -1392,27 +1398,31 @@ mod reference_models {
             .open()
             .expect("fjall reopens");
         let clock_r2 = clock.clock();
-        let app2 = App::new()
+        let mut app2 = App::begin()
             .store(Store::new(reopened.clone()))
-            .actor(VaultAccount)
-            .job_queue_with(move |ctx| {
+            .open()
+            .await
+            .expect("app2 starts");
+        let vault_accounts = app2.entity(VaultAccount).await.expect("app2 starts");
+        let model_queue = app2
+            .job_queue({
                 let worker = RescueWorker {
-                    vaults: ctx.entities::<VaultAccount, _>(),
+                    vaults: vault_accounts.clone(),
                     recorded: rescued_w,
                 };
                 JobQueueHosting::<ModelQueue, _>::new(worker, timings).clock(clock_r2)
             })
-            .start()
             .await
             .expect("app2 starts");
-        let phase = wait_job_settled(&app2.job_queue::<ModelQueue, _>(), &job_id).await;
+        let app2 = app2.ready().await.expect("app2 starts");
+        let phase = wait_job_settled(&model_queue.clone(), &job_id).await;
         assert_eq!(phase, JobPhase::Done);
         assert_eq!(
             rescued_runs.lock().clone(),
             vec![(2, PriorAttempt::Unresolved, true)]
         );
-        let final_vault = app2
-            .entity::<VaultAccount, _>("lifeline")
+        let final_vault = vault_accounts
+            .get("lifeline")
             .state()
             .await
             .expect("vault state readable");
@@ -1424,6 +1434,8 @@ mod reference_models {
             }
         );
         app2.shutdown().await.expect("app2 shuts down cleanly");
+        // A kept handle keeps the store open.
+        drop((model_queue, vault_accounts));
         reopened.close().await.expect("fjall closes");
     }
 
@@ -1719,14 +1731,22 @@ mod reference_models {
             .expect("256-case InMemory DurableState reference model must hold");
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn run_inmemory_state_case(ops: &[StateOp]) -> Result<(), TestCaseError> {
         let store = Store::new(InMemoryStore::new());
         let clock = ManualPersistentClock::starting_at(ts(BASE_MILLIS));
         let seen_jobs = Arc::new(Mutex::new(Vec::<u64>::new()));
         let timings = JobTimings::standard(Duration::from_secs(5)).expect("valid timings");
         let cap = EntityCapacity::new(nz_usize(2), nz_usize(2)).expect("valid capacity");
-        let app = App::new()
+        let mut app = App::begin()
             .store(store.clone())
+            .open()
+            .await
+            .expect("inmemory state app starts");
+        let queue = app
             .job_queue(
                 JobQueueHosting::<SideJobQueue, _>::new(
                     SideJobCollector {
@@ -1736,17 +1756,18 @@ mod reference_models {
                 )
                 .clock(clock.clock()),
             )
+            .await
+            .expect("inmemory state app starts");
+        let entities = app
             .durable_state(
                 DurableStateHosting::<CounterDoc>::new()
                     .capacity(cap)
                     .idle_passivate_after(Duration::from_millis(20))
                     .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("inmemory state app starts");
-        let entities = app.durable_states::<CounterDoc, _>();
-        let queue = app.job_queue::<SideJobQueue, _>();
+        let app = app.ready().await.expect("inmemory state app starts");
         let mut oracle = StateOracle::new();
 
         let split = ops.len() / 2;
@@ -1761,12 +1782,16 @@ mod reference_models {
         .await?;
 
         // Run a concurrent sweeper host on the same store mid-sequence.
-        let sweeper_host = App::new()
+        let mut sweeper_host = App::begin()
             .store(store.clone())
-            .durable_state(DurableStateHosting::<CounterDoc>::new().clock(clock.clock()))
-            .start()
+            .open()
             .await
             .expect("sweeper host starts");
+        sweeper_host
+            .durable_state(DurableStateHosting::<CounterDoc>::new().clock(clock.clock()))
+            .await
+            .expect("sweeper host starts");
+        let sweeper_host = sweeper_host.ready().await.expect("sweeper host starts");
         sleep(Duration::from_millis(5)).await;
         sweeper_host
             .shutdown()
@@ -1811,6 +1836,11 @@ mod reference_models {
             .expect("64-case Fjall crash-reopen DurableState reference model must hold");
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::too_many_lines,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn run_fjall_crash_case(ops: &[StateOp]) -> Result<(), TestCaseError> {
         let dir = tempdir().expect("tempdir created");
         let clock = ManualPersistentClock::starting_at(ts(BASE_MILLIS));
@@ -1824,8 +1854,12 @@ mod reference_models {
         let store1 = FjallStore::builder(dir.path()).open().expect("fjall opens");
         let (wrapped1, _probe1, weak1) =
             InstrumentedStore::wrap_tracked(Store::new(store1.clone()));
-        let app1 = App::new()
+        let mut app1 = App::begin()
             .store(wrapped1)
+            .open()
+            .await
+            .expect("fjall app1 starts");
+        let side_job_queue = app1
             .job_queue(
                 JobQueueHosting::<SideJobQueue, _>::new(
                     SideJobCollector {
@@ -1835,17 +1869,20 @@ mod reference_models {
                 )
                 .clock(clock.clock()),
             )
+            .await
+            .expect("fjall app1 starts");
+        let counter_doc = app1
             .durable_state(
                 DurableStateHosting::<CounterDoc>::new()
                     .capacity(cap)
                     .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("fjall app1 starts");
+        let app1 = app1.ready().await.expect("fjall app1 starts");
         run_durable_state_ops(
-            &app1.durable_states::<CounterDoc, _>(),
-            &app1.job_queue::<SideJobQueue, _>(),
+            &counter_doc.clone(),
+            &side_job_queue.clone(),
             &clock,
             &mut oracle,
             &ops[..split],
@@ -1861,8 +1898,12 @@ mod reference_models {
         let store2 = FjallStore::builder(dir.path())
             .open()
             .expect("fjall reopens");
-        let app2 = App::new()
+        let mut app2 = App::begin()
             .store(Store::new(store2.clone()))
+            .open()
+            .await
+            .expect("fjall app2 starts");
+        let queue2 = app2
             .job_queue(
                 JobQueueHosting::<SideJobQueue, _>::new(
                     SideJobCollector {
@@ -1872,16 +1913,17 @@ mod reference_models {
                 )
                 .clock(clock.clock()),
             )
+            .await
+            .expect("fjall app2 starts");
+        let entities2 = app2
             .durable_state(
                 DurableStateHosting::<CounterDoc>::new()
                     .capacity(cap)
                     .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("fjall app2 starts");
-        let entities2 = app2.durable_states::<CounterDoc, _>();
-        let queue2 = app2.job_queue::<SideJobQueue, _>();
+        let app2 = app2.ready().await.expect("fjall app2 starts");
         run_durable_state_ops(
             &entities2,
             &queue2,
@@ -2003,13 +2045,12 @@ mod cancellation_torture {
         let (store, probe) = InstrumentedStore::wrap(base);
         probe.set_step_yield(true);
         let one_slot = MailboxCapacity::new(1).expect("nonzero capacity");
-        let app = App::new()
-            .store(store)
+        let mut app = App::begin().store(store).open().await.expect("app starts");
+        let table = app
             .state_table(StateTableHosting::<CancelTable>::new().max_in_flight(one_slot))
-            .start()
             .await
             .expect("app starts");
-        let table = app.state_table::<CancelTable, _>();
+        let app = app.ready().await.expect("app starts");
         let handle = tokio::runtime::Handle::current();
 
         // 1. Poll-by-poll drop torture on StateTable::commit with max_in_flight = 1.
@@ -2115,14 +2156,17 @@ mod cancellation_torture {
         probe.set_step_yield(true);
         let one_slot = MailboxCapacity::new(1).expect("nonzero capacity");
         let timings = JobTimings::standard(Duration::from_secs(5)).expect("valid timings");
-        let app = App::new()
+        let mut app = App::begin()
             .mailbox_capacity(one_slot)
             .store(store)
-            .job_queue(JobQueueHosting::<CancelQueue, _>::new(NoOpWorker, timings))
-            .start()
+            .open()
             .await
             .expect("app starts");
-        let queue = app.job_queue::<CancelQueue, _>();
+        let queue = app
+            .job_queue(JobQueueHosting::<CancelQueue, _>::new(NoOpWorker, timings))
+            .await
+            .expect("app starts");
+        let app = app.ready().await.expect("app starts");
         let handle = tokio::runtime::Handle::current();
         let far = JobSchedule::At(PersistentTimestamp::from_unix_millis(4_102_444_800_000));
         let seq = Arc::new(AtomicU64::new(1));
@@ -2173,13 +2217,12 @@ mod cancellation_torture {
         let (store, probe) = InstrumentedStore::wrap(base);
         probe.set_step_yield(true);
         let one_slot = MailboxCapacity::new(1).expect("nonzero capacity");
-        let app = App::new()
-            .store(store)
+        let mut app = App::begin().store(store).open().await.expect("app starts");
+        let entities = app
             .durable_state(DurableStateHosting::<CancelDoc>::new().max_in_flight(one_slot))
-            .start()
             .await
             .expect("app starts");
-        let entities = app.durable_states::<CancelDoc, _>();
+        let app = app.ready().await.expect("app starts");
         let handle = tokio::runtime::Handle::current();
         let doc = entities.get("seat-1");
         let probe_doc = entities.get("seat-probe");
@@ -2262,8 +2305,8 @@ mod traps {
     use bombay::ports::identity::{DeploymentId, NodeAid};
     #[cfg(feature = "remote")]
     use bombay::remote::{
-        InboundJobDelivery, JobDeliveryOutcome, JobPeerResolver, JobResponder, MeshIdentity,
-        ResolvedJobPeer, ZenohJobError, ZenohJobTransport,
+        InboundJobDelivery, JobDeliveryOutcome, JobPeerResolver, JobResponder, ResolvedJobPeer,
+        ZenohJobError, ZenohJobTransport,
     };
     #[cfg(feature = "remote")]
     use bombay::testing::SimulatedMeshIdentity;
@@ -2521,32 +2564,43 @@ mod traps {
         let (notify_tx, mut notify_rx) = mpsc::channel(4);
         let timings = JobTimings::standard(Duration::from_secs(5)).expect("valid timings");
 
-        let app = App::new()
+        let mut app = App::begin()
             .store(InMemoryStore::new())
-            .actor(OrderAggregate.family(proto("orders")))
-            .actor(FulfillmentAggregate.family(proto("fulfillment")))
-            .job_queue_with(move |ctx| {
-                let worker = AuditWorker {
-                    targets: ctx.entities::<FulfillmentAggregate, _>(),
-                    tx: audit_tx,
-                };
-                JobQueueHosting::<AuditJobs, _>::new(worker, timings)
-                    .fed_by_family::<OrderAggregate, _>(proto("orders"), AuditSource)
-            })
-            .job_queue_with(move |ctx| {
-                let worker = NotifyWorker {
-                    targets: ctx.entities::<FulfillmentAggregate, _>(),
-                    tx: notify_tx,
-                };
-                JobQueueHosting::<NotifyJobs, _>::new(worker, timings)
-                    .fed_by_family::<OrderAggregate, _>(proto("orders"), NotifySource)
-            })
-            .start()
+            .open()
             .await
             .expect("app starts");
+        let order_aggregates = app
+            .entity(OrderAggregate.family(proto("orders")))
+            .await
+            .expect("app starts");
+        let fulfillment_aggregates = app
+            .entity(FulfillmentAggregate.family(proto("fulfillment")))
+            .await
+            .expect("app starts");
+        app.job_queue({
+            let worker = AuditWorker {
+                targets: fulfillment_aggregates.clone(),
+                tx: audit_tx,
+            };
+            JobQueueHosting::<AuditJobs, _>::new(worker, timings)
+                .fed_by(&order_aggregates, AuditSource)
+        })
+        .await
+        .expect("app starts");
+        app.job_queue({
+            let worker = NotifyWorker {
+                targets: fulfillment_aggregates.clone(),
+                tx: notify_tx,
+            };
+            JobQueueHosting::<NotifyJobs, _>::new(worker, timings)
+                .fed_by(&order_aggregates, NotifySource)
+        })
+        .await
+        .expect("app starts");
+        let app = app.ready().await.expect("app starts");
 
-        let decided = app
-            .entity::<OrderAggregate, _>("ord-1")
+        let decided = order_aggregates
+            .get("ord-1")
             .handle(PlaceOrder(String::from("ord-1")))
             .await
             .expect("order commits");
@@ -2561,8 +2615,8 @@ mod traps {
             .expect("notify job runs")
             .expect("notify report present");
 
-        let final_target = app
-            .entity::<FulfillmentAggregate, _>("ord-1")
+        let final_target = fulfillment_aggregates
+            .get("ord-1")
             .state()
             .await
             .expect("target state readable");
@@ -2683,7 +2737,7 @@ mod traps {
 
     #[cfg(feature = "remote")]
     impl JobWorker<RemotePriorQueue> for ObservingRemoteWorker {
-        type Error = ZenohJobError<<SimulatedMeshIdentity as MeshIdentity>::Error, Infallible>;
+        type Error = ZenohJobError<Infallible>;
         async fn run(&self, attempt: JobAttempt<u64>) -> Result<JobOutcome, Self::Error> {
             self.observed
                 .lock()
@@ -2693,6 +2747,11 @@ mod traps {
     }
 
     #[cfg(feature = "remote")]
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::too_many_lines,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn run_remote_prior_probe(
         first_outcome: JobDeliveryOutcome,
         dep_tag: &str,
@@ -2710,19 +2769,21 @@ mod traps {
         let receiver_net = configuration(&tls_addr, &EndpointRole::Receiver);
         let sender_net = configuration(&tls_addr, &EndpointRole::Caller);
 
-        let receiver_app = App::new()
+        let receiver_app = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 receiver_aid.clone(),
                 dep.clone(),
                 receiver_net,
                 0x2802,
             ))
-            .start()
+            .open()
             .await
             .expect("receiver starts");
+        let receiver_mesh = receiver_app.mesh_control();
+        let receiver_app = receiver_app.ready().await.expect("receiver starts");
         let queue_name =
             bombay::ports::job::JobQueueName::new(RemotePriorQueue::NAME).expect("valid queue");
-        let exposure = receiver_app
+        let exposure = receiver_mesh
             .expose_jobs(
                 &queue_name,
                 ScriptedRemoteResponder {
@@ -2745,13 +2806,18 @@ mod traps {
         .expect("valid retry");
         let target_aid = receiver_aid.clone();
 
-        let sender_app = App::new()
+        let mut sender_app = App::begin()
             .store(InMemoryStore::new())
             .test_identity(SimulatedMeshIdentity::new(
                 sender_aid, dep, sender_net, 0x2802,
             ))
-            .job_queue_with(move |ctx| {
-                let transport = ctx
+            .open()
+            .await
+            .expect("sender starts");
+        let queue = sender_app
+            .job_queue({
+                let transport = sender_app
+                    .mesh_control()
                     .job_transport(FixedPeerResolver(target_aid))
                     .with_timeout(Duration::from_secs(3))
                     .expect("valid timeout");
@@ -2764,13 +2830,12 @@ mod traps {
                 )
                 .retry(retry)
             })
-            .start()
             .await
             .expect("sender starts");
+        let sender_app = sender_app.ready().await.expect("sender starts");
 
         // Give discovery advertisement a brief moment to settle, then enqueue job.
         sleep(Duration::from_millis(200)).await;
-        let queue = sender_app.job_queue::<RemotePriorQueue, _>();
         let Enqueued::Created(job_id) = queue
             .enqueue(JobDraft::new(77))
             .await
@@ -2817,8 +2882,12 @@ mod traps {
             nz32(3),
         )
         .expect("valid retry");
-        let app = App::new()
+        let mut app = App::begin()
             .store(InMemoryStore::new())
+            .open()
+            .await
+            .expect("app starts");
+        let queue = app
             .job_queue(
                 JobQueueHosting::<DiscardQueue, _>::new(
                     FailThenDiscardWorker {
@@ -2828,10 +2897,9 @@ mod traps {
                 )
                 .retry(retry),
             )
-            .start()
             .await
             .expect("app starts");
-        let queue = app.job_queue::<DiscardQueue, _>();
+        let app = app.ready().await.expect("app starts");
         let Enqueued::Created(job_id) = queue
             .enqueue(JobDraft::new(1))
             .await
@@ -2949,8 +3017,12 @@ mod traps {
         let timings = JobTimings::standard(Duration::from_secs(5)).expect("valid timings");
 
         // Step 1: Replica N+1 enqueues a schema=2 job scheduled 10ms in the future.
-        let v2_seed = App::new()
+        let mut v2_seed = App::begin()
             .store(store.clone())
+            .open()
+            .await
+            .expect("v2 seed app starts");
+        let deploy_jobs_v2 = v2_seed
             .job_queue(
                 JobQueueHosting::<DeployJobsV2, _>::new(
                     V2Worker {
@@ -2960,11 +3032,10 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v2 seed app starts");
-        let Enqueued::Created(v2_job_id) = v2_seed
-            .job_queue::<DeployJobsV2, _>()
+        let v2_seed = v2_seed.ready().await.expect("v2 seed app starts");
+        let Enqueued::Created(v2_job_id) = deploy_jobs_v2
             .enqueue(
                 JobDraft::new(DeployV2Payload {
                     item: 99,
@@ -2984,8 +3055,12 @@ mod traps {
             .advance(Duration::from_millis(20))
             .expect("clock advances");
         let v1_done = Arc::new(Mutex::new(Vec::new()));
-        let v1_app = App::new()
+        let mut v1_app = App::begin()
             .store(store.clone())
+            .open()
+            .await
+            .expect("v1 replica starts");
+        let v1_queue = v1_app
             .job_queue(
                 JobQueueHosting::<DeployJobsV1, _>::new(
                     V1Worker {
@@ -2995,10 +3070,9 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v1 replica starts");
-        let v1_queue = v1_app.job_queue::<DeployJobsV1, _>();
+        let v1_app = v1_app.ready().await.expect("v1 replica starts");
         // Enqueue a v1 canary so we know v1's JobRunner completed at least one due scan.
         let Enqueued::Created(canary_id) = v1_queue
             .enqueue(JobDraft::new(DeployV1Payload { item: 1 }))
@@ -3044,8 +3118,12 @@ mod traps {
         );
 
         let v2_done = Arc::new(Mutex::new(Vec::new()));
-        let v2_app = App::new()
+        let mut v2_app = App::begin()
             .store(store.clone())
+            .open()
+            .await
+            .expect("v2 replica starts");
+        v2_app
             .job_queue(
                 JobQueueHosting::<DeployJobsV2, _>::new(
                     V2Worker {
@@ -3055,9 +3133,9 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v2 replica starts");
+        let v2_app = v2_app.ready().await.expect("v2 replica starts");
         let deadline = Instant::now() + BOUND;
         loop {
             if v2_done.lock().len() == 1 {
@@ -3179,14 +3257,17 @@ mod traps {
     async fn probe_sweeper_recovery(fault: TableFault) -> (bool, bool) {
         let base = Store::new(InMemoryStore::new());
         let clock = ManualPersistentClock::starting_at(ts(START_MS));
-        let seed_app = App::new()
+        let mut seed_app = App::begin()
             .store(base.clone())
-            .durable_state(DurableStateHosting::<SweepDoc>::new().clock(clock.clock()))
-            .start()
+            .open()
             .await
             .expect("seed app starts");
-        seed_app
-            .durable_states::<SweepDoc, _>()
+        let sweep_doc = seed_app
+            .durable_state(DurableStateHosting::<SweepDoc>::new().clock(clock.clock()))
+            .await
+            .expect("seed app starts");
+        let seed_app = seed_app.ready().await.expect("seed app starts");
+        sweep_doc
             .get("exp-1")
             .ask(WriteExpiring {
                 val: 1,
@@ -3201,16 +3282,20 @@ mod traps {
 
         let (sweep_store, sweep_probe) = InstrumentedStore::wrap(base.clone());
         sweep_probe.push_scan_expired_fault(fault);
-        let sweep_app = App::new()
+        let mut sweep_app = App::begin()
             .store(sweep_store)
+            .open()
+            .await
+            .expect("sweep app starts");
+        sweep_app
             .durable_state(
                 DurableStateHosting::<SweepDoc>::new()
                     .clock(clock.clock())
                     .fault_escalation(StoreFaultEscalation::ReturnErrorOnly),
             )
-            .start()
             .await
             .expect("sweep app starts");
+        let sweep_app = sweep_app.ready().await.expect("sweep app starts");
         let sweep_deadline = Instant::now() + Duration::from_secs(3);
         let sweeper_recovered = loop {
             if let Some(table_key) = sweep_probe.table_named(SweepDoc::NAME) {
@@ -3240,9 +3325,16 @@ mod traps {
         let base_jq = Store::new(InMemoryStore::new());
         let (jq_store, jq_probe) = InstrumentedStore::wrap(base_jq);
         let executed = Arc::new(Mutex::new(Vec::<u64>::new()));
-        let jq_app = App::new()
+        let mut jq_app = App::begin()
             .store(jq_store)
-            .actor(IntakeAggregate.family(proto("intake_agg")))
+            .open()
+            .await
+            .expect("jq app starts");
+        let intake_aggregates = jq_app
+            .entity(IntakeAggregate.family(proto("intake_agg")))
+            .await
+            .expect("jq app starts");
+        let follower_jobs = jq_app
             .job_queue(
                 JobQueueHosting::<FollowerJobs, _>::new(
                     CollectingWorker {
@@ -3250,25 +3342,24 @@ mod traps {
                     },
                     timings,
                 )
-                .fed_by_family::<IntakeAggregate, _>(proto("intake_agg"), FollowerJobSource)
+                .fed_by(&intake_aggregates, FollowerJobSource)
                 .intake_start(IntakeStart::Beginning)
                 .fault_escalation(StoreFaultEscalation::ReturnErrorOnly),
             )
-            .start()
             .await
             .expect("jq app starts");
+        let jq_app = jq_app.ready().await.expect("jq app starts");
 
         sleep(Duration::from_millis(20)).await;
         jq_probe.push_checkpoint_table_fault(fault);
         jq_probe.push_scan_expired_fault(fault);
 
-        jq_app
-            .entity::<IntakeAggregate, _>("agg-1")
+        intake_aggregates
+            .get("agg-1")
             .handle(EmitValue(11))
             .await
             .expect("event 1 commits");
-        let _enqueued = jq_app
-            .job_queue::<FollowerJobs, _>()
+        let _enqueued = follower_jobs
             .enqueue(JobDraft::new(22))
             .await
             .expect("direct enqueue succeeds");
@@ -3359,8 +3450,8 @@ mod traps {
         let completed = Arc::new(AtomicUsize::new(0));
         let timings = JobTimings::standard(Duration::from_secs(30)).expect("valid timings");
 
-        let app = App::new()
-            .store(store)
+        let mut app = App::begin().store(store).open().await.expect("app starts");
+        let queue = app
             .job_queue(
                 JobQueueHosting::<SaturatedQueue, _>::new(
                     BlockingFirstWorker {
@@ -3372,10 +3463,9 @@ mod traps {
                 )
                 .max_running(NonZeroUsize::MIN),
             )
-            .start()
             .await
             .expect("app starts");
-        let queue = app.job_queue::<SaturatedQueue, _>();
+        let app = app.ready().await.expect("app starts");
 
         // Enqueue 1 blocking job and wait until the sole worker slot is occupied.
         let _first = queue
@@ -3507,8 +3597,12 @@ mod traps {
         let ran = Arc::new(AtomicUsize::new(0));
         let timings = JobTimings::standard(Duration::from_secs(5)).expect("valid timings");
 
-        let host1 = App::new()
+        let mut host1 = App::begin()
             .store(store1)
+            .open()
+            .await
+            .expect("host1 starts");
+        let jobs1 = host1
             .job_queue(
                 JobQueueHosting::<GhostJobs, _>::new(
                     GhostJobWorker {
@@ -3518,12 +3612,14 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
-            .start()
             .await
             .expect("host1 starts");
-        let doc1 = host1.durable_states::<GhostDoc, _>().get("g1");
-        let jobs1 = host1.job_queue::<GhostJobs, _>();
+        let ghost_doc = host1
+            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
+            .await
+            .expect("host1 starts");
+        let host1 = host1.ready().await.expect("host1 starts");
+        let doc1 = ghost_doc.get("g1");
 
         // Activate warm resident with v1 expiring at START_MS + 10.
         let prev = doc1
@@ -3539,12 +3635,16 @@ mod traps {
         clock
             .advance(Duration::from_millis(20))
             .expect("clock advances");
-        let host2 = App::new()
+        let mut host2 = App::begin()
             .store(base.clone())
-            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
-            .start()
+            .open()
             .await
             .expect("host2 sweeper starts");
+        host2
+            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
+            .await
+            .expect("host2 sweeper starts");
+        let host2 = host2.ready().await.expect("host2 sweeper starts");
         let ghost_table = probe1
             .table_named(GhostDoc::NAME)
             .expect("ghost table tracked");
@@ -3602,9 +3702,13 @@ mod traps {
         let clock_b = ManualPersistentClock::starting_at(ts(START_MS));
         let budget_b = ShutdownBudget::new(Duration::from_millis(250), Duration::from_millis(100))
             .expect("valid short budget");
-        let app_b = App::new()
+        let mut app_b = App::begin()
             .shutdown_budget(budget_b)
             .store(store_b)
+            .open()
+            .await
+            .expect("app_b starts");
+        let jobs_b = app_b
             .job_queue(
                 JobQueueHosting::<GhostJobs, _>::new(
                     GhostJobWorker {
@@ -3614,12 +3718,14 @@ mod traps {
                 )
                 .clock(clock_b.clock()),
             )
-            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock_b.clock()))
-            .start()
             .await
             .expect("app_b starts");
-        let doc_b = app_b.durable_states::<GhostDoc, _>().get("gb");
-        let jobs_b = app_b.job_queue::<GhostJobs, _>();
+        let ghost_doc = app_b
+            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock_b.clock()))
+            .await
+            .expect("app_b starts");
+        let app_b = app_b.ready().await.expect("app_b starts");
+        let doc_b = ghost_doc.get("gb");
 
         // Seed a unique job so OutraceRowRevision triggers JobConflict on the job table.
         let ukey = UniqueKey::new(*b"conflict-key").expect("valid key");
@@ -3877,36 +3983,39 @@ mod traps {
         let (store_lat, probe_lat) = InstrumentedStore::wrap(base_lat);
         let lat_log = Arc::new(Mutex::new(Vec::<(u32, PriorAttempt)>::new()));
         let lat_log_w = Arc::clone(&lat_log);
-        let app_lat = App::new()
+        let mut app_lat = App::begin()
             .store(store_lat)
-            .actor(TimerEntity.family(proto("timers")))
-            .job_queue_with(move |ctx| {
+            .open()
+            .await
+            .expect("latency app starts");
+        let timer_entities = app_lat
+            .entity(TimerEntity.family(proto("timers")))
+            .await
+            .expect("latency app starts");
+        app_lat
+            .job_queue({
                 let worker = IdiomaticTimerWorker {
-                    entities: ctx.entities::<TimerEntity, _>(),
+                    entities: timer_entities.clone(),
                     attempts_log: lat_log_w,
                     pause_before_apply: None,
                 };
                 JobQueueHosting::<TimerJobs, _>::new(worker, timings)
-                    .fed_by_family::<TimerEntity, _>(proto("timers"), TimerJobSource)
+                    .fed_by(&timer_entities, TimerJobSource)
                     .retry(retry)
             })
-            .start()
             .await
             .expect("latency app starts");
+        let app_lat = app_lat.ready().await.expect("latency app starts");
 
         probe_lat.push_head_delay(Duration::from_millis(250));
-        let _armed = app_lat
-            .entity::<TimerEntity, _>("t1")
+        let _armed = timer_entities
+            .get("t1")
             .handle(ArmTimer(10))
             .await
             .expect("arm commits");
         let deadline = Instant::now() + BOUND;
         loop {
-            let state = app_lat
-                .entity::<TimerEntity, _>("t1")
-                .state()
-                .await
-                .expect("state reads");
+            let state = timer_entities.get("t1").state().await.expect("state reads");
             if state.fired_count == 1 {
                 break;
             }
@@ -3925,24 +4034,31 @@ mod traps {
         let release_ib = Arc::new(Notify::new());
         let entered_ib_w = Arc::clone(&entered_ib);
         let release_ib_w = Arc::clone(&release_ib);
-        let app_ib = App::new()
+        let mut app_ib = App::begin()
             .store(store_ib)
-            .actor(TimerEntity.family(proto("timers")))
-            .job_queue_with(move |ctx| {
+            .open()
+            .await
+            .expect("intake-behind app starts");
+        let timer_entities = app_ib
+            .entity(TimerEntity.family(proto("timers")))
+            .await
+            .expect("intake-behind app starts");
+        app_ib
+            .job_queue({
                 let worker = IdiomaticTimerWorker {
-                    entities: ctx.entities::<TimerEntity, _>(),
+                    entities: timer_entities.clone(),
                     attempts_log: ib_log_w,
                     pause_before_apply: Some((entered_ib_w, release_ib_w)),
                 };
                 JobQueueHosting::<TimerJobs, _>::new(worker, timings)
-                    .fed_by_family::<TimerEntity, _>(proto("timers"), TimerJobSource)
+                    .fed_by(&timer_entities, TimerJobSource)
                     .retry(retry)
             })
-            .start()
             .await
             .expect("intake-behind app starts");
-        let _armed = app_ib
-            .entity::<TimerEntity, _>("t1")
+        let app_ib = app_ib.ready().await.expect("intake-behind app starts");
+        let _armed = timer_entities
+            .get("t1")
             .handle(ArmTimer(20))
             .await
             .expect("arm commits");
@@ -3951,8 +4067,8 @@ mod traps {
             .expect("attempt 1 entered worker");
         // Hold intake and commit a marker event so intake is genuinely behind when attempt 1 calls handle_job.
         probe_ib.hold_intake();
-        let _marked = app_ib
-            .entity::<TimerEntity, _>("t1")
+        let _marked = timer_entities
+            .get("t1")
             .handle(AddMarker)
             .await
             .expect("marker commits");
@@ -3962,11 +4078,7 @@ mod traps {
         probe_ib.release_intake();
         let deadline = Instant::now() + BOUND;
         loop {
-            let state = app_ib
-                .entity::<TimerEntity, _>("t1")
-                .state()
-                .await
-                .expect("state reads");
+            let state = timer_entities.get("t1").state().await.expect("state reads");
             if state.fired_count == 1 {
                 break;
             }
@@ -3998,12 +4110,19 @@ mod traps {
         let sup_worker_result = Arc::new(Mutex::new(None::<Result<JobOutcome, String>>));
         let sup_res_w = Arc::clone(&sup_worker_result);
 
-        let app_sup = App::new()
+        let mut app_sup = App::begin()
             .store(base_sup)
-            .actor(TimerEntity.family(proto("timers")))
-            .job_queue_with(move |ctx| {
+            .open()
+            .await
+            .expect("superseded app starts");
+        let timer_entities = app_sup
+            .entity(TimerEntity.family(proto("timers")))
+            .await
+            .expect("superseded app starts");
+        app_sup
+            .job_queue({
                 let worker = SupersededCheckWorker {
-                    entities: ctx.entities::<TimerEntity, _>(),
+                    entities: timer_entities.clone(),
                     entered: entered_sup_w,
                     release: release_sup_w,
                     attempts: sup_attempts_w,
@@ -4011,22 +4130,22 @@ mod traps {
                     result: sup_res_w,
                 };
                 JobQueueHosting::<TimerJobs, _>::new(worker, timings)
-                    .fed_by_family::<TimerEntity, _>(proto("timers"), TimerJobSource)
+                    .fed_by(&timer_entities, TimerJobSource)
                     .retry(retry)
             })
-            .start()
             .await
             .expect("superseded app starts");
-        let _armed = app_sup
-            .entity::<TimerEntity, _>("t1")
+        let app_sup = app_sup.ready().await.expect("superseded app starts");
+        let _armed = timer_entities
+            .get("t1")
             .handle(ArmTimer(30))
             .await
             .expect("arm commits");
         timeout(BOUND, entered_sup.notified())
             .await
             .expect("worker entered");
-        let _cancelled = app_sup
-            .entity::<TimerEntity, _>("t1")
+        let _cancelled = timer_entities
+            .get("t1")
             .handle(CancelTimer)
             .await
             .expect("cancel commits");
@@ -4047,11 +4166,7 @@ mod traps {
         };
         // Wait well past `retry` max backoff (10ms) to prove JobRunner performs 0 retries.
         sleep(Duration::from_millis(60)).await;
-        let sup_state = app_sup
-            .entity::<TimerEntity, _>("t1")
-            .state()
-            .await
-            .expect("state reads");
+        let sup_state = timer_entities.get("t1").state().await.expect("state reads");
         app_sup.shutdown().await.expect("superseded app shuts down");
         assert_eq!(sup_state.fired_count, 0, "cancelled timer must never fire");
 
@@ -4215,9 +4330,13 @@ mod traps {
         let job_store = Store::new(InMemoryStore::new());
         let started = Arc::new(Notify::new());
         let completed = Arc::new(AtomicBool::new(false));
-        let job_app = App::new()
+        let mut job_app = App::begin()
             .shutdown_budget(budget)
             .store(job_store.clone())
+            .open()
+            .await
+            .expect("job app starts");
+        let slow_drain_queue = job_app
             .job_queue(JobQueueHosting::<SlowDrainQueue, _>::new(
                 SlowDrainWorker {
                     started: Arc::clone(&started),
@@ -4225,11 +4344,10 @@ mod traps {
                 },
                 timings,
             ))
-            .start()
             .await
             .expect("job app starts");
-        let Enqueued::Created(job_id) = job_app
-            .job_queue::<SlowDrainQueue, _>()
+        let job_app = job_app.ready().await.expect("job app starts");
+        let Enqueued::Created(job_id) = slow_drain_queue
             .enqueue(JobDraft::new(1))
             .await
             .expect("enqueue succeeds")
@@ -4246,8 +4364,12 @@ mod traps {
         let job_worker_finished = completed.load(Ordering::Acquire);
 
         // Verify persisted job row settled to Done (not abandoned Running).
-        let check_app = App::new()
+        let mut check_app = App::begin()
             .store(job_store)
+            .open()
+            .await
+            .expect("check app starts");
+        let slow_drain_queue = check_app
             .job_queue(JobQueueHosting::<SlowDrainQueue, _>::new(
                 SlowDrainWorker {
                     started: Arc::new(Notify::new()),
@@ -4255,11 +4377,10 @@ mod traps {
                 },
                 timings,
             ))
-            .start()
             .await
             .expect("check app starts");
-        let job_phase_after_shutdown = check_app
-            .job_queue::<SlowDrainQueue, _>()
+        let check_app = check_app.ready().await.expect("check app starts");
+        let job_phase_after_shutdown = slow_drain_queue
             .status(&job_id)
             .await
             .expect("status reads")
@@ -4280,20 +4401,23 @@ mod traps {
                 timings,
             ))
             .react_from_family::<SagaSourceEvent, 0>(proto("saga_src"));
-        let saga_app = App::new()
+        let mut saga_app = App::begin()
             .shutdown_budget(budget)
             .store(saga_store)
-            .actor(SagaSourceAggregate.family(proto("saga_src")))
-            .saga(saga_hosting)
-            .start()
+            .open()
             .await
             .expect("saga app starts");
-        let _triggered = saga_app
-            .entity::<SagaSourceAggregate, _>("s1")
+        let saga_source_aggregates = saga_app
+            .entity(SagaSourceAggregate.family(proto("saga_src")))
+            .await
+            .expect("saga app starts");
+        let saga_ref = saga_app.saga(saga_hosting).await.expect("saga app starts");
+        let saga_app = saga_app.ready().await.expect("saga app starts");
+        let _triggered = saga_source_aggregates
+            .get("s1")
             .handle(TriggerSaga(String::from("s1")))
             .await
             .expect("saga source event commits");
-        let saga_ref = saga_app.saga::<DrainSaga, _>();
         let deadline = Instant::now() + BOUND;
         while saga_ref.processed_count() < 1 {
             assert!(Instant::now() < deadline, "saga did not react");
@@ -4348,8 +4472,12 @@ mod traps {
             ]
         };
 
-        let v2_seed = App::new()
+        let mut v2_seed = App::begin()
             .store(base.clone())
+            .open()
+            .await
+            .expect("v2 seed app starts");
+        let v2_queue = v2_seed
             .job_queue(
                 JobQueueHosting::<DeployJobsV2, _>::new(
                     V2Worker {
@@ -4359,10 +4487,9 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v2 seed app starts");
-        let v2_queue = v2_seed.job_queue::<DeployJobsV2, _>();
+        let v2_seed = v2_seed.ready().await.expect("v2 seed app starts");
         let mut future_ids = Vec::new();
         for (item, at, region) in [
             (901_u64, times[0], "eu-west-1"),
@@ -4386,8 +4513,12 @@ mod traps {
         }
         v2_seed.shutdown().await.expect("v2 seed shuts down");
 
-        let v1_seed = App::new()
+        let mut v1_seed = App::begin()
             .store(base.clone())
+            .open()
+            .await
+            .expect("v1 seed app starts");
+        let v1_seed_queue = v1_seed
             .job_queue(
                 JobQueueHosting::<DeployJobsV1, _>::new(
                     V1Worker {
@@ -4397,10 +4528,9 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v1 seed app starts");
-        let v1_seed_queue = v1_seed.job_queue::<DeployJobsV1, _>();
+        let v1_seed = v1_seed.ready().await.expect("v1 seed app starts");
         let Enqueued::Created(first_valid_id) = v1_seed_queue
             .enqueue(
                 JobDraft::new(DeployV1Payload { item: 101 }).scheduled(JobSchedule::At(times[1])),
@@ -4428,6 +4558,10 @@ mod traps {
         }
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn verify_v1_advances_past_future_rows(
         base: &Store<InMemoryStore>,
         clock: &ManualPersistentClock,
@@ -4439,8 +4573,12 @@ mod traps {
         let (v1_store, v1_probe) = InstrumentedStore::wrap(base.clone());
         v1_probe.set_point_lock_keys(Some(NonZeroUsize::new(2).expect("nonzero page size")));
         let v1_done = Arc::new(Mutex::new(Vec::new()));
-        let v1_app = App::new()
+        let mut v1_app = App::begin()
             .store(v1_store)
+            .open()
+            .await
+            .expect("v1 replica starts");
+        let v1_queue = v1_app
             .job_queue(
                 JobQueueHosting::<DeployJobsV1, _>::new(
                     V1Worker {
@@ -4451,10 +4589,9 @@ mod traps {
                 .max_running(max_running)
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v1 replica starts");
-        let v1_queue = v1_app.job_queue::<DeployJobsV1, _>();
+        let v1_app = v1_app.ready().await.expect("v1 replica starts");
 
         let deadline = Instant::now() + BOUND;
         while !{
@@ -4523,8 +4660,12 @@ mod traps {
         identical_timestamps: bool,
     ) {
         let v2_done = Arc::new(Mutex::new(Vec::new()));
-        let v2_app = App::new()
+        let mut v2_app = App::begin()
             .store(base)
+            .open()
+            .await
+            .expect("v2 replica starts");
+        v2_app
             .job_queue(
                 JobQueueHosting::<DeployJobsV2, _>::new(
                     V2Worker {
@@ -4534,9 +4675,9 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v2 replica starts");
+        let v2_app = v2_app.ready().await.expect("v2 replica starts");
         let v2_deadline = Instant::now() + BOUND;
         while v2_done.lock().len() < 3 {
             assert!(
@@ -4650,8 +4791,12 @@ mod traps {
         let peak_active = Arc::new(AtomicUsize::new(0));
         let completed_wave = Arc::new(Mutex::new(Vec::<u64>::new()));
 
-        let app_wave = App::new()
+        let mut app_wave = App::begin()
             .store(store_wave)
+            .open()
+            .await
+            .expect("rapid wave app starts");
+        let wave_queue = app_wave
             .job_queue(
                 JobQueueHosting::<RapidWaveQueue, _>::new(
                     RapidWaveWorker {
@@ -4666,10 +4811,9 @@ mod traps {
                 )
                 .max_running(NonZeroUsize::new(2).expect("two slots")),
             )
-            .start()
             .await
             .expect("rapid wave app starts");
-        let wave_queue = app_wave.job_queue::<RapidWaveQueue, _>();
+        let app_wave = app_wave.ready().await.expect("rapid wave app starts");
 
         // Saturate both slots with jobs 1 and 2.
         for payload in 1_u64..=2_u64 {
@@ -4743,8 +4887,12 @@ mod traps {
         let clock = ManualPersistentClock::starting_at(ts(START_MS));
         let jobs_ran = Arc::new(Mutex::new(Vec::<u64>::new()));
 
-        let host1 = App::new()
+        let mut host1 = App::begin()
             .store(store1)
+            .open()
+            .await
+            .expect("host1 starts");
+        let jobs1 = host1
             .job_queue(
                 JobQueueHosting::<GhostJobs, _>::new(
                     CollectingGhostJobWorker {
@@ -4754,12 +4902,14 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
-            .start()
             .await
             .expect("host1 starts");
-        let doc1 = host1.durable_states::<GhostDoc, _>().get("recreate-1");
-        let jobs1 = host1.job_queue::<GhostJobs, _>();
+        let ghost_doc = host1
+            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
+            .await
+            .expect("host1 starts");
+        let host1 = host1.ready().await.expect("host1 starts");
+        let doc1 = ghost_doc.get("recreate-1");
 
         // 1. put(v1, short TTL)
         let prev_v1 = doc1
@@ -4775,12 +4925,16 @@ mod traps {
         clock
             .advance(Duration::from_millis(20))
             .expect("clock advances past v1 TTL");
-        let host2 = App::new()
+        let mut host2 = App::begin()
             .store(base_doc.clone())
-            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
-            .start()
+            .open()
             .await
             .expect("host2 sweeper starts");
+        host2
+            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
+            .await
+            .expect("host2 sweeper starts");
+        let host2 = host2.ready().await.expect("host2 sweeper starts");
         let ghost_table = probe1
             .table_named(GhostDoc::NAME)
             .expect("ghost table recorded");
@@ -4867,12 +5021,16 @@ mod traps {
         clock
             .advance(Duration::from_secs(60))
             .expect("clock advances 60s");
-        let host3 = App::new()
+        let mut host3 = App::begin()
             .store(base_doc.clone())
-            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
-            .start()
+            .open()
             .await
             .expect("host3 sweeper starts");
+        host3
+            .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
+            .await
+            .expect("host3 sweeper starts");
+        let host3 = host3.ready().await.expect("host3 sweeper starts");
         sleep(Duration::from_millis(40)).await;
         host3.shutdown().await.expect("host3 shuts down");
 
@@ -4948,22 +5106,25 @@ mod traps {
         let timings = JobTimings::standard(Duration::from_secs(5)).expect("valid timings");
 
         // Replica N (v1) enqueues a job due at +1s and shuts down before it is due.
-        let app_v1 = App::new()
+        let mut app_v1 = App::begin()
             .store(store.clone())
+            .open()
+            .await
+            .expect("v1 app starts");
+        let upgrade_queue_v1 = app_v1
             .job_queue(
                 JobQueueHosting::<UpgradeQueueV1, _>::new(UpgradeWorkerV1, timings)
                     .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v1 app starts");
+        let app_v1 = app_v1.ready().await.expect("v1 app starts");
         let due_later = JobSchedule::At(
             start_ts
                 .checked_add(Duration::from_secs(1))
                 .expect("due timestamp"),
         );
-        let Enqueued::Created(v1_job_id) = app_v1
-            .job_queue::<UpgradeQueueV1, _>()
+        let Enqueued::Created(v1_job_id) = upgrade_queue_v1
             .enqueue(JobDraft::new(UpgradePayloadV1 { order_id: 77 }).scheduled(due_later))
             .await
             .expect("v1 enqueue succeeds")
@@ -4976,8 +5137,12 @@ mod traps {
         // and execute the v1 job instead of discarding it as Undecodable!
         let seen_v2 = Arc::new(Mutex::new(Vec::new()));
         let seen_v2_w = Arc::clone(&seen_v2);
-        let app_v2 = App::new()
+        let mut app_v2 = App::begin()
             .store(store)
+            .open()
+            .await
+            .expect("v2 app starts");
+        let upgrade_queue_v2 = app_v2
             .job_queue(
                 JobQueueHosting::<UpgradeQueueV2, _>::new(
                     UpgradeWorkerV2 { seen: seen_v2_w },
@@ -4985,17 +5150,16 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("v2 app starts");
+        let app_v2 = app_v2.ready().await.expect("v2 app starts");
         clock
             .advance(Duration::from_secs(2))
             .expect("advance past due");
 
         let deadline = Instant::now() + BOUND;
         let final_phase = loop {
-            let phase = app_v2
-                .job_queue::<UpgradeQueueV2, _>()
+            let phase = upgrade_queue_v2
                 .status(&v1_job_id)
                 .await
                 .expect("status reads")
@@ -5084,22 +5248,25 @@ mod traps {
 
             let store_b = Store::new(InMemoryStore::new());
             let clock_b = ManualPersistentClock::starting_at(start_ts);
-            let app_b1 = App::new()
+            let mut app_b1 = App::begin()
                 .store(store_b.clone())
+                .open()
+                .await
+                .expect("b1 starts");
+            let upgrade_queue_breaking_v1 = app_b1
                 .job_queue(
                     JobQueueHosting::<UpgradeQueueBreakingV1, _>::new(NoopU64Worker, timings)
                         .clock(clock_b.clock()),
                 )
-                .start()
                 .await
                 .expect("b1 starts");
+            let app_b1 = app_b1.ready().await.expect("b1 starts");
             let due_b = JobSchedule::At(
                 start_ts
                     .checked_add(Duration::from_secs(1))
                     .expect("due timestamp"),
             );
-            let Enqueued::Created(b_job_id) = app_b1
-                .job_queue::<UpgradeQueueBreakingV1, _>()
+            let Enqueued::Created(b_job_id) = upgrade_queue_breaking_v1
                 .enqueue(JobDraft::new(909_u64).scheduled(due_b))
                 .await
                 .expect("b1 enqueues")
@@ -5110,8 +5277,8 @@ mod traps {
 
             let seen_v3 = Arc::new(Mutex::new(Vec::new()));
             let seen_v3_w = Arc::clone(&seen_v3);
-            let app_b3 = App::new()
-                .store(store_b)
+            let mut app_b3 = App::begin().store(store_b).open().await.expect("b3 starts");
+            let upgrade_queue_v3 = app_b3
                 .job_queue(
                     JobQueueHosting::<UpgradeQueueV3, _>::new(
                         BreakingWorkerV3 { seen: seen_v3_w },
@@ -5120,16 +5287,15 @@ mod traps {
                     .decode_older(upcast_v1_to_v3)
                     .clock(clock_b.clock()),
                 )
-                .start()
                 .await
                 .expect("b3 starts");
+            let app_b3 = app_b3.ready().await.expect("b3 starts");
             clock_b
                 .advance(Duration::from_secs(2))
                 .expect("advance past due");
             let deadline_b = Instant::now() + BOUND;
             let phase_b3 = loop {
-                let phase = app_b3
-                    .job_queue::<UpgradeQueueV3, _>()
+                let phase = upgrade_queue_v3
                     .status(&b_job_id)
                     .await
                     .expect("status reads")
@@ -5189,9 +5355,12 @@ mod traps {
         let runs = Arc::new(Mutex::new(Vec::new()));
         let runs_w = Arc::clone(&runs);
 
-        let app = App::new()
-            .store(store)
+        let mut app = App::begin().store(store).open().await.expect("app starts");
+        let ghost_doc = app
             .durable_state(DurableStateHosting::<GhostDoc>::new().clock(clock.clock()))
+            .await
+            .expect("app starts");
+        let uncertain_survival_queue = app
             .job_queue(
                 JobQueueHosting::<UncertainSurvivalQueue, _>::new(
                     UncertainSurvivalWorker { runs: runs_w },
@@ -5199,9 +5368,9 @@ mod traps {
                 )
                 .clock(clock.clock()),
             )
-            .start()
             .await
             .expect("app starts");
+        let app = app.ready().await.expect("app starts");
 
         // 1. Seed a due-soon job and fault its claim commit with CommitUnknownLostAnswer:
         //    the claim lands in storage, the runner gets Uncertain, must NOT execute the
@@ -5211,8 +5380,7 @@ mod traps {
                 .checked_add(Duration::from_millis(50))
                 .expect("due timestamp"),
         );
-        let _enq1 = app
-            .job_queue::<UncertainSurvivalQueue, _>()
+        let _enq1 = uncertain_survival_queue
             .enqueue(JobDraft::new(10).scheduled(due_at))
             .await
             .expect("enqueue 10");
@@ -5227,17 +5395,14 @@ mod traps {
         clock
             .advance(timings.lease() + timings.max_clock_skew() + Duration::from_secs(1))
             .expect("advance past lease");
-        let _enq2 = app
-            .job_queue::<UncertainSurvivalQueue, _>()
+        let _enq2 = uncertain_survival_queue
             .enqueue(JobDraft::new(20))
             .await
             .expect("enqueue 20");
 
         // 2. Also fault StateSweeper's delete commit with CommitUnknownLostWrite and verify
         //    StateSweeper stays alive to sweep expired rows afterward!
-        let doc = app
-            .durable_states::<GhostDoc, _>()
-            .get(String::from("swept-1"));
+        let doc = ghost_doc.get(String::from("swept-1"));
         let _saved = doc
             .ask(PersistGhost {
                 version: 1,
@@ -5399,19 +5564,21 @@ mod traps {
         let receiver_net = configuration(&tls_addr, &EndpointRole::Receiver);
         let sender_net = configuration(&tls_addr, &EndpointRole::Caller);
 
-        let receiver_app = App::new()
+        let receiver_app = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 receiver_aid.clone(),
                 dep.clone(),
                 receiver_net,
                 0x2899,
             ))
-            .start()
+            .open()
             .await
             .expect("receiver starts");
+        let receiver_mesh = receiver_app.mesh_control();
+        let receiver_app = receiver_app.ready().await.expect("receiver starts");
         let queue_name =
             bombay::ports::job::JobQueueName::new(RemoteThenIntakeQueue::NAME).expect("valid");
-        let exposure = receiver_app
+        let exposure = receiver_mesh
             .expose_jobs(
                 &queue_name,
                 ScriptedRemoteResponder {
@@ -5440,18 +5607,26 @@ mod traps {
         .expect("valid retry");
         let target_aid = receiver_aid.clone();
 
-        let sender_app = App::new()
+        let mut sender_app = App::begin()
             .store(store)
             .test_identity(SimulatedMeshIdentity::new(
                 sender_aid, dep, sender_net, 0x2899,
             ))
-            .actor(TimerEntity.family(proto("timers")))
-            .job_queue_with(move |ctx| {
-                let transport = ctx
+            .open()
+            .await
+            .expect("sender starts");
+        let timer_entities = sender_app
+            .entity(TimerEntity.family(proto("timers")))
+            .await
+            .expect("sender starts");
+        sender_app
+            .job_queue({
+                let transport = sender_app
+                    .mesh_control()
                     .job_transport(RemoteTimerPeerResolver(target_aid))
                     .with_timeout(Duration::from_secs(3))
                     .expect("timeout");
-                let entities = ctx.entities::<TimerEntity, _>();
+                let entities = timer_entities.clone();
                 JobQueueHosting::<RemoteThenIntakeQueue, _>::new(
                     RemoteUncertainThenIntakeWorker {
                         transport,
@@ -5462,15 +5637,15 @@ mod traps {
                     },
                     timings,
                 )
-                .fed_by_family::<TimerEntity, _>(proto("timers"), RemoteThenIntakeSource)
+                .fed_by(&timer_entities, RemoteThenIntakeSource)
                 .retry(retry)
             })
-            .start()
             .await
             .expect("sender starts");
+        let sender_app = sender_app.ready().await.expect("sender starts");
 
-        let _armed = sender_app
-            .entity::<TimerEntity, _>("t1")
+        let _armed = timer_entities
+            .get("t1")
             .handle(ArmTimer(50))
             .await
             .expect("arm commits");
@@ -5478,8 +5653,8 @@ mod traps {
             .await
             .expect("attempt 1 entered");
         probe.hold_intake();
-        let _marked = sender_app
-            .entity::<TimerEntity, _>("t1")
+        let _marked = timer_entities
+            .get("t1")
             .handle(AddMarker)
             .await
             .expect("marker commits");
@@ -5489,11 +5664,7 @@ mod traps {
 
         let deadline = Instant::now() + BOUND;
         loop {
-            let state = sender_app
-                .entity::<TimerEntity, _>("t1")
-                .state()
-                .await
-                .expect("state reads");
+            let state = timer_entities.get("t1").state().await.expect("state reads");
             if state.fired_count == 1 {
                 break;
             }

@@ -1,41 +1,38 @@
-//! Operational state tables hosted on an application's store ([`App::state_table`]).
+//! Operational state tables hosted on an application's store.
 
 mod custodian;
 
 use core::any::type_name;
 use core::convert::Infallible;
-use core::fmt;
 use core::marker::PhantomData;
 use std::sync::Arc;
 
-use behavior::{Here, Inside};
-use mnesis_store::table::{CommittedBatch, ScanLimitError, StateTableStore};
+use mnesis_store::table::{ScanLimitError, StateTableStore};
 use mnesis_store::{JsonCodec, StreamKey};
 
-use super::custody::StoreClaim;
 use super::identity::{AppIdentity, ApplicationIdentity};
-use super::registration::{
-    RegistrationSlot, Registrations, Standalone, StartEntry, StartRegistrations, StartupRefusal,
-};
-use super::startup_context::{DeferredEntryApp, HostedOn, StartupContext, StoreHosting};
-use super::subsystem::{BuiltBy, StartupBuilder};
-use super::{App, Custody, PreparedApp, RunningApp, StartupError};
-use crate::durable::fault_escalation::needs_fault_withdrawal;
+use super::registration::{EntryKey, Registration, StartEntry, StartupError, StartupRefusal};
+use super::store_claim::StoreClaim;
+use super::store_state::HasStore;
+use super::{Custody, OpenApp};
 use crate::durable::mnesis_port::FamilyPort;
+use crate::durable::sharding::JoinGroupError;
 use crate::durable::state_table::{
-    CommitTablesError, InvalidStateTableKey, ReadOnlyStateTable, StateTable, StateTableHosting,
-    StateTableSchema, TableCapacity, TableChanges,
+    InvalidStateTableKey, StateTable, StateTableHosting, StateTableSchema, TableCapacity,
 };
-use crate::durable::{ConfiguredStore, NoMigration, SharedError, StoreFaultEscalation};
+use crate::durable::{
+    ConfiguredStore, DurableStoreBackend, NoMigration, ShardMetaError, SharedError,
+    StoreFaultEscalation,
+};
 use crate::terminal::ShutdownReport;
 
 pub(super) use custodian::{ServedTable, TableOpening};
 
-/// Compile-time lookup key for a hosted [`StateTable`] of schema `T`.
-pub struct StateTableSlotKey<T>(PhantomData<fn() -> T>);
+/// What an application deduplicates by: the [`StateTable`] of schema `T`.
+pub(crate) struct StateTableSlotKey<T>(PhantomData<fn() -> T>);
 
-/// One operational state table registered on an application by [`App::state_table`].
-pub struct HostedStateTable<
+/// One operational state table, hosted on one store.
+pub(crate) struct HostedStateTable<
     T: StateTableSchema,
     Backend,
     Codec = JsonCodec,
@@ -79,19 +76,6 @@ where
     }
 }
 
-impl<T, Backend, Codec, Authority, Mig> fmt::Debug
-    for HostedStateTable<T, Backend, Codec, Authority, Mig>
-where
-    T: StateTableSchema,
-{
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HostedStateTable")
-            .field("hosting", &self.hosting)
-            .finish_non_exhaustive()
-    }
-}
-
 pub(crate) enum StateTableRefusal {
     DuplicateTable {
         first: &'static str,
@@ -104,6 +88,16 @@ pub(crate) enum StateTableRefusal {
     SweepPage {
         state: &'static str,
         error: ScanLimitError,
+    },
+    /// The store is laid out in other shards, or could not be asked.
+    ShardMeta {
+        state: &'static str,
+        error: ShardMetaError,
+    },
+    /// The family cannot take part in the shard group it names.
+    ShardGroup {
+        state: &'static str,
+        error: JoinGroupError,
     },
 }
 
@@ -125,11 +119,21 @@ impl StateTableRefusal {
                 error,
                 started,
             },
+            Self::ShardMeta { state, error } => StartupError::ShardLayout {
+                state,
+                error,
+                started,
+            },
+            Self::ShardGroup { state, error } => StartupError::ShardGroup {
+                state,
+                error: SharedError::new(error),
+                started,
+            },
         }
     }
 }
 
-impl<T, Backend, Codec, Authority, Mig> RegistrationSlot
+impl<T, Backend, Codec, Authority, Mig, Identity> Registration<Identity>
     for HostedStateTable<T, Backend, Codec, Authority, Mig>
 where
     T: StateTableSchema,
@@ -137,10 +141,9 @@ where
     Codec: Send + Sync + 'static,
     Authority: Send + Sync + 'static,
     Mig: 'static,
+    Identity: AppIdentity,
 {
-    type Key = StateTableSlotKey<T>;
     type Started = StateTable<T>;
-    type Start = Standalone;
 }
 
 impl<T, Backend, Codec, Authority, Mig, Identity> StartEntry<Identity>
@@ -153,12 +156,12 @@ where
     Mig: 'static,
     Identity: AppIdentity,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        self.valid_key().map(drop)
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<StateTableSlotKey<T>>()]
     }
 
-    fn needs_fault_withdrawal(&self) -> bool {
-        needs_fault_withdrawal(self.policy())
+    fn check(&self) -> Result<(), StartupRefusal> {
+        self.valid_key().map(drop)
     }
 
     fn store_claims(&self) -> Vec<StoreClaim> {
@@ -175,7 +178,7 @@ where
     async fn start(
         self,
         custody: &mut Custody,
-        _identity: &Identity::Running,
+        _identity: &mut Identity::Opened,
     ) -> Result<Self::Started, StartupRefusal> {
         let table = self.valid_key()?.clone();
         let monitor = Arc::clone(&self.store_family.fault_monitor);
@@ -198,316 +201,28 @@ where
     }
 }
 
-/// Registrations that host operational state table `T` at position `Index`.
-#[diagnostic::on_unimplemented(
-    message = "state table `{T}` was not registered on this `App`",
-    label = "`{T}` is not among these registrations",
-    note = "register it with `App::new().store(store).state_table(StateTableHosting::<T>::new())` before `start`"
-)]
 #[allow(
     private_bounds,
-    reason = "only the runtime reads a started state table out of the registration list"
+    reason = "the runtime alone opens an application's identity and starts what is hosted"
 )]
-pub trait HasStateTable<T: StateTableSchema, Index>: SelectStateTable<T, Index> {}
-
-impl<T: StateTableSchema, Index, Actors: SelectStateTable<T, Index>> HasStateTable<T, Index>
-    for Actors
-{
-}
-
-#[diagnostic::on_unimplemented(
-    message = "state table `{T}` was not registered on this `App`",
-    label = "`{T}` is not among these registrations",
-    note = "register it with `App::new().store(store).state_table(StateTableHosting::<T>::new())` before `start`"
-)]
-pub(crate) trait SelectStateTable<T: StateTableSchema, Index>: StartRegistrations {
-    fn state_table(running: &Self::Running) -> &StateTable<T>;
-}
-
-impl<T, Slot, Older> SelectStateTable<T, Here> for (Slot, Older)
+impl<Backend, Codec, Authority, Mig, IdentityState>
+    OpenApp<HasStore<ConfiguredStore<Backend, Codec, Authority, Mig>>, IdentityState>
 where
-    T: StateTableSchema,
-    Slot: RegistrationSlot<Key = StateTableSlotKey<T>, Started = StateTable<T>>,
-    Older: StartRegistrations,
-{
-    fn state_table(running: &Self::Running) -> &StateTable<T> {
-        &running.0
-    }
-}
-
-impl<T, Index, Slot, Older> SelectStateTable<T, Inside<Index>> for (Slot, Older)
-where
-    T: StateTableSchema,
-    Slot: RegistrationSlot,
-    Older: SelectStateTable<T, Index>,
-{
-    fn state_table(running: &Self::Running) -> &StateTable<T> {
-        Older::state_table(&running.1)
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> RunningApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// Obtain the [`StateTable<T>`] handle for registered state table `T`.
-    #[must_use]
-    pub fn state_table<T, Index>(&self) -> StateTable<T>
-    where
-        T: StateTableSchema,
-        Actors: HasStateTable<T, Index>,
-    {
-        Actors::state_table(&self.actors).clone()
-    }
-
-    /// Obtain a [`ReadOnlyStateTable<T>`] handle for registered state table `T`.
-    #[must_use]
-    pub fn state_table_read_only<T, Index>(&self) -> ReadOnlyStateTable<T>
-    where
-        T: StateTableSchema,
-        Actors: HasStateTable<T, Index>,
-    {
-        self.state_table::<T, Index>().read_only()
-    }
-
-    /// Commit `changes` to several state tables of this application's store in
-    /// one atomic write: every batch applies or none does. The answers come in
-    /// the order the batches were added.
-    ///
-    /// The strictest fault policy among the tables governs the commit.
-    ///
-    /// # Errors
-    /// Returns [`CommitTablesError::Uncertain`] when the write may have
-    /// happened. Every other error proves that no table changed.
-    pub async fn commit_tables(
-        &self,
-        changes: TableChanges,
-    ) -> Result<Vec<CommittedBatch>, CommitTablesError> {
-        changes.commit().await
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> PreparedApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// Obtain the [`StateTable<T>`] handle for registered state table `T`.
-    #[must_use]
-    pub fn state_table<T, Index>(&self) -> StateTable<T>
-    where
-        T: StateTableSchema,
-        Actors: HasStateTable<T, Index>,
-    {
-        self.inner.state_table::<T, Index>()
-    }
-
-    /// Obtain a [`ReadOnlyStateTable<T>`] handle for registered state table `T`.
-    #[must_use]
-    pub fn state_table_read_only<T, Index>(&self) -> ReadOnlyStateTable<T>
-    where
-        T: StateTableSchema,
-        Actors: HasStateTable<T, Index>,
-    {
-        self.inner.state_table_read_only::<T, Index>()
-    }
-
-    /// Commit `changes` to several state tables of this application's store in
-    /// one atomic write: every batch applies or none does. The answers come in
-    /// the order the batches were added.
-    ///
-    /// The strictest fault policy among the tables governs the commit.
-    ///
-    /// # Errors
-    /// Returns [`CommitTablesError::Uncertain`] when the write may have
-    /// happened. Every other error proves that no table changed.
-    pub async fn commit_tables(
-        &self,
-        changes: TableChanges,
-    ) -> Result<Vec<CommittedBatch>, CommitTablesError> {
-        changes.commit().await
-    }
-}
-
-impl<Actors: Registrations<Identity>, Store, Identity: ApplicationIdentity>
-    StartupContext<'_, Actors, Store, Identity>
-{
-    /// Obtain the [`StateTable<T>`] handle of an earlier registered state table `T`.
-    #[must_use]
-    pub fn state_table<T, Index>(&self) -> StateTable<T>
-    where
-        T: StateTableSchema,
-        Actors: HasStateTable<T, Index>,
-    {
-        Actors::state_table(self.actors).clone()
-    }
-
-    /// Obtain a [`ReadOnlyStateTable<T>`] handle of an earlier registered state table `T`.
-    #[must_use]
-    pub fn state_table_read_only<T, Index>(&self) -> ReadOnlyStateTable<T>
-    where
-        T: StateTableSchema,
-        Actors: HasStateTable<T, Index>,
-    {
-        self.state_table::<T, Index>().read_only()
-    }
-
-    /// Commit `changes` to several state tables of this application's store in
-    /// one atomic write: every batch applies or none does. The answers come in
-    /// the order the batches were added.
-    ///
-    /// The strictest fault policy among the tables governs the commit.
-    ///
-    /// # Errors
-    /// Returns [`CommitTablesError::Uncertain`] when the write may have
-    /// happened. Every other error proves that no table changed.
-    pub async fn commit_tables(
-        &self,
-        changes: TableChanges,
-    ) -> Result<Vec<CommittedBatch>, CommitTablesError> {
-        changes.commit().await
-    }
-}
-
-impl<T, Backend, Codec, Authority, Mig>
-    HostedOn<ConfiguredStore<Backend, Codec, Authority, Mig>, StateTableHosting<T>>
-    for HostedStateTable<T, Backend, Codec, Authority, Mig>
-where
-    T: StateTableSchema,
-{
-    fn hosted(
-        store: &ConfiguredStore<Backend, Codec, Authority, Mig>,
-        hosting: StateTableHosting<T>,
-    ) -> Self {
-        Self::new(store, hosting)
-    }
-}
-
-/// Application builder extended with one deferred [`App::state_table_with`] or
-/// [`App::state_table_built`] registration.
-pub type DeferredStateTableApp<
-    Build,
-    T,
-    Backend,
-    Codec,
-    Actors,
-    Store,
-    Identity,
-    Authority = Infallible,
-    Mig = NoMigration,
-> = DeferredEntryApp<
-    Build,
-    StoreHosting,
-    HostedStateTable<T, Backend, Codec, Authority, Mig>,
-    Actors,
-    Store,
-    Identity,
->;
-
-type HostedTableOnStore<T, Backend, Codec, Authority, Mig, Actors, Identity> = App<
-    (HostedStateTable<T, Backend, Codec, Authority, Mig>, Actors),
-    ConfiguredStore<Backend, Codec, Authority, Mig>,
-    Identity,
->;
-
-type DeferredTableOnStore<Build, T, Backend, Codec, Authority, Mig, Actors, Identity> =
-    DeferredStateTableApp<
-        Build,
-        T,
-        Backend,
-        Codec,
-        Actors,
-        ConfiguredStore<Backend, Codec, Authority, Mig>,
-        Identity,
-        Authority,
-        Mig,
-    >;
-
-impl<Actors, Backend, Codec, Authority, Mig, Identity>
-    App<Actors, ConfiguredStore<Backend, Codec, Authority, Mig>, Identity>
-where
-    Backend: StateTableStore + 'static,
+    Backend: DurableStoreBackend,
     Codec: Send + Sync + 'static,
     Authority: Send + Sync + 'static,
     Mig: 'static,
+    IdentityState: ApplicationIdentity,
 {
     /// Host operational state table `T` on this application's store.
-    pub fn state_table<T>(
-        self,
+    ///
+    /// # Errors
+    /// As [`OpenApp::actor`].
+    pub async fn state_table<T: StateTableSchema>(
+        &mut self,
         hosting: StateTableHosting<T>,
-    ) -> HostedTableOnStore<T, Backend, Codec, Authority, Mig, Actors, Identity>
-    where
-        T: StateTableSchema,
-    {
-        App {
-            actors: (HostedStateTable::new(&self.store, hosting), self.actors),
-            store: self.store,
-            identity: self.identity,
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-            shutdown_budget: self.shutdown_budget,
-        }
-    }
-
-    /// [`Self::state_table`], built from a [`StartupContext`] over earlier registrations.
-    pub fn state_table_with<T, Build>(
-        self,
-        build: Build,
-    ) -> DeferredTableOnStore<Build, T, Backend, Codec, Authority, Mig, Actors, Identity>
-    where
-        T: StateTableSchema,
-        Actors: Registrations<Identity>,
-        Identity: ApplicationIdentity,
-        Build: FnOnce(
-                &StartupContext<
-                    '_,
-                    <Actors as Registrations<Identity>>::Entries,
-                    ConfiguredStore<Backend, Codec, Authority, Mig>,
-                    Identity,
-                >,
-            ) -> StateTableHosting<T>
-            + Send
-            + 'static,
-    {
-        self.deferred_entry(build)
-    }
-
-    /// [`Self::state_table`], built by a named [`StartupBuilder`].
-    pub fn state_table_built<T, Builder, Indices>(
-        self,
-        builder: Builder,
-    ) -> DeferredTableOnStore<
-        BuiltBy<Builder, Indices>,
-        T,
-        Backend,
-        Codec,
-        Authority,
-        Mig,
-        Actors,
-        Identity,
-    >
-    where
-        T: StateTableSchema,
-        Actors: Registrations<Identity>,
-        Identity: ApplicationIdentity,
-        Builder: StartupBuilder<
-                Actors,
-                ConfiguredStore<Backend, Codec, Authority, Mig>,
-                Identity,
-                Indices,
-                Registration = StateTableHosting<T>,
-            >,
-        Indices: 'static,
-    {
-        self.deferred_entry(BuiltBy::new(builder))
+    ) -> Result<StateTable<T>, StartupError> {
+        let hosted = HostedStateTable::new(&self.store.configured, hosting);
+        self.start(hosted).await
     }
 }

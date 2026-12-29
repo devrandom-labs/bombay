@@ -4,13 +4,13 @@ This guide describes the public surface of `bombay-rs` (library name `bombay`).
 It is included in the crate's rustdoc, and its Rust blocks run as doctests.
 When this prose and the source disagree, the source is right.
 
-An application is one `bombay::App`: register actors on it, start it on a
-Tokio runtime, talk to the actors through typed references, and shut it down.
+An application is one `bombay::App`: open it on a Tokio runtime, start actors on
+it, talk to them through the typed references this returns, and shut it down.
 Actors execute statically typed Behaviors from `bombay::behavior`; the runtime
 owns mailboxes, addresses and tasks.
 
 The default feature set is empty. `durable` adds `bombay::durable`, `axum` adds
-`bombay::http` and `App::serve`, and `remote` adds `bombay::remote`. The crate
+`bombay::http` and `RunningApp::serve`, and `remote` adds `bombay::remote`. The crate
 requires `panic = "unwind"`; `panic = "abort"` is a compile error.
 
 ## A method actor
@@ -41,8 +41,9 @@ impl Counter {
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut plain = Counter::default();
 assert_eq!(plain.increment(2), 2);
-let app = App::new().actor(Counter::default()).start().await?;
-let counter: ActorRef<Counter> = app.actor();
+let mut app = App::begin().open().await?;
+let counter = app.actor(Counter::default()).await?;
+let app = app.ready().await?;
 assert_eq!(counter.increment(40).await?, 40);
 assert_eq!(counter.value().await?, 40);
 app.shutdown().await?;
@@ -132,8 +133,9 @@ impl<R: Rates> Exchange<R> {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Exchange { rates: Flat(3) }.workers(2)).start().await?;
-let exchange: ActorRef<Exchange<Flat>> = app.actor();
+let mut app = App::begin().open().await?;
+let exchange = app.actor(Exchange { rates: Flat(3) }.workers(2)).await?;
+let app = app.ready().await?;
 assert_eq!(exchange.convert(5, "EUR".to_owned()).await?, 15);
 app.shutdown().await?;
 # Ok(())
@@ -168,8 +170,9 @@ impl Cache {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Cache::default()).start().await?;
-let cache: ActorRef<Cache> = app.actor();
+let mut app = App::begin().open().await?;
+let cache = app.actor(Cache::default()).await?;
+let app = app.ready().await?;
 let loaded = cache.load().await?;
 assert_eq!(loaded, 42);
 app.shutdown().await?;
@@ -239,8 +242,9 @@ impl Enricher {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Enricher::default()).start().await?;
-let enricher: ActorRef<Enricher> = app.actor();
+let mut app = App::begin().open().await?;
+let enricher = app.actor(Enricher::default()).await?;
+let app = app.ready().await?;
 enricher.dispatch(7).await?;
 while enricher.completed().await?.is_empty() {
     bombay::yield_now().await;
@@ -299,8 +303,9 @@ impl Resolver {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Resolver::default()).start().await?;
-let resolver: ActorRef<Resolver> = app.actor();
+let mut app = App::begin().open().await?;
+let resolver = app.actor(Resolver::default()).await?;
+let app = app.ready().await?;
 assert_eq!(resolver.resolve(41).await?, Ok(42));
 assert_eq!(resolver.calls().await?, 1);
 app.shutdown().await?;
@@ -339,8 +344,9 @@ impl Breaker {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Breaker::default()).start().await?;
-let breaker: ActorRef<Breaker> = app.actor();
+let mut app = App::begin().open().await?;
+let breaker = app.actor(Breaker::default()).await?;
+let app = app.ready().await?;
 calls::try_tell(&breaker).record("sample")?;
 calls::try_tell(&breaker).trip()?;
 assert_eq!(breaker.log().await?, ["tripped", "sample"]);
@@ -390,8 +396,9 @@ impl Session {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Session::default()).start().await?;
-let session: ActorRef<Session> = app.actor();
+let mut app = App::begin().open().await?;
+let session = app.actor(Session::default()).await?;
+let app = app.ready().await?;
 calls::try_tell(&session).push(1)?;
 calls::try_tell(&session).push(2)?;
 assert_eq!(session.open(7).await?, Err("unknown token"));
@@ -434,96 +441,186 @@ let _ = Gated::default().workers(2);
 
 A raw behavior uses `ActorExt::with_stash`.
 
-## `App` and `RunningApp`
+## `App`, `OpenApp` and `RunningApp`
+
+An application goes through three types:
+
+1. `App::begin()` names the store and the identity, if there are any. Nothing
+   runs yet.
+2. `.open().await?` opens the store and the mesh session and returns an
+   `OpenApp`. Each registration on it starts at once and returns a typed handle,
+   which a later registration can hold. Peers cannot reach this node yet.
+3. `app.ready().await?` declares the exposed routes and returns the `RunningApp`.
+
+```rust
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct Ledger {
+    total: u64,
+}
+
+#[bombay::actor]
+impl Ledger {
+    fn add(&mut self, cents: u64) -> u64 {
+        self.total += cents;
+        self.total
+    }
+}
+
+struct Till {
+    ledger: ActorRef<Ledger>,
+}
+
+#[bombay::actor]
+impl Till {
+    fn sell(&mut self, cents: u64) -> ActorAnswer<Self> {
+        let ledger = self.ledger.clone();
+        Answer::then(async move { ledger.add(cents).await }, |_till: &mut Self, _total| {})
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut app = App::begin().open().await?;
+let ledger = app.actor(Ledger::default()).await?;
+let till = app.actor(Till { ledger: ledger.clone() }).await?;
+let app = app.ready().await?;
+till.sell(250).await?;
+assert_eq!(ledger.add(0).await?, 250);
+app.shutdown().await?;
+# Ok(())
+# }
+```
 
 | `App` call | Effect |
 | --- | --- |
-| `App::new()` | No actors, default mailbox capacity |
+| `App::begin()` | No store, no identity, default mailbox capacity |
 | `.mailbox_capacity(capacity)` | Bound every actor mailbox the application creates |
 | `.shutdown_budget(budget)` | Bound how long retirement may take, instead of `ShutdownBudget::standard()` |
-| `.pubsub(hosting)` | Host one bounded in-process hub of topics `K` and values `P` (`PubSubHosting::<K, P>`) |
-| `.store(store)` | With `durable`: the event store every aggregate uses |
-| `.identity(identity)` | With `remote`: join the deployment's mTLS mesh in production mode |
-| `.test_identity(identity)` | With `remote`: join the mTLS mesh allowing simulated test proofs |
-| `.enable_forwarding()` / `.with_forwarding(config)` | With `remote` (after `.identity(..)` / `.test_identity(..)`): expose two-hop authenticated gateway forwarding routes |
-| `.actor(registration)` | Register an actor, pool, supervised actor, exposed remote actor (`.expose()`), or aggregate |
-| `.projection(hosting)` | With `durable` (after `.store(..)`): fold the store's log into an in-memory read model described by a `ProjectionHosting`; `.projection_with(build)` and `.projection_built(builder)` build it from the earlier registrations |
-| `.table_projection(hosting)` | With `durable` (after `.store(..)`): fold the store's log atomically with its checkpoint into declared `StateTable`s (`TableProjectionHosting`, `O(1)` RAM); `_with` and `_built` build from earlier registrations |
-| `.projection_sink(hosting)` | With `durable` (after `.store(..)`): stream `$all` batches into an external idempotent `ProjectionSink` (`ProjectionSinkHosting`, `O(1)` RAM); `_with` and `_built` build from earlier registrations |
-| `.saga(hosting)` | With `durable` (after `.store(..)`): host an event-sourced saga described by a `SagaHosting`; `.saga_with(build)` and `.saga_built(builder)` build it from the earlier registrations |
-| `.job_queue(hosting)` | With `durable` (after `.store(..)`): host a durable job queue described by a `JobQueueHosting`; `_with` and `_built` build from earlier registrations |
-| `.durable_state(hosting)` | With `durable` (after `.store(..)`): host entities whose state is stored whole (`DurableStateHosting`); `_with` and `_built` build from earlier registrations |
-| `.state_table(hosting)` | With `durable` (after `.store(..)`): host a mutable/TTL operational `StateTable` described by a `StateTableHosting`; `.state_table_with(build)` and `.state_table_built(builder)` build from earlier registrations |
-| `.supervisor(group)` | Register a `SupervisorGroup`: several actors restarted together under one strategy |
-| `.actor_built(builder)` | Register what a named `StartupBuilder` builds from the earlier registrations |
-| `.install(subsystem)` | Add every registration of an `AppSubsystem`, in the order it declares them |
-| `.external::<P>()` | Establish one external mailbox before startup |
-| `.start().await` | Start registrations in call order |
-| `.serve(address, router).await` | With `axum` (single-node, no `.identity(..)`): bind, start actors, serve HTTP until stop, and shut down |
-| `.serve_until_shutdown_signal(address, router).await` | The same, and also drain and shut down on an operating-system signal |
+| `.store(store)` | With `durable`: the event store every durable registration uses |
+| `.identity(identity)` | With `remote`: join the deployment's mesh in production mode |
+| `.test_identity(identity)` | With `remote`: join the mesh allowing simulated test proofs |
+| `.enable_forwarding()` / `.with_forwarding(config)` | With `remote` and an identity: relay calls between other nodes |
+| `.external::<P>()` | Establish one external mailbox before the application opens |
+| `.open().await` | Open the store and the mesh session; returns the `OpenApp` |
 
-Each `.actor` call extends the application's type, so
-`RunningApp` knows every registration at compile time. Name the actor in the
-turbofish, `app.actor::<Counter, _>()`; the `_` is the inferred position of
-`Counter` among the registrations. An application with a single registered actor
-may name it in the binding instead,
-`let counter: ActorRef<Counter> = app.actor();`.
+| `OpenApp` call | Starts, and returns |
+| --- | --- |
+| `actor(registration).await` | An actor, pool, supervised or periodic actor, or an exposed one (`.expose()`); usually its `ActorRef`, for a keyed pool a `KeyedPoolRef` |
+| `actor_cyclic(first, second).await` | Two actors that hold each other's reference; `CyclicActors { first, second }` |
+| `supervisor(group).await` | Several actors restarted together; a `SupervisorGroupRef` that gives each member's `ActorRef` |
+| `dynamic_supervisor(policy).await` | A supervisor of children started by key; `DynamicSupervisorRef` |
+| `pubsub(hosting).await` | A bounded in-process hub; `PubSubRef<K, P>` |
+| `entity(aggregate).await` | With `durable` and a store: an event-sourced aggregate; `Entities<A>` |
+| `durable_state(hosting).await` | With `durable` and a store: entities whose state is stored whole; `StateEntities<M>` |
+| `state_table(hosting).await` | With `durable` and a store: a mutable operational table; `StateTable<T>` |
+| `projection(hosting).await` | With `durable` and a store: an in-memory read model of the log; `ProjectionRef<P>` |
+| `table_projection(hosting).await` | With `durable` and a store: a read model in state tables; `TableProjectionRef<Tables>` |
+| `projection_sink(hosting).await` | With `durable` and a store: a feed of the log to an external index; `SinkRef<S>` |
+| `saga(hosting).await`, `saga_with_queue(hosting).await` | With `durable` and a store: a saga; its `SagaRef`, also with the `JobQueue` of its commands |
+| `job_queue(hosting).await` | With `durable` and a store: a durable job queue; `JobQueue<Q>` |
+| `topic_publisher(topic, config).await` | With `remote` and an identity: a publisher that lives as long as the application |
+| `topic_producer(hosting, &entities, map).await` | With both and a store: a feed of one aggregate's events to a topic; its `SinkRef` |
 
-A library exports its registrations as named types, so the application they
-extend has a type another crate can write. A `StartupBuilder` builds one
-registration from a `StartupContext`, which hands out references to the
-earlier registrations. An `AppSubsystem` receives the `App` built so far and
-returns it extended by any number of registrations. Both are generic over the
-application (`Actors: Registrations<Identity>`, `Identity:
-ApplicationIdentity`) and require an earlier actor with a
-`HasActor<Actor, Index>` bound; the index parameters are always inferred where
-`.actor_built(..)` or `.install(..)` is called. Their rustdoc holds one
-complete example each.
+`OpenApp` also has `remote::<A>(peer)`, `remote_fan_out`, `mesh_control()`,
+`topics()` and `bound_locators()` with an identity, and always `external`,
+`stop_handle`, `shutdown_signal`, `supervision_tree`, `shutdown` and
+`shutdown_with_report`. Take `mesh_control()` and `topics()` before `ready`: they
+name the identity provider, which a `RunningApp` does not.
 
-`start` must be awaited inside a Tokio runtime; otherwise it returns
+`RunningApp` has no type parameters, so a function, a struct field or another
+crate can name it whatever the application runs. The compiler checks earlier
+that a store or an identity is there: without `.store(..)` there is no
+`OpenApp::entity`, and without an identity `.expose()` does not compile.
+Several applications can run in one process and share nothing.
+
+`open` must be awaited inside a Tokio runtime; otherwise it returns
 `StartupError::NoRuntime`. An actor type is registered at most once per
 application, in any of its forms, a member of a supervisor group included; a
-second registration fails with
-`StartupError::DuplicateActor`, a second registration of one aggregate type
-likewise, a pool of zero workers with
-`StartupError::NoWorkers`, and a supervisor group whose scaled replacement
-limit exceeds `u32::MAX` with `StartupError::UncountableRestarts`. Eager
-registrations are checked before anything starts; when a deferred or runtime
-declaration fails to start, everything already started is shut down and
-joined, newest first, before `start` returns, and the error carries that
-evidence in its `started` field.
+second registration fails with `StartupError::DuplicateActor`, and so does a
+second one of an aggregate type. A pool of zero workers fails with
+`StartupError::NoWorkers`, and a supervisor group whose scaled replacement limit
+exceeds `u32::MAX` with `StartupError::UncountableRestarts`.
+
+A registration that fails ends the application: everything started before it is
+retired and joined, newest first, before the error is returned, and the error
+carries that evidence in its `started` field. Every later call on the `OpenApp`
+returns `StartupError::RolledBack`. Dropping an `OpenApp` retires everything in
+the same order on the runtime, without a report. `ready` fails with
+`StartupError::Stopped` when an actor has already terminated.
 
 | `RunningApp` call | Result |
 | --- | --- |
-| `actor::<A, _>()` | `ActorRef<A>`; looking up an unregistered `A` does not compile |
-| `entities::<A, _>()`, `entity::<A, _>(id)` | With `durable`: backend-erased `Entities<A>` family handle or `EntityRef<A>` of aggregate `A`; looking up an unregistered `A` does not compile |
-| `entities_read_only::<A, _>()`, `entity_read_only::<A, _>(id)` | With `durable`: the same handles without commands or lifecycle control |
-| `projection::<P, _>()` | With `durable`: `ProjectionRef` of projector `P`, its read model and status; also on `PreparedApp` and `StartupContext` |
-| `table_projection::<P, _>()`, `projected_table::<T, _>()` | With `durable`: `SinkRef<P>` progress/catch-up handle of table projector `P` and `ReadOnlyStateTable<T>` of any table declared in `P::Tables`; also on `PreparedApp` and `StartupContext` |
-| `projection_sink::<S, _>()` | With `durable`: `SinkRef<S>` progress/catch-up handle of external sink `S`; also on `PreparedApp` and `StartupContext` |
-| `saga::<S, _>()` | With `durable`: `SagaRef` of saga `S`, its cursor status and counts and its instances, read-only; also on `PreparedApp` and `StartupContext` |
-| `state_table::<T, _>()`, `state_table_read_only::<T, _>()` | With `durable`: backend-erased `StateTable<T>` or `ReadOnlyStateTable<T>` for operational table `T`; also on `PreparedApp` and `StartupContext` |
-| `commit_tables(changes).await` | With `durable`: commit batches of several state tables in one atomic write; also on `PreparedApp` and `StartupContext` |
-| `job_queue::<Q, _>()` | With `durable`: `JobQueue<Q>`, to enqueue, cancel and look up jobs; also finds a saga's queue; also on `PreparedApp` and `StartupContext` |
-| `durable_states::<M, _>()` | With `durable`: `StateEntities<M>` of durable state `M`; also on `PreparedApp` and `StartupContext` |
-| `pubsub::<K, P, _>()` | `PubSubRef<K, P>` of the registered hub; also on `PreparedApp` and `StartupContext` |
-| `remote::<A>(peer_aid)` | With `remote`: `RemoteRef<A, Id>` for actor `A` on peer `peer_aid`; requires `.identity(...)` |
+| `remote::<A>(peer)`, `try_remote::<A>(peer)` | With `remote`: the `RemoteRef<A>` of actor `A` on node `peer`. Without an identity, `try_remote` returns `RemoteRefusal::NoIdentity`, and every call of a `remote` reference does |
+| `remote_fan_out::<A>(peers)` | With `remote`: a bounded read-only `RemoteFanOutRef<A>` over several nodes |
+| `dial::<A>(locator, node).await` | With `remote`: the `RemoteRef<A>` of an actor in another mesh ([Calling another mesh](#calling-another-mesh)) |
+| `rotate_tls_carrier().await` | With `remote`: replace the TLS key that later handshakes present; open links stay |
+| `bound_locators()` | With `remote`: the addresses this node listens on, with their assigned ports |
+| `transaction()` | With `durable`: change several durable states in one atomic write ([Transactions](#transactions)) |
+| `table_transaction()` | With `durable`: change several state tables in one atomic write |
+| `serve(address, router).await` and its variants | With `axum`: serve HTTP until the application stops, then shut it down |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
 | `call_to(&target, build).await` | One correlated call to a recipient |
-| `inspect()` | A `SupervisionTreeSnapshot` of every started root actor and entity family; also on `PreparedApp` and `AppLifecycle` |
+| `supervision_tree()` | A `SupervisionTreeSnapshot` of every started root actor and entity family |
 | `stop_handle()` | A cloneable `StopHandle` |
-| `shutdown_signal()` | A cloneable `ShutdownSignal`: `is_triggered()`, or `wait().await` for what `stopped()` waits for; also on `PreparedApp`, `AppLifecycle` and `StartupContext` |
+| `shutdown_signal()` | A cloneable `ShutdownSignal`: `is_triggered()`, or `wait().await` for what `stopped()` waits for |
 | `stopped().await` | Resolves on a stop request or when any started actor terminates |
 | `shutdown().await` | Retire everything; `Ok(())` only when clean |
 | `shutdown_with_report().await` | Retire everything; return the `ShutdownReport` |
-| `run_until_shutdown_signal().await` | Wait for a signal or `stopped()`, retire everything, and return the `ShutdownTrigger`; also on `AppLifecycle` |
-| `run_until_signal(&mut signals).await` | Same shutdown wait using an `OsSignalListener` bound before opening storage or calling `start()`; also on `AppLifecycle` |
+| `run_until_shutdown_signal().await` | Wait for a signal or `stopped()`, retire everything, and return the `ShutdownTrigger` |
+| `run_until_signal(&mut signals).await` | The same with an `OsSignalListener` bound before the application opened |
+
+A library that starts several actors takes the `OpenApp` and returns their
+handles:
+
+```rust
+use bombay::prelude::*;
+use bombay::{ApplicationIdentity, ApplicationStore, OpenApp, StartupError};
+
+#[derive(Default)]
+struct Clock {
+    ticks: u64,
+}
+
+#[bombay::actor]
+impl Clock {
+    fn tick(&mut self) -> u64 {
+        self.ticks += 1;
+        self.ticks
+    }
+}
+
+/// What this library runs in an application.
+struct Clocks {
+    wall: ActorRef<Clock>,
+}
+
+async fn start_clocks<Store, Identity>(
+    app: &mut OpenApp<Store, Identity>,
+) -> Result<Clocks, StartupError>
+where
+    Store: ApplicationStore,
+    Identity: ApplicationIdentity,
+{
+    Ok(Clocks { wall: app.actor(Clock::default()).await? })
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut app = App::begin().open().await?;
+let clocks = start_clocks(&mut app).await?;
+let app = app.ready().await?;
+assert_eq!(clocks.wall.tick().await?, 1);
+app.shutdown().await?;
+# Ok(())
+# }
+```
 
 `StopHandle::stop` only resolves `stopped`; it shuts no actor down. The
 request is latched: every `stopped` waiter, before or after it, resolves.
-A `ShutdownSignal` can be cloned into tasks and actors, also from the `StartupContext`
-before the application has started. It observes actors that start or launch later, and it
+A `ShutdownSignal` can be cloned into tasks and actors, also from the `OpenApp`. It observes actors that start or launch later, and it
 also resolves when the application is dropped. It keeps no actor alive.
 Dropping a `RunningApp` without calling a shutdown method cancels its actors
 without waiting for their retirement. Its job queues, projections and sagas stop
@@ -580,7 +677,9 @@ impl Counter {
 
 #[bombay::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::new().actor(Counter::default()).start().await?;
+    let mut app = App::begin().open().await?;
+    let _counter = app.actor(Counter::default()).await?;
+    let app = app.ready().await?;
     let trigger = app.run_until_shutdown_signal().await?;
     println!("stopped by {trigger:?}");
     Ok(())
@@ -604,14 +703,14 @@ error and the shutdown's own result. Once an application has listened, the
 signals no longer end the process by themselves: a second Ctrl-C during the
 drain is ignored. The signal items do not exist on iOS and Android.
 
-A process that opens storage before it starts its `App` binds an
+A process that opens storage before it opens its `App` binds an
 `OsSignalListener` first. `run_until_signal` returns the future's output, or
 the `OsSignal` that arrived before it was ready; the future is then dropped, so
 a signal during startup ends it cleanly:
 
 ```rust,no_run
-use bombay::OsSignalListener;
 use bombay::prelude::*;
+use bombay::{OsSignalListener, RunningApp, StartupError};
 
 struct Journal;
 
@@ -620,10 +719,16 @@ impl Journal {
     fn record(&mut self, _entry: String) {}
 }
 
+async fn start() -> Result<RunningApp, StartupError> {
+    let mut app = App::begin().open().await?;
+    let _journal = app.actor(Journal).await?;
+    app.ready().await
+}
+
 #[bombay::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut signals = OsSignalListener::bind()?;
-    let started = signals.run_until_signal(App::new().actor(Journal).start()).await;
+    let started = signals.run_until_signal(start()).await;
     let app = match started {
         Ok(app) => app?,
         Err(signal) => {
@@ -668,8 +773,9 @@ impl Counter {
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let Snapshot { writer, reader } = Snapshot::new(0);
-let app = App::new().actor(Counter { value: 0, published: writer }).start().await?;
-let counter: ActorRef<Counter> = app.actor();
+let mut app = App::begin().open().await?;
+let counter = app.actor(Counter { value: 0, published: writer }).await?;
+let app = app.ready().await?;
 counter.increment(2).await?;
 assert_eq!(*reader.load(), 2);
 app.shutdown().await?;
@@ -688,7 +794,7 @@ A generated client method returns a `LocalCallError` when no value arrived:
 | --- | --- |
 | `Allocation` | No caller identity could be allocated; nothing was delivered |
 | `Closed` | The actor no longer admits messages; nothing was delivered |
-| `Full` | A pool that sheds on overload had no room in its mailbox; nothing was delivered |
+| `Full` | A pool that sheds on overload had no room in its mailbox, or a supervisor-group member was being replaced; nothing was delivered |
 | `Refused(AdmissionRejection)` | A FIFO pool refused the call; no worker received it |
 | `Returned(QueuedReturnReason)` | A FIFO pool returned the queued call; no worker received it |
 | `KeyedRefused(KeyedAdmissionRejection)` | A keyed pool refused the call; no worker received it |
@@ -757,8 +863,9 @@ impl Search {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Search.workers(4).backlog(16)).start().await?;
-let search: ActorRef<Search> = app.actor();
+let mut app = App::begin().open().await?;
+let search = app.actor(Search.workers(4).backlog(16)).await?;
+let app = app.ready().await?;
 assert_eq!(search.matches("bombay behavior".to_owned(), 'b').await?, 3);
 app.shutdown().await?;
 # Ok(())
@@ -818,15 +925,13 @@ impl Shard {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new()
-    .actor(
+let mut app = App::begin().open().await?;
+let shards = app.actor(
         Shard::default()
             .keyed_workers::<String>(2)
             .bindings(NonZeroUsize::new(16).expect("non-zero")),
-    )
-    .start()
-    .await?;
-let shards: KeyedPoolRef<Shard, String> = app.keyed_pool();
+    ).await?;
+let app = app.ready().await?;
 let alice = shards.for_key("alice");
 assert_eq!(alice.bump().await?, 1);
 assert_eq!(alice.bump().await?, 2);
@@ -845,7 +950,7 @@ app.shutdown().await?;
   every new key instead. An evicted key may bind to another worker later, so
   keep no state in a worker that a key must find again.
   For per-ID state, host an `#[mnesis::aggregate]`
-  with `App::store`; for explicit `rebalance` / `unbind` control, launch
+  with `OpenApp::entity`; for explicit `rebalance` / `unbind` control, launch
   `bombay::pool::router::new(...)` directly via `RunningApp::launch`.
 - `.backlog(calls)` bounds waiting calls in *each* worker role's queue
   (defaulting to the application's mailbox capacity; overflow fails with
@@ -859,7 +964,7 @@ app.shutdown().await?;
   for keys routed to that shard fail with
   `LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleUnavailable)`
   (or `NoRecoverableWorkers` if no worker remains).
-- `app.keyed_pool::<Actor, Key, _>()` returns a cloneable
+- `app.actor(..)` returns a cloneable
   `KeyedPoolRef<Actor, Key>`, and `for_key(key)` projects a standard
   `ActorRef<Actor>` whose `calls::local(&actor).recipient()` is `None`.
   Under `remote`, `.expose_keyed()` replaces `.expose()` and routes each call by
@@ -937,11 +1042,9 @@ impl Ledger {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new()
-    .actor(Ledger::default().workers(2).batch_workers(BatchLimits::standard()))
-    .start()
-    .await?;
-let ledger: ActorRef<Ledger> = app.actor();
+let mut app = App::begin().open().await?;
+let ledger = app.actor(Ledger::default().workers(2).batch_workers(BatchLimits::standard())).await?;
+let app = app.ready().await?;
 assert_eq!(ledger.append(Row { tenant: 7, cents: 5 }).await?, 5);
 assert_eq!(ledger.append(Row { tenant: 7, cents: 2 }).await?, 7);
 app.shutdown().await?;
@@ -981,22 +1084,18 @@ impl Search {
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Tenants take turns, however many calls one of them has waiting.
-let app = App::new()
-    .actor(Search::default().workers(1).fair())
-    .start()
-    .await?;
-let search: ActorRef<Search> = app.actor();
+let mut app = App::begin().open().await?;
+let search = app.actor(Search::default().workers(1).fair()).await?;
+let app = app.ready().await?;
 let found = search.find("acme".to_owned(), "rust".to_owned()).await?;
 assert_eq!(found, "1: acme looked for rust");
 app.shutdown().await?;
 
 // Each tenant has a rate of its own.
 let one_an_hour = RatePolicy::new(NonZeroU32::MIN, Duration::from_secs(3_600))?;
-let app = App::new()
-    .actor(Search::default().rate_limited(one_an_hour))
-    .start()
-    .await?;
-let search: ActorRef<Search> = app.actor();
+let mut app = App::begin().open().await?;
+let search = app.actor(Search::default().rate_limited(one_an_hour)).await?;
+let app = app.ready().await?;
 search.find("acme".to_owned(), "rust".to_owned()).await?;
 let refused = search.find("acme".to_owned(), "nix".to_owned()).await;
 assert!(matches!(refused, Err(LocalCallError::Throttled { .. })));
@@ -1043,8 +1142,9 @@ impl Ledger {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Ledger::default().supervise()).start().await?;
-let ledger: ActorRef<Ledger> = app.actor();
+let mut app = App::begin().open().await?;
+let ledger = app.actor(Ledger::default().supervise()).await?;
+let app = app.ready().await?;
 assert_eq!(ledger.deposit(5).await?, 5);
 assert!(matches!(ledger.deposit(-1).await, Err(LocalCallError::Unanswered)));
 // A call that arrives before the replacement is ready fails too. Retry only
@@ -1073,6 +1173,14 @@ assert_eq!(failures, bombay::ActorFailureAssessment::FailuresFound);
   returns `Unclean` after one; `shutdown_with_report()` returns the report.
 - `StartupError::Stopped` reports a supervisor that stopped before its actor
   was ready.
+- A `DynamicSupervisorRef`'s `start_ready(key, child)` and
+  `replace_ready(key, child)` wait until the child is ready. A child that
+  fails initialization or exits first returns
+  `DynamicSupervisorError::StoppedBeforeReady { key, cancel, cause }`:
+  `cancel` is the `CancelAuthority` issued when the change was accepted, and
+  `cause` a `ChildNotReady` (`CreationRejected`, `Uncreated`, `ProxyRefused`,
+  `Ended`, `Crashed`, `Interrupted`, `Cancelled` or `Retired`), or `None` when
+  more children changed at once than the supervisor remembers for its callers.
 
 ## Periodic actors
 
@@ -1109,8 +1217,9 @@ impl Heartbeat {
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let periodic = Heartbeat::default().every(Duration::from_millis(1), Heartbeat::beat);
-let app = App::new().actor(periodic).start().await?;
-let heartbeat: ActorRef<Heartbeat> = app.actor();
+let mut app = App::begin().open().await?;
+let heartbeat = app.actor(periodic).await?;
+let app = app.ready().await?;
 while heartbeat.beats().await? < 2 {
     bombay::time::sleep(Duration::from_millis(1)).await;
 }
@@ -1126,7 +1235,7 @@ app.shutdown().await?;
   actor initializes, and again after every supervisor restart; the default
   waits one `interval`. The tick's whole answer, every `Answer::then` step
   included, runs before the actor reads its first call. An `.unsupervised()`
-  actor also holds `App::start` until that answer ended, and a first tick that
+  actor also holds `OpenApp::actor` until that answer ended, and a first tick that
   panics fails the start. A supervised one starts once its supervisor bound
   it, and a first tick that panics there is restarted within the restart
   limit.
@@ -1137,7 +1246,7 @@ app.shutdown().await?;
 
 ## Supervisor groups
 
-`App::supervisor(group)` registers several actors under one supervisor that
+`OpenApp::supervisor(group)` registers several actors under one supervisor that
 restarts them together. `SupervisorGroup::one_for_one()`, `::one_for_all()`
 and `::rest_for_one()` begin a group under that `SupervisionStrategy`; a group
 is registered once it has at least one member.
@@ -1149,8 +1258,9 @@ is registered once it has at least one member.
 | `.actor_with(build)` | By `build(&group)`, where `group.actor::<Peer, _>()` is the `ActorRef` of a member of the same group |
 
 A member is a method actor or a periodic actor (`actor.every(interval, tick)`).
-Each member is looked up by its own type, `app.actor::<Member, _>()`, and that
-`ActorRef` stays valid across restarts. `group.actor::<Peer, _>()` names any
+`supervisor` returns a `SupervisorGroupRef`, whose `actor::<Member, _>()` gives
+the `ActorRef` of a member. It stays valid across restarts. While a member is
+built, `group.actor::<Peer, _>()` names any
 member of the finished group: one declared earlier, one declared later, or one
 that refers back to the member being built.
 
@@ -1198,9 +1308,11 @@ let group = SupervisorGroup::rest_for_one()
     .actor_with(|group| Orders {
         inventory: group.actor::<Inventory, _>(),
     });
-let app = App::new().supervisor(group).start().await?;
-let inventory = app.actor::<Inventory, _>();
-let orders = app.actor::<Orders, _>();
+let mut app = App::begin().open().await?;
+let group = app.supervisor(group).await?;
+let inventory = group.actor::<Inventory, _>();
+let orders = group.actor::<Orders, _>();
+let app = app.ready().await?;
 assert_eq!(inventory.add(4).await?, 4);
 assert!(matches!(orders.reject(9).await, Err(LocalCallError::Unanswered)));
 // `Orders` is replaced. `Inventory`, declared before it, kept its state.
@@ -1222,9 +1334,12 @@ assert_eq!(report.actors().len(), 1);
   replaces only the member that stopped, `one_for_all` every member, and
   `rest_for_one` the member that stopped and every member declared after it.
   Members declared before it keep running, with their state.
-- `App::start` returns once every member has a ready worker. Calls a member
-  did not answer, and calls that arrive while it has no ready replacement, end
-  as `LocalCallError::Unanswered`.
+- `supervisor` returns once every member has a ready worker. A call a member
+  did not answer ends as `LocalCallError::Unanswered`. A call or a one-way
+  `calls::local(&member).send(..)` that arrives while the member has no ready
+  replacement fails with `LocalCallError::Full`, and a `try_` attempt with
+  `LocalTrySendError::Full`: the member did not receive it, and a later
+  attempt can succeed.
 - The default limit is three recoveries within five seconds;
   `.restart_limit(max_restarts, window)` replaces it (`one_for_one` and
   `one_for_all` admit `max_restarts` recoveries; `rest_for_one` scales its
@@ -1241,9 +1356,66 @@ assert_eq!(report.actors().len(), 1);
 - The shutdown report holds one `RetiredActor` row for the whole group, and
   `calls::local(&member).recipient()` is `None`.
 
+### Two actors that call each other
+
+`OpenApp::actor_cyclic(first, second)` starts two actors of which each is built
+from the reference of the other. They form a group with the `one_for_one`
+strategy, so a restarted one is built again from the same reference.
+
+```rust
+use bombay::prelude::*;
+
+struct Kitchen {
+    counter: ActorRef<Service>,
+}
+
+#[bombay::actor]
+impl Kitchen {
+    fn cook(&mut self) -> ActorAnswer<Self> {
+        let counter = self.counter.clone();
+        Answer::then(async move { counter.serve().await }, |_kitchen: &mut Self, _served| {})
+    }
+}
+
+struct Service {
+    kitchen: ActorRef<Kitchen>,
+    served: u64,
+}
+
+#[bombay::actor]
+impl Service {
+    /// The kitchen this service would send its orders to.
+    fn kitchen(&self) -> ActorRef<Kitchen> {
+        self.kitchen.clone()
+    }
+
+    fn serve(&mut self) -> u64 {
+        self.served += 1;
+        self.served
+    }
+}
+
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut app = App::begin().open().await?;
+let CyclicActors { first: kitchen, second: service } = app
+    .actor_cyclic(
+        |counter| Kitchen { counter },
+        |kitchen| Service { kitchen, served: 0 },
+    )
+    .await?;
+let app = app.ready().await?;
+kitchen.cook().await?;
+service.kitchen().await?.cook().await?;
+assert_eq!(service.serve().await?, 3);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
 ## Publish and subscribe in one process
 
-`App::pubsub` hosts a hub that offers each value published on a topic to every
+`OpenApp::pubsub` hosts a hub that offers each value published on a topic to every
 current subscriber of that topic. It replaces a subscriber list kept by hand
 inside an actor. An application hosts one hub per pair of topic and value
 types.
@@ -1255,11 +1427,9 @@ use bombay::prelude::*;
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new()
-    .pubsub(PubSubHosting::<&'static str, u32>::default())
-    .start()
-    .await?;
-let hub: PubSubRef<&'static str, u32> = app.pubsub();
+let mut app = App::begin().open().await?;
+let hub = app.pubsub(PubSubHosting::<&'static str, u32>::default()).await?;
+let app = app.ready().await?;
 let buffer = NonZeroUsize::new(16).expect("non-zero");
 let mut readings = hub.subscribe("readings", buffer).await?;
 let _offered = hub.publish("readings", 21).await?;
@@ -1288,7 +1458,7 @@ app.shutdown().await?;
 
 ## Inspecting a running application
 
-`app.inspect()` returns a `SupervisionTreeSnapshot`: what the application runs
+`app.supervision_tree()` returns a `SupervisionTreeSnapshot`: what the application runs
 and what its supervisors and pools counted so far. It reads counters and
 mailbox occupancy directly and sends no message to any actor.
 
@@ -1297,6 +1467,7 @@ mailbox occupancy directly and sends no message to any actor.
 | `stop_state` | `ApplicationStopState::Active`, or `StopRequested` once a `StopHandle` or a signal requested the stop |
 | `nodes` | One `ActorNodeSnapshot` per started root actor, in start order: one per registration and launched behavior, for a pool a second one of kind `OutcomeSettler`, and one more for a rate limit (`RateLimiter`) or a batching pool (`Batcher`) |
 | `families` | One `EntityFamilySnapshot` per virtual-actor family, hosted aggregate and durable state, in start order |
+| `followers` | With `durable`, one `FollowerSnapshot { name, end }` per projection, sink, saga, job queue and other follower of the store, in start order. `end` is `None` while it follows, and otherwise a `FollowerEndKind`: `StopRequested`, `Superseded`, `StoreFault`, `ReadSide` or `Panicked` |
 
 | `ActorNodeSnapshot` field | Holds |
 | --- | --- |
@@ -1335,11 +1506,12 @@ impl Meter {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().actor(Meter::default().supervise()).start().await?;
-let meter: ActorRef<Meter> = app.actor();
+let mut app = App::begin().open().await?;
+let meter = app.actor(Meter::default().supervise()).await?;
+let app = app.ready().await?;
 assert_eq!(meter.advance().await?, 1);
 
-let tree = app.inspect();
+let tree = app.supervision_tree();
 assert_eq!(tree.stop_state, ApplicationStopState::Active);
 let [node] = tree.nodes.as_slice() else {
     return Err("one registration is one node".into());
@@ -1381,8 +1553,7 @@ An `impl` that defines `receive`, or whose attribute names an uninhabited
 an optional sender, from `receive`, and passes the arguments `sends`,
 `births`, `error` and `creation_settlements` to the attribute of
 `bombay::behavior`. A raw behavior registers as `actor.stop_on_shutdown()` or
-`actor.finalize_on_shutdown(..)` and is looked up by that wrapped type, or starts later through
-`RunningApp::launch`. A launched behavior needs `.stop_on_shutdown()` or
+`actor.finalize_on_shutdown(..)`, or starts later through `RunningApp::launch`. A launched behavior needs `.stop_on_shutdown()` or
 `.finalize_on_shutdown(..)` in its stack to accept the application's shutdown.
 
 ```rust
@@ -1405,8 +1576,9 @@ impl Doubler {
 
 # #[bombay::main(current_thread)]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let mut app = App::new().actor(Doubler.stop_on_shutdown()).start().await?;
-let registered = app.actor::<StopOnShutdown<Doubler>, _>();
+let mut app = App::begin().open().await?;
+let registered = app.actor(Doubler.stop_on_shutdown()).await?;
+let mut app = app.ready().await?;
 assert_eq!(registered.call(|reply| Double { value: 21, reply }).await?, 42);
 let launched = app.launch(Doubler.stop_on_shutdown()).await?;
 let doubled = app
@@ -1498,8 +1670,10 @@ impl Handle<Deposit> for Account {
 }
 
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().store(InMemoryStore::new()).actor(Account).start().await?;
-let alice = app.entity::<Account, _>("alice");
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let accounts = app.entity(Account).await?;
+let app = app.ready().await?;
+let alice = accounts.get("alice");
 assert_eq!(alice.handle(Deposit(5)).await?, Decision::Changed(Balance(5)));
 assert_eq!(alice.handle(Deposit(2)).await?, Decision::Changed(Balance(7)));
 app.shutdown().await?;
@@ -1517,7 +1691,7 @@ app.shutdown().await?;
 `.store(store)` accepts a `PolicyInbox` backend (`mnesis_inmemory::InMemoryStore`,
 `mnesis_fjall::FjallStore`), a `mnesis_store::Store` of one, or a
 `bombay::durable::StoreConfig` that chooses the codec (`JsonCodec` by default),
-a shared namespace, or assigned authority. Registering an aggregate without
+a shared namespace, or assigned authority. Hosting an aggregate without
 `.store` does not compile. `mnesis-fjall` implements the traits a store needs
 here under its `snapshot` and `projection` features, so enable both.
 
@@ -1543,8 +1717,7 @@ store. `EntityRef` (in the prelude):
   `read()` returns both from one turn as `VersionedState { state, version }`.
 - `read_only()` returns a `ReadOnlyEntityRef` (`Entities::read_only` a
   `ReadOnlyEntities`) that keeps only these reads and `hosting_epoch()`. Any
-  command or lifecycle call on it does not compile. `StartupContext` and
-  `RunningApp` both offer `entities_read_only` and `entity_read_only`.
+  command or lifecycle call on it does not compile.
 - `issue_command_id`, `handle_with_id`, `recover` and `advance_window` expose
   command identities: a retry with the same identity and bytes returns the
   recorded answer instead of running again.
@@ -1573,7 +1746,7 @@ converts one, so start 0.28 on a new store.
 
 Aggregates that share one store with dedicated streams share one key space, so
 their IDs must not collide. `Hosted` (in the prelude) gives one aggregate its
-own family on the shared store, `.actor(Account.family(name))`, and also offers
+own family on the shared store, `app.entity(Account.family(name))`, and also offers
 `namespace`, `capacity` and `directory` overrides. The
 [durable Entity example](../examples/durable-entity/src/main.rs) hosts one
 aggregate over `mnesis-fjall`.
@@ -1584,7 +1757,7 @@ aggregate hosting is built on.
 
 ### Projections
 
-A `Projector` folds the store's log into a read model. `App::projection` hosts
+A `Projector` folds the store's log into a read model. `OpenApp::projection` hosts
 one beside the aggregates that write the log:
 
 ```rust
@@ -1629,8 +1802,9 @@ impl Projector for TurnoverProjector {
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 let name = ProtocolName::try_from(Box::<str>::from("turnover")).expect("a valid name");
 let turnover = ProjectionHosting::new(name, ProjectionOwner::SingleProcess, TurnoverProjector);
-let app = App::new().store(InMemoryStore::new()).projection(turnover).start().await?;
-let turnover = app.projection::<TurnoverProjector, _>();
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let turnover = app.projection(turnover).await?;
+let app = app.ready().await?;
 assert_eq!(turnover.status(), ProjectionStatus::Live);
 assert_eq!(turnover.state().deposited, 0);
 app.shutdown().await?;
@@ -1651,16 +1825,14 @@ app.shutdown().await?;
   store on its own a stable `ProjectionOwner::Replica`.
 - `from_families` and `from_namespaces` narrow the streams read. Each filter has
   its own checkpoint.
-- `projection_with` and `projection_built` build the hosting from earlier
-  registrations, as `actor_with` and `actor_built` do for actors.
 - `max_state_bytes(limit)` bounds the serialized byte size of the checkpointed
   in-memory state. During startup hydration or catch-up (including when an
   existing stored checkpoint exceeds a newly tightened `limit`), exceeding
-  `limit` fails `App::start` (`StartupError::Projection`); once live, exceeding
+  `limit` fails `OpenApp::projection` (`StartupError::Projection`); once live, exceeding
   `limit` stops only the projection with `ProjectionStatus::Failed` without
   tripping `StoreFaultEscalation::FailClosedShutdown`. For unbounded secondary
-  indexes that must live on disk in `O(1)` RAM, use `App::table_projection` or
-  `App::projection_sink`.
+  indexes that must live on disk in `O(1)` RAM, use `OpenApp::table_projection` or
+  `OpenApp::projection_sink`.
 - A projector or codec error stops only the projection. It publishes
   `ProjectionStatus::Failed`, keeps its last good state, and
   `ProjectionRef::failure` returns the cause. A store error also makes shutdown
@@ -1668,7 +1840,7 @@ app.shutdown().await?;
 
 ### Job queues
 
-`App::job_queue` hosts work that must survive a restart: calls to another
+`OpenApp::job_queue` hosts work that must survive a restart: calls to another
 system, transfers between aggregates, timers. A `JobQueueSchema` names the queue
 and its payload, and a `JobWorker` runs one attempt. Jobs are rows of the
 application's store. Most are derived from committed events: a `JobSource` turns
@@ -1790,23 +1962,19 @@ async fn holds(account: &EntityRef<Account>, balance: Balance) -> Result<(), Ent
 
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 let timings = JobTimings::standard(Duration::from_secs(30))?;
-let app = App::new()
-    .store(InMemoryStore::new())
-    .actor(Account)
-    .job_queue_with(move |started| {
-        let worker = Crediting { accounts: started.entities() };
-        JobQueueHosting::<Credits, _>::new(worker, timings).fed_by::<Account, _>(SentMoney)
-    })
-    .start()
-    .await?;
-let alice = app.entity::<Account, _>("alice");
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let accounts = app.entity(Account).await?;
+let worker = Crediting { accounts: accounts.clone() };
+let credits = JobQueueHosting::<Credits, _>::new(worker, timings).fed_by(&accounts, SentMoney);
+let credits = app.job_queue(credits).await?;
+let app = app.ready().await?;
+let alice = accounts.get("alice");
 let sent = alice.handle(Transfer { to: "bob".to_owned(), cents: 3 }).await?;
 assert_eq!(sent, Decision::Changed(Balance(-3)));
-let bob = app.entity::<Account, _>("bob");
+let bob = accounts.get("bob");
 timeout(Duration::from_secs(10), holds(&bob, Balance(3))).await??;
 
 // A caller can also enqueue a job, and cancel it by its unique key.
-let credits: JobQueue<Credits> = app.job_queue();
 let bonus = UniqueKey::new(b"bonus-bob".as_slice())?;
 let year_2100 = PersistentTimestamp::from_unix_millis(4_102_444_800_000);
 let draft = JobDraft::new(Credit { to: "bob".to_owned(), cents: 1 })
@@ -1856,8 +2024,8 @@ app.shutdown().await?;
 - `changes` must be pure. The first start of a queue with sources on a store
   that already holds events needs `.intake_start(..)`: `IntakeStart::Beginning`
   runs the jobs of those events and `Head` skips them. Without it the start fails
-  with `JobQueueRefusal::IntakeStartRequired`. `fed_by_family` reads an aggregate
-  hosted under `Account.family(name)`.
+  with `JobQueueRefusal::IntakeStartRequired`. `fed_by` takes the `Entities` of the
+  aggregate, so host the aggregate before the queue.
 - Several processes may host one queue on one store: each due job is claimed by
   one of them at a time. `.max_running(n)` bounds the attempts in one process, 16
   by default.
@@ -1872,7 +2040,7 @@ app.shutdown().await?;
 ### Sagas
 
 A `mnesis::Saga` is an aggregate that reacts to events other families commit.
-`App::saga` hosts one: its cursor follows the store's log, offers each event to
+`OpenApp::saga` hosts one: its cursor follows the store's log, offers each event to
 the saga instance it correlates to, and runs the commands the saga asks for as
 jobs of a [job queue](#job-queues):
 
@@ -1977,8 +2145,9 @@ let timings = JobTimings::standard(Duration::from_secs(30))?;
 let billing = SagaHosting::new(Billing, name("billing"))
     .on_queue(JobQueueHosting::<Charges, _>::new(Charging, timings))
     .react_from_family::<OrderEvent, 0>(name("orders"));
-let app = App::new().store(InMemoryStore::new()).saga(billing).start().await?;
-let billing = app.saga::<Billing, _>();
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let billing = app.saga(billing).await?;
+let app = app.ready().await?;
 assert_eq!(billing.status(), SagaCursorStatus::Active);
 assert_eq!(billing.processed_count(), 0);
 app.shutdown().await?;
@@ -2004,7 +2173,8 @@ app.shutdown().await?;
   `SagaCursorStatus::Superseded`, stops reacting, and reports no failure. Every
   process that hosts the saga keeps running its jobs.
 - `on_queue(queue)` hosts the saga's queue together with the saga, so it is not
-  registered a second time; `app.job_queue::<Charges, _>()` finds it. Its payload
+  registered a second time; `app.saga_with_queue(..)` also returns its
+  `JobQueue`. Its payload
   is the command, or a type `From` it. `on_queue_with(queue, router)` lets a
   `SagaRouter` choose each command's `JobDraft`: its schedule, its unique key, its
   retry policy.
@@ -2020,8 +2190,6 @@ app.shutdown().await?;
   `SagaRef::rejected_count` or `SagaRef::unmapped_correlation_count`, kept in
   `SagaRef::last_refusal`, checkpointed at once and never offered again. The
   counts continue across restarts; `last_refusal` covers the current start only.
-- `saga_with` and `saga_built` build the hosting from earlier registrations, as
-  `actor_with` and `actor_built` do for actors.
 - An error no retry resolves, or a panic in the saga's own code, stops only the
   cursor. It publishes `SagaCursorStatus::Failed` and `SagaRef::failure` returns
   the cause. An event or intent the codec cannot decode or encode leaves shutdown
@@ -2032,13 +2200,14 @@ app.shutdown().await?;
 
 State that is inherently mutable, ephemeral, range-indexed or TTL-expiring
 (replay nonces, leases, cached replies, mutable directory entries) shares
-the application's store through `App::state_table` without append-only event
+the application's store through `OpenApp::state_table` without append-only event
 growth and without importing database drivers into domain crates:
 
 ```rust
 # #[cfg(feature = "durable")]
 # mod state_table_example {
 # use bombay_durable_drivers::memory as mnesis_inmemory;
+use bombay::durable::TableRow;
 use bombay::prelude::*;
 use mnesis_inmemory::InMemoryStore;
 
@@ -2055,29 +2224,32 @@ impl StateTableSchema for Replies {
 }
 
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new()
-    .store(InMemoryStore::new())
-    .state_table(StateTableHosting::<Nonces>::new())
-    .state_table(StateTableHosting::<Replies>::new())
-    .start()
-    .await?;
-let nonces: StateTable<Nonces> = app.state_table();
-let replies: StateTable<Replies> = app.state_table();
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let nonces = app.state_table(StateTableHosting::<Nonces>::new()).await?;
+let replies = app.state_table(StateTableHosting::<Replies>::new()).await?;
+let app = app.ready().await?;
 let key = TableKey::try_from(b"jti-1".as_slice())?;
 let mut batch = TableBatchBuilder::new();
 batch
     .expect(key.clone(), ExpectedEntry::Absent)
     .put(key.clone(), Bytes::from_static(b"seen"), Some(ExpiryTick::from_raw(60)));
-let mut reply = TableBatchBuilder::new();
-reply.put(key.clone(), Bytes::from_static(b"accepted"), None);
-// Both tables change, or neither does.
-let changes = TableChanges::new().with(&nonces, batch.build()?).with(&replies, reply.build()?);
-assert_eq!(app.commit_tables(changes).await?.len(), 2);
+nonces.commit(batch.build()?).await?;
 
 let stored = nonces.get_live(&key, ExpiryTick::from_raw(59)).await?.expect("not expired yet");
 assert_eq!(stored.value.as_ref(), b"seen");
 assert_eq!(nonces.get_live(&key, ExpiryTick::from_raw(60)).await?, None);
-let stored = replies.get(&key).await?.expect("committed with the nonce");
+
+// Commits only while the nonce is as the closure saw it.
+let accepted = Bytes::from_static(b"accepted");
+app.table_transaction()
+    .read(&nonces, &key)
+    .write(&replies, &key)
+    .run(|rows| match rows.get(&nonces, &key)? {
+        Some(_seen) => rows.put(&replies, &key, TableRow { value: &accepted, expires_at: None }),
+        None => Ok(()),
+    })
+    .await?;
+let stored = replies.get(&key).await?.expect("the nonce was there");
 assert_eq!(stored.value.as_ref(), b"accepted");
 app.shutdown().await?;
 # Ok(())
@@ -2091,8 +2263,7 @@ app.shutdown().await?;
 # }
 ```
 
-- `StateTable<T>` and `ReadOnlyStateTable<T>` (`nonces.read_only()` or
-  `app.state_table_read_only::<T, _>()`) erase the store backend, so actors hold
+- `StateTable<T>` and `ReadOnlyStateTable<T>` (`nonces.read_only()`) erase the store backend, so actors hold
   `StateTable<T>` directly.
 - `get(&key)`, `scan(range, limit)` and `scan_expired(as_of, after, limit)` read
   entries and TTL-indexed expirations in deterministic key / `(expires_at, key)`
@@ -2115,10 +2286,16 @@ app.shutdown().await?;
   adapter storage fault during commit returns `StateTableError::Uncertain` and
   escalates under the table's effective `StoreFaultEscalation` policy (inherited
   from `StoreConfig`, or overridden per table via `.fault_escalation(policy)`).
-- `app.commit_tables(changes)` commits one batch for each of several tables of
-  the store in one atomic write. `CommitTablesError::Rejected { table, .. }` names
-  the table that refused, and no table changed. The strictest
-  `StoreFaultEscalation` among the tables applies.
+- `put_expiring(key, value, EntryExpiry::AfterMs(ttl))` lets the store compute the
+  expiry from its own clock when it commits, and
+  `ExpectedEntry::AbsentOrStoreExpired` compares with that clock. Several
+  processes then need no clock of their own to agree on a lease.
+- `app.table_transaction()` reads and writes declared rows of several tables of the
+  store and enqueues jobs, in one atomic write. Every declared row, also one that is
+  only read, must be unchanged at the commit; after a lost race the rows are read
+  and the closure runs again, so it must be pure. It fails with a
+  [`TransactionError`](#transactions). The strictest `StoreFaultEscalation` among the
+  tables applies.
 - `StateTableHosting::<T>::new()` supports `.with_name(name)`,
   `.in_namespace(namespace)`, `.max_in_flight(capacity)` and
   `.fault_escalation(policy)` (for example, `StoreFaultEscalation::ReturnErrorOnly`
@@ -2127,7 +2304,7 @@ app.shutdown().await?;
 
 ### Durable state
 
-`App::durable_state` hosts entities whose state is stored whole, one row per ID,
+`OpenApp::durable_state` hosts entities whose state is stored whole, one row per ID,
 with no event history. A `DurableState` names the family and its row keys, and a
 `StateCommand` decides against the stored state, purely:
 
@@ -2183,12 +2360,9 @@ impl StateCommand<Cart> for CheckOut {
 }
 
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new()
-    .store(InMemoryStore::new())
-    .durable_state(DurableStateHosting::<Cart>::new())
-    .start()
-    .await?;
-let carts: StateEntities<Cart> = app.durable_states();
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let carts = app.durable_state(DurableStateHosting::<Cart>::new()).await?;
+let app = app.ready().await?;
 let cart = carts.get(7_u64);
 assert_eq!(cart.ask(Add("tea".to_owned())).await?, 1);
 assert_eq!(cart.read().await?, Some(Cart { items: vec!["tea".to_owned()] }));
@@ -2221,13 +2395,224 @@ app.shutdown().await?;
   nothing was written, and `Uncertain` means that the command may have been.
 - A row records `DurableState::SCHEMA_VERSION`. There is no migration: a row
   written under another version is refused as `SchemaMismatch`.
+- `read()` reads the committed row without activating the entity.
+  `read_linearizable()` answers from the memory of the entity's actor, after every
+  command sent before it.
 - `DurableStateHosting` supports `in_namespace`, `capacity`, `max_in_flight`,
-  `idle_passivate_after`, `clock` and `fault_escalation`.
+  `idle_passivate_after`, `clock`, `fault_escalation`, `cluster_sharded` and
+  `routes`.
+
+### Transactions
+
+`app.transaction()` reads and writes several durable states, of one or several
+families, in one atomic write. Name every entity first, then decide in a closure:
+
+```rust
+# #[cfg(feature = "durable")]
+# mod transaction_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use core::convert::Infallible;
+use std::borrow::Cow;
+
+use bombay::durable::WorkspaceError;
+use bombay::prelude::*;
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Wallet {
+    cents: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WalletId {
+    tenant: u32,
+    owner: u32,
+}
+
+impl DurableState for Wallet {
+    const NAME: &'static str = "wallets";
+    type Id = WalletId;
+    type Error = Infallible;
+
+    fn key(id: &WalletId) -> TableKey {
+        let key = [id.tenant.to_be_bytes(), id.owner.to_be_bytes()].concat();
+        TableKey::try_from(key.as_slice()).expect("eight bytes are a valid key")
+    }
+
+    /// Wallets of one tenant share a shard, so a transaction can span them.
+    fn shard_key(id: &WalletId) -> Cow<'_, [u8]> {
+        Cow::Owned(id.tenant.to_be_bytes().to_vec())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum TransferError {
+    #[error("the wallet holds too little")]
+    TooLittle,
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let wallets = app.durable_state(DurableStateHosting::<Wallet>::new()).await?;
+let app = app.ready().await?;
+let alice = WalletId { tenant: 7, owner: 1 };
+let bob = WalletId { tenant: 7, owner: 2 };
+
+app.transaction()
+    .write(&wallets, &alice)
+    .run(|rows| rows.put(&wallets, &alice, &Wallet { cents: 100 }))
+    .await?;
+app.transaction()
+    .write(&wallets, &alice)
+    .write(&wallets, &bob)
+    .run(|rows| -> Result<(), TransferError> {
+        let held = |wallet: Option<Wallet>| wallet.map_or(0, |wallet| wallet.cents);
+        let from = held(rows.get(&wallets, &alice)?);
+        let to = held(rows.get(&wallets, &bob)?);
+        let rest = from.checked_sub(30).ok_or(TransferError::TooLittle)?;
+        rows.put(&wallets, &alice, &Wallet { cents: rest })?;
+        rows.put(&wallets, &bob, &Wallet { cents: to + 30 })?;
+        Ok(())
+    })
+    .await?;
+assert_eq!(wallets.get(alice).read().await?, Some(Wallet { cents: 70 }));
+assert_eq!(wallets.get(bob).read().await?, Some(Wallet { cents: 30 }));
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# transaction_example::run().await?;
+# Ok(())
+# }
+```
+
+- A transaction holds the turn of each entity it named while it runs, so no
+  command of theirs runs in between. Turns are taken in one fixed order, so two
+  transactions cannot wait for each other. `.lease_timeout(..)`, 5 s by default,
+  bounds the wait: `LeaseTimeout` names the entity, and the turns already taken are
+  given back.
+- The closure may run several times and must be pure. It sees its own writes.
+  An `Err` it returns writes nothing and comes back as `TransactionError::Rejected`.
+- The entities must be on one virtual shard, which `DurableState::shard_key` decides;
+  others fail with `CrossShardUnsupported`. A single node checks this too, so a
+  transaction does not start to fail once the store is shared by a cluster.
+  `StoreConfig::unsharded_singleton()` lifts it for a store that only one node will
+  ever use; the store records that choice for good.
+- `.with_job_queue(&queue)` lets the closure enqueue and cancel jobs in the same
+  write.
+- Only after `TransactionError::Uncertain` may anything have been written.
+- A transaction does not cover aggregates. Coordinate those with a
+  [job queue](#job-queues) or a [saga](#sagas).
+
+### Sharing entities in a cluster
+
+Several nodes can host one family on one shared store.
+`.cluster_sharded(ShardLeaseConfig::standard())`, on a `DurableStateHosting` or an
+`AggregateHosting`, divides its entities among them:
+
+```rust
+# #[cfg(feature = "durable")]
+# mod cluster_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use bombay::durable::{RoutedStateCommand, ShardLeaseConfig};
+use bombay::prelude::*;
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Visits(u64);
+
+/// A visit is never refused. A command that travels needs a serializable error.
+#[derive(Debug, Deserialize, Serialize, thiserror::Error)]
+enum NoRefusal {}
+
+impl DurableState for Visits {
+    const NAME: &'static str = "visits";
+    type Id = u64;
+    type Error = NoRefusal;
+
+    fn key(id: &u64) -> TableKey {
+        TableKey::try_from(id.to_be_bytes().as_slice()).expect("eight bytes are a valid key")
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Visit;
+
+impl StateCommand<Visits> for Visit {
+    type Reply = u64;
+
+    fn decide(self, stored: Option<&Visits>) -> Result<StateEffect<Visits, u64>, NoRefusal> {
+        let visits = stored.map_or(0, |visits| visits.0) + 1;
+        Ok(StateEffect::persist(Visits(visits), visits))
+    }
+}
+
+impl RoutedStateCommand<Visits> for Visit {
+    const WIRE_NAME: &'static str = "visit";
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let visits = DurableStateHosting::<Visits>::new()
+    .cluster_sharded(ShardLeaseConfig::standard())
+    .routes::<Visit>();
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let visits = app.durable_state(visits).await?;
+let app = app.ready().await?;
+// Runs here or on the node that serves this page.
+assert_eq!(visits.get(7_u64).ask_routed(Visit).await?, 1);
+assert_eq!(visits.get(7_u64).read().await?, Some(Visits(1)));
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[bombay::main(current_thread)]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# cluster_example::run().await?;
+# Ok(())
+# }
+```
+
+- Each entity belongs to one of 256 virtual shards, computed from its shard key the
+  same way on every machine. `StoreConfig::shards(count)` changes the number. The
+  store records it when it first hosts a clustered family, and a node configured for
+  another one refuses to start. An application without clustered families records it
+  with its first transaction, which another number stops with
+  `TransactionError::Layout`.
+- A node serves a shard only while it holds the shard's lease in the store. Every
+  write also requires that lease, so a node that lost it without noticing cannot
+  write. The standard lease lasts 15 s, of which the last 3 s are not used, and must
+  exceed how far two clocks can drift apart within one lease. A failed node's shards
+  move when its leases end.
+- `ask` on another node returns `DurableStateError::Shard`, which names the node that
+  serves the entity. `ask_routed` sends the command there, over the mesh, so the
+  nodes need an identity. It retries once, only after the first node proved that it
+  had not run the command. A lost answer is `Uncertain`.
+- `read_linearizable` answers from memory while the lease holds, and only on the node
+  that serves the entity. Past the lease's unused last seconds it first asks the store
+  whether the lease still holds. `read_linearizable_routed` asks the node that serves
+  the entity. `read` works on every node, from the store.
+- A sharded aggregate works alike: list its commands with `.route::<Command, _>()` and
+  send them with `EntityRef::handle_routed`; `state_routed` reads the state at the
+  owner. The ID, state, error and routed commands must be serializable. `handle` on
+  another node is refused with `AuthorityError::Shard`, which names the owner. The new
+  owner of a shard fences each stream before it writes to it.
+- A routed aggregate command whose answer was lost is `EntityError::Uncertain`. Pass its
+  identity to `recover` at the node that serves the entity.
+- Families that name the same `ShardLeaseConfig::in_group(..)` are placed together, so
+  a transaction can span them.
 
 ### Disk-backed table projections
 
 When a read model indexes an unbounded keyspace that cannot live as one cloned
-struct in RAM, `App::table_projection` folds `$all` batches into one or more
+struct in RAM, `OpenApp::table_projection` folds `$all` batches into one or more
 exclusively owned `StateTableSchema`s (`T` through `(T0, T1, T2, T3)`) and
 commits the table mutations alongside the `$all` checkpoint in a single ACID
 transaction (`O(1)` in-memory watermark):
@@ -2307,18 +2692,16 @@ let hosting = TableProjectionHosting::new(
     TableProjectionOwner::SharedSingleCheckpoint,
     AliasByOwnerProjector,
 );
-let app = App::new()
-    .store(InMemoryStore::new())
-    .actor(Directory)
-    .table_projection(hosting)
-    .start()
-    .await?;
-app.entity::<Directory, _>("dir-1")
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let directories = app.entity(Directory).await?;
+let aliases = app.table_projection(hosting).await?;
+let app = app.ready().await?;
+directories
+    .get("dir-1")
     .handle(Bind { alias: "primary".to_owned(), owner: "owner-1".to_owned() })
     .await?;
-let sink: SinkRef<AliasByOwnerProjector> = app.table_projection();
-sink.catch_up(Duration::from_secs(5)).await?;
-let table: ReadOnlyStateTable<AliasByOwnerTable> = app.projected_table();
+aliases.follower().catch_up(Duration::from_secs(5)).await?;
+let table = aliases.table::<AliasByOwnerTable, _>();
 let row = table.get(&TableKey::try_from(b"owner-1".as_slice())?).await?.expect("projected");
 assert_eq!(row.value.as_ref(), b"primary");
 app.shutdown().await?;
@@ -2335,18 +2718,20 @@ app.shutdown().await?;
 
 - Startup catches up the whole `$all` backlog (including any
   `ProjectionSchemaPolicy::RebuildOnMismatch` table clear and rebuild) before
-  the next registration starts or `PreparedApp` returns, then follows live
-  commits until shutdown.
+  `table_projection` returns, then follows live commits until shutdown.
 - `TableProjectionOwner::SharedSingleCheckpoint` coordinates a shared durable
   checkpoint and shared projected tables across writers via optimistic
   checkpoint CAS; `TableProjectionOwner::ReplicaScoped(replica)` gives each
   replica its own durable checkpoint and replica-scoped table keys.
-- `app.projected_table::<T, _>()` returns a `ReadOnlyStateTable<T>` only: the
+  `TableProjectionOwner::ClusterLease { lease_ttl }` lets the replicas elect one that
+  applies the projection to the shared tables. Another one goes on from the shared
+  checkpoint when it stops, or when it has not renewed its lease for `lease_ttl`.
+- `TableProjectionRef::table::<T, _>()` returns a `ReadOnlyStateTable<T>` only: the
   projector owns all writes to `P::Tables`, and registering the same table
   schema twice fails startup. If a live projector later enters
   `ProjectionStatus::Failed`, `ReadOnlyStateTable<T>` continues serving the last
   committed rows; security-sensitive readers must verify
-  `sink.status() == ProjectionStatus::Live` (or await `sink.catch_up(timeout)`,
+  `follower().status() == ProjectionStatus::Live` (or await `follower().catch_up(timeout)`,
   which fails if the projection entered `Failed`).
 - Under `ProjectionSchemaPolicy::RebuildOnMismatch`, `ProjectionTables` masks
   stale pre-rebuild rows until the first atomic table-clear + checkpoint commit
@@ -2357,12 +2742,12 @@ app.shutdown().await?;
 - `SinkRef::catch_up(timeout)` awaits the store's MVCC readable-head watermark
   (`AllWatermarkStore::await_readable_head`) and resolves once every event
   committed before `catch_up` was called has been durably projected, giving
-  read-your-own-writes consistency before querying `projected_table`.
+  read-your-own-writes consistency before reading a projected table.
 
 ### External projection sinks
 
 For external search or analytics engines outside the event store (such as a
-local full-text index), `App::projection_sink` streams `$all` batches to an
+local full-text index), `OpenApp::projection_sink` streams `$all` batches to an
 async `ProjectionSink` while tracking durable checkpoints and a 24-byte
 `ProjectionProgress` watermark in `SinkRef<S>`:
 
@@ -2414,8 +2799,9 @@ let hosting = ProjectionSinkHosting::new(
     ProjectionOwner::SingleProcess,
     SearchIndexSink { indexed: writer },
 );
-let app = App::new().store(InMemoryStore::new()).projection_sink(hosting).start().await?;
-let sink: SinkRef<SearchIndexSink> = app.projection_sink();
+let mut app = App::begin().store(InMemoryStore::new()).open().await?;
+let sink = app.projection_sink(hosting).await?;
+let app = app.ready().await?;
 assert_eq!(sink.status(), ProjectionStatus::Live);
 assert!(reader.load().is_empty());
 app.shutdown().await?;
@@ -2434,8 +2820,8 @@ app.shutdown().await?;
   a crash between `apply_batch` and the checkpoint commit replays that batch on
   restart: `apply_batch` must deduplicate on `(event.stream, event.version)`.
 - `SinkRef<S>` exposes `progress()`, `status()`, `failure()` and
-  `catch_up(timeout)`, matching `app.table_projection::<P, _>()`. During
-  startup catch-up, a sink error or panic fails `App::start`; once live, neither
+  `catch_up(timeout)`, like `TableProjectionRef::follower()`. During
+  startup catch-up, a sink error or panic fails `projection_sink`; once live, neither
   trips `StoreFaultEscalation::FailClosedShutdown` (both transition the sink to
   `ProjectionStatus::Failed`), while a panic makes shutdown unclean whereas a
   returned `Err(Self::Error)` leaves shutdown clean.
@@ -2472,36 +2858,37 @@ async fn increment(State(counter): State<ActorRef<Counter>>) -> Result<String, S
 
 # pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 let address = SocketAddr::from(([127, 0, 0, 1], 3000));
-App::new()
-    .actor(Counter::default())
-    .serve(address, |app| {
-        Router::new().route("/increment", post(increment)).with_state(app.actor())
-    })
-    .await?;
+let mut app = App::begin().open().await?;
+let counter = app.actor(Counter::default()).await?;
+let router = Router::new().route("/increment", post(increment)).with_state(counter);
+app.ready().await?.serve(address, router).await?;
 # Ok(())
 # }
 # }
 # fn main() {}
 ```
 
-`App::serve(address, |app| router)` is strictly for single-node local HTTP
+`RunningApp::serve(address, router)` is strictly for single-node local HTTP
 applications (leaving HTTP routing across instances to Kubernetes or an
 external load balancer). Mesh nodes communicate natively through Zenoh actor
-messages, so combining `.identity(..)` (or `.test_identity(..)`) with
-`.serve(..)` does not compile; call `.start().await` on a mesh `App`. `serve`
-binds the listener before any actor starts, starts the application, builds the
-`bombay::http::Router` from the running application, and serves until
-`stopped()` resolves. It then shuts the application down. `ServeError`
-distinguishes `Bind`, `Startup`, `Serve` and `Shutdown`; a serving failure
-still shuts the application down and carries that result.
+messages, so `serve` refuses an application with an identity
+(`ServeError::MeshIdentity`). Otherwise it binds the listener and serves until
+`stopped()` resolves; `serve_with_shutdown(address, router, shutdown)` also ends
+when a future of yours does. In every case, a refusal and a failed bind included,
+it then shuts the application down, and the `ServeError` carries both results.
+
+`serve_local_ipc(endpoint, router)` serves callers on the same machine only, over a
+Unix domain socket or loopback, also with an identity. With `remote`,
+`serve_client_ingress(address, router)` serves HTTP on an outbound-only
+`NetworkLayout::Client` node that exposes no actor.
 
 `serve_until_shutdown_signal`, `serve_local_ipc_until_shutdown_signal` and,
 with `remote`, `serve_client_ingress_until_shutdown_signal` serve the same way
 and also drain on `SIGINT`, Ctrl-C or `SIGTERM`. They listen before they bind,
-so a signal during startup ends serving as soon as it begins, and they return
+so a signal meanwhile ends serving as soon as it begins, and they return
 the `ShutdownTrigger`. Their `SignalServeError` keeps what had stopped the
 application: `Signal` means the process could not listen and nothing was
-started, `Unprompted` carries a `ServeError` that nothing prompted, and
+bound, `Unprompted` carries a `ServeError` that nothing prompted, and
 `Stopped` carries the trigger with the `ServeError` that followed it.
 
 Draining waits for every request in flight, and a further signal does not end
@@ -2540,7 +2927,9 @@ impl Counter {
 }
 
 # pub async fn run(identity: impl MeshIdentity, peer: NodeAid) -> Result<(), Box<dyn std::error::Error>> {
-let app = App::new().identity(identity).actor(Counter::default().expose()).start().await?;
+let mut app = App::begin().identity(identity).open().await?;
+let _counter = app.actor(Counter::default().expose()).await?;
+let app = app.ready().await?;
 match app.remote::<Counter>(peer).increment(1).await {
     Ok(value) => println!("the peer's counter is {value}"),
     Err(RemoteCallError::Uncertain(_)) => println!("the call may have run"),
@@ -2553,7 +2942,7 @@ app.shutdown().await?;
 # fn main() {}
 ```
 
-`App::new().identity(identity)` joins the application to its deployment's
+`App::begin().identity(identity)` joins the application to its deployment's
 mTLS Zenoh mesh as one node. `identity` implements `bombay::remote::MeshIdentity`:
 the node AID, deployment, tenant, `Network`, assurance, wire limits
 (`DEFAULT_MESH_WIRE_LIMITS` allows a 16 KiB proof), request/reply proof
@@ -2564,14 +2953,15 @@ input and proof bytes exceed `Network::max_deliverable_message_bytes()`
 (`TransportStartupError::WireLimitsExceedTransport`). Pair
 `MeshWireLimits::high_assurance()` with
 `Network::with_wire_profile(WireProfile::HighAssurance)`.
-`Network` exposes all three first-class Zenoh mesh roles (`NetworkLayout`):
+`Network` exposes all three first-class Zenoh mesh roles (`NetworkLayout`). Their
+addresses are `ConnectionEndpoints::new(addresses)`, made from a `Vec<String>`:
 
-- `Network::client(connect, deployment_roots)` (`NetworkLayout::Client`) —
+- `Network::client(connect)` (`NetworkLayout::Client`) —
   outbound-only edge/NAT'd client dialing routers or peers over mTLS with no
   listening port, while still exposing actors addressable by its `NodeAid`.
   Uses `ConnectStrategy::All` (dialing every listed address in one group) and
   `LinkKeepAlive::standard()` (10 s lease, 4 probes = 2.5 s outbound interval).
-- `Network::client_with_strategy(connect, strategy, deployment_roots)`
+- `Network::client_with_strategy(connect, strategy)`
   (`NetworkLayout::Client`) — outbound-only client with an explicit
   `ConnectStrategy` and `LinkKeepAlive::standard()`. Passing
   `ConnectStrategy::PriorityFailover` dials listed addresses in priority order
@@ -2617,7 +3007,7 @@ input and proof bytes exceed `Network::max_deliverable_message_bytes()`
   never revoked. Watch for it with `replay_floor_state()` and
   `topic_subscriber_floor_state(&topic)`. Floors live in memory and start empty
   after a restart, so your identity provider must refuse revoked authority itself.
-- `Network::mobile_client(connect, deployment_roots)`
+- `Network::mobile_client(connect)`
   (`NetworkLayout::Client`) — outbound-only mobile / roaming client pairing
   `ConnectStrategy::PriorityFailover` with `LinkKeepAlive::cellular()` (60 s
   lease, 4 probes = 15 s outbound interval). Custom cadences validate through
@@ -2630,18 +3020,52 @@ input and proof bytes exceed `Network::max_deliverable_message_bytes()`
   radio-handoff tolerance, and account for up to 60 s of router session-slot
   retention when a cellular client vanishes. Transport link leases are
   unrelated to placement authority leases.
-- `Network::peer(listen, connect, deployment_roots)` (`NetworkLayout::Peer`) —
+- `Network::peer(listen, connect)` (`NetworkLayout::Peer`) —
   peer-to-peer mesh node listening, connecting, or both.
-- `Network::router(listen, connect, deployment_roots)` (`NetworkLayout::Router`) —
-  embedded mTLS Zenoh router forwarding traffic between clients and peers (and
-  optionally dialing upstream routers) while optionally hosting its own exposed
+- `Network::router(listen)` (`NetworkLayout::Router`) —
+  embedded mTLS Zenoh router forwarding traffic between clients and peers (and,
+  with `.with_upstream(addresses)`, dialing other routers) while optionally hosting its own exposed
   Bombay actors in the same `App`.
+
+#### Trust without a certificate authority
+
+A mesh has no certificate authority and reads no certificate file. Each session
+makes a TLS key in memory, and the node's KERI identifier signs it. That signed
+binding travels in a critical extension of the node's self-signed certificate, and
+the peer checks it while the TLS 1.3 handshake runs. The binding names the TLS key,
+the node, its deployment and how long it holds.
+
+- `MeshIdentity::sign_transport_binding` signs the binding. A production provider
+  must implement it, or the mesh does not start. It is synchronous and must not
+  wait for I/O.
+- `MeshIdentity::verify_aid_signature` checks a peer's signature. The default
+  accepts Ed25519 signatures of non-transferable identifiers (`B...`). For an
+  identifier that can rotate its keys, such as `E...`, it replays the key event log
+  that the peer sent along and requires qualified Base64 indexed signatures that
+  satisfy the log's current keys and threshold. Return this node's complete log from
+  `MeshIdentity::key_events`; without one, such an identifier is refused with
+  `AidSignatureRefusal::KeyStateUnresolved`. A delegated identifier is refused.
+  The default remembers nothing, so it accepts a log that leaves out the latest
+  rotations. If a key that was rotated away may have leaked, override this method
+  and also compare the log with the latest key state you know.
+- `Network::with_admission(admission)` decides who may join.
+  `MeshAdmission::SameDeployment`, the default, admits every node that proves its
+  identifier and names this deployment. `MeshAdmission::AcdcIssuedBy(issuer)` admits
+  only nodes whose provider returns, from `admission_grant`, an unexpired
+  `MeshAdmissionGrant` signed by that issuer.
+- `MeshIdentity::authorize_router` decides who may relay the routes of other nodes.
+  A production provider names its routers there, or admits them by a grant for
+  `BindingScope::ClusterRouter`.
+- `app.rotate_tls_carrier().await?` replaces the TLS key that later handshakes
+  present. Open links stay up.
+- Every frame of a link is checked against the node that the link proved to be, and
+  a revoked node's frames are dropped at once on links that are open. The expiry of
+  a binding or a grant is checked in a handshake and does not end an open link.
 
 `.identity(..)` is callable once and selects `DeploymentMode::Production`,
 which refuses an identity whose assurance is `SimulatedTestOnly`; the provider
 never chooses its own mode. Tests and examples opt in to simulated proofs with
-`App::new().test_identity(identity)` (`DeploymentMode::ExplicitTest`). A meshed
-`App` starts with `.start().await` and cannot call `App::serve`.
+`App::begin().test_identity(identity)` (`DeploymentMode::ExplicitTest`).
 
 `#[bombay::actor(remote)]` (or `remote = "name"`) on a method actor also
 implements two traits. `RemoteProtocol` is the caller side: the protocol name,
@@ -2680,7 +3104,7 @@ one of `RemoteRef`'s own, such as `with_timeout`, `via` or `remote_caller`.
 application starts; without an identity it does not compile, and two exposed
 actors sharing one protocol name are refused at start
 (`StartupError::DuplicateProtocol`). The exposed actor stays reachable locally
-through `app.actor::<A, _>()`.
+through the `ActorRef` that `app.actor(..)` returned.
 
 `app.remote::<A>(peer_aid)`, where `peer_aid` is a `bombay::remote::NodeAid`
 (re-exported from `bombay::ports::identity` alongside `AuthorizationDenial`,
@@ -2703,6 +3127,65 @@ another route's cached runtime. Each method returns
   can succeed. A fan-out read counts it as a failed peer.
 - `Uncertain` means it may have run: the request left this node and no
   verified reply arrived within the reference's timeout (`with_timeout`).
+
+`RemoteRef<A>` names only the actor, not the identity provider, so an actor or a
+library can hold one. A provider's error arrives as a `SharedError`, which keeps
+the original value for `downcast_ref`. When `peer` is this node itself, a call
+skips the network, but revocation, the method's permission and `authorize_inbound`
+apply as for any caller.
+
+### Calling another mesh
+
+Nodes of another domain are not part of this mesh. A node lets them call an actor
+with `.expose_federated()` instead of `.expose()`, which also exposes it to its own
+mesh. The caller dials the node's address and names whom it expects there:
+
+```rust,no_run
+# #[cfg(feature = "remote")]
+# mod dial_example {
+use bombay::prelude::*;
+use bombay::remote::NodeAid;
+
+#[derive(Default)]
+struct Catalog {
+    items: Vec<String>,
+}
+
+#[bombay::actor(remote)]
+impl Catalog {
+    fn items(&self) -> Vec<String> {
+        self.items.clone()
+    }
+}
+
+# pub async fn host(identity: impl MeshIdentity) -> Result<(), Box<dyn std::error::Error>> {
+let mut app = App::begin().identity(identity).open().await?;
+let _catalog = app.actor(Catalog::default().expose_federated()).await?;
+let app = app.ready().await?;
+println!("listening on {:?}", app.bound_locators());
+app.run_until_shutdown_signal().await?;
+# Ok(())
+# }
+
+# pub async fn call(identity: impl MeshIdentity, host: NodeAid) -> Result<(), Box<dyn std::error::Error>> {
+let app = App::begin().identity(identity).open().await?.ready().await?;
+let catalog = app.dial::<Catalog>("catalog.example:7447", host).await?;
+println!("{:?}", catalog.items().await?);
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# fn main() {}
+```
+
+- The handshake succeeds only with the holder of `host`; anyone else at that address
+  ends it with `DialError::Refused`. The address itself is not trusted.
+- A dialed link reaches only the actors that node exposes with `.expose_federated()`.
+  It carries nothing else of either mesh, and no `MeshAdmission` applies to it. The
+  host still decides about each call in `authorize_inbound`.
+- Dialing the same node at the same address again reuses the open link. The
+  application keeps up to 16 links and closes the one dialed longest ago to make
+  room. A call over a closed link is refused, so dial again.
 
 Gateway forwarding is disabled by default. A meshed node opts in with
 `App::enable_forwarding()` (using `ForwardingConfig::standard()`, which pairs
@@ -2738,20 +3221,15 @@ impl Counter {
 #     gateway: NodeAid,
 #     target: NodeAid,
 # ) -> Result<(), Box<dyn std::error::Error>> {
-let gateway_app = App::new()
-    .identity(gateway_identity)
-    .enable_forwarding()
-    .start()
-    .await?;
-let custom_gateway = App::new()
-    .identity(custom_gateway_identity)
-    .with_forwarding(ForwardingConfig::new(
+let gateway_app = App::begin().identity(gateway_identity).enable_forwarding().open().await?;
+let gateway_app = gateway_app.ready().await?;
+let custom_gateway = App::begin().identity(custom_gateway_identity).with_forwarding(ForwardingConfig::new(
         Duration::from_secs(5),
         Duration::from_secs(2),
-    )?)
-    .start()
-    .await?;
-let caller_app = App::new().identity(caller_identity).start().await?;
+    )?).open().await?;
+let custom_gateway = custom_gateway.ready().await?;
+let caller_app = App::begin().identity(caller_identity).open().await?;
+let caller_app = caller_app.ready().await?;
 let _ = caller_app.remote::<Counter>(target).via(gateway).reset(0).await?;
 caller_app.shutdown().await?;
 custom_gateway.shutdown().await?;
@@ -2786,8 +3264,8 @@ is dropped unanswered. A caller keeps reading replies past any unverifiable one
 until a verified reply or denial arrives. Discovery is unauthenticated: a
 deployment member answering for another node's AID can black-hole calls to it
 (they end `Uncertain`) but cannot forge a reply. Shutdown withdraws every
-route, answering accepted calls, closes the session and then retires the
-actors. `bombay::testing::SimulatedMeshIdentity` proves with a keyed SHA-256
+route, answering accepted calls, then retires the actors and closes the session
+last, so an actor still reaches its peers while it retires. `bombay::testing::SimulatedMeshIdentity` proves with a keyed SHA-256
 digest for tests and examples.
 
 ### Topic actors
@@ -2822,16 +3300,16 @@ resumes from a `TopicCheckpointPort`:
 are supervised by default, and a restart opens a fresh subscription;
 `.restart_limit(maximum, window)` and `.unsupervised()` work as on a periodic
 actor. A subscription that the application's identity refuses fails
-`App::start`. One that ends later, or does not open after a restart, reaches
+`OpenApp::actor`. One that ends later, or does not open after a restart, reaches
 `on_notice` and leaves the actor serving its calls.
 
 ### Publishing committed events
 
 With `durable` as well, `bombay::remote::TopicProducer` publishes the committed
-events of one aggregate family to a topic. It is a `ProjectionSink`, so its
-progress is checkpointed and a restart continues where it stopped (`TopicProducer`
-catches up with `SinkCatchUp::AfterExposure` so pre-start backlog events publish
-only after `Identity::expose` opens the mesh):
+events of one aggregate family to a topic, and `OpenApp::topic_producer` hosts it. It
+is a `ProjectionSink`, so its progress is checkpointed and a restart continues where
+it stopped. It publishes nothing before `ready` declared the routes, so a subscriber
+can reach the publisher before the first event leaves:
 
 ```rust,no_run
 # #[cfg(all(feature = "durable", feature = "remote"))]
@@ -2841,7 +3319,7 @@ use core::convert::Infallible;
 
 use bombay::ports::identity::ProtocolName;
 use bombay::prelude::*;
-use bombay::remote::{TopicEvent, TopicName, TopicProducer, TopicPublisherConfig};
+use bombay::remote::{TopicName, TopicProducerHosting};
 use mnesis::{AggregateState, DomainEvent, Events, Handle};
 use mnesis_inmemory::InMemoryStore;
 use serde::{Deserialize, Serialize};
@@ -2884,29 +3362,19 @@ struct Payment {
 }
 
 # pub async fn run(identity: impl MeshIdentity) -> Result<(), Box<dyn std::error::Error>> {
-let orders = ProtocolName::try_from(Box::<str>::from("orders")).expect("a valid name");
-let only_orders = ProjectionStreamFilter::Families([orders.clone()].into());
 let producer = ProtocolName::try_from(Box::<str>::from("payments")).expect("a valid name");
 let topic = TopicName::try_from("orders/payments").expect("a topic name");
-let app = App::new()
-    .store(InMemoryStore::new())
-    .identity(identity)
-    .actor(Order.family(orders))
-    .topic_publisher::<TopicEvent<Payment>>(topic, TopicPublisherConfig::ephemeral())
-    .projection_sink_with(move |started| {
-        let publisher = started.topic_publisher::<TopicEvent<Payment>, _>();
-        let payments = TopicProducer::<Order, Payment, _, _>::new(
-            publisher,
-            |event: &ProjectedEvent<OrderEvent>| {
-                let OrderEvent::Paid { cents } = &event.event;
-                Some(Payment { cents: *cents })
-            },
-        );
-        ProjectionSinkHosting::new(producer, ProjectionOwner::SingleProcess, payments)
-            .filter(only_orders)
+let payments = TopicProducerHosting::new(producer, ProjectionOwner::SingleProcess, topic);
+let mut app = App::begin().store(InMemoryStore::new()).identity(identity).open().await?;
+let orders = app.entity(Order).await?;
+let published = app
+    .topic_producer(payments, &orders, |event: &ProjectedEvent<OrderEvent>| {
+        let OrderEvent::Paid { cents } = &event.event;
+        Some(Payment { cents: *cents })
     })
-    .start()
     .await?;
+let app = app.ready().await?;
+println!("published up to {:?}", published.progress());
 app.shutdown().await?;
 # Ok(())
 # }
@@ -2919,7 +3387,8 @@ app.shutdown().await?;
   repeats and deduplicate on `(TopicEvent::stream, TopicEvent::version)`. A mesh
   sequence number cannot do that, because a restarted producer starts a new
   sequence.
-- The sink's `ProjectionStreamFilter` must select only streams of that aggregate.
+- Subscribers receive `TopicEvent<Payment>`. `TopicProducerHosting::publisher(config)`
+  changes the publisher.
 
 ## Imports and sources
 
@@ -2934,7 +3403,7 @@ app.shutdown().await?;
 `ProjectionOwner`, `ProjectionRef`, `ProjectionSink`, `ProjectionSinkHosting`,
 `ReadOnlyEntities`, `ReadOnlyStateTable`, `SagaHosting`, `SagaRef`, `SinkRef`,
 `StateCommand`, `StateEffect`, `StateTable`, `StateTableHosting`,
-`StateTableSchema`, `StoreConfig`, `TableBatchBuilder`, `TableChanges`,
+`StateTableSchema`, `StoreConfig`, `TableBatchBuilder`,
 `TableChangeset`, `TableKey`, `TableProjectionHosting`,
 `TableProjectionOwner` and `TableProjector`, with `remote`
 `MeshIdentity`, `RemoteActor`, `RemoteProtocol`, `RemoteCallError` and
@@ -2947,7 +3416,7 @@ and the local receipt mint `Identity` is in `bombay::identity`.
 
 | Topic | Source | Executed by |
 | --- | --- | --- |
-| `App`, `RunningApp`, shutdown | [`application/mod.rs`](../crates/bombay/src/application/mod.rs) | [`tests/app.rs`](../crates/bombay/tests/app.rs) |
+| `App`, `OpenApp`, `RunningApp`, shutdown | [`application/mod.rs`](../crates/bombay/src/application/mod.rs), [`open_app.rs`](../crates/bombay/src/application/open_app.rs), [`running_app.rs`](../crates/bombay/src/application/running_app.rs), [`lifecycle.rs`](../crates/bombay/src/application/lifecycle.rs) | [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Hosting: runtime, signals, blocking, time, snapshots | [`application/runtime.rs`](../crates/bombay/src/application/runtime.rs), [`signal.rs`](../crates/bombay/src/application/signal.rs), [`blocking.rs`](../crates/bombay/src/application/blocking.rs), [`time.rs`](../crates/bombay/src/application/time.rs), [`snapshot.rs`](../crates/bombay/src/application/snapshot.rs) | [`tests/host_runtime.rs`](../crates/bombay/tests/host_runtime.rs), [`tests/host_signals.rs`](../crates/bombay/tests/host_signals.rs), [`renamed-downstream`](../tests/renamed-downstream/tests/renamed.rs) |
 | Method actors, calls, `Answer::then`, `Answer::pipe` | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`application/answer.rs`](../crates/bombay/src/application/answer.rs), [`application/answer/pipe.rs`](../crates/bombay/src/application/answer/pipe.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs), [`tests/app_actor_answer.rs`](../crates/bombay/tests/app_actor_answer.rs), [`tests/answer_pipe.rs`](../crates/bombay/tests/answer_pipe.rs) |
 | Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs), [`application/keyed_pool.rs`](../crates/bombay/src/application/keyed_pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs), [keyed-pool](../examples/keyed-pool/src/main.rs), [`tests/app.rs`](../crates/bombay/tests/app.rs) |
@@ -2963,6 +3432,9 @@ and the local receipt mint `Identity` is in `bombay::identity`.
 | Sagas | [`durable/saga.rs`](../crates/bombay/src/durable/saga.rs), [`application/saga.rs`](../crates/bombay/src/application/saga.rs) | [`tests/app_saga.rs`](../crates/bombay/tests/app_saga.rs), [`tests/app_saga_faults.rs`](../crates/bombay/tests/app_saga_faults.rs), [`tests/durable_triad_scale.rs`](../crates/bombay/tests/durable_triad_scale.rs) |
 | Operational state tables (`StateTable<T>`) | [`durable/state_table.rs`](../crates/bombay/src/durable/state_table.rs), [`application/state_table.rs`](../crates/bombay/src/application/state_table.rs) | [`tests/app_state_table_projections.rs`](../crates/bombay/tests/app_state_table_projections.rs) |
 | Durable state (`StateEntities<M>`) | [`durable/durable_state.rs`](../crates/bombay/src/durable/durable_state.rs), [`application/durable_state.rs`](../crates/bombay/src/application/durable_state.rs) | [`durable_whitebox/durable_state_row.rs`](../crates/bombay/tests/durable_whitebox/durable_state_row.rs) |
+| Transactions | [`durable/transaction.rs`](../crates/bombay/src/durable/transaction.rs) | [`durable_whitebox/`](../crates/bombay/tests/durable_whitebox) |
+| Clustered entities | [`durable/sharding.rs`](../crates/bombay/src/durable/sharding.rs), [`domain/placement/`](../crates/bombay/src/domain/placement) | [`durable_whitebox/cluster.rs`](../crates/bombay/tests/durable_whitebox/cluster.rs) |
 | HTTP | [`application/http.rs`](../crates/bombay/src/application/http.rs) | [axum](../examples/axum/src/main.rs) |
+| Transport trust, dialing | [`remote/tls/`](../crates/bombay/src/remote/tls), [`domain/auth/tls_binding.rs`](../crates/bombay/src/domain/auth/tls_binding.rs), [`remote/dial.rs`](../crates/bombay/src/remote/dial.rs) | [`remote_tls_whitebox/`](../crates/bombay/tests/remote_tls_whitebox) |
 | Remote | [`application/remote.rs`](../crates/bombay/src/application/remote.rs), [`remote/mesh.rs`](../crates/bombay/src/remote/mesh.rs), [`remote/forwarding.rs`](../crates/bombay/src/remote/forwarding.rs) | [remote-counter](../examples/remote-counter/src/main.rs), [`tests/remote_app.rs`](../crates/bombay/tests/remote_app.rs) |
 | Deterministic simulation, `bombay::testing::sim` | [`testing/mod.rs`](../crates/bombay/src/testing/mod.rs), [`sim/`](../crates/bombay/src/sim/mod.rs) | its module doctest, [`tests/cluster_sim_transport.rs`](../crates/bombay/tests/cluster_sim_transport.rs) |

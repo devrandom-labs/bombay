@@ -148,9 +148,10 @@ fn assert_increment_processing_actions(
 }
 
 async fn running() -> RunningApp {
-    within(App::new().start())
+    let app = within(App::begin().open())
         .await
-        .expect("the application starts")
+        .expect("the application starts");
+    within(app.ready()).await.expect("the application starts")
 }
 
 async fn launched(
@@ -424,16 +425,17 @@ fn the_method_counter_runs_without_a_runtime() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_method_counter_answers_each_call_and_survives_a_returned_overflow() {
-    let application = within(
-        App::new()
-            .actor(Tally {
-                value: u64::MAX - 1,
-            })
-            .start(),
-    )
+    let mut application = within(App::begin().open())
+        .await
+        .expect("the application starts");
+    let tally = within(application.actor(Tally {
+        value: u64::MAX - 1,
+    }))
     .await
     .expect("the application starts");
-    let tally = application.actor::<Tally, _>();
+    let application = within(application.ready())
+        .await
+        .expect("the application starts");
 
     assert_eq!(
         tally.increment().await.expect("the first call is answered"),

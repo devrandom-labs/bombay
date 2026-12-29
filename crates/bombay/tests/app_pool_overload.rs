@@ -230,12 +230,12 @@ fn only_a_call_shed_under_load_is_overloaded() {
 async fn a_shedding_one_worker_pool_serves_the_call_made_right_after_start() {
     for _ in 0..50 {
         let (lane, _gate) = Lane::gated();
-        let app = App::new()
+        let mut app = App::begin().open().await.expect("the application starts");
+        let pool = app
             .actor(lane.workers(1).shed_on_full())
-            .start()
             .await
             .expect("the application starts");
-        let pool: ActorRef<Lane> = app.actor();
+        let app = app.ready().await.expect("the application starts");
 
         // No warm-up: the worker may still be starting.
         let served = within(pool.serve()).await;
@@ -247,12 +247,12 @@ async fn a_shedding_one_worker_pool_serves_the_call_made_right_after_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sequential_caller_of_a_shedding_one_worker_pool_is_never_shed() {
     let (lane, _gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(lane.workers(1).shed_on_full())
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     for call in 1..=500_u64 {
         let served = within(pool.serve()).await;
@@ -264,12 +264,12 @@ async fn a_sequential_caller_of_a_shedding_one_worker_pool_is_never_shed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shedding_pool_refuses_at_once_the_call_it_has_no_room_for() {
     let (lane, gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(lane.workers(1).shed_on_full())
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     serving(&pool).await;
 
     let held = hold_the_worker(&pool).await;
@@ -305,13 +305,16 @@ async fn a_shedding_pool_refuses_at_once_the_call_it_has_no_room_for() {
 #[tokio::test]
 async fn a_shedding_pool_whose_mailbox_is_full_fails_the_call_at_once() {
     let (lane, _gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin()
         .mailbox_capacity(smallest_mailbox())
-        .actor(lane.workers(1).backlog(0).shed_on_full())
-        .start()
+        .open()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let pool = app
+        .actor(lane.workers(1).backlog(0).shed_on_full())
+        .await
+        .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     serving(&pool).await;
 
     // Nothing yields here, so the pool reads none of these submissions: the
@@ -340,17 +343,20 @@ async fn a_shedding_pool_whose_mailbox_is_full_fails_the_call_at_once() {
 #[tokio::test]
 async fn a_pool_that_waits_for_its_mailbox_never_sheds_there() {
     let (lane, _gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin()
         .mailbox_capacity(smallest_mailbox())
+        .open()
+        .await
+        .expect("the application starts");
+    let pool = app
         .actor(
             lane.workers(1)
                 .backlog(2)
                 .overload(OverloadPolicy::WaitForMailbox),
         )
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     serving(&pool).await;
 
     let mut calls: Vec<Pending<'_, u64>> = (0..3).map(|_| Box::pin(pool.serve()) as _).collect();
@@ -368,13 +374,16 @@ async fn a_pool_that_waits_for_its_mailbox_never_sheds_there() {
 #[tokio::test]
 async fn a_shedding_pool_sizes_its_mailbox_to_the_calls_it_can_hold() {
     let (lane, gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin()
         .mailbox_capacity(smallest_mailbox())
-        .actor(lane.workers(4).backlog(4).shed_on_full())
-        .start()
+        .open()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let pool = app
+        .actor(lane.workers(4).backlog(4).shed_on_full())
+        .await
+        .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     serving(&pool).await;
 
     // Four workers and four waiting calls: a burst of eight fits the pool,
@@ -402,12 +411,13 @@ async fn a_shedding_pool_sizes_its_mailbox_to_the_calls_it_can_hold() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shedding_keyed_pool_serves_right_after_start_and_refuses_a_full_role() {
     let (lane, gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let lanes = app
         .actor(lane.keyed_workers::<u8>(2).shed_on_full())
-        .start()
         .await
         .expect("the application starts");
-    let role: ActorRef<Lane> = app.keyed_pool::<Lane, u8, _>().for_key(7_u8);
+    let app = app.ready().await.expect("the application starts");
+    let role: ActorRef<Lane> = lanes.for_key(7_u8);
 
     // No warm-up: the role's worker may still be starting.
     for call in 1..=200_u64 {
@@ -446,12 +456,12 @@ async fn a_shedding_keyed_pool_serves_right_after_start_and_refuses_a_full_role(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pool_worker_awaiting_outside_its_turn_is_busy_until_its_call_answers() {
     let (lane, _gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(lane.clone().workers(1).backlog(0).shed_on_full())
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     sheds_only_while_its_worker_awaits(&pool, &lane, |refused| {
         matches!(
@@ -466,17 +476,18 @@ async fn a_pool_worker_awaiting_outside_its_turn_is_busy_until_its_call_answers(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keyed_pool_worker_awaiting_outside_its_turn_is_busy_until_its_call_answers() {
     let (lane, _gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let lanes = app
         .actor(
             lane.clone()
                 .keyed_workers::<u8>(1)
                 .backlog(0)
                 .shed_on_full(),
         )
-        .start()
         .await
         .expect("the application starts");
-    let role: ActorRef<Lane> = app.keyed_pool::<Lane, u8, _>().for_key(7_u8);
+    let app = app.ready().await.expect("the application starts");
+    let role: ActorRef<Lane> = lanes.for_key(7_u8);
 
     sheds_only_while_its_worker_awaits(&role, &lane, |refused| {
         matches!(
@@ -491,12 +502,12 @@ async fn a_keyed_pool_worker_awaiting_outside_its_turn_is_busy_until_its_call_an
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_run_on_the_free_worker_while_the_other_awaits_inside_an_async_method() {
     let (lane, gate) = Lane::gated();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(lane.clone().workers(2))
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     let mut held = hold_awaiting(&pool, &lane.entered, Awaited::AsyncMethod).await;
     // Each worker counts its own calls: only the free one serves these, and
@@ -519,12 +530,12 @@ async fn a_sequential_caller_of_calls_that_await_outside_their_turn_is_never_she
     const ROUNDS: usize = 125;
     let (lane, gate) = Lane::gated();
     gate.add_permits(ROUNDS * Awaited::EVERY.len());
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(lane.workers(1).backlog(0).shed_on_full())
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     serving(&pool).await;
     let served = within(pool.serve()).await.expect("the idle worker serves");
 
@@ -541,12 +552,12 @@ async fn a_sequential_caller_of_calls_that_await_outside_their_turn_is_never_she
 async fn a_pool_worker_whose_awaited_future_panics_fails_and_is_replaced() {
     for awaited in Awaited::EVERY {
         let (lane, gate) = Lane::gated();
-        let app = App::new()
+        let mut app = App::begin().open().await.expect("the application starts");
+        let pool = app
             .actor(lane.clone().workers(1).backlog(0).shed_on_full())
-            .start()
             .await
             .expect("the application starts");
-        let pool: ActorRef<Lane> = app.actor();
+        let app = app.ready().await.expect("the application starts");
         serving(&pool).await;
 
         let held = hold_awaiting(&pool, &lane.entered, awaited).await;

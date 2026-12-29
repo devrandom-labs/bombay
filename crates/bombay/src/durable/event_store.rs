@@ -8,11 +8,13 @@ use std::sync::Arc;
 use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::{JsonCodec, Store};
 
+use crate::domain::placement::ShardCount;
 use crate::entity::{DirectoryConfig, EntityCapacity};
 use crate::ports::placement::MigrationAuthorityPort;
 
 use super::fault_escalation::StoreFaultEscalation;
 use super::mnesis_port::{Assigned, FamilyPort, Streams};
+use super::sharding::ShardLayout;
 use super::{AssignedKeys, DurabilityMode, Namespace, NoMigration, WithMigration};
 
 /// How an application's aggregates use one Mnesis store.
@@ -35,7 +37,7 @@ use super::{AssignedKeys, DurabilityMode, Namespace, NoMigration, WithMigration}
 /// use mnesis_store::Store;
 ///
 /// let config = StoreConfig::new(Store::new(InMemoryStore::new()));
-/// let _app = bombay::App::new().store(config);
+/// let _app = bombay::App::begin().store(config);
 /// ```
 pub struct StoreConfig<Backend, Codec = JsonCodec, Authority = Infallible, Mig = NoMigration> {
     store: Store<Backend>,
@@ -44,6 +46,7 @@ pub struct StoreConfig<Backend, Codec = JsonCodec, Authority = Infallible, Mig =
     directory: DirectoryConfig,
     capacity: EntityCapacity,
     fault_escalation: StoreFaultEscalation,
+    layout: ShardLayout,
     migration: PhantomData<fn() -> Mig>,
 }
 
@@ -59,14 +62,24 @@ impl<Backend> StoreConfig<Backend> {
             directory: DirectoryConfig::default(),
             capacity: EntityCapacity::standard(),
             fault_escalation: StoreFaultEscalation::default(),
+            layout: ShardLayout::default(),
             migration: PhantomData,
         }
     }
 }
 
+impl<Backend: Default> StoreConfig<Backend> {
+    /// A new default backend with the settings of [`Self::new`]: 256 shards, so that a
+    /// cluster can share the store later.
+    #[must_use]
+    pub fn standard() -> Self {
+        Self::new(Store::new(Backend::default()))
+    }
+}
+
 impl<Backend: Default> Default for StoreConfig<Backend> {
     fn default() -> Self {
-        Self::new(Store::new(Backend::default()))
+        Self::standard()
     }
 }
 
@@ -81,6 +94,7 @@ impl<Backend, Codec, Authority, Mig> StoreConfig<Backend, Codec, Authority, Mig>
             directory: self.directory,
             capacity: self.capacity,
             fault_escalation: self.fault_escalation,
+            layout: self.layout,
             migration: PhantomData,
         }
     }
@@ -89,6 +103,28 @@ impl<Backend, Codec, Authority, Mig> StoreConfig<Backend, Codec, Authority, Mig>
     #[must_use]
     pub const fn fault_escalation(mut self, policy: StoreFaultEscalation) -> Self {
         self.fault_escalation = policy;
+        self
+    }
+
+    /// Divide the store's entities into `count` virtual shards instead of 256.
+    ///
+    /// The store records the count with its first clustered family or transaction. A node
+    /// configured for another one then refuses to host a clustered family, and its
+    /// transactions end with [`TransactionError::Layout`](super::TransactionError::Layout).
+    #[must_use]
+    pub const fn shards(mut self, count: ShardCount) -> Self {
+        self.layout = ShardLayout::Sharded(count);
+        self
+    }
+
+    /// Declare that only one node will ever use this store.
+    ///
+    /// A transaction may then span entities of any shard keys, and no family can be
+    /// [`cluster_sharded`](crate::durable::DurableStateHosting::cluster_sharded). Like a
+    /// count, this is recorded in the store for good.
+    #[must_use]
+    pub const fn unsharded_singleton(mut self) -> Self {
+        self.layout = ShardLayout::UnshardedSingleton;
         self
     }
 
@@ -146,6 +182,7 @@ impl<Backend, Codec> StoreConfig<Backend, Codec> {
             directory: self.directory,
             capacity: self.capacity,
             fault_escalation: self.fault_escalation,
+            layout: self.layout,
             migration: PhantomData,
         }
     }
@@ -166,6 +203,7 @@ where
             directory: self.directory,
             capacity: self.capacity,
             fault_escalation: self.fault_escalation,
+            layout: self.layout,
             migration: PhantomData,
         }
     }
@@ -185,6 +223,7 @@ pub struct ConfiguredStore<Backend, Codec = JsonCodec, Authority = Infallible, M
     pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
     pub(crate) directory: DirectoryConfig,
     pub(crate) capacity: EntityCapacity,
+    pub(crate) layout: ShardLayout,
 }
 
 impl<Backend, Codec, Authority, Mig> Clone for ConfiguredStore<Backend, Codec, Authority, Mig> {
@@ -193,6 +232,7 @@ impl<Backend, Codec, Authority, Mig> Clone for ConfiguredStore<Backend, Codec, A
             family: Arc::clone(&self.family),
             directory: self.directory,
             capacity: self.capacity,
+            layout: self.layout,
         }
     }
 }
@@ -306,6 +346,7 @@ impl<Backend, Codec, Authority, Mig> StoreConfig<Backend, Codec, Authority, Mig>
             )),
             directory: self.directory,
             capacity: self.capacity,
+            layout: self.layout,
         }
     }
 }

@@ -170,25 +170,29 @@ where
             attempts: Arc::clone(&attempts),
         };
         let hosting = JobQueueHosting::<Q, _>::new(recorded, timings)
-            .fed_by::<A, _>(source)
+            .fed_by_family::<A, _>(namespace.family().clone(), source)
             .intake_start(IntakeStart::Beginning)
             .max_running(JOB_SLOTS)
             .retry(retry)
             .clock(clock.clock());
-        let app = App::new()
+        let mut app = App::begin()
             .store(
                 StoreConfig::new(store.clone())
                     .codec(codec)
                     .namespace(namespace),
             )
-            .job_queue(hosting)
-            .start()
+            .open()
             .await
             .expect("the cycle hosts its job queue");
+        let queue = app
+            .job_queue(hosting)
+            .await
+            .expect("the cycle hosts its job queue");
+        let app = app.ready().await.expect("the cycle hosts its job queue");
         let hosted = CycleQueue {
             store,
             table,
-            queue: app.job_queue::<Q, _>(),
+            queue,
             clock,
             attempts,
         };

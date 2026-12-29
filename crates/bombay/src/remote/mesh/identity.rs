@@ -16,6 +16,8 @@ use super::super::binary_envelope::{BinaryWireError, decode_cbor_value, encode_c
 use super::super::envelope::InboundPayload;
 use super::super::peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
 use super::super::placement::{DiscoveryPublishPhase, PlacedSessionEnd};
+use super::super::tls::{sign_simulated, verify_claimed, verify_simulated};
+use crate::domain::auth::{AidSignature, AidSignatureRefusal, TransportBindingProof};
 use crate::domain::wire::json;
 use crate::domain::wire::query::{
     ExpectedEpoch, OperationMutability, OwnedResponderAuthority, OwnershipEpoch, QueryLimits,
@@ -85,7 +87,7 @@ pub trait MeshIdentity: Send + Sync + 'static {
     /// The tenant this node's outgoing calls are scoped to.
     fn tenant(&self) -> &TenantId;
 
-    /// The mTLS endpoints and deployment root this node connects with.
+    /// The addresses, admission policy and transport bounds this node connects with.
     fn network(&self) -> &Network;
 
     /// The assurance of this provider's proofs.
@@ -107,6 +109,108 @@ pub trait MeshIdentity: Send + Sync + 'static {
         &'a self,
         input: VerificationInput<'a>,
     ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + Send + 'a;
+
+    /// Sign the exact bytes that bind an ephemeral TLS key to [`Self::node_aid`], within the
+    /// TLS handshake.
+    ///
+    /// The hook is synchronous because a handshake cannot wait, so it must not block on I/O.
+    /// A provider whose [`Self::protect`] signs elsewhere needs a local signing key here.
+    ///
+    /// The default proves nothing about who made the binding. With
+    /// [`IdentityAssurance::SimulatedTestOnly`], which a production mesh refuses to start
+    /// with, it returns a public digest that anyone can compute. With
+    /// [`IdentityAssurance::Cryptographic`] it refuses, and the mesh does not start.
+    ///
+    /// # Errors
+    /// Returns the refusal that stops this node from opening or renewing its links.
+    fn sign_transport_binding(&self, message: &[u8]) -> Result<Bytes, AidSignatureRefusal> {
+        match self.assurance() {
+            IdentityAssurance::SimulatedTestOnly => Ok(sign_simulated(message)),
+            IdentityAssurance::Cryptographic => Err(AidSignatureRefusal::NoSigner),
+        }
+    }
+
+    /// Decide whether the node that `proof` names signed it.
+    ///
+    /// Bombay checks everything else a proof states: its key, lifetime, deployment, scope
+    /// and admission, and that its node is not revoked.
+    ///
+    /// The default accepts the simulated digest of [`Self::sign_transport_binding`] only when
+    /// this provider is itself simulated. Any other provider gets
+    /// [`Self::verify_aid_signature`], so a simulated peer cannot link with it.
+    ///
+    /// # Errors
+    /// Returns the refusal that ends the handshake.
+    fn verify_transport_binding(
+        &self,
+        proof: &TransportBindingProof,
+    ) -> Result<(), AidSignatureRefusal> {
+        let message = proof
+            .signed_bytes()
+            .map_err(|cause| AidSignatureRefusal::Unencodable(Box::new(cause)))?;
+        match self.assurance() {
+            IdentityAssurance::SimulatedTestOnly => verify_simulated(&message, &proof.signature),
+            IdentityAssurance::Cryptographic => self.verify_aid_signature(AidSignature {
+                signer: &PrincipalAid::from(proof.node_aid.clone()),
+                key_events: proof.key_events.as_ref(),
+                message: &message,
+                signature: &proof.signature,
+            }),
+        }
+    }
+
+    /// Decide whether the holder of an identifier made a signature, without I/O.
+    ///
+    /// Every admission grant is checked here, whatever this provider's assurance is.
+    ///
+    /// The default proves an Ed25519 signature by a non-transferable basic identifier
+    /// (`B...`), which is its own permanent public key. For any other identifier it replays
+    /// `key_events`, verifying every event, and then requires `signature` to be the qualified
+    /// Base64 indexed signatures (`A...`, concatenated) that satisfy the identifier's current
+    /// threshold. Without key events it refuses such an identifier with
+    /// [`AidSignatureRefusal::KeyStateUnresolved`], and it refuses a delegated one with
+    /// [`AidSignatureRefusal::KeyEvents`], because the delegator's approval is not in its log.
+    ///
+    /// The default remembers nothing, so it cannot tell a log from one that leaves out the
+    /// latest rotations: whoever holds a key that was rotated away can present the older log.
+    /// Where such a key may have leaked, override this and also compare the log with the
+    /// latest key state this provider has seen or its watchers report.
+    ///
+    /// # Errors
+    /// Returns why the signature is not accepted.
+    fn verify_aid_signature(&self, claimed: AidSignature<'_>) -> Result<(), AidSignatureRefusal> {
+        verify_claimed(claimed)
+    }
+
+    /// This node's complete key event log with its controller signatures and any witness
+    /// receipts, which peers replay to learn the current keys of an identifier that can
+    /// rotate them. The binding holds at most 64 KiB in all.
+    fn key_events(&self) -> Option<Bytes> {
+        None
+    }
+
+    /// This node's encoded [`MeshAdmissionGrant`](crate::remote::MeshAdmissionGrant), for a
+    /// mesh that admits by [`MeshAdmission::AcdcIssuedBy`](crate::remote::MeshAdmission::AcdcIssuedBy).
+    fn admission_grant(&self) -> Option<Bytes> {
+        None
+    }
+
+    /// Decide whether `router` may relay the routes of other nodes, where
+    /// [`MeshAdmission::SameDeployment`](crate::remote::MeshAdmission::SameDeployment) applies.
+    /// A router asks this about itself when it starts.
+    ///
+    /// The default allows it for a simulated provider only. A cryptographic provider names
+    /// its routers here, or admits them by a grant with
+    /// [`BindingScope::ClusterRouter`](crate::remote::BindingScope::ClusterRouter).
+    ///
+    /// # Errors
+    /// Returns the refusal that ends the handshake.
+    fn authorize_router(&self, _router: &NodeAid) -> Result<(), AuthorizationRefusal> {
+        match self.assurance() {
+            IdentityAssurance::SimulatedTestOnly => Ok(()),
+            IdentityAssurance::Cryptographic => Err(AuthorizationRefusal::Hosting),
+        }
+    }
 
     /// Decide whether a verified caller may run the bound operation here.
     ///
@@ -234,6 +338,8 @@ pub trait MeshIdentity: Send + Sync + 'static {
     /// [`CallerSession`] on subscriber open/recheck and on publisher/router
     /// topic admission and replay queries (`B6`).
     ///
+    /// The default permits nobody, so an identity has to name who may read a topic.
+    ///
     /// # Errors
     /// Returns [`AuthorizationDenial`] when `subscriber` is not authorized to
     /// subscribe to or replay `topic`.
@@ -242,7 +348,7 @@ pub trait MeshIdentity: Send + Sync + 'static {
         _subscriber: &CallerSession,
         _topic: &TopicName,
     ) -> Result<(), AuthorizationDenial> {
-        Ok(())
+        Err(AuthorizationDenial::Forbidden)
     }
 
     /// Inbound remote-publisher authorization evaluated after cryptographic

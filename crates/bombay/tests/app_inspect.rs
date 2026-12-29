@@ -1,4 +1,4 @@
-//! `RunningApp::inspect`: one point-in-time view of every started
+//! `RunningApp::supervision_tree`: one point-in-time view of every started
 //! registration and entity family, read while the application runs.
 
 mod application_support;
@@ -12,8 +12,8 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use application_support::{ATTEMPT, answered, poll_once, retired, retired_after_recovery, within};
+use bombay::MailboxCapacity;
 use bombay::prelude::*;
-use bombay::{MailboxCapacity, VirtualActors};
 use tokio::sync::Semaphore;
 
 type Pending<'call, Value> = Pin<Box<dyn Future<Output = Result<Value, LocalCallError>> + 'call>>;
@@ -26,13 +26,13 @@ const DEFAULT_WINDOW: Duration = Duration::from_secs(5);
 ///
 /// A supervisor records what it published after the turn that published it,
 /// so a counter can trail the call that caused it.
-async fn eventually<Actors: Registrations, Store>(
-    app: &RunningApp<Actors, Store>,
+async fn eventually(
+    app: &RunningApp,
     settled: impl Fn(&SupervisionTreeSnapshot) -> bool,
 ) -> SupervisionTreeSnapshot {
     within(async {
         loop {
-            let snapshot = app.inspect();
+            let snapshot = app.supervision_tree();
             if settled(&snapshot) {
                 break snapshot;
             }
@@ -88,18 +88,21 @@ async fn inspect_reads_the_live_mailbox_of_an_actor_blocked_in_its_turn() {
     let gate = Arc::new(Semaphore::new(0));
     let entered = Arc::new(Semaphore::new(0));
     let capacity = MailboxCapacity::new(8).expect("eight is a valid capacity");
-    let app = App::new()
+    let mut app = App::begin()
         .mailbox_capacity(capacity)
+        .open()
+        .await
+        .expect("the application starts");
+    let actor = app
         .actor(Held {
             gate: Arc::clone(&gate),
             entered: Arc::clone(&entered),
         })
-        .start()
         .await
         .expect("the application starts");
-    let actor = app.actor::<Held, _>();
+    let app = app.ready().await.expect("the application starts");
 
-    let idle = app.inspect();
+    let idle = app.supervision_tree();
     assert_eq!(idle.stop_state, ApplicationStopState::Active);
     let reported = node::<Held>(&idle);
     assert_eq!(reported.kind, ActorNodeKind::Singleton);
@@ -130,7 +133,7 @@ async fn inspect_reads_the_live_mailbox_of_an_actor_blocked_in_its_turn() {
         waiting.push(call);
     }
 
-    let blocked = app.inspect();
+    let blocked = app.supervision_tree();
     assert_eq!(
         node::<Held>(&blocked).mailbox,
         Some(MailboxSnapshot {
@@ -145,7 +148,7 @@ async fn inspect_reads_the_live_mailbox_of_an_actor_blocked_in_its_turn() {
     for call in waiting {
         assert_eq!(within(call).await.ok(), Some(7));
     }
-    let drained = app.inspect();
+    let drained = app.supervision_tree();
     assert_eq!(
         node::<Held>(&drained).mailbox,
         Some(MailboxSnapshot {
@@ -178,13 +181,13 @@ impl<const SLOT: u8> Fragile<SLOT> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspect_counts_a_supervised_actors_restart_and_failure() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let actor = app
         .actor(Fragile::<0> { value: 5 }.supervise())
-        .start()
         .await
         .expect("the application starts");
-    let actor = app.actor::<Fragile, _>();
-    let fresh = app.inspect();
+    let app = app.ready().await.expect("the application starts");
+    let fresh = app.supervision_tree();
     let reported = node::<Fragile>(&fresh);
     assert_eq!(
         reported.kind,
@@ -210,18 +213,19 @@ async fn inspect_counts_a_supervised_actors_restart_and_failure() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspect_counts_each_group_members_restarts_and_failures() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let group = app
         .supervisor(
             SupervisorGroup::one_for_one()
                 .actor(Fragile::<0> { value: 1 })
                 .actor(Fragile::<1> { value: 2 }),
         )
-        .start()
         .await
         .expect("the application starts");
-    let fragile = app.actor::<Fragile<1>, _>();
+    let app = app.ready().await.expect("the application starts");
+    let fragile = group.actor::<Fragile<1>, _>();
 
-    let fresh = app.inspect();
+    let fresh = app.supervision_tree();
     let [group] = fresh.nodes.as_slice() else {
         panic!("a group is one node: {fresh:?}");
     };
@@ -286,13 +290,13 @@ async fn inspect_counts_each_group_members_restarts_and_failures() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspect_counts_a_pools_restarted_worker() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(Fragile::<0> { value: 9 }.workers(1))
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Fragile, _>();
-    let fresh = app.inspect();
+    let app = app.ready().await.expect("the application starts");
+    let fresh = app.supervision_tree();
     assert_eq!(
         node::<Fragile>(&fresh).kind,
         ActorNodeKind::Pool {
@@ -320,13 +324,14 @@ async fn inspect_counts_a_pools_restarted_worker() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspect_counts_a_keyed_pools_restarted_worker() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let fragile = app
         .actor(Fragile::<0> { value: 4 }.keyed_workers::<u8>(1))
-        .start()
         .await
         .expect("the application starts");
-    let role: ActorRef<Fragile> = app.keyed_pool::<Fragile, u8, _>().for_key(3_u8);
-    let fresh = app.inspect();
+    let app = app.ready().await.expect("the application starts");
+    let role: ActorRef<Fragile> = fragile.for_key(3_u8);
+    let fresh = app.supervision_tree();
     let ActorNodeKind::KeyedPool { workers, .. } = node::<Fragile>(&fresh).kind else {
         panic!("a keyed pool is reported as one: {fresh:?}");
     };
@@ -359,13 +364,16 @@ impl Lane {
 #[tokio::test]
 async fn inspect_counts_the_calls_a_shedding_pool_refuses() {
     let smallest = MailboxCapacity::new(1).expect("the smallest mailbox is valid");
-    let app = App::new()
+    let mut app = App::begin()
         .mailbox_capacity(smallest)
-        .actor(Lane { served: 0 }.workers(1).backlog(0).shed_on_full())
-        .start()
+        .open()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Lane> = app.actor();
+    let pool = app
+        .actor(Lane { served: 0 }.workers(1).backlog(0).shed_on_full())
+        .await
+        .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     // Call until the pool admits one, proving its worker serves.
     within(async {
         while pool.serve().await.is_err() {
@@ -373,7 +381,7 @@ async fn inspect_counts_the_calls_a_shedding_pool_refuses() {
         }
     })
     .await;
-    let before = node::<Lane>(&app.inspect()).pool_rejected;
+    let before = node::<Lane>(&app.supervision_tree()).pool_rejected;
 
     // Nothing yields here, so the pool reads none of these submissions: the
     // two slots of the smallest mailbox fill and the third call is shed.
@@ -389,14 +397,17 @@ async fn inspect_counts_the_calls_a_shedding_pool_refuses() {
     };
     assert!(matches!(shed, LocalCallError::Full), "got {shed:?}");
     // The full mailbox refused one call before the pool read any.
-    assert_eq!(node::<Lane>(&app.inspect()).pool_rejected, before + 1);
+    assert_eq!(
+        node::<Lane>(&app.supervision_tree()).pool_rejected,
+        before + 1
+    );
 
     let served = within(first).await;
     assert!(served.is_ok(), "the first call is served: {served:?}");
     // No backlog: the pool's queue refused the second call.
     let refused = within(second).await.expect_err("the pool has no backlog");
     assert!(refused.is_overloaded(), "got {refused:?}");
-    let settled = app.inspect();
+    let settled = app.supervision_tree();
     assert_eq!(node::<Lane>(&settled).pool_rejected, before + 2);
     assert_eq!(node::<Lane>(&settled).pool_returned, 0);
     within(app.shutdown())
@@ -419,13 +430,13 @@ impl Step {
 
 #[tokio::test]
 async fn inspect_counts_the_children_a_dynamic_supervisor_runs() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let supervisor = app
         .dynamic_supervisor::<Step, String>(DynamicSupervisorPolicy::standard())
-        .start()
         .await
         .expect("the application starts");
-    let supervisor = app.dynamic_supervisor::<Step, String, _>();
-    let empty = app.inspect();
+    let app = app.ready().await.expect("the application starts");
+    let empty = app.supervision_tree();
     assert_eq!(
         node_of_kind(&empty, &ActorNodeKind::DynamicSupervisor).active_children,
         0
@@ -475,13 +486,15 @@ impl Session {
 
 #[tokio::test]
 async fn inspect_counts_the_residents_of_a_virtual_actor_family() {
-    let app = App::new()
-        .virtual_actors::<Session, String>(VirtualActorPolicy::standard())
-        .start()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let sessions = app
+        .actor(VirtualActorsSpec::<Session, String>::new(
+            VirtualActorPolicy::standard(),
+        ))
         .await
         .expect("the application starts");
-    let sessions: VirtualActors<Session, String> = app.virtual_actors();
-    let empty = app.inspect();
+    let app = app.ready().await.expect("the application starts");
+    let empty = app.supervision_tree();
     let [family] = empty.families.as_slice() else {
         panic!("one family is reported: {empty:?}");
     };
@@ -494,7 +507,7 @@ async fn inspect_counts_the_residents_of_a_virtual_actor_family() {
     let right_added = within(sessions.for_key("right").add(2)).await.ok();
     assert_eq!(left_added, Some(1));
     assert_eq!(right_added, Some(2));
-    let active = app.inspect();
+    let active = app.supervision_tree();
     let [family] = active.families.as_slice() else {
         panic!("one family is reported: {active:?}");
     };
@@ -558,19 +571,19 @@ mod durable {
 
     #[tokio::test]
     async fn inspect_counts_the_residents_of_a_hosted_aggregate_family() {
-        let app = App::new()
+        let mut app = App::begin()
             .store(InMemoryStore::new())
-            .actor(Ledger)
-            .start()
+            .open()
             .await
             .expect("the application starts");
-        let ledgers = app.entities::<Ledger, _>();
+        let ledgers = app.entity(Ledger).await.expect("the application starts");
+        let app = app.ready().await.expect("the application starts");
         for account in ["first", "second", "third"] {
             let credited = within(ledgers.get(account).handle(Credit(40))).await;
             assert!(credited.is_ok(), "the aggregate decides: {credited:?}");
         }
 
-        let active = app.inspect();
+        let active = app.supervision_tree();
         let [family] = active.families.as_slice() else {
             panic!("one family is reported: {active:?}");
         };
@@ -586,13 +599,16 @@ mod durable {
 
 #[tokio::test]
 async fn inspect_reports_a_requested_stop_through_every_application_handle() {
-    let prepared = App::new()
+    let mut prepared = App::begin().open().await.expect("the application opens");
+    prepared
         .supervisor(SupervisorGroup::rest_for_one().actor(Fragile::<0> { value: 1 }))
-        .actor(Fragile::<1> { value: 2 }.every(Duration::from_secs(3600), |_fragile| {}))
-        .start_unexposed()
         .await
-        .expect("the application starts unexposed");
-    let unexposed = prepared.inspect();
+        .expect("the group starts unexposed");
+    prepared
+        .actor(Fragile::<1> { value: 2 }.every(Duration::from_secs(3600), |_fragile| {}))
+        .await
+        .expect("the periodic actor starts unexposed");
+    let unexposed = prepared.supervision_tree();
     assert_eq!(unexposed.stop_state, ApplicationStopState::Active);
     // Registrations are reported in start order.
     let [group, periodic] = unexposed.nodes.as_slice() else {
@@ -617,31 +633,33 @@ async fn inspect_reports_a_requested_stop_through_every_application_handle() {
     assert_eq!(periodic.name, type_name::<Fragile<1>>());
 
     prepared.stop_handle().stop();
-    within(prepared.stopped()).await;
+    within(prepared.shutdown_signal().wait()).await;
     assert_eq!(
-        prepared.inspect().stop_state,
+        prepared.supervision_tree().stop_state,
         ApplicationStopState::StopRequested
     );
     within(prepared.shutdown())
         .await
         .expect("the unexposed application retires");
 
-    let app = App::new()
-        .actor(Fragile::<0> { value: 1 })
-        .start()
+    let mut app = App::begin().open().await.expect("the application starts");
+    app.actor(Fragile::<0> { value: 1 })
         .await
         .expect("the application starts");
-    assert_eq!(app.inspect().stop_state, ApplicationStopState::Active);
+    let app = app.ready().await.expect("the application starts");
+    assert_eq!(
+        app.supervision_tree().stop_state,
+        ApplicationStopState::Active
+    );
     app.stop_handle().stop();
     within(app.stopped()).await;
-    let requested = app.inspect();
+    let requested = app.supervision_tree();
     assert_eq!(requested.stop_state, ApplicationStopState::StopRequested);
     // A requested stop retires nothing: the owner still shuts the app down.
     assert_eq!(node::<Fragile>(&requested).status, ActorNodeStatus::Running);
 
-    let lifecycle = app.into_lifecycle();
-    assert_eq!(lifecycle.inspect(), requested);
-    within(lifecycle.shutdown())
+    assert_eq!(app.supervision_tree(), requested);
+    within(app.shutdown())
         .await
         .expect("the application retires");
 }
@@ -649,17 +667,18 @@ async fn inspect_reports_a_requested_stop_through_every_application_handle() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspect_reports_a_group_that_stopped_at_its_restart_limit() {
     let one_restart = NonZeroUsize::new(1).expect("one is not zero");
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let group = app
         .supervisor(
             SupervisorGroup::one_for_one()
                 .restart_limit(one_restart, Duration::from_secs(60))
                 .actor(Fragile::<0> { value: 1 })
                 .actor(Fragile::<1> { value: 2 }),
         )
-        .start()
         .await
         .expect("the application starts");
-    let fragile = app.actor::<Fragile<1>, _>();
+    let app = app.ready().await.expect("the application starts");
+    let fragile = group.actor::<Fragile<1>, _>();
     let stopped = app.stopped();
     tokio::pin!(stopped);
     within(async {
@@ -675,7 +694,7 @@ async fn inspect_reports_a_group_that_stopped_at_its_restart_limit() {
     })
     .await;
 
-    let given_up = app.inspect();
+    let given_up = app.supervision_tree();
     let [group] = given_up.nodes.as_slice() else {
         panic!("a group is one node: {given_up:?}");
     };
@@ -698,16 +717,16 @@ async fn inspect_reports_a_group_that_stopped_at_its_restart_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspect_reports_a_supervised_actor_that_stopped_at_its_restart_limit() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let fragile = app
         .actor(
             Fragile::<0> { value: 1 }
                 .supervise()
                 .restart_limit(1, Duration::from_secs(60)),
         )
-        .start()
         .await
         .expect("the application starts");
-    let fragile = app.actor::<Fragile, _>();
+    let app = app.ready().await.expect("the application starts");
     let stopped = app.stopped();
     tokio::pin!(stopped);
     within(async {
@@ -723,7 +742,7 @@ async fn inspect_reports_a_supervised_actor_that_stopped_at_its_restart_limit() 
     })
     .await;
 
-    let given_up = app.inspect();
+    let given_up = app.supervision_tree();
     let reported = node::<Fragile>(&given_up);
     assert_eq!(reported.status, ActorNodeStatus::StoppedFailed);
     assert_eq!(reported.mailbox, None);

@@ -38,10 +38,10 @@ use super::bombay::{HostIdentity, HydrationHost};
 use super::durable::BarrierPending;
 #[cfg(feature = "durable")]
 use super::runtime::EntityReceptionist;
-use super::runtime::Eviction;
+use super::runtime::{EntityStanding, Eviction};
 use super::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRuntime,
-    FamilyRetirement, Passivation,
+    FamilyRetirement, Passivation, Refusal,
 };
 #[cfg(feature = "durable")]
 use super::{EntityRetirementError, RetirementMode};
@@ -144,6 +144,20 @@ pub trait EntityDefinition: Send + Sync + 'static {
         _retirement_report: ActorRetirementReport,
     ) {
     }
+
+    /// The lane on which the next incarnation takes a command that an ended one
+    /// never read. The default takes none, and the command is dropped.
+    #[doc(hidden)]
+    fn moves_unread(&self, _command: &BehaviorMessage<Self::Behavior>) -> Option<UserPriority> {
+        None
+    }
+}
+
+/// Whether a command may still move to the incarnation that replaces one that ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Replacement {
+    Available,
+    Used,
 }
 
 /// When the native family spends a hydration permit.
@@ -600,6 +614,15 @@ where
         self.receptionist.passivate(&EntityId::new(id.clone()))
     }
 
+    /// Begin passivation of `id` if its live incarnation is still `activation`.
+    pub(crate) fn passivate_activation(
+        &self,
+        id: &EntityId<D::Id>,
+        activation: ActivationId,
+    ) -> Passivation {
+        self.receptionist.passivate_activation(id, activation)
+    }
+
     /// Passivate an idle resident so that `newcomer` can take its slot.
     pub(super) fn evict_idle(&self, newcomer: &EntityId<D::Id>) -> Eviction {
         let eviction = self.receptionist.evict_idle(newcomer);
@@ -681,6 +704,64 @@ where
                 command,
             )
             .await
+    }
+
+    /// [`Self::admit_at`], past an incarnation that is on its way out.
+    ///
+    /// An incarnation that ended by itself is replaced once. An activation that
+    /// failed is not repeated.
+    pub(crate) async fn admit_live(
+        &self,
+        priority: UserPriority,
+        address: MailAddr,
+        mut command: BehaviorMessage<D::Behavior>,
+    ) -> Result<(), AdmissionFailure<BehaviorMessage<D::Behavior>>> {
+        let mut replacement = Replacement::Available;
+        loop {
+            let found = match self.standing() {
+                EntityStanding::Retiring(retirement) => {
+                    self.entities.receptionist.retired(retirement).await;
+                    continue;
+                }
+                EntityStanding::Active(activation) => Some(activation),
+                EntityStanding::Dormant => None,
+            };
+            let refused = match self.admit_at(priority, address, command).await {
+                Ok(()) => return Ok(()),
+                Err(refused) => refused,
+            };
+            command = match (refused, found) {
+                (
+                    AdmissionFailure::Refused {
+                        command,
+                        reason: Refusal::Draining,
+                    },
+                    _,
+                ) => command,
+                (
+                    AdmissionFailure::Refused {
+                        command,
+                        reason: Refusal::Unavailable,
+                    },
+                    Some(ended),
+                ) if replacement == Replacement::Available => {
+                    let _passivation = self.passivate_activation(ended);
+                    replacement = Replacement::Used;
+                    command
+                }
+                (refused, _) => return Err(refused),
+            };
+        }
+    }
+
+    /// What a command admitted now would find.
+    pub(crate) fn standing(&self) -> EntityStanding {
+        self.entities.receptionist.standing(&self.id)
+    }
+
+    /// Begin passivation if the live incarnation is still `activation`.
+    pub(crate) fn passivate_activation(&self, activation: ActivationId) -> Passivation {
+        self.entities.passivate_activation(&self.id, activation)
     }
 
     /// [`Self::admit_at`] without waiting for an outcome.

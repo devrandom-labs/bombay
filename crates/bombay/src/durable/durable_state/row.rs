@@ -1,6 +1,7 @@
 //! The stored row of one entity, and what a decision writes to it.
 
 use core::num::NonZeroU64;
+use std::sync::Arc;
 
 use mnesis_store::bytes::Bytes;
 use mnesis_store::table::{
@@ -15,7 +16,7 @@ use crate::ports::job::PersistentTimestamp;
 
 /// A row at `revision`. It may have expired; it still occupies the key.
 pub(super) struct PresentRow<M> {
-    pub(super) state: M,
+    pub(super) state: Arc<M>,
     pub(super) revision: NonZeroU64,
     pub(super) expires_at: Option<ExpiryTick>,
 }
@@ -49,9 +50,22 @@ impl<M: DurableState> StoredRow<M> {
                 },
             })?;
         Ok(Self::Present(PresentRow {
-            state,
+            state: Arc::new(state),
             revision: entry.revision,
             expires_at: entry.expires_at,
+        }))
+    }
+
+    /// The row as it is stored at `key`.
+    pub(super) fn entry(&self, key: &TableKey) -> Result<Option<TableEntry>, SharedError> {
+        let Self::Present(row) = self else {
+            return Ok(None);
+        };
+        Ok(Some(TableEntry {
+            key: key.clone(),
+            revision: row.revision,
+            expires_at: row.expires_at,
+            value: encode_versioned(M::SCHEMA_VERSION, &*row.state)?,
         }))
     }
 }
@@ -68,17 +82,23 @@ impl<M> StoredRow<M> {
     }
 
     /// The state a command decided at this liveness sees.
-    pub(super) const fn seen(&self, liveness: Liveness) -> Option<&M> {
+    pub(super) const fn seen(&self, liveness: Liveness) -> Option<&Arc<M>> {
         match (self, liveness) {
             (Self::Present(row), Liveness::Current) => Some(&row.state),
             (Self::Present(_), Liveness::Expired) | (Self::Absent, _) => None,
         }
     }
 
-    pub(super) fn into_live(self, now: ExpiryTick) -> Option<M> {
+    /// The state, unless it has expired at `now`.
+    pub(super) fn live(&self, now: ExpiryTick) -> Option<&Arc<M>> {
+        self.seen(self.liveness(now))
+    }
+
+    /// As [`Self::live`], giving up the row.
+    pub(super) fn into_live(self, now: ExpiryTick) -> Option<Arc<M>> {
         match (self.liveness(now), self) {
             (Liveness::Current, Self::Present(row)) => Some(row.state),
-            (Liveness::Expired, _) | (_, Self::Absent) => None,
+            (Liveness::Expired, _) | (Liveness::Current, Self::Absent) => None,
         }
     }
 
@@ -184,7 +204,7 @@ impl<M> StoredRow<M> {
             });
         };
         let state = match (change, self) {
-            (StateChange::Persist(state), _) => state,
+            (StateChange::Persist(state), _) => Arc::new(state),
             (StateChange::Keep, Self::Present(row)) => row.state,
             (StateChange::Keep | StateChange::Delete, _) => return None,
         };

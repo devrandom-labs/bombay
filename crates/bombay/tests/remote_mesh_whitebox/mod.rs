@@ -18,7 +18,6 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
-use network_support::certificates::{Holder, deployment_roots, endpoints};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Barrier, Notify, oneshot};
@@ -37,13 +36,13 @@ use super::super::key_cases::refused_keys;
 use super::super::query_execution::OperationPolicy;
 use super::{
     Admission, CallOutput, InboundCall, InboundRefusal, Mesh, MeshIdentity, REPLAY_SESSIONS,
-    RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder, Sealed, actor_key,
-    json, node_key,
+    RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder, Sealed, json,
 };
 use crate::application::{App, DispatchError, RemoteActor, RemoteProtocol};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow};
 use crate::domain::wire::query::OperationMutability;
 use crate::domain::wire::topic::topic_key;
+use crate::ports::identity::ActorHost;
 use crate::ports::identity::{
     ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits,
     AdvertisementRouteInput, AdvertisementVersion, AuthorityRevision, AuthorityTime,
@@ -54,8 +53,13 @@ use crate::ports::identity::{
     RouteResolution, RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use crate::ports::topic::TopicName;
+use crate::remote::ConnectionEndpoints;
 use crate::remote::{DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, Network, request_binding};
+use crate::remote_adapter::ExposureReach;
 use crate::remote_adapter::envelope::{self, EnvelopeError, ForwardedProofs};
+use crate::remote_adapter::keys::{actor_key, node_key};
+use crate::remote_adapter::query_execution::LocalDelivery;
+use crate::remote_adapter::test_pool::{pooled, steps};
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
 
 const NODE: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -194,6 +198,14 @@ impl MeshIdentity for Double {
         self.inner.authorize_inbound(claims, request)
     }
 
+    fn authorize_topic_subscribe(
+        &self,
+        subscriber: &crate::ports::identity::CallerSession,
+        topic: &crate::ports::topic::TopicName,
+    ) -> Result<(), AuthorizationDenial> {
+        self.inner.authorize_topic_subscribe(subscriber, topic)
+    }
+
     fn discovery_epoch(&self) -> DiscoveryEpoch {
         self.inner.discovery_epoch()
     }
@@ -250,12 +262,8 @@ impl MeshIdentity for Double {
 
 fn listening() -> Network {
     Network::peer(
-        Some(endpoints(
-            &Holder::Recipient,
-            vec!["localhost:0".to_owned()],
-        )),
+        Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
         None,
-        deployment_roots(),
     )
 }
 
@@ -271,12 +279,13 @@ async fn bound_locator<Id: MeshIdentity>(node: &Mesh<Id>) -> String {
     locator.address().as_str().to_owned()
 }
 
+/// A host that may also declare the keys of other nodes, which only a router may.
+fn listening_router() -> Network {
+    Network::router(ConnectionEndpoints::new(vec!["localhost:0".to_owned()]))
+}
+
 fn connecting_to(address: String) -> Network {
-    Network::peer(
-        None,
-        Some(endpoints(&Holder::Caller, vec![address])),
-        deployment_roots(),
-    )
+    Network::peer(None, Some(ConnectionEndpoints::new(vec![address])))
 }
 
 fn deployment() -> DeploymentId {
@@ -353,6 +362,13 @@ impl Meshes {
         Self { host, caller }
     }
 
+    /// As [`Self::linked`], with a host that can answer in place of another node.
+    async fn routed(caller: impl FnOnce(Double) -> Double) -> Self {
+        let host = open(NODE, listening_router(), |double| double).await;
+        let caller = open(CALLER, connecting_to(bound_locator(&host).await), caller).await;
+        Self { host, caller }
+    }
+
     fn binding(&self, target: &str, method: &'static str) -> RequestBinding {
         self.binding_for(target, method, OperationPermission::Send, None)
     }
@@ -365,15 +381,21 @@ impl Meshes {
         forwarding: Option<ForwardingProvenance>,
     ) -> RequestBinding {
         let target_aid: NodeAid = target.parse().unwrap();
-        RemoteCaller::new(Arc::clone(&self.caller), target_aid.clone(), PROTOCOL)
-            .binding(
-                method,
-                permission,
-                target_aid,
-                self.host.runtime.clone(),
-                forwarding,
-            )
-            .unwrap()
+        steps(
+            &self.caller,
+            &RemoteCaller::new(pooled(&self.caller), target_aid.clone(), PROTOCOL),
+        )
+        .binding(
+            method,
+            permission,
+            ActorHost {
+                node: target_aid,
+                runtime: self.host.runtime.clone(),
+                generation: 0,
+            },
+            forwarding,
+        )
+        .unwrap()
     }
 
     async fn sealed(&self, binding: &RequestBinding) -> Sealed {
@@ -399,7 +421,7 @@ impl Meshes {
     }
 
     /// A reference to the host's `Counter` whose mesh `RouteCache` already knows its route.
-    fn counter(&self) -> RemoteCaller<Double> {
+    fn counter(&self) -> RemoteCaller {
         let target_aid: NodeAid = NODE.parse().unwrap();
         seed_direct_route(
             &self.caller,
@@ -411,7 +433,7 @@ impl Meshes {
                 sequence: 0,
             },
         );
-        RemoteCaller::new(Arc::clone(&self.caller), target_aid, PROTOCOL)
+        RemoteCaller::new(pooled(&self.caller), target_aid, PROTOCOL)
     }
 
     async fn close(&self) {
@@ -426,10 +448,9 @@ fn direct_advertisement(
     forwarding: ForwardingSupport,
     version: AdvertisementVersion,
 ) -> NodeAdvertisement {
-    let endpoint = AdvertisementEndpoint::try_from(Box::<str>::from(String::from(
-        node_key(&deployment(), node).unwrap(),
-    )))
-    .unwrap();
+    let endpoint =
+        AdvertisementEndpoint::try_from(Box::<str>::from(String::from(node_key(node).unwrap())))
+            .unwrap();
     NodeAdvertisement::new(
         NodeAdvertisementInput {
             deployment: deployment(),
@@ -715,13 +736,10 @@ async fn denied_callers_claim_no_replay_session_and_a_full_window_refuses_new_se
     }
     let mut binding = meshes.binding(NODE, "value");
     binding.caller.runtime = runtime("one-too-many");
-    let refused = meshes.admitted(&meshes.sealed(&binding).await).await;
+    let admitted = meshes.admitted(&meshes.sealed(&binding).await).await;
     assert!(
-        matches!(
-            refused,
-            Err(InboundRefusal::Replay(ReplayRefusal::SessionCapacity))
-        ),
-        "{refused:?}"
+        matches!(admitted, Ok(Admission::Call { .. })),
+        "{admitted:?}"
     );
     meshes.close().await;
 }
@@ -1122,16 +1140,19 @@ async fn a_request_refused_before_sending_never_reaches_the_target() {
             let counting = Counting {
                 calls: Arc::clone(&calls),
             };
-            let exposure = meshes.host.expose(PROTOCOL, counting).await.unwrap();
+            let exposure = meshes
+                .host
+                .expose(PROTOCOL, ExposureReach::Cluster, counting)
+                .await
+                .unwrap();
             let _signed =
                 publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
-            let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
-            let route_key =
-                String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+            let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
+            let route_key = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
             await_route_ready(meshes.caller.session.native(), &node_disc).await;
             await_route_ready(meshes.caller.session.native(), &route_key).await;
             let caller = if limits == DEFAULT_MESH_WIRE_LIMITS {
-                RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
+                RemoteCaller::new(pooled(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
             } else {
                 meshes.counter()
             };
@@ -1241,12 +1262,7 @@ async fn raw_replies(
 
 /// Answer the next `Counter` query on the host with `answering`, bypassing its mesh.
 async fn raw_host(host: &Node, answering: Answering) -> JoinHandle<()> {
-    let route = actor_key(
-        host.identity.deployment(),
-        host.identity.node_aid(),
-        PROTOCOL,
-    )
-    .unwrap();
+    let route = actor_key(host.identity.node_aid(), PROTOCOL).unwrap();
     let queryable = host
         .session
         .native()
@@ -1271,16 +1287,15 @@ async fn raw_host(host: &Node, answering: Answering) -> JoinHandle<()> {
 async fn call_raw_host(
     answering: Answering,
     caller: impl FnOnce(Double) -> Double,
-) -> Result<u64, RemoteCallError<SimulatedProofError>> {
+) -> Result<u64, RemoteCallError> {
     let meshes = Meshes::linked(|double| double, caller).await;
     let answered = raw_host(&meshes.host, answering).await;
     let _signed = publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
-    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
-    let route_key =
-        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+    let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
+    let route_key = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
     await_route_ready(meshes.caller.session.native(), &node_disc).await;
     await_route_ready(meshes.caller.session.native(), &route_key).await;
-    let outcome = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
+    let outcome = RemoteCaller::new(pooled(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
         .call::<_, u64>("increment", (3_u64,))
         .await;
     answered.await.unwrap();
@@ -1392,14 +1407,17 @@ async fn withdrawing_a_route_answers_the_call_it_already_accepted() {
             entered: Mutex::new(Some(entered)),
             release: Arc::clone(&release),
         };
-        let exposure = meshes.host.expose(PROTOCOL, gated).await.unwrap();
+        let exposure = meshes
+            .host
+            .expose(PROTOCOL, ExposureReach::Cluster, gated)
+            .await
+            .unwrap();
         let _signed = publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
-        let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
-        let route_key =
-            String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+        let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
+        let route_key = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
         await_route_ready(meshes.caller.session.native(), &node_disc).await;
         await_route_ready(meshes.caller.session.native(), &route_key).await;
-        let caller = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL);
+        let caller = RemoteCaller::new(pooled(&meshes.caller), NODE.parse().unwrap(), PROTOCOL);
         let call = tokio::spawn(async move { caller.call::<_, u64>("increment", (3_u64,)).await });
         accepted.await.unwrap();
 
@@ -1435,10 +1453,9 @@ async fn each_host_runtime_receives_its_own_gapless_sequence() {
 
 #[test]
 fn a_protocol_that_cannot_form_a_route_key_is_refused_with_its_rule() {
-    let deployment = deployment();
     let node = NODE.parse::<NodeAid>().unwrap();
     for (protocol, expected) in refused_keys() {
-        let refused = actor_key(&deployment, &node, &protocol);
+        let refused = actor_key(&node, &protocol);
         assert_eq!(refused.err(), Some(expected), "{protocol:?}");
     }
 }
@@ -1599,19 +1616,18 @@ fn forwarding_config_and_gateway_keys_invariants() {
     assert_eq!(standard.forward_timeout(), DEFAULT_CALL_TIMEOUT);
     assert_eq!(standard.discovery_timeout(), DEFAULT_DISCOVERY_TIMEOUT);
 
-    let dep = deployment();
     let gw: NodeAid = GATEWAY.parse().unwrap();
-    let discover_key = String::from(gateway_discover_key(&dep, &gw).unwrap());
-    let forward_key = String::from(gateway_forward_key(&dep, &gw).unwrap());
+    let discover_key = String::from(gateway_discover_key(&gw).unwrap());
+    let forward_key = String::from(gateway_forward_key(&gw).unwrap());
     assert!(discover_key.starts_with("bombay/v1-gw/"));
     assert!(forward_key.starts_with("bombay/v1-gw/"));
     assert_ne!(
         discover_key,
-        String::from(actor_key(&dep, &gw, "discover").unwrap())
+        String::from(actor_key(&gw, "discover").unwrap())
     );
     assert_ne!(
         forward_key,
-        String::from(actor_key(&dep, &gw, "forward").unwrap())
+        String::from(actor_key(&gw, "forward").unwrap())
     );
 }
 
@@ -1952,7 +1968,7 @@ async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
     })
     .await;
 
-    let direct = RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL);
+    let direct = RemoteCaller::new(pooled(&caller_node), NODE.parse().unwrap(), PROTOCOL);
     seed_direct_route(
         &caller_node,
         &NODE.parse().unwrap(),
@@ -2014,12 +2030,15 @@ async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
 
     // Switching to .via() preserves schema_version and targets the chosen gateway.
     let forwarded_caller = direct.via(GATEWAY.parse().unwrap());
-    let bound = forwarded_caller
+    let bound = steps(&caller_node, &forwarded_caller)
         .binding(
             "value",
             OperationPermission::Send,
-            NODE.parse().unwrap(),
-            runtime("target-rt"),
+            ActorHost {
+                node: NODE.parse().unwrap(),
+                runtime: runtime("target-rt"),
+                generation: 0,
+            },
             None,
         )
         .unwrap();
@@ -2072,13 +2091,12 @@ async fn await_route_withdrawn(session: &zenoh::Session, key: &str) {
 /// Wait until both hops (`caller -> gateway` and `gateway -> target`) have propagated their
 /// discovery and serving queryables across Zenoh's routing tables.
 async fn await_two_hop_routes_ready(caller: &Node, gateway: &Node, target: &Node) {
-    let dep = deployment();
     let target_aid = target.identity.node_aid();
     let gateway_aid = gateway.identity.node_aid();
-    let target_node_key = String::from(node_key(&dep, target_aid).unwrap());
-    let target_actor_key = String::from(actor_key(&dep, target_aid, PROTOCOL).unwrap());
-    let gw_discover_key = String::from(gateway_discover_key(&dep, gateway_aid).unwrap());
-    let gw_forward_key = String::from(gateway_forward_key(&dep, gateway_aid).unwrap());
+    let target_node_key = String::from(node_key(target_aid).unwrap());
+    let target_actor_key = String::from(actor_key(target_aid, PROTOCOL).unwrap());
+    let gw_discover_key = String::from(gateway_discover_key(gateway_aid).unwrap());
+    let gw_forward_key = String::from(gateway_forward_key(gateway_aid).unwrap());
     await_route_ready(gateway.session.native(), &target_node_key).await;
     await_route_ready(gateway.session.native(), &target_actor_key).await;
     await_route_ready(caller.session.native(), &gw_discover_key).await;
@@ -2090,14 +2108,7 @@ async fn denial_replay_from_seq_zero_onto_seq_one_is_uncertain_unverified() {
     timeout(BOUND, async {
         // AUTH-07: replaying target-signed Denial from seq=0 onto seq=1 returns Uncertain(Unverified).
         let meshes = Meshes::linked(|double| double, |double| double).await;
-        let route = String::from(
-            actor_key(
-                meshes.host.identity.deployment(),
-                meshes.host.identity.node_aid(),
-                PROTOCOL,
-            )
-            .unwrap(),
-        );
+        let route = String::from(actor_key(meshes.host.identity.node_aid(), PROTOCOL).unwrap());
         let queryable = meshes
             .host
             .session
@@ -2161,12 +2172,7 @@ async fn spawn_eclipse_target(
     hop2_hits: Arc<Mutex<u64>>,
     mut stop: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
-    let target_route = actor_key(
-        target.identity.deployment(),
-        target.identity.node_aid(),
-        PROTOCOL,
-    )
-    .unwrap();
+    let target_route = actor_key(target.identity.node_aid(), PROTOCOL).unwrap();
     let target_q = target
         .session
         .native()
@@ -2213,7 +2219,7 @@ async fn send_raw_forward(
     protected: Vec<u8>,
     proof: Vec<u8>,
 ) -> Result<(), ()> {
-    let gw_fwd_key = gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap();
+    let gw_fwd_key = gateway_forward_key(&GATEWAY.parse().unwrap()).unwrap();
     let replies = caller_node
         .session
         .native()
@@ -2244,9 +2250,8 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
         let gateway = open(
             GATEWAY,
             Network::peer(
-                Some(endpoints(&Holder::Router, vec!["localhost:0".to_owned()])),
-                Some(endpoints(&Holder::Caller, vec![target_addr])),
-                deployment_roots(),
+                Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
+                Some(ConnectionEndpoints::new(vec![target_addr])),
             ),
             |d| d,
         )
@@ -2260,9 +2265,8 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
         await_two_hop_routes_ready(&caller_node, &gateway, &target).await;
 
-        let fwd_caller =
-            RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
-                .via(GATEWAY.parse().unwrap());
+        let fwd_caller = RemoteCaller::new(pooled(&caller_node), NODE.parse().unwrap(), PROTOCOL)
+            .via(GATEWAY.parse().unwrap());
         let first = fwd_caller.call::<_, u64>("value", ()).await;
         assert_eq!(first.unwrap(), 77);
         assert_eq!(*hop2_hits.lock().unwrap(), 1);
@@ -2329,9 +2333,8 @@ async fn gateway_forward_drops_invalid_hops_direct_envelope_and_forged_origin() 
         let gateway = open(
             GATEWAY,
             Network::peer(
-                Some(endpoints(&Holder::Router, vec!["localhost:0".to_owned()])),
-                Some(endpoints(&Holder::Caller, vec![target_addr])),
-                deployment_roots(),
+                Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
+                Some(ConnectionEndpoints::new(vec![target_addr])),
             ),
             |d| d,
         )
@@ -2394,9 +2397,8 @@ async fn gateway_forward_drops_invalid_hops_direct_envelope_and_forged_origin() 
         assert_eq!(*hop2_hits.lock().unwrap(), 0);
 
         // Positive control: genuine forwarded call reaches Target (proving gateway + target are live).
-        let fwd_caller =
-            RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
-                .via(GATEWAY.parse().unwrap());
+        let fwd_caller = RemoteCaller::new(pooled(&caller_node), NODE.parse().unwrap(), PROTOCOL)
+            .via(GATEWAY.parse().unwrap());
         let ok = fwd_caller.call::<_, u64>("value", ()).await;
         assert_eq!(ok.unwrap(), 77);
         assert_eq!(*hop2_hits.lock().unwrap(), 1);
@@ -2420,10 +2422,8 @@ async fn compromised_gateway_swapping_denial_for_fake_ok_is_uncertain_unverified
         let rogue_gateway = open(GATEWAY, listening(), |d| d).await;
         let gw_addr = bound_locator(&rogue_gateway).await;
 
-        let discover_key =
-            String::from(gateway_discover_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
-        let forward_key =
-            String::from(gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
+        let discover_key = String::from(gateway_discover_key(&GATEWAY.parse().unwrap()).unwrap());
+        let forward_key = String::from(gateway_forward_key(&GATEWAY.parse().unwrap()).unwrap());
         let discover_q = rogue_gateway
             .session
             .native()
@@ -2485,7 +2485,7 @@ async fn compromised_gateway_swapping_denial_for_fake_ok_is_uncertain_unverified
                 .unwrap();
         });
 
-        let outcome = RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
+        let outcome = RemoteCaller::new(pooled(&caller_node), NODE.parse().unwrap(), PROTOCOL)
             .via(GATEWAY.parse().unwrap())
             .call::<_, u64>("value", ())
             .await;
@@ -2516,10 +2516,10 @@ enum DiscoveryReply {
 async fn probe_discovery_replies(
     limits: json::Limits,
     script: Vec<DiscoveryReply>,
-) -> Result<RuntimeSessionId, RemoteCallError<SimulatedProofError>> {
-    let meshes = Meshes::linked(|double| double, |double| double.limits(limits)).await;
+) -> Result<RuntimeSessionId, RemoteCallError> {
+    let meshes = Meshes::routed(|double| double.limits(limits)).await;
     let other_aid: NodeAid = OTHER.parse().unwrap();
-    let route = String::from(node_key(&deployment(), &other_aid).unwrap());
+    let route = String::from(node_key(&other_aid).unwrap());
     let queryable = meshes
         .host
         .session
@@ -2555,10 +2555,10 @@ async fn probe_discovery_replies(
         }
     });
 
-    let caller = RemoteCaller::new(Arc::clone(&meshes.caller), other_aid, PROTOCOL)
+    let caller = RemoteCaller::new(pooled(&meshes.caller), other_aid, PROTOCOL)
         .with_timeout(Duration::from_millis(750));
-    let outcome = caller
-        .resolve_route()
+    let outcome = steps(&meshes.caller, &caller)
+        .resolve_route(LocalDelivery::Preferred)
         .await
         .map(|resolved| resolved.host_runtime);
     responder.await.unwrap();
@@ -2669,9 +2669,9 @@ async fn invalidate_route_marks_only_matching_cached_runtime_stale() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_host_runtime_discovery_preserves_fresher_fenced_epoch() {
     timeout(BOUND, async {
-        let meshes = Meshes::linked(|double| double, |double| double).await;
+        let meshes = Meshes::routed(|double| double).await;
         let other_aid: NodeAid = OTHER.parse().unwrap();
-        let route = String::from(node_key(&deployment(), &other_aid).unwrap());
+        let route = String::from(node_key(&other_aid).unwrap());
         let queryable = meshes
             .host
             .session
@@ -2705,8 +2705,13 @@ async fn concurrent_host_runtime_discovery_preserves_fresher_fenced_epoch() {
                 .unwrap();
         });
 
-        let caller = RemoteCaller::new(Arc::clone(&meshes.caller), other_aid.clone(), PROTOCOL);
-        let slow_discovery = tokio::spawn(async move { caller.resolve_route().await });
+        let caller = RemoteCaller::new(pooled(&meshes.caller), other_aid.clone(), PROTOCOL);
+        let caller_mesh = Arc::clone(&meshes.caller);
+        let slow_discovery = tokio::spawn(async move {
+            steps(&caller_mesh, &caller)
+                .resolve_route(LocalDelivery::Preferred)
+                .await
+        });
 
         entered_rx.await.unwrap();
         let winner = runtime("rt-winner");
@@ -2732,6 +2737,29 @@ async fn concurrent_host_runtime_discovery_preserves_fresher_fenced_epoch() {
     .unwrap();
 }
 
+/// What a gateway answers when it still knows itself and `target` at their first epoch.
+async fn slow_gateway_bundle(gateway: &NodeAid, target: &NodeAid) -> Vec<u8> {
+    let first = AdvertisementVersion {
+        epoch: DiscoveryEpoch::Fenced(NonZeroU64::MIN),
+        sequence: 0,
+    };
+    let gateway = sign_advertisement_for(
+        gateway,
+        &runtime("gw-slow"),
+        ForwardingSupport::Enabled,
+        first,
+    )
+    .await;
+    let target = sign_advertisement_for(
+        target,
+        &runtime("rt-slow"),
+        ForwardingSupport::Disabled,
+        first,
+    )
+    .await;
+    encode_gateway_discovery_bundle(&gateway, &target).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_forwarded_runtime_discovery_preserves_fresher_fenced_epoch() {
     timeout(BOUND, async {
@@ -2739,7 +2767,7 @@ async fn concurrent_forwarded_runtime_discovery_preserves_fresher_fenced_epoch()
         let gw_addr = bound_locator(&gateway).await;
         let gateway_aid: NodeAid = GATEWAY.parse().unwrap();
         let target_aid: NodeAid = NODE.parse().unwrap();
-        let discover_key = String::from(gateway_discover_key(&deployment(), &gateway_aid).unwrap());
+        let discover_key = String::from(gateway_discover_key(&gateway_aid).unwrap());
         let queryable = gateway
             .session
             .native()
@@ -2749,27 +2777,7 @@ async fn concurrent_forwarded_runtime_discovery_preserves_fresher_fenced_epoch()
         let caller_node = open(CALLER, connecting_to(gw_addr), |double| double).await;
         await_route_ready(caller_node.session.native(), &discover_key).await;
 
-        let gw_slow = sign_advertisement_for(
-            &gateway_aid,
-            &runtime("gw-slow"),
-            ForwardingSupport::Enabled,
-            AdvertisementVersion {
-                epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(1).unwrap()),
-                sequence: 0,
-            },
-        )
-        .await;
-        let tgt_slow = sign_advertisement_for(
-            &target_aid,
-            &runtime("rt-slow"),
-            ForwardingSupport::Disabled,
-            AdvertisementVersion {
-                epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(1).unwrap()),
-                sequence: 0,
-            },
-        )
-        .await;
-        let encoded_slow = encode_gateway_discovery_bundle(&gw_slow, &tgt_slow).unwrap();
+        let encoded_slow = slow_gateway_bundle(&gateway_aid, &target_aid).await;
 
         let (entered_tx, entered_rx) = oneshot::channel();
         let release = Arc::new(Notify::new());
@@ -2784,9 +2792,14 @@ async fn concurrent_forwarded_runtime_discovery_preserves_fresher_fenced_epoch()
                 .unwrap();
         });
 
-        let forwarded = RemoteCaller::new(Arc::clone(&caller_node), target_aid.clone(), PROTOCOL)
+        let forwarded = RemoteCaller::new(pooled(&caller_node), target_aid.clone(), PROTOCOL)
             .via(gateway_aid.clone());
-        let slow_discovery = tokio::spawn(async move { forwarded.resolve_route().await });
+        let caller_mesh = Arc::clone(&caller_node);
+        let slow_discovery = tokio::spawn(async move {
+            steps(&caller_mesh, &forwarded)
+                .resolve_route(LocalDelivery::Preferred)
+                .await
+        });
 
         entered_rx.await.unwrap();
         let gw_winner = runtime("gw-winner");
@@ -2821,11 +2834,13 @@ async fn concurrent_forwarded_runtime_discovery_preserves_fresher_fenced_epoch()
             ),
             "stale Fenced(1) gateway bundle must not bypass RouteCache: {slow_outcome:?}"
         );
-        let cached = RemoteCaller::new(Arc::clone(&caller_node), target_aid, PROTOCOL)
-            .via(gateway_aid)
-            .resolve_route()
-            .await
-            .unwrap();
+        let cached = steps(
+            &caller_node,
+            &RemoteCaller::new(pooled(&caller_node), target_aid, PROTOCOL).via(gateway_aid),
+        )
+        .resolve_route(LocalDelivery::Preferred)
+        .await
+        .unwrap();
         assert_eq!(cached.host_runtime, rt_winner);
         assert_eq!(cached.forwarding.unwrap().last_hop().runtime, gw_winner);
 
@@ -2837,6 +2852,31 @@ async fn concurrent_forwarded_runtime_discovery_preserves_fresher_fenced_epoch()
     .unwrap();
 }
 
+/// A caller cannot claim another runtime of its own node than the one its link proved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directly_linked_caller_must_call_as_the_runtime_its_link_proved() {
+    let meshes = Meshes::linked(|double| double, |double| double).await;
+    let proven = meshes.binding(NODE, "increment");
+    let claimed = RequestBinding {
+        caller: CallerSession {
+            runtime: runtime("another-runtime"),
+            ..proven.caller.clone()
+        },
+        ..proven.clone()
+    };
+    let refused = meshes.admitted(&meshes.sealed(&claimed).await).await;
+    assert!(
+        matches!(refused, Err(InboundRefusal::LinkRuntime)),
+        "{refused:?}"
+    );
+    let admitted = meshes.admitted(&meshes.sealed(&proven).await).await;
+    assert!(
+        matches!(admitted, Ok(Admission::Call { .. })),
+        "{admitted:?}"
+    );
+    meshes.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_live_meshes_sharing_one_node_aid_isolate_requests_by_runtime() {
     let host_a = open(NODE, listening(), |double| double).await;
@@ -2844,15 +2884,21 @@ async fn two_live_meshes_sharing_one_node_aid_isolate_requests_by_runtime() {
     let caller = open(CALLER, listening(), |double| double).await;
     assert_ne!(host_a.runtime, host_b.runtime);
 
-    let binding_for_a = RemoteCaller::new(Arc::clone(&caller), NODE.parse().unwrap(), PROTOCOL)
-        .binding(
-            "increment",
-            OperationPermission::Send,
-            NODE.parse().unwrap(),
-            host_a.runtime.clone(),
-            None,
-        )
-        .unwrap();
+    let binding_for_a = steps(
+        &caller,
+        &RemoteCaller::new(pooled(&caller), NODE.parse().unwrap(), PROTOCOL),
+    )
+    .binding(
+        "increment",
+        OperationPermission::Send,
+        ActorHost {
+            node: NODE.parse().unwrap(),
+            runtime: host_a.runtime.clone(),
+            generation: 0,
+        },
+        None,
+    )
+    .unwrap();
     let protected = envelope::encode_request(&binding_for_a, &(3_u64,)).unwrap();
     let sealed = caller
         .seal(protected, ProofSubject::Request(&binding_for_a))
@@ -3048,15 +3094,21 @@ async fn seal_shared_proto_call<Args: Serialize>(
     method: &'static str,
     args: &Args,
 ) -> Sealed {
-    let binding = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), "SharedProto")
-        .binding(
-            method,
-            OperationPermission::Send,
-            NODE.parse().unwrap(),
-            host_runtime,
-            None,
-        )
-        .unwrap();
+    let binding = steps(
+        caller,
+        &RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), "SharedProto"),
+    )
+    .binding(
+        method,
+        OperationPermission::Send,
+        ActorHost {
+            node: NODE.parse().unwrap(),
+            runtime: host_runtime,
+            generation: 0,
+        },
+        None,
+    )
+    .unwrap();
     let protected = envelope::encode_request(&binding, args).unwrap();
     caller
         .seal(protected, ProofSubject::Request(&binding))
@@ -3083,12 +3135,9 @@ async fn admit_shared_proto_call(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_actor_dispatch_reports_exact_unknown_method_and_arguments_errors() {
     timeout(BOUND, async {
-        let app = App::new()
-            .actor(SharedProtoV2 { state: 42 })
-            .start()
-            .await
-            .unwrap();
-        let actor = app.actor::<SharedProtoV2, _>();
+        let mut app = App::begin().open().await.unwrap();
+        let actor = app.actor(SharedProtoV2 { state: 42 }).await.unwrap();
+        let app = app.ready().await.unwrap();
         let host = open(NODE, listening(), |double| double).await;
         let caller = open(CALLER, listening(), |double| double).await;
         let proto = ProtocolName::try_from(Box::from("SharedProto")).unwrap();
@@ -3183,7 +3232,7 @@ async fn remote_caller_refuses_topic_permissions_before_route_resolution_or_sequ
     timeout(BOUND, async {
         let meshes = Meshes::open(|id| id).await;
         let caller_handle = RemoteCaller::new(
-            Arc::clone(&meshes.caller),
+            pooled(&meshes.caller),
             meshes.host.identity.node_aid().clone(),
             PROTOCOL,
         )

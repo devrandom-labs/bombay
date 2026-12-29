@@ -13,6 +13,7 @@ use super::super::command::PrepareError;
 use super::super::ledger::{self, Point};
 use super::super::placement::Assignments;
 use super::super::replay::{self, ReplayError, SnapshotPolicy};
+use super::super::sharding::TurnSeat;
 use super::super::{DurableStoreBackend, EventCodec, Hosted, HostingEpoch, VersionedState};
 use super::{
     Cache, FIRST_GENERATION, Fresh, IdOf, Mnesis, Offer, ProgressOf, Resolution, Run, RunOf,
@@ -59,17 +60,31 @@ where
     }
 
     /// Read the current state and its version under the loaded writer's fence, or
-    /// replay a private root when this activation has not written yet. Never writes.
+    /// replay a private root when this activation has not written yet.
+    ///
+    /// Writes only to claim the stream, as [`fences_reads`] requires.
     pub(super) async fn current(
         &self,
         session: &mut Session<A>,
+        seat: &TurnSeat,
         progress: &ProgressOf<A>,
     ) -> RunOf<A> {
-        let Session { id, stream, writer } = session;
-        let observed = match self.observe(id, stream, progress).await {
+        let observed = match self.observe(&session.id, &session.stream, progress).await {
             Ok(observed) => observed,
             Err(result) => return Run::Done(result),
         };
+        if session.writer.is_none() && fences_reads(seat, &observed) {
+            return match self.claimed_writer(session, seat, progress).await {
+                Ok(writer) => match writer.verified_root() {
+                    Ok(root) => Self::versioned_state(root),
+                    Err(stop) => Run::Done(stop),
+                },
+                Err(run) => run,
+            };
+        }
+        let Session {
+            id, stream, writer, ..
+        } = session;
         if let Some(writer) = writer {
             return match self
                 .fenced_root(writer, id, stream, &observed, &progress.scans)
@@ -103,17 +118,30 @@ where
 
     /// Read the current version under the loaded writer's fence, or the store's
     /// stream head, without replaying, when this activation has not written yet.
-    /// Never writes.
+    ///
+    /// Writes only to claim the stream, as [`fences_reads`] requires.
     pub(super) async fn version(
         &self,
         session: &mut Session<A>,
+        seat: &TurnSeat,
         progress: &ProgressOf<A>,
     ) -> RunOf<A> {
-        let Session { id, stream, writer } = session;
-        let observed = match self.observe(id, stream, progress).await {
+        let observed = match self.observe(&session.id, &session.stream, progress).await {
             Ok(observed) => observed,
             Err(result) => return Run::Done(result),
         };
+        if session.writer.is_none() && fences_reads(seat, &observed) {
+            return match self.claimed_writer(session, seat, progress).await {
+                Ok(writer) => match writer.verified_root() {
+                    Ok(root) => Run::Done(Resolution::Version(root.version())),
+                    Err(stop) => Run::Done(stop),
+                },
+                Err(run) => run,
+            };
+        }
+        let Session {
+            id, stream, writer, ..
+        } = session;
         let Some(writer) = writer else {
             return Run::Done(Resolution::Version(observed.head));
         };
@@ -155,10 +183,7 @@ where
             revision: writer.revision,
         };
         self.load(writer, id, stream, &fresh, scans).await?;
-        let Cache::Ready(root) = &writer.cache else {
-            unreachable!("a loaded writer holds the verified root");
-        };
-        Ok(root)
+        writer.verified_root().map_err(Run::Done)
     }
 
     fn versioned_state(root: &AggregateRoot<A>) -> RunOf<A> {
@@ -225,4 +250,14 @@ where
         writer.floor = actual;
         Ok(())
     }
+}
+
+/// Whether a read must claim the stream first.
+///
+/// The node that held the shard before may still have a writer. Its appends fail only once the
+/// stream has a newer epoch, so without one it could append after this node answered. A stream
+/// without an epoch has no such writer, and a node claims its first one only while it can
+/// still confirm its shard.
+const fn fences_reads<Position>(seat: &TurnSeat, observed: &PolicyRead<Position>) -> bool {
+    seat.guard().is_some() && observed.epoch.is_some()
 }

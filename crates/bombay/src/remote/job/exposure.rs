@@ -27,8 +27,8 @@ use super::wire::{
 use super::{JOB_WIRE_SCHEMA_VERSION, JobRouteError, job_key, job_protocol_name};
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementError, AdvertisementRoute, AdvertisementVersion,
-    AuthorityRevision, AuthorizationDenial, CallerSession, ForwardingSupport, OperationPermission,
-    ProofSubject, ProtocolName, RequestBinding, RequestScope,
+    AuthorizationDenial, CallerSession, ForwardingSupport, OperationPermission, ProofSubject,
+    ProtocolName, RequestBinding, RequestScope,
 };
 use crate::ports::job::{JobDelivery, JobQueueName};
 
@@ -563,7 +563,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         Ok(())
     }
 
-    /// Expose an inbound job delivery route (`bombay/v1/<deployment>/<node>/job/<queue>`)
+    /// Expose an inbound job delivery route (`bombay/v1/mesh/node/<node>/job/<queue>`)
     /// on this live mesh and advertise `job/<queue>` in signed discovery (`DISC-02`, `DISC-03`).
     pub(crate) async fn expose_jobs<R: JobResponder>(
         self: &Arc<Self>,
@@ -571,13 +571,12 @@ impl<Id: MeshIdentity> Mesh<Id> {
         responder: R,
     ) -> Result<JobExposure<Id>, MeshStartupError> {
         let job_protocol = job_protocol_name(queue).map_err(route_error_to_startup)?;
-        let route = job_key(
-            self.identity_ref().deployment(),
-            self.identity_ref().node_aid(),
-            queue,
-        )
-        .map_err(route_error_to_startup)?;
+        let route =
+            job_key(self.identity_ref().node_aid(), queue).map_err(route_error_to_startup)?;
 
+        if !self.boot().is_released() {
+            return Err(MeshStartupError::NotReady);
+        }
         let guard = self.discovery_update_ref().lock().await;
         self.verify_job_open_and_unique(&job_protocol)?;
 
@@ -747,13 +746,14 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let claims = self
             .verify_inbound_proofs(&binding, protected, proof)
             .await?;
+        self.check_link(&binding).await?;
         let (fresh, revision_ok) = {
             let replay = self
                 .replay_ref()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             (
-                replay.inspect(&binding.caller, binding.sequence),
+                replay.inspect_request(&binding),
                 check_request_authority_revision(&replay, &binding, &claims),
             )
         };
@@ -778,12 +778,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                     denial: AuthorizationDenial::Forbidden,
                 });
             }
-            let caller_revision = if binding.caller.principal == binding.grant_issuer {
-                AuthorityRevision::new(binding.authority_revision)
-            } else {
-                AuthorityRevision::ZERO
-            };
-            replay.reserve_at_revision(&binding.caller, binding.sequence, caller_revision)
+            replay.reserve_request(&binding)
         };
         reserved.map_err(InboundRefusal::Replay)?;
 

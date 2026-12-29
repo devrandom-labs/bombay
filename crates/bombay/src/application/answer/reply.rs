@@ -4,9 +4,13 @@ use core::fmt;
 use core::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use behavior::Never;
+use futures_util::FutureExt;
+use tokio::sync::oneshot;
+
 use super::{Answer, AnswerKind, Computing, SyncPublish};
 use crate::application::actor::LocalCallError;
-use crate::local::reply::Reply;
+use crate::local::reply::{AwaitedReply, Reply};
 
 /// A correlated-call token that never leaves its caller waiting.
 ///
@@ -16,6 +20,16 @@ use crate::local::reply::Reply;
 /// [`LocalCallError::Unread`]. Generated actor calls carry this token.
 pub struct CallReply<Value> {
     reply: Option<Reply<Result<Value, LocalCallError>>>,
+    delegation: Option<Box<Delegation<Value>>>,
+}
+
+/// What became of a call that one actor handed on to another.
+struct Delegation<Value> {
+    /// The target's own refusal, published before it drops the call.
+    refused: AwaitedReply<LocalCallError>,
+    /// Takes the unanswered reply back while the delegating actor still submits
+    /// the call, so that actor can name the refusal it is told.
+    returned: oneshot::Sender<Reply<Result<Value, LocalCallError>>>,
 }
 
 impl<Value> CallReply<Value> {
@@ -24,7 +38,20 @@ impl<Value> CallReply<Value> {
     /// [`calls::try_tell`](crate::calls::try_tell) sends (`B2`).
     #[must_use]
     pub const fn detached() -> Self {
-        Self { reply: None }
+        Self {
+            reply: None,
+            delegation: None,
+        }
+    }
+
+    /// Carry this token in a call whose refusals must reach the same caller.
+    pub(crate) fn delegated(
+        mut self,
+        refused: AwaitedReply<LocalCallError>,
+        returned: oneshot::Sender<Reply<Result<Value, LocalCallError>>>,
+    ) -> Self {
+        self.delegation = Some(Box::new(Delegation { refused, returned }));
+        self
     }
 }
 
@@ -153,7 +180,10 @@ impl<Value> CallReply<Value> {
 
 impl<Value> From<Reply<Result<Value, LocalCallError>>> for CallReply<Value> {
     fn from(reply: Reply<Result<Value, LocalCallError>>) -> Self {
-        Self { reply: Some(reply) }
+        Self {
+            reply: Some(reply),
+            delegation: None,
+        }
     }
 }
 
@@ -162,7 +192,18 @@ impl<Value> Drop for CallReply<Value> {
         if let Some(reply) = self.reply.take() {
             // This drop can run while a failed method unwinds; a caller's
             // panicking waker must not turn that into a double panic.
-            let publication = catch_unwind(AssertUnwindSafe(|| reply.decline().publish()));
+            let publication = catch_unwind(AssertUnwindSafe(|| match self.delegation.take() {
+                None => reply.decline().publish(),
+                Some(delegation) => {
+                    let Delegation { refused, returned } = *delegation;
+                    match refused.answer::<Never>().now_or_never() {
+                        Some(Ok(refusal)) => reply.respond(Err(refusal)).publish(),
+                        // Nobody submits the call any more once this hands the reply
+                        // back in vain, and the dropped reply declines.
+                        Some(Err(_)) | None => drop(returned.send(reply)),
+                    }
+                }
+            }));
             drop(publication);
         }
     }

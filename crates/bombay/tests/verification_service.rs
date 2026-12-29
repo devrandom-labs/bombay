@@ -731,13 +731,14 @@ async fn run_counter(
     if let Err(refusal) = authorize_startup(mode, profile) {
         return Err((refusal, counter));
     }
-    let application = App::new();
+    let application = App::begin();
     startup.push(StartupObservation::ApplicationCreated);
     let records = configured_records();
     let expected = Scope::configured();
-    let mut app = within(application.start())
+    let app = within(application.open())
         .await
-        .expect("the application starts");
+        .expect("the application opens");
+    let mut app = within(app.ready()).await.expect("the application starts");
     let root = within(app.launch(counter.stop_on_shutdown()))
         .await
         .expect("the counter starts");
@@ -849,13 +850,14 @@ async fn run_arithmetic(
     if let Err(refusal) = authorize_startup(mode, profile) {
         return Err((refusal, arithmetic));
     }
-    let application = App::new();
+    let application = App::begin();
     startup.push(StartupObservation::ApplicationCreated);
     let records = configured_records();
     let expected = Scope::configured();
-    let mut app = within(application.start())
+    let app = within(application.open())
         .await
-        .expect("the application starts");
+        .expect("the application opens");
+    let mut app = within(app.ready()).await.expect("the application starts");
     let root = within(app.launch(arithmetic.stop_on_shutdown()))
         .await
         .expect("the arithmetic starts");

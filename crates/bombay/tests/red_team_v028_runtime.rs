@@ -23,7 +23,9 @@ use bombay::{PubSubError, PubSubSubscription, Published};
 use bombay_test_support::assert_cancellation_safe;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
-use tokio::sync::{Barrier, Notify};
+#[cfg(feature = "remote")]
+use tokio::sync::Barrier;
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 #[cfg(feature = "remote")]
@@ -49,7 +51,7 @@ use network_support::network::{EndpointRole, configuration, reserve_localhost_ad
 use serde::{Deserialize, Serialize};
 
 #[cfg(all(feature = "durable", feature = "remote"))]
-use bombay::durable::{ProjectionStatus, ProjectionStreamFilter, StateTableError};
+use bombay::durable::{ProjectionStatus, StateTableError, TopicProducerHosting};
 #[cfg(all(feature = "durable", feature = "remote"))]
 use bombay::ports::identity::{
     AuthorizationDenial, AuthorizationRefusal, DiscoveryEpoch, EvidenceClaims, IdentityAssurance,
@@ -58,7 +60,7 @@ use bombay::ports::identity::{
 #[cfg(all(feature = "durable", feature = "remote"))]
 use bombay::ports::topic::{TopicAuthorityRequest, TopicPublicationBinding};
 #[cfg(all(feature = "durable", feature = "remote"))]
-use bombay::remote::{Network, TopicEvent, TopicProducer};
+use bombay::remote::{Network, TopicEvent};
 #[cfg(all(feature = "durable", feature = "remote"))]
 use bombay::testing::SimulatedProofError;
 #[cfg(all(feature = "durable", feature = "remote"))]
@@ -271,10 +273,13 @@ async fn apply_stash_open_reject(
 }
 
 async fn execute_stash_trace(steps: Vec<StashStep>) -> Result<(), TestCaseError> {
-    let app = within(App::new().actor(GatekeeperActor::default()).start())
+    let mut app = within(App::begin().open())
         .await
         .expect("gatekeeper app starts");
-    let actor: ActorRef<GatekeeperActor> = app.actor();
+    let actor = within(app.actor(GatekeeperActor::default()))
+        .await
+        .expect("gatekeeper app starts");
+    let app = within(app.ready()).await.expect("gatekeeper app starts");
     let mut oracle = StashOracle::default();
     let mut pending: VecDeque<PendingPush> = VecDeque::new();
     let mut expected_bypass = 0_u64;
@@ -520,18 +525,19 @@ async fn proptest_batch_partition_reference_model() {
         linger: Some(Duration::from_millis(1)),
         ..BatchLimits::standard()
     };
-    let app = within(
-        App::new()
-            .actor(MutBatchActor::default().workers(2).batch_workers(limits))
-            .actor(SharedBatchActor.workers(2).batch_workers(limits))
-            .actor(AsyncBatchActor.workers(2).batch_workers(limits))
-            .start(),
-    )
-    .await
-    .expect("batch pool app starts");
-    let mut_actor: ActorRef<MutBatchActor> = app.actor::<MutBatchActor, _>();
-    let shared_actor: ActorRef<SharedBatchActor> = app.actor::<SharedBatchActor, _>();
-    let async_actor: ActorRef<AsyncBatchActor> = app.actor::<AsyncBatchActor, _>();
+    let mut app = within(App::begin().open())
+        .await
+        .expect("batch pool app starts");
+    let mut_actor = within(app.actor(MutBatchActor::default().workers(2).batch_workers(limits)))
+        .await
+        .expect("batch pool app starts");
+    let shared_actor = within(app.actor(SharedBatchActor.workers(2).batch_workers(limits)))
+        .await
+        .expect("batch pool app starts");
+    let async_actor = within(app.actor(AsyncBatchActor.workers(2).batch_workers(limits)))
+        .await
+        .expect("batch pool app starts");
+    let app = within(app.ready()).await.expect("batch pool app starts");
     let handle = tokio::runtime::Handle::current();
     let executed = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&executed);
@@ -781,14 +787,13 @@ async fn execute_pubsub_trace(
         subscribers_per_topic: non_zero_usize(8),
         slow_subscriber: slow_policy,
     };
-    let app = within(
-        App::new()
-            .pubsub(PubSubHosting::<u8, u32>::new(limits))
-            .start(),
-    )
-    .await
-    .expect("pubsub app starts");
-    let hub: PubSubRef<u8, u32> = app.pubsub();
+    let mut app = within(App::begin().open())
+        .await
+        .expect("pubsub app starts");
+    let hub = within(app.pubsub(PubSubHosting::<u8, u32>::new(limits)))
+        .await
+        .expect("pubsub app starts");
+    let app = within(app.ready()).await.expect("pubsub app starts");
     let mut oracle = PubSubOracle::new(max_topics, evict_mode.then_some(2));
     let mut live_subs: Vec<PubSubSubscription<u8, u32>> = Vec::new();
 
@@ -928,21 +933,20 @@ const FLOW_PRINCIPALS: [&str; 4] = [
 
 async fn verify_fair_pool_case(calls: &[(u8, bool)]) -> Result<(), TestCaseError> {
     let gate = FairGate::new();
-    let fair_app = within(
-        App::new()
-            .actor(
-                FairTenantActor {
-                    gate: gate.clone(),
-                    log: Vec::new(),
-                }
-                .workers(1)
-                .fair(),
-            )
-            .start(),
+    let mut fair_app = within(App::begin().open()).await.expect("fair app starts");
+    let pool = within(
+        fair_app.actor(
+            FairTenantActor {
+                gate: gate.clone(),
+                log: Vec::new(),
+            }
+            .workers(1)
+            .fair(),
+        ),
     )
     .await
     .expect("fair app starts");
-    let pool: ActorRef<FairTenantActor> = fair_app.actor();
+    let fair_app = within(fair_app.ready()).await.expect("fair app starts");
     let blocker = tokio::spawn({
         let pool = pool.clone();
         async move { pool.block_worker().await }
@@ -970,7 +974,7 @@ async fn verify_fair_pool_case(calls: &[(u8, bool)]) -> Result<(), TestCaseError
     within(async {
         loop {
             let drained = fair_app
-                .inspect()
+                .supervision_tree()
                 .nodes
                 .iter()
                 .filter(|node| matches!(node.kind, ActorNodeKind::Pool { .. }))
@@ -1026,14 +1030,15 @@ async fn verify_remote_flow_rate_limit_case(
     let policy = RatePolicy::new(non_zero_u32(burst), Duration::from_secs(3_600))
         .expect("valid policy")
         .with_max_partitions(non_zero_usize(max_parts));
-    let rate_app = within(
-        App::new()
-            .actor(RemoteFlowCounter::default().rate_limited(policy))
-            .start(),
-    )
-    .await
-    .expect("rate-limited remote flow app starts");
-    let counter: ActorRef<RemoteFlowCounter> = rate_app.actor();
+    let mut rate_app = within(App::begin().open())
+        .await
+        .expect("rate-limited remote flow app starts");
+    let counter = within(rate_app.actor(RemoteFlowCounter::default().rate_limited(policy)))
+        .await
+        .expect("rate-limited remote flow app starts");
+    let rate_app = within(rate_app.ready())
+        .await
+        .expect("rate-limited remote flow app starts");
     let mut used_by_principal: BTreeMap<u8, u32> = BTreeMap::new();
     let mut expected_served = 0_u64;
 
@@ -1075,6 +1080,10 @@ async fn verify_remote_flow_rate_limit_case(
     Ok(())
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_local_flow_rate_limit_case(
     burst: u32,
     max_parts: usize,
@@ -1083,20 +1092,23 @@ async fn verify_local_flow_rate_limit_case(
     let policy = RatePolicy::new(non_zero_u32(burst), Duration::from_secs(3_600))
         .expect("valid policy")
         .with_max_partitions(non_zero_usize(max_parts));
-    let rate_app = within(
-        App::new()
-            .actor(
-                FairTenantActor {
-                    gate: FairGate::new(),
-                    log: Vec::new(),
-                }
-                .rate_limited(policy),
-            )
-            .start(),
+    let mut rate_app = within(App::begin().open())
+        .await
+        .expect("rate-limited local flow app starts");
+    let actor = within(
+        rate_app.actor(
+            FairTenantActor {
+                gate: FairGate::new(),
+                log: Vec::new(),
+            }
+            .rate_limited(policy),
+        ),
     )
     .await
     .expect("rate-limited local flow app starts");
-    let actor: ActorRef<FairTenantActor> = rate_app.actor();
+    let rate_app = within(rate_app.ready())
+        .await
+        .expect("rate-limited local flow app starts");
     let mut used_by_tenant: BTreeMap<u8, u32> = BTreeMap::new();
     let mut expected_log = Vec::new();
 
@@ -1209,18 +1221,19 @@ async fn cancellation_torture_batched_call_futures() {
         linger: Some(Duration::from_millis(2)),
         ..BatchLimits::standard()
     };
-    let app = within(
-        App::new()
-            .actor(
-                SlowBatchWorker { yields: 3 }
-                    .workers(1)
-                    .batch_workers(limits),
-            )
-            .start(),
+    let mut app = within(App::begin().open())
+        .await
+        .expect("batch worker app starts");
+    let worker = within(
+        app.actor(
+            SlowBatchWorker { yields: 3 }
+                .workers(1)
+                .batch_workers(limits),
+        ),
     )
     .await
     .expect("batch worker app starts");
-    let worker: ActorRef<SlowBatchWorker> = app.actor();
+    let app = within(app.ready()).await.expect("batch worker app starts");
     let handle = tokio::runtime::Handle::current();
     let next_val = AtomicU64::new(1);
 
@@ -1251,10 +1264,15 @@ async fn cancellation_torture_batched_call_futures() {
 
 #[bombay::test(multi_thread, worker_threads = 2)]
 async fn cancellation_torture_stashing_actor_futures() {
-    let app = within(App::new().actor(GatekeeperActor::default()).start())
+    let mut app = within(App::begin().open())
         .await
         .expect("stashing actor app starts");
-    let actor: ActorRef<GatekeeperActor> = app.actor();
+    let actor = within(app.actor(GatekeeperActor::default()))
+        .await
+        .expect("stashing actor app starts");
+    let app = within(app.ready())
+        .await
+        .expect("stashing actor app starts");
     let handle = tokio::runtime::Handle::current();
     let step_val = AtomicU64::new(10);
 
@@ -1328,10 +1346,13 @@ impl PipeRpcActor {
 
 #[bombay::test(multi_thread, worker_threads = 2)]
 async fn cancellation_torture_answer_pipe_and_reply_handle_futures() {
-    let app = within(App::new().actor(PipeRpcActor::default()).start())
+    let mut app = within(App::begin().open())
         .await
         .expect("pipe rpc actor starts");
-    let actor: ActorRef<PipeRpcActor> = app.actor();
+    let actor = within(app.actor(PipeRpcActor::default()))
+        .await
+        .expect("pipe rpc actor starts");
+    let app = within(app.ready()).await.expect("pipe rpc actor starts");
     let handle = tokio::runtime::Handle::current();
 
     let output = tokio::task::block_in_place(|| {
@@ -1365,14 +1386,13 @@ async fn cancellation_torture_answer_pipe_and_reply_handle_futures() {
 
 #[bombay::test(multi_thread, worker_threads = 2)]
 async fn cancellation_torture_pubsub_recv_futures() {
-    let app = within(
-        App::new()
-            .pubsub(PubSubHosting::<&'static str, u64>::default())
-            .start(),
-    )
-    .await
-    .expect("pubsub app starts");
-    let hub: PubSubRef<&'static str, u64> = app.pubsub();
+    let mut app = within(App::begin().open())
+        .await
+        .expect("pubsub app starts");
+    let hub = within(app.pubsub(PubSubHosting::<&'static str, u64>::default()))
+        .await
+        .expect("pubsub app starts");
+    let app = within(app.ready()).await.expect("pubsub app starts");
     let sub = Arc::new(tokio::sync::Mutex::new(
         within(hub.subscribe("ticks", non_zero_usize(16)))
             .await
@@ -1496,39 +1516,41 @@ async fn red_witness_trap_07_rejected_topic_publish_does_not_burn_sequence_numbe
     .with_wire_limits(tight_limits)
     .with_topic_authority(authority);
 
-    let pub_app = within(
-        App::new()
-            .test_identity(pub_id)
-            .actor(WitnessTopicOwner)
-            .start(),
-    )
-    .await
-    .expect("publisher app starts");
-    let sub_app = within(
-        App::new()
-            .test_identity(sub_id)
-            .actor(WitnessTopicOwner)
-            .start(),
-    )
-    .await
-    .expect("subscriber app starts");
+    let mut pub_app = within(App::begin().test_identity(pub_id).open())
+        .await
+        .expect("publisher app starts");
+    let pub_owner = within(pub_app.actor(WitnessTopicOwner))
+        .await
+        .expect("publisher app starts");
+    let pub_topics = pub_app.topics();
+    let pub_app = within(pub_app.ready()).await.expect("publisher app starts");
+    let mut sub_app = within(App::begin().test_identity(sub_id).open())
+        .await
+        .expect("subscriber app starts");
+    let sub_owner = within(sub_app.actor(WitnessTopicOwner))
+        .await
+        .expect("subscriber app starts");
+    let sub_topics = sub_app.topics();
+    let sub_app = within(sub_app.ready())
+        .await
+        .expect("subscriber app starts");
 
-    let publisher = within(
-        pub_app.topic_publisher::<WitnessTopicOwner, WitnessNote, _>(
-            topic.clone(),
-            TopicPublisherConfig::replayable().with_subscriber_gate(
-                TopicSubscriberGate::verified_with_replay(
-                    TopicReplayCapacity::new(16).expect("valid replay cap"),
-                ),
+    let publisher = within(pub_topics.publisher::<WitnessTopicOwner, WitnessNote>(
+        &pub_owner,
+        topic.clone(),
+        TopicPublisherConfig::replayable().with_subscriber_gate(
+            TopicSubscriberGate::verified_with_replay(
+                TopicReplayCapacity::new(16).expect("valid replay cap"),
             ),
         ),
-    )
+    ))
     .await
     .expect("replayable publisher opens");
 
     let checkpoints = Arc::new(InMemoryTopicCheckpoints::standard());
     let mut subscriber = within(
-        sub_app.replayable_topic_subscriber::<WitnessTopicOwner, WitnessNote, _, _>(
+        sub_topics.replayable_subscriber::<WitnessTopicOwner, WitnessNote, _>(
+            &sub_owner,
             topic,
             TopicSubscriberConfig::standard(),
             checkpoints,
@@ -1650,10 +1672,15 @@ async fn red_witness_trap_08_stashing_actor_combinators_do_not_silently_bypass_s
             Answer::deferred()
         },
     );
-    let app = within(App::new().actor(periodic).start())
+    let mut app = within(App::begin().open())
         .await
         .expect("periodic stashing actor starts");
-    let session: ActorRef<PeriodicStashedSession> = app.actor();
+    let session = within(app.actor(periodic))
+        .await
+        .expect("periodic stashing actor starts");
+    let app = within(app.ready())
+        .await
+        .expect("periodic stashing actor starts");
 
     let mut push_call = Box::pin(session.push(42));
     let _first_poll = poll_once(&mut push_call).await;
@@ -1767,10 +1794,15 @@ impl StashedAsyncActor {
 #[bombay::test]
 async fn red_witness_trap_09_unstash_replay_pauses_across_async_fn_and_answer_then_continuations() {
     // Part A: `Answer::then` continuation ordering across unstash replay.
-    let app_then = within(App::new().actor(StashedThenActor::default()).start())
+    let mut app_then = within(App::begin().open())
         .await
         .expect("then stash app starts");
-    let actor_then: ActorRef<StashedThenActor> = app_then.actor();
+    let actor_then = within(app_then.actor(StashedThenActor::default()))
+        .await
+        .expect("then stash app starts");
+    let app_then = within(app_then.ready())
+        .await
+        .expect("then stash app starts");
     let gate_then = Arc::new(Notify::new());
 
     let mut call_1 = Box::pin(actor_then.prepare(Arc::clone(&gate_then)));
@@ -1795,10 +1827,15 @@ async fn red_witness_trap_09_unstash_replay_pauses_across_async_fn_and_answer_th
     drop(retired_clean(app_then).await);
 
     // Part B: `async fn(&self)` turn-holding ordering across unstash replay.
-    let app_async = within(App::new().actor(StashedAsyncActor::default()).start())
+    let mut app_async = within(App::begin().open())
         .await
         .expect("async stash app starts");
-    let actor_async: ActorRef<StashedAsyncActor> = app_async.actor();
+    let actor_async = within(app_async.actor(StashedAsyncActor::default()))
+        .await
+        .expect("async stash app starts");
+    let app_async = within(app_async.ready())
+        .await
+        .expect("async stash app starts");
     let gate_async = Arc::new(Notify::new());
     let trace = Arc::new(Mutex::new(Vec::new()));
 
@@ -1936,24 +1973,23 @@ async fn red_witness_trap_10_topic_actor_checkpoint_commit_does_not_block_high_p
     )
     .with_topic_authority(authority);
 
-    let pub_app = within(
-        App::new()
-            .test_identity(pub_id)
-            .actor(WitnessTopicOwner)
-            .start(),
-    )
-    .await
-    .expect("publisher app starts");
-    let publisher = within(
-        pub_app.topic_publisher::<WitnessTopicOwner, WitnessNote, _>(
-            topic.clone(),
-            TopicPublisherConfig::replayable().with_subscriber_gate(
-                TopicSubscriberGate::verified_with_replay(
-                    TopicReplayCapacity::new(16).expect("valid replay cap"),
-                ),
+    let mut pub_app = within(App::begin().test_identity(pub_id).open())
+        .await
+        .expect("publisher app starts");
+    let pub_owner = within(pub_app.actor(WitnessTopicOwner))
+        .await
+        .expect("publisher app starts");
+    let pub_topics = pub_app.topics();
+    let pub_app = within(pub_app.ready()).await.expect("publisher app starts");
+    let publisher = within(pub_topics.publisher::<WitnessTopicOwner, WitnessNote>(
+        &pub_owner,
+        topic.clone(),
+        TopicPublisherConfig::replayable().with_subscriber_gate(
+            TopicSubscriberGate::verified_with_replay(
+                TopicReplayCapacity::new(16).expect("valid replay cap"),
             ),
         ),
-    )
+    ))
     .await
     .expect("publisher opens");
 
@@ -1965,21 +2001,24 @@ async fn red_witness_trap_10_topic_actor_checkpoint_commit_does_not_block_high_p
         release_commit: Arc::clone(&release_commit),
     });
 
-    let sub_app = within(
-        App::new()
-            .test_identity(sub_id)
-            .actor(PrioritizedTopicActor::default().on_replayable_topic(
-                topic,
-                TopicSubscriberConfig::standard(),
-                checkpoints,
-                |actor: &mut PrioritizedTopicActor, delivery: TopicDelivery<WitnessNote>| {
-                    actor.received.push(delivery.into_payload().body);
-                },
-            ))
-            .start(),
+    let mut sub_app = within(App::begin().test_identity(sub_id).open())
+        .await
+        .expect("topic actor app starts");
+    let consumer = within(
+        sub_app.actor(PrioritizedTopicActor::default().on_replayable_topic(
+            topic,
+            TopicSubscriberConfig::standard(),
+            checkpoints,
+            |actor: &mut PrioritizedTopicActor, delivery: TopicDelivery<WitnessNote>| {
+                actor.received.push(delivery.into_payload().body);
+            },
+        )),
     )
     .await
     .expect("topic actor app starts");
+    let sub_app = within(sub_app.ready())
+        .await
+        .expect("topic actor app starts");
 
     let matched = within(publisher.wait_for_subscribers(Duration::from_secs(5)))
         .await
@@ -1994,7 +2033,6 @@ async fn red_witness_trap_10_topic_actor_checkpoint_commit_does_not_block_high_p
 
     within(commit_started.notified()).await;
 
-    let consumer: ActorRef<PrioritizedTopicActor> = sub_app.actor();
     let ping_while_committing = timeout(Duration::from_millis(120), consumer.ping()).await;
 
     release_commit.notify_one();
@@ -2194,15 +2232,16 @@ async fn red_witness_trap_12_shutdown_closes_state_table_admission_and_retires_t
     // --- Part 12a: StateTable admission closes fast on shutdown ---
     let (scripted, script) = ScriptedStore::over(Store::new(InMemoryStore::new()));
     let cap_two = MailboxCapacity::new(2).expect("two slots");
-    let table_app = within(
-        App::new()
-            .store(scripted)
-            .state_table(StateTableHosting::<TrapTable>::new().max_in_flight(cap_two))
-            .start(),
-    )
-    .await
-    .expect("state table app starts");
-    let table: StateTable<TrapTable> = table_app.state_table();
+    let mut table_app = within(App::begin().store(scripted).open())
+        .await
+        .expect("state table app starts");
+    let table =
+        within(table_app.state_table(StateTableHosting::<TrapTable>::new().max_in_flight(cap_two)))
+            .await
+            .expect("state table app starts");
+    let table_app = within(table_app.ready())
+        .await
+        .expect("state table app starts");
 
     script.hold_writes();
     let inflight_1 = tokio::spawn({
@@ -2260,42 +2299,38 @@ async fn red_witness_trap_12_shutdown_closes_state_table_admission_and_retires_t
     let orders_family = ProtocolName::try_from(Box::<str>::from("orders")).expect("valid name");
     let producer_name = ProtocolName::try_from(Box::<str>::from("payments")).expect("valid name");
     let topic = witness_topic("witness/trap12b");
-    let only_orders = ProjectionStreamFilter::Families([orders_family.clone()].into());
 
-    let producer_app = within(
-        App::new()
+    let mut producer_app = within(
+        App::begin()
             .store(InMemoryStore::new())
             .test_identity(observed_id)
-            .actor(ProducerOrder.family(orders_family))
-            .topic_publisher::<TopicEvent<OutboundPayment>>(
-                topic,
-                TopicPublisherConfig::ephemeral(),
-            )
-            .projection_sink_with(move |started| {
-                let publisher = started.topic_publisher::<TopicEvent<OutboundPayment>, _>();
-                let sink = TopicProducer::<ProducerOrder, OutboundPayment, _, _>::new(
-                    publisher,
-                    |event: &ProjectedEvent<ProducerOrderEvent>| {
-                        let ProducerOrderEvent::Paid { cents } = &event.event;
-                        Some(OutboundPayment { cents: *cents })
-                    },
-                );
-                ProjectionSinkHosting::new(producer_name, ProjectionOwner::SingleProcess, sink)
-                    .filter(only_orders)
-            })
-            .start(),
+            .open(),
     )
     .await
     .expect("topic producer app starts");
-
-    let sink_ref = producer_app.projection_sink::<_, _>();
-    let committed = within(
-        producer_app
-            .entity::<ProducerOrder, _>("ord-1")
-            .handle(PayOrder(55)),
+    let producer_orders = within(producer_app.entity(ProducerOrder.family(orders_family)))
+        .await
+        .expect("topic producer app starts");
+    let sink_ref = within(
+        producer_app.topic_producer(
+            TopicProducerHosting::new(producer_name, ProjectionOwner::SingleProcess, topic)
+                .publisher(TopicPublisherConfig::ephemeral()),
+            &producer_orders,
+            |event: &ProjectedEvent<ProducerOrderEvent>| {
+                let ProducerOrderEvent::Paid { cents } = &event.event;
+                Some(OutboundPayment { cents: *cents })
+            },
+        ),
     )
     .await
-    .expect("order payment commits");
+    .expect("topic producer app starts");
+    let producer_app = within(producer_app.ready())
+        .await
+        .expect("topic producer app starts");
+
+    let committed = within(producer_orders.get("ord-1").handle(PayOrder(55)))
+        .await
+        .expect("order payment commits");
     assert_eq!(
         committed,
         Decision::Changed(ProducerOrderState { total: 55 })
@@ -2344,21 +2379,16 @@ async fn red_witness_trap_13_topic_producer_publishes_pre_start_backlog_after_me
 
     // Seed a pre-start backlog event into `InMemoryStore` before the meshed App starts.
     let shared_store = Store::new(InMemoryStore::new());
-    let seeder = within(
-        App::new()
-            .store(shared_store.clone())
-            .actor(ProducerOrder.family(orders_family.clone()))
-            .start(),
-    )
-    .await
-    .expect("seeder app starts");
-    let seeded = within(
-        seeder
-            .entity::<ProducerOrder, _>("ord-backlog")
-            .handle(PayOrder(42)),
-    )
-    .await
-    .expect("backlog event commits");
+    let mut seeder = within(App::begin().store(shared_store.clone()).open())
+        .await
+        .expect("seeder app starts");
+    let producer_orders = within(seeder.entity(ProducerOrder.family(orders_family.clone())))
+        .await
+        .expect("seeder app starts");
+    let seeder = within(seeder.ready()).await.expect("seeder app starts");
+    let seeded = within(producer_orders.get("ord-backlog").handle(PayOrder(42)))
+        .await
+        .expect("backlog event commits");
     assert_eq!(seeded, Decision::Changed(ProducerOrderState { total: 42 }));
     within(seeder.shutdown()).await.expect("seeder shuts down");
 
@@ -2379,40 +2409,41 @@ async fn red_witness_trap_13_topic_producer_publishes_pre_start_backlog_after_me
         pause_topic_publish: None,
     };
 
-    let only_orders = ProjectionStreamFilter::Families([orders_family.clone()].into());
-    let pub_app = within(
-        App::new()
+    let mut pub_app = within(
+        App::begin()
             .store(shared_store)
             .test_identity(pub_id)
-            .actor(ProducerOrder.family(orders_family.clone()))
-            .topic_publisher::<TopicEvent<OutboundPayment>>(
-                topic.clone(),
-                TopicPublisherConfig::replayable().with_subscriber_gate(
-                    TopicSubscriberGate::verified_with_replay(
-                        TopicReplayCapacity::new(16).expect("valid replay cap"),
-                    ),
-                ),
-            )
-            .projection_sink_with(move |started| {
-                let publisher = started.topic_publisher::<TopicEvent<OutboundPayment>, _>();
-                let sink = TopicProducer::<ProducerOrder, OutboundPayment, _, _>::new(
-                    publisher,
-                    |event: &ProjectedEvent<ProducerOrderEvent>| {
-                        let ProducerOrderEvent::Paid { cents } = &event.event;
-                        Some(OutboundPayment { cents: *cents })
-                    },
-                );
-                ProjectionSinkHosting::new(
-                    producer_name.clone(),
-                    ProjectionOwner::SingleProcess,
-                    sink,
-                )
-                .filter(only_orders)
-            })
-            .start(),
+            .open(),
     )
     .await
     .expect("meshed producer app starts");
+    let pub_orders = within(pub_app.entity(ProducerOrder.family(orders_family.clone())))
+        .await
+        .expect("meshed producer app starts");
+    within(
+        pub_app.topic_producer(
+            TopicProducerHosting::new(
+                producer_name.clone(),
+                ProjectionOwner::SingleProcess,
+                topic.clone(),
+            )
+            .publisher(TopicPublisherConfig::replayable().with_subscriber_gate(
+                TopicSubscriberGate::verified_with_replay(
+                    TopicReplayCapacity::new(16).expect("valid replay cap"),
+                ),
+            )),
+            &pub_orders,
+            |event: &ProjectedEvent<ProducerOrderEvent>| {
+                let ProducerOrderEvent::Paid { cents } = &event.event;
+                Some(OutboundPayment { cents: *cents })
+            },
+        ),
+    )
+    .await
+    .expect("meshed producer app starts");
+    let pub_app = within(pub_app.ready())
+        .await
+        .expect("meshed producer app starts");
 
     let sub_id = SimulatedMeshIdentity::new(
         witness_node(WITNESS_SUB_AID),
@@ -2421,16 +2452,18 @@ async fn red_witness_trap_13_topic_producer_publishes_pre_start_backlog_after_me
         WITNESS_SECRET,
     )
     .with_topic_authority(authority);
-    let sub_app = within(
-        App::new()
-            .test_identity(sub_id)
-            .actor(WitnessTopicOwner)
-            .start(),
-    )
-    .await
-    .expect("subscriber app starts");
+    let mut sub_app = within(App::begin().test_identity(sub_id).open())
+        .await
+        .expect("subscriber app starts");
+    within(sub_app.actor(WitnessTopicOwner))
+        .await
+        .expect("subscriber app starts");
+    let sub_control = sub_app.mesh_control();
+    let sub_app = within(sub_app.ready())
+        .await
+        .expect("subscriber app starts");
 
-    let admission = within(sub_app.request_topic_subscription_admission(
+    let admission = within(sub_control.request_topic_subscription_admission(
         &witness_node(WITNESS_PUB_AID),
         &topic,
         None,
@@ -2572,10 +2605,15 @@ async fn loop2_reattack_trap_08_09_stash_mixed_pipe_then_reclose_and_periodic() 
         },
     );
 
-    let app = within(App::new().actor(periodic).start())
+    let mut app = within(App::begin().open())
         .await
         .expect("mixed periodic stashing actor starts");
-    let actor: ActorRef<MixedReplayPeriodicActor> = app.actor();
+    let actor = within(app.actor(periodic))
+        .await
+        .expect("mixed periodic stashing actor starts");
+    let app = within(app.ready())
+        .await
+        .expect("mixed periodic stashing actor starts");
 
     // Confirm `.every()` ticks run while the actor is closed without releasing stashed calls.
     within(async {
@@ -2736,41 +2774,43 @@ async fn loop2_reattack_trap_07_concurrent_mixed_valid_and_rejected_topic_publis
     .with_wire_limits(tight_limits)
     .with_topic_authority(authority);
 
-    let pub_app = within(
-        App::new()
-            .test_identity(pub_id)
-            .actor(WitnessTopicOwner)
-            .start(),
-    )
-    .await
-    .expect("publisher app starts");
-    let sub_app = within(
-        App::new()
-            .test_identity(sub_id)
-            .actor(WitnessTopicOwner)
-            .start(),
-    )
-    .await
-    .expect("subscriber app starts");
+    let mut pub_app = within(App::begin().test_identity(pub_id).open())
+        .await
+        .expect("publisher app starts");
+    let pub_owner = within(pub_app.actor(WitnessTopicOwner))
+        .await
+        .expect("publisher app starts");
+    let pub_topics = pub_app.topics();
+    let pub_app = within(pub_app.ready()).await.expect("publisher app starts");
+    let mut sub_app = within(App::begin().test_identity(sub_id).open())
+        .await
+        .expect("subscriber app starts");
+    let sub_owner = within(sub_app.actor(WitnessTopicOwner))
+        .await
+        .expect("subscriber app starts");
+    let sub_topics = sub_app.topics();
+    let sub_app = within(sub_app.ready())
+        .await
+        .expect("subscriber app starts");
 
     let publisher = Arc::new(
-        within(
-            pub_app.topic_publisher::<WitnessTopicOwner, WitnessNote, _>(
-                topic.clone(),
-                TopicPublisherConfig::replayable().with_subscriber_gate(
-                    TopicSubscriberGate::verified_with_replay(
-                        TopicReplayCapacity::new(128).expect("valid replay cap"),
-                    ),
+        within(pub_topics.publisher::<WitnessTopicOwner, WitnessNote>(
+            &pub_owner,
+            topic.clone(),
+            TopicPublisherConfig::replayable().with_subscriber_gate(
+                TopicSubscriberGate::verified_with_replay(
+                    TopicReplayCapacity::new(128).expect("valid replay cap"),
                 ),
             ),
-        )
+        ))
         .await
         .expect("replayable publisher opens"),
     );
 
     let checkpoints = Arc::new(InMemoryTopicCheckpoints::standard());
     let mut subscriber = within(
-        sub_app.replayable_topic_subscriber::<WitnessTopicOwner, WitnessNote, _, _>(
+        sub_topics.replayable_subscriber::<WitnessTopicOwner, WitnessNote, _>(
+            &sub_owner,
             topic,
             TopicSubscriberConfig::standard(),
             checkpoints,

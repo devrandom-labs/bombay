@@ -25,7 +25,7 @@ use super::answer::{Answer, CallReply, SyncPublish};
 use super::custody::NodeVitalSigns;
 use super::inspect::ActorNodeKind;
 use super::pool_job::settle_each;
-use super::registration::{StartRegistration, Started, StartupRefusal};
+use super::registration::{ActorRegistration, StartRegistration, Started, StartupRefusal};
 use super::root::{Outermost, start_root_with_host};
 use super::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
 use super::{Custody, actor_name};
@@ -53,7 +53,9 @@ pub type FlowOf<Actor> = fn(&MessageOf<Actor>) -> <Actor as FlowCalls>::Flow;
 ///
 /// An attempt through [`calls::try_tell`](crate::calls::try_tell) or
 /// [`LocalClient::try_send`] does not wait for the limiter's decision, so a
-/// throttled attempt is not reported.
+/// throttled attempt is not reported. An attempt within its rate reaches the
+/// actor's mailbox: the limiter waits for room there, and refuses attempts with
+/// [`LocalTrySendError::Full`] while its own mailbox is full.
 ///
 /// The limiter is one actor in front of the registered one. A shutdown report
 /// lists both.
@@ -203,7 +205,7 @@ impl<Part, Call, Target, Select> Behavior for RateGate<Part, Call, Target, Selec
 where
     Part: Clone + Eq + Hash + Send + 'static,
     Call: Send + 'static,
-    Target: AttemptTarget<Call>,
+    Target: RoutedTarget<Call>,
     Select: Fn(&Call) -> Part + Send + Sync + 'static,
 {
     type Protocol = GateProtocol<Call, Target>;
@@ -251,11 +253,9 @@ where
             };
             Some(Answer::publishing(RefusedRequest { request, error }))
         });
-        let admitted = deliveries.into_iter().map(|delivery| {
-            Answer::publishing(AdmittedRequest {
-                request: delivery.message,
-            })
-        });
+        let admitted = deliveries
+            .into_iter()
+            .map(|delivery| admitted_request(delivery.message));
         Ok(Actions::send(InterpreterRequests::new(
             admitted.chain(refused).collect(),
         )))
@@ -285,26 +285,19 @@ impl<Call: Send + 'static, Target: Send> SyncPublish for UnpartitionedRequest<Ca
     }
 }
 
-/// One admitted request, answered or submitted outside the transition.
-struct AdmittedRequest<Call, Target> {
-    request: GateRequest<Call, Target>,
-}
-
-impl<Call, Target> SyncPublish for AdmittedRequest<Call, Target>
+/// Answer or submit one admitted request outside the transition.
+fn admitted_request<Call, Target>(request: GateRequest<Call, Target>) -> Answer
 where
     Call: Send + 'static,
-    Target: AttemptTarget<Call>,
+    Target: RoutedTarget<Call>,
 {
-    fn publish(self) {
-        match self.request {
-            GateRequest::Ask {
-                submission,
-                mut reply,
-            } => reply.publish_now(GateAnswer::Admitted(submission)),
-            // The attempt ended when the limiter took it, so nobody waits for
-            // what became of it.
-            GateRequest::Forward { submission, target } => drop(target.try_submit(submission)),
-        }
+    match request {
+        GateRequest::Ask { submission, reply } => reply.respond(GateAnswer::Admitted(submission)),
+        // The caller was told that its attempt was taken, so the limiter waits
+        // for room. Its own mailbox fills meanwhile and refuses later attempts.
+        GateRequest::Forward { submission, target } => Answer::effect(async move {
+            drop(target.submit(submission).await);
+        }),
     }
 }
 
@@ -336,7 +329,7 @@ impl<Call, Target> Clone for RateRoute<Call, Target> {
 impl<Call, Target> RateRoute<Call, Target>
 where
     Call: Send + 'static,
-    Target: AttemptTarget<Call>,
+    Target: RoutedTarget<Call>,
 {
     /// Start the limiter in front of the started actor `A`.
     pub(crate) async fn start<A, Part, Select>(
@@ -452,7 +445,7 @@ impl<Call, Target> Gated<Call, Target> {
 impl<Call, Target> AttemptTarget<Call> for Gated<Call, Target>
 where
     Call: Send + 'static,
-    Target: AttemptTarget<Call> + Clone,
+    Target: RoutedTarget<Call> + Clone,
 {
     fn try_submit(&self, submission: CallSubmission<Call>) -> Result<(), LocalTrySendError<Call>> {
         self.limiter.forward(submission, self.target.clone())
@@ -472,7 +465,7 @@ where
     }
 }
 
-impl<Target, Part, Select> StartRegistration for RateLimited<Target, Select>
+impl<Target, Part, Select> ActorRegistration for RateLimited<Target, Select>
 where
     Target: StartRegistration,
     ProtocolOf<Target::Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
@@ -480,7 +473,15 @@ where
     Select: Fn(&MessageOf<Target::Actor>) -> Part + Send + Sync + 'static,
 {
     type Actor = Target::Actor;
+}
 
+impl<Target, Part, Select> StartRegistration for RateLimited<Target, Select>
+where
+    Target: StartRegistration,
+    ProtocolOf<Target::Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
+    Part: Clone + Eq + Hash + Send + 'static,
+    Select: Fn(&MessageOf<Target::Actor>) -> Part + Send + Sync + 'static,
+{
     fn check(&self) -> Result<(), StartupRefusal> {
         self.target.check()
     }

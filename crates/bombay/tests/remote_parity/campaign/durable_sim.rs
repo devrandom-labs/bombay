@@ -13,7 +13,7 @@ use std::io;
 use std::sync::Arc;
 
 use bombay_durable_drivers::memory::InMemoryStore;
-use mnesis_store::{JsonCodec, RawEventStore, Store};
+use mnesis_store::{RawEventStore, Store};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder, Runtime};
@@ -21,9 +21,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::sleep;
 
-use crate::application::{App, HostedAggregate, RunningApp};
+use crate::application::{App, RunningApp};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence};
-use crate::durable::{ConfiguredStore, Decision, EntityRef, Handled, Namespace, StoreConfig};
+use crate::durable::{Decision, Entities, EntityRef, Handled, Namespace, StoreConfig};
 use crate::ports::identity::{
     DeploymentId, NodeAid, OperationPermission, ProofSubject, ProtocolName, RequestBinding,
     TenantId,
@@ -181,10 +181,6 @@ pub(super) enum DurableSimObservation {
 }
 
 type Observed<'step, 'network> = &'step mut HostStep<'network, DurableSimObservation>;
-type LedgerApp<Ledger, Codec> = RunningApp<
-    (HostedAggregate<Ledger, InMemoryStore, Codec>, ()),
-    ConfiguredStore<InMemoryStore, Codec>,
->;
 type RecipientEntity = SubjectEntity;
 
 /// Run `future` to its end in one host turn. It never waits for a packet or for the clock.
@@ -350,7 +346,7 @@ struct OpenRequest {
 }
 
 struct OriginHost {
-    _app: LedgerApp<OriginLedger, JsonCodec>,
+    _app: RunningApp,
     entity: EntityRef<OriginLedger>,
     store: Store<InMemoryStore>,
     namespace: Namespace,
@@ -400,13 +396,17 @@ impl ActiveDrain {
 impl OriginHost {
     async fn boot(store: Store<InMemoryStore>, endpoint: &Endpoint) -> Self {
         let namespace = ledger_namespace(sim_deployment(), ORIGIN_FAMILY, endpoint.node());
-        let app = App::new()
+        let mut app = App::begin()
             .store(StoreConfig::new(store.clone()).namespace(namespace.clone()))
-            .actor(OriginLedger.namespace(namespace.clone()))
-            .start()
+            .open()
             .await
             .expect("the origin application starts");
-        let entity = app.entity::<OriginLedger, _>(LEDGER_ID);
+        let entities = app
+            .entity(OriginLedger.namespace(namespace.clone()))
+            .await
+            .expect("the origin application starts");
+        let app = app.ready().await.expect("the origin application starts");
+        let entity = entities.get(LEDGER_ID);
         let (sender, outbound) = mpsc::channel(PACKET_LIMIT.get());
         Self {
             _app: app,
@@ -652,7 +652,8 @@ enum LedgerRequest {
 }
 
 struct RecipientHost {
-    app: LedgerApp<RecipientLedger, CampaignCodec>,
+    _app: RunningApp,
+    entities: Entities<RecipientLedger>,
     entity: RecipientEntity,
     wakes: WakeHost<InMemoryStore>,
     dedup: RecipientDedup,
@@ -667,19 +668,24 @@ impl RecipientHost {
         release: CodecRelease,
     ) -> Self {
         let namespace = ledger_namespace(sim_deployment(), RECIPIENT_FAMILY, endpoint.node());
-        let app = App::new()
+        let mut app = App::begin()
             .store(
                 StoreConfig::new(store.clone())
                     .codec(CampaignCodec::new(release))
                     .namespace(namespace.clone()),
             )
-            .actor(RecipientLedger.namespace(namespace.clone()))
-            .start()
+            .open()
             .await
             .expect("the recipient application starts");
-        let entity = app.entity::<RecipientLedger, _>(LEDGER_ID);
+        let entities = app
+            .entity(RecipientLedger.namespace(namespace.clone()))
+            .await
+            .expect("the recipient application starts");
+        let app = app.ready().await.expect("the recipient application starts");
+        let entity = entities.get(LEDGER_ID);
         Self {
-            app,
+            _app: app,
+            entities,
             entity,
             wakes: WakeHost {
                 store,
@@ -787,7 +793,7 @@ impl RecipientHost {
     /// live host does when anything but a campaign quarantine stops the ledger.
     async fn credit(&self, direct: DirectCredit, step: Observed<'_, '_>) -> Option<LedgerReply> {
         let DirectCredit { credit, subject } = direct;
-        let entity = self.app.entity::<RecipientLedger, _>(subject_id(subject));
+        let entity = self.entities.get(subject_id(subject));
         let reply = match credit_subject(&entity, credit).await {
             Ok(reply) => reply,
             Err(error) => {
@@ -815,7 +821,7 @@ impl RecipientHost {
 
     /// Run one production queue cycle at the authority time of the recovery.
     async fn drain_wakes(&self, subject: WakeSubject, step: Observed<'_, '_>) {
-        let entity = self.app.entity::<RecipientLedger, _>(subject_id(subject));
+        let entity = self.entities.get(subject_id(subject));
         let now = PersistentTimestamp::from_unix_millis(C06_RECOVERED_AT_MS);
         let drain = self.wakes.drain(entity, subject, now).await;
         for wake in drain.woken {

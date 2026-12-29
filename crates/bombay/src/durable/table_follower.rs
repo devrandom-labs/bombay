@@ -25,10 +25,12 @@ use super::projection::worker::{FollowEnd, FollowError, FollowGoal, ProjectionFa
 use super::projection::{CheckpointId, ProjectionSchemaPolicy, ProjectionStatus};
 use super::projection_sink::{
     LIVE_SKIPPED_CHECKPOINT_CADENCE, LoadedCursor, LogItem, MAX_SINK_BATCH, NextLogStep,
-    ProjectionProgress, SinkPublication, SinkRef, await_with_log, load_raw_cursor, next_log_step,
+    ProjectionProgress, SinkPublication, SinkRef, StoredCursor, await_with_log, next_log_step,
 };
 use super::retry::Backoff;
-use super::table_projection::{DeclaredTableSpec, PreRebuildMask, TableProjectionBackend};
+use super::table_projection::{
+    DeclaredTableSpec, PreRebuildMask, ProjectionLeader, ProjectionLease, TableProjectionBackend,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -37,16 +39,6 @@ use super::table_projection::{DeclaredTableSpec, PreRebuildMask, TableProjection
 struct UncheckpointedTableNotEmpty {
     projection: Box<str>,
     table: &'static str,
-}
-
-/// When positions of skipped events reach the stored checkpoint of a live follower.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SkippedCheckpoint {
-    /// Only once enough of them have accumulated.
-    ByCount,
-    /// Also once the oldest of them has waited this long, whether or not the log
-    /// is quiet: someone is waiting for the checkpoint to pass a position.
-    Within(Duration),
 }
 
 /// What to do about a slice whose table preconditions failed again.
@@ -75,7 +67,10 @@ pub(crate) struct PlannedSlice {
 pub(crate) trait TablePlan: Send + Sync + 'static {
     type Staged: Send + Sync + 'static;
 
-    const SKIPPED: SkippedCheckpoint;
+    /// How long the position of a skipped event may wait to reach the stored checkpoint of a
+    /// live follower, whether or not the log is quiet: a replica or a recipient that reads the
+    /// checkpoint waits for it to pass a position. Many of them reach it sooner.
+    const SKIPPED_LIMIT: Duration;
 
     /// Decode one event, or `None` when this plan has no use for it.
     fn stage(
@@ -115,7 +110,43 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> FollowedTables<Plan, Back
         &self,
         policy: ProjectionSchemaPolicy,
     ) -> Result<LoadedCursor<Backend::AllPosition>, Setback> {
-        let cursor = self.load_cursor(policy).await?;
+        self.vetted(self.stored().await?.under(policy)?, policy)
+            .await
+    }
+
+    /// As [`Self::load`], for a checkpoint that a lease guards. Replicas of several schemas
+    /// share it while an application is upgraded, so one of a later schema is never rebuilt.
+    async fn load_elected(&self) -> Result<LoadedCursor<Backend::AllPosition>, Setback> {
+        let policy = self.schema_policy;
+        let stored = self.stored().await?;
+        let policy = match stored {
+            StoredCursor::OtherSchema {
+                stored, requested, ..
+            } if stored > requested => ProjectionSchemaPolicy::FailClosed,
+            StoredCursor::Current(_) | StoredCursor::OtherSchema { .. } => policy,
+        };
+        self.vetted(stored.under(policy)?, policy).await
+    }
+
+    async fn stored(&self) -> Result<StoredCursor<Backend::AllPosition>, Setback> {
+        StoredCursor::read(&self.store, &self.checkpoint, self.schema_version).await
+    }
+
+    /// Whether the checkpoint is of a later schema and this replica would rebuild it as its own.
+    fn is_outdated_by(&self, stored: &StoredCursor<Backend::AllPosition>) -> bool {
+        self.schema_policy == ProjectionSchemaPolicy::RebuildOnMismatch
+            && matches!(
+                stored,
+                StoredCursor::OtherSchema { stored, requested, .. } if stored > requested
+            )
+    }
+
+    /// `cursor`, unless it is a first one and the derived tables hold rows already.
+    async fn vetted(
+        &self,
+        cursor: LoadedCursor<Backend::AllPosition>,
+        policy: ProjectionSchemaPolicy,
+    ) -> Result<LoadedCursor<Backend::AllPosition>, Setback> {
         if cursor.expected_revision.is_some() {
             return Ok(cursor);
         }
@@ -123,7 +154,7 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> FollowedTables<Plan, Back
             if self.holds_rows(table).await? {
                 // A peer sharing this checkpoint may have committed the first one,
                 // together with those rows, in the meantime.
-                let peer = self.load_cursor(policy).await?;
+                let peer = self.stored().await?.under(policy)?;
                 if peer.expected_revision.is_some() {
                     return Ok(peer);
                 }
@@ -135,13 +166,6 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> FollowedTables<Plan, Back
             }
         }
         Ok(cursor)
-    }
-
-    async fn load_cursor(
-        &self,
-        policy: ProjectionSchemaPolicy,
-    ) -> Result<LoadedCursor<Backend::AllPosition>, Setback> {
-        load_raw_cursor(&self.store, &self.checkpoint, self.schema_version, policy).await
     }
 
     async fn holds_rows(&self, table: &DeclaredTableSpec) -> Result<bool, Setback> {
@@ -191,6 +215,8 @@ pub(crate) struct TableFollower<Plan, Backend: TableProjectionBackend> {
     publication: SinkPublication<Backend::AllPosition>,
     progress: ProjectionProgress,
     backoff: Backoff,
+    /// Elects the replica that follows, when several share the checkpoint.
+    lease: Option<ProjectionLease>,
 }
 
 impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backend> {
@@ -224,7 +250,14 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
                 applied_batches: 0,
             },
             backoff: store_backoff(),
+            lease: None,
         }
+    }
+
+    /// Follow only while this replica holds `lease`.
+    pub(crate) fn elected_by(mut self, lease: ProjectionLease) -> Self {
+        self.lease = Some(lease);
+        self
     }
 
     pub(crate) fn sink_ref<Reader>(&self) -> SinkRef<Reader> {
@@ -236,7 +269,7 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
         goal: FollowGoal,
         stop: Pin<&mut Stop>,
     ) -> Result<FollowEnd, ProjectionFailure> {
-        let followed = AssertUnwindSafe(self.follow_through_setbacks(goal, stop))
+        let followed = AssertUnwindSafe(self.follow_elected(goal, stop))
             .catch_unwind()
             .await
             .unwrap_or_else(|payload| Err(ProjectionFailure::worker_panicked(&*payload)));
@@ -246,22 +279,182 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
         followed
     }
 
+    /// Follow while this replica is elected, and stand by while another one is.
+    ///
+    /// Before the live tail is reached a standby counts as having reached it: the shared
+    /// tables are kept up to date by the elected replica.
+    async fn follow_elected<Stop: Future<Output = ()> + Send>(
+        &mut self,
+        goal: FollowGoal,
+        mut stop: Pin<&mut Stop>,
+    ) -> Result<FollowEnd, ProjectionFailure> {
+        if self.lease.is_none() {
+            return self.follow_through_setbacks(goal, stop).await;
+        }
+        loop {
+            match self.await_election(goal, stop.as_mut()).await {
+                Ok(Election::Won) => {}
+                Ok(Election::StandingBy) => return Ok(FollowEnd::ReachedLiveTail),
+                Ok(Election::StopRequested) => return Ok(FollowEnd::StopRequested),
+                Err(failure) => {
+                    self.resign().await;
+                    return Err(failure);
+                }
+            }
+            match self.follow_through_setbacks(goal, stop.as_mut()).await {
+                Ok(FollowEnd::ReachedLiveTail) if self.leader() == ProjectionLeader::Another => {}
+                Ok(FollowEnd::ReachedLiveTail) => return Ok(FollowEnd::ReachedLiveTail),
+                end @ (Ok(FollowEnd::StopRequested) | Err(_)) => {
+                    self.resign().await;
+                    return end;
+                }
+            }
+        }
+    }
+
+    fn leader(&self) -> ProjectionLeader {
+        self.lease
+            .as_ref()
+            .map_or(ProjectionLeader::ThisReplica, ProjectionLease::leader)
+    }
+
+    /// Claim or renew the lease.
+    async fn campaign(&mut self) -> Result<ProjectionLeader, Setback> {
+        match &mut self.lease {
+            Some(lease) => lease.campaign(&self.followed.store).await,
+            None => Ok(ProjectionLeader::ThisReplica),
+        }
+    }
+
+    async fn resign(&mut self) {
+        if let Some(lease) = &mut self.lease {
+            // Otherwise the lease expires, and another replica only waits longer.
+            let _resigned_or_expires = lease.resign(&self.followed.store).await;
+        }
+    }
+
+    /// Wait until this replica is elected and its position is the stored one.
+    async fn await_election<Stop: Future<Output = ()> + Send>(
+        &mut self,
+        goal: FollowGoal,
+        mut stop: Pin<&mut Stop>,
+    ) -> Result<Election, ProjectionFailure> {
+        loop {
+            let looked = tokio::select! {
+                biased;
+                () = stop.as_mut() => return Ok(Election::StopRequested),
+                looked = self.look_at_election() => looked,
+            };
+            let wait = match looked {
+                Ok(ProjectionLeader::ThisReplica) => return Ok(Election::Won),
+                Ok(ProjectionLeader::Another) => {
+                    if self.progress.status != ProjectionStatus::Standby {
+                        self.progress.status = ProjectionStatus::Standby;
+                        self.publication.publish(self.progress);
+                    }
+                    if goal == FollowGoal::LiveTail {
+                        return Ok(Election::StandingBy);
+                    }
+                    self.backoff.succeeded();
+                    self.standby_pause()
+                }
+                Err(Setback::Conflict | Setback::Refused) => self.backoff.failed(),
+                Err(Setback::Failed(failure)) => return Err(failure),
+            };
+            tokio::select! {
+                biased;
+                () = stop.as_mut() => return Ok(Election::StopRequested),
+                Some(reply) = self.publication.catch_up_rx.recv() => {
+                    let admitted = self
+                        .publication
+                        .admit_waiter(
+                            &self.followed.store,
+                            self.cursor.observed.as_ref(),
+                            self.progress,
+                            reply,
+                        )
+                        .await;
+                    admitted?;
+                }
+                () = sleep(wait) => {}
+            }
+        }
+    }
+
+    fn standby_pause(&self) -> Duration {
+        let retry = self
+            .lease
+            .as_ref()
+            .map_or(WATCHED_STANDBY, ProjectionLease::retry_every);
+        if self.publication.has_waiters() {
+            retry.min(WATCHED_STANDBY)
+        } else {
+            retry
+        }
+    }
+
+    /// Ask for the lease, and read how far the projection got.
+    async fn look_at_election(&mut self) -> Result<ProjectionLeader, Setback> {
+        let stored = self.followed.stored().await?;
+        // A replica of an earlier schema leaves the tables to one that can go on with them.
+        if self.followed.is_outdated_by(&stored) {
+            self.resign().await;
+            self.stand_at(LoadedCursor::unread());
+            return Ok(ProjectionLeader::Another);
+        }
+        let leader = self.campaign().await?;
+        self.stand_at(match (leader, stored) {
+            // While this replica holds the lease no other one writes, so only now is the
+            // checkpoint final, and it may also be replaced when it is of another schema.
+            (ProjectionLeader::ThisReplica, _) => self.followed.load_elected().await?,
+            (ProjectionLeader::Another, StoredCursor::Current(cursor)) => {
+                self.followed
+                    .vetted(cursor, self.followed.schema_policy)
+                    .await?
+            }
+            // Its schema concerns only the replica that writes it. How far it got is unknown.
+            (ProjectionLeader::Another, StoredCursor::OtherSchema { .. }) => LoadedCursor::unread(),
+        });
+        if leader == ProjectionLeader::ThisReplica
+            && self.progress.status == ProjectionStatus::Standby
+        {
+            self.progress.status = ProjectionStatus::CatchingUp;
+            self.publication.publish(self.progress);
+        }
+        Ok(leader)
+    }
+
+    /// Go on from `cursor`.
+    fn stand_at(&mut self, cursor: LoadedCursor<Backend::AllPosition>) {
+        self.cursor = cursor;
+        self.last_seen = self.cursor.observed;
+        self.forget_skips();
+        self.publication
+            .satisfy_reached(self.cursor.observed.as_ref(), self.progress);
+    }
+
     async fn follow_through_setbacks<Stop: Future<Output = ()> + Send>(
         &mut self,
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
     ) -> Result<FollowEnd, ProjectionFailure> {
-        // Only startup may discard a checkpoint of another schema: two running
-        // processes with different schemas would rebuild over each other.
+        // Without a lease only startup may discard a checkpoint of another schema: two
+        // running processes with different schemas would rebuild over each other.
         let policy = match goal {
             FollowGoal::LiveTail => self.followed.schema_policy,
             FollowGoal::StopRequest => ProjectionSchemaPolicy::FailClosed,
         };
+        let shared = self.lease.is_some();
         loop {
             match self.follow_once(goal, stop.as_mut()).await {
                 Ok(end) => return Ok(end),
                 Err(Setback::Failed(failure)) => return Err(failure),
-                Err(Setback::Conflict | Setback::Refused) => {}
+                Err(Setback::Conflict) => {
+                    if self.deposed().await? == Deposed::Yes {
+                        return Ok(FollowEnd::ReachedLiveTail);
+                    }
+                }
+                Err(Setback::Refused) => {}
             }
             if self.progress.status == ProjectionStatus::Live {
                 self.progress.status = ProjectionStatus::Reloading;
@@ -271,9 +464,14 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
                 return Ok(FollowEnd::StopRequested);
             }
             let followed = &self.followed;
-            let reloaded =
-                load_until_answered(|| followed.load(policy), &mut self.backoff, stop.as_mut())
-                    .await?;
+            let reload = async || {
+                if shared {
+                    followed.load_elected().await
+                } else {
+                    followed.load(policy).await
+                }
+            };
+            let reloaded = load_until_answered(reload, &mut self.backoff, stop.as_mut()).await?;
             let Some(cursor) = reloaded else {
                 return Ok(FollowEnd::StopRequested);
             };
@@ -281,6 +479,18 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
             self.last_seen = self.cursor.observed;
             self.forget_skips();
         }
+    }
+
+    /// Whether a lost race means that another replica was elected.
+    async fn deposed(&mut self) -> Result<Deposed, ProjectionFailure> {
+        if let Err(Setback::Failed(failure)) = self.campaign().await {
+            return Err(failure);
+        }
+        // A lease that could not be asked for still guards the next commit.
+        Ok(match self.leader() {
+            ProjectionLeader::ThisReplica => Deposed::No,
+            ProjectionLeader::Another => Deposed::Yes,
+        })
     }
 
     async fn follow_once<Stop: Future<Output = ()> + Send>(
@@ -318,6 +528,7 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
         };
         loop {
             let skips_due = self.skips_due();
+            let renewal_due = self.lease.as_ref().and_then(ProjectionLease::renew_at);
             let item = tokio::select! {
                 biased;
                 () = stop.as_mut() => return Ok(FollowEnd::StopRequested),
@@ -331,6 +542,13 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
                         reply,
                     );
                     await_with_log(log.as_mut(), &mut buffered, admitted).await?;
+                    continue;
+                }
+                () = reached(renewal_due) => {
+                    let renewed = await_with_log(log.as_mut(), &mut buffered, self.campaign());
+                    if renewed.await? == ProjectionLeader::Another {
+                        return Err(Setback::Conflict);
+                    }
                     continue;
                 }
                 item = next_log_step(log.as_mut(), &mut buffered) => item,
@@ -499,14 +717,11 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
         Ok(())
     }
 
-    /// When the skipped positions must be stored, for a plan that sets a limit.
+    /// When the skipped positions must be stored.
     fn skips_due(&self) -> Option<Instant> {
-        let SkippedCheckpoint::Within(limit) = Plan::SKIPPED else {
-            return None;
-        };
         self.skipped_since
             .filter(|_| self.progress.status == ProjectionStatus::Live)
-            .and_then(|since| since.checked_add(limit))
+            .and_then(|since| since.checked_add(Plan::SKIPPED_LIMIT))
     }
 
     fn skips_are_due(&self) -> bool {
@@ -561,19 +776,44 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
             CheckpointMode::Rebuild => self.followed.derived.iter().map(|spec| &spec.key).collect(),
             CheckpointMode::Advance => Vec::new(),
         };
+        let elected = match &self.lease {
+            Some(lease) => match lease.precondition().map_err(ProjectionFailure::read_side)? {
+                Some(elected) => Some(elected),
+                None => return Err(CommitRefusal::Setback(Setback::Conflict)),
+            },
+            None => None,
+        };
         let scoped: Vec<ScopedTableBatch<'_>> = batches
             .iter()
             .map(|planned| ScopedTableBatch {
                 table: &planned.table,
                 batch: &planned.batch,
             })
+            .chain(elected.iter().map(|elected| ScopedTableBatch {
+                table: &elected.table,
+                batch: &elected.batch,
+            }))
             .collect();
-        let revision = self
+        let committed = self
             .followed
             .store
             .commit_checkpoint_with_tables(&self.followed.checkpoint, write, &cleared, &scoped)
-            .await
-            .map_err(CommitRefusal::from)?;
+            .await;
+        let revision = match committed {
+            Ok(revision) => revision,
+            Err(refused) => {
+                if let AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
+                    table,
+                    rejection: TableRejection::Conflict { .. },
+                }) = &refused
+                    && let Some(lease) = self.lease.as_mut().filter(|lease| lease.guards(table))
+                {
+                    lease.lost();
+                    return Err(CommitRefusal::Setback(Setback::Conflict));
+                }
+                return Err(refused.into());
+            }
+        };
         self.cursor = LoadedCursor {
             observed: Some(position),
             expected_revision: Some(revision),
@@ -587,6 +827,30 @@ impl<Plan: TablePlan, Backend: TableProjectionBackend> TableFollower<Plan, Backe
         Ok(())
     }
 }
+
+impl From<ProjectionFailure> for CommitRefusal {
+    fn from(failure: ProjectionFailure) -> Self {
+        Self::Setback(failure.into())
+    }
+}
+
+/// How a replica's wait for the lease ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Election {
+    Won,
+    StandingBy,
+    StopRequested,
+}
+
+/// Whether this replica has to stop applying.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Deposed {
+    Yes,
+    No,
+}
+
+/// How often a standby reads the shared position while someone waits for it.
+const WATCHED_STANDBY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, thiserror::Error)]
 #[error("a table plan covered {events} events, more than were staged")]

@@ -1,5 +1,5 @@
-use bombay::KeyedPooled;
-use bombay::prelude::{KeyedPoolRef, RunningApp};
+use bombay::MethodCalls;
+use bombay::prelude::{App, KeyedPoolRef, StartupError};
 
 #[derive(Clone, Default)]
 struct Counter {
@@ -23,12 +23,16 @@ impl Unregistered {
     }
 }
 
-fn registered(app: &RunningApp<(KeyedPooled<Counter, String>, ())>) {
-    let _pool: KeyedPoolRef<Counter, String> = app.keyed_pool::<Counter, String, _>();
+async fn registered() -> Result<KeyedPoolRef<Counter, String>, StartupError> {
+    let mut app = App::begin().open().await?;
+    app.actor(Counter::default().keyed_workers::<String>(2))
+        .await
 }
 
-fn unregistered_keyed_pool(app: &RunningApp<(KeyedPooled<Counter, String>, ())>) {
-    let _missing = app.keyed_pool::<Unregistered, String, _>();
+async fn unregistered_keyed_pool() -> Result<KeyedPoolRef<Unregistered, String>, StartupError> {
+    let mut app = App::begin().open().await?;
+    app.actor(Counter::default().keyed_workers::<String>(2))
+        .await
 }
 
 fn main() {}

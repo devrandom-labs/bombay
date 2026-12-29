@@ -10,10 +10,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 #[cfg(windows)]
 use tokio::signal::windows::{CtrlC, CtrlShutdown, ctrl_c, ctrl_shutdown};
 
-use super::identity::AppIdentity;
-use super::registration::StartRegistrations;
 use super::runtime::{RuntimeUnavailable, current_runtime};
-use super::{AppLifecycle, RunningApp, ShutdownError};
+use super::{RunningApp, ShutdownError};
 use crate::terminal::ShutdownReport;
 
 /// A request by the operating system or a user to stop this process.
@@ -198,11 +196,7 @@ impl<Report> SignalShutdown<Report> {
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
+impl RunningApp {
     /// Wait for an operating-system signal or for [`stopped`](Self::stopped).
     ///
     /// # Errors
@@ -221,7 +215,7 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     ///
     /// #[bombay::main]
     /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let app = App::new().start().await?;
+    ///     let app = App::begin().open().await?.ready().await?;
     ///     let trigger = app.run_until_shutdown_signal().await?;
     ///     println!("stopped by {trigger:?}");
     ///     Ok(())
@@ -284,73 +278,6 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Identity: AppIdentity> AppLifecycle<Identity> {
-    /// Wait for an operating-system signal or for [`stopped`](Self::stopped).
-    ///
-    /// # Errors
-    /// Returns [`OsSignalError`] when the process cannot listen for signals.
-    /// The application keeps running.
-    pub async fn wait_for_shutdown_signal(&self) -> Result<ShutdownTrigger, OsSignalError> {
-        Ok(OsSignalListener::bind()?.trigger(self.stopped()).await)
-    }
-
-    /// Run like [`RunningApp::run_until_shutdown_signal`].
-    ///
-    /// # Errors
-    /// Returns [`SignalShutdownError`]. The application was shut down even
-    /// when the process could not listen for signals.
-    pub async fn run_until_shutdown_signal(self) -> Result<ShutdownTrigger, SignalShutdownError> {
-        let waited = self.wait_for_shutdown_signal().await;
-        self.stop_handle().stop();
-        SignalShutdown::settle(waited, self.shutdown().await).map(|settled| settled.trigger)
-    }
-
-    /// Run like [`RunningApp::run_until_shutdown_signal_with_report`].
-    ///
-    /// # Errors
-    /// Returns [`SignalShutdownError`], which carries the report when only the
-    /// signal listener failed.
-    pub async fn run_until_shutdown_signal_with_report(
-        self,
-    ) -> Result<SignalShutdown<ShutdownReport>, SignalShutdownError<ShutdownReport>> {
-        let waited = self.wait_for_shutdown_signal().await;
-        self.stop_handle().stop();
-        SignalShutdown::settle(waited, self.shutdown_with_report().await)
-    }
-
-    /// Run like [`RunningApp::run_until_signal`].
-    ///
-    /// # Errors
-    /// Returns [`ShutdownError`] when the application does not retire cleanly.
-    pub async fn run_until_signal(
-        self,
-        signals: &mut OsSignalListener,
-    ) -> Result<ShutdownTrigger, ShutdownError> {
-        let trigger = signals.trigger(self.stopped()).await;
-        self.stop_handle().stop();
-        self.shutdown().await?;
-        Ok(trigger)
-    }
-
-    /// Run like [`RunningApp::run_until_signal_with_report`].
-    ///
-    /// # Errors
-    /// Returns [`ShutdownError`] when the application does not retire cleanly.
-    pub async fn run_until_signal_with_report(
-        self,
-        signals: &mut OsSignalListener,
-    ) -> Result<SignalShutdown<ShutdownReport>, ShutdownError> {
-        let trigger = signals.trigger(self.stopped()).await;
-        self.stop_handle().stop();
-        let report = self.shutdown_with_report().await?;
-        Ok(SignalShutdown { trigger, report })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
@@ -366,9 +293,10 @@ mod tests {
 
     #[bombay::test]
     async fn an_actor_fault_latches_the_stop_for_every_other_waiter() {
-        let app = App::new().actor(Faulting).start().await.expect("start");
-        let requested = app.custody.stop.subscribe();
-        let actor: ActorRef<Faulting> = app.actor();
+        let mut app = App::begin().open().await.expect("open");
+        let actor = app.actor(Faulting).await.expect("start");
+        let app = app.ready().await.expect("ready");
+        let requested = app.started.custody.stop.subscribe();
         let faulted = actor.fault().await;
         assert!(faulted.is_err());
         assert!(!*requested.borrow(), "a fault alone requests no stop");

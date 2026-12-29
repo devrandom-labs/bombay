@@ -1,7 +1,7 @@
 //! Layer 3 Zenoh [`JobWorker`] and inbound [`Mesh`] job responder
 //! (`ADP-08`, `C-05`, `OUT-02`, `OUT-04`, `OUT-05`).
 //!
-//! Job routes live under the mechanically disjoint `bombay/v1/<deployment>/<node>/job/<queue>`
+//! Job routes live under the mechanically disjoint `bombay/v1/mesh/node/<node>/job/<queue>`
 //! key namespace and advertise protocol `job/<queue>` with operation `deliver`
 //! (`OperationPermission::Send`). Actor routes enforce single-segment protocol names without `/`,
 //! preventing cross-protocol or gateway collisions by construction.
@@ -33,6 +33,7 @@ use crate::ports::identity::{
     RequestScope, VerificationFailure,
 };
 use crate::ports::job::{JobAttempt, JobOutcome, JobQueueSchema, JobWorker, PriorAttempt};
+use crate::shared_error::SharedError;
 
 #[cfg(test)]
 use exposure::JobAdmission;
@@ -117,19 +118,19 @@ pub enum JobTransportConfigError {
 ///
 /// The job runner records it and retries the job.
 #[derive(Debug, thiserror::Error)]
-pub enum ZenohJobError<ProviderError: Error + 'static, ResolverError: Error + 'static> {
+pub enum ZenohJobError<ResolverError: Error + 'static> {
     /// Peer resolution failed transiently before sending.
     #[error("job peer resolver failed")]
     Resolver(#[source] ResolverError),
     /// The identity provider failed to protect the outbound request before sending.
     #[error("identity provider failed to protect job request")]
-    Protection(#[source] ProviderError),
+    Protection(#[source] SharedError),
     /// The mesh session failed to dispatch the job query.
     #[error("job mesh session refused the query")]
     Transport(#[source] Box<dyn Error + Send + Sync>),
     /// The job request was sent and its outcome is unknown.
     #[error("job delivery outcome is uncertain")]
-    Uncertain(#[source] RemoteUncertainty<ProviderError>),
+    Uncertain(#[source] RemoteUncertainty),
 }
 
 /// Layer 3 Zenoh [`JobWorker`] running a queue's jobs on the peer nodes `Resolver` names,
@@ -261,7 +262,7 @@ impl<Id: MeshIdentity, Resolver> ZenohJobTransport<Id, Resolver> {
     async fn prepare_send<Q>(
         &self,
         attempt: &JobAttempt<Q::Payload>,
-    ) -> Result<JobPreparation, ZenohJobError<Id::Error, Resolver::Error>>
+    ) -> Result<JobPreparation, ZenohJobError<Resolver::Error>>
     where
         Q: JobQueueSchema,
         Resolver: JobPeerResolver<Q>,
@@ -309,7 +310,7 @@ impl<Id: MeshIdentity, Resolver> ZenohJobTransport<Id, Resolver> {
                 | RemoteCallError::Overloaded,
             ) => return Ok(JobPreparation::Unsendable),
         };
-        let Ok(send_key) = job_key(identity.deployment(), &resolved.node, queue) else {
+        let Ok(send_key) = job_key(&resolved.node, queue) else {
             return Ok(JobPreparation::Unsendable);
         };
         let wire_request = WireJobRequest::from_attempt(attempt);
@@ -349,7 +350,7 @@ impl<Id: MeshIdentity, Resolver> ZenohJobTransport<Id, Resolver> {
                 subject: ProofSubject::Request(&binding),
             })
             .await
-            .map_err(ZenohJobError::Protection)?;
+            .map_err(|cause| ZenohJobError::Protection(SharedError::new(cause)))?;
         if proof.len() > limits.proof_bytes.get() {
             return Ok(JobPreparation::Unsendable);
         }
@@ -367,7 +368,7 @@ impl<Id: MeshIdentity, Resolver> ZenohJobTransport<Id, Resolver> {
         binding: &RequestBinding,
         replies: FifoChannelHandler<Reply>,
         deadline: Instant,
-    ) -> Result<WireJobReplyOutcome, ZenohJobError<Id::Error, ResolverError>> {
+    ) -> Result<WireJobReplyOutcome, ZenohJobError<ResolverError>> {
         let identity = self.mesh.identity_ref();
         let mut first_uncertainty = None;
         let mut outcome = None;
@@ -429,6 +430,9 @@ impl<Id: MeshIdentity, Resolver> ZenohJobTransport<Id, Resolver> {
     }
 }
 
+/// How long a job waits when this node had no free slot to send it.
+const SEND_SLOT_WAIT: Duration = Duration::from_secs(1);
+
 fn bounded_job_deadline(timeout: Duration) -> Instant {
     const MAX_CALLER_WAIT: Duration = Duration::from_hours(720);
     let now = Instant::now();
@@ -442,11 +446,11 @@ where
     Q: JobQueueSchema,
     Resolver: JobPeerResolver<Q>,
 {
-    type Error = ZenohJobError<Id::Error, Resolver::Error>;
+    type Error = ZenohJobError<Resolver::Error>;
 
     async fn run(&self, attempt: JobAttempt<Q::Payload>) -> Result<JobOutcome, Self::Error> {
         let Ok(permit) = Arc::clone(self.mesh.outbound_queries_ref()).try_acquire_owned() else {
-            return Ok(JobOutcome::Retry);
+            return Ok(JobOutcome::Later(SEND_SLOT_WAIT));
         };
         let prepared = match self.prepare_send::<Q>(&attempt).await? {
             JobPreparation::Ready(prepared) => prepared,

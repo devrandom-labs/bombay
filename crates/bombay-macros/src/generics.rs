@@ -32,9 +32,6 @@ pub(crate) struct ActorGenerics {
 
 impl ActorGenerics {
     pub(crate) fn new(generics: &Generics) -> Result<Self> {
-        if let Some(lifetime) = generics.lifetimes().next() {
-            return Err(Error::new_spanned(lifetime, NOT_STATIC));
-        }
         let type_params: Vec<Ident> = generics.type_params().map(|p| p.ident.clone()).collect();
         let names = type_params
             .iter()
@@ -57,7 +54,9 @@ impl ActorGenerics {
                     let (ident, ty) = (&param.ident, &param.ty);
                     parse_quote!(const #ident: #ty)
                 }
-                GenericParam::Lifetime(_) => unreachable!("lifetime parameters were rejected"),
+                GenericParam::Lifetime(lifetime) => {
+                    return Err(Error::new_spanned(lifetime, NOT_STATIC));
+                }
             });
         }
         Ok(Self {

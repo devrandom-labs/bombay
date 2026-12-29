@@ -15,8 +15,11 @@ use bombay::{ActorFailureAssessment, RetirementAssessment};
 use templates::{Inbox, Route, admit, reply};
 
 async fn started() -> RunningApp {
-    App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    app.ready()
         .await
         .expect("an application without registrations starts")
 }

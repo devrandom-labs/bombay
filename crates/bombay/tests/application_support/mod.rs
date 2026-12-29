@@ -6,8 +6,8 @@
 )]
 
 use bombay::{
-    ActorFailureAssessment, LocalCallError, Registrations, RetirementAssessment, RunningApp,
-    ShutdownError, ShutdownReport,
+    ActorFailureAssessment, LocalCallError, RetirementAssessment, RunningApp, ShutdownError,
+    ShutdownReport,
 };
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
@@ -59,9 +59,7 @@ where
 
 /// Retire an application whose supervision recovered a failure: every actor
 /// retires established, and the recovered failure stays reported.
-pub(crate) async fn retired_after_recovery<Actors: Registrations, Store>(
-    app: RunningApp<Actors, Store>,
-) {
+pub(crate) async fn retired_after_recovery(app: RunningApp) {
     let report = retired(app).await;
     let assessment = report.assessment();
     assert_eq!(assessment.retirement(), RetirementAssessment::Established);
@@ -69,9 +67,7 @@ pub(crate) async fn retired_after_recovery<Actors: Registrations, Store>(
 }
 
 /// Shut the application down and return every actor's joined evidence.
-pub(crate) async fn retired<Actors: Registrations, Store>(
-    app: RunningApp<Actors, Store>,
-) -> ShutdownReport {
+pub(crate) async fn retired(app: RunningApp) -> ShutdownReport {
     match within(app.shutdown_with_report()).await {
         Ok(report) => report,
         Err(ShutdownError::Unjoined { actor, .. }) => {
@@ -89,9 +85,7 @@ pub(crate) async fn retired<Actors: Registrations, Store>(
 
 /// Shut the application down and require every actor to retire with
 /// established retirement and no failures.
-pub(crate) async fn retired_clean<Actors: Registrations, Store>(
-    app: RunningApp<Actors, Store>,
-) -> ShutdownReport {
+pub(crate) async fn retired_clean(app: RunningApp) -> ShutdownReport {
     let report = retired(app).await;
     for actor in report.actors() {
         let retirement = actor.retirement();

@@ -18,8 +18,8 @@ use orders::{OrderBook, PlaceOrder, router};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
-use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
+use tokio::net::TcpStream as AsyncTcpStream;
+use tokio::task::{spawn_blocking, yield_now};
 use tower::ServiceExt;
 
 fn order(order_id: u64, customer_id: u64, sku: &str, quantity: u32) -> PlaceOrder {
@@ -31,10 +31,22 @@ fn order(order_id: u64, customer_id: u64, sku: &str, quantity: u32) -> PlaceOrde
     }
 }
 
-async fn started() -> RunningApp<(OrderBook, ())> {
-    within(App::new().actor(OrderBook::default()).start())
+struct Shop {
+    app: RunningApp,
+    book: ActorRef<OrderBook>,
+}
+
+async fn started() -> Shop {
+    let mut app = within(App::begin().open())
         .await
-        .expect("the order application starts")
+        .expect("the order application starts");
+    let book = within(app.actor(OrderBook::default()))
+        .await
+        .expect("the order application starts");
+    let app = within(app.ready())
+        .await
+        .expect("the order application starts");
+    Shop { app, book }
 }
 
 /// The status and JSON body one request to `routes` produces.
@@ -111,8 +123,7 @@ fn placing_an_order_changes_only_that_order() {
 
 #[tokio::test]
 async fn order_route_admits_one_domain_command() {
-    let app = started().await;
-    let book = app.actor::<OrderBook, _>();
+    let Shop { app, book } = started().await;
     let routes = router(book.clone(), app.stop_handle());
     let request = order(41, 7, "COFFEE-1KG", 2);
 
@@ -137,8 +148,7 @@ async fn order_route_admits_one_domain_command() {
 
 #[tokio::test]
 async fn order_admission_and_shutdown_use_separate_capabilities() {
-    let app = started().await;
-    let book = app.actor::<OrderBook, _>();
+    let Shop { app, book } = started().await;
     let routes = router(book.clone(), app.stop_handle());
     let request = order(53, 11, "HTTP-CAPABILITIES", 3);
 
@@ -168,8 +178,7 @@ async fn order_admission_and_shutdown_use_separate_capabilities() {
 
 #[tokio::test]
 async fn rejected_admission_returns_the_exact_order() {
-    let app = started().await;
-    let book = app.actor::<OrderBook, _>();
+    let Shop { app, book } = started().await;
     let routes = router(book.clone(), app.stop_handle());
     let report = retired_clean(app).await;
     assert_eq!(report.actors().len(), 1);
@@ -194,21 +203,15 @@ async fn live_http_flow_reaches_the_order_book_and_stops_serving() {
         .expect("a free test port is available")
         .local_addr()
         .expect("the test port has an address");
-    let (ready, started) = oneshot::channel();
-    let serving = tokio::spawn(
-        App::new()
-            .actor(OrderBook::default())
-            .serve(address, move |app| {
-                ready
-                    .send(())
-                    .expect("the test awaits the router construction");
-                let book = app.actor::<OrderBook, _>();
-                router(book, app.stop_handle())
-            }),
-    );
-    within(started)
-        .await
-        .expect("the application starts and builds its router");
+    let Shop { app, book } = started().await;
+    let stop = app.stop_handle();
+    let serving = tokio::spawn(app.serve(address, router(book, stop)));
+    within(async {
+        while AsyncTcpStream::connect(address).await.is_err() {
+            yield_now().await;
+        }
+    })
+    .await;
 
     let request = order(101, 8, "COFFEE-FLOW", 1);
     let body = serde_json::to_string(&request).expect("order serializes");

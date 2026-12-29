@@ -1,5 +1,4 @@
-//! Nameable application lifecycle handles ([`AppLifecycle`]) and two-phase
-//! unexposed startup ([`PreparedApp`]).
+//! How an application is asked to stop, and how everything it started retires.
 
 use core::fmt;
 use core::future::{Future, IntoFuture, poll_fn};
@@ -7,391 +6,38 @@ use core::pin::Pin;
 #[cfg(feature = "durable")]
 use core::sync::atomic::Ordering as AtomicOrdering;
 use core::task::Poll;
-#[cfg(feature = "remote")]
-use std::sync::Arc;
+use core::time::Duration;
 
-#[cfg(feature = "remote")]
-use serde::Serialize;
-
-use super::actor::{ActorRef, BehaviorOf, MethodCalls, ProtocolOf, RegisteredActor};
-#[cfg(feature = "durable")]
-use super::aggregate::HasAggregate;
-use super::custody::on_runtime;
-use super::dynamic_supervisor::{DynamicSupervisorRef, HasDynamicSupervisor};
-use super::identity::{AppIdentity, CloseFailure, exposure_refused};
-use super::inspect::SupervisionTreeSnapshot;
-use super::keyed_pool::{HasKeyedPool, KeyedPoolRef};
-use super::registration::{HasActor, StartRegistrations, StartupError};
-#[cfg(feature = "remote")]
-use super::remote::Meshed;
-#[cfg(feature = "remote")]
-use super::remote_refs::{RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef};
-#[cfg(feature = "remote")]
-use super::remote_topic::HasTopicPublisher;
-use super::virtual_actors::{HasVirtualActors, VirtualActors, VirtualEntityBehavior};
-use super::{Custody, Retired, RunningApp, ShutdownError, StopHandle, Unjoined};
-use crate::address::MailAddr;
-#[cfg(feature = "durable")]
-use crate::durable::{Entities, EntityRef, Hosted, ReadOnlyEntities, ReadOnlyEntityRef};
-use crate::observe::Observation;
-#[cfg(feature = "remote")]
-use crate::ports::identity::NodeAid;
-#[cfg(feature = "remote")]
-use crate::remote_adapter::{MeshControl, RemoteRefusal, TopicPublisher};
-use crate::terminal::ShutdownReport;
-use crate::termination::{ActorFailureAssessment, RetirementAssessment, Termination};
-use behavior::Protocol;
 use tokio::sync::watch;
+use tokio::task::JoinError;
+use tokio::time::{Instant, timeout_at};
 
-/// Nameable lifecycle handle for a running application, independent of its
-/// registered `Actors` tuple type.
+use super::custody::on_runtime;
+use super::identity::{CloseFailure, MESH_LABEL, MeshClosure, MeshLease};
+use super::{Custody, Retired, Unjoined};
+use crate::address::MailAddr;
+use crate::observe::Observation;
+use crate::terminal::{AbandonedEntry, RetirementPhase, ShutdownReport};
+use crate::termination::{ActorFailureAssessment, RetirementAssessment, Termination};
+
+/// A cloneable request to stop a running application's serving loop.
 ///
-/// Obtained via [`RunningApp::into_lifecycle`] once all typed actor, entity,
-/// and topic handles have been extracted. Dropping this value without calling
-/// [`Self::shutdown`] cancels every actor without waiting for retirement.
-#[must_use = "a running application retires its actors only through shutdown"]
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-pub struct AppLifecycle<Identity: AppIdentity = ()> {
-    pub(crate) custody: Custody,
-    pub(crate) mesh: Identity::Running,
+/// Requesting a stop resolves [`RunningApp::stopped`](super::RunningApp::stopped); it does
+/// not itself shut any actor down.
+#[derive(Clone, Debug)]
+pub struct StopHandle {
+    requested: watch::Sender<bool>,
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Identity: AppIdentity> AppLifecycle<Identity> {
-    /// A cloneable handle that requests this application's stop.
-    #[must_use]
-    pub fn stop_handle(&self) -> StopHandle {
-        StopHandle {
-            requested: self.custody.stop.clone(),
-        }
+impl StopHandle {
+    pub(crate) const fn latching(requested: watch::Sender<bool>) -> Self {
+        Self { requested }
     }
 
-    /// Wait until a [`StopHandle`] requests a stop or any registered actor terminates.
-    pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Identity> {
-        self.custody.shutdown_signal().resolved()
-    }
-
-    /// Read every started actor and entity family as one point-in-time
-    /// [`SupervisionTreeSnapshot`], like [`RunningApp::inspect`].
-    #[must_use]
-    pub fn inspect(&self) -> SupervisionTreeSnapshot {
-        self.custody.inspect()
-    }
-
-    /// A cloneable [`ShutdownSignal`] that resolves like [`Self::stopped`].
-    #[must_use]
-    pub fn shutdown_signal(&self) -> ShutdownSignal {
-        self.custody.shutdown_signal()
-    }
-
-    /// Obtain the runtime [`MeshControl`] handle for dynamic endpoint probing
-    /// and immediate principal or topic-subscriber eviction (`B11`, `B18`).
-    #[cfg(feature = "remote")]
-    #[must_use]
-    pub fn mesh_control(&self) -> MeshControl<<Identity as Meshed>::Id>
-    where
-        Identity: Meshed,
-    {
-        MeshControl::new(Arc::clone(Identity::mesh(&self.mesh)))
-    }
-
-    /// Request shutdown of every actor in reverse registration order and join
-    /// each before requesting the next.
-    ///
-    /// With an identity, every exposed route is withdrawn and its accepted calls
-    /// answered before any actor retires. The mesh session closes after the last
-    /// one did, so an actor still reaches its peers while it retires.
-    ///
-    /// # Errors
-    /// Returns [`ShutdownError::Unjoined`] or [`ShutdownError::Unclean`].
-    pub async fn shutdown(self) -> Result<(), ShutdownError> {
-        shutdown_parts::<Identity>(self.custody, self.mesh).await
-    }
-
-    /// Shut down like [`Self::shutdown`] and return every actor's joined
-    /// evidence, including failures, for the caller to judge.
-    ///
-    /// # Errors
-    /// Returns [`ShutdownError::Unjoined`] or, with the `remote` feature,
-    /// `ShutdownError::Mesh`.
-    pub async fn shutdown_with_report(self) -> Result<ShutdownReport, ShutdownError> {
-        shutdown_parts_with_report::<Identity>(self.custody, self.mesh).await
-    }
-}
-
-impl<Identity: AppIdentity> fmt::Debug for AppLifecycle<Identity> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_list()
-            .entries(self.custody.actor_names())
-            .finish()
-    }
-}
-
-/// An application whose local actors, durable entities, and declarative topic
-/// publishers have started, but whose `.expose()` / `.expose_keyed()` remote
-/// mesh routes have **not** yet been declared or advertised.
-///
-/// Returned by [`App::start_unexposed`](super::App::start_unexposed) so callers
-/// can complete durable reconciliation, warm caches, or verify local state
-/// before accepting inbound mesh RPCs via [`Self::expose_mesh`].
-#[must_use = "call expose_mesh to advertise routes or shutdown to retire cleanly"]
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-pub struct PreparedApp<Actors: StartRegistrations = (), Store = (), Identity: AppIdentity = ()> {
-    pub(crate) inner: RunningApp<Actors, Store, Identity>,
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity>
-    PreparedApp<Actors, Store, Identity>
-{
-    /// Declare every exposed registration's mesh routes and publish discovery
-    /// advertisements, transitioning into a live [`RunningApp`].
-    ///
-    /// If a stop was already requested or a registered actor has already
-    /// terminated before exposure, or if route declaration or discovery fails,
-    /// the mesh is closed and all started actors are retired and joined before
-    /// returning [`StartupError`].
-    ///
-    /// # Errors
-    /// Returns [`StartupError::Stopped`] if the application was stopped or an
-    /// actor terminated before exposure, or, with the `remote` feature,
-    /// `StartupError::Mesh` if route exposure or discovery fails.
-    pub async fn expose_mesh(self) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
-        let stopped = if *self.inner.custody.stop.borrow() {
-            Some("PreparedApp")
-        } else {
-            self.inner.custody.first_terminated()
-        };
-        if let Some(actor) = stopped {
-            let RunningApp { custody, mesh, .. } = self.inner;
-            let RetiredApplication { retired, .. } =
-                retire_application::<Identity>(custody, mesh).await;
-            return Err(StartupError::Stopped {
-                actor,
-                started: retired.into_report(),
-            });
-        }
-        expose_started(self.inner).await
-    }
-
-    /// Wait until a [`StopHandle`] requests a stop or any registered actor
-    /// terminates while this application is still unexposed.
-    pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Actors, Store, Identity> {
-        self.inner.stopped()
-    }
-
-    /// Read every started actor and entity family as one point-in-time
-    /// [`SupervisionTreeSnapshot`] while this application is still unexposed.
-    #[must_use]
-    pub fn inspect(&self) -> SupervisionTreeSnapshot {
-        self.inner.inspect()
-    }
-
-    /// A cloneable [`ShutdownSignal`] that resolves like [`Self::stopped`] and stays
-    /// valid once the routes are exposed.
-    #[must_use]
-    pub fn shutdown_signal(&self) -> ShutdownSignal {
-        self.inner.shutdown_signal()
-    }
-
-    /// Obtain the typed [`ActorRef`] of registered actor `A`.
-    #[must_use]
-    pub fn actor<A, Index>(&self) -> ActorRef<A>
-    where
-        A: RegisteredActor,
-        Actors: HasActor<A, Index>,
-    {
-        self.inner.actor::<A, Index>()
-    }
-
-    /// Obtain the typed [`KeyedPoolRef`] of a registered keyed pool.
-    #[must_use]
-    pub fn keyed_pool<A, Key, Index>(&self) -> KeyedPoolRef<A, Key>
-    where
-        A: MethodCalls + RegisteredActor,
-        Key: Ord + core::hash::Hash + Clone + Send + Sync + 'static,
-        Actors: HasKeyedPool<A, Key, Index>,
-    {
-        self.inner.keyed_pool::<A, Key, Index>()
-    }
-
-    /// Obtain the typed [`DynamicSupervisorRef`] of a registered dynamic supervisor.
-    #[must_use]
-    pub fn dynamic_supervisor<Child, Key, Index>(&self) -> DynamicSupervisorRef<Child, Key>
-    where
-        Child: RegisteredActor,
-        ProtocolOf<Child>: Protocol<Addr = MailAddr>,
-        Key: Clone + Ord + fmt::Debug + Send + Sync + 'static,
-        Actors: HasDynamicSupervisor<Child, Key, Index>,
-    {
-        self.inner.dynamic_supervisor::<Child, Key, Index>()
-    }
-
-    /// Obtain the typed [`VirtualActors`] handle of a registered virtual-actor family.
-    #[allow(
-        private_bounds,
-        reason = "virtual actor behaviors must be launchable on the application runtime"
-    )]
-    #[must_use]
-    pub fn virtual_actors<A, Key, Index>(
-        &self,
-    ) -> VirtualActors<A, Key, <Actors as HasVirtualActors<A, Key, Index>>::Factory>
-    where
-        A: RegisteredActor,
-        ProtocolOf<A>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
-        Key: Clone + Eq + core::hash::Hash + Send + Sync + 'static,
-        BehaviorOf<A>: VirtualEntityBehavior,
-        Actors: HasVirtualActors<A, Key, Index>,
-    {
-        self.inner.virtual_actors::<A, Key, Index>()
-    }
-
-    /// Obtain the cloneable [`StopHandle`] for this prepared application.
-    #[must_use]
-    pub fn stop_handle(&self) -> StopHandle {
-        self.inner.stop_handle()
-    }
-
-    /// Obtain the runtime [`MeshControl`] handle before remote routes are exposed.
-    #[cfg(feature = "remote")]
-    #[must_use]
-    pub fn mesh_control(&self) -> MeshControl<<Identity as Meshed>::Id>
-    where
-        Identity: Meshed,
-    {
-        self.inner.mesh_control()
-    }
-
-    /// Obtain a typed [`RemoteRef`] to actor `A` on `peer` before local routes are exposed.
-    #[cfg(feature = "remote")]
-    #[must_use]
-    pub fn remote<A: RemoteProtocol>(&self, peer: NodeAid) -> RemoteRef<A, <Identity as Meshed>::Id>
-    where
-        Identity: Meshed,
-    {
-        self.inner.remote::<A>(peer)
-    }
-
-    /// Obtain a typed [`RemoteFanOutRef`] across `peers` before local routes are exposed.
-    ///
-    /// # Errors
-    /// Returns [`RemoteRefusal::Query`] if `peers` is empty, contains duplicates,
-    /// or exceeds `max_fan_out_responders`.
-    #[cfg(feature = "remote")]
-    pub fn remote_fan_out<A: RemoteFanOutProtocol>(
-        &self,
-        peers: Vec<NodeAid>,
-    ) -> Result<RemoteFanOutRef<A, <Identity as Meshed>::Id>, RemoteRefusal>
-    where
-        Identity: Meshed,
-    {
-        self.inner.remote_fan_out::<A>(peers)
-    }
-
-    /// Obtain a declaratively registered [`TopicPublisher`] opened before exposure.
-    #[cfg(feature = "remote")]
-    #[must_use]
-    pub fn registered_topic_publisher<Payload, Index>(
-        &self,
-    ) -> Arc<TopicPublisher<Payload, <Identity as Meshed>::Id>>
-    where
-        Identity: Meshed,
-        Payload: Serialize + Send + Sync + 'static,
-        Actors: HasTopicPublisher<Payload, <Identity as Meshed>::Id, Index>,
-    {
-        self.inner.registered_topic_publisher::<Payload, Index>()
-    }
-
-    /// Shut down this prepared application without ever exposing remote mesh routes.
-    ///
-    /// # Errors
-    /// Returns [`ShutdownError::Unjoined`] or [`ShutdownError::Unclean`].
-    pub async fn shutdown(self) -> Result<(), ShutdownError> {
-        self.inner.shutdown().await
-    }
-
-    /// Shut down like [`Self::shutdown`] and return the complete [`ShutdownReport`].
-    ///
-    /// # Errors
-    /// Returns [`ShutdownError::Unjoined`] or, with the `remote` feature,
-    /// `ShutdownError::Mesh`.
-    pub async fn shutdown_with_report(self) -> Result<ShutdownReport, ShutdownError> {
-        self.inner.shutdown_with_report().await
-    }
-}
-
-#[cfg(feature = "durable")]
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors, Store, Identity> PreparedApp<Actors, Store, Identity>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    /// Obtain the writable [`Entities`] family handle for aggregate `A`.
-    #[must_use]
-    pub fn entities<A, Index>(&self) -> Entities<A>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.inner.entities::<A, Index>()
-    }
-
-    /// Obtain the [`ReadOnlyEntities`] family handle for aggregate `A`.
-    #[must_use]
-    pub fn entities_read_only<A, Index>(&self) -> ReadOnlyEntities<A>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.inner.entities_read_only::<A, Index>()
-    }
-
-    /// Obtain the writable [`EntityRef`] for `id`.
-    #[must_use]
-    pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.inner.entity::<A, Index>(id)
-    }
-
-    /// Obtain the [`ReadOnlyEntityRef`] for `id`.
-    #[must_use]
-    pub fn entity_read_only<A, Index>(&self, id: impl Into<A::Id>) -> ReadOnlyEntityRef<A>
-    where
-        A: Hosted,
-        Actors: HasAggregate<A, Index>,
-    {
-        self.inner.entity_read_only::<A, Index>(id)
-    }
-}
-
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> fmt::Debug
-    for PreparedApp<Actors, Store, Identity>
-{
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_list()
-            .entries(self.inner.custody.actor_names())
-            .finish()
+    /// Request the stop. The request is latched: every waiter, earlier or
+    /// later, observes it.
+    pub fn stop(&self) {
+        self.requested.send_replace(true);
     }
 }
 
@@ -399,8 +45,9 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> fmt::Debug
 ///
 /// Resolves once a [`StopHandle`] requests a stop, any registered actor terminates, or
 /// the application itself is gone. It keeps no actor alive and stops none; the owner of
-/// the application still calls [`RunningApp::shutdown`]. A signal taken from a
-/// [`StartupContext`](super::StartupContext) also observes the actors that start later.
+/// the application still calls [`RunningApp::shutdown`](super::RunningApp::shutdown). A
+/// signal taken from an [`OpenApp`](super::OpenApp) also observes the actors that start
+/// later.
 #[derive(Clone)]
 pub struct ShutdownSignal {
     requested: watch::Receiver<bool>,
@@ -480,108 +127,217 @@ async fn any_terminated(mut published: watch::Receiver<Vec<Observation<Terminati
     }
 }
 
+/// Everything one application has started, retired as one.
+pub(crate) struct StartedApp {
+    pub(crate) custody: Custody,
+    pub(crate) mesh: Option<MeshLease>,
+}
+
 /// What a retired application left: its actors' evidence, and whether its mesh
 /// closed.
-struct RetiredApplication {
-    retired: Retired,
+pub(crate) struct RetiredApplication {
+    pub(crate) retired: Retired,
     closed: Result<(), CloseFailure>,
+    /// A hosted store had failed closed before the retirement began.
+    store: StoreStanding,
 }
 
-/// Withdraw every route, retire everything that was started, then close the
-/// mesh: a follower still publishes, and an attempt still calls its peer, until
-/// it has retired.
-async fn retire_application<Identity: AppIdentity>(
-    custody: Custody,
-    mut mesh: Identity::Running,
-) -> RetiredApplication {
-    let runtime = custody.runtime();
-    on_runtime(runtime.clone(), Identity::withdraw(&mut mesh)).await;
-    let retired = custody.retire().await;
-    let closed = on_runtime(runtime, Identity::close(mesh)).await;
-    RetiredApplication { retired, closed }
-}
-
-/// Declare every route of a started application, then let the sinks that wait
-/// for the routes catch up. A refusal retires the application.
-pub(crate) async fn expose_started<Actors, Store, Identity>(
-    mut app: RunningApp<Actors, Store, Identity>,
-) -> Result<RunningApp<Actors, Store, Identity>, StartupError>
-where
-    Actors: StartRegistrations,
-    Identity: AppIdentity,
-{
-    if let Err(refusal) = Identity::expose::<Actors>(&mut app.mesh, &app.actors).await {
-        // The startup error reports the refusal; a close failure after it
-        // changes nothing the caller can act on.
-        let RetiredApplication { retired, .. } =
-            retire_application::<Identity>(app.custody, app.mesh).await;
-        return Err(exposure_refused(refusal, retired));
-    }
+/// Whether a hosted store failed closed while the application ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreStanding {
+    Sound,
     #[cfg(feature = "durable")]
-    if let Err(refusal) = app.custody.release_held_sinks().await {
-        let RetiredApplication { retired, .. } =
-            retire_application::<Identity>(app.custody, app.mesh).await;
-        return Err(refusal.after_retiring(retired));
-    }
-    Ok(app)
+    Faulted,
 }
 
-pub(crate) async fn shutdown_parts<Identity: AppIdentity>(
-    custody: Custody,
-    mesh: Identity::Running,
-) -> Result<(), ShutdownError> {
-    #[cfg(feature = "durable")]
-    let store_faulted = custody.store_faulted.load(AtomicOrdering::Acquire);
-    #[cfg(not(feature = "durable"))]
-    let store_faulted = false;
-    let RetiredApplication { retired, closed } =
-        retire_application::<Identity>(custody, mesh).await;
-    let Retired {
-        report,
-        unjoined,
-        internal_failures,
-    } = retired;
-    if let Some(Unjoined { actor, error, .. }) = unjoined {
-        return Err(ShutdownError::Unjoined {
-            actor,
-            error,
-            report,
-        });
-    }
-    if let Err(error) = closed {
-        return Err(ShutdownError::mesh(error, report));
-    }
-    let assessment = report.assessment();
-    if !store_faulted
-        && report.abandoned().is_empty()
-        && internal_failures == ActorFailureAssessment::NoFailuresFound
-        && assessment.retirement() == RetirementAssessment::Established
-        && assessment.failures() == ActorFailureAssessment::NoFailuresFound
-    {
-        Ok(())
-    } else {
-        Err(ShutdownError::Unclean { report })
+impl StoreStanding {
+    fn of(custody: &Custody) -> Self {
+        #[cfg(feature = "durable")]
+        if custody.store_faulted.load(AtomicOrdering::Acquire) {
+            return Self::Faulted;
+        }
+        #[cfg(not(feature = "durable"))]
+        let _without_a_store = custody;
+        Self::Sound
     }
 }
 
-pub(crate) async fn shutdown_parts_with_report<Identity: AppIdentity>(
-    custody: Custody,
-    mesh: Identity::Running,
-) -> Result<ShutdownReport, ShutdownError> {
-    let RetiredApplication { retired, closed } =
-        retire_application::<Identity>(custody, mesh).await;
-    let Retired {
-        report,
-        unjoined,
-        internal_failures: _,
-    } = retired;
-    match (unjoined, closed) {
-        (Some(Unjoined { actor, error, .. }), _) => Err(ShutdownError::Unjoined {
-            actor,
-            error,
-            report,
-        }),
-        (None, Err(error)) => Err(ShutdownError::mesh(error, report)),
-        (None, Ok(())) => Ok(report),
+/// The least time a mesh has to close its session. Everything the session served has retired
+/// by then, so this may exceed the budget, which an earlier phase can have used up.
+const MESH_CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+impl StartedApp {
+    /// Withdraw every route, retire everything that was started, then close the
+    /// mesh: a follower still publishes, and an attempt still calls its peer, until
+    /// it has retired.
+    ///
+    /// A mesh still answering a call when its share of the budget ends is cut instead.
+    pub(crate) async fn retire(self) -> RetiredApplication {
+        let Self { custody, mesh } = self;
+        let store = StoreStanding::of(&custody);
+        let runtime = custody.runtime();
+        let deadlines = custody.deadlines();
+        let withdrawn = match &mesh {
+            None => Ok(()),
+            Some(mesh) => {
+                on_runtime(runtime.clone(), async {
+                    timeout_at(deadlines.withdrawal, mesh.withdraw()).await
+                })
+                .await
+            }
+        };
+        let mut retired = custody.retire_by(deadlines).await;
+        let Some(mesh) = mesh else {
+            return RetiredApplication {
+                retired,
+                closed: Ok(()),
+                store,
+            };
+        };
+        let closure = on_runtime(runtime, async {
+            let latest = deadlines.total.max(Instant::now() + MESH_CLOSE_GRACE);
+            if withdrawn.is_ok() {
+                timeout_at(latest, mesh.close()).await
+            } else {
+                timeout_at(latest, mesh.cut()).await
+            }
+        })
+        .await;
+        if withdrawn.is_err() || closure.is_err() {
+            retired
+                .report
+                .abandon(AbandonedEntry::new(MESH_LABEL, RetirementPhase::Mesh, 0));
+        }
+        let closed = match closure {
+            Ok(MeshClosure { closed, custodian }) => {
+                retired.internal_failures = retired.internal_failures.combine(custodian);
+                closed
+            }
+            // The report names the mesh, and dropping its lease cut the session.
+            Err(_elapsed) => Ok(()),
+        };
+        RetiredApplication {
+            retired,
+            closed,
+            store,
+        }
+    }
+
+    /// When a retirement that begins now ends at the latest.
+    pub(crate) fn retires_by(&self) -> Instant {
+        let total = self.custody.deadlines().total;
+        total.checked_add(MESH_CLOSE_GRACE).unwrap_or(total)
+    }
+
+    /// Retire everything, and report anything that did not retire cleanly.
+    pub(crate) async fn shutdown(self) -> Result<(), ShutdownError> {
+        self.retire().await.into_outcome()
+    }
+
+    /// Retire everything, and leave the judgement of the evidence to the caller.
+    pub(crate) async fn shutdown_with_report(self) -> Result<ShutdownReport, ShutdownError> {
+        self.retire().await.into_report()
+    }
+}
+
+impl RetiredApplication {
+    /// Report anything that did not retire cleanly.
+    pub(crate) fn into_outcome(self) -> Result<(), ShutdownError> {
+        let internal_failures = self.retired.internal_failures;
+        let store = self.store;
+        let report = self.into_report()?;
+        let assessment = report.assessment();
+        if store == StoreStanding::Sound
+            && report.abandoned().is_empty()
+            && internal_failures == ActorFailureAssessment::NoFailuresFound
+            && assessment.retirement() == RetirementAssessment::Established
+            && assessment.failures() == ActorFailureAssessment::NoFailuresFound
+        {
+            Ok(())
+        } else {
+            Err(ShutdownError::Unclean { report })
+        }
+    }
+
+    /// Leave the judgement of the evidence to the caller.
+    pub(crate) fn into_report(self) -> Result<ShutdownReport, ShutdownError> {
+        let Self {
+            retired:
+                Retired {
+                    report,
+                    unjoined,
+                    internal_failures: _,
+                },
+            closed,
+            store: _,
+        } = self;
+        match (unjoined, closed) {
+            (Some(Unjoined { actor, error, .. }), _) => Err(ShutdownError::Unjoined {
+                actor,
+                error,
+                report,
+            }),
+            (None, Err(error)) => Err(ShutdownError::mesh(error, report)),
+            (None, Ok(())) => Ok(report),
+        }
+    }
+}
+
+/// Why a running application did not shut down cleanly.
+#[derive(Debug, thiserror::Error)]
+pub enum ShutdownError {
+    /// The runtime lost an actor's join before any retirement evidence existed.
+    #[error("actor `{actor}` could not be joined and left no retirement evidence")]
+    Unjoined {
+        /// The registered actor's type name.
+        actor: &'static str,
+        /// The runtime's original join failure.
+        #[source]
+        error: JoinError,
+        /// Every actor's evidence, including the unjoined actor's incomplete row.
+        report: ShutdownReport,
+    },
+    /// An actor retired with failures or without established retirement.
+    #[error("the application retired with failures or without established retirement")]
+    Unclean {
+        /// Every actor's joined evidence.
+        report: ShutdownReport,
+    },
+    /// The mesh did not withdraw an exposed route or close its session; every
+    /// actor still retired.
+    #[cfg(feature = "remote")]
+    #[error("the mesh did not withdraw or close cleanly")]
+    Mesh {
+        /// The first withdrawal or close failure.
+        #[source]
+        error: crate::remote_adapter::MeshCloseError,
+        /// Every actor's joined evidence.
+        report: ShutdownReport,
+    },
+}
+
+impl ShutdownError {
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "without `remote` no mesh can fail to close"
+        )
+    )]
+    fn mesh(
+        error: CloseFailure,
+        #[cfg_attr(
+            not(feature = "remote"),
+            expect(
+                unused_variables,
+                reason = "without `remote` no mesh can fail to close"
+            )
+        )]
+        report: ShutdownReport,
+    ) -> Self {
+        #[cfg(feature = "remote")]
+        return Self::Mesh { error, report };
+        #[cfg(not(feature = "remote"))]
+        match error {}
     }
 }

@@ -1,4 +1,4 @@
-//! Card #903 witness invoking production `ConfiguredIdentity::expose`: a startup refused after
+//! Card #903 witness invoking production `OpenedMesh::publish_or_abandon`: a startup refused after
 //! `AcquireOnStart` drains every declared route while its grant is still held, releases the grant
 //! only afterwards, and reports the drained route's failure from `close` (Law 2).
 #![allow(
@@ -8,6 +8,7 @@
 
 use core::num::NonZeroU64;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tokio::sync::oneshot;
@@ -20,10 +21,8 @@ use tokio::time::timeout;
 )]
 mod network_support;
 
-use network_support::certificates::{Holder, deployment_roots, endpoints};
-
-use super::{ConfiguredIdentity, MeshNode};
-use crate::application::identity::AppIdentity;
+use super::OpenedMesh;
+use crate::application::mesh_pool::{HeldRoutes, MeshNode};
 use crate::local::placement_memory::InMemoryPlacementAuthority;
 use crate::local::static_membership::StaticMembership;
 use crate::ports::identity::{
@@ -35,12 +34,15 @@ use crate::ports::placement::{
     OwnedPlacementPolicy, Ownership, OwnershipEpoch, PlacementAuthorityPort, PlacementMode,
     PlacementScope, ReplicationMode, Resources,
 };
+use crate::remote::ConnectionEndpoints;
 use crate::remote::{
     AuthorizationRefusal, ForwardingConfig, MeshCloseError, MeshStartupError, Network,
     PlacedMeshConfig, PlacedMeshIdentity, PlacedProtocolBinding, StartupPlacementMode,
 };
+use crate::remote_adapter::test_actor_key as actor_key;
+use crate::remote_adapter::test_pool::pooled;
 use crate::remote_adapter::{
-    Exposure, ForwardingMode, Mesh, Retaining, RouteCompleteness, actor_key, retaining,
+    Exposure, ForwardingMode, Mesh, Retaining, RouteCompleteness, retaining,
 };
 use crate::testing::SimulatedMeshIdentity;
 
@@ -111,7 +113,7 @@ async fn observing_exposure(
     node: &NodeAid,
     authority: &Arc<InMemoryPlacementAuthority>,
 ) -> (Exposure, oneshot::Receiver<Ownership>) {
-    let key = actor_key(&deployment(), node, "Draining").unwrap();
+    let key = actor_key(node, "Draining").unwrap();
     let Retaining { queryable, .. } = retaining(&mesh.session, key, RouteCompleteness::Incomplete)
         .await
         .unwrap();
@@ -136,12 +138,8 @@ async fn a_refused_startup_drains_its_routes_before_releasing_its_grant() {
             .unwrap();
         let authority = Arc::new(InMemoryPlacementAuthority::standard(membership));
         let network = Network::peer(
-            Some(endpoints(
-                &Holder::Recipient,
-                vec!["localhost:0".to_owned()],
-            )),
+            Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
             None,
-            deployment_roots(),
         );
         let identity = PlacedMeshIdentity::new(
             SimulatedMeshIdentity::new(node.clone(), deployment(), network, 7).deny_advertisement(),
@@ -163,15 +161,20 @@ async fn a_refused_startup_drains_its_routes_before_releasing_its_grant() {
         .unwrap();
         let epoch = OwnershipEpoch::new(NonZeroU64::MIN);
         let (exposure, observed) = observing_exposure(&mesh, &node, &authority).await;
-        let mut running = MeshNode {
+        let mut opened = OpenedMesh {
+            outbound: pooled(&mesh),
             mesh,
-            exposures: vec![exposure],
+            pool: None,
             forwarding: ForwardingMode::Enabled(ForwardingConfig::standard()),
-            withdraw_failure: None,
+            protocols: BTreeMap::new(),
+            pending: Vec::new(),
+        };
+        let mut routes = HeldRoutes {
+            exposures: vec![exposure],
+            failure: None,
         };
 
-        let refused =
-            <ConfiguredIdentity<Placed> as AppIdentity>::expose::<()>(&mut running, &()).await;
+        let refused = opened.publish_or_abandon(Vec::new(), &mut routes).await;
 
         assert!(
             matches!(
@@ -187,7 +190,12 @@ async fn a_refused_startup_drains_its_routes_before_releasing_its_grant() {
         };
         assert_eq!(lease.epoch(), epoch);
         assert_eq!(ownership(&authority).await, Ownership::Vacant(epoch));
-        let closed = <ConfiguredIdentity<Placed> as AppIdentity>::close(running).await;
+        let closed = MeshNode {
+            mesh: Arc::clone(opened.mesh()),
+            routes,
+        }
+        .close()
+        .await;
         assert!(
             matches!(closed, Err(MeshCloseError::Serving(_))),
             "close must report the drained route's failure, got {closed:?}"

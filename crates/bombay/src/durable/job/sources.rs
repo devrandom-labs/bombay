@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use mnesis::{DomainEvent, EventOf};
 use mnesis_store::{OwningCodec, PersistedEnvelope, StreamKey};
 
-use super::super::mnesis_port::{Streams, resolve_aggregate_partition};
+use super::super::mnesis_port::Streams;
 use super::super::namespace::StreamAddressing;
 use super::super::projection::worker::ProjectionFailure;
 use super::super::projection::{StreamSelection, family_partition};
@@ -42,20 +42,29 @@ pub trait JobSource<Q: JobQueueSchema>: Send + Sync + 'static {
     ) -> impl IntoIterator<Item = JobChange<Q>>;
 }
 
+/// Where a source finds the streams of its aggregate.
+#[derive(Clone, Debug)]
+pub(super) enum FedStreams {
+    /// The partition a hosted family writes.
+    Hosted(StreamAddressing),
+    /// The partition of a saga's family, which is hosted after the queue it feeds.
+    Family(ProtocolName),
+}
+
 /// One source of a queue: `Source` reads the events of aggregate `A`.
 ///
 /// Built by [`JobQueueHosting::fed_by`](super::JobQueueHosting::fed_by); it appears only in
 /// the type of a configured hosting.
 pub struct FedBy<A, Source> {
-    family: Option<ProtocolName>,
+    streams: FedStreams,
     source: Source,
     aggregate: PhantomData<fn() -> A>,
 }
 
 impl<A, Source> FedBy<A, Source> {
-    pub(super) const fn new(family: Option<ProtocolName>, source: Source) -> Self {
+    pub(super) const fn new(streams: FedStreams, source: Source) -> Self {
         Self {
-            family,
+            streams,
             source,
             aggregate: PhantomData,
         }
@@ -67,7 +76,7 @@ impl<A, Source> fmt::Debug for FedBy<A, Source> {
         formatter
             .debug_struct("FedBy")
             .field("aggregate", &type_name::<A>())
-            .field("family", &self.family)
+            .field("streams", &self.streams)
             .finish_non_exhaustive()
     }
 }
@@ -115,12 +124,9 @@ where
     Rest: JobSources<Q, Codec>,
 {
     fn partitions<Authority>(&self, streams: &Streams<Authority>) -> Vec<StreamAddressing> {
-        let own = match &self.0.family {
-            Some(family) => family_partition(streams, family),
-            None => match resolve_aggregate_partition(streams, None, None) {
-                (Some(namespace), _) => StreamAddressing::Namespaced(namespace),
-                (None, _) => StreamAddressing::Dedicated,
-            },
+        let own = match &self.0.streams {
+            FedStreams::Hosted(addressing) => addressing.clone(),
+            FedStreams::Family(family) => family_partition(streams, family),
         };
         let mut partitions = vec![own];
         partitions.extend(self.1.partitions(streams));

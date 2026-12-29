@@ -1,5 +1,5 @@
 //! Checkpointed read models folded from an application's event store
-//! ([`App::projection`](crate::App::projection)).
+//! ([`OpenApp::projection`](crate::OpenApp::projection)).
 //!
 //! A [`Projector`] is a pure fold. Bombay follows the store's `$all` log for it,
 //! keeps its state and position in one durable checkpoint, and shares the
@@ -62,6 +62,10 @@ pub enum ProjectionStatus {
     /// Another writer replaced the checkpoint; the projection is folding again
     /// from the stored one.
     Reloading,
+    /// Another replica applies the projection, and this one is ready to take over. Only
+    /// [`TableProjectionOwner::ClusterLease`](super::TableProjectionOwner::ClusterLease)
+    /// elects a replica.
+    Standby,
     /// The projection stopped; [`ProjectionRef::failure`] holds the cause.
     Failed,
 }
@@ -147,7 +151,7 @@ where
 {
 }
 
-/// Configuration of one projection for [`App::projection`](crate::App::projection).
+/// Configuration of one projection for [`OpenApp::projection`](crate::OpenApp::projection).
 ///
 /// Each published [`ProjectionView`] clones the state once, so keep a large read
 /// model cheap to clone.
@@ -213,7 +217,7 @@ impl<P: Projector<State: Clone>> ProjectionHosting<P> {
     ///
     /// When a checkpoint's encoded state exceeds `max_bytes`, the projection
     /// stops with [`ProjectionStatus::Failed`] without tripping store-fault
-    /// escalation. Use [`App::table_projection`](crate::App::table_projection)
+    /// escalation. Use [`OpenApp::table_projection`](crate::OpenApp::table_projection)
     /// for unbounded disk-backed secondary indexes.
     #[must_use]
     pub const fn max_state_bytes(mut self, max_bytes: NonZeroUsize) -> Self {

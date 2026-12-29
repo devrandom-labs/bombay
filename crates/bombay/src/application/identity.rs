@@ -1,16 +1,19 @@
-//! What an application's identity opens at start and closes at shutdown.
+//! What an application's identity opens, serves and exposes.
 
 use core::future::{Future, ready};
 #[cfg(feature = "durable")]
 use std::sync::Arc;
 
-use super::Retired;
+use super::registration::{StartupError, StartupRefusal};
+use super::{Custody, Retired};
 #[cfg(feature = "durable")]
-use super::registration::StartupRefusal;
-use super::registration::{StartRegistrations, StartupError};
+use crate::durable::sharding::ShardGroups;
 #[cfg(feature = "durable")]
 use crate::entity::HostIdentity;
+use crate::termination::ActorFailureAssessment;
 
+#[cfg(feature = "remote")]
+pub(crate) use super::mesh_pool::MeshLease;
 /// Why a mesh did not withdraw and close; uninhabited without `remote`.
 #[cfg(feature = "remote")]
 pub(crate) type CloseFailure = crate::remote_adapter::MeshCloseError;
@@ -24,56 +27,90 @@ pub(crate) type ExposeFailure = crate::remote_adapter::MeshStartupError;
 #[cfg(not(feature = "remote"))]
 pub(crate) type ExposeFailure = core::convert::Infallible;
 
+/// An application's hold on its running mesh; uninhabited without `remote`.
+#[cfg(not(feature = "remote"))]
+pub(crate) enum MeshLease {}
+
+#[cfg(not(feature = "remote"))]
+impl MeshLease {
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "an uninhabited lease has nothing to await"
+    )]
+    pub(crate) async fn withdraw(&self) {
+        match *self {}
+    }
+
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "an uninhabited lease has nothing to await"
+    )]
+    pub(crate) async fn close(self) -> MeshClosure {
+        match self {}
+    }
+
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "an uninhabited lease has nothing to await"
+    )]
+    pub(crate) async fn cut(self) -> MeshClosure {
+        match self {}
+    }
+}
+
+/// The name of an application's mesh in its shutdown evidence.
+pub(crate) const MESH_LABEL: &str = "MeshCustodian";
+
+/// What closing a mesh left.
+pub(crate) struct MeshClosure {
+    pub(crate) closed: Result<(), CloseFailure>,
+    /// How the custodian that hosted the mesh retired.
+    pub(crate) custodian: ActorFailureAssessment,
+}
+
+/// The identity of an [`App`](super::App) that joins no mesh.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoIdentity;
+
 /// An application's identity: none, or with `remote` a configured mesh identity.
 pub(crate) trait AppIdentity: Send + 'static {
-    /// What the started application keeps until shutdown.
-    type Running: Send + Sync + 'static;
+    /// What an open application keeps until its routes are declared.
+    type Opened: Send + 'static;
 
     /// Open whatever this identity runs, before any actor starts.
-    fn open(self) -> impl Future<Output = Result<Self::Running, StartupError>> + Send;
+    fn open(self) -> impl Future<Output = Result<Self::Opened, StartupError>> + Send;
 
     /// The placement identity hosted aggregate families write under.
     #[cfg(feature = "durable")]
-    fn host_identity(running: &Self::Running) -> Option<Arc<HostIdentity>>;
+    fn host_identity(opened: &Self::Opened) -> Option<Arc<HostIdentity>>;
 
-    /// Optional fail-closed discovery withdrawal trigger for fatal store faults (`B5`).
+    /// Hand the opened identity to a custodian of its own, which sends the application's
+    /// outbound calls and closes the mesh. A refusal closes it before returning.
+    fn host<'a>(
+        opened: &'a mut Self::Opened,
+        custody: &'a mut Custody,
+    ) -> impl Future<Output = Result<Option<MeshLease>, StartupRefusal>> + Send + 'a;
+
+    /// Let the other nodes of this application's shard groups reach it, once every family
+    /// joined its group.
     #[cfg(feature = "durable")]
-    fn fault_withdraw_hook(
-        _running: &Self::Running,
-        _custody: &mut super::Custody,
-    ) -> impl Future<Output = Result<Option<tokio::sync::mpsc::Sender<()>>, StartupRefusal>> + Send
-    {
-        ready(Ok(None))
-    }
+    fn expose_shards(opened: &mut Self::Opened, groups: &ShardGroups)
+    -> Result<(), StartupRefusal>;
 
-    /// Mark whether exposure is deferred (`App::start_unexposed`), refusing
-    /// dynamic verified topic admission gates until `expose` runs.
-    fn set_exposure_deferred(_running: &Self::Running, _deferred: bool) {}
-
-    /// Declare every exposed registration's route, once all actors started.
-    fn expose<'a, Actors: StartRegistrations>(
-        running: &'a mut Self::Running,
-        actors: &'a Actors::Running,
+    /// Declare every exposed route and publish the node, once all actors started.
+    fn expose<'a>(
+        opened: &'a mut Self::Opened,
+        mesh: Option<&'a mut MeshLease>,
     ) -> impl Future<Output = Result<(), ExposeFailure>> + Send + 'a;
-
-    /// Withdraw every route, answering its accepted calls, before any actor
-    /// retires. The actors still reach their peers until [`Self::close`],
-    /// which reports a failure of this.
-    fn withdraw(_running: &mut Self::Running) -> impl Future<Output = ()> + Send + '_ {
-        ready(())
-    }
-
-    /// Close, after every actor retired. Withdraws first whatever
-    /// [`Self::withdraw`] has not.
-    fn close(running: Self::Running) -> impl Future<Output = Result<(), CloseFailure>> + Send;
 }
 
-/// The identity of an [`App`](super::App) as generic code names it: `()`, or
-/// with `remote` the identity `App::identity` set.
+/// The identity of an application as generic code names it: [`NoIdentity`], or with
+/// `remote` the `HasIdentity` that `App::identity` set.
 ///
-/// Sealed: every identity an application accepts implements it, and no other
-/// type can. Bound a generic [`StartupBuilder`](super::StartupBuilder) or
-/// [`AppSubsystem`](super::AppSubsystem) on it.
+/// Sealed: every identity an application accepts implements it, and no other type can.
 #[allow(
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
@@ -82,26 +119,34 @@ pub trait ApplicationIdentity: AppIdentity {}
 
 impl<Identity: AppIdentity> ApplicationIdentity for Identity {}
 
-impl AppIdentity for () {
-    type Running = ();
+impl AppIdentity for NoIdentity {
+    type Opened = Self;
 
-    fn open(self) -> impl Future<Output = Result<(), StartupError>> + Send {
-        ready(Ok(()))
+    fn open(self) -> impl Future<Output = Result<Self, StartupError>> + Send {
+        ready(Ok(self))
     }
 
     #[cfg(feature = "durable")]
-    fn host_identity(_running: &()) -> Option<Arc<HostIdentity>> {
+    fn host_identity(_opened: &Self) -> Option<Arc<HostIdentity>> {
         None
     }
 
-    fn expose<'a, Actors: StartRegistrations>(
-        _running: &'a mut (),
-        _actors: &'a Actors::Running,
-    ) -> impl Future<Output = Result<(), ExposeFailure>> + Send + 'a {
-        ready(Ok(()))
+    fn host<'a>(
+        _opened: &'a mut Self,
+        _custody: &'a mut Custody,
+    ) -> impl Future<Output = Result<Option<MeshLease>, StartupRefusal>> + Send + 'a {
+        ready(Ok(None))
     }
 
-    fn close(_running: ()) -> impl Future<Output = Result<(), CloseFailure>> + Send {
+    #[cfg(feature = "durable")]
+    fn expose_shards(_opened: &mut Self, _groups: &ShardGroups) -> Result<(), StartupRefusal> {
+        Ok(())
+    }
+
+    fn expose<'a>(
+        _opened: &'a mut Self,
+        _mesh: Option<&'a mut MeshLease>,
+    ) -> impl Future<Output = Result<(), ExposeFailure>> + Send + 'a {
         ready(Ok(()))
     }
 }

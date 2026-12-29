@@ -279,7 +279,8 @@ struct Directory {
 }
 
 async fn directory(exit: UnexpectedExit) -> Directory {
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let lifecycle = app.external::<Lifecycle>().expect("a lifecycle client");
     let diagnostics = app.external::<Diagnostics>().expect("a diagnostic client");
     let supervisor = directory::new(directory::Config {

@@ -4,6 +4,7 @@ use core::any::Any;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::{Pin, pin};
+use core::time::Duration;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock};
@@ -34,14 +35,16 @@ use super::super::namespace::StreamAddressing;
 use super::super::projection::worker::panic_detail;
 use super::super::retry::Backoff;
 use super::super::{AuthorityError, Decision, Hosted, HostingEpoch, PrepareError, Resolution};
-use super::cursor::{CURSOR_SCHEMA, CursorCounts, CursorKeys};
+use super::cursor::{
+    CURSOR_SCHEMA, CursorCounts, CursorKeys, reclaim_vacated_cursor, vacate_cursor,
+};
 use super::reaction::{ReactionContext, ReactionList, ReactionOrigin, Routed, Upstream};
 use super::{DurableStoreBackend, SagaCursorStatus, SagaCursorView, SagaRef, SagaRefusalSummary};
 
 /// How many ready log items one publication may cover.
 const MAX_READY_BATCH: usize = 256;
-/// How often a claim retries after another owner advanced the epoch underneath it.
-const MAX_CLAIM_ATTEMPTS: usize = 8;
+/// How often a superseded cursor asks whether its successor gave the cursor up.
+const STANDBY_POLL: Duration = Duration::from_millis(500);
 
 /// The store position a cursor over `Backend` resumes from.
 type PositionOf<Backend> = <Backend as RawEventStore>::AllPosition;
@@ -90,7 +93,7 @@ impl CursorFailure {
         }
     }
 
-    fn store<Cause: core::error::Error + Send + Sync + 'static>(cause: Cause) -> Self {
+    pub(super) fn store<Cause: core::error::Error + Send + Sync + 'static>(cause: Cause) -> Self {
         Self::new(CursorFailureOrigin::Store, cause)
     }
 
@@ -191,7 +194,8 @@ pub(crate) enum FollowGoal {
 pub(crate) enum FollowEnd {
     ReachedLiveTail,
     StopRequested,
-    /// A later owner claimed the cursor; this one retires cleanly.
+    /// A later owner holds the cursor, and this one was not asked to outlast it or was
+    /// stopped while it waited.
     Superseded,
 }
 
@@ -387,7 +391,8 @@ where
                 self.status = SagaCursorStatus::Superseded;
                 self.publish();
             }
-            Ok(FollowEnd::ReachedLiveTail | FollowEnd::StopRequested) => {}
+            Ok(FollowEnd::StopRequested) => self.vacate().await,
+            Ok(FollowEnd::ReachedLiveTail) => {}
             Err(failure) => {
                 // Whoever reads the status also finds the cause: record it first.
                 let _first_cause_stays = self.publication.failure.set(failure.cause.clone());
@@ -403,25 +408,84 @@ where
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
     ) -> Result<FollowEnd, CursorFailure> {
-        // A later owner holds the cursor: reacting again would race that owner's reactions.
-        if self.status == SagaCursorStatus::Superseded {
-            return Ok(FollowEnd::Superseded);
-        }
         loop {
-            match self.follow_once(goal, stop.as_mut()).await {
-                Ok(end) => return Ok(end),
-                Err(Interruption::Failed(failure)) => return Err(failure),
-                Err(Interruption::Superseded) => return Ok(FollowEnd::Superseded),
-                // The subscription is closed by now: a read it left pending could otherwise
-                // be handed the store's lock while the final checkpoint waits behind it.
-                Err(Interruption::Stopped) => return self.stop().await,
-                Err(Interruption::Reload) => {}
+            // A later owner holds the cursor: reacting again would race that owner's reactions.
+            if self.status == SagaCursorStatus::Superseded {
+                if goal == FollowGoal::LiveTail {
+                    return Ok(FollowEnd::Superseded);
+                }
+                if let Some(end) = self.stand_by(stop.as_mut()).await? {
+                    return Ok(end);
+                }
+            } else {
+                match self.follow_once(goal, stop.as_mut()).await {
+                    Ok(end) => return Ok(end),
+                    Err(Interruption::Failed(failure)) => return Err(failure),
+                    Err(Interruption::Superseded) => {
+                        self.status = SagaCursorStatus::Superseded;
+                        self.publish();
+                        continue;
+                    }
+                    // The subscription is closed by now: a read it left pending could
+                    // otherwise be handed the store's lock while the final checkpoint waits
+                    // behind it.
+                    Err(Interruption::Stopped) => return self.stop().await,
+                    Err(Interruption::Reload) => {}
+                }
             }
             if self.reload(stop.as_mut()).await? == Paused::StopRequested {
                 return Ok(FollowEnd::StopRequested);
             }
             self.publish();
         }
+    }
+
+    /// Wait until the owner that took the cursor over gives it up, then claim it back.
+    ///
+    /// Returns why this cursor ended instead, once `stop` resolves. An owner that ended
+    /// without giving the cursor up keeps it until another process claims it.
+    async fn stand_by<Stop: Future<Output = ()> + Send>(
+        &mut self,
+        mut stop: Pin<&mut Stop>,
+    ) -> Result<Option<FollowEnd>, CursorFailure> {
+        loop {
+            let reclaimed = {
+                let claim = reclaim_vacated_cursor(&self.source.store, &self.source.keys.lock);
+                let mut claim = pin!(claim);
+                tokio::select! {
+                    biased;
+                    reclaimed = claim.as_mut() => reclaimed?,
+                    () = stop.as_mut() => {
+                        // A claim in flight may still win, and is then given up again.
+                        return Ok(Some(match self.source.drain.finish(claim).await.transpose()? {
+                            Some(Some(epoch)) => {
+                                self.epoch = epoch;
+                                FollowEnd::StopRequested
+                            }
+                            Some(None) | None => FollowEnd::Superseded,
+                        }));
+                    }
+                }
+            };
+            if let Some(epoch) = reclaimed {
+                self.epoch = epoch;
+                self.status = SagaCursorStatus::CatchingUp;
+                self.backoff.succeeded();
+                return Ok(None);
+            }
+            tokio::select! {
+                biased;
+                () = stop.as_mut() => return Ok(Some(FollowEnd::Superseded)),
+                () = tokio::time::sleep(STANDBY_POLL) => {}
+            }
+        }
+    }
+
+    /// Let a superseded cursor take over from this one, which stops. A store that does not
+    /// record it within the drain window only keeps that cursor waiting.
+    async fn vacate(&self) {
+        let vacating = vacate_cursor(&self.source.store, &self.source.keys.lock, self.epoch);
+        let _recorded = self.source.drain.finish(vacating).await;
     }
 
     /// Pause, then load the checkpoint, until the store answers or `stop` resolves.
@@ -805,42 +869,6 @@ fn counted(count: u64) -> Result<u64, CursorFailure> {
         .ok_or_else(|| CursorFailure::new(CursorFailureOrigin::Local, CursorError::CountOverflow))
 }
 
-/// Advance the cursor's ownership epoch past whatever owner holds it now.
-pub(crate) async fn claim_cursor<Backend: DurableStoreBackend>(
-    store: &Store<Backend>,
-    lock: &StreamKey,
-) -> Result<HostingEpoch, CursorFailure> {
-    let mut backoff = store_backoff();
-    let mut prior = None;
-    let mut lost = 0;
-    while lost < MAX_CLAIM_ATTEMPTS {
-        match ledger::transfer(store.raw(), lock, prior).await {
-            Ok(epoch) => return Ok(epoch),
-            // The epoch is unchanged, so the same claim is still the right one.
-            Err(TransferError::NotApplied(_)) => tokio::time::sleep(backoff.failed()).await,
-            Err(TransferError::Mismatch { current }) => {
-                prior = current;
-                lost += 1;
-            }
-            Err(TransferError::Uncertain(cause)) => {
-                return Err(CursorFailure {
-                    origin: CursorFailureOrigin::Store,
-                    cause,
-                });
-            }
-            Err(TransferError::Exhausted) => {
-                return Err(CursorFailure::store(CursorError::OwnershipExhausted));
-            }
-            Err(TransferError::Invalid { returned }) => {
-                return Err(CursorFailure::store(CursorError::OwnershipClaimInvalid {
-                    returned,
-                }));
-            }
-        }
-    }
-    Err(CursorFailure::store(CursorError::OwnershipContended))
-}
-
 /// Classify the saga Entity's answer to one submitted reaction.
 fn answered<S: Saga + Hosted>(
     answer: Result<Handled<S::State, S::Error>, EntityError<S>>,
@@ -915,6 +943,7 @@ const fn permanent_refusal(refusal: &AuthorityError) -> Option<CursorFailureOrig
         | AuthorityError::Confirm { .. }
         | AuthorityError::Observe(_)
         | AuthorityError::PlacementMap(_)
+        | AuthorityError::Shard(_)
         | AuthorityError::Transfer {
             cause:
                 TransferError::NotApplied(_)

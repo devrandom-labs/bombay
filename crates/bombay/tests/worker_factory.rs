@@ -107,7 +107,8 @@ type Management = MessageProtocol<
 >;
 
 async fn application() -> RunningApp {
-    App::new().start().await.expect("the application starts")
+    let app = App::begin().open().await.expect("the application starts");
+    app.ready().await.expect("the application starts")
 }
 
 /// Require the supervisor's own normal exit, then a drained actor graph whose

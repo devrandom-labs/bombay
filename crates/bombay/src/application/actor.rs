@@ -15,6 +15,7 @@ use behavior::{
 use behavior_actors::routing::RatePolicy;
 use behavior_actors::{FinalizeOnShutdown, StopOnShutdown};
 use communication::UserPriority;
+use tokio::sync::oneshot;
 
 pub use super::call_error::{LocalCallError, LocalTrySendError};
 
@@ -30,14 +31,14 @@ use super::rate_limited::{FlowOf, RateLimited};
 #[cfg(feature = "remote")]
 use super::remote_topic_actor::TopicActor;
 use super::root::RootBehavior;
-use super::routed::{AttemptTarget, CallSubmission, RoutedTarget};
+use super::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
 use super::stash::{StashingActor, UnstashedCalls};
 use super::supervision::Supervised;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::{ExternalActorError, exact_endpoint};
 use crate::local::endpoint::SendError;
 use crate::local::mailbox::MailboxCapacity;
-use crate::local::reply::{AwaitedReply, CallError, Reply, correlate};
+use crate::local::reply::{AwaitedReply, CallError, Reply, correlate, correlate_call};
 #[cfg(feature = "remote")]
 use crate::ports::topic::{TopicCheckpointPort, TopicName, TopicSubscriberConfig};
 #[cfg(feature = "remote")]
@@ -50,17 +51,16 @@ pub type ProtocolOf<A> = <BehaviorOf<A> as Behavior>::Protocol;
 /// The message registered actor `A` receives.
 pub type MessageOf<A> = <ProtocolOf<A> as Protocol>::Msg;
 
-/// An actor type one [`App`](crate::App) can register, run and look up.
+/// An actor type one [`App`](crate::App) can register and run.
 ///
 /// `#[bombay::actor]` implements this trait for an `impl` of ordinary
 /// methods. A behavior written with a raw `receive` registers as
-/// `actor.stop_on_shutdown()` or `actor.finalize_on_shutdown(..)`. The actor type is the lookup key of
-/// [`RunningApp::actor`](crate::RunningApp::actor), so one application
+/// `actor.stop_on_shutdown()` or `actor.finalize_on_shutdown(..)`. One application
 /// registers each actor type at most once.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an actor this `App` can register",
     label = "not a registrable actor",
-    note = "an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`",
+    note = "an `#[mnesis::aggregate]` is hosted with `app.entity(Aggregate)` on an application with a store: `App::begin().store(store)`",
     note = "a raw behavior registers as `behavior.stop_on_shutdown()` or `behavior.finalize_on_shutdown(..)`"
 )]
 #[allow(
@@ -73,6 +73,10 @@ pub trait RegisteredActor: Sized + Send + 'static {
     /// The user lanes this actor's mailbox needs.
     /// `#[bombay::actor]` copies [`MethodCalls::LANES`].
     const MAILBOX_LANES: CallLanes = CallLanes::Single;
+
+    /// How this actor takes its calls. `#[bombay::actor]` selects
+    /// [`CallDispatch::Batched`] for an actor with a `#[bombay(batch)]` method.
+    const DISPATCH: CallDispatch = CallDispatch::Single;
 
     /// The typed client [`ActorRef`] names.
     type Client: From<LocalClient<Self>>
@@ -199,6 +203,25 @@ where
     fn into_behavior(self) -> Self {
         self
     }
+}
+
+/// Whether a registration may hand an actor its calls one at a time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallDispatch {
+    /// The actor answers each call by itself.
+    Single,
+    /// The actor answers some calls only in batches, which
+    /// [`Pooled::batch_workers`](super::Pooled::batch_workers) forms.
+    Batched,
+}
+
+/// Fail to compile a registration that hands calls one at a time to an actor that answers
+/// them only in batches, and so would drop every request.
+pub(crate) const fn takes_single_calls<A: RegisteredActor>() {
+    assert!(
+        matches!(A::DISPATCH, CallDispatch::Single),
+        "an actor with a `#[bombay(batch)]` method registers as `actor.workers(n).batch_workers(limits)`"
+    );
 }
 
 /// Whether an actor's mailbox needs the high lane.
@@ -540,8 +563,9 @@ where
     ///
     /// # Errors
     /// Returns [`LocalCallError::Allocation`], [`LocalCallError::Closed`], or
-    /// [`LocalCallError::Full`] from a pool that sheds on overload. Each
-    /// proves the actor did not receive the message.
+    /// [`LocalCallError::Full`] from a pool that sheds on overload or from a
+    /// supervisor-group member that is being replaced. Each proves the actor
+    /// did not receive the message.
     pub async fn send(&self, message: MessageOf<A>) -> Result<(), LocalCallError> {
         let origin = self.origin()?;
         match &self.target {
@@ -590,9 +614,10 @@ where
 
     /// Deliver the message `build` forms and wait for its correlated answer.
     ///
-    /// The wait ends only with an answer. A token the actor drops or retains
-    /// unanswered never wakes the caller; use [`Self::call_method`] for a
-    /// token that answers when it is dropped or left unread.
+    /// The wait ends only with an answer. A token the actor drops answers as
+    /// [`LocalCallError::Unanswered`], and one it retains leaves the caller
+    /// waiting. Use [`Self::call_method`] for a token that also tells a call
+    /// left unread apart.
     ///
     /// # Errors
     /// Returns [`LocalCallError::Allocation`], [`LocalCallError::Closed`],
@@ -607,7 +632,7 @@ where
         Build: FnOnce(Reply<Value>) -> MessageOf<A> + Send,
     {
         let origin = self.origin()?;
-        let (reply, awaited) = correlate();
+        let (reply, awaited) = correlate_call();
         match &self.target {
             Target::Actor(actor) => {
                 deliver_to::<A>(actor, origin, build(reply)).await?;
@@ -656,6 +681,8 @@ where
 
     /// Stage non-blocking delegation of `reply` into a call on this actor,
     /// worker pool, or keyed pool shard outside a pure transition (`B2`).
+    ///
+    /// A refusal by the target answers the delegated call with that refusal.
     pub fn deliver_with_reply<Value, Build>(
         &self,
         reply: ReplyHandle<Value>,
@@ -667,20 +694,27 @@ where
     {
         let client = self.clone();
         Answer::effect(async move {
-            let Ok(origin) = client.origin() else {
-                drop(reply);
-                return;
+            let mut call_reply = reply.into_call_reply();
+            let origin = match client.origin() {
+                Ok(origin) => origin,
+                Err(error) => {
+                    call_reply.refuse(error);
+                    return;
+                }
             };
-            let call_reply = reply.into_call_reply();
-            match &client.target {
-                Target::Actor(actor) => {
-                    drop(deliver_to::<A>(actor, origin, build(call_reply)).await);
-                }
+            let (refusal, refused) = correlate();
+            let (returned, mut unsent) = oneshot::channel();
+            let message = build(call_reply.delegated(refused, returned));
+            let submitted = match &client.target {
+                Target::Actor(actor) => deliver_to::<A>(actor, origin, message).await,
                 routed => {
-                    let (refusal, _unobserved) = correlate();
-                    let submission = submission::<A>(origin, build(call_reply), refusal);
-                    drop(routed.submit(submission).await);
+                    routed
+                        .submit(submission::<A>(origin, message, refusal))
+                        .await
                 }
+            };
+            if let (Err(error), Ok(reply)) = (submitted, unsent.try_recv()) {
+                CallReply::from(reply).refuse(error);
             }
         })
     }
@@ -756,6 +790,16 @@ where
         submission: CallSubmission<MessageOf<A>>,
     ) -> Result<(), LocalTrySendError<MessageOf<A>>> {
         self.target.try_submit(submission)
+    }
+}
+
+impl<A> RoutedTarget<MessageOf<A>> for LocalClient<A>
+where
+    A: RegisteredActor,
+    ProtocolOf<A>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
+{
+    fn submit(&self, submission: CallSubmission<MessageOf<A>>) -> RoutedSubmission<'_> {
+        Box::pin(self.target.submit(submission))
     }
 }
 

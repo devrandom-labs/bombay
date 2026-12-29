@@ -1,4 +1,4 @@
-//! Configuration of one hosted queue ([`App::job_queue`](crate::App::job_queue)).
+//! Configuration of one hosted queue ([`OpenApp::job_queue`](crate::OpenApp::job_queue)).
 
 use core::any::type_name;
 use core::fmt;
@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::super::Hosted;
+use super::super::entities::Entities;
 use super::super::fault_escalation::StoreFaultEscalation;
 use super::super::follow::{DrainWindow, process_seed};
 use super::super::mnesis_port::Streams;
@@ -25,7 +26,7 @@ use super::intake::{IntakePlan, IntakeStart, JobIntakeSource};
 use super::keys::JobQueueKeys;
 use super::queue::{JobQueue, QueueAccess};
 use super::runner::JobRunner;
-use super::sources::{FedBy, JobSource, JobSources};
+use super::sources::{FedBy, FedStreams, JobSource, JobSources};
 use crate::domain::auth::IdentityNameError;
 use crate::domain::durable::KeyBudget;
 use crate::local::mailbox::MailboxCapacity;
@@ -38,7 +39,7 @@ use crate::ports::job::{
 /// [`JobQueueHosting::max_running`] says otherwise.
 const DEFAULT_MAX_RUNNING: NonZeroUsize = NonZeroUsize::MIN.saturating_add(15);
 
-/// Configuration of one queue for [`App::job_queue`](crate::App::job_queue).
+/// Configuration of one queue for [`OpenApp::job_queue`](crate::OpenApp::job_queue).
 ///
 /// The queue's rows, its workers' claims and its intake's checkpoint live in the
 /// application's store. Every process that hosts the queue runs jobs of it.
@@ -75,24 +76,26 @@ impl<Q: JobQueueSchema, Worker: JobWorker<Q>> JobQueueHosting<Q, Worker> {
 }
 
 impl<Q: JobQueueSchema, Worker, Sources> JobQueueHosting<Q, Worker, Sources> {
-    /// Feed this queue from the events of aggregate `A`, hosted without a family name of
-    /// its own.
+    /// Feed this queue from the events of the hosted aggregate `entities` addresses.
     #[must_use]
-    pub fn fed_by<A, Source>(
+    pub fn fed_by<A, Access, Source>(
         self,
+        entities: &Entities<A, Access>,
         source: Source,
     ) -> JobQueueHosting<Q, Worker, (FedBy<A, Source>, Sources)>
     where
         A: Hosted,
         Source: JobSource<Q, Event = EventOf<A>>,
     {
-        self.with_source(FedBy::new(None, source))
+        self.with_source(FedBy::new(
+            FedStreams::Hosted(entities.addressing().clone()),
+            source,
+        ))
     }
 
-    /// Feed this queue from the events of aggregate `A`, hosted under
-    /// [`family`](Hosted::family).
-    #[must_use]
-    pub fn fed_by_family<A, Source>(
+    /// Feed this queue from the events of aggregate `A`, which is hosted under `family`
+    /// after the queue.
+    pub(crate) fn fed_by_family<A, Source>(
         self,
         family: ProtocolName,
         source: Source,
@@ -101,7 +104,7 @@ impl<Q: JobQueueSchema, Worker, Sources> JobQueueHosting<Q, Worker, Sources> {
         A: Hosted,
         Source: JobSource<Q, Event = EventOf<A>>,
     {
-        self.with_source(FedBy::new(Some(family), source))
+        self.with_source(FedBy::new(FedStreams::Family(family), source))
     }
 
     fn with_source<A, Source>(

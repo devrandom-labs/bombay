@@ -94,12 +94,12 @@ async fn a_slow_subscriber_is_evicted_alone() {
         slow_subscriber: SlowSubscriber::EvictAfter(NonZeroU32::MIN),
         ..PubSubLimits::standard()
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let hub = app
         .pubsub(PubSubHosting::<&'static str, u32>::new(limits))
-        .start()
         .await
         .expect("the application starts");
-    let hub: PubSubRef<&'static str, u32> = app.pubsub();
+    let app = app.ready().await.expect("the application starts");
     let mut slow = hub.subscribe("jobs", count(2)).await.expect("subscribed");
     let mut fast = hub.subscribe("jobs", count(8)).await.expect("subscribed");
     let mut other = hub.subscribe("news", count(2)).await.expect("subscribed");
@@ -126,12 +126,12 @@ async fn a_slow_subscriber_is_evicted_alone() {
 
 #[tokio::test]
 async fn dropping_a_subscription_unsubscribes() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let hub = app
         .pubsub(PubSubHosting::<&'static str, u32>::default())
-        .start()
         .await
         .expect("the application starts");
-    let hub: PubSubRef<&'static str, u32> = app.pubsub();
+    let app = app.ready().await.expect("the application starts");
     assert_eq!(offered(&hub, "jobs", 0).await, 0);
     let first = hub.subscribe("jobs", count(2)).await.expect("subscribed");
     let second = hub.subscribe("jobs", count(2)).await.expect("subscribed");
@@ -146,12 +146,12 @@ async fn dropping_a_subscription_unsubscribes() {
 
 #[tokio::test]
 async fn shutdown_ends_every_subscription_after_its_last_value() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let hub = app
         .pubsub(PubSubHosting::<&'static str, u32>::default())
-        .start()
         .await
         .expect("the application starts");
-    let hub: PubSubRef<&'static str, u32> = app.pubsub();
+    let app = app.ready().await.expect("the application starts");
     let mut unread = hub.subscribe("jobs", count(2)).await.expect("subscribed");
     let mut idle = hub.subscribe("news", count(2)).await.expect("subscribed");
     assert_eq!(offered(&hub, "jobs", 7).await, 1);
@@ -204,15 +204,15 @@ impl Breaker {
 /// which they ran.
 async fn ran_behind_a_held_turn(queue: impl FnOnce(&ActorRef<Breaker>)) -> Vec<&'static str> {
     let gate = TurnGate::closed();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let breaker = app
         .actor(Breaker {
             gate: gate.clone(),
             log: Vec::new(),
         })
-        .start()
         .await
         .expect("the application starts");
-    let breaker: ActorRef<Breaker> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let (held, log) = join!(breaker.hold(), async {
         gate.held().await;
         queue(&breaker);
@@ -299,12 +299,12 @@ impl Session {
 
 #[tokio::test]
 async fn calls_before_open_run_after_open_in_arrival_order() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let session = app
         .actor(Session::default())
-        .start()
         .await
         .expect("the application starts");
-    let session: ActorRef<Session> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let (first, second, opened, third) = join!(
         session.push("first"),
         session.push("second"),
@@ -329,15 +329,15 @@ async fn calls_before_open_run_after_open_in_arrival_order() {
 
 #[tokio::test]
 async fn predicate_true_delivers_without_stashing() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let session = app
         .actor(Session {
             open: true,
             log: Vec::new(),
         })
-        .start()
         .await
         .expect("the application starts");
-    let session: ActorRef<Session> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     // More calls than the stash holds, and nothing ever releases it.
     let ran = within(async {
         join!(
@@ -357,12 +357,12 @@ async fn predicate_true_delivers_without_stashing() {
 
 #[tokio::test]
 async fn full_stash_refuses_with_stash_full() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let session = app
         .actor(Session::default())
-        .start()
         .await
         .expect("the application starts");
-    let session: ActorRef<Session> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let (first, second, refused) = join!(session.push("first"), session.push("second"), async {
         let refused = within(session.push("third")).await;
         session.open().await.expect("opening is never held");
@@ -381,12 +381,12 @@ async fn full_stash_refuses_with_stash_full() {
 
 #[tokio::test]
 async fn shutdown_settles_stashed_calls_as_unread() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let session = app
         .actor(Session::default())
-        .start()
         .await
         .expect("the application starts");
-    let session: ActorRef<Session> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let (first, second, stopped) = within(async {
         join!(session.push("first"), session.push("second"), async {
             // The refused call proves that the two before it are held.
@@ -436,12 +436,12 @@ impl Vault {
 
 #[tokio::test]
 async fn a_bypassing_call_runs_while_closed_and_releases_nothing() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let vault = app
         .actor(Vault::default())
-        .start()
         .await
         .expect("the application starts");
-    let vault: ActorRef<Vault> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let mut held = Box::pin(vault.store("ring"));
     assert!(poll_once(&mut held).await.is_pending());
     assert_eq!(within(vault.inspect()).await.ok(), Some((0, Vec::new())));
@@ -456,12 +456,12 @@ async fn a_bypassing_call_runs_while_closed_and_releases_nothing() {
 
 #[tokio::test]
 async fn a_failed_opening_leaves_every_held_call_in_its_place() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let vault = app
         .actor(Vault::default())
-        .start()
         .await
         .expect("the application starts");
-    let vault: ActorRef<Vault> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let mut first = Box::pin(vault.store("ring"));
     let mut second = Box::pin(vault.store("deed"));
     assert!(poll_once(&mut first).await.is_pending());
@@ -525,12 +525,12 @@ impl Press {
 #[tokio::test]
 async fn a_call_waiting_past_its_limit_returns_as_overloaded() {
     let (press, gate) = Press::new();
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(press.workers(1).max_queue_dwell(Duration::from_millis(50)))
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Press> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let (held, returned) = join!(pool.hold(), async {
         gate.held().await;
         // The only worker stays busy until this call has come back.
@@ -560,9 +560,9 @@ async fn a_call_waiting_past_its_limit_returns_as_overloaded() {
 #[tokio::test]
 async fn a_zero_waiting_limit_is_refused_at_startup() {
     let (press, _gate) = Press::new();
-    let refused = App::new()
+    let mut app = App::begin().open().await.expect("the application opens");
+    let refused = app
         .actor(press.workers(1).max_queue_dwell(Duration::ZERO))
-        .start()
         .await;
     assert!(matches!(refused, Err(StartupError::ZeroQueueDwell { .. })));
 }
@@ -625,12 +625,12 @@ async fn flows_take_turns_and_keep_their_own_order() {
         gate: gate.clone(),
         scanned: Vec::new(),
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(scanner.workers(1).fair_by(tenant))
-        .start()
         .await
         .expect("the application starts");
-    let pool: LocalClient<Scanner> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let queued = [('a', 1), ('a', 2), ('a', 3), ('a', 4), ('b', 1), ('b', 2)];
     let (held, ()) = join!(pool.call_method(ScanCall::Hold), async {
         gate.held().await;
@@ -703,12 +703,12 @@ async fn flow_keys_of_actor_methods_name_whose_turn_it_is() {
         gate: gate.clone(),
         served: Vec::new(),
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(archive.workers(1).fair())
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Archive> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let (held, served) = join!(pool.hold(), async {
         gate.held().await;
         let queue = calls::try_tell(&pool);
@@ -768,12 +768,12 @@ async fn a_batch_that_panics_answers_every_row_and_frees_its_partition() {
         linger: Some(Duration::from_secs(60)),
         ..BatchLimits::standard()
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let writer = app
         .actor(RowWriter.workers(1).batch_workers(limits))
-        .start()
         .await
         .expect("the application starts");
-    let writer: ActorRef<RowWriter> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let (before, torn, after) =
         within(async { join!(writer.write(1), writer.write(TORN), writer.write(2)) }).await;
     assert_eq!(before.ok(), Some(10), "an answer given before the panic");
@@ -838,12 +838,12 @@ async fn an_async_batch_holds_its_partition_until_its_write_ends() {
         running: Arc::new(AtomicUsize::new(0)),
         commits: Arc::clone(&commits),
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let store = app
         .actor(store.workers(2).batch_workers(limits))
-        .start()
         .await
         .expect("the application starts");
-    let store: ActorRef<GroupCommit> = app.actor();
+    let app = app.ready().await.expect("the application starts");
 
     let (written, torn, observed) = within(async {
         join!(
@@ -892,12 +892,12 @@ async fn a_dropped_batched_call_is_answered_before_its_batch_ends() {
         linger: Some(Duration::from_secs(60)),
         ..BatchLimits::standard()
     };
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let store = app
         .actor(store.workers(1).batch_workers(limits))
-        .start()
         .await
         .expect("the application starts");
-    let store: ActorRef<GroupCommit> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     let mut written = Box::pin(store.append(1));
     assert!(poll_once(&mut written).await.is_pending());
     let torn = within(store.append(TORN)).await;
@@ -958,53 +958,57 @@ async fn assert_each_flow_has_its_own_rate(room: &ActorRef<Mailroom>) {
 #[tokio::test]
 async fn flow_keys_partition_the_rate_of_every_kind_of_actor() {
     let keyed: fn(&MessageOf<Mailroom>) -> char = <Mailroom as FlowCalls>::flow;
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let handle = app
         .actor(Mailroom::default().rate_limited_by(one_call_each(), keyed))
-        .start()
         .await
         .expect("the application starts");
-    assert_each_flow_has_its_own_rate(&app.actor()).await;
+    let app = app.ready().await.expect("the application starts");
+    assert_each_flow_has_its_own_rate(&handle).await;
     app.shutdown().await.expect("the application retires");
 
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let handle = app
         .actor(Mailroom::default().rate_limited(one_call_each()))
-        .start()
         .await
         .expect("the application starts");
-    assert_each_flow_has_its_own_rate(&app.actor()).await;
+    let app = app.ready().await.expect("the application starts");
+    assert_each_flow_has_its_own_rate(&handle).await;
     app.shutdown().await.expect("the application retires");
 
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let handle = app
         .actor(
             Mailroom::default()
                 .supervise()
                 .rate_limited(one_call_each()),
         )
-        .start()
         .await
         .expect("the application starts");
-    assert_each_flow_has_its_own_rate(&app.actor()).await;
+    let app = app.ready().await.expect("the application starts");
+    assert_each_flow_has_its_own_rate(&handle).await;
     app.shutdown().await.expect("the application retires");
 
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let handle = app
         .actor(Mailroom::default().workers(1).rate_limited(one_call_each()))
-        .start()
         .await
         .expect("the application starts");
-    assert_each_flow_has_its_own_rate(&app.actor()).await;
+    let app = app.ready().await.expect("the application starts");
+    assert_each_flow_has_its_own_rate(&handle).await;
     app.shutdown().await.expect("the application retires");
 
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let handle = app
         .actor(
             Mailroom::default()
                 .keyed_workers::<u8>(1)
                 .rate_limited(one_call_each()),
         )
-        .start()
         .await
         .expect("the application starts");
-    let rooms: KeyedPoolRef<Mailroom, u8> = app.keyed_pool();
-    assert_each_flow_has_its_own_rate(&rooms.for_key(7)).await;
+    let app = app.ready().await.expect("the application starts");
+    assert_each_flow_has_its_own_rate(&handle.for_key(7_u8)).await;
     app.shutdown().await.expect("the application retires");
 }
 
@@ -1038,12 +1042,12 @@ fn caller(principal: &str, runtime: &str) -> CallContext {
 async fn a_remote_actor_without_a_flow_key_limits_each_verified_caller() {
     const FIRST: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const SECOND: &str = "EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let desk = app
         .actor(Desk::default().rate_limited(one_call_each()))
-        .start()
         .await
         .expect("the application starts");
-    let desk: ActorRef<Desk> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     assert_eq!(
         within(desk.serve(7, caller(FIRST, "first"))).await.ok(),
         Some(format!("1: 7 from {FIRST}"))
@@ -1064,12 +1068,12 @@ async fn a_pool_refuses_calls_over_its_rate_until_the_rate_recovers() {
     let (press, _gate) = Press::new();
     let burst = NonZeroU32::new(2).expect("two calls");
     let policy = RatePolicy::new(burst, PERIOD).expect("the rate is representable");
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(press.workers(1).rate_limited_by(policy, |_call| ()))
-        .start()
         .await
         .expect("the application starts");
-    let pool: ActorRef<Press> = app.actor();
+    let app = app.ready().await.expect("the application starts");
     assert_eq!(pool.print().await.ok(), Some(1));
     assert_eq!(pool.print().await.ok(), Some(2));
     let refused = pool.print().await.expect_err("the burst is spent");

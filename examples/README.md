@@ -10,17 +10,19 @@ Every example is a separate Cargo package that depends on `bombay-rs`. The
 | [`keyed-pool`](keyed-pool/src/main.rs) | `actor.keyed_workers::<Key>(n).supervise()` | none |
 | [`supervision`](supervision/src/main.rs) | `actor.supervise()` | none |
 | [`actor-templates`](actor-templates/src/main.rs) | `app.launch` with `ActorExt` policies | none |
-| [`axum`](axum/src/main.rs) | `App::serve` | `axum` |
+| [`axum`](axum/src/main.rs) | `RunningApp::serve` | `axum` |
 | [`durable-entity`](durable-entity/src/main.rs) | `App::store` and an `#[mnesis::aggregate]` over `mnesis-fjall` | `durable` |
-| [`durable-jobs`](durable-jobs/src/main.rs) | `App::job_queue`, `App::durable_state` and `App::pubsub` over `mnesis-inmemory` | `durable` |
+| [`durable-jobs`](durable-jobs/src/main.rs) | `OpenApp::job_queue`, `OpenApp::durable_state` and `OpenApp::pubsub` over `mnesis-inmemory` | `durable` |
 | [`remote-counter`](remote-counter/README.md) | Two programs over a remote node | `remote` |
 | [`remote-topic`](remote-topic/README.md) | Verified readings published between two programs | `remote` |
 
 ## `counter`
 
 `Counter` has two ordinary methods, `increment(&mut self, by)` and
-`value(&self)`, under `#[bombay::actor]`. `main` registers it with
-`App::new().actor(Counter::default())`, looks up `let counter: ActorRef<Counter> = app.actor()`, calls both methods, prints `counter value: 5` and shuts down with
+`value(&self)`, under `#[bombay::actor]`. `main` opens an application with
+`App::begin().open()`, starts the actor with
+`let counter = app.actor(Counter::default())`, calls `app.ready()`, calls both
+methods, prints `counter value: 5` and shuts down with
 `app.shutdown()`. The unit test calls the same methods on a plain `Counter`
 without a runtime.
 
@@ -42,7 +44,7 @@ recovered pool, and ends with `app.shutdown_with_report()`. The unit tests call
 if an account's balance would become negative) and `balance(&self, account)`.
 `main` registers
 `ShardLedger::default().keyed_workers::<String>(2).bindings(..).supervise()`,
-looks up `let shards: KeyedPoolRef<ShardLedger, String> = app.keyed_pool()`,
+which returns a `KeyedPoolRef<ShardLedger, String>`,
 projects keyed `ActorRef<ShardLedger>` handles with `shards.for_key(..)`,
 verifies per-key affinity, triggers a negative-balance panic
 (`LocalCallError::Unanswered`), verifies shard replacement recovery with fresh
@@ -81,13 +83,12 @@ termination.
 
 ```text
 src/orders.rs  the OrderBook method actor and the HTTP routes that reach it
-src/main.rs    bind address and App::serve
+src/main.rs    bind address and RunningApp::serve
 ```
 
 `OrderBook` is a method actor with `place(order)` and `order(order_id)`. `main`
-calls `App::new().actor(OrderBook::default()).serve(address, |app| ..)` on
-`127.0.0.1:3000`; the closure builds the router from
-`app.actor()` and `app.stop_handle()`. `POST /orders` places an
+starts the actor, builds the router from its `ActorRef` and `app.stop_handle()`,
+and calls `app.ready().await?.serve(address, routes)` on `127.0.0.1:3000`. `POST /orders` places an
 order and returns `202`, `GET /orders/{order_id}` returns the order or `404`,
 and both return `503` when the actor call fails. `DELETE /admin/shutdown`
 calls `StopHandle::stop`, which ends serving; `serve` then shuts the
@@ -102,8 +103,9 @@ tests/sigkill.rs  SIGKILL and restart of the running program
 
 This package is its own Cargo workspace and enables the `durable` feature.
 `main` takes a store directory and an optional `hold` argument. It opens a
-`mnesis-fjall` store, starts `App::new().store(store).actor(Counter)`, and
-runs one `Bump` with `app.entity::<Counter, _>("counter").handle(Bump)`. It
+`mnesis-fjall` store with `App::begin().store(store)`, hosts the aggregate with
+`let counters = app.entity(Counter)`, and runs one `Bump` with
+`counters.get("counter").handle(Bump)`. It
 prints `committed <total>` from the returned `Decision::Changed` state; with
 `hold` it then waits to be killed. The test kills the program with `SIGKILL`
 twice and expects `committed 1`, `committed 2` and `committed 3` from three
@@ -114,7 +116,7 @@ with 0.28.
 
 `main` hosts four things on one in-memory store: the event-sourced `Account`,
 the durable state `Statement`, a hub of balances and the job queue `Payouts`,
-whose worker `Payer` receives the other three from the startup context. It
+whose worker `Payer` holds the handles of the other three. It
 enqueues one payout. The worker credits the account with
 `EntityRef::handle_job(&delivery, Credit(cents))`, which applies the job at most
 once however often it runs, replaces the statement with the resulting balance
@@ -143,9 +145,9 @@ the command line, the printed provenance and the exit codes.
 
 Both roles register a `TopicNode` method actor on an `App` joined with
 `.test_identity(..)`. `subscribe` opens
-`app.topic_subscriber::<TopicNode, Reading, _>(topic, TopicSubscriberConfig::standard())`
+`app.topics().subscriber::<TopicNode, Reading>(&node, topic, TopicSubscriberConfig::standard())`
 and records every verified reading with its actor. `publish` opens
-`app.topic_publisher::<TopicNode, Reading, _>(topic, TopicPublisherConfig::ephemeral())`,
+`app.topics().publisher::<TopicNode, Reading>(&node, topic, TopicPublisherConfig::ephemeral())`,
 waits for a matching subscriber and publishes numbered readings. Each handle
 lives no longer than its `TopicNode`.
 

@@ -1,9 +1,12 @@
-//! Own the native mTLS session of one mesh node.
+//! Own the native TLS 1.3 session of one mesh node.
 
+use super::tls::LinkCredentials;
 use super::{Network, TransportStartupError};
+use crate::ports::identity::{IdentityNameError, RuntimeSessionId};
 use core::time::Duration;
 use futures_util::future::try_join_all;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::net::lookup_host;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::TryAcquireError;
@@ -43,11 +46,28 @@ impl RemoteRuntimeId {
     }
 }
 
+/// The id of one session, chosen before it opens because its TLS carrier names it.
+pub(super) struct SessionName {
+    pub(super) node: ZenohId,
+    pub(super) runtime: RuntimeSessionId,
+}
+
+impl SessionName {
+    pub(super) fn generate() -> Result<Self, IdentityNameError> {
+        let node = ZenohId::default();
+        let runtime = RuntimeSessionId::try_from(node.to_string().into_boxed_str())?;
+        Ok(Self { node, runtime })
+    }
+}
+
 pub(crate) struct TransportSession(Session);
 
 impl TransportSession {
-    pub(crate) async fn open(network: &Network) -> Result<Self, TransportStartupError> {
-        let session = Self::open_rendered(network.to_configuration()?).await?;
+    pub(super) async fn open(
+        network: &Network,
+        credentials: LinkCredentials,
+    ) -> Result<Self, TransportStartupError> {
+        let session = Self::open_rendered(network.to_configuration()?, credentials).await?;
         if let Err(cause) = session.settle(network).await {
             let _closed = session.close().await;
             return Err(TransportStartupError::Open { cause });
@@ -58,21 +78,32 @@ impl TransportSession {
     /// Open a session from an already rendered configuration; the campaign router child
     /// adds its `access_control` block here so `tests/` never call `zenoh::open` directly.
     #[cfg(test)]
-    pub(crate) async fn open_config(config: Config) -> Result<Self, TransportStartupError> {
-        Self::open_rendered(config).await
+    pub(super) async fn open_config(
+        config: Config,
+        credentials: LinkCredentials,
+    ) -> Result<Self, TransportStartupError> {
+        Self::open_rendered(config, credentials).await
     }
 
     #[expect(
         clippy::disallowed_methods,
         reason = "the remote adapter owns native session startup"
     )]
-    async fn open_rendered(config: Config) -> Result<Self, TransportStartupError> {
+    async fn open_rendered(
+        mut config: Config,
+        credentials: LinkCredentials,
+    ) -> Result<Self, TransportStartupError> {
         let host = Handle::try_current().map_err(|cause| TransportStartupError::Host { cause })?;
         let flavor = host.runtime_flavor();
         if flavor != RuntimeFlavor::MultiThread {
             return Err(TransportStartupError::HostFlavor { flavor });
         }
+        config
+            .set_id(Some(credentials.node))
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported { field: "id" })?;
         zenoh::open(config)
+            .with_programmatic_tls(credentials.tls)
+            .with_link_authorizer(credentials.authorizer)
             .start()
             .await
             .map(Self)
@@ -167,8 +198,27 @@ impl TransportSession {
             .is_ok_and(|reply| reply.result().is_ok()))
     }
 
-    pub(crate) fn runtime(&self) -> RemoteRuntimeId {
-        RemoteRuntimeId::from_zid(self.0.zid())
+    /// The runtimes that `node` proved on its direct links to this session.
+    pub(super) async fn proven_runtimes(&self, node: &str) -> Vec<Arc<str>> {
+        self.0
+            .info()
+            .links()
+            .await
+            .filter_map(|link| {
+                link.keri_identity()
+                    .filter(|peer| *peer.node_aid == *node)
+                    .map(|peer| Arc::clone(&peer.runtime_id))
+            })
+            .collect()
+    }
+
+    /// The addresses this session listens on, each with the port the system assigned.
+    pub(super) fn bound_locators(&self) -> Vec<String> {
+        self.0
+            .bound_locators()
+            .iter()
+            .map(|locator| locator.address().as_str().to_owned())
+            .collect()
     }
 
     pub(crate) const fn native(&self) -> &Session {

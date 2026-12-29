@@ -1,4 +1,4 @@
-//! Laws of [`App::durable_state`](bombay::App::durable_state) and of the state
+//! Laws of [`OpenApp::durable_state`](bombay::OpenApp::durable_state) and of the state
 //! tables below it: expiry, revisions, atomic jobs and atomic multi-table
 //! commits.
 #![cfg(feature = "durable")]
@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use bombay::App;
 use bombay::durable::{
-    CommitTablesError, CommittedBatch, DurableState, DurableStateError, DurableStateHosting,
-    ExpectedEntry, ExpiryTick, JobChange, JobDraft, JobQueue, JobQueueHosting, KeyConflict,
-    ScanLimit, StateCommand, StateEffect, StateEntities, StateEntityRef, StateTableError,
-    StateTableHosting, StateTableSchema, TableBatch, TableChanges, TableEntry, TableKey,
-    TableRange, TableRejection,
+    CommittedBatch, DurableState, DurableStateError, DurableStateHosting, ExpectedEntry,
+    ExpiryTick, JobChange, JobDraft, JobQueue, JobQueueHosting, KeyConflict, ScanLimit,
+    StateCommand, StateEffect, StateEntities, StateEntityRef, StateTable, StateTableError,
+    StateTableHosting, StateTableSchema, TableBatch, TableEntry, TableKey, TableRange,
+    TableRejection, TableRow, TableTransaction, TransactionError, WorkspaceError,
 };
 use bombay::ports::job::{
     JobAttempt, JobOrigin, JobOutcome, JobQueueSchema, JobSchedule, JobTimings, JobWorker,
@@ -270,18 +270,25 @@ async fn with_wallets<Output>(
     let (scripted, script) = ScriptedStore::over(store.clone());
     let (sent, received) = mpsc::channel(16);
     let timings = JobTimings::standard(Duration::from_secs(5)).expect("the timings are valid");
-    let app = App::new()
+    let mut app = App::begin()
         .store(scripted)
+        .open()
+        .await
+        .expect("the application starts");
+    let notices = app
         .job_queue(
             JobQueueHosting::<Notices, _>::new(NoticeWorker { sent }, timings).clock(clock.clock()),
         )
-        .durable_state(DurableStateHosting::<Wallet>::new().clock(clock.clock()))
-        .start()
         .await
         .expect("the application starts");
+    let wallet = app
+        .durable_state(DurableStateHosting::<Wallet>::new().clock(clock.clock()))
+        .await
+        .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     let output = work(Scene {
-        wallets: app.durable_states::<Wallet, _>(),
-        notices: app.job_queue::<Notices, _>(),
+        wallets: wallet.clone(),
+        notices: notices.clone(),
         sent: received,
         script,
         store: store.clone(),
@@ -664,13 +671,17 @@ async fn row_of_another_schema_version_is_refused() {
         assert_eq!(scene.wallet().ask(Deposit(1)).await.expect("answered"), 1);
     })
     .await;
-    let later = App::new()
+    let mut later = App::begin()
         .store(store.clone())
-        .durable_state(DurableStateHosting::<WalletV2>::new())
-        .start()
+        .open()
         .await
         .expect("the later release starts");
-    let wallet = later.durable_states::<WalletV2, _>().get("w");
+    let wallet_v2 = later
+        .durable_state(DurableStateHosting::<WalletV2>::new())
+        .await
+        .expect("the later release starts");
+    let later = later.ready().await.expect("the later release starts");
+    let wallet = wallet_v2.get("w");
     let asked = wallet.ask(LookV2).await;
     assert!(matches!(
         asked,
@@ -817,13 +828,16 @@ const fn absent(key: &'static str) -> Row {
 
 #[tokio::test]
 async fn live_reads_leave_out_rows_at_their_expiry() {
-    let app = App::new()
+    let mut app = App::begin()
         .store(memory())
-        .state_table(StateTableHosting::<Stock>::new())
-        .start()
+        .open()
         .await
         .expect("the application starts");
-    let stock = app.state_table::<Stock, _>();
+    let stock = app
+        .state_table(StateTableHosting::<Stock>::new())
+        .await
+        .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     for row in [
         Row {
             expires: Some(100),
@@ -871,105 +885,184 @@ async fn live_reads_leave_out_rows_at_their_expiry() {
     app.shutdown().await.expect("the application stops cleanly");
 }
 
+#[derive(Debug, thiserror::Error)]
+enum NewRowRefusal {
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+    #[error("a row is stored at {key:?} already")]
+    Stored { key: TableKey },
+}
+
+static ROW: Bytes = Bytes::from_static(b"row");
+
+fn new_row() -> TableRow<'static> {
+    TableRow {
+        value: &ROW,
+        expires_at: None,
+    }
+}
+
+/// One row that no table holds yet.
+struct Vacancy<'a, T: StateTableSchema> {
+    table: &'a StateTable<T>,
+    key: TableKey,
+}
+
+impl<'a, T: StateTableSchema> Vacancy<'a, T> {
+    const fn new(table: &'a StateTable<T>, key: TableKey) -> Self {
+        Self { table, key }
+    }
+}
+
+/// Put a new row into each table at once, or into neither when one has a row there.
+async fn put_new(
+    transaction: TableTransaction,
+    stock: Vacancy<'_, Stock>,
+    orders: Vacancy<'_, Orders>,
+) -> Result<(), TransactionError<NewRowRefusal>> {
+    transaction
+        .write(stock.table, &stock.key)
+        .write(orders.table, &orders.key)
+        .run(|work| {
+            for (key, stored) in [
+                (&stock.key, work.get(stock.table, &stock.key)?),
+                (&orders.key, work.get(orders.table, &orders.key)?),
+            ] {
+                if stored.is_some() {
+                    return Err(NewRowRefusal::Stored { key: key.clone() });
+                }
+            }
+            work.put(stock.table, &stock.key, new_row())?;
+            Ok(work.put(orders.table, &orders.key, new_row())?)
+        })
+        .await
+}
+
 #[tokio::test]
-async fn commit_tables_writes_every_table_or_none() {
+async fn a_table_transaction_writes_every_table_or_none() {
     let (store, script) = ScriptedStore::over(memory());
-    let app = App::new()
+    let mut app = App::begin()
         .store(store)
-        .state_table(StateTableHosting::<Stock>::new())
-        .state_table(StateTableHosting::<Orders>::new())
-        .start()
+        .open()
         .await
         .expect("the application starts");
-    let (stock, orders) = (
-        app.state_table::<Stock, _>(),
-        app.state_table::<Orders, _>(),
-    );
+    let stock = app
+        .state_table(StateTableHosting::<Stock>::new())
+        .await
+        .expect("the application starts");
+    let orders = app
+        .state_table(StateTableHosting::<Orders>::new())
+        .await
+        .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
+    let (a, b, c) = (row_key("a"), row_key("b"), row_key("c"));
     let both = || {
-        TableChanges::new()
-            .with(&stock, put(&absent("a")))
-            .with(&orders, put(&absent("a")))
+        put_new(
+            app.table_transaction(),
+            Vacancy::new(&stock, a.clone()),
+            Vacancy::new(&orders, a.clone()),
+        )
     };
     let stored = async || {
-        let key = row_key("a");
-        let in_stock = stock.get(&key).await.expect("the row is read");
-        let ordered = orders.get(&key).await.expect("the row is read");
-        (in_stock, ordered)
+        let in_stock = stock.get(&a).await.expect("the row is read");
+        let ordered = orders.get(&a).await.expect("the row is read");
+        [in_stock, ordered].map(|row| row.map(|row| row.value))
     };
 
     script.fault_writes([WriteFault::Refuse]);
-    let refused = app.commit_tables(both()).await;
-    assert!(matches!(refused, Err(CommitTablesError::NotApplied(_))));
+    let refused = both().await;
+    assert!(matches!(refused, Err(TransactionError::NotApplied(_))));
     script.fault_writes([WriteFault::LoseWrite]);
-    let lost = app.commit_tables(both()).await;
-    assert!(matches!(lost, Err(CommitTablesError::Uncertain(_))));
-    assert_eq!(stored().await, (None, None));
+    let lost = both().await;
+    assert!(matches!(lost, Err(TransactionError::Uncertain(_))));
+    assert_eq!(stored().await, [None, None]);
 
-    let committed = app.commit_tables(both()).await.expect("both rows commit");
-    let (in_stock, ordered) = stored().await;
-    let revisions = [in_stock, ordered].map(|row| row.map(|row| row.revision));
-    let answered: Vec<_> = committed.iter().map(|table| table.last_revision).collect();
-    assert_eq!(answered, revisions);
-    assert!(revisions.iter().all(Option::is_some));
+    both().await.expect("both rows commit");
+    let row = Bytes::from_static(b"row");
+    assert_eq!(stored().await, [Some(row.clone()), Some(row.clone())]);
     assert_eq!(script.committed().len(), 1, "one call wrote both tables");
 
     // The orders' row exists by now, so the new stock row may not appear either.
-    let half = TableChanges::new()
-        .with(&stock, put(&absent("b")))
-        .with(&orders, put(&absent("a")));
-    let Err(CommitTablesError::Rejected { table, rejection }) = app.commit_tables(half).await
-    else {
-        panic!("a conflict in one table refuses both");
+    let half = put_new(
+        app.table_transaction(),
+        Vacancy::new(&stock, b.clone()),
+        Vacancy::new(&orders, a.clone()),
+    )
+    .await;
+    let Err(TransactionError::Rejected(NewRowRefusal::Stored { key })) = half else {
+        panic!("a row in one table refuses both: {half:?}");
     };
-    assert_eq!(Some(table), script.table(Orders::NAME));
-    assert_eq!(
-        rejection,
-        TableRejection::Conflict {
-            first: KeyConflict {
-                key: row_key("a"),
-                expected: ExpectedEntry::Absent,
-                actual: revisions[1],
-            },
-            rest: Vec::new(),
-        }
+    assert_eq!(key, a);
+    // Nor may it when only the store finds that the orders' row has changed since.
+    script.fault_writes([WriteFault::LoseRace]);
+    let raced = app
+        .table_transaction()
+        .read(&orders, &a)
+        .write(&stock, &b)
+        .max_retries(0)
+        .run(|work| work.put(&stock, &b, new_row()))
+        .await;
+    assert!(
+        matches!(raced, Err(TransactionError::Conflict { tries }) if tries == NonZeroU32::MIN),
+        "{raced:?}"
     );
-    let unwritten = stock.get(&row_key("b")).await.expect("the row is read");
+    let unwritten = stock.get(&b).await.expect("the row is read");
     assert_eq!(unwritten, None);
 
-    let twice = TableChanges::new()
-        .with(&stock, put(&absent("b")))
-        .with(&stock, put(&absent("c")));
-    let Err(CommitTablesError::DuplicateTable { table }) = app.commit_tables(twice).await else {
-        panic!("one table may appear once");
-    };
-    assert_eq!(Some(table), script.table(Stock::NAME));
+    // Rows of one table are written together as well.
+    let calls = script.committed().len();
+    app.table_transaction()
+        .write(&stock, &b)
+        .write(&stock, &c)
+        .run(|work| {
+            work.put(&stock, &b, new_row())?;
+            work.put(&stock, &c, new_row())
+        })
+        .await
+        .expect("nothing stands in the way");
+    for key in [&b, &c] {
+        let written = stock.get(key).await.expect("the row is read");
+        assert_eq!(written.map(|row| row.value), Some(row.clone()));
+    }
+    assert_eq!(script.committed().len(), calls + 1);
     app.shutdown().await.expect("the application stops cleanly");
 }
 
 #[tokio::test]
-async fn commit_tables_refuses_tables_of_different_stores() {
-    let here = App::new()
+async fn a_table_transaction_refuses_tables_of_different_stores() {
+    let mut here = App::begin()
         .store(memory())
+        .open()
+        .await
+        .expect("the application starts");
+    let stock = here
         .state_table(StateTableHosting::<Stock>::new())
-        .start()
         .await
         .expect("the application starts");
-    let there = App::new()
+    let here = here.ready().await.expect("the application starts");
+    let mut there = App::begin()
         .store(memory())
-        .state_table(StateTableHosting::<Orders>::new())
-        .start()
+        .open()
         .await
         .expect("the application starts");
-    let (stock, orders) = (
-        here.state_table::<Stock, _>(),
-        there.state_table::<Orders, _>(),
+    let orders = there
+        .state_table(StateTableHosting::<Orders>::new())
+        .await
+        .expect("the application starts");
+    let there = there.ready().await.expect("the application starts");
+    let refused = put_new(
+        here.table_transaction(),
+        Vacancy::new(&stock, row_key("a")),
+        Vacancy::new(&orders, row_key("a")),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(TransactionError::DifferentStores)),
+        "{refused:?}"
     );
-    let across = TableChanges::new()
-        .with(&stock, put(&absent("a")))
-        .with(&orders, put(&absent("a")));
-    let refused = here.commit_tables(across).await;
-    assert!(matches!(refused, Err(CommitTablesError::DifferentStores)));
     let unwritten = stock.get(&row_key("a")).await.expect("the row is read");
+    assert_eq!(unwritten, None);
+    let unwritten = orders.get(&row_key("a")).await.expect("the row is read");
     assert_eq!(unwritten, None);
     here.shutdown()
         .await
@@ -985,13 +1078,16 @@ async fn commit_tables_refuses_tables_of_different_stores() {
 
 #[tokio::test]
 async fn an_expired_row_counts_as_absent_only_where_the_batch_says_so() {
-    let app = App::new()
+    let mut app = App::begin()
         .store(memory())
-        .state_table(StateTableHosting::<Stock>::new())
-        .start()
+        .open()
         .await
         .expect("the application starts");
-    let stock = app.state_table::<Stock, _>();
+    let stock = app
+        .state_table(StateTableHosting::<Stock>::new())
+        .await
+        .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     let expiring = Row {
         expires: Some(100),
         ..absent("a")

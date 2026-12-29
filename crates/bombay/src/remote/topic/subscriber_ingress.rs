@@ -2,13 +2,13 @@
 //! [`TopicSubscriber`](super::TopicSubscriber) (`TOPIC-03`).
 
 use core::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use zenoh::sample::{Sample, SampleKind};
 
-use super::super::ingress::{Charged, IngressError, try_charge};
+use super::super::ingress::{Charged, IngressError, try_charge, try_retain_charged};
 use crate::domain::wire::json;
 use crate::ports::topic::{
     BoundedTopicIngress, RecycledIngressItem, SubscriberOverflowPolicy, TopicIngressPush,
@@ -22,6 +22,8 @@ pub(super) struct TopicIngressShared {
     permits: Arc<Semaphore>,
     pub(super) data_notify: Notify,
     pub(super) terminal_notify: Notify,
+    /// Where samples go to be verified first, once [`Self::screen`] was called.
+    unscreened: OnceLock<mpsc::Sender<Charged<Sample>>>,
 }
 
 impl TopicIngressShared {
@@ -35,7 +37,42 @@ impl TopicIngressShared {
             permits: Arc::new(Semaphore::new(total_permits)),
             data_notify: Notify::new(),
             terminal_notify: Notify::new(),
+            unscreened: OnceLock::new(),
         }
+    }
+
+    /// Hand every sample out for verification instead of buffering it. The verified ones come
+    /// back through [`Self::admit_screened`], and a buffer that is full then has overflowed.
+    ///
+    /// As many samples as the buffer holds may wait for their verification. The excess is
+    /// dropped: nothing shows that anyone authorized sent it. A genuine publication among it
+    /// leaves a gap in its publisher's sequence.
+    pub(super) fn screen(&self) -> mpsc::Receiver<Charged<Sample>> {
+        let held = self.permits.available_permits();
+        let waiting = Semaphore::MAX_PERMITS
+            .checked_sub(held)
+            .map_or(0, |left| left.min(self.capacity.get()));
+        self.permits.add_permits(waiting);
+        let (unscreened, received) = mpsc::channel(self.permits.available_permits());
+        let _first = self.unscreened.set(unscreened);
+        received
+    }
+
+    /// Buffer a verified sample, or end the subscription when no place is left for it.
+    pub(super) fn admit_screened(&self, charged: Charged<Sample>) {
+        let mut ingress = self.ingress.lock();
+        let (pushed, refused) = if ingress.len() < self.capacity.get() {
+            (ingress.push(charged), None)
+        } else {
+            (ingress.record_overflow(), Some(charged))
+        };
+        drop(ingress);
+        // Dispose every sample strictly outside the mutex.
+        drop(refused);
+        if matches!(pushed, TopicIngressPush::TrippedOverflow { .. }) {
+            self.terminal_notify.notify_one();
+        }
+        self.data_notify.notify_one();
     }
 
     pub(super) fn latch_terminal(&self, terminal: TopicIngressState) -> TopicSubscriptionEnd {
@@ -60,6 +97,10 @@ impl TopicIngressShared {
     }
 
     pub(super) fn admit_sample(&self, sample: Sample) {
+        if let Some(unscreened) = self.unscreened.get() {
+            let _waiting_or_dropped = try_retain_charged(unscreened, &self.permits, sample);
+            return;
+        }
         let mut dropped_sample = None;
         let mut evicted_sample = None;
         let mut drained_items = Vec::new();

@@ -4,7 +4,7 @@ use crate::launch::{OwnedTask, ReportedTask};
 use crate::local::endpoint::ActorRef;
 use crate::local::endpoint::ActorSpace;
 use crate::local::environment::{LocalActivationRejection, PrivateCommitment};
-use crate::observe::Observation;
+use crate::observe::{Observation, pair};
 use crate::terminal::{LocalOutcome, RetirementNotificationError};
 use crate::termination::Termination;
 use crate::topology::{FindSpace, ResolveSpaces, TargetProtocols};
@@ -19,13 +19,14 @@ use behavior::{
 use bombay_engine::DriverError;
 use communication::ControlSender;
 use core::marker::PhantomData;
+use futures_util::FutureExt;
 use std::any::Any;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
-use tokio::task::JoinError;
+use tokio::task::{JoinError, unconstrained};
 
 impl<Targets: TargetProtocols> ChildOccurrenceShape for RuntimeChildBindings<Targets> {
     type Empty = LogicalTargets<Targets>;
@@ -102,7 +103,8 @@ where
     fn new_in(spaces: &Scope) -> Self {
         Self {
             creations: HashMap::new(),
-            creation_order: Vec::new(),
+            creation_order: VecDeque::new(),
+            ended: EndedChildren::default(),
             actors: Scope::registration(spaces),
             tail: Some(Tail::new_in(spaces)),
             position: PhantomData,
@@ -120,6 +122,7 @@ where
         retirement: &'a Observation<ActorRetirementReport>,
         kind: CreationKind,
     },
+    Ended(&'a EndedChild),
     Unavailable(CreationId),
 }
 
@@ -151,7 +154,10 @@ where
 {
     type Child = Child;
     fn creation_at(&self, id: CreationId) -> Option<ChildAuthority<'_, Child>> {
-        self.creations.get(&id).map(|binding| match binding {
+        let Some(binding) = self.creations.get(&id) else {
+            return self.ended.children.get(&id).map(ChildAuthority::Ended);
+        };
+        Some(match binding {
             CreationBinding::Established {
                 kind,
                 endpoint,
@@ -189,7 +195,7 @@ where
 
 pub(crate) fn record_child_creation<Child>(
     creations: &mut HashMap<CreationId, CreationBinding<Child>>,
-    creation_order: &mut Vec<CreationId>,
+    creation_order: &mut VecDeque<CreationId>,
     id: CreationId,
     binding: CreationBinding<Child>,
 ) where
@@ -221,7 +227,7 @@ pub(crate) fn record_child_creation<Child>(
                 CreationBinding::Rejected => false,
             } {
                 if !creation_order.contains(&id) {
-                    creation_order.push(id);
+                    creation_order.push_back(id);
                 }
             } else {
                 creation_order.retain(|owned| *owned != id);
@@ -237,7 +243,8 @@ where
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     pub(crate) creations: &'a mut HashMap<CreationId, CreationBinding<Child>>,
-    pub(crate) creation_order: &'a mut Vec<CreationId>,
+    pub(crate) creation_order: &'a mut VecDeque<CreationId>,
+    pub(crate) ended: &'a EndedChildren,
     pub(crate) actors: ActorSpace<Child::Protocol>,
 }
 
@@ -276,6 +283,7 @@ where
         CreationNamespace {
             creations: &mut self.creations,
             creation_order: &mut self.creation_order,
+            ended: &self.ended,
             actors: self.actors.clone(),
         }
     }
@@ -300,6 +308,9 @@ where
 pub(crate) trait RetireChildTasks {
     fn request_retirement(&mut self);
 
+    /// Fold the rows of the stopped child `id` into their compact records.
+    fn record_ended(&mut self, id: CreationId) -> EndedCustody;
+
     /// Loan all original task/creation custody while each joined child folds
     /// into the caller's descendant report. Keep remaining input and record
     /// any disposal panic alongside the evidence already acquired.
@@ -318,6 +329,10 @@ pub(crate) trait RetireChildTasks {
 
 impl RetireChildTasks for NoChildBindings {
     fn request_retirement(&mut self) {}
+
+    fn record_ended(&mut self, _: CreationId) -> EndedCustody {
+        EndedCustody::Settled
+    }
 
     async fn receive_retirement(
         bindings: &mut Option<Self>,
@@ -345,6 +360,10 @@ where
     Targets: TargetProtocols<Spaces: Send>,
 {
     fn request_retirement(&mut self) {}
+
+    fn record_ended(&mut self, _: CreationId) -> EndedCustody {
+        EndedCustody::Settled
+    }
 
     async fn receive_retirement(
         bindings: &mut Option<Self>,
@@ -413,6 +432,18 @@ where
         }
     }
 
+    fn record_ended(&mut self, id: CreationId) -> EndedCustody {
+        let own = self.record_own_ended(id);
+        let later = self
+            .tail
+            .as_mut()
+            .map_or(EndedCustody::Settled, |tail| tail.record_ended(id));
+        match (own, later) {
+            (EndedCustody::Settled, EndedCustody::Settled) => EndedCustody::Settled,
+            (EndedCustody::Unjoined, _) | (_, EndedCustody::Unjoined) => EndedCustody::Unjoined,
+        }
+    }
+
     async fn receive_retirement(
         bindings: &mut Option<Self>,
         descendant_report: &mut ActorRetirementReport,
@@ -421,6 +452,7 @@ where
         let Some(owner) = bindings.as_mut() else {
             return;
         };
+        *descendant_report = descendant_report.combine(owner.ended.report);
         for binding in owner.creations.values() {
             if let CreationBinding::StartupRejected {
                 retirement_report, ..
@@ -447,7 +479,7 @@ where
             }
         }
         owner.request_retirement();
-        while let Some(id) = owner.creation_order.first().copied() {
+        while let Some(id) = owner.creation_order.front().copied() {
             owner.begin_startup_retirement(id);
             if owner
                 .receive_child_retirement(id, descendant_report)
@@ -513,37 +545,69 @@ where
     Child::Error: Send + 'static,
 {
     fn take_next_retirement(&mut self) -> CreationBinding<Child> {
-        let id = self.creation_order[0];
-        let binding = self
-            .creations
+        let id = self
+            .creation_order
+            .pop_front()
+            .expect("the borrowed creation row remains ordered");
+        self.creations
             .remove(&id)
-            .expect("the borrowed creation row remains installed");
-        self.creation_order.remove(0);
-        binding
+            .expect("the borrowed creation row remains installed")
+    }
+
+    /// Only a cleanly joined child is folded: a row holding a failure keeps it
+    /// until this creator retires.
+    fn record_own_ended(&mut self, id: CreationId) -> EndedCustody {
+        let Some(CreationBinding::Established { endpoint, task, .. }) = self.creations.get(&id)
+        else {
+            return EndedCustody::Settled;
+        };
+        let Some(termination) = endpoint.termination_observation().try_get() else {
+            return EndedCustody::Unjoined;
+        };
+        // Joining a live task requests its cancellation, so only a finished one is joined.
+        if task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return EndedCustody::Unjoined;
+        }
+        let mut report = self.ended.report;
+        let joined = unconstrained(self.receive_child_retirement(id, &mut report)).now_or_never();
+        if joined.flatten().is_none() {
+            return EndedCustody::Unjoined;
+        }
+        let Entry::Occupied(row) = self.creations.entry(id) else {
+            return EndedCustody::Settled;
+        };
+        let CreationBinding::Established {
+            kind,
+            endpoint,
+            joined: Some(Ok(Ok(()))),
+            notifications: Some(Ok(receipts)),
+            ..
+        } = row.get()
+        else {
+            return EndedCustody::Settled;
+        };
+        if receipts.has_failures() {
+            return EndedCustody::Settled;
+        }
+        self.ended.report = report;
+        self.ended.children.insert(
+            id,
+            EndedChild {
+                kind: *kind,
+                address: endpoint.address(),
+                termination,
+            },
+        );
+        drop(row.remove());
+        self.creation_order.retain(|owned| *owned != id);
+        EndedCustody::Settled
     }
 
     fn begin_startup_retirement(&mut self, id: CreationId) {
-        if matches!(
-            self.creations.get(&id),
-            Some(CreationBinding::Starting { .. })
-        ) {
-            let starting = self
-                .creations
-                .remove(&id)
-                .expect("the original startup row remains owned");
-            let CreationBinding::Starting { task, .. } = starting else {
-                unreachable!("the selected current value is startup custody");
-            };
-            self.creations.insert(
-                id,
-                CreationBinding::RetiringStartup {
-                    custody: Box::new(StartupRetirement {
-                        task,
-                        received: None,
-                        termination_notification: None,
-                    }),
-                },
-            );
+        if let Some(binding) = self.creations.get_mut(&id)
+            && let CreationBinding::Starting { task, .. } = binding
+        {
+            *binding = CreationBinding::retiring(task.take());
         }
     }
 
@@ -605,15 +669,10 @@ where
                 );
                 *descendant_report = descendant_report.combine(report);
             }
-            CreationBinding::Starting { .. } => {
-                unreachable!("the creator transferred startup to raw retirement before borrowing")
-            }
             // Its retained report already entered the descendant report.
             CreationBinding::StartupRejected { .. } => {}
-            CreationBinding::Rejected => {
-                panic!(
-                    "only established tasks and owned startup retirement facts enter creation order"
-                );
+            CreationBinding::Starting { .. } | CreationBinding::Rejected => {
+                panic!("only established tasks and startups in retirement are joined");
             }
         }
         Some(())
@@ -670,10 +729,57 @@ where
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     creations: HashMap<CreationId, CreationBinding<Child>>,
-    creation_order: Vec<CreationId>,
+    creation_order: VecDeque<CreationId>,
+    ended: EndedChildren,
     actors: ActorSpace<Child::Protocol>,
     tail: Option<Tail>,
     position: PhantomData<fn() -> Position>,
+}
+
+/// Whether every row of one stopped child gave up its task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EndedCustody {
+    Settled,
+    Unjoined,
+}
+
+/// What a creator may still ask about a child whose task it already joined.
+pub(crate) struct EndedChild {
+    pub(crate) kind: CreationKind,
+    pub(crate) address: MailAddr,
+    termination: Termination<MailAddr>,
+}
+
+impl EndedChild {
+    pub(crate) fn termination_observation(&self) -> Observation<Termination<MailAddr>> {
+        let (publisher, observation) = pair();
+        publisher.complete(self.termination);
+        observation
+    }
+}
+
+/// The cleanly joined children of one occurrence and their combined report.
+pub(crate) struct EndedChildren {
+    children: HashMap<CreationId, EndedChild>,
+    report: ActorRetirementReport,
+}
+
+impl EndedChildren {
+    pub(crate) fn contains(&self, id: CreationId) -> bool {
+        self.children.contains_key(&id)
+    }
+}
+
+impl Default for EndedChildren {
+    fn default() -> Self {
+        Self {
+            children: HashMap::new(),
+            report: ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound,
+            ),
+        }
+    }
 }
 
 /// Raw task custody of one child whose startup did not reach its binding.
@@ -684,6 +790,15 @@ where
     pub(crate) task: Option<OwnedTask<Child, ()>>,
     pub(crate) received: Option<Result<LocalOutcome<Child, ()>, JoinError>>,
     pub(crate) termination_notification: Option<Result<(), RetirementNotificationError>>,
+}
+
+/// What the creator holds of a child that started.
+pub(crate) struct StartupCustody<Child>
+where
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+{
+    pub(crate) control: ControlSender<Child::Event>,
+    pub(crate) task: OwnedTask<Child, ()>,
 }
 
 pub(crate) enum CreationBinding<Child>
@@ -722,6 +837,54 @@ impl<Child> CreationBinding<Child>
 where
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
+    /// The binding of a startup that is given up, with the task that ran it.
+    pub(crate) fn retiring(task: Option<OwnedTask<Child, ()>>) -> Self {
+        Self::RetiringStartup {
+            custody: Box::new(StartupRetirement {
+                task,
+                received: None,
+                termination_notification: None,
+            }),
+        }
+    }
+
+    /// Wait for the startup this binding holds, if it holds one.
+    pub(crate) const fn startup(
+        &mut self,
+    ) -> Option<&mut oneshot::Receiver<PrivateCommitment<Child::Protocol>>> {
+        match self {
+            Self::Starting { startup, .. } => Some(startup),
+            Self::RetiringStartup { .. }
+            | Self::Established { .. }
+            | Self::Rejected
+            | Self::StartupRejected { .. } => None,
+        }
+    }
+
+    /// The control lane and the task of the startup this binding holds, if it holds one.
+    pub(crate) fn into_startup(self) -> Option<StartupCustody<Child>> {
+        match self {
+            Self::Starting { control, task, .. } => {
+                task.map(|task| StartupCustody { control, task })
+            }
+            Self::RetiringStartup { .. }
+            | Self::Established { .. }
+            | Self::Rejected
+            | Self::StartupRejected { .. } => None,
+        }
+    }
+
+    /// The raw startup retirement this binding holds, to be joined in place.
+    pub(crate) fn startup_retirement(&mut self) -> Option<&mut StartupRetirement<Child>> {
+        match self {
+            Self::RetiringStartup { custody } => Some(custody),
+            Self::Starting { .. }
+            | Self::Established { .. }
+            | Self::Rejected
+            | Self::StartupRejected { .. } => None,
+        }
+    }
+
     /// The raw startup retirement this binding holds, if it holds one.
     pub(crate) fn into_startup_retirement(self) -> Option<StartupRetirement<Child>> {
         match self {
@@ -738,7 +901,7 @@ where
 mod tests {
     use core::marker::PhantomData;
     use std::any::Any;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::ptr;
 
@@ -750,7 +913,7 @@ mod tests {
     use crate::address::MailAddr;
     use crate::capabilities::children::{
         ChildAuthority, ChildBinding, ChildBindingAt, ChildCreationAt, CreationBinding,
-        CreationNamespace, NoChildBindings, RetireChildTasks, StartupRetirement,
+        CreationNamespace, EndedChildren, NoChildBindings, RetireChildTasks, StartupRetirement,
         record_child_creation,
     };
     use crate::launch::launch_inert;
@@ -789,7 +952,8 @@ mod tests {
         .expect("the later child starts");
         let mut bindings = ChildBinding::<ChildHead, StopOnShutdown<Worker>, NoChildBindings> {
             creations: HashMap::new(),
-            creation_order: Vec::new(),
+            creation_order: VecDeque::new(),
+            ended: EndedChildren::default(),
             actors: ActorSpace::new(),
             tail: Some(NoChildBindings),
             position: PhantomData,
@@ -873,11 +1037,13 @@ mod tests {
     fn occurrences() -> FirstOccurrence {
         FirstOccurrence {
             creations: HashMap::new(),
-            creation_order: Vec::new(),
+            creation_order: VecDeque::new(),
+            ended: EndedChildren::default(),
             actors: ActorSpace::new(),
             tail: Some(LaterOccurrence {
                 creations: HashMap::new(),
-                creation_order: Vec::new(),
+                creation_order: VecDeque::new(),
+                ended: EndedChildren::default(),
                 actors: ActorSpace::new(),
                 tail: Some(NoChildBindings),
                 position: PhantomData,

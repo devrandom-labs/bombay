@@ -63,11 +63,6 @@ pub(crate) fn classify(cause: &impl StoreError) -> StoreAnswer {
     }
 }
 
-/// Whether an entry under `policy` needs the mesh withdrawal custodian running.
-pub(crate) const fn needs_fault_withdrawal(policy: StoreFaultEscalation) -> bool {
-    matches!(policy, StoreFaultEscalation::FailClosedShutdown)
-}
-
 /// Lock-free fault latch shared by every entry on one [`ConfiguredStore`](super::ConfiguredStore).
 ///
 /// The policy belongs to each report; the latch belongs to the store family.

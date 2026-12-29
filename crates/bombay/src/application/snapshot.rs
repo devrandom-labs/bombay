@@ -30,8 +30,9 @@ impl<T: Send + Sync + 'static> SnapshotWriter<T> {
     ///
     /// # bombay::run_test(async {
     /// let Snapshot { writer, reader } = Snapshot::new(0);
-    /// let app = App::new().actor(Rates { current: 0, published: writer }).start().await?;
-    /// let rates: ActorRef<Rates> = app.actor();
+    /// let mut app = App::begin().open().await?;
+    /// let rates = app.actor(Rates { current: 0, published: writer }).await?;
+    /// let app = app.ready().await?;
     /// rates.raise(3).await?;
     /// assert_eq!(*reader.load(), 3);
     /// app.shutdown().await?;

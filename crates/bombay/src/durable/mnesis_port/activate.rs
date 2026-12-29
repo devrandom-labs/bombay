@@ -7,6 +7,7 @@ use crate::entity::EntityId;
 use super::super::ledger::{self, Window};
 use super::super::placement::{Assignments, PlacementScope};
 use super::super::replay::SnapshotPolicy;
+use super::super::sharding::TurnSeat;
 use super::super::{DurableStoreBackend, EventCodec, Hosted, HostingEpoch};
 use super::{
     FIRST_GENERATION, Fresh, IdOf, Mnesis, ProgressOf, Resolution, Run, RunOf, Session, Writer,
@@ -28,29 +29,40 @@ where
     pub(super) async fn activate(
         &self,
         session: &mut Session<A>,
+        seat: &TurnSeat,
         progress: &ProgressOf<A>,
     ) -> RunOf<A> {
-        let Session { id, stream, writer } = session;
-        let selected = match self.check_scope(id, progress.host()) {
-            Ok(scope) => scope,
-            Err(cause) => return Run::Done(Resolution::Authority(cause)),
-        };
+        match self.claimed_writer(session, seat, progress).await {
+            Ok(writer) => Run::Done(Resolution::Activated(writer.claim.epoch())),
+            Err(run) => run,
+        }
+    }
+
+    /// The writer of this activation with its root loaded, claimed first if there is none.
+    pub(super) async fn claimed_writer<'session>(
+        &self,
+        session: &'session mut Session<A>,
+        seat: &TurnSeat,
+        progress: &ProgressOf<A>,
+    ) -> Result<&'session mut Writer<A>, RunOf<A>> {
+        let Session {
+            id, stream, writer, ..
+        } = session;
+        let selected = self
+            .check_scope(id, progress.host())
+            .map_err(|cause| Run::Done(Resolution::Authority(cause)))?;
         let writer = match writer {
             Some(active) => active,
             unloaded @ None => {
-                match self
+                self.confirm_seat(seat).await?;
+                let claimed = self
                     .cold_writer(id, stream, selected.as_ref(), progress)
-                    .await
-                {
-                    Ok(claimed) => unloaded.insert(claimed),
-                    Err(run) => return run,
-                }
+                    .await?;
+                unloaded.insert(claimed)
             }
         };
-        match self.hydrate_writer(id, stream, writer, progress).await {
-            Ok(()) => Run::Done(Resolution::Activated(writer.claim.epoch())),
-            Err(run) => run,
-        }
+        self.hydrate_writer(id, stream, writer, progress).await?;
+        Ok(writer)
     }
 
     async fn cold_writer(

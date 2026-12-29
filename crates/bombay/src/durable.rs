@@ -1,7 +1,7 @@
 //! Driver-free hosting of `#[mnesis::aggregate]` types over any Mnesis store.
 //!
 //! [`App::store`](crate::App::store) attaches one event store and
-//! [`App::actor`](crate::App::actor) hosts each aggregate as one serialized
+//! [`OpenApp::entity`](crate::OpenApp::entity) hosts each aggregate as one serialized
 //! actor per ID. [`EntityRef`] runs typed commands through the epoch-fenced
 //! guarded inbox and keeps uncertain commits explicit.
 
@@ -17,25 +17,30 @@ use family_port::ErasedCommand;
 use job::receipt::JobReceiptKey;
 use saga::reaction::ReactionOrigin;
 
-pub use crate::application::AggregateHosting;
+pub use crate::application::{
+    AggregateHosting, IntoAggregateHosting, QueuedSagaHosting, SagaWithQueue,
+};
 #[cfg(feature = "remote")]
-pub use crate::application::{TopicEvent, TopicProducer};
+pub use crate::application::{TopicEvent, TopicProducer, TopicProducerHosting};
 pub use crate::domain::durable::{
     CommandGeneration, CommandId, DeduplicationRefusal, DeduplicationStop, HorizonError,
     HostingEpoch, OrdinaryCommandId, RecordedEvidence, ReservedJobCommand, RetryPolicy,
     RetryPolicyError,
 };
+pub use crate::domain::placement::{LeaseTermError, MemberId, ShardCount, ShardId};
 pub use crate::entity::durable::{BarrierPending, DurablePanic, InterruptedBy};
 pub use crate::ports::identity::ProtocolName;
 use crate::ports::job::{JobDelivery, JobQueueName};
 pub use aggregate::{
-    EntityError, EntityRef, Handled, ReadOnly, ReadOnlyEntityRef, ReadWrite, Recorded, Uncertainty,
+    EntityError, EntityRef, Handled, ReadOnly, ReadOnlyEntityRef, ReadWrite, Recorded,
+    RoutedAggregate, RoutedCommand, Uncertainty,
 };
+pub(crate) use aggregate::{list_aggregate_command, wire_family};
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{PrepareError, ReceiptMismatch};
 pub use durable_state::{
-    DurableState, DurableStateError, DurableStateHosting, StateCallRefusal, StateCommand,
-    StateEffect, StateEntities, StateEntityRef,
+    DurableState, DurableStateError, DurableStateHosting, RoutedStateCommand, StateCallRefusal,
+    StateCommand, StateEffect, StateEntities, StateEntityRef,
 };
 pub use entities::{Entities, ReadOnlyEntities};
 pub use error_cause::{RecordedPosition, SharedError};
@@ -56,11 +61,11 @@ pub use mnesis_port::{
     AssignedKeys, AuthorityError, Evidence, Namespace, RecordError, Resolution, ScopeError,
 };
 pub use mnesis_store::table::{
-    CommittedBatch, EntryHead, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition,
-    KeyConflict, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN,
-    MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit, ScanLimitError,
-    TableBatch, TableBatchBuildError, TableBatchBuilder, TableEntry, TableIdError, TableKey,
-    TableKeyError, TableMutation, TablePage, TableRange, TableRangeError, TableRejection,
+    CommittedBatch, EntryExpiry, EntryHead, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick,
+    KeyCondition, KeyConflict, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS,
+    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit,
+    ScanLimitError, TableBatch, TableBatchBuildError, TableBatchBuilder, TableEntry, TableIdError,
+    TableKey, TableKeyError, TableMutation, TablePage, TableRange, TableRangeError, TableRejection,
 };
 pub use mnesis_store::{ErrorProvenance, StoreError};
 pub use projection::{
@@ -77,15 +82,20 @@ pub use saga::{
     SagaCursorStatus, SagaCursorView, SagaHosting, SagaJobs, SagaReactionArm, SagaRef,
     SagaRefusalSummary, SagaRouter,
 };
+pub use sharding::{ShardLeaseConfig, ShardMetaError, ShardOwner, ShardRefusal};
 pub use state_table::{
-    CommitTablesError, ReadOnlyStateTable, StateTable, StateTableError, StateTableHosting,
-    StateTableReadError, StateTableSchema, TableChanges,
+    ReadOnlyStateTable, StateTable, StateTableError, StateTableHosting, StateTableReadError,
+    StateTableSchema,
 };
 pub use stream_source::MnesisStreamSource;
 pub use table_projection::{
     DeclaredProjectionTables, HasDeclaredTable, ProjectionTables, SingleTable, TableChangeset,
     TableProjectionBackend, TableProjectionCodec, TableProjectionHosting, TableProjectionOwner,
-    TableProjector, TableSlot0, TableSlot1, TableSlot2, TableSlot3,
+    TableProjectionRef, TableProjector, TableSlot0, TableSlot1, TableSlot2, TableSlot3,
+};
+pub use transaction::{
+    TableRow, TableTransaction, TableWorkspace, Transaction, TransactionError, TxWorkspace,
+    WorkspaceError,
 };
 
 mod aggregate;
@@ -109,10 +119,12 @@ pub(crate) mod projection_sink;
 pub(crate) mod replay;
 pub(crate) mod retry;
 pub(crate) mod saga;
+pub(crate) mod sharding;
 pub(crate) mod state_table;
 mod stream_source;
 pub(crate) mod table_follower;
 pub(crate) mod table_projection;
+pub(crate) mod transaction;
 
 pub mod placement;
 
@@ -179,7 +191,7 @@ pub(crate) struct ConfirmedAnswer<Value, Position> {
 /// An aggregate Bombay can host: each answer carries a clone of its state.
 pub trait Hosted: Aggregate<State: Clone> + Send + Sync + 'static {
     /// Customize this aggregate's family name, namespace, directory or
-    /// resident capacity before passing it to [`App::actor`](crate::App::actor).
+    /// resident capacity before passing it to [`OpenApp::entity`](crate::OpenApp::entity).
     #[must_use]
     fn hosting(self) -> AggregateHosting<Self> {
         AggregateHosting::new(self)

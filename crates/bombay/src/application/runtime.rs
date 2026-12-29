@@ -10,6 +10,8 @@ use std::io;
 
 use tokio::runtime::{Builder, Handle, TryCurrentError};
 
+use super::rollback::PendingRollbacks;
+
 /// Which threads poll the application's actors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeMode {
@@ -185,7 +187,9 @@ pub fn run<Main: Future>(future: Main) -> Main::Output {
 /// Run `future` to completion on a runtime built from `config`.
 ///
 /// Returning waits for running [`blocking`](crate::blocking) work, which
-/// cannot be interrupted, and cancels every other task.
+/// cannot be interrupted, and for the retirement of every application `future`
+/// dropped before it was ready, within that application's
+/// [`ShutdownBudget`](crate::ShutdownBudget). It cancels every other task.
 ///
 /// # Panics
 /// Panics when the runtime cannot be built (see [`try_run_with`]), when called
@@ -223,11 +227,18 @@ pub fn try_run_with<Main: Future>(
     config: RuntimeConfig,
     future: Main,
 ) -> Result<Main::Output, RuntimeBuildError> {
+    let (rollbacks, pending) = PendingRollbacks::new();
+    let on_workers = rollbacks.clone();
     let runtime = config
         .builder()?
+        .on_thread_start(move || on_workers.enter_thread())
         .build()
         .map_err(RuntimeBuildError::Resources)?;
-    Ok(runtime.block_on(future))
+    let entered = rollbacks.enter();
+    let output = runtime.block_on(future);
+    runtime.block_on(pending.join());
+    drop(entered);
+    Ok(output)
 }
 
 /// Run one test's `future` on [`RuntimeConfig::current_thread`].

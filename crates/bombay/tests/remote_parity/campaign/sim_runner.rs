@@ -4,7 +4,6 @@
 //! [`SimulatedMeshIdentity`], [`ReplayWindow`], [`RequestSequence`], wire `envelope`,
 //! and [`check_compatibility`] over [`NodeAdvertisement`]) with zero Tokio runtime.
 
-use core::convert::Infallible;
 use core::num::NonZeroU64;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -205,9 +204,9 @@ fn settlement_to_outcome(settlement: CallSettlement) -> CallerOutcome {
     match settlement {
         CallSettlement::Completed(value) => CallerOutcome::Completed(value),
         CallSettlement::Denied => CallerOutcome::Denied,
-        CallSettlement::RefusedPreSend => classify_remote_call::<Infallible>(Err(
-            RemoteCallError::Refused(RemoteRefusal::Transport(Box::new(SimTransportRefusal))),
-        )),
+        CallSettlement::RefusedPreSend => classify_remote_call(Err(RemoteCallError::Refused(
+            RemoteRefusal::Transport(Box::new(SimTransportRefusal)),
+        ))),
         CallSettlement::Uncertain => CallerOutcome::Uncertain,
     }
 }
@@ -405,7 +404,7 @@ impl TwoPeerSimCluster {
                     .remove(&call)
                     .expect("incompatible campaign call must have pending metadata");
                 self.incompatibilities.push(*refusal);
-                let outcome = classify_remote_call::<Infallible>(Err(RemoteCallError::Refused(
+                let outcome = classify_remote_call(Err(RemoteCallError::Refused(
                     RemoteRefusal::Incompatible(*refusal),
                 )));
                 self.attempts.push(Attempt {

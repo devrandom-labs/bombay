@@ -20,7 +20,10 @@ type Replies = MessageProtocol<MailAddr, Box<[u8]>>;
 async fn early_and_late_endpoints_share_the_configured_limit_and_keep_rejected_values() {
     let capacity = MailboxCapacity::new(3).expect("a positive minimum rounds to four");
     assert_eq!(capacity.get(), 4);
-    let mut application = within(App::new().mailbox_capacity(capacity).start())
+    let application = within(App::begin().mailbox_capacity(capacity).open())
+        .await
+        .expect("the application starts");
+    let mut application = within(application.ready())
         .await
         .expect("the application starts");
     let mut early = application

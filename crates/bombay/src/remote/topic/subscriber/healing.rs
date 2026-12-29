@@ -18,8 +18,8 @@ use super::super::admission::{SignedTopicAdmission, TopicReplayCompleteness, Top
 use super::{TopicRecv, TopicReplayError, TopicSubscriber, VerifiedFrame, load_checkpoint};
 use crate::ports::identity::{AuthorityTime, DiscoveryEpoch, NodeAid, RuntimeSessionId};
 use crate::ports::topic::{
-    PublisherKey, TopicCheckpoint, TopicCheckpointError, TopicCheckpointKey, TopicCheckpointPort,
-    TopicContract, TopicPublicationBinding, TopicSequenceProvenance,
+    PublisherKey, ScopedActorId, TopicCheckpoint, TopicCheckpointError, TopicCheckpointKey,
+    TopicCheckpointPort, TopicContract, TopicPublicationBinding, TopicSequenceProvenance,
 };
 
 /// Bounds on fetching one publisher's missed publications before delivery.
@@ -213,6 +213,14 @@ impl<Payload> GapHealing<Payload> {
                     after: gap.after,
                 })
             },
+        )
+    }
+
+    /// The actor on the node that [`Self::missed`] names whose frames are fetched.
+    pub(super) fn missed_actor(&self) -> Option<&ScopedActorId> {
+        self.gap.as_ref().map_or_else(
+            || self.resuming.front().map(|point| &point.publisher.actor),
+            |gap| Some(&gap.live.binding.publisher.actor),
         )
     }
 
@@ -462,6 +470,7 @@ impl<Payload: DeserializeOwned, Id: MeshIdentity, C: TopicCheckpointPort>
             }
             let fetched = Box::pin(self.request_signed_replay(
                 &publisher,
+                healing.missed_actor(),
                 after,
                 healing.limits.replay_timeout,
             ))

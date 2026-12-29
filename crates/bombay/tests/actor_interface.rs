@@ -71,9 +71,10 @@ impl Service {
 }
 
 async fn running() -> RunningApp {
-    within(App::new().start())
+    let app = within(App::begin().open())
         .await
-        .expect("the application starts")
+        .expect("the application starts");
+    within(app.ready()).await.expect("the application starts")
 }
 
 #[tokio::test(flavor = "current_thread")]

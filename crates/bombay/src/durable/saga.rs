@@ -1,5 +1,5 @@
 //! Sagas: event-sourced processes that react to upstream events exactly once
-//! ([`App::saga`](crate::App::saga)).
+//! ([`OpenApp::saga`](crate::OpenApp::saga)).
 //!
 //! A `mnesis::Saga` is hosted as one Entity family. A checkpointed cursor follows the
 //! store's `$all` log and turns each upstream event into one command of the saga
@@ -178,7 +178,9 @@ pub enum SagaCursorStatus {
     CatchingUp,
     /// The cursor owns the saga family and follows new commits.
     Active,
-    /// A later process claimed the saga family's cursor; this one stopped cleanly.
+    /// A later process claimed the saga family's cursor. This one reacts to nothing while it
+    /// waits, and claims the cursor back once that process stopped driving it: its
+    /// application shut down, or never became ready.
     Superseded,
     /// The cursor stopped on an error; see [`SagaRef::failure`].
     Failed,
@@ -221,8 +223,7 @@ pub struct SagaCursorView {
 
 /// A cloneable handle on a hosted saga: its instances, read-only, and its cursor.
 ///
-/// Obtain it from [`RunningApp::saga`](crate::RunningApp::saga) or, for a later
-/// registration, from [`StartupContext::saga`](crate::StartupContext::saga).
+/// Obtain it from [`OpenApp::saga`](crate::OpenApp::saga).
 pub struct SagaRef<S: Saga + Hosted> {
     entities: ReadOnlyEntities<S>,
     cursor: SnapshotReader<SagaCursorView>,

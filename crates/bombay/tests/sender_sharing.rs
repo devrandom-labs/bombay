@@ -16,17 +16,23 @@ use std::thread;
 type Documents = MessageProtocol<MailAddr, Box<[u8]>>;
 
 async fn running() -> RunningApp {
-    within(App::new().start())
+    let app = within(App::begin().open())
         .await
-        .expect("the application starts")
+        .expect("the application starts");
+    within(app.ready()).await.expect("the application starts")
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn two_threads_borrow_one_client_and_the_actor_processes_both_commands() {
-    let application = within(App::new().actor(Counter::new().stop_on_shutdown()).start())
+    let mut application = within(App::begin().open())
         .await
         .expect("the application starts");
-    let counter = application.actor::<StopOnShutdown<Counter>, _>();
+    let counter = within(application.actor(Counter::new().stop_on_shutdown()))
+        .await
+        .expect("the application starts");
+    let application = within(application.ready())
+        .await
+        .expect("the application starts");
     // Neither thread enters the runtime: each admission completes on its
     // first poll because the mailbox has capacity.
     let (first, second) = thread::scope(|scope| {

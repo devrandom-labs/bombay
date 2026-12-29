@@ -29,24 +29,25 @@ impl Late {
 #[tokio::test]
 async fn startup_signal_observes_a_later_registered_actor_and_a_dropped_application() {
     let (taken, startup_signal) = oneshot::channel();
-    let app = App::new()
-        .actor_with(move |context| {
-            drop(taken.send(context.shutdown_signal()));
-            Early
-        })
-        .actor(Late)
-        .start()
-        .await
-        .expect("start");
+    let mut app = App::begin().open().await.expect("start");
+    app.actor({
+        drop(taken.send(app.shutdown_signal()));
+        Early
+    })
+    .await
+    .expect("start");
+    let late = app.actor(Late).await.expect("start");
+    let app = app.ready().await.expect("start");
     let startup_signal: ShutdownSignal = startup_signal.await.expect("taken at startup");
     assert!(!startup_signal.is_triggered());
-    let late = app.actor::<Late, _>();
     assert!(late.fail().await.is_err());
     within(startup_signal.wait()).await;
     assert!(startup_signal.is_triggered());
     drop(app.shutdown_with_report().await.expect("report"));
 
-    let dropped = App::new().actor(Early).start().await.expect("start");
+    let mut dropped = App::begin().open().await.expect("start");
+    dropped.actor(Early).await.expect("start");
+    let dropped = dropped.ready().await.expect("start");
     let (signal, _stop) = (dropped.shutdown_signal(), dropped.stop_handle());
     assert!(!signal.is_triggered());
     drop(dropped);
@@ -55,23 +56,18 @@ async fn startup_signal_observes_a_later_registered_actor_and_a_dropped_applicat
 }
 
 #[tokio::test]
-async fn prepared_running_and_erased_lifecycles_share_one_signal() {
-    let prepared = App::new()
-        .actor(Early)
-        .start_unexposed()
-        .await
-        .expect("start");
-    let from_prepared = prepared.shutdown_signal();
-    let running = prepared.expose_mesh().await.expect("expose");
+async fn open_and_running_applications_share_one_signal() {
+    let mut open = App::begin().open().await.expect("open");
+    open.actor(Early).await.expect("start");
+    let from_open = open.shutdown_signal();
+    let running = open.ready().await.expect("start");
     let from_running = running.shutdown_signal();
-    let lifecycle = running.into_lifecycle();
-    let from_lifecycle = lifecycle.shutdown_signal();
-    lifecycle.stop_handle().stop();
-    for signal in [from_prepared, from_running, from_lifecycle] {
+    running.stop_handle().stop();
+    for signal in [from_open, from_running] {
         within(signal.wait()).await;
         assert!(signal.is_triggered());
     }
-    lifecycle.shutdown().await.expect("clean shutdown");
+    running.shutdown().await.expect("clean shutdown");
 }
 
 struct Faulting;
@@ -85,7 +81,9 @@ impl Faulting {
 
 #[tokio::test]
 async fn running_signal_observes_an_actor_launched_after_it_was_taken() {
-    let mut app = App::new().actor(Early).start().await.expect("start");
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(Early).await.expect("start");
+    let mut app = app.ready().await.expect("start");
     let signal = app.shutdown_signal();
     let waiting = signal.wait();
     tokio::pin!(waiting);

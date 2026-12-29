@@ -12,7 +12,7 @@ use mnesis_store::table::{
     TableRange,
 };
 use mnesis_store::{Store, StoreError, StreamKey};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use super::{CommitTablesError, StateTableError, StateTableReadError};
 use crate::durable::error_cause::SharedError;
@@ -160,6 +160,15 @@ impl TableRoute {
         }
     }
 
+    /// The route to `table` of the same store, through this table's custodian and slots.
+    pub(crate) fn to(&self, table: StreamKey) -> Self {
+        Self {
+            table,
+            changed: Arc::new(Notify::new()),
+            ..self.clone()
+        }
+    }
+
     pub(crate) const fn table(&self) -> &StreamKey {
         &self.table
     }
@@ -169,7 +178,7 @@ impl TableRoute {
         &self.changed
     }
 
-    fn shares_store(&self, other: &Self) -> bool {
+    pub(crate) fn shares_store(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.monitor, &other.monitor)
     }
 
@@ -207,7 +216,9 @@ impl TableRoute {
     ) -> Result<Option<TableEntry>, StateTableReadError> {
         match self.read(TableQuery::Get { key: key.clone() }).await? {
             TableRows::Entry(entry) => Ok(entry),
-            TableRows::Page(_) | TableRows::Expired(_) => Err(StateTableReadError::Stopped),
+            TableRows::Page(_) | TableRows::Expired(_) | TableRows::Tick(_) => {
+                Err(StateTableReadError::Stopped)
+            }
         }
     }
 
@@ -218,7 +229,9 @@ impl TableRoute {
     ) -> Result<TablePage, StateTableReadError> {
         match self.read(TableQuery::Scan { range, limit }).await? {
             TableRows::Page(page) => Ok(page),
-            TableRows::Entry(_) | TableRows::Expired(_) => Err(StateTableReadError::Stopped),
+            TableRows::Entry(_) | TableRows::Expired(_) | TableRows::Tick(_) => {
+                Err(StateTableReadError::Stopped)
+            }
         }
     }
 
@@ -235,7 +248,22 @@ impl TableRoute {
         };
         match self.read(query).await? {
             TableRows::Expired(page) => Ok(page),
-            TableRows::Entry(_) | TableRows::Page(_) => Err(StateTableReadError::Stopped),
+            TableRows::Entry(_) | TableRows::Page(_) | TableRows::Tick(_) => {
+                Err(StateTableReadError::Stopped)
+            }
+        }
+    }
+
+    /// What the store's clock reads now, or `None` when the store cannot read it without
+    /// storage I/O. The custodian answers from the store it holds: no row is read.
+    pub(crate) async fn current_store_tick(
+        &self,
+    ) -> Result<Option<ExpiryTick>, StateTableReadError> {
+        match self.read(TableQuery::StoreTick).await? {
+            TableRows::Tick(tick) => Ok(tick),
+            TableRows::Entry(_) | TableRows::Page(_) | TableRows::Expired(_) => {
+                Err(StateTableReadError::Stopped)
+            }
         }
     }
 
@@ -272,9 +300,44 @@ pub(crate) struct RoutedBatch {
     pub(crate) batch: TableBatch,
 }
 
+/// Held by a commit until the store is done with it, also when its caller is gone.
+pub(crate) struct CommitPresence {
+    _ended: watch::Sender<()>,
+}
+
+/// Resolves once the store is done with one commit.
+#[derive(Clone, Debug)]
+pub(crate) struct CommitEnd {
+    present: watch::Receiver<()>,
+}
+
+impl CommitPresence {
+    pub(crate) fn watched() -> (Self, CommitEnd) {
+        let (ended, present) = watch::channel(());
+        (Self { _ended: ended }, CommitEnd { present })
+    }
+}
+
+impl CommitEnd {
+    /// Wait until the commit was applied or never will be.
+    pub(crate) async fn reached(mut self) {
+        // Nothing is ever sent: the channel closes with the commit.
+        while self.present.changed().await.is_ok() {}
+    }
+}
+
 /// Commit every batch or none, answering in the order given.
 pub(crate) async fn commit_routed(
     changes: Vec<RoutedBatch>,
+) -> Result<Vec<CommittedBatch>, CommitTablesError> {
+    let (presence, _nobody_waits) = CommitPresence::watched();
+    commit_present(changes, presence).await
+}
+
+/// [`commit_routed`], holding `presence` until the store is done with the commit.
+pub(crate) async fn commit_present(
+    changes: Vec<RoutedBatch>,
+    presence: CommitPresence,
 ) -> Result<Vec<CommittedBatch>, CommitTablesError> {
     let Some(first) = changes.first() else {
         return Ok(Vec::new());
@@ -323,7 +386,10 @@ pub(crate) async fn commit_routed(
     });
     let (reply, answer) = oneshot::channel();
     let request = StateTableRequest {
-        operation: TableOperation::Commit { changes: admitted },
+        operation: TableOperation::Commit {
+            changes: admitted,
+            presence,
+        },
         reply: PendingReply::Write(reply),
     };
     if custodian.send(request).await.is_err() {
@@ -363,6 +429,8 @@ pub(crate) enum TableQuery {
         after: Option<ExpiredCursor>,
         limit: ScanLimit,
     },
+    /// The reading of the store's clock, which touches no row.
+    StoreTick,
 }
 
 /// What a [`TableQuery`] of the same name returns.
@@ -370,6 +438,7 @@ pub(crate) enum TableRows {
     Entry(Option<TableEntry>),
     Page(TablePage),
     Expired(ExpiredPage),
+    Tick(Option<ExpiryTick>),
 }
 
 /// The store call a request asks for.
@@ -380,6 +449,7 @@ pub(crate) enum TableOperation {
     },
     Commit {
         changes: Vec<AdmittedBatch>,
+        presence: CommitPresence,
     },
 }
 
@@ -481,7 +551,10 @@ where
                 panicked,
             }
         }
-        TableOperation::Commit { changes } => {
+        TableOperation::Commit {
+            changes,
+            presence: _until_the_store_is_done,
+        } => {
             let batches: Vec<ScopedTableBatch<'_>> = changes
                 .iter()
                 .map(|change| ScopedTableBatch {
@@ -553,6 +626,7 @@ async fn run_query<Backend: StateTableStore>(
             .scan_expired_entries(table, as_of, after.as_ref(), limit)
             .await
             .map(TableRows::Expired),
+        TableQuery::StoreTick => Ok(TableRows::Tick(store.current_store_tick())),
     }
 }
 

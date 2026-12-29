@@ -130,6 +130,23 @@ where
             })
     }
 
+    /// As [`Self::passivate`], for `activation` alone. A later incarnation is left as it is.
+    pub(crate) fn passivate_activation(
+        &self,
+        entity_id: &EntityId<Id>,
+        activation: ActivationId,
+    ) -> Passivation {
+        let admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(*admission, EntityAdmission::Closed) {
+            return Passivation::ShuttingDown;
+        }
+        self.inner.begin_passivation(entity_id, activation)
+    }
+
     #[cfg(not(feature = "durable"))]
     pub(in crate::entity) fn evict_idle(&self, newcomer: &EntityId<Id>) -> Eviction {
         self.inner.evict_idle(newcomer)

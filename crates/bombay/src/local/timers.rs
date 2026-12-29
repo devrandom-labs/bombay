@@ -36,7 +36,7 @@ impl<Event> LocalTimers<Event> {
         }
     }
 
-    pub(crate) fn schedule_at<Path>(&mut self, schedule: ScheduleAt) -> Result<(), TimerError>
+    pub(crate) fn schedule_at<Path>(&mut self, schedule: ScheduleAt) -> Result<(), QueueExhausted>
     where
         Event: InjectEvent<TimerElapsed, Path>,
     {
@@ -48,8 +48,8 @@ impl<Event> LocalTimers<Event> {
             )
             .map(|_token| ())
             .map_err(|error| match error {
-                ScheduleError::GenerationExhausted { .. } => TimerError::GenerationExhausted,
-                ScheduleError::SequenceExhausted { .. } => TimerError::SequenceExhausted,
+                ScheduleError::GenerationExhausted { .. } => QueueExhausted::Generation,
+                ScheduleError::SequenceExhausted { .. } => QueueExhausted::Sequence,
             })
     }
 
@@ -60,13 +60,14 @@ impl<Event> LocalTimers<Event> {
         let deadline = Instant::now()
             .checked_add(schedule.after)
             .ok_or(TimerError::DeadlineOverflow)?;
-        self.schedule_at::<Path>(ScheduleAt::new(schedule.id, schedule.generation, deadline))
+        self.schedule_at::<Path>(ScheduleAt::new(schedule.id, schedule.generation, deadline))?;
+        Ok(())
     }
 
     pub(crate) fn schedule_owned_at<Path>(
         &mut self,
         schedule: OwnedScheduleAt,
-    ) -> Result<(), TimerError>
+    ) -> Result<(), QueueExhausted>
     where
         Path: EventPath,
         Event: InjectEvent<OwnedTimerElapsed, Path>,
@@ -79,8 +80,8 @@ impl<Event> LocalTimers<Event> {
             )
             .map(|_token| ())
             .map_err(|error| match error {
-                ScheduleError::GenerationExhausted { .. } => TimerError::GenerationExhausted,
-                ScheduleError::SequenceExhausted { .. } => TimerError::SequenceExhausted,
+                ScheduleError::GenerationExhausted { .. } => QueueExhausted::Generation,
+                ScheduleError::SequenceExhausted { .. } => QueueExhausted::Sequence,
             })
     }
 
@@ -95,7 +96,8 @@ impl<Event> LocalTimers<Event> {
         let deadline = Instant::now()
             .checked_add(schedule.after)
             .ok_or(TimerError::DeadlineOverflow)?;
-        self.schedule_owned_at::<Path>(OwnedScheduleAt::new(schedule.generation, deadline))
+        self.schedule_owned_at::<Path>(OwnedScheduleAt::new(schedule.generation, deadline))?;
+        Ok(())
     }
 
     pub(crate) fn next_deadline(&mut self) -> Option<Instant> {
@@ -111,10 +113,17 @@ impl<Event> LocalTimers<Event> {
 pub(crate) enum TimerError {
     #[error("the relative timer deadline cannot be represented")]
     DeadlineOverflow,
+    #[error(transparent)]
+    Exhausted(#[from] QueueExhausted),
+}
+
+/// Why the actor's timer queue takes no further timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum QueueExhausted {
     #[error("the actor timer queue exhausted its generation domain")]
-    GenerationExhausted,
+    Generation,
     #[error("the actor timer queue exhausted its insertion sequence")]
-    SequenceExhausted,
+    Sequence,
 }
 
 /// The exact timer queue owned by one actor's capability interpreter.

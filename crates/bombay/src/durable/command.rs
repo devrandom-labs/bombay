@@ -26,8 +26,12 @@ pub enum PrepareError {
     Event(#[source] SharedError),
     #[error("unable to prepare the event envelope")]
     Envelope(#[source] EnvelopeError),
+    #[error("unable to encode the command for the node that serves the Entity")]
+    Forward(#[source] SharedError),
     #[error("unable to prepare the command record")]
     Record(#[source] record::EncodeFailure),
+    #[error("the state of the aggregate is not loaded")]
+    Unloaded,
 }
 
 /// The nonempty events of one decided change.

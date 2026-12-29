@@ -178,7 +178,8 @@ async fn closed_replacement_source_stops_the_pool_after_its_original_worker_comp
     )
     .build()
     .unwrap_or_else(|_| panic!("initial worker definition prepared"));
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let mut caller = app.external::<Outcomes>().expect("real customer");
     caller

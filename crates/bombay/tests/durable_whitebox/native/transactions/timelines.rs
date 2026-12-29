@@ -692,11 +692,11 @@ fn assert_warm_refusal(change: WarmPoint, result: ResultKind) {
 async fn a_proven_conflict_without_a_returned_head_does_not_report_regression() {
     let mut service = Service::new(Receipts::Record).await;
     extend(service.raw.raw(), &service.stream, 0, 2).await;
-    let call = visit(
+    let call = Box::pin(visit(
         service.port.clone(),
         service.id.clone(),
         service.execute(command(CHANGE)),
-    );
+    ));
     let (answer, ()) = tokio::time::timeout(DEADLINE, async {
         tokio::join!(call, async {
             let Pending { write, ack } = service.pending().await;

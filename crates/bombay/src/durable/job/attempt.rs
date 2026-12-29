@@ -137,9 +137,7 @@ where
             return undecodable;
         };
         let fields = claimed.job.row.fields();
-        let Some(number) = NonZeroU32::new(fields.attempt) else {
-            unreachable!("a claim counts its own attempt");
-        };
+        let number = NonZeroU32::new(fields.attempt).expect("a claim counts its own attempt");
         let delivery = JobDelivery::issued(
             self.access.name.clone(),
             fields.origin.clone(),

@@ -7,12 +7,20 @@ use core::time::Duration;
 
 use mnesis_store::StreamKey;
 use mnesis_store::table::{ScanLimit, ScanLimitError};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use super::super::fault_escalation::StoreFaultEscalation;
 use super::super::mnesis_port::Streams;
 use super::super::namespace::Namespace;
+use super::super::sharding::{
+    ForwardServer, ForwardTerms, ForwardedCommands, LayoutRecord, OfferedFamily, ShardLeaseConfig,
+    ShardPlacement,
+};
 use super::super::state_table::{InvalidStateTableKey, TableRoute, scoped_table_key};
 use super::DurableState;
+use super::entities::StateEntities;
+use super::forward::{ForwardedAsk, ForwardedRead, RoutedStateCommand};
 use super::port::StateTablePort;
 use super::sweeper::StateSweeper;
 use crate::domain::durable::KeyBudget;
@@ -20,7 +28,7 @@ use crate::entity::EntityCapacity;
 use crate::local::mailbox::MailboxCapacity;
 use crate::ports::job::PersistentClock;
 
-/// Configuration of one family for [`App::durable_state`](crate::App::durable_state).
+/// Configuration of one family for [`OpenApp::durable_state`](crate::OpenApp::durable_state).
 pub struct DurableStateHosting<M: DurableState> {
     namespace: Option<Namespace>,
     capacity: Option<EntityCapacity>,
@@ -28,6 +36,8 @@ pub struct DurableStateHosting<M: DurableState> {
     idle_passivate_after: Option<Duration>,
     clock: PersistentClock,
     fault_escalation: Option<StoreFaultEscalation>,
+    clustered: Option<ShardLeaseConfig>,
+    routed: ForwardedCommands<StateEntities<M>>,
     state: PhantomData<fn() -> M>,
 }
 
@@ -49,6 +59,8 @@ impl<M: DurableState> DurableStateHosting<M> {
             idle_passivate_after: None,
             clock: PersistentClock::system(),
             fault_escalation: None,
+            clustered: None,
+            routed: ForwardedCommands::none(),
             state: PhantomData,
         }
     }
@@ -95,6 +107,40 @@ impl<M: DurableState> DurableStateHosting<M> {
         self
     }
 
+    /// Share the entities with the other nodes of a cluster on the same store.
+    ///
+    /// Each entity is served by the node that holds its shard. Another node refuses
+    /// [`StateEntityRef::ask`](super::StateEntityRef::ask) with
+    /// [`DurableStateError::Shard`](super::DurableStateError::Shard), and
+    /// [`StateEntityRef::ask_routed`](super::StateEntityRef::ask_routed) sends the command to
+    /// the node that serves it. Every node answers
+    /// [`StateEntityRef::read_linearizable_routed`](super::StateEntityRef::read_linearizable_routed)
+    /// for the entities it serves. Without this call every entity is served here.
+    #[must_use]
+    pub fn cluster_sharded(mut self, config: ShardLeaseConfig) -> Self
+    where
+        M: DurableState<Id: Serialize + DeserializeOwned, Error: Serialize + DeserializeOwned>,
+    {
+        self.clustered = Some(config);
+        self.routed.list::<ForwardedRead>();
+        self
+    }
+
+    /// Accept `Command` from the other nodes of the cluster.
+    #[must_use]
+    pub fn routes<Command>(mut self) -> Self
+    where
+        M: DurableState<Id: Serialize + DeserializeOwned, Error: Serialize + DeserializeOwned>,
+        Command: RoutedStateCommand<M>,
+    {
+        self.routed.list::<ForwardedAsk<Command>>();
+        self
+    }
+
+    pub(crate) const fn configured_cluster(&self) -> Option<&ShardLeaseConfig> {
+        self.clustered.as_ref()
+    }
+
     pub(crate) const fn configured_capacity(&self) -> Option<EntityCapacity> {
         self.capacity
     }
@@ -119,17 +165,51 @@ impl<M: DurableState> DurableStateHosting<M> {
         scoped_table_key(M::NAME, streams, self.namespace.as_ref())
     }
 
-    /// The family's parts over `table`, for a store that allows `budget` keys per batch.
-    pub(crate) fn open(
-        self,
-        table: TableRoute,
-        budget: KeyBudget,
-    ) -> Result<OpenedDurableState<M>, ScanLimitError> {
+    /// The family's parts over `parts`.
+    pub(crate) fn open(self, parts: StateParts) -> Result<OpenedDurableState<M>, ScanLimitError> {
+        let StateParts {
+            table,
+            budget,
+            placement,
+            layout,
+        } = parts;
         let page = ScanLimit::new(budget.get().get())?;
         Ok(OpenedDurableState {
-            port: StateTablePort::new(table.clone(), self.clock.clone()),
+            port: StateTablePort::new(table.clone(), self.clock.clone(), placement, layout),
             sweeper: StateSweeper::new(table, self.clock, page),
+            routed: RoutedFamily {
+                commands: self.routed,
+                clustered: self.clustered,
+            },
         })
+    }
+}
+
+/// What a family needs of its store.
+pub(crate) struct StateParts {
+    pub(crate) table: TableRoute,
+    /// How many keys the store allows per batch.
+    pub(crate) budget: KeyBudget,
+    pub(crate) placement: ShardPlacement,
+    /// What the first transaction records, unless the placement recorded it.
+    pub(crate) layout: Option<LayoutRecord>,
+}
+
+/// The requests of a family that other nodes may send it.
+pub(crate) struct RoutedFamily<M: DurableState> {
+    commands: ForwardedCommands<StateEntities<M>>,
+    clustered: Option<ShardLeaseConfig>,
+}
+
+impl<M: DurableState> RoutedFamily<M> {
+    /// Serve them, or `None` when the family is local.
+    pub(crate) fn serve(self, family: StateEntities<M>) -> Option<OfferedFamily<StateEntities<M>>> {
+        let terms = ForwardTerms {
+            group: family.group()?.clone(),
+            family: M::NAME.into(),
+            limit: self.clustered?.forwards(),
+        };
+        ForwardServer::open(terms, family, self.commands)
     }
 }
 
@@ -143,6 +223,8 @@ impl<M: DurableState> fmt::Debug for DurableStateHosting<M> {
             .field("in_flight", &self.in_flight)
             .field("idle_passivate_after", &self.idle_passivate_after)
             .field("fault_escalation", &self.fault_escalation)
+            .field("clustered", &self.clustered)
+            .field("routed", &self.routed.names().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -151,4 +233,5 @@ impl<M: DurableState> fmt::Debug for DurableStateHosting<M> {
 pub(crate) struct OpenedDurableState<M: DurableState> {
     pub(crate) port: StateTablePort<M>,
     pub(crate) sweeper: StateSweeper,
+    pub(crate) routed: RoutedFamily<M>,
 }

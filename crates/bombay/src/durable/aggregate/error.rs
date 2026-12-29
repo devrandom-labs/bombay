@@ -25,6 +25,8 @@ pub enum Uncertainty {
     Store(Box<AppendError<SharedError>>),
     /// The job that submitted the write panicked or was lost.
     Interrupted(InterruptedBy),
+    /// The node that serves the Entity did not answer a routed command, or could not tell.
+    Forwarded(Box<SharedError>),
 }
 
 /// Why an [`EntityRef`](super::EntityRef) call did not return a decision.

@@ -31,7 +31,7 @@ use foldhash::fast::RandomState;
 
 use super::actor::{
     FlowCalls, LocalCallError, LocalClient, LocalTrySendError, MessageOf, MethodCalls, ProtocolOf,
-    RegisteredActor,
+    RegisteredActor, takes_single_calls,
 };
 use super::answer::{Answer, SyncPublish};
 use super::custody::NodeVitalSigns;
@@ -41,7 +41,7 @@ use super::pool_job::{
 };
 use super::pool_lifecycle::{RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle};
 use super::rate_limited::{FlowOf, RateLimited};
-use super::registration::{StartRegistration, Started, StartupRefusal};
+use super::registration::{ActorRegistration, StartRegistration, Started, StartupRefusal};
 use super::root::{LaunchOn, Outermost, RootHost, ShutdownLane, start_root_with_host};
 use super::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
 use super::supervision::{SettledSupervisor, Supervised};
@@ -357,10 +357,11 @@ fn settle<Call: Send + 'static, Ticket: PoolTicket>(
 fn submitted_job<Call, Ticket: PoolTicket>(
     command: PoolCommand<Call, Ticket>,
 ) -> PoolJob<Call, Ticket> {
-    let FifoCommand::Submit { payload, .. } = command else {
-        unreachable!("a pool route sends submissions only, and a mailbox returns them whole")
-    };
-    payload
+    match command {
+        FifoCommand::Submit { payload, .. } => Some(payload),
+        _ => None,
+    }
+    .expect("a mailbox returns the submission it was given")
 }
 
 /// Where a pooled actor's client submits its calls.
@@ -683,18 +684,25 @@ impl<A: 'static> Pooled<A> {
     }
 }
 
-impl<A> StartRegistration for Pooled<A>
+impl<A> ActorRegistration for Pooled<A>
 where
     A: LaunchPool<Reply<LocalCallError>>,
     ProtocolOf<A>: Protocol<Msg = A::Call>,
 {
     type Actor = A;
+}
 
+impl<A> StartRegistration for Pooled<A>
+where
+    A: LaunchPool<Reply<LocalCallError>>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+{
     fn check(&self) -> Result<(), StartupRefusal> {
         self.check_startable()
     }
 
     async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
+        const { takes_single_calls::<A>() };
         let StartedPool { route, termination } = A::launch(self, custody).await?;
         let client = LocalClient::<A>::pooled(route, custody.host().allocations.clone());
         Ok(Started {
@@ -768,7 +776,7 @@ impl<Actor> Pooled<Actor> {
     }
 }
 
-impl<A, Flow, Select> StartRegistration for FairPooled<A, Select>
+impl<A, Flow, Select> ActorRegistration for FairPooled<A, Select>
 where
     A: LaunchPool<Reply<LocalCallError>>,
     ProtocolOf<A>: Protocol<Msg = A::Call>,
@@ -776,12 +784,21 @@ where
     Select: Fn(&A::Call) -> Flow + Send + Sync + 'static,
 {
     type Actor = A;
+}
 
+impl<A, Flow, Select> StartRegistration for FairPooled<A, Select>
+where
+    A: LaunchPool<Reply<LocalCallError>>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+    Flow: Hash + 'static,
+    Select: Fn(&A::Call) -> Flow + Send + Sync + 'static,
+{
     fn check(&self) -> Result<(), StartupRefusal> {
         self.pool.check_startable()
     }
 
     async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
+        const { takes_single_calls::<A>() };
         let Self { pool, flow } = self;
         let StartedPool { route, termination } = A::launch(pool, custody).await?;
         let route = FairRoute {

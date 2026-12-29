@@ -1,4 +1,4 @@
-//! Configuration of one hosted saga ([`App::saga`](crate::App::saga)).
+//! Configuration of one hosted saga ([`OpenApp::saga`](crate::OpenApp::saga)).
 
 use core::any::type_name;
 use core::fmt;
@@ -110,7 +110,7 @@ pub(crate) struct SagaSettings {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NoQueue;
 
-/// Configuration of one saga for [`App::saga`](crate::App::saga).
+/// Configuration of one saga for [`OpenApp::saga`](crate::OpenApp::saga).
 ///
 /// A saga is an event-sourced process: each instance is an Entity of `family`, and it
 /// advances by reacting to the events of other families. Every reaction is committed
@@ -120,9 +120,9 @@ pub struct NoQueue;
 /// the committed events themselves.
 ///
 /// One process at a time drives the saga's cursor over a store: a later process hosting
-/// the same `family` takes the cursor over and the earlier one stops as
-/// [`SagaCursorStatus::Superseded`](super::SagaCursorStatus::Superseded). Every process
-/// runs jobs of the saga's queue.
+/// the same `family` takes the cursor over and the earlier one stands by as
+/// [`SagaCursorStatus::Superseded`](super::SagaCursorStatus::Superseded), until the later
+/// one stops. Every process runs jobs of the saga's queue.
 pub struct SagaHosting<
     S,
     Queue = NoQueue,

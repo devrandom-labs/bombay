@@ -51,8 +51,9 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
         .ok_or("usage: durable-entity <directory> [hold]")?;
     let hold = args.next().is_some_and(|mode| mode == "hold");
     let store = FjallStore::builder(directory).open()?;
-    let app = App::new().store(store).actor(Counter).start().await?;
-    let counter = app.entity::<Counter, _>("counter");
+    let mut app = App::begin().store(store).open().await?;
+    let counter = app.entity(Counter).await?.get("counter");
+    let app = app.ready().await?;
     let Decision::Changed(Total(total)) = counter.handle(Bump).await? else {
         return Err("the bump did not commit".into());
     };

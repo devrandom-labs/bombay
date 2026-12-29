@@ -54,8 +54,9 @@ pub fn cast<A: CastCalls>(actor: &impl AsRef<LocalClient<A>>) -> A::CastClient {
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let app = App::new().actor(Journal).start().await?;
-/// let journal: ActorRef<Journal> = app.actor::<Journal, _>();
+/// let mut app = App::begin().open().await?;
+/// let journal = app.actor(Journal).await?;
+/// let app = app.ready().await?;
 /// match calls::try_tell(&journal).record("opened".to_owned()) {
 ///     Ok(()) => {}
 ///     Err(LocalTrySendError::Full(())) => println!("shed the entry"),

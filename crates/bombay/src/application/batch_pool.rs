@@ -28,7 +28,7 @@ use super::custody::NodeVitalSigns;
 use super::inspect::ActorNodeKind;
 use super::pool::{LaunchPool, OverloadPolicy, PoolEntry, PoolRoute, Pooled, StartedPool};
 use super::pool_job::{PoolJob, PoolRefusal, PoolTicket, settle_each};
-use super::registration::{StartRegistration, Started, StartupRefusal};
+use super::registration::{ActorRegistration, StartRegistration, Started, StartupRefusal};
 use super::root::{Outermost, RootHost, start_root_with_host};
 use super::routed::CallSubmission;
 use super::{Custody, actor_name};
@@ -416,7 +416,22 @@ where
                 } = submission;
                 match A::Item::try_from(call) {
                     Ok(item) => BatcherMessage::Add {
-                        partition: A::partition(&item),
+                        // The batcher serves every caller, so a partition function
+                        // that panics on one call must not end it.
+                        partition: match catch_unwind(AssertUnwindSafe(|| A::partition(&item))) {
+                            Ok(partition) => partition,
+                            Err(_panic) => {
+                                return Ok(Actions::send(BatcherSends {
+                                    observations: NoSends,
+                                    linger_timers: SourceActions::empty(),
+                                    batches: InterpreterRequests::new(Vec::new()),
+                                    outcomes: InterpreterRequests::one(Answer::publishing(
+                                        UnpartitionedItem { item },
+                                    )),
+                                    lifecycle: NoSends,
+                                }));
+                            }
+                        },
                         item: BatchEntry {
                             refusal: HeldRefusal {
                                 reply: Some(refusal),
@@ -445,6 +460,18 @@ where
             }
         };
         self.group(BatcherEvent::Command(User::new(received.from, message)))
+    }
+}
+
+/// One call whose partition function panicked: dropped outside the transition,
+/// it answers its caller as unanswered.
+struct UnpartitionedItem<Item> {
+    item: Item,
+}
+
+impl<Item: Send> SyncPublish for UnpartitionedItem<Item> {
+    fn publish(self) {
+        drop(self.item);
     }
 }
 
@@ -525,17 +552,19 @@ impl<Call: Send + 'static> BatchingRoute<Call> {
                 submission.origin,
                 BatchingCall::Submit(submission),
             )
-            .map_err(|refused| LocalTrySendError::from(refused).map_message(submitted_call))
+            .map_err(|refused| {
+                LocalTrySendError::from(refused).map_message(|returned| {
+                    submitted_call(returned).expect("a mailbox returns the submission it was given")
+                })
+            })
     }
 }
 
 /// The call of a submission the batcher's mailbox gave back.
-fn submitted_call<Call>(returned: BatchingCall<Call>) -> Call {
+fn submitted_call<Call>(returned: BatchingCall<Call>) -> Option<Call> {
     match returned {
-        BatchingCall::Submit(submission) => submission.call,
-        BatchingCall::Done { .. } => {
-            unreachable!("a client submits calls only, and a mailbox returns them whole")
-        }
+        BatchingCall::Submit(submission) => Some(submission.call),
+        BatchingCall::Done { .. } => None,
     }
 }
 
@@ -556,7 +585,7 @@ where
     }
 }
 
-impl<A> StartRegistration for BatchPooled<A>
+impl<A> ActorRegistration for BatchPooled<A>
 where
     A: BatchCalls + LaunchPool<BatchTicket<<A as MethodCalls>::Call>>,
     ProtocolOf<A>: Protocol<Msg = A::Call>,
@@ -564,7 +593,15 @@ where
     A::Item: TryFrom<A::Call, Error = A::Call>,
 {
     type Actor = A;
+}
 
+impl<A> StartRegistration for BatchPooled<A>
+where
+    A: BatchCalls + LaunchPool<BatchTicket<<A as MethodCalls>::Call>>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+    A::Call: From<Batch<A::Partition, A::Item>>,
+    A::Item: TryFrom<A::Call, Error = A::Call>,
+{
     fn check(&self) -> Result<(), StartupRefusal> {
         self.mailbox(MailboxCapacity::default())?;
         self.pool.check_startable()

@@ -1,6 +1,6 @@
 //! Refusals from network construction and native session startup.
+use super::tls::CarrierError;
 use core::fmt;
-use serde_json::Error as JsonError;
 use std::error::Error;
 use tokio::runtime::{RuntimeFlavor, TryCurrentError};
 
@@ -8,18 +8,13 @@ use tokio::runtime::{RuntimeFlavor, TryCurrentError};
 pub enum TransportStartupError {
     /// A supplied direction or generated setting cannot use the selected profile.
     Unsupported { field: &'static str },
-    /// A credential file path cannot be represented without changing its bytes.
-    CredentialPath { field: &'static str },
     /// The native address constructor refused the supplied address.
     Address {
         field: &'static str,
         cause: Box<dyn Error + Send + Sync>,
     },
-    /// Conversion into the private native credential representation failed.
-    CredentialValue {
-        field: &'static str,
-        cause: JsonError,
-    },
+    /// The node could not issue the ephemeral TLS key bound to its identifier.
+    Carrier(CarrierError),
     /// Capacity exceeds the native semaphore representation.
     QueryLimitExcessive,
     /// The wire limits admit a message the network's buffers cannot carry.
@@ -43,15 +38,10 @@ impl fmt::Display for TransportStartupError {
             Self::Unsupported { field } => {
                 write!(formatter, "unsupported mesh transport setting: {field}")
             }
-            Self::CredentialPath { field } => {
-                write!(formatter, "unsupported credential path encoding: {field}")
-            }
             Self::Address { field, .. } => {
                 write!(formatter, "network address construction failed: {field}")
             }
-            Self::CredentialValue { field, .. } => {
-                write!(formatter, "network credential construction failed: {field}")
-            }
+            Self::Carrier(_) => formatter.write_str("the node's TLS carrier was not issued"),
             Self::QueryLimitExcessive => {
                 formatter.write_str("retained query capacity exceeds the native supported maximum")
             }
@@ -88,10 +78,9 @@ impl Error for TransportStartupError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Open { cause } | Self::Address { cause, .. } => Some(cause.as_ref()),
-            Self::CredentialValue { cause, .. } => Some(cause),
+            Self::Carrier(cause) => Some(cause),
             Self::Host { cause } => Some(cause),
             Self::Unsupported { .. }
-            | Self::CredentialPath { .. }
             | Self::QueryLimitExcessive
             | Self::WireLimitsExceedTransport { .. }
             | Self::HostFlavor { .. } => None,

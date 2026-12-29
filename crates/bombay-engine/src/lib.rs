@@ -48,6 +48,8 @@
 //! }
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::unreachable))]
+
 mod driver;
 mod environment;
 

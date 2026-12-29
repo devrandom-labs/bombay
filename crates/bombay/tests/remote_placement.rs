@@ -8,7 +8,6 @@
 
 mod network_support;
 
-use core::error::Error;
 use core::fmt::Debug;
 use core::future::ready;
 use core::num::NonZeroU64;
@@ -31,15 +30,15 @@ use bombay::ports::topic::{
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    AuthorizationRefusal, ConfiguredIdentity, ControllerAuthorityFallback, ExpectedEpoch, Exposed,
-    InboundJobDelivery, JobDeliveryOutcome, JobResponder, MeshStartupError, Meshed, Network,
+    AuthorizationRefusal, ControllerAuthorityFallback, ExpectedEpoch, InboundJobDelivery,
+    JobDeliveryOutcome, JobResponder, MeshControl, MeshStartupError, MeshTopics, Network,
     PlacedMeshConfig, PlacedMeshControl, PlacedMeshControlError, PlacedMeshIdentity,
     PlacedProtocolBinding, PlacedSessionEnd, RemoteRefusal, RemoteUncertainty,
     ResponderGrantRefusal, StartupPlacementMode, TopicRecv, TopicSubscriberMatch,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{RunningApp, StartupError};
-use network_support::certificates::{Holder as Certificate, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::reserve_listener;
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
@@ -60,10 +59,6 @@ const READY_POLL: Duration = Duration::from_millis(15);
 
 type Placed = PlacedMeshIdentity<SimulatedMeshIdentity, InMemoryPlacementAuthority>;
 type Control = PlacedMeshControl<InMemoryPlacementAuthority>;
-type PlacedHost = RunningApp<(Exposed<Counter>, ()), (), ConfiguredIdentity<Placed>>;
-type PlacedCaller = RunningApp<(), (), ConfiguredIdentity<Placed>>;
-type PlainHost = RunningApp<(Exposed<Counter>, ()), (), ConfiguredIdentity<SimulatedMeshIdentity>>;
-type PlainNode = RunningApp<(), (), ConfiguredIdentity<SimulatedMeshIdentity>>;
 
 /// Holds one `hold` call after it ran and before its reply is sealed.
 struct HoldGate {
@@ -164,11 +159,8 @@ fn open_authority() -> Arc<InMemoryPlacementAuthority> {
     Arc::new(InMemoryPlacementAuthority::standard(membership))
 }
 
-fn client_network(certificate: &Certificate, router: &str) -> Network {
-    Network::client(
-        endpoints(certificate, vec![router.to_owned()]),
-        deployment_roots(),
-    )
+fn client_network(router: &str) -> Network {
+    Network::client(endpoints(vec![router.to_owned()]))
 }
 
 fn simulated(node: &str, network: Network) -> SimulatedMeshIdentity {
@@ -190,26 +182,31 @@ fn placed(
     )
 }
 
-async fn start_router() -> (PlainNode, String) {
+async fn start_router() -> (RunningApp, String) {
     let reserved = reserve_listener();
     let address = format!(
         "localhost:{}",
         reserved.local_addr().expect("the port is bound").port()
     );
     drop(reserved);
-    let router = App::new()
+    let router = App::begin()
         .test_identity(simulated(
             ROUTER,
-            Network::router(
-                endpoints(&Certificate::Router, vec![address.clone()]),
-                None,
-                deployment_roots(),
-            ),
+            Network::router(endpoints(vec![address.clone()])),
         ))
-        .start()
+        .open()
         .await
         .expect("the router starts");
+    let router = router.ready().await.expect("the router starts");
     (router, address)
+}
+
+/// A running node, the counter it exposes and its mesh handles.
+struct CounterHost<Id: MeshIdentity> {
+    app: RunningApp,
+    counter: ActorRef<Counter>,
+    mesh: MeshControl<Id>,
+    topics: MeshTopics<Id>,
 }
 
 async fn start_placed_host(
@@ -218,19 +215,26 @@ async fn start_placed_host(
     authority: &Arc<InMemoryPlacementAuthority>,
     mode: StartupPlacementMode,
     counter: Counter,
-) -> (PlacedHost, Control) {
-    let identity = placed(
-        simulated(node, client_network(&Certificate::Recipient, router)),
-        authority,
-        mode,
-    );
+) -> (CounterHost<Placed>, Control) {
+    let identity = placed(simulated(node, client_network(router)), authority, mode);
     let control = identity.control();
-    let host = App::new()
+    let mut host = App::begin()
         .test_identity(identity)
-        .actor(counter.expose())
-        .start()
+        .open()
         .await
         .expect("the placed host starts");
+    let counter = host
+        .actor(counter.expose())
+        .await
+        .expect("the placed host starts");
+    let (mesh, topics) = (host.mesh_control(), host.topics());
+    let app = host.ready().await.expect("the placed host starts");
+    let host = CounterHost {
+        app,
+        counter,
+        mesh,
+        topics,
+    };
     (host, control)
 }
 
@@ -238,46 +242,53 @@ async fn start_placed_caller(
     node: &str,
     router: &str,
     authority: &Arc<InMemoryPlacementAuthority>,
-) -> (PlacedCaller, Control) {
+) -> (RunningApp, Control) {
     let identity = placed(
-        simulated(node, client_network(&Certificate::Caller, router)),
+        simulated(node, client_network(router)),
         authority,
         StartupPlacementMode::AcquireOnStart,
     );
     let control = identity.control();
-    let caller = App::new()
+    let caller = App::begin()
         .test_identity(identity)
-        .start()
+        .open()
         .await
         .expect("the placed caller starts");
+    let caller = caller.ready().await.expect("the placed caller starts");
     (caller, control)
 }
 
-async fn start_plain_caller(router: &str) -> PlainNode {
-    App::new()
-        .test_identity(simulated(
-            PLAIN_CALLER,
-            client_network(&Certificate::Caller, router),
-        ))
-        .start()
+async fn start_plain_caller(router: &str) -> RunningApp {
+    let app = App::begin()
+        .test_identity(simulated(PLAIN_CALLER, client_network(router)))
+        .open()
         .await
-        .expect("the plain caller starts")
+        .expect("the plain caller starts");
+    app.ready().await.expect("the plain caller starts")
 }
 
-async fn start_plain_host(node: &str, router: &str) -> PlainHost {
-    App::new()
-        .test_identity(simulated(
-            node,
-            client_network(&Certificate::Recipient, router),
-        ))
-        .actor(Counter::default().expose())
-        .start()
+async fn start_plain_host(node: &str, router: &str) -> CounterHost<SimulatedMeshIdentity> {
+    let mut app = App::begin()
+        .test_identity(simulated(node, client_network(router)))
+        .open()
         .await
-        .expect("the unplaced host starts")
+        .expect("the unplaced host starts");
+    let counter = app
+        .actor(Counter::default().expose())
+        .await
+        .expect("the unplaced host starts");
+    let (mesh, topics) = (app.mesh_control(), app.topics());
+    let app = app.ready().await.expect("the unplaced host starts");
+    CounterHost {
+        app,
+        counter,
+        mesh,
+        topics,
+    }
 }
 
 /// Poll until Zenoh has propagated the host's routes and the counter answers `expected`.
-async fn await_ready<Id: MeshIdentity>(counter: &RemoteRef<Counter, Id>, expected: u64) {
+async fn await_ready(counter: &RemoteRef<Counter>, expected: u64) {
     let probe = counter.clone().with_timeout(UNANSWERED);
     loop {
         match probe.value().await {
@@ -297,14 +308,8 @@ async fn await_ready<Id: MeshIdentity>(counter: &RemoteRef<Counter, Id>, expecte
 }
 
 /// The number of methods the host's counter has executed, read locally.
-async fn executed<Identity>(host: &RunningApp<(Exposed<Counter>, ()), (), Identity>) -> u64
-where
-    Identity: Meshed,
-{
-    host.actor::<Counter, _>()
-        .value()
-        .await
-        .expect("a local counter read")
+async fn executed<Id: MeshIdentity>(host: &CounterHost<Id>) -> u64 {
+    host.counter.value().await.expect("a local counter read")
 }
 
 async fn sync_peer(control: &Control) {
@@ -364,7 +369,7 @@ async fn assert_acquire_fenced(
     assert_eq!(observed_ownership(authority).await, ownership, "{label}");
 }
 
-fn assert_never_answered<T: Debug, E: Error>(outcome: &Result<T, RemoteCallError<E>>, label: &str) {
+fn assert_never_answered<T: Debug>(outcome: &Result<T, RemoteCallError>, label: &str) {
     assert!(
         matches!(
             outcome,
@@ -374,8 +379,8 @@ fn assert_never_answered<T: Debug, E: Error>(outcome: &Result<T, RemoteCallError
     );
 }
 
-fn assert_refused_pre_send<T: Debug, E: Error>(
-    outcome: &Result<T, RemoteCallError<E>>,
+fn assert_refused_pre_send<T: Debug>(
+    outcome: &Result<T, RemoteCallError>,
     expected: ResponderGrantRefusal,
     label: &str,
 ) {
@@ -400,7 +405,7 @@ async fn assert_dropped_app_is_fenced(address: &str, authority: &Arc<InMemoryPla
         Counter::default(),
     )
     .await;
-    let outliving = dropped.remote::<Counter>(aid(NODE_A));
+    let outliving = dropped.app.remote::<Counter>(aid(NODE_A));
     drop(dropped);
     assert_acquire_fenced(
         &dropped_control,
@@ -419,105 +424,112 @@ async fn assert_dropped_app_is_fenced(address: &str, authority: &Arc<InMemoryPla
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn require_live_grant_refuses_startup_and_acquire_on_start_binds_the_real_runtime() {
-    timeout(BOUND, async {
-        let (router, address) = start_router().await;
-        let authority = open_authority();
+    timeout(
+        BOUND,
+        Box::pin(async {
+            let (router, address) = start_router().await;
+            let authority = open_authority();
 
-        let refused_identity = placed(
-            simulated(NODE_A, client_network(&Certificate::Recipient, &address)),
-            &authority,
-            StartupPlacementMode::RequireLiveGrant,
-        );
-        let refused_control = refused_identity.control();
-        let refused = App::new()
-            .test_identity(refused_identity)
-            .actor(Counter::default().expose())
-            .start()
-            .await;
-        let Err(StartupError::Mesh { error, started }) = refused else {
-            panic!("a node without a live grant must not start");
-        };
-        assert!(
-            matches!(
-                error,
-                MeshStartupError::AdvertisementDenied(AuthorizationRefusal::Hosting)
-            ),
-            "expected AdvertisementDenied(Hosting), got {error:?}"
-        );
-        assert_eq!(started.actors().len(), 1);
-        assert_eq!(observed_ownership(&authority).await, Ownership::Unassigned);
-        // The refused publish abandons the session before startup closes it; the first end wins.
-        assert_acquire_fenced(
-            &refused_control,
-            &authority,
-            PlacedSessionEnd::Abandoned,
-            Ownership::Unassigned,
-            "refused start",
-        )
-        .await;
-
-        let (host, control) = start_placed_host(
-            NODE_A,
-            &address,
-            &authority,
-            StartupPlacementMode::AcquireOnStart,
-            Counter::default(),
-        )
-        .await;
-        let holder = control
-            .local_holder()
-            .expect("the session bound its holder");
-        assert_eq!(holder.node, aid(NODE_A));
-        let grant = local_grant(&control);
-        assert_eq!(grant.claim().holder, holder);
-        assert_eq!(grant.claim().epoch, epoch(1));
-        let Ownership::Held(lease) = observed_ownership(&authority).await else {
-            panic!("the authority must record the startup lease");
-        };
-        assert_eq!(lease.holder(), &holder);
-        assert_eq!(lease.epoch(), epoch(1));
-
-        // The caller's responder authority names the grant's runtime; the call only passes
-        // `HostingGrant::authorize` because it equals the runtime host A advertised from its
-        // real Zenoh session.
-        let (caller, caller_control) =
-            start_placed_caller(FRESH_CALLER, &address, &authority).await;
-        sync_peer(&caller_control).await;
-        let counter = caller.remote::<Counter>(aid(NODE_A));
-        await_ready(&counter, 0).await;
-        assert_eq!(counter.increment().await.expect("a granted call"), Some(1));
-        assert_eq!(executed(&host).await, 1);
-
-        caller.shutdown().await.expect("the caller retires");
-        // A remote reference keeps host A's identity alive past shutdown, so the identity's own
-        // `Drop` cannot mask a missing `MeshNode` fence (the close calls or its `Drop`).
-        let outliving_a = host.remote::<Counter>(aid(NODE_B));
-        host.shutdown().await.expect("host A retires");
-        assert_eq!(
-            control
-                .release_local_grant(&counter_scope())
+            let refused_identity = placed(
+                simulated(NODE_A, client_network(&address)),
+                &authority,
+                StartupPlacementMode::RequireLiveGrant,
+            );
+            let refused_control = refused_identity.control();
+            let mut app = App::begin()
+                .test_identity(refused_identity)
+                .open()
                 .await
-                .expect("a closed session hands off its grant"),
-            epoch(1)
-        );
-        assert_eq!(
-            observed_ownership(&authority).await,
-            Ownership::Vacant(epoch(1))
-        );
-        assert_acquire_fenced(
-            &control,
-            &authority,
-            PlacedSessionEnd::Closed,
-            Ownership::Vacant(epoch(1)),
-            "shutdown",
-        )
-        .await;
-        drop(outliving_a);
+                .expect("the session opens");
+            app.actor(Counter::default().expose())
+                .await
+                .expect("the counter starts");
+            let refused = app.ready().await;
+            let Err(StartupError::Mesh { error, started }) = refused else {
+                panic!("a node without a live grant must not start");
+            };
+            assert!(
+                matches!(
+                    error,
+                    MeshStartupError::AdvertisementDenied(AuthorizationRefusal::Hosting)
+                ),
+                "expected AdvertisementDenied(Hosting), got {error:?}"
+            );
+            assert_eq!(started.actors().len(), 1);
+            assert_eq!(observed_ownership(&authority).await, Ownership::Unassigned);
+            // The refused publish abandons the session before startup closes it; the first end wins.
+            assert_acquire_fenced(
+                &refused_control,
+                &authority,
+                PlacedSessionEnd::Abandoned,
+                Ownership::Unassigned,
+                "refused start",
+            )
+            .await;
 
-        assert_dropped_app_is_fenced(&address, &authority).await;
+            let (host, control) = start_placed_host(
+                NODE_A,
+                &address,
+                &authority,
+                StartupPlacementMode::AcquireOnStart,
+                Counter::default(),
+            )
+            .await;
+            let holder = control
+                .local_holder()
+                .expect("the session bound its holder");
+            assert_eq!(holder.node, aid(NODE_A));
+            let grant = local_grant(&control);
+            assert_eq!(grant.claim().holder, holder);
+            assert_eq!(grant.claim().epoch, epoch(1));
+            let Ownership::Held(lease) = observed_ownership(&authority).await else {
+                panic!("the authority must record the startup lease");
+            };
+            assert_eq!(lease.holder(), &holder);
+            assert_eq!(lease.epoch(), epoch(1));
 
-        router.shutdown().await.expect("the router retires");
-    })
+            // The caller's responder authority names the grant's runtime; the call only passes
+            // `HostingGrant::authorize` because it equals the runtime host A advertised from its
+            // real Zenoh session.
+            let (caller, caller_control) =
+                start_placed_caller(FRESH_CALLER, &address, &authority).await;
+            sync_peer(&caller_control).await;
+            let counter = caller.remote::<Counter>(aid(NODE_A));
+            await_ready(&counter, 0).await;
+            assert_eq!(counter.increment().await.expect("a granted call"), Some(1));
+            assert_eq!(executed(&host).await, 1);
+
+            caller.shutdown().await.expect("the caller retires");
+            // A remote reference keeps host A's identity alive past shutdown, so the identity's own
+            // `Drop` cannot mask a missing `MeshNode` fence (the close calls or its `Drop`).
+            let outliving_a = host.app.remote::<Counter>(aid(NODE_B));
+            host.app.shutdown().await.expect("host A retires");
+            assert_eq!(
+                control
+                    .release_local_grant(&counter_scope())
+                    .await
+                    .expect("a closed session hands off its grant"),
+                epoch(1)
+            );
+            assert_eq!(
+                observed_ownership(&authority).await,
+                Ownership::Vacant(epoch(1))
+            );
+            assert_acquire_fenced(
+                &control,
+                &authority,
+                PlacedSessionEnd::Closed,
+                Ownership::Vacant(epoch(1)),
+                "shutdown",
+            )
+            .await;
+            drop(outliving_a);
+
+            assert_dropped_app_is_fenced(&address, &authority).await;
+
+            router.shutdown().await.expect("the router retires");
+        }),
+    )
     .await
     .expect("the startup witness finishes in bound");
 }
@@ -528,14 +540,14 @@ async fn require_live_grant_refuses_startup_and_acquire_on_start_binds_the_real_
 
 /// Host A acquired at startup, host B on standby, and a caller that synced A's grant.
 struct Supersession {
-    router: PlainNode,
+    router: RunningApp,
     address: String,
     authority: Arc<InMemoryPlacementAuthority>,
-    host_a: PlacedHost,
+    host_a: CounterHost<Placed>,
     control_a: Control,
-    host_b: PlacedHost,
+    host_b: CounterHost<Placed>,
     control_b: Control,
-    fresh: PlacedCaller,
+    fresh: RunningApp,
     fresh_control: Control,
 }
 
@@ -601,6 +613,7 @@ impl Supersession {
             self.control_b.local_holder().as_ref()
         );
         self.host_b
+            .mesh
             .republish_discovery()
             .await
             .expect("host B republishes its granted protocol");
@@ -619,7 +632,7 @@ impl Supersession {
         );
     }
 
-    async fn shutdown(self, callers: Vec<PlacedCaller>) {
+    async fn shutdown(self, callers: Vec<RunningApp>) {
         for caller in callers {
             caller.shutdown().await.expect("a caller retires");
         }
@@ -627,73 +640,77 @@ impl Supersession {
             .shutdown()
             .await
             .expect("the fresh caller retires");
-        self.host_b.shutdown().await.expect("host B retires");
-        self.host_a.shutdown().await.expect("host A retires");
+        self.host_b.app.shutdown().await.expect("host B retires");
+        self.host_a.app.shutdown().await.expect("host A retires");
         self.router.shutdown().await.expect("the router retires");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_superseded_host_refuses_evicted_and_stale_epoch_admission_without_running() {
-    timeout(BOUND, async {
-        let cluster = Supersession::start(None).await;
-        // The stale caller observes A's epoch 1 once and never again.
-        let (stale, stale_control) =
-            start_placed_caller(STALE_CALLER, &cluster.address, &cluster.authority).await;
-        sync_peer(&stale_control).await;
-        let stale_a = stale.remote::<Counter>(aid(NODE_A));
-        await_ready(&stale_a, 0).await;
-        assert_eq!(stale_a.increment().await.expect("an epoch 1 call"), Some(1));
+    timeout(
+        BOUND,
+        Box::pin(async {
+            let cluster = Supersession::start(None).await;
+            // The stale caller observes A's epoch 1 once and never again.
+            let (stale, stale_control) =
+                start_placed_caller(STALE_CALLER, &cluster.address, &cluster.authority).await;
+            sync_peer(&stale_control).await;
+            let stale_a = stale.remote::<Counter>(aid(NODE_A));
+            await_ready(&stale_a, 0).await;
+            assert_eq!(stale_a.increment().await.expect("an epoch 1 call"), Some(1));
 
-        let grant_b = cluster.supersede_a_with_b().await;
-        cluster.evict_a().await;
-        assert_evicted_host_refuses(&cluster, &stale_a).await;
-        assert_fresh_caller_follows_the_grant(&cluster, &grant_b).await;
+            let grant_b = cluster.supersede_a_with_b().await;
+            cluster.evict_a().await;
+            assert_evicted_host_refuses(&cluster, &stale_a).await;
+            assert_fresh_caller_follows_the_grant(&cluster, &grant_b).await;
 
-        // A takes the scope back at epoch 3; the stale caller still presents epoch 1.
-        let grant_a = cluster
-            .control_a
-            .acquire_local_grant(
-                &protocol(),
-                GrantAcquisitionMode::Supersede {
-                    expected: grant_b.claim().clone(),
-                },
-            )
-            .await
-            .expect("host A supersedes host B");
-        assert_eq!(grant_a.claim().epoch, epoch(3));
-        cluster
-            .host_a
-            .republish_discovery()
-            .await
-            .expect("host A republishes");
-        let refused = stale_a.clone().with_timeout(UNANSWERED).increment().await;
-        assert_never_answered(&refused, "a stale epoch 1 request at epoch 3");
-        assert_eq!(executed(&cluster.host_a).await, 1);
-        assert_eq!(
-            host_refusal(
-                &cluster.control_a,
-                &cluster.authority,
-                PlacementEpochFence::Exact(epoch(1))
-            ),
-            ResponderGrantRefusal::EpochMismatch {
-                expected: ExpectedEpoch::Exact(epoch(1)),
-                offered: epoch(3),
-            }
-        );
+            // A takes the scope back at epoch 3; the stale caller still presents epoch 1.
+            let grant_a = cluster
+                .control_a
+                .acquire_local_grant(
+                    &protocol(),
+                    GrantAcquisitionMode::Supersede {
+                        expected: grant_b.claim().clone(),
+                    },
+                )
+                .await
+                .expect("host A supersedes host B");
+            assert_eq!(grant_a.claim().epoch, epoch(3));
+            cluster
+                .host_a
+                .mesh
+                .republish_discovery()
+                .await
+                .expect("host A republishes");
+            let refused = stale_a.clone().with_timeout(UNANSWERED).increment().await;
+            assert_never_answered(&refused, "a stale epoch 1 request at epoch 3");
+            assert_eq!(executed(&cluster.host_a).await, 1);
+            assert_eq!(
+                host_refusal(
+                    &cluster.control_a,
+                    &cluster.authority,
+                    PlacementEpochFence::Exact(epoch(1))
+                ),
+                ResponderGrantRefusal::EpochMismatch {
+                    expected: ExpectedEpoch::Exact(epoch(1)),
+                    offered: epoch(3),
+                }
+            );
 
-        sync_peer(&cluster.fresh_control).await;
-        let fresh_a = cluster.fresh.remote::<Counter>(aid(NODE_A));
-        await_ready(&fresh_a, 1).await;
-        assert_eq!(fresh_a.increment().await.expect("an epoch 3 call"), Some(2));
-        cluster.shutdown(vec![stale]).await;
-    })
+            sync_peer(&cluster.fresh_control).await;
+            let fresh_a = cluster.fresh.remote::<Counter>(aid(NODE_A));
+            await_ready(&fresh_a, 1).await;
+            assert_eq!(fresh_a.increment().await.expect("an epoch 3 call"), Some(2));
+            cluster.shutdown(vec![stale]).await;
+        }),
+    )
     .await
     .expect("the supersession witness finishes in bound");
 }
 
 /// The evicted host A drops a request fenced at its former epoch without running it.
-async fn assert_evicted_host_refuses(cluster: &Supersession, stale_a: &RemoteRef<Counter, Placed>) {
+async fn assert_evicted_host_refuses(cluster: &Supersession, stale_a: &RemoteRef<Counter>) {
     let refused = stale_a.clone().with_timeout(UNANSWERED).increment().await;
     assert_never_answered(&refused, "an evicted host");
     assert_eq!(executed(&cluster.host_a).await, 1);
@@ -735,80 +752,86 @@ async fn assert_fresh_caller_follows_the_grant(cluster: &Supersession, grant_b: 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn advancing_the_authority_clock_expires_grants_at_caller_and_host() {
-    timeout(BOUND, async {
-        let cluster = Supersession::start(None).await;
-        let fresh_a = cluster.fresh.remote::<Counter>(aid(NODE_A));
-        assert_eq!(fresh_a.increment().await.expect("a live call"), Some(1));
-        let plain = start_plain_caller(&cluster.address).await;
-        let plain_a = plain.remote::<Counter>(aid(NODE_A));
-        await_ready(&plain_a, 1).await;
-        assert_eq!(
-            plain_a.increment().await.expect("an unfenced call"),
-            Some(2)
-        );
+    timeout(
+        BOUND,
+        Box::pin(async {
+            let cluster = Supersession::start(None).await;
+            let fresh_a = cluster.fresh.remote::<Counter>(aid(NODE_A));
+            assert_eq!(fresh_a.increment().await.expect("a live call"), Some(1));
+            let plain = start_plain_caller(&cluster.address).await;
+            let plain_a = plain.remote::<Counter>(aid(NODE_A));
+            await_ready(&plain_a, 1).await;
+            assert_eq!(
+                plain_a.increment().await.expect("an unfenced call"),
+                Some(2)
+            );
 
-        let grant_a = local_grant(&cluster.control_a);
-        cluster
-            .authority
-            .advance_clock(grant_a.expires_at())
-            .expect("the authority clock advances");
+            let grant_a = local_grant(&cluster.control_a);
+            cluster
+                .authority
+                .advance_clock(grant_a.expires_at())
+                .expect("the authority clock advances");
 
-        // Nothing re-syncs: both sides read the advanced clock on their next check.
-        let refused = fresh_a.increment().await;
-        assert_refused_pre_send(
-            &refused,
-            ResponderGrantRefusal::GrantExpired,
-            "an expired cached grant",
-        );
-        let dropped = plain_a.clone().with_timeout(UNANSWERED).increment().await;
-        assert_never_answered(&dropped, "a host whose grant expired");
-        assert_eq!(executed(&cluster.host_a).await, 2);
-        assert_eq!(
-            host_refusal(
-                &cluster.control_a,
-                &cluster.authority,
-                PlacementEpochFence::Any
-            ),
-            ResponderGrantRefusal::GrantExpired
-        );
+            // Nothing re-syncs: both sides read the advanced clock on their next check.
+            let refused = fresh_a.increment().await;
+            assert_refused_pre_send(
+                &refused,
+                ResponderGrantRefusal::GrantExpired,
+                "an expired cached grant",
+            );
+            let dropped = plain_a.clone().with_timeout(UNANSWERED).increment().await;
+            assert_never_answered(&dropped, "a host whose grant expired");
+            assert_eq!(executed(&cluster.host_a).await, 2);
+            assert_eq!(
+                host_refusal(
+                    &cluster.control_a,
+                    &cluster.authority,
+                    PlacementEpochFence::Any
+                ),
+                ResponderGrantRefusal::GrantExpired
+            );
 
-        plain.shutdown().await.expect("the plain caller retires");
-        cluster.shutdown(Vec::new()).await;
-    })
+            plain.shutdown().await.expect("the plain caller retires");
+            cluster.shutdown(Vec::new()).await;
+        }),
+    )
     .await
     .expect("the clock witness finishes in bound");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconciled_supersession_during_a_call_prevents_sealing_its_committed_reply() {
-    timeout(BOUND, async {
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-        let cluster = Supersession::start(Some(HoldGate {
-            entered: entered_tx,
-            release: release_rx,
-        }))
-        .await;
-        let fresh_a = cluster.fresh.remote::<Counter>(aid(NODE_A));
-        let held = tokio::spawn(async move { fresh_a.hold().await });
-        spawn_blocking(move || entered_rx.recv_timeout(BOUND))
-            .await
-            .expect("the entry wait joins")
-            .expect("the held call runs on host A");
+    timeout(
+        BOUND,
+        Box::pin(async {
+            let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+            let cluster = Supersession::start(Some(HoldGate {
+                entered: entered_tx,
+                release: release_rx,
+            }))
+            .await;
+            let fresh_a = cluster.fresh.remote::<Counter>(aid(NODE_A));
+            let held = tokio::spawn(async move { fresh_a.hold().await });
+            spawn_blocking(move || entered_rx.recv_timeout(BOUND))
+                .await
+                .expect("the entry wait joins")
+                .expect("the held call runs on host A");
 
-        let _grant_b = cluster.supersede_a_with_b().await;
-        cluster.evict_a().await;
-        release_tx.send(()).expect("the held call is released");
+            let _grant_b = cluster.supersede_a_with_b().await;
+            cluster.evict_a().await;
+            release_tx.send(()).expect("the held call is released");
 
-        let outcome = held.await.expect("the held call joins");
-        assert_never_answered(&outcome, "a reply sealed after supersession");
-        assert_eq!(
-            executed(&cluster.host_a).await,
-            1,
-            "the call ran exactly once but its committed reply was never sealed"
-        );
-        cluster.shutdown(Vec::new()).await;
-    })
+            let outcome = held.await.expect("the held call joins");
+            assert_never_answered(&outcome, "a reply sealed after supersession");
+            assert_eq!(
+                executed(&cluster.host_a).await,
+                1,
+                "the call ran exactly once but its committed reply was never sealed"
+            );
+            cluster.shutdown(Vec::new()).await;
+        }),
+    )
     .await
     .expect("the mid-call witness finishes in bound");
 }
@@ -882,10 +905,11 @@ async fn cached_discovery_never_overrides_the_grant_and_fails_closed_without_one
         fresh.shutdown().await.expect("the fresh caller retires");
         plain.shutdown().await.expect("the plain caller retires");
         unplaced
+            .app
             .shutdown()
             .await
             .expect("the unplaced host retires");
-        host_a.shutdown().await.expect("host A retires");
+        host_a.app.shutdown().await.expect("host A retires");
         router.shutdown().await.expect("the router retires");
     })
     .await
@@ -898,68 +922,81 @@ async fn cached_discovery_never_overrides_the_grant_and_fails_closed_without_one
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rising_placement_epoch_keeps_topic_publications_in_one_epoch() {
-    timeout(BOUND, async {
-        let cluster = Supersession::start(None).await;
-        let topic = TopicName::try_from("placement/epochs").expect("a valid topic");
-        let mut subscriber = cluster
-            .host_b
-            .topic_subscriber::<Counter, u64, _>(topic.clone(), TopicSubscriberConfig::standard())
-            .await
-            .expect("host B subscribes");
-        let publisher = cluster
-            .host_a
-            .topic_publisher::<Counter, u64, _>(topic, TopicPublisherConfig::ephemeral())
-            .await
-            .expect("host A publishes");
-        assert_eq!(
-            publisher
-                .wait_for_subscribers(BOUND)
+    timeout(
+        BOUND,
+        Box::pin(async {
+            let cluster = Supersession::start(None).await;
+            let topic = TopicName::try_from("placement/epochs").expect("a valid topic");
+            let mut subscriber = cluster
+                .host_b
+                .topics
+                .subscriber::<Counter, u64>(
+                    &cluster.host_b.counter,
+                    topic.clone(),
+                    TopicSubscriberConfig::standard(),
+                )
                 .await
-                .expect("a matching wait"),
-            TopicSubscriberMatch::Matched
-        );
-        let before = publisher
-            .publish(&1)
-            .await
-            .expect("a publication while placement is at epoch 1");
+                .expect("host B subscribes");
+            let publisher = cluster
+                .host_a
+                .topics
+                .publisher::<Counter, u64>(
+                    &cluster.host_a.counter,
+                    topic,
+                    TopicPublisherConfig::ephemeral(),
+                )
+                .await
+                .expect("host A publishes");
+            assert_eq!(
+                publisher
+                    .wait_for_subscribers(BOUND)
+                    .await
+                    .expect("a matching wait"),
+                TopicSubscriberMatch::Matched
+            );
+            let before = publisher
+                .publish(&1)
+                .await
+                .expect("a publication while placement is at epoch 1");
 
-        let _grant_b = cluster.supersede_a_with_b().await;
-        cluster.evict_a().await;
-        assert_eq!(
-            cluster
-                .control_a
-                .active_grants()
-                .and_then(|table| table.high_water_epoch()),
-            Some(epoch(2)),
-            "host A observed the higher placement epoch"
-        );
-        let after = publisher
-            .publish(&2)
-            .await
-            .expect("a publication after placement rose to epoch 2");
-        assert_eq!(
-            (before.epoch, after.epoch),
-            (DiscoveryEpoch::Volatile, DiscoveryEpoch::Volatile)
-        );
+            let _grant_b = cluster.supersede_a_with_b().await;
+            cluster.evict_a().await;
+            assert_eq!(
+                cluster
+                    .control_a
+                    .active_grants()
+                    .and_then(|table| table.high_water_epoch()),
+                Some(epoch(2)),
+                "host A observed the higher placement epoch"
+            );
+            let after = publisher
+                .publish(&2)
+                .await
+                .expect("a publication after placement rose to epoch 2");
+            assert_eq!(
+                (before.epoch, after.epoch),
+                (DiscoveryEpoch::Volatile, DiscoveryEpoch::Volatile)
+            );
 
-        for (sequence, payload, provenance) in [
-            (0, 1, TopicSequenceProvenance::Initial { sequence: 0 }),
-            (1, 2, TopicSequenceProvenance::InOrder),
-        ] {
-            match subscriber.recv().await {
-                TopicRecv::Delivered(delivery) => {
-                    assert_eq!(delivery.binding().sequence, sequence);
-                    assert_eq!(delivery.binding().epoch, DiscoveryEpoch::Volatile);
-                    assert_eq!(*delivery.payload(), payload);
-                    assert_eq!(*delivery.provenance(), provenance);
+            for (sequence, payload, provenance) in [
+                (0, 1, TopicSequenceProvenance::Initial { sequence: 0 }),
+                (1, 2, TopicSequenceProvenance::InOrder),
+            ] {
+                match subscriber.recv().await {
+                    TopicRecv::Delivered(delivery) => {
+                        assert_eq!(delivery.binding().sequence, sequence);
+                        assert_eq!(delivery.binding().epoch, DiscoveryEpoch::Volatile);
+                        assert_eq!(*delivery.payload(), payload);
+                        assert_eq!(*delivery.provenance(), provenance);
+                    }
+                    other => panic!("expected delivery {sequence}, got {other:?}"),
                 }
-                other => panic!("expected delivery {sequence}, got {other:?}"),
             }
-        }
-        publisher.close().await.expect("the publisher closes");
-        subscriber.close().await.expect("the subscriber closes");
-        cluster.shutdown(Vec::new()).await;
-    })
+            publisher.close().await.expect("the publisher closes");
+            subscriber.close().await.expect("the subscriber closes");
+            cluster.shutdown(Vec::new()).await;
+        }),
+    )
     .await
     .expect("the topic epoch witness finishes in bound");
 }
@@ -1000,6 +1037,7 @@ async fn a_placed_node_exposes_job_routes_without_a_grant_and_past_a_lapsed_acto
         .await;
 
         let ledger = host
+            .mesh
             .expose_jobs(&job_queue("ledger"), UnusedJobs)
             .await
             .expect("a job route needs no grant");
@@ -1011,10 +1049,12 @@ async fn a_placed_node_exposes_job_routes_without_a_grant_and_past_a_lapsed_acto
             .expect("host A acquires the counter scope");
         assert_eq!(grant.claim().epoch, epoch(1));
         let audit = host
+            .mesh
             .expose_jobs(&job_queue("audit"), UnusedJobs)
             .await
             .expect("a job route advertises at the newly fenced epoch");
-        host.republish_discovery()
+        host.mesh
+            .republish_discovery()
             .await
             .expect("host A republishes its granted protocol beside both job routes");
         audit
@@ -1027,6 +1067,7 @@ async fn a_placed_node_exposes_job_routes_without_a_grant_and_past_a_lapsed_acto
             .advance_clock(grant.expires_at())
             .expect("the authority clock advances");
         let late = host
+            .mesh
             .expose_jobs(&job_queue("late"), UnusedJobs)
             .await
             .expect("a lapsed actor grant never blocks a job route");
@@ -1038,7 +1079,7 @@ async fn a_placed_node_exposes_job_routes_without_a_grant_and_past_a_lapsed_acto
             .await
             .expect("the first job route withdraws");
 
-        host.shutdown().await.expect("host A retires");
+        host.app.shutdown().await.expect("host A retires");
         router.shutdown().await.expect("the router retires");
     })
     .await
@@ -1059,6 +1100,7 @@ async fn an_acquire_on_start_node_withdraws_and_exposes_job_routes_past_a_lapsed
         )
         .await;
         let ledger = host
+            .mesh
             .expose_jobs(&job_queue("ledger"), UnusedJobs)
             .await
             .expect("a job route advertises beside the granted counter protocol");
@@ -1071,12 +1113,13 @@ async fn an_acquire_on_start_node_withdraws_and_exposes_job_routes_past_a_lapsed
             .await
             .expect("a lapsed counter grant never blocks a job withdrawal");
         let late = host
+            .mesh
             .expose_jobs(&job_queue("late"), UnusedJobs)
             .await
             .expect("a lapsed counter grant never blocks a job route");
         late.withdraw().await.expect("the late job route withdraws");
 
-        host.shutdown().await.expect("host A retires");
+        host.app.shutdown().await.expect("host A retires");
         router.shutdown().await.expect("the router retires");
     })
     .await
@@ -1092,17 +1135,20 @@ async fn a_startup_refused_after_acquire_on_start_releases_its_grant() {
         let authority = open_authority();
 
         let identity = placed(
-            simulated(NODE_A, client_network(&Certificate::Recipient, &address))
-                .deny_advertisement(),
+            simulated(NODE_A, client_network(&address)).deny_advertisement(),
             &authority,
             StartupPlacementMode::AcquireOnStart,
         );
         let control = identity.control();
-        let refused = App::new()
+        let mut app = App::begin()
             .test_identity(identity)
-            .actor(Counter::default().expose())
-            .start()
-            .await;
+            .open()
+            .await
+            .expect("the session opens");
+        app.actor(Counter::default().expose())
+            .await
+            .expect("the counter starts");
+        let refused = app.ready().await;
         let Err(StartupError::Mesh { error, .. }) = refused else {
             panic!("a node whose advertisement is denied must not start");
         };
@@ -1132,7 +1178,7 @@ async fn a_startup_refused_after_acquire_on_start_releases_its_grant() {
         assert_eq!(grant.claim().holder.node, aid(NODE_B));
         assert_eq!(grant.claim().epoch, epoch(2));
 
-        host.shutdown().await.expect("host B retires");
+        host.app.shutdown().await.expect("host B retires");
         router.shutdown().await.expect("the router retires");
     })
     .await
@@ -1172,9 +1218,8 @@ mod durable_handoff {
     use tokio::time::timeout;
 
     use super::{
-        BOUND, CONTROLLER, Certificate, Control, Counter, NODE_A, NODE_B, client_network,
-        counter_scope, deployment, epoch, local_grant, open_authority, placed, simulated,
-        start_router,
+        BOUND, CONTROLLER, Control, Counter, NODE_A, NODE_B, client_network, counter_scope,
+        deployment, epoch, local_grant, open_authority, placed, simulated, start_router,
     };
 
     type LedgerRef = EntityRef<Ledger>;
@@ -1306,36 +1351,44 @@ mod durable_handoff {
             let authority = open_authority();
             let store = Store::new(InMemoryStore::new());
             let identity_a = placed(
-                simulated(NODE_A, client_network(&Certificate::Recipient, &address)),
+                simulated(NODE_A, client_network(&address)),
                 &authority,
                 StartupPlacementMode::AcquireOnStart,
             );
             let control_a = identity_a.control();
-            let host_a = App::new()
+            let mut host_a = App::begin()
                 .store(assigned(&store, &authority))
                 .test_identity(identity_a)
-                .actor(Ledger)
-                .actor(Counter::default().expose())
-                .start()
+                .open()
                 .await
                 .expect("host A starts");
+            let ledgers_a = host_a.entity(Ledger).await.expect("host A starts");
+            host_a
+                .actor(Counter::default().expose())
+                .await
+                .expect("host A starts");
+            let host_a = host_a.ready().await.expect("host A starts");
             let identity_b = placed(
-                simulated(NODE_B, client_network(&Certificate::Recipient, &address)),
+                simulated(NODE_B, client_network(&address)),
                 &authority,
                 StartupPlacementMode::Standby,
             );
             let control_b = identity_b.control();
-            let host_b = App::new()
+            let mut host_b = App::begin()
                 .store(assigned(&store, &authority))
                 .test_identity(identity_b)
-                .actor(Ledger)
-                .actor(Counter::default().expose())
-                .start()
+                .open()
                 .await
                 .expect("host B starts");
+            let ledgers_b = host_b.entity(Ledger).await.expect("host B starts");
+            host_b
+                .actor(Counter::default().expose())
+                .await
+                .expect("host B starts");
+            let host_b = host_b.ready().await.expect("host B starts");
 
-            let account_a = host_a.entity::<Ledger, _>(ACCOUNT.to_owned());
-            let account_b = host_b.entity::<Ledger, _>(ACCOUNT.to_owned());
+            let account_a = ledgers_a.get(ACCOUNT.to_owned());
+            let account_b = ledgers_b.get(ACCOUNT.to_owned());
             assert_eq!(
                 credit(&account_a, 10).await,
                 LedgerState {
@@ -1410,32 +1463,40 @@ mod durable_handoff {
             let (router, address) = start_router().await;
             let authority = open_authority();
             let store = Store::new(InMemoryStore::new());
-            let host_a = App::new()
+            let mut host_a = App::begin()
                 .store(assigned(&store, &authority))
                 .test_identity(placed(
-                    simulated(NODE_A, client_network(&Certificate::Recipient, &address)),
+                    simulated(NODE_A, client_network(&address)),
                     &authority,
                     StartupPlacementMode::AcquireOnStart,
                 ))
-                .actor(Ledger)
-                .actor(Counter::default().expose())
-                .start()
+                .open()
                 .await
                 .expect("host A starts");
-            let host_b = App::new()
+            let ledgers_a = host_a.entity(Ledger).await.expect("host A starts");
+            host_a
+                .actor(Counter::default().expose())
+                .await
+                .expect("host A starts");
+            let host_a = host_a.ready().await.expect("host A starts");
+            let mut host_b = App::begin()
                 .store(assigned(&store, &authority))
                 .test_identity(placed(
-                    simulated(NODE_B, client_network(&Certificate::Recipient, &address)),
+                    simulated(NODE_B, client_network(&address)),
                     &authority,
                     StartupPlacementMode::Standby,
                 ))
-                .actor(Ledger)
-                .actor(Counter::default().expose())
-                .start()
+                .open()
                 .await
                 .expect("host B starts");
-            let account_a = host_a.entity::<Ledger, _>(ACCOUNT.to_owned());
-            let account_b = host_b.entity::<Ledger, _>(ACCOUNT.to_owned());
+            let ledgers_b = host_b.entity(Ledger).await.expect("host B starts");
+            host_b
+                .actor(Counter::default().expose())
+                .await
+                .expect("host B starts");
+            let host_b = host_b.ready().await.expect("host B starts");
+            let account_a = ledgers_a.get(ACCOUNT.to_owned());
+            let account_b = ledgers_b.get(ACCOUNT.to_owned());
             credit(&account_a, 10).await;
             let epoch_a = writer_epoch(&account_a).await;
             credit(&account_b, 20).await;

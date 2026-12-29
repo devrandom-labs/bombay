@@ -225,8 +225,9 @@ impl Answer {
     ///
     /// # #[bombay::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let app = App::new().actor(HintTracker::default()).start().await?;
-    /// let tracker: ActorRef<HintTracker> = app.actor();
+    /// let mut app = App::begin().open().await?;
+    /// let tracker = app.actor(HintTracker::default()).await?;
+    /// let app = app.ready().await?;
     /// tracker.spawn_hint(21).await?;
     /// while tracker.settled().await?.is_empty() {
     ///     bombay::yield_now().await;

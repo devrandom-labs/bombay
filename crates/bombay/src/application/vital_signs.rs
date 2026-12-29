@@ -1,7 +1,9 @@
 //! Lock-free counters a running registration records its lifecycle into.
 //!
 //! Every counter is one independent statistic: no reader combines two of
-//! them into an invariant, so each is written and read on its own.
+//! them into an invariant, so each is written and read on its own. The one
+//! ordering kept is that a role's restart is counted before the role takes
+//! calls again.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use behavior_actors::proxy::StableProxy;
 use behavior_actors::supervisor::roster::{FixedDiagnostic, FixedLifecycle, FixedLifecycleEvent};
 use behavior_actors::worker::{StartupPlan, WorkerSource};
 use behavior_actors::{Crash, Exit};
+use tokio::sync::broadcast;
 
 use super::actor::LocalTrySendError;
 use super::inspect::ActorNodeStatus;
@@ -108,6 +111,53 @@ impl StatusCell {
     }
 }
 
+/// Whether one role takes calls: not from the moment a replacement of its ready
+/// worker is built until that replacement is recorded as ready.
+#[derive(Debug)]
+pub(crate) struct AdmissionCell {
+    phase: AtomicU8,
+}
+
+impl AdmissionCell {
+    /// No worker of the role was recorded as ready yet.
+    const UNSTARTED: u8 = 0;
+    const SERVING: u8 = 1;
+    const RECOVERING: u8 = 2;
+
+    const fn unstarted() -> Self {
+        Self {
+            phase: AtomicU8::new(Self::UNSTARTED),
+        }
+    }
+
+    /// A worker of the role was recorded as ready.
+    fn serve(&self) {
+        self.phase.store(Self::SERVING, Ordering::Release);
+    }
+
+    /// A replacement of the role's ready worker is on its way. A role that
+    /// still waits for its first worker has no stale one to keep calls from.
+    fn recover(&self) {
+        let _unstarted_or_recovering_already = self.phase.compare_exchange(
+            Self::SERVING,
+            Self::RECOVERING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn admits(&self) -> bool {
+        self.phase.load(Ordering::Acquire) != Self::RECOVERING
+    }
+}
+
+/// A call came for a role whose replacement is on its way.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("member {role} of the supervisor is being replaced")]
+pub(crate) struct RoleRecovering {
+    pub(crate) role: usize,
+}
+
 /// The status a terminal outcome leaves an actor in.
 pub(crate) const fn stopped_status(outcome: &Result<Exit<MailAddr>, Crash>) -> ActorNodeStatus {
     match outcome {
@@ -126,6 +176,7 @@ pub(crate) struct RoleVitalSigns {
     pub(crate) failures: Tally,
     pub(crate) unavailable_rejections: Tally,
     pub(crate) status: StatusCell,
+    admission: AdmissionCell,
 }
 
 impl RoleVitalSigns {
@@ -135,6 +186,7 @@ impl RoleVitalSigns {
             failures: Tally::default(),
             unavailable_rejections: Tally::default(),
             status: StatusCell::running(),
+            admission: AdmissionCell::unstarted(),
         }
     }
 }
@@ -163,6 +215,31 @@ impl RosterVitalSigns {
 
     pub(crate) fn roles(&self) -> &[RoleVitalSigns] {
         &self.roles
+    }
+
+    /// Keep calls from `role` until its replacement is recorded as ready.
+    ///
+    /// The supervisor replaces the members of one recovery one after another,
+    /// so a member that waits its turn still runs the worker its peers'
+    /// replacements must not reach.
+    pub(crate) fn recovering(&self, role: usize) {
+        if let Some(signs) = self.roles.get(role) {
+            signs.admission.recover();
+        }
+    }
+
+    /// Admit one call for `role`, or count it as one that arrived while the
+    /// role had no ready worker.
+    pub(crate) fn admit(&self, role: usize) -> Result<(), RoleRecovering> {
+        let Some(signs) = self.roles.get(role) else {
+            return Ok(());
+        };
+        if signs.admission.admits() {
+            return Ok(());
+        }
+        self.unavailable_rejections.record();
+        signs.unavailable_rejections.record();
+        Err(RoleRecovering { role })
     }
 }
 
@@ -257,11 +334,17 @@ where
             return;
         };
         match observation.change {
-            RoleChange::Started => signs.status.publish(ActorNodeStatus::Running),
+            RoleChange::Started => {
+                signs.status.publish(ActorNodeStatus::Running);
+                signs.admission.serve();
+            }
             RoleChange::Restarted => {
                 roster.restarts.record();
                 signs.restarts.record();
                 signs.status.publish(ActorNodeStatus::Running);
+                // Last: whoever is answered by the replacement was admitted
+                // after its restart was counted.
+                signs.admission.serve();
             }
             RoleChange::Stopped { outcome, terminal } => {
                 if matches!(outcome, ActorNodeStatus::StoppedFailed) {
@@ -462,14 +545,21 @@ pub(crate) enum DynamicChange {
     Unrecorded,
 }
 
-/// One dynamic-supervisor change and where it is recorded.
-pub(crate) struct DynamicObservation {
+/// One dynamic-supervisor change, where it is recorded, and what the callers waiting for a
+/// child are told.
+pub(crate) struct DynamicObservation<News> {
     pub(crate) signs: Arc<DynamicVitalSigns>,
     pub(crate) change: DynamicChange,
+    pub(crate) news: Option<News>,
+    pub(crate) audience: broadcast::Sender<News>,
 }
 
-impl DynamicObservation {
+impl<News> DynamicObservation<News> {
     pub(crate) fn record(self) {
+        // Refused only when nobody waits, and then nobody has to know.
+        if let Some(news) = self.news {
+            drop(self.audience.send(news));
+        }
         match self.change {
             DynamicChange::ChildStarted => self.signs.active_children.raise(),
             DynamicChange::ChildRestarted => self.signs.restarts.record(),

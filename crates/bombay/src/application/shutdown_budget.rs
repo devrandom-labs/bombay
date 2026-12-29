@@ -8,9 +8,11 @@ use tokio::time::Instant;
 /// retire everything the application started.
 ///
 /// One budget covers the whole retirement: an entry that finishes early leaves
-/// its time to the next, and one that hangs costs the budget once. Withdrawing
-/// the mesh routes and answering their accepted calls comes first and is not
-/// part of it.
+/// its time to the next, and one that hangs costs the budget once.
+///
+/// Withdrawing the mesh routes and answering their accepted calls comes first. It
+/// has half of the time before the store reserve, after which the mesh session is
+/// cut and the calls still running are left unanswered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShutdownBudget {
     total: Duration,
@@ -89,6 +91,7 @@ impl ShutdownBudget {
         RetirementDeadlines {
             #[cfg(feature = "durable")]
             drain: start + self.before_reserve / 10 * 9,
+            withdrawal: start + self.before_reserve / 2,
             before_reserve: start + self.before_reserve,
             total: start + self.total,
         }
@@ -108,9 +111,12 @@ pub(super) struct RetirementDeadlines {
     /// that gave up an attempt is still joined.
     #[cfg(feature = "durable")]
     pub(super) drain: Instant,
+    /// The mesh routes and the calls they accepted. The rest is left to the actors, who may
+    /// be what such a call waits for.
+    pub(super) withdrawal: Instant,
     /// Actors and followers.
     pub(super) before_reserve: Instant,
-    /// Families, state tables and the mesh withdrawal.
+    /// Families and state tables.
     pub(super) total: Instant,
 }
 
