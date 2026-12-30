@@ -199,22 +199,66 @@ cmd_has_workspace_wide_git_mutation() {
   grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+(stash|reset|clean)(${sep}|$)" <<< "$1"
 }
 
+neutralize_quoted_seps() {
+  awk -v sq="'" '
+    { s = s $0 "\n" }
+    END {
+      n = length(s); out = ""; q = ""; esc = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (q == sq) {
+          if (c == sq) { q = ""; out = out c }
+          else if (c == ";" || c == "|" || c == "&") { out = out "_" }
+          else { out = out c }
+        } else if (q == "\"") {
+          if (esc) { esc = 0; out = out c }
+          else if (c == "\\") { esc = 1; out = out c }
+          else if (c == "\"") { q = ""; out = out c }
+          else if (c == ";" || c == "|" || c == "&") { out = out "_" }
+          else { out = out c }
+        } else {
+          if (esc) { esc = 0; out = out c }
+          else if (c == "\\") { esc = 1; out = out c }
+          else if (c == sq || c == "\"") { q = c; out = out c }
+          else { out = out c }
+        }
+      }
+      printf "%s", out
+    }
+  ' <<< "$1"
+}
+
+sed_has_inplace_flag() {
+  local sep='[;|&()/"'\''`[:space:]]'
+  grep -Eq "(^|${sep})sed[[:space:]]([^;|&]*[[:space:]])?(-[A-Za-z0-9]*i[^[:space:];|&]*|--in-place(=[^[:space:];|&]*)?)(${sep}|$)" <<< "$1"
+}
+
 cmd_looks_mutating() {
-  local stripped sep='[;|&()/"'\''`[:space:]]'
+  local stripped neutralized sep='[;|&()/"'\''`[:space:]]'
   stripped=$(strip_safe_redirections "$1")
+  neutralized=$(neutralize_quoted_seps "$stripped")
   grep -Eq "(^|${sep})(rm|mv|cp|ln|touch|truncate|tee|dd|chmod|chown|install|patch|perl|python[0-9.]*|ruby)[[:space:]]" <<< "$stripped" ||
-    grep -Eq "(^|${sep})sed([[:space:]]+-[A-Za-z0-9]*i[^[:space:];|&]*|[[:space:]]+--in-place(=[^[:space:];|&]*)?)(${sep}|$)" <<< "$stripped" ||
+    sed_has_inplace_flag "$stripped" ||
+    sed_has_inplace_flag "$neutralized" ||
     grep -Eq "(^|${sep})find[[:space:]][^;|&]*[[:space:]]-delete(${sep}|$)" <<< "$stripped" ||
+    grep -Eq "(^|${sep})find[[:space:]][^;|&]*[[:space:]]-delete(${sep}|$)" <<< "$neutralized" ||
     grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+(checkout|restore|reset|clean|apply|am|mv|rm|stash)(${sep}|$)" <<< "$stripped" ||
     grep -Eq '(^|[^-=])>>?' <<< "$stripped"
 }
 
-cmd_has_pathless_red_content_scan() {
+scan_segment_is_recursive_or_git_content() {
   local sep='[;|&()/"'\''`[:space:]]'
   grep -Eq "(^|${sep})(rg|ag|ack)[[:space:]]" <<< "$1" ||
-    grep -Eq "(^|${sep})grep[[:space:]][^;|&]*-[A-Za-z0-9]*[rR]" <<< "$1" ||
-    grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+(grep|show)([[:space:];|&\"'\''\`)]|$)" <<< "$1" ||
-    grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+log[[:space:]][^;|&]*(-p|--patch)([[:space:];|&\"'\''\`)]|$)" <<< "$1"
+    grep -Eq "(^|${sep})grep[[:space:]]([^;|&]*[[:space:]])?(-[A-Za-z0-9]*[rR][A-Za-z0-9]*|--(dereference-)?recursive)(${sep}|$)" <<< "$1" ||
+    grep -Eq "(^|${sep})git([[:space:]]+(-C[[:space:]]+[^[:space:]]+|--no-pager))*[[:space:]]+(grep|show)([[:space:];|&\"'\''\`)]|$)" <<< "$1" ||
+    grep -Eq "(^|${sep})git([[:space:]]+(-C[[:space:]]+[^[:space:]]+|--no-pager))*[[:space:]]+log[[:space:]][^;|&]*(-p|--patch)([[:space:];|&\"'\''\`)]|$)" <<< "$1"
+}
+
+cmd_has_pathless_red_content_scan() {
+  local neutralized
+  neutralized=$(neutralize_quoted_seps "$1")
+  scan_segment_is_recursive_or_git_content "$1" ||
+    scan_segment_is_recursive_or_git_content "$neutralized"
 }
 
 case "$tool" in
