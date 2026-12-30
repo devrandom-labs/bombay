@@ -9,6 +9,11 @@
 # - `--role blue` (Blue-Team Fixer):
 #   * Write jail: blocks modifying `tests/**`, `crates/*/tests/**`, `architecture/**`,
 #     `.cargo/**`, or `deny.toml` so a failing test oracle can never be weakened.
+# - Scope & boundary: this PreToolUse hook is a best-effort lexical fast-fail guard
+#   over ordinary shell commands and tool arguments. Arbitrary shell metaprogramming
+#   or intra-word quote splitting (e.g. `r""m`, `grep -"r"`, `eval`) is out of scope
+#   for lexical shell regexes; authoritative write-jail enforcement lives in
+#   `architecture/verify-antigame.sh` (`git diff` + untracked scan).
 set -euo pipefail
 export LC_ALL=C CDPATH=
 
@@ -214,7 +219,7 @@ neutralize_quoted_seps() {
         } else if (q == "\"") {
           if (esc) {
             esc = 0
-            if (c == "\n") { out = substr(out, 1, length(out) - 1) " " }
+            if (c == "\n") { out = substr(out, 1, length(out) - 1) }
             else if (c == ";" || c == "|" || c == "&") { out = out "_" }
             else { out = out c }
           } else if (c == "\\") { esc = 1; out = out c }
@@ -223,13 +228,17 @@ neutralize_quoted_seps() {
           else if (c == ";" || c == "|" || c == "&") { out = out "_" }
           else { out = out c }
         } else {
+          prev_u = (i > 1) ? substr(s, i - 1, 1) : ""
           if (esc) {
             esc = 0
-            if (c == "\n") { out = substr(out, 1, length(out) - 1) " " }
+            if (c == "\n") { out = substr(out, 1, length(out) - 1) }
             else if (c == ";" || c == "|" || c == "&") { out = out "_" }
             else { out = out c }
           } else if (c == "\\") { esc = 1; out = out c }
-          else if (c == sq || c == "\"") { q = c; out = out c }
+          else if (c == "#" && (i == 1 || prev_u ~ /[[:space:];|&()]/)) {
+            while (i <= n && substr(s, i, 1) != "\n") i++
+            if (i <= n) out = out "\n"
+          } else if (c == sq || c == "\"") { q = c; out = out c }
           else { out = out c }
         }
       }
@@ -261,7 +270,7 @@ cmd_looks_mutating() {
 scan_segment_is_recursive_or_git_content() {
   local sep='[;|&()/"'\''`[:space:]]'
   grep -Eq "(^|${sep})(rg|ag|ack)[[:space:]]" <<< "$1" ||
-    grep -Eq "(^|${sep})grep[[:space:]]([^;|&]*([[:space:]]|['\"]))?(-[A-Za-z0-9]*[rR][^[:space:];|&]*|--(dereference-)?recursive|--directories=recurse|-d[[:space:]]*['\"]?recurse)(${sep}|$)" <<< "$1" ||
+    grep -Eq "(^|${sep})grep[[:space:]]([^;|&]*([[:space:]]|['\"]))?(-[A-Za-z0-9]*[rR][^[:space:];|&]*|--(dereference-)?recursive|--directories(=|[[:space:]]+)['\"]?recurse|-[A-Za-z0-9]*d[[:space:]]*['\"]?recurse)(${sep}|$)" <<< "$1" ||
     grep -Eq "(^|${sep})git([[:space:]]+(-C[[:space:]]+[^[:space:]]+|--no-pager))*[[:space:]]+(grep|show)([[:space:];|&\"'\''\`)]|$)" <<< "$1" ||
     grep -Eq "(^|${sep})git([[:space:]]+(-C[[:space:]]+[^[:space:]]+|--no-pager))*[[:space:]]+log[[:space:]][^;|&]*(-p|--patch)([[:space:];|&\"'\''\`)]|$)" <<< "$1"
 }

@@ -330,6 +330,14 @@ for FORCE_FALLBACK in 0 1; do
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"grep -rne^fn"}}')"
   assert_denied red "recursive search or git content inspection" \
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"grep -d recurse fn"}}')"
+  assert_denied red "recursive search or git content inspection" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"grep -\\\nr fn"}}')"
+  assert_denied red "recursive search or git content inspection" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"grep --directories recurse fn"}}')"
+  assert_denied red "recursive search or git content inspection" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"grep --directories=\"recurse\" fn"}}')"
+  assert_denied red "recursive search or git content inspection" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"grep -nd recurse fn"}}')"
   assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"rm -f tests/witness.rs"}}')"
   assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
@@ -358,6 +366,12 @@ for FORCE_FALLBACK in 0 1; do
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed -E -e '\''s/a/b/'\'' \\\n  -i tests/witness.rs"}}')"
   assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"find tests -name \"*.rs\" -exec echo {} \\; -delete"}}')"
+  assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed -\\\ni '\''s/a/b/'\'' tests/witness.rs"}}')"
+  assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed -e '\''s/a/b/\ns/c/d/'\'' -i tests/witness.rs"}}')"
+  assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"# don'\''t mutate\nsed -e '\''s|a|b|'\'' -i tests/witness.rs"}}')"
   assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"find tests -name \"*.rs\" -delete"}}')"
   assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
