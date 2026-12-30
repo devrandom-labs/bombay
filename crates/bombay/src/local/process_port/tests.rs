@@ -269,8 +269,13 @@ async fn a_dead_childs_complete_frames_still_wait_for_credit() {
     assert_eq!(port.next_event().await, CLEAN_EXIT);
 }
 
-/// Writes 1 MiB to stderr, more than any pipe holds.
-const FLOOD_STDERR: &str = "/usr/bin/head -c 1048576 /dev/zero >&2";
+/// Writes 4 MiB to stderr with the shell's `printf`: more than an unprivileged pipe can hold
+/// (Linux `fs.pipe-max-size` defaults to 1 MiB), and independent of how `head` fills or resizes a pipe.
+const FLOOD_STDERR: &str = concat!(
+    "s=0123456789abcdef; ",
+    "i=0; while [ \"$i\" -lt 12 ]; do s=\"$s$s\"; i=$((i + 1)); done; ",
+    "j=0; while [ \"$j\" -lt 64 ]; do printf '%s' \"$s\" >&2 || exit 1; j=$((j + 1)); done",
+);
 
 fn spawn_with_stderr_credit(
     port: &mut PortUnderTest,
@@ -350,8 +355,21 @@ async fn stdout_credit_is_unchanged_by_stderr_credit() {
 
 #[tokio::test]
 async fn discarded_stderr_never_blocks_the_child() {
-    let mut port = PortUnderTest::new();
+    let mut credited = PortUnderTest::new();
     let mut spec = shell(FLOOD_STDERR, ParentDeathSignal::Detached);
+    spawn_with_stderr_credit(&mut credited, &spec, 0);
+    assert!(matches!(
+        credited.next_event().await,
+        ProcessPortEvent::Spawned { id: 7, .. }
+    ));
+    let blocked = timeout(Duration::from_millis(400), credited.events.recv_control()).await;
+    assert!(
+        blocked.is_err(),
+        "piped stderr without credit blocks the 4 MiB flood"
+    );
+    drop(credited);
+
+    let mut port = PortUnderTest::new();
     spec.stderr = ChildStderr::Discarded;
     spawn_with_stderr_credit(&mut port, &spec, 0);
     assert!(matches!(
