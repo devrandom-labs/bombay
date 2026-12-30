@@ -3,8 +3,8 @@
 # Usage: antigame-guard.sh [--agy] --role red|blue
 # - `--role red` (Red-Team Breaker):
 #   * Read jail: blocks reading private implementation modules (`crates/*/src/**`
-#     except public contract facades `lib.rs`, `durable.rs`, `prelude.rs`, and
-#     `ports/**`) so tests cannot mirror private implementation bugs or bloat.
+#     except public contract facades `lib.rs`, `durable.rs`, and `ports/**`)
+#     so tests cannot mirror private implementation bugs or bloat.
 #   * Write jail: blocks writing anything outside `tests/**` and `crates/*/tests/**`.
 # - `--role blue` (Blue-Team Fixer):
 #   * Write jail: blocks modifying `tests/**`, `crates/*/tests/**`, `architecture/**`,
@@ -146,12 +146,12 @@ fi
 is_allowed_red_read() {
   local r=$1
   [[ -z "$r" ]] && return 0
-  # Block private crates/*/src/** (and directory roots containing it) except public contract facades.
+  # Block private crates/*/src/** (relative or absolute across worktrees/sub-repos) except public contract facades.
   case "$r" in
     crates/bombay/src/lib.rs|crates/bombay/src/durable.rs|crates/bombay/src/ports|crates/bombay/src/ports/*|crates/bombay-engine/src/lib.rs)
       return 0 ;;
   esac
-  if [[ "$r" == "." || "$r" == "crates" || "$r" =~ ^crates/[^/]+$ || "$r" =~ ^crates/[^/]+/src(/.*)?$ ]]; then
+  if [[ "$r" == "." || "$r" == "crates" || "$r" =~ (^|/)crates/[^/]+$ || "$r" =~ (^|/)crates/[^/]+/src(/.*)?$ ]]; then
     return 1
   fi
   return 0
@@ -203,10 +203,18 @@ cmd_looks_mutating() {
   local stripped sep='[;|&()/"'\''`[:space:]]'
   stripped=$(strip_safe_redirections "$1")
   grep -Eq "(^|${sep})(rm|mv|cp|ln|touch|truncate|tee|dd|chmod|chown|install|patch|perl|python[0-9.]*|ruby)[[:space:]]" <<< "$stripped" ||
-    grep -Eq "(^|${sep})sed([[:space:]]+-[^;|&\n]*i|[[:space:]]+--in-place)([[:space:]=]|$)" <<< "$stripped" ||
-    grep -Eq "(^|${sep})find[[:space:]][^;|&\n]*[[:space:]]-delete(${sep}|$)" <<< "$stripped" ||
+    grep -Eq "(^|${sep})sed([[:space:]]+-[A-Za-z0-9]*i[^[:space:];|&]*|[[:space:]]+--in-place(=[^[:space:];|&]*)?)(${sep}|$)" <<< "$stripped" ||
+    grep -Eq "(^|${sep})find[[:space:]][^;|&]*[[:space:]]-delete(${sep}|$)" <<< "$stripped" ||
     grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+(checkout|restore|reset|clean|apply|am|mv|rm|stash)(${sep}|$)" <<< "$stripped" ||
     grep -Eq '(^|[^-=])>>?' <<< "$stripped"
+}
+
+cmd_has_pathless_red_content_scan() {
+  local sep='[;|&()/"'\''`[:space:]]'
+  grep -Eq "(^|${sep})(rg|ag|ack)[[:space:]]" <<< "$1" ||
+    grep -Eq "(^|${sep})grep[[:space:]][^;|&]*-[A-Za-z0-9]*[rR]" <<< "$1" ||
+    grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+(grep|show)([[:space:];|&\"'\''\`)]|$)" <<< "$1" ||
+    grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+log[[:space:]][^;|&]*(-p|--patch)([[:space:];|&\"'\''\`)]|$)" <<< "$1"
 }
 
 case "$tool" in
@@ -248,6 +256,7 @@ case "$tool" in
     if cmd_looks_mutating "$cmd"; then
       mutating=1
     fi
+    saw_explicit_red_scope=0
     set -f
     for raw_tok in $(extract_cmd_tokens "$cmd_for_tokens"); do
       case "$raw_tok" in
@@ -296,6 +305,9 @@ case "$tool" in
         if [[ "$tok_rel" == "." ]] && ( (( has_glob == 1 )) || grep -Eq '(^|[;|&()/"'\''`[:space:]])(cat|head|tail|less|more|grep|rg|ag|ack|find|fd|sed|awk|perl)[[:space:]]' <<< "$cmd" ); then
           deny_reason "antigame-guard (red): broad shell scan of repository root '.' is forbidden; target tests/ or docs/ explicitly"
         fi
+        if [[ "$tok_rel" != "." ]] && is_allowed_red_search_root "$tok_rel"; then
+          saw_explicit_red_scope=1
+        fi
         if (( mutating == 1 )) && ! is_allowed_red_write "$tok_rel"; then
           deny_reason "antigame-guard (red): shell mutation outside tests/ is forbidden ('$raw_tok' -> '$tok_rel')"
         fi
@@ -310,6 +322,9 @@ case "$tool" in
       fi
     done
     set +f
+    if [ "$role" = red ] && (( saw_explicit_red_scope == 0 )) && cmd_has_pathless_red_content_scan "$cmd_for_tokens"; then
+      deny_reason "antigame-guard (red): recursive search or git content inspection must name an explicit tests/ or docs/ path"
+    fi
     allow
     ;;
   *)

@@ -7,8 +7,9 @@ yanked = "deny"
 # Scoped advisory exceptions: three maintenance advisories (`RUSTSEC-2026-0542`,
 # `RUSTSEC-2024-0436`, `RUSTSEC-2026-0173`) plus one transitive public-key-only
 # ECDSA timing advisory (`RUSTSEC-2026-0387` via `cesr-rs 0.14.0`). Native bans
-# below pin each owning crate and version range so any upgrade or new edge fails
-# `[bans]` and reopens review; all other advisories remain denied.
+# below pin each advisory crate's version and owning wrapper chain so any
+# upgrade or new direct edge fails `[bans]` and reopens review; all other
+# advisories remain denied.
 ignore = [
   { id = "RUSTSEC-2026-0542", reason = "Audited humantime 2.4.0 timestamp uses only via uhlc 0.8.2 and zenoh-util 1.10.1; runtime maintenance risk and reopening conditions: static-remote-actors PRD." },
   { id = "RUSTSEC-2024-0436", reason = "Audited paste 1.0.15 only via token-cell 2.1.1; see static-remote-actors PRD and owning bans." },

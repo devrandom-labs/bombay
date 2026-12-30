@@ -104,7 +104,7 @@ async fn good_before_bad() {
     assert_eq!((ch, raw.len(), res), ('{', 15, Ok(7)));
 }
 
-#[test] fn byte_char_theatre() { let b = b'}'; let r: Result<u8, ()> = Ok(b); assert!(r.is_ok()); }
+#[test] fn byte_char_theatre() { let q = ['\'', '}']; let b = b'}'; let r: Result<u8, ()> = Ok(b); let _ = q; assert!(r.is_ok()); }
 #[test] fn single_line_theatre() { let msg = "assert_eq!(1, 1)"; let r: Result<u8, ()> = Ok(1); /* assert_eq!(1, 1) */ assert!(r.is_ok()); let _ = msg; }
 RS
 if HARNESS_ROLE=red bash architecture/verify-antigame.sh 2>"$work/err"; then
@@ -276,8 +276,26 @@ for FORCE_FALLBACK in 0 1; do
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"grep -r fn ."}}')"
   assert_denied red "shell mutation outside tests/ is forbidden" \
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"cp tests/witness.rs Cargo.toml"}}')"
+  assert_denied red "shell mutation outside tests/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed -i.bak \"s/a/b/\" Cargo.toml"}}')"
+  assert_denied red "shell mutation outside tests/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed -i'\'''\'' \"s/a/b/\" architecture/verify-antigame.sh"}}')"
+  assert_denied red "shell mutation outside tests/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed --in-place \"s/a/b/\" Cargo.toml"}}')"
+  assert_denied red "shell mutation outside tests/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"find architecture -name \"*.sh\" -delete"}}')"
+  assert_denied red "recursive search or git content inspection" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"git grep fn"}}')"
   assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"rm -f tests/witness.rs"}}')"
+  assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed -i.bak \"s/a/b/\" tests/witness.rs"}}')"
+  assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed -i'\'''\'' \"s/a/b/\" tests/witness.rs"}}')"
+  assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"sed --in-place \"s/a/b/\" tests/witness.rs"}}')"
+  assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
+    "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"find tests -name \"*.rs\" -delete"}}')"
   assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \
     "$(jq -cn --arg cwd "$work/repo" '{tool_name:"Bash",cwd:$cwd,tool_input:{command:"bash -c '\''rm tests/witness.rs'\''"}}')"
   assert_denied blue "shell mutation of tests/ or architecture/ is forbidden" \

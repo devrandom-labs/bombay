@@ -221,7 +221,7 @@ check_theatrical_file() {
         if (q_pos > 0) {
           q_next = (q_pos < n) ? substr(src, q_pos + 1, 1) : ""
           if (q_next == "\\") {
-            k = q_pos + 2
+            k = q_pos + 3
             limit = (q_pos + 14 < n) ? q_pos + 14 : n
             found_q = 0
             while (k <= limit) {
@@ -286,12 +286,15 @@ check_theatrical_file() {
             p += RLENGTH
             # Advance past parameters/return type/where-clause to opening `{` of fn body
             pdepth = 0
+            sdepth = 0
             while (p <= cn) {
               fc = substr(clean, p, 1)
               if (fc == "(") pdepth++
               else if (fc == ")" && pdepth > 0) pdepth--
-              else if (fc == "{" && pdepth == 0) break
-              else if (fc == ";" && pdepth == 0) { break }
+              else if (fc == "[") sdepth++
+              else if (fc == "]" && sdepth > 0) sdepth--
+              else if (fc == "{" && pdepth == 0 && sdepth == 0) break
+              else if (fc == ";" && pdepth == 0 && sdepth == 0) { break }
               p++
             }
             if (p > cn || substr(clean, p, 1) != "{") {
