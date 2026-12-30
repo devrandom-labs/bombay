@@ -85,7 +85,6 @@
               ) ./.)
               ./.cargo/mutants.toml
               ./.config/nextest.toml
-              ./tests/transport-custody/certificates
               (pkgs.lib.fileset.maybeMissing ./crates/bombay-engine/tests/driver-law-evidence.sh)
               (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/actor-execution-law-evidence.sh)
               ./nix/references.sh
@@ -101,7 +100,9 @@
               (pkgs.lib.fileset.maybeMissing ./architecture)
               (pkgs.lib.fileset.maybeMissing ./.agents)
               (pkgs.lib.fileset.maybeMissing ./.claude)
+              (pkgs.lib.fileset.maybeMissing ./.github)
               (pkgs.lib.fileset.maybeMissing ./.githooks)
+              (pkgs.lib.fileset.maybeMissing ./ops)
               (pkgs.lib.fileset.maybeMissing ./justfile)
               (pkgs.lib.fileset.maybeMissing ./deny.toml)
             ];
@@ -138,12 +139,16 @@
             builtins.substring 0 16 (builtins.hashString "sha256" source)
           }"
         ) registrySources;
+        workspaceCargoVendorDir = craneLib.vendorCargoDeps {
+          src = cargoSrc;
+        };
         commonArgs = {
           src = cargoSrc;
+          cargoVendorDir = workspaceCargoVendorDir;
           pname = "bombay-workspace";
           version = "0.1.0";
           strictDeps = true;
-          # Only cache providers and the default build export Cargo targets.
+          # Only dependency cache providers export Cargo target archives.
           doInstallCargoArtifacts = false;
           # Check artifacts retain assertions and failures without debugger data.
           env.CARGO_PROFILE_DEV_DEBUG = "0";
@@ -163,7 +168,9 @@
             chmod +x "$RUSTC_WRAPPER"
           '';
         };
-        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        cargoArtifacts = craneLib.buildDepsOnly (
+          commonArgs // { cargoExtraArgs = "--locked --workspace --features bombay-rs/durable"; }
+        );
         # Runs a libtest command and rejects one that selects no test.
         nonemptyTests = pkgs.writeShellScript "nonempty-tests" ''
           set -euo pipefail
@@ -407,13 +414,25 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              doInstallCargoArtifacts = true;
-              cargoExtraArgs = "--workspace --all-targets";
+              cargoExtraArgs = "--locked --workspace --lib --bins --examples";
             }
           );
           bombay-test-1 = workspaceTests 1;
           bombay-test-2 = workspaceTests 2;
           bombay-test-3 = workspaceTests 3;
+          bombay-all-features-tests = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit src cargoArtifacts;
+              pnameSuffix = "-all-features-tests";
+              nativeBuildInputs = [ pkgs.cargo-nextest ];
+              buildPhaseCargoCommand = ''
+                cargo nextest run --locked -p bombay-rs --all-features --lib --tests --no-fail-fast \
+                  --cargo-profile "$CARGO_PROFILE" \
+                  -E 'not test(/${campaignLiveFilter}/)'
+              '';
+            }
+          );
           bombay-minimum-compiler = minimumCraneLib.cargoTest (
             commonArgs
             // {
@@ -505,18 +524,23 @@
             commonArgs
             // {
               inherit src;
-              inherit cargoArtifacts;
+              cargoArtifacts = null;
               nativeBuildInputs = [
                 pkgs.cargo-llvm-cov
+                pkgs.cargo-nextest
                 pkgs.jq
               ];
               buildPhaseCargoCommand = ''
                 mkdir -p "$out"
-                # Criterion benches reject libtest's --skip, so they run separately
-                # and both runs merge into one report.
-                cargo llvm-cov --no-report --locked --workspace --lib --bins --tests --examples \
-                  -- --skip ${campaignLiveFilter}
-                cargo llvm-cov --no-report --locked --workspace --benches
+                # Run under Nextest so .config/nextest.toml serializes the
+                # trybuild group (#555) and runs each test binary isolated.
+                # Criterion benches reject test-list filters, so they run
+                # separately and both runs merge into one report.
+                cargo llvm-cov nextest --no-report --locked --workspace \
+                  --exclude bombay-example-durable-jobs --features bombay-rs/durable \
+                  --all-targets --no-fail-fast \
+                  -E 'not kind(bench) and not test(/${campaignLiveFilter}/)'
+                cargo llvm-cov --no-report --locked --workspace --features bombay-rs/durable --benches
                 # Subprocesses killed mid-run by SIGKILL tests can leave an
                 # ftruncate-allocated .profraw without an LLVM raw profile magic header.
                 for profraw in target/llvm-cov-target/*.profraw; do

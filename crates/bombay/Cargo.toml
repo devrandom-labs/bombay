@@ -73,6 +73,7 @@ time = { workspace = true, optional = true }
 
 [dev-dependencies]
 behavior-macros = { workspace = true }
+getrandom = { workspace = true }
 http-body-util = "0.1.5"
 hyper = "1.13.1"
 tower = { version = "0.5.3", features = ["util"] }

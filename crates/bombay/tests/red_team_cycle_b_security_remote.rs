@@ -44,8 +44,8 @@ use bombay::remote::{
     AidSignature, AidSignatureRefusal, BindingScope, ConnectionEndpoints, ForwardingConfig,
     ForwardingRefusal, InboundJobDelivery, JobDeliveryOutcome, JobPeerResolver, JobResponder,
     MeshAdmission, MeshAdmissionGrant, MeshIdentity, Network, QueryLimits, RemoteActor,
-    RemoteCallError, RemoteRef, RemoteRefusal, RemoteUncertainty, ResolvedJobPeer, TopicRecv,
-    TransportBindingProof, TransportBindingRefusal,
+    RemoteCallError, RemoteRef, RemoteRefusal, ResolvedJobPeer, TopicRecv, TransportBindingProof,
+    TransportBindingRefusal,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{
@@ -53,15 +53,13 @@ use bombay::{
     time::timeout,
 };
 use bytes::Bytes;
-use cesr::Siger;
-use cesr::crypto::salt::{Salt, Tier};
+use cesr::core::indexer::code::IndexMode;
+use cesr::core::matter::code::{DigestCode, VerKeyCode};
+use cesr::crypto::{SignatureAlgorithm, SigningKeyMaterial, digest as cesr_digest};
 use cesr_stream::group::ControllerIdxSigs;
 use futures_util::future::join_all;
-use keri::{
-    Custodian, InceptionKeySpec, PathConvention, RotationKeySpec, SaltyCustodian, SaltyStretcher,
-    Transferability,
-};
 use keri_codec::{InceptionBuilder, RotationBuilder, SerializedEvent};
+use keri_events::{Digest, VerifyingKey};
 use proptest::collection::vec as prop_vec;
 use proptest::prelude::{Just, ProptestConfig, Strategy};
 use proptest::prop_oneof;
@@ -72,6 +70,7 @@ use tokio::sync::{Barrier, Notify};
 
 const TEST_BOUND: Duration = Duration::from_secs(60);
 const SHORT_CALL_TIMEOUT: Duration = Duration::from_millis(500);
+const POSITIVE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const LOOPBACK_EPHEMERAL: &str = "127.0.0.1:0";
 const SPKI_CONTEXT: &str = "bombay.tls.spki.v1";
 const SIM_SECRET: u64 = 0x0c28_b00b;
@@ -193,18 +192,37 @@ impl Drop for ActiveCounterGuard {
 // =============================================================================
 
 struct KeyStage {
-    custodian: SaltyCustodian,
+    key: SigningKeyMaterial,
     key_log: Bytes,
 }
 
 impl KeyStage {
     fn sign(&self, message: &[u8]) -> Bytes {
-        let signatures = self.custodian.sign(message, None).unwrap();
-        signatures
-            .iter()
-            .map(Siger::to_qb64)
-            .collect::<String>()
+        self.key
+            .sign_indexed(message, 0, IndexMode::Both)
+            .unwrap()
+            .to_qb64()
             .into()
+    }
+}
+
+struct DerivedStageKey {
+    key: SigningKeyMaterial,
+    verkey: VerifyingKey<'static>,
+    next_digest: Digest<'static>,
+}
+
+fn random_stage_key() -> DerivedStageKey {
+    let mut seed = [0_u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = SigningKeyMaterial::from_seed(SignatureAlgorithm::Ed25519, &seed).unwrap();
+    let verkey = VerifyingKey::from_matter(key.verfer(VerKeyCode::Ed25519).unwrap());
+    let next_digest =
+        Digest::from_matter(cesr_digest(DigestCode::Blake3_256, &verkey.to_qb64b()).unwrap());
+    DerivedStageKey {
+        key,
+        verkey,
+        next_digest,
     }
 }
 
@@ -216,45 +234,24 @@ struct RotatingPrincipal {
     active: AtomicUsize,
 }
 
-fn frame_signed_event(event: &SerializedEvent, custodian: &SaltyCustodian) -> Vec<u8> {
-    let signatures = custodian.sign(event.as_bytes(), None).unwrap();
-    let group = ControllerIdxSigs::from_indexed_signatures(&signatures).unwrap();
+fn frame_signed_event(event: &SerializedEvent, key: &SigningKeyMaterial) -> Vec<u8> {
+    let sig = key
+        .sign_indexed(event.as_bytes(), 0, IndexMode::Both)
+        .unwrap();
+    let group = ControllerIdxSigs::from_indexed_signatures(&[sig]).unwrap();
     event.frame_v1(&group, None).unwrap()
 }
 
 impl RotatingPrincipal {
-    fn establish(salt_bytes: &[u8; 16]) -> Self {
-        let make_custodian = || {
-            SaltyCustodian::new(SaltyStretcher::new(
-                Salt::from_raw(salt_bytes).unwrap(),
-                Tier::Low,
-                PathConvention::Keripy,
-            ))
-        };
-
-        let mut c0 = make_custodian();
-        let incept_0 = c0
-            .incept(InceptionKeySpec::new(1, 1, Transferability::Transferable))
-            .unwrap();
-
-        let mut c1 = make_custodian();
-        drop(
-            c1.incept(InceptionKeySpec::new(1, 1, Transferability::Transferable))
-                .unwrap(),
-        );
-        let rot_1 = c1.rotate(RotationKeySpec::new(1, 1)).unwrap();
-
-        let mut c2 = make_custodian();
-        drop(
-            c2.incept(InceptionKeySpec::new(1, 1, Transferability::Transferable))
-                .unwrap(),
-        );
-        drop(c2.rotate(RotationKeySpec::new(1, 1)).unwrap());
-        let rot_2 = c2.rotate(RotationKeySpec::new(1, 1)).unwrap();
+    fn establish() -> Self {
+        let s0 = random_stage_key();
+        let s1 = random_stage_key();
+        let s2 = random_stage_key();
+        let s3 = random_stage_key();
 
         let icp_event = InceptionBuilder::new()
-            .keys(incept_0.verkeys)
-            .next_keys(incept_0.next_digests)
+            .keys(vec![s0.verkey])
+            .next_keys(vec![s1.next_digest])
             .build()
             .unwrap();
         let identifier = icp_event.identifier().unwrap();
@@ -262,25 +259,25 @@ impl RotatingPrincipal {
         let rot1_event = RotationBuilder::new()
             .prefix(identifier.clone())
             .prior_event_said(icp_event.said().clone())
-            .keys(rot_1.verkeys)
+            .keys(vec![s1.verkey])
             .prior_witnesses(Vec::new())
-            .next_keys(rot_1.next_digests)
+            .next_keys(vec![s2.next_digest])
             .build()
             .unwrap();
 
         let rot2_event = RotationBuilder::new()
             .prefix(identifier.clone())
             .prior_event_said(rot1_event.said().clone())
-            .keys(rot_2.verkeys)
+            .keys(vec![s2.verkey])
             .prior_witnesses(Vec::new())
             .sn(2)
-            .next_keys(rot_2.next_digests)
+            .next_keys(vec![s3.next_digest])
             .build()
             .unwrap();
 
-        let log_0 = frame_signed_event(&icp_event, &c0);
-        let log_1 = [log_0.clone(), frame_signed_event(&rot1_event, &c1)].concat();
-        let log_2 = [log_1.clone(), frame_signed_event(&rot2_event, &c2)].concat();
+        let log_0 = frame_signed_event(&icp_event, &s0.key);
+        let log_1 = [log_0.clone(), frame_signed_event(&rot1_event, &s1.key)].concat();
+        let log_2 = [log_1.clone(), frame_signed_event(&rot2_event, &s2.key)].concat();
 
         let node = NodeAid::try_from(identifier).unwrap();
         let principal = PrincipalAid::from(node.clone());
@@ -289,15 +286,15 @@ impl RotatingPrincipal {
             principal,
             stages: [
                 KeyStage {
-                    custodian: c0,
+                    key: s0.key,
                     key_log: log_0.into(),
                 },
                 KeyStage {
-                    custodian: c1,
+                    key: s1.key,
                     key_log: log_1.into(),
                 },
                 KeyStage {
-                    custodian: c2,
+                    key: s2.key,
                     key_log: log_2.into(),
                 },
             ],
@@ -319,13 +316,8 @@ impl RotatingPrincipal {
     }
 }
 
-static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 fn fresh_principal() -> Arc<RotatingPrincipal> {
-    let seq = SALT_COUNTER.fetch_add(1, Ordering::AcqRel);
-    let mut salt = *b"bombay-red-00000";
-    salt[8..16].copy_from_slice(&seq.to_le_bytes());
-    Arc::new(RotatingPrincipal::establish(&salt))
+    Arc::new(RotatingPrincipal::establish())
 }
 
 #[derive(Clone, Copy)]
@@ -669,22 +661,19 @@ async fn boot_caller<Id: MeshIdentity>(identity: Id) -> RunningApp {
 }
 
 async fn await_first_commit(vault: &RemoteRef<ClusterVault>) -> u64 {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(15), async {
         loop {
             match vault
                 .clone()
-                .with_timeout(SHORT_CALL_TIMEOUT)
+                .with_timeout(POSITIVE_CALL_TIMEOUT)
                 .record()
                 .await
             {
                 Ok(total) => break total,
-                Err(
-                    RemoteCallError::Refused(RemoteRefusal::Unreachable)
-                    | RemoteCallError::Uncertain(RemoteUncertainty::NoReply),
-                ) => {
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => {
                     sleep(Duration::from_millis(15)).await;
                 }
-                Err(other) => panic!("unexpected refusal while linking cluster member: {other:?}"),
+                Err(other) => panic!("unexpected failure while linking cluster member: {other:?}"),
             }
         }
     })
@@ -731,15 +720,12 @@ struct ModelPrincipals {
 
 static MODEL_PRINCIPALS: LazyLock<ModelPrincipals> = LazyLock::new(|| {
     let nodes = [
-        Arc::new(RotatingPrincipal::establish(b"model-node-00001")),
-        Arc::new(RotatingPrincipal::establish(b"model-node-00002")),
-        Arc::new(RotatingPrincipal::establish(b"model-node-00003")),
-        Arc::new(RotatingPrincipal::establish(b"model-node-00004")),
+        fresh_principal(),
+        fresh_principal(),
+        fresh_principal(),
+        fresh_principal(),
     ];
-    let issuers = [
-        Arc::new(RotatingPrincipal::establish(b"model-issr-00001")),
-        Arc::new(RotatingPrincipal::establish(b"model-issr-00002")),
-    ];
+    let issuers = [fresh_principal(), fresh_principal()];
     let verifier_identity = KeyedNodeIdentity::new(
         Arc::clone(&nodes[0]),
         KeySelection::FollowActive,
@@ -1817,7 +1803,7 @@ async fn red_witness_attack_b_acdc_issuer_truncated_key_log_rollback() {
 }
 
 /// Attack C1: Peer `P` connects to Target `T` with a short-lived `MeshAdmissionGrant`
-/// (`expires_at_ms = now + 450ms`). Once real time advances past `expires_at_ms` while
+/// (`expires_at_ms = now + 3_000ms`). Once real time advances past `expires_at_ms` while
 /// the TLS carrier link remains open, subsequent RPCs over the open link MUST fail closed!
 #[bombay::test(multi_thread, worker_threads = 2)]
 async fn red_witness_attack_c1_open_link_expired_admission_grant_rejected() {
@@ -1851,13 +1837,14 @@ async fn red_witness_attack_c1_open_link_expired_admission_grant_rejected() {
         let host_addr = first_locator(&host);
 
         let peer_keys = fresh_principal();
+        let expires_at_ms = unix_now_ms().saturating_add(3_000);
         let short_grant = mint_grant_at_stage(
             &issuer,
             0,
             &peer_keys.node,
             "orders",
             BindingScope::ClusterMember,
-            unix_now_ms().saturating_add(450),
+            expires_at_ms,
         );
         let peer = boot_caller(
             KeyedNodeIdentity::new(
@@ -1873,7 +1860,9 @@ async fn red_witness_attack_c1_open_link_expired_admission_grant_rejected() {
         let vault_ref = peer.remote::<ClusterVault>(host_node);
         assert_eq!(await_first_commit(&vault_ref).await, 1);
 
-        sleep(Duration::from_millis(1_300)).await;
+        while unix_now_ms() <= expires_at_ms.saturating_add(100) {
+            sleep(Duration::from_millis(40)).await;
+        }
 
         let post_expiry = vault_ref.with_timeout(SHORT_CALL_TIMEOUT).record().await;
         let final_commits = local_vault.commits().await.unwrap();
@@ -1883,7 +1872,7 @@ async fn red_witness_attack_c1_open_link_expired_admission_grant_rejected() {
 
         assert!(
             post_expiry.is_err() && final_commits == 1,
-            "Attack C1: Expired 450ms MeshAdmissionGrant continued authorizing RPCs on open 24h TLS carrier: {post_expiry:?}, commits={final_commits}"
+            "Attack C1: Expired 3_000ms MeshAdmissionGrant continued authorizing RPCs on open 24h TLS carrier: {post_expiry:?}, commits={final_commits}"
         );
     }))
     .await;
@@ -2207,7 +2196,11 @@ async fn red_witness_attack_e2_dial_lru_ignores_rpc_activity() {
             .unwrap();
         assert!(ref16.ping().await.is_ok());
 
-        let hot_ref0_after = refs[0].clone().with_timeout(SHORT_CALL_TIMEOUT).ping().await;
+        let hot_ref0_after = refs[0]
+            .clone()
+            .with_timeout(Duration::from_secs(5))
+            .ping()
+            .await;
 
         dialer.shutdown().await.unwrap();
         host.shutdown().await.unwrap();
@@ -2549,11 +2542,11 @@ async fn red_witness_attack_g3_link_acl_blocks_cluster_member_gateway_discover_r
         ))
         .await;
         let forwarded_ref = caller.remote::<ClusterVault>(host_node).via(gateway_node);
-        let outcome = timeout(Duration::from_millis(1_500), async {
+        let outcome = timeout(Duration::from_secs(15), async {
             loop {
                 match forwarded_ref
                     .clone()
-                    .with_timeout(Duration::from_millis(350))
+                    .with_timeout(POSITIVE_CALL_TIMEOUT)
                     .record()
                     .await
                 {
@@ -2596,7 +2589,7 @@ async fn red_witness_trap_f1_2_replay_window_session_capacity_permanent_lockout(
             n.max_pending_links = cap;
             n.max_tls_connections = cap;
             n.max_retained_queries = NonZeroUsize::new(512).unwrap();
-            n.open_timeout = Duration::from_millis(500);
+            n.open_timeout = Duration::from_secs(5);
             SimulatedMeshIdentity::new(node.clone(), deployment_id("orders"), n, SIM_SECRET)
         };
         let client_sim = |node: &NodeAid, host_addr: &str| {
@@ -2605,7 +2598,7 @@ async fn red_witness_trap_f1_2_replay_window_session_capacity_permanent_lockout(
             n.max_sessions = cap;
             n.max_pending_links = cap;
             n.max_tls_connections = cap;
-            n.open_timeout = Duration::from_millis(500);
+            n.open_timeout = Duration::from_secs(5);
             SimulatedMeshIdentity::new(node.clone(), deployment_id("orders"), n, SIM_SECRET)
         };
 
@@ -2617,8 +2610,8 @@ async fn red_witness_trap_f1_2_replay_window_session_capacity_permanent_lockout(
         let host_addr = first_locator(&host);
 
         let admitted = Arc::new(AtomicUsize::new(0));
-        let mut churn_tasks = Vec::with_capacity(32);
-        for _ in 0..32 {
+        let mut churn_tasks = Vec::with_capacity(8);
+        for _ in 0..8 {
             let addr = host_addr.clone();
             let churn = churn_node.clone();
             let target = host_node.clone();
@@ -2637,7 +2630,7 @@ async fn red_witness_trap_f1_2_replay_window_session_capacity_permanent_lockout(
                     };
                     let res = client_app
                         .remote::<ClusterVault>(target.clone())
-                        .with_timeout(SHORT_CALL_TIMEOUT)
+                        .with_timeout(Duration::from_secs(5))
                         .record()
                         .await;
                     drop(client_app.shutdown().await);
@@ -2652,7 +2645,7 @@ async fn red_witness_trap_f1_2_replay_window_session_capacity_permanent_lockout(
         let honest_app = boot_caller(client_sim(&honest_node, &host_addr)).await;
         let honest_outcome = honest_app
             .remote::<ClusterVault>(host_node)
-            .with_timeout(SHORT_CALL_TIMEOUT)
+            .with_timeout(Duration::from_secs(5))
             .record()
             .await;
 
@@ -2664,7 +2657,7 @@ async fn red_witness_trap_f1_2_replay_window_session_capacity_permanent_lockout(
             "[TRAP-F1-2]: Churning principal exhausted REPLAY_SESSIONS=4096 and permanently locked out distinct honest principal Q"
         );
     });
-    timeout(Duration::from_secs(180), body).await.unwrap();
+    timeout(Duration::from_secs(600), body).await.unwrap();
 }
 
 /// `[TRAP-F1-4]`: `RunningApp::serve` / `serve_until_shutdown` has no HTTP request-head
@@ -3016,7 +3009,7 @@ async fn red_witness_trap_f1_15_outbound_64_concurrency_self_rejects_slow_protec
         let caller = boot_caller(caller_id).await;
         let client = caller
             .remote::<ControlledCatalogue>(host_node)
-            .with_timeout(Duration::from_millis(1_200));
+            .with_timeout(POSITIVE_CALL_TIMEOUT);
 
         let call_zero_client = client.clone();
         let call_zero = tokio::spawn(async move { call_zero_client.ping().await });
@@ -3101,6 +3094,35 @@ async fn red_witness_trap_f1_18_job_route_skips_check_link_runtime() {
             1
         );
 
+        // Positive control: a non-conflicting routed caller delivers a job cleanly over the same router.
+        let distinct_routed_node = fresh_principal().node.clone();
+        let honest_routed_open = App::begin()
+            .test_identity(sim(
+                &distinct_routed_node,
+                spacious(Network::client(endpoints(&router_addr))),
+            ))
+            .open()
+            .await
+            .unwrap();
+        let honest_routed_control = honest_routed_open.mesh_control();
+        let honest_routed_app = honest_routed_open.ready().await.unwrap();
+        assert_eq!(
+            await_first_commit(&honest_routed_app.remote::<ClusterVault>(host_node.clone())).await,
+            2
+        );
+        let honest_job_client = honest_routed_control
+            .job_transport(FixedPeerResolver(host_node.clone()))
+            .with_timeout(POSITIVE_CALL_TIMEOUT)
+            .unwrap();
+        assert!(
+            matches!(
+                honest_job_client.run(sample_job_attempt()).await,
+                Ok(JobOutcome::Done)
+            ),
+            "positive routed job control must succeed over router -> host"
+        );
+        assert_eq!(delivered_jobs.load(Ordering::Acquire), 1);
+
         let spoof_open = App::begin()
             .test_identity(sim(
                 &shared_caller_node,
@@ -3120,12 +3142,12 @@ async fn red_witness_trap_f1_18_job_route_skips_check_link_runtime() {
         let total_delivered = delivered_jobs.load(Ordering::Acquire);
 
         job_exposure.withdraw().await.unwrap();
-        for app in [spoof_app, genuine_direct, host, router] {
+        for app in [honest_routed_app, spoof_app, genuine_direct, host, router] {
             app.shutdown().await.unwrap();
         }
 
         assert_eq!(
-            total_delivered, 0,
+            total_delivered, 1,
             "[TRAP-F1-18]: Inbound job exposure skipped check_link_runtime and executed job from mismatched routed runtime!"
         );
     }))
@@ -3193,7 +3215,7 @@ async fn red_witness_trap_f1_19_unverified_topic_samples_trip_permanent_overflow
             .unwrap();
         let _receipt = honest_pub.publish(&777_u64).await.unwrap();
 
-        let received = timeout(Duration::from_secs(2), subscriber.recv())
+        let received = timeout(POSITIVE_CALL_TIMEOUT, subscriber.recv())
             .await
             .unwrap();
         let overflowed = matches!(

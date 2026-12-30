@@ -728,7 +728,7 @@ end_loop() {
     wait "$child" 2>/dev/null || true
   fi
   if [ -r "$loop_file" ] && IFS= read -r pid < "$loop_file" && [ "$pid" = "$$" ]; then
-    rm -f -- "$next_file" "$loop_file"
+    rm -f -- "$next_file" "$next_file.tmp.$$" "$loop_file"
   fi
 }
 
@@ -754,7 +754,8 @@ loop_run() {
     if [ "$now" -ge "$due" ]; then
       # Keep the original cadence and do at most one check after a clock jump.
       due=$((due + ((now - due) / period + 1) * period))
-      printf '%s\n' "$due" > "$next_file"
+      printf '%s\n' "$due" > "$next_file.tmp.$$"
+      mv -f "$next_file.tmp.$$" "$next_file"
       # The session itself: clear_window is for a person's check, and it would
       # wait for the lock that loop_stop holds while it ends this loop.
       "$BASH" "$script" run check "$state_arg" & child=$!
@@ -763,7 +764,8 @@ loop_run() {
     else
       if [ "$((due - now))" -gt "$period" ]; then
         due=$((now + period))
-        printf '%s\n' "$due" > "$next_file"
+        printf '%s\n' "$due" > "$next_file.tmp.$$"
+        mv -f "$next_file.tmp.$$" "$next_file"
       fi
       delay=$((due - now))
       if [ "$delay" -gt "$poll" ]; then delay=$poll; fi

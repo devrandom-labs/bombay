@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.27.1...bombay-rs-v0.28.0) - 2026-12-30
+
+### Added
+
+- feat!(application,durable,remote,http,local): phased `App::begin() -> OpenApp<Store, Identity> -> RunningApp` boot, CA-free KERI self-certifying TLS 1.3 (`TransportBindingProof` + `MeshAdmission::AcdcIssuedBy` + `OpenApp::dialer` / `RunningApp::dial`), deterministic actor turn-lease `OpenApp::transactions` / `RunningApp::transaction`, lease-fenced `Sharded` & `ShardedEntities`, store-format header guard, turnkey `BreakerHosting` / `BreakerPermit`, `UnixSocketEndpoint` / `PeerCredentialPolicy`, and `FramedProcessPort` ([#1071](https://github.com/devrandom-labs/bombay/pull/1071))
+
 ## [0.27.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.27.0...bombay-rs-v0.27.1) - 2026-12-27
 
 ### Added

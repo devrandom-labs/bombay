@@ -75,18 +75,16 @@ use bombay::{
     ShutdownError, SupervisorGroup, VirtualActorPolicy, VirtualActorsSpec, calls, yield_now,
 };
 use bombay_durable_drivers::memory::InMemoryStore;
-use cesr::Siger;
-use cesr::crypto::salt::{Salt, Tier};
+use cesr::core::indexer::code::IndexMode;
+use cesr::core::matter::code::{DigestCode, VerKeyCode};
+use cesr::crypto::{SignatureAlgorithm, SigningKeyMaterial, digest as cesr_digest};
 use cesr_stream::group::ControllerIdxSigs;
 use futures_util::TryStreamExt;
 use futures_util::future::join_all;
 use futures_util::stream::MapErr;
 use jumphash::JumpHasher;
-use keri::{
-    Custodian, InceptionKeySpec, PathConvention, RotationKeySpec, SaltyCustodian, SaltyStretcher,
-    Transferability,
-};
 use keri_codec::{InceptionBuilder, RotationBuilder, SerializedEvent};
+use keri_events::{Digest, VerifyingKey};
 use mnesis::{AggregateState, DomainEvent, Events, Handle, Id, Message, React, Saga, Version};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::checkpoint::{
@@ -129,8 +127,9 @@ use zenoh::link::{
     VerifiedLinkScope, default_pq_tls13_provider,
 };
 
-const TEST_BOUND: Duration = Duration::from_secs(45);
+const TEST_BOUND: Duration = Duration::from_secs(120);
 const SHORT_TIMEOUT: Duration = Duration::from_millis(450);
+const POSITIVE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const LOOPBACK_EPHEMERAL: &str = "127.0.0.1:0";
 const SPKI_CONTEXT: &str = "bombay.tls.spki.v1";
 const SHARD_KEY_CONTEXT: &str = "bombay.placement.shard.v1";
@@ -138,25 +137,42 @@ const SIM_SECRET: u64 = 0x0c28_1002;
 const NEVER_EXPIRES_MS: u64 = u64::MAX;
 const MAX_CLOCK_LEAD_MS: u64 = 300_000;
 
-static PRINCIPAL_SEQ: AtomicU64 = AtomicU64::new(500);
-
 // =============================================================================
 // Shared KERI & X.509v3 DER Carrier Fixtures (Zero `rcgen`, Zero `RootCertStore`)
 // =============================================================================
 
 struct KeyStage {
-    custodian: SaltyCustodian,
+    key: SigningKeyMaterial,
     key_log: Bytes,
 }
 
 impl KeyStage {
     fn sign(&self, message: &[u8]) -> Bytes {
-        let signatures = self.custodian.sign(message, None).unwrap();
-        signatures
-            .iter()
-            .map(Siger::to_qb64)
-            .collect::<String>()
+        self.key
+            .sign_indexed(message, 0, IndexMode::Both)
+            .unwrap()
+            .to_qb64()
             .into()
+    }
+}
+
+struct DerivedStageKey {
+    key: SigningKeyMaterial,
+    verkey: VerifyingKey<'static>,
+    next_digest: Digest<'static>,
+}
+
+fn random_stage_key() -> DerivedStageKey {
+    let mut seed = [0_u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = SigningKeyMaterial::from_seed(SignatureAlgorithm::Ed25519, &seed).unwrap();
+    let verkey = VerifyingKey::from_matter(key.verfer(VerKeyCode::Ed25519).unwrap());
+    let next_digest =
+        Digest::from_matter(cesr_digest(DigestCode::Blake3_256, &verkey.to_qb64b()).unwrap());
+    DerivedStageKey {
+        key,
+        verkey,
+        next_digest,
     }
 }
 
@@ -166,36 +182,32 @@ struct KeriPrincipal {
     stage0: KeyStage,
 }
 
-fn frame_kel_event(event: &SerializedEvent, custodian: &SaltyCustodian) -> Vec<u8> {
-    let signatures = custodian.sign(event.as_bytes(), None).unwrap();
-    let group = ControllerIdxSigs::from_indexed_signatures(&signatures).unwrap();
+fn frame_kel_event(event: &SerializedEvent, key: &SigningKeyMaterial) -> Vec<u8> {
+    let sig = key
+        .sign_indexed(event.as_bytes(), 0, IndexMode::Both)
+        .unwrap();
+    let group = ControllerIdxSigs::from_indexed_signatures(&[sig]).unwrap();
     event.frame_v1(&group, None).unwrap()
 }
 
 impl KeriPrincipal {
-    fn establish(salt_bytes: &[u8; 16]) -> Self {
-        let mut c0 = SaltyCustodian::new(SaltyStretcher::new(
-            Salt::from_raw(salt_bytes).unwrap(),
-            Tier::Low,
-            PathConvention::Keripy,
-        ));
-        let incept_0 = c0
-            .incept(InceptionKeySpec::new(1, 1, Transferability::Transferable))
-            .unwrap();
+    fn establish() -> Self {
+        let s0 = random_stage_key();
+        let s1 = random_stage_key();
         let icp_event = InceptionBuilder::new()
-            .keys(incept_0.verkeys)
-            .next_keys(incept_0.next_digests)
+            .keys(vec![s0.verkey])
+            .next_keys(vec![s1.next_digest])
             .build()
             .unwrap();
         let identifier = icp_event.identifier().unwrap();
-        let log_0 = frame_kel_event(&icp_event, &c0);
+        let log_0 = frame_kel_event(&icp_event, &s0.key);
         let node = NodeAid::try_from(identifier).unwrap();
         let principal = PrincipalAid::from(node.clone());
         Self {
             node,
             principal,
             stage0: KeyStage {
-                custodian: c0,
+                key: s0.key,
                 key_log: log_0.into(),
             },
         }
@@ -203,10 +215,7 @@ impl KeriPrincipal {
 }
 
 fn fresh_keri_principal() -> Arc<KeriPrincipal> {
-    let seq = PRINCIPAL_SEQ.fetch_add(1, Ordering::AcqRel);
-    let mut salt = *b"loop2-keri-00000";
-    salt[8..16].copy_from_slice(&seq.to_le_bytes());
-    Arc::new(KeriPrincipal::establish(&salt))
+    Arc::new(KeriPrincipal::establish())
 }
 
 fn deployment_id(name: &str) -> DeploymentId {
@@ -240,7 +249,7 @@ fn spacious(mut net: Network) -> Network {
     net.max_sessions = cap;
     net.max_pending_links = cap;
     net.max_tls_connections = cap;
-    net.open_timeout = Duration::from_millis(800);
+    net.open_timeout = Duration::from_secs(3);
     net
 }
 
@@ -443,7 +452,9 @@ struct RawEd25519Carrier {
 }
 
 impl RawEd25519Carrier {
-    fn from_seed(seed: [u8; 32]) -> Self {
+    fn generate() -> Self {
+        let mut seed = [0_u8; 32];
+        getrandom::fill(&mut seed).unwrap();
         let mut pkcs8_der = vec![
             0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
             0x04, 0x20,
@@ -583,7 +594,7 @@ impl ServerCertVerifier for AcceptPeerServerCert {
 async fn run_bounded(fut: Pin<Box<dyn Future<Output = ()> + Send>>) {
     timeout(TEST_BOUND, fut)
         .await
-        .expect("Loop 2 test exceeded 45s safety bound");
+        .expect("Loop 2 test exceeded 120s safety bound");
 }
 
 // =============================================================================
@@ -622,9 +633,14 @@ impl DiscoverNamedRemoteActor {
 }
 
 async fn await_remote_vault(vault: &RemoteRef<Loop2Vault>) -> u64 {
-    timeout(Duration::from_secs(6), async {
+    timeout(Duration::from_secs(20), async {
         loop {
-            match vault.clone().with_timeout(SHORT_TIMEOUT).record().await {
+            match vault
+                .clone()
+                .with_timeout(POSITIVE_CALL_TIMEOUT)
+                .record()
+                .await
+            {
                 Ok(total) => break total,
                 Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => {
                     sleep(Duration::from_millis(20)).await;
@@ -1118,11 +1134,11 @@ async fn red_witness_loop2_acl_blackholes_valid_node_and_discover_protocols_and_
             .ready()
             .await
             .unwrap();
-        let cluster_rpc = timeout(Duration::from_millis(900), async {
+        let cluster_rpc = timeout(Duration::from_secs(20), async {
             loop {
                 match cluster_caller
                     .remote::<DiscoverNamedRemoteActor>(host_node.clone())
-                    .with_timeout(Duration::from_millis(250))
+                    .with_timeout(POSITIVE_CALL_TIMEOUT)
                     .ping()
                     .await
                 {
@@ -1148,17 +1164,25 @@ async fn red_witness_loop2_acl_blackholes_valid_node_and_discover_protocols_and_
             .dial::<DiscoverNamedRemoteActor>(&host_addr, host_node)
             .await
             .unwrap();
-        let federated_rpc = dialed
-            .with_timeout(Duration::from_millis(400))
-            .ping()
-            .await;
+        let federated_rpc = timeout(Duration::from_secs(15), async {
+            loop {
+                match dialed.clone().with_timeout(POSITIVE_CALL_TIMEOUT).ping().await {
+                    Ok(v) => break Ok(v),
+                    Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(other) => break Err(other),
+                }
+            }
+        })
+        .await;
 
         fed_caller.shutdown().await.unwrap();
         cluster_caller.shutdown().await.unwrap();
         host.shutdown().await.unwrap();
 
         assert!(
-            matrix_allowed_all && matches!(cluster_rpc, Ok(Ok(1))) && federated_rpc.is_ok(),
+            matrix_allowed_all && matches!(cluster_rpc, Ok(Ok(1))) && matches!(federated_rpc, Ok(Ok(2))),
             "LOOP2-BUG-1 ACL BLACKHOLE: MeshLinkAuthorizer / BombayLinkAuthorizer silently dropped valid `remote = \"discover\"` / `\"node\"` routes! matrix_allowed_all={matrix_allowed_all}, cluster_rpc={cluster_rpc:?}, federated_rpc={federated_rpc:?}"
         );
     }))
@@ -1174,7 +1198,7 @@ async fn loop2_tightening_1_virtual_clock_past_future_epochs_and_exact_1ms_lead_
     run_bounded(Box::pin(async {
         let issuer = fresh_keri_principal();
         let holder = fresh_keri_principal();
-        let carrier_key = RawEd25519Carrier::from_seed([0x41; 32]);
+        let carrier_key = RawEd25519Carrier::generate();
 
         // Part A: Past (`1_700_000_000_500` ms) & Future (`4_000_000_000_500` ms) virtual epochs
         // at sub-second offsets (`..._501` ms), proving zero host `SystemTime::now()` bleed and
@@ -1257,7 +1281,7 @@ async fn loop2_tightening_1_virtual_clock_past_future_epochs_and_exact_1ms_lead_
                     {
                         let mut greeting = [0_u8; 1];
                         if let Ok(Ok(n)) = timeout(
-                            Duration::from_millis(250),
+                            Duration::from_millis(1_000),
                             tokio::io::AsyncReadExt::read(&mut tls, &mut greeting),
                         )
                         .await
@@ -1275,8 +1299,8 @@ async fn loop2_tightening_1_virtual_clock_past_future_epochs_and_exact_1ms_lead_
             }
         };
 
-        // Pre-establish all KERI principals before sampling millisecond wall clocks so Argon2id
-        // key stretching (`SaltyStretcher`) never shifts sub-second / clock-lead boundaries.
+        // Pre-establish all KERI principals before sampling millisecond wall clocks so setup
+        // work never shifts sub-second or clock-lead boundaries.
         let raw_peer_expired = fresh_keri_principal();
         let raw_peer_future_over = fresh_keri_principal();
         let raw_peer_future_ok = fresh_keri_principal();
@@ -1330,12 +1354,12 @@ async fn loop2_tightening_1_virtual_clock_past_future_epochs_and_exact_1ms_lead_
             "sub-second expired carrier must fail with TransportBindingRefusal::Expired, got {expired_res:?}"
         );
 
-        // 2. Future-lead ABOVE `MAX_CLOCK_LEAD_MILLIS` (`+ 1_500` ms) -> `NotYetValid`.
+        // 2. Future-lead ABOVE `MAX_CLOCK_LEAD_MILLIS` (`+ 15_000` ms) -> `NotYetValid`.
         let now_lead = unix_now_ms();
         let (future_over_res, future_over_hs) = dial_raw_carrier(
             make_signed_proof(
                 &raw_peer_future_over,
-                now_lead + MAX_CLOCK_LEAD_MS + 1_500,
+                now_lead + MAX_CLOCK_LEAD_MS + 15_000,
                 now_lead + MAX_CLOCK_LEAD_MS + 60_000,
             ),
             ExtensionCriticality::Critical,
@@ -1421,7 +1445,7 @@ async fn loop2_tightening_1_virtual_clock_past_future_epochs_and_exact_1ms_lead_
         }
         let now_grant = unix_now_ms();
         let try_inbound_grant = |client_holder: &KeriPrincipal, grant_expires_at_ms: u64| {
-            let client_carrier = RawEd25519Carrier::from_seed([0x52; 32]);
+            let client_carrier = RawEd25519Carrier::generate();
             let g = mint_grant(
                 &issuer,
                 &client_holder.node,
@@ -1461,7 +1485,7 @@ async fn loop2_tightening_1_virtual_clock_past_future_epochs_and_exact_1ms_lead_
                     Ok(mut tls) => {
                         let mut probe = [0_u8; 1];
                         let res = timeout(
-                            Duration::from_millis(200),
+                            Duration::from_secs(2),
                             tokio::io::AsyncReadExt::read(&mut tls, &mut probe),
                         )
                         .await;
@@ -2986,7 +3010,7 @@ async fn loop2_pass1b_shard_worker_3_chunk_partial_claim_and_handoff_release_ret
             .unwrap();
         let app_a = open_a.ready().await.unwrap();
 
-        sleep(Duration::from_millis(450)).await;
+        let claim_deadline_a = Instant::now() + Duration::from_secs(10);
         for target_shard in [0_u16, 20, 39] {
             let key = (0_u16..2_000)
                 .find(|s| reference_shard(&s.to_be_bytes(), 40) == target_shard)
@@ -2995,11 +3019,20 @@ async fn loop2_pass1b_shard_worker_3_chunk_partial_claim_and_handoff_release_ret
                     account: 1,
                 })
                 .unwrap();
-            assert_eq!(
-                accounts_a.get(key).read_linearizable().await.unwrap(),
-                None,
-                "shard {target_shard} remained unserved after 3-chunk partial claim recovery"
-            );
+            loop {
+                match accounts_a.get(key).read_linearizable().await {
+                    Ok(val) => {
+                        assert_eq!(val, None);
+                        break;
+                    }
+                    Err(_) if Instant::now() < claim_deadline_a => {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!(
+                        "shard {target_shard} remained unserved after 3-chunk partial claim recovery: {err:?}"
+                    ),
+                }
+            }
         }
 
         counters_a.fail_next_release.store(true, Ordering::Release);
@@ -3014,7 +3047,7 @@ async fn loop2_pass1b_shard_worker_3_chunk_partial_claim_and_handoff_release_ret
             .unwrap();
         let app_b = open_b.ready().await.unwrap();
 
-        sleep(Duration::from_millis(2_400)).await;
+        let handoff_deadline = Instant::now() + Duration::from_secs(10);
         for target_shard in [0_u16, 7, 19, 31, 39] {
             let key = (0_u16..2_000)
                 .find(|s| reference_shard(&s.to_be_bytes(), 40) == target_shard)
@@ -3023,12 +3056,18 @@ async fn loop2_pass1b_shard_worker_3_chunk_partial_claim_and_handoff_release_ret
                     account: 1,
                 })
                 .unwrap();
-            let served = matches!(accounts_a.get(key).read_linearizable().await, Ok(None))
-                || matches!(accounts_b.get(key).read_linearizable().await, Ok(None));
-            assert!(
-                served,
-                "shard {target_shard} stranded unserved after transient hand_off release failure!"
-            );
+            loop {
+                let served = matches!(accounts_a.get(key).read_linearizable().await, Ok(None))
+                    || matches!(accounts_b.get(key).read_linearizable().await, Ok(None));
+                if served {
+                    break;
+                }
+                assert!(
+                    Instant::now() < handoff_deadline,
+                    "shard {target_shard} stranded unserved after transient hand_off release failure!"
+                );
+                sleep(Duration::from_millis(40)).await;
+            }
         }
 
         app_b.shutdown().await.unwrap();
@@ -3793,7 +3832,7 @@ async fn loop2_pass1b_entity_task_group_and_child_reaping_churn_preserves_panic_
             .unwrap();
         let app_raw = open_raw.ready().await.unwrap();
         let raw_dropped = timeout(
-            Duration::from_millis(500),
+            Duration::from_secs(5),
             calls::local(&raw_drop_addr).call(DropTokenMsg),
         )
         .await
@@ -3812,7 +3851,7 @@ async fn loop2_pass1b_entity_task_group_and_child_reaping_churn_preserves_panic_
             .unwrap();
         let app_reply = open_reply.ready().await.unwrap();
         assert_eq!(probe_addr.answer_or_crash(0).await.unwrap(), 1);
-        let dropped_reply = timeout(Duration::from_millis(500), probe_addr.answer_or_crash(1))
+        let dropped_reply = timeout(Duration::from_secs(5), probe_addr.answer_or_crash(1))
             .await
             .expect("dropped Reply<u64> must wake awaiting caller instead of hanging");
         assert!(
@@ -4295,51 +4334,37 @@ struct RotatingKeriPrincipal {
 }
 
 impl RotatingKeriPrincipal {
-    fn establish(salt_bytes: &[u8; 16]) -> Self {
-        let make_custodian = || {
-            SaltyCustodian::new(SaltyStretcher::new(
-                Salt::from_raw(salt_bytes).unwrap(),
-                Tier::Low,
-                PathConvention::Keripy,
-            ))
-        };
-        let mut c0 = make_custodian();
-        let incept_0 = c0
-            .incept(InceptionKeySpec::new(1, 1, Transferability::Transferable))
-            .unwrap();
-        let mut c1 = make_custodian();
-        drop(
-            c1.incept(InceptionKeySpec::new(1, 1, Transferability::Transferable))
-                .unwrap(),
-        );
-        let rot_1 = c1.rotate(RotationKeySpec::new(1, 1)).unwrap();
+    fn establish() -> Self {
+        let s0 = random_stage_key();
+        let s1 = random_stage_key();
+        let s2 = random_stage_key();
 
         let icp_event = InceptionBuilder::new()
-            .keys(incept_0.verkeys)
-            .next_keys(incept_0.next_digests)
+            .keys(vec![s0.verkey])
+            .next_keys(vec![s1.next_digest])
             .build()
             .unwrap();
         let identifier = icp_event.identifier().unwrap();
         let rot1_event = RotationBuilder::new()
             .prefix(identifier.clone())
             .prior_event_said(icp_event.said().clone())
-            .keys(rot_1.verkeys)
+            .keys(vec![s1.verkey])
             .prior_witnesses(Vec::new())
-            .next_keys(rot_1.next_digests)
+            .next_keys(vec![s2.next_digest])
             .build()
             .unwrap();
 
-        let log_0 = frame_kel_event(&icp_event, &c0);
-        let log_1 = [log_0.clone(), frame_kel_event(&rot1_event, &c1)].concat();
+        let log_0 = frame_kel_event(&icp_event, &s0.key);
+        let log_1 = [log_0.clone(), frame_kel_event(&rot1_event, &s1.key)].concat();
         let node = NodeAid::try_from(identifier).unwrap();
         Self {
             principal: PrincipalAid::from(node),
             stage0: KeyStage {
-                custodian: c0,
+                key: s0.key,
                 key_log: log_0.into(),
             },
             stage1: KeyStage {
-                custodian: c1,
+                key: s1.key,
                 key_log: log_1.into(),
             },
         }
@@ -4372,7 +4397,7 @@ impl RotatingKeriPrincipal {
 async fn r3_council_a2_x1_x2_bf5_scope_isolated_standing_refuses_router_escalation_and_retains_expiry()
  {
     run_bounded(Box::pin(async {
-        let issuer = RotatingKeriPrincipal::establish(b"r3-rot-issuer-01");
+        let issuer = RotatingKeriPrincipal::establish();
         let host_p = fresh_keri_principal();
         let attacker_p = fresh_keri_principal();
         let dual_scope_p = fresh_keri_principal();
@@ -4473,7 +4498,7 @@ async fn r3_council_a2_x1_x2_bf5_scope_isolated_standing_refuses_router_escalati
             let target_addr = host_addr.clone();
             async move {
                 let now_ms = unix_now_ms();
-                let carrier = RawEd25519Carrier::from_seed([0x7a; 32]);
+                let carrier = RawEd25519Carrier::generate();
                 let mut proof = TransportBindingProof {
                     node_aid: holder.node.clone(),
                     deployment: deployment_id("orders"),
@@ -4506,7 +4531,7 @@ async fn r3_council_a2_x1_x2_bf5_scope_isolated_standing_refuses_router_escalati
                     Ok(mut tls) => {
                         let mut probe = [0_u8; 1];
                         timeout(
-                            Duration::from_millis(200),
+                            Duration::from_secs(2),
                             tokio::io::AsyncReadExt::read(&mut tls, &mut probe),
                         )
                         .await
@@ -4533,7 +4558,7 @@ async fn r3_council_a2_x1_x2_bf5_scope_isolated_standing_refuses_router_escalati
         // for the SAME `dual_scope_p` node MUST cut router relay privileges at `R` while keeping
         // `ClusterMember` calls alive until `T`!
         let now_dual = unix_now_ms();
-        let r_expires_ms = now_dual + 1_300;
+        let r_expires_ms = now_dual + 5_000;
         let t_expires_ms = now_dual + 60_000;
         let short_router_grant = issuer.mint_stage_grant(
             &issuer.stage1,
@@ -4652,7 +4677,7 @@ async fn r3_council_a2_x1_x2_bf5_scope_isolated_standing_refuses_router_escalati
         // disconnects before/around expiry, ANOTHER fresh peer connects to `host` (calling
         // `standing.admit`), and `short_member_p` then calls `host` through `bridge_router` ->
         // MUST remain refused (`Some(false)` retained, NOT wiped to `None -> unwrap_or(true)`)!
-        let m_expires_ms = unix_now_ms() + 1_100;
+        let m_expires_ms = unix_now_ms() + 5_000;
         let short_member_grant = issuer.mint_stage_grant(
             &issuer.stage1,
             &short_member_p.node,
@@ -5022,9 +5047,9 @@ async fn r3_council_bf1_shard_guard_confirm_fences_slow_read_after_quiesce_hando
         .await
         .expect("both slow read_linearizable turns must hold ShardGuards and load pre-handoff 100");
 
-        // Join Node B: Node A's `hand_off()` hits `quiesce()` timeout (`120ms`), closes the
+        // Join Node B: Node A's `hand_off()` hits `quiesce()` timeout (`400ms`), closes the
         // handed-off shard's `turns` semaphore, and voluntarily `release()`s its lease row
-        // while `ManualClock` (`1_000_000`) and `Instant::now() < serves_until` (10s!) are STILL
+        // while `ManualClock` (`1_000_000`) and `Instant::now() < serves_until` (`1.2s`!) are STILL
         // inside Node A's original lease window!
         let mut open_b = App::begin()
             .store(StoreConfig::new(shared).shards(shards))

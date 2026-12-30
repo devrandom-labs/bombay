@@ -164,15 +164,18 @@ kill() {
 }
 ENV
 fixture_stub nohup <<'STUB'
-printf '%s\n' "$*" > "$FIXTURE/commands/$$"
+printf '%s\n' "$*" > "$FIXTURE/commands/$$.tmp"
+"$FIXTURE_MV" -f "$FIXTURE/commands/$$.tmp" "$FIXTURE/commands/$$"
 printf '%s\n' "$$" >> "$FIXTURE/loop-launches"
 exec "$FIXTURE_NOHUP" "$@"
 STUB
 fixture_stub sleep <<'STUB'
 printf '%s\n' "$1" >> "$FIXTURE/sleeps"
 if [ "${FIXTURE_MISS_GROUP_KILL:-0}" = 1 ] && [ "$1" != 0.05 ]; then
-  echo "$$" > "$FIXTURE/watch-sleep"
-  echo "$PPID" > "$FIXTURE/watch-parent"
+  echo "$$" > "$FIXTURE/watch-sleep.tmp.$$"
+  "$FIXTURE_MV" -f "$FIXTURE/watch-sleep.tmp.$$" "$FIXTURE/watch-sleep"
+  echo "$PPID" > "$FIXTURE/watch-parent.tmp.$$"
+  "$FIXTURE_MV" -f "$FIXTURE/watch-parent.tmp.$$" "$FIXTURE/watch-parent"
 fi
 if [ "${FIXTURE_LOUD_SLEEP:-}" = "$1" ]; then
   echo "sleep $1 speaks" >&2
@@ -225,10 +228,13 @@ set -eu
 { type -P claude || true; echo "${HARNESS_PIN_GUARD:-none}"; } > "$FIXTURE/other-cli"
 if [ -n "${HARNESS_OWNER_REPORT:-}" ]; then tail -n 1 "$HARNESS_OWNER_REPORT" > "$FIXTURE/agy-measure"; fi
 if [ "$#" = 0 ]; then
-  printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd"
-  printf '%s\n' "$0" > "$FIXTURE/plain-command"
+  printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd.tmp.$$"
+  "$FIXTURE_MV" -f "$FIXTURE/plain-cwd.tmp.$$" "$FIXTURE/plain-cwd"
+  printf '%s\n' "$0" > "$FIXTURE/plain-command.tmp.$$"
+  "$FIXTURE_MV" -f "$FIXTURE/plain-command.tmp.$$" "$FIXTURE/plain-command"
   exec 6<> "$FIXTURE/hold"
-  printf '%s\n' "$$" > "$FIXTURE/plain-ready"
+  printf '%s\n' "$$" > "$FIXTURE/plain-ready.tmp.$$"
+  "$FIXTURE_MV" -f "$FIXTURE/plain-ready.tmp.$$" "$FIXTURE/plain-ready"
   read -r unused <&6
   exit
 fi
@@ -241,7 +247,8 @@ if IFS= read -r value; then input=$value; fi
 cp "$FIXTURE/agy-args" "$FIXTURE/claude-args"
 printf '%s\n' "${HARNESS_OWNER_SESSION:-unset}" "${CLAUDE_PROJECT_DIR:-unset}" > "$FIXTURE/agy-env"
 cp "$FIXTURE/agy-env" "$FIXTURE/claude-env"
-echo "$$" > "$FIXTURE/claude-pid"
+echo "$$" > "$FIXTURE/claude-pid.tmp.$$"
+"$FIXTURE_MV" -f "$FIXTURE/claude-pid.tmp.$$" "$FIXTURE/claude-pid"
 printf '%s\n' "$1" >> "$FIXTURE/claude-runs"
 cat "$FIXTURE_STATE/owner.lock/kind" >> "$FIXTURE/claude-lock-kinds"
 case "${CLAUDE_TEST_MODE:-agy}" in
@@ -269,7 +276,8 @@ case "${CLAUDE_TEST_MODE:-agy}" in
         echo ready > "$FIXTURE/claude-child-ready"
         read -r unused <&6
       ) &
-      echo "$!" > "$FIXTURE/claude-child"
+      echo "$!" > "$FIXTURE/claude-child.tmp.$$"
+      "$FIXTURE_MV" -f "$FIXTURE/claude-child.tmp.$$" "$FIXTURE/claude-child"
     fi
     echo 'waiting'
     exec 6<> "$FIXTURE/hold"
@@ -283,7 +291,8 @@ case "${CLAUDE_TEST_MODE:-agy}" in
       exec 6<> "$FIXTURE/hold"
       read -r unused <&6
     ) &
-    echo "$!" > "$FIXTURE/claude-child"
+    echo "$!" > "$FIXTURE/claude-child.tmp.$$"
+    "$FIXTURE_MV" -f "$FIXTURE/claude-child.tmp.$$" "$FIXTURE/claude-child"
     # Ends once the session has read its child, or after 5 s.
     for _ in {1..100}; do
       [ -e "$FIXTURE/claude-child-seen" ] && break
@@ -305,10 +314,13 @@ type -P agy > "$FIXTURE/other-cli" || true
 if [ -n "${HARNESS_OWNER_REPORT:-}" ]; then tail -n 1 "$HARNESS_OWNER_REPORT" > "$FIXTURE/claude-measure"; fi
 set -eu
 if [ "$#" = 0 ]; then
-  printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd"
-  printf '%s\n' "$0" > "$FIXTURE/plain-command"
+  printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd.tmp.$$"
+  "$FIXTURE_MV" -f "$FIXTURE/plain-cwd.tmp.$$" "$FIXTURE/plain-cwd"
+  printf '%s\n' "$0" > "$FIXTURE/plain-command.tmp.$$"
+  "$FIXTURE_MV" -f "$FIXTURE/plain-command.tmp.$$" "$FIXTURE/plain-command"
   exec 6<> "$FIXTURE/hold"
-  printf '%s\n' "$$" > "$FIXTURE/plain-ready"
+  printf '%s\n' "$$" > "$FIXTURE/plain-ready.tmp.$$"
+  "$FIXTURE_MV" -f "$FIXTURE/plain-ready.tmp.$$" "$FIXTURE/plain-ready"
   read -r unused <&6
   exit
 fi
@@ -327,7 +339,8 @@ case "${CLAUDE_TEST_MODE:-}" in
       '`★ Insight ───`' '- Explanation' '`────────────`'
     ;;
   hold)
-    echo "$$" > "$FIXTURE/claude-pid"
+    echo "$$" > "$FIXTURE/claude-pid.tmp.$$"
+    "$FIXTURE_MV" -f "$FIXTURE/claude-pid.tmp.$$" "$FIXTURE/claude-pid"
     exec 6<> "$FIXTURE/hold"
     echo 'waiting'
     echo ready > "$FIXTURE/claude-ready"
