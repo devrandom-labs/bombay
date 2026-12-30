@@ -149,7 +149,6 @@ jobs:
     needs: scope
     if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
     permissions:
       actions: write
       contents: read
@@ -168,6 +167,9 @@ jobs:
               bombay-clippy
               bombay-doc
               bombay-doctest
+          - shard: release-build
+            verify_exhaustiveness: "false"
+            derivations: >-
               bombay-build
           - shard: workspace-tests-1
             verify_exhaustiveness: "false"
@@ -230,6 +232,13 @@ jobs:
               bombay-actor-execution-law-evidence
               domain-mutants
     steps:
+      - name: Free unused runner disk space
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -304,7 +313,6 @@ jobs:
     needs: scope
     if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
     permissions:
       actions: write
       contents: read
