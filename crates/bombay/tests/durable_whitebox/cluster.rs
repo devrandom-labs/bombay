@@ -114,7 +114,6 @@ pub(crate) fn serve_table(
     );
     let (store, monitor) = (store.clone(), Arc::clone(monitor));
     custodians.spawn(async move {
-        let _open_while_served = slots;
         let mut running = JoinSet::new();
         while let Some(StateTableRequest { operation, reply }) = requests.recv().await {
             let call = execute(store.clone(), Arc::clone(&monitor), operation);
@@ -123,6 +122,7 @@ pub(crate) fn serve_table(
                 reply.answer(answer);
             });
         }
+        drop(slots);
     });
     callers
 }
