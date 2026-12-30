@@ -431,17 +431,16 @@ where
         self.cancellation.request();
     }
 
-    /// Request the exact reported child's retirement and acquire the whole
-    /// actor/disposal result before the borrowing join producer is disposed.
     /// Whether joining this task now neither waits for it nor cancels it.
     pub(crate) fn is_finished(&self) -> bool {
         self.task.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    pub(crate) async fn receive_retirement(
+    pub(crate) async fn receive_retirement_with_own(
         owned: &mut Option<Self>,
         received: &mut Option<Result<Result<(), JoinError>, JoinError>>,
         notifications: &mut Option<Result<ActorNotificationReceipts, oneshot::error::RecvError>>,
+        own: &mut Option<OwnExecution>,
     ) {
         if received.is_some() && notifications.is_some() {
             return;
@@ -479,6 +478,12 @@ where
                     }
                 }
             }
+            *own = Some(
+                projection_task
+                    .own
+                    .try_recv()
+                    .unwrap_or(OwnExecution::Faulted),
+            );
             drop(owned.take());
             Poll::Ready(())
         })
@@ -607,51 +612,11 @@ where
     B::SourceCustody: Send + 'static,
     <B::Birth as BirthMode>::Child: Send + 'static,
     I: CommitActions<B> + Send + 'static,
-    crate::local::settlement::ActionSettlementOf<B>: ClassifySettlement + Send,
+    ActionSettlementOf<B>: ClassifySettlement + Send,
     I::Retired: Send + 'static,
 {
-    spawn_owned_with_mode::<B, I, EntityIngress>(
-        addresses,
-        config,
-        address,
-        behavior,
-        make_interpreter,
-    )
-    .await
-}
-
-#[expect(
-    clippy::result_large_err,
-    reason = "Return the complete original actor rejection by value without adding allocation."
-)]
-async fn spawn_owned_with_mode<Actor, Interpreter, Ingress>(
-    addresses: ActorSpace<Actor::Protocol>,
-    config: Config,
-    address: MailAddr,
-    behavior: Actor,
-    make_interpreter: impl FnOnce(
-        communication::ControlSender<Actor::Event>,
-        LocalTerminalReports,
-        LocalTimers<Actor::Event>,
-        TerminationObservations<MailAddr, Actor::Event>,
-    ) -> Interpreter,
-) -> Result<OwnedActor<Actor, Interpreter::Retired>, SpawnError<Actor, Interpreter::Retired>>
-where
-    Actor: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
-    Ingress: IngressMode<Actor, Retired = User<MailAddr, BehaviorMessage<Actor>>> + 'static,
-    Actor::Event: Send + 'static,
-    BehaviorMessage<Actor>: Send + 'static,
-    Actor::Sends: Send + 'static,
-    Actor::Error: Send + 'static,
-    Actor::InterpretationCustody: Send + 'static,
-    Actor::SourceCustody: Send + 'static,
-    <Actor::Birth as BirthMode>::Child: Send + 'static,
-    Interpreter: CommitActions<Actor> + Send + 'static,
-    ActionSettlementOf<Actor>: ClassifySettlement + Send,
-    Interpreter::Retired: Send + 'static,
-{
     let (PrivateCommitment { actor, acknowledge }, control, task) =
-        spawn_local_with::<Actor, Interpreter, Ingress, _, _, _>(
+        spawn_local_with::<B, I, EntityIngress, _, _, _>(
             addresses,
             config,
             address,
@@ -660,8 +625,11 @@ where
             |environment| {
                 let (commitment, committed) = oneshot::channel();
                 let control = environment.control();
-                let environment = environment.with_private_commitment(commitment);
-                (environment, committed, control)
+                (
+                    environment.with_private_commitment(commitment),
+                    committed,
+                    control,
+                )
             },
         )
         .await?;
@@ -868,10 +836,11 @@ where
     );
     let (environment, startup, control) = publish(environment);
     let (notification_publication, termination_notification) = oneshot::channel();
-    let retirement = LocalRetirement::<Actor>::new(
-        TerminationPublication::new(termination_publisher, selected_report),
-        notification_publication,
-    );
+    let retirement = LocalRetirement::<Actor> {
+        termination: TerminationPublication::new(termination_publisher, selected_report),
+        termination_notification: notification_publication,
+        behavior: core::marker::PhantomData,
+    };
     let actor_execution = ActorExecution::new(Driver::new(behavior, environment), retirement);
     let task = tokio::spawn(async move {
         let (outcome, refused_notification) = actor_execution.run().await;
@@ -896,22 +865,6 @@ where
     termination: TerminationPublication<MailAddr>,
     termination_notification: oneshot::Sender<Result<(), RetirementNotificationError>>,
     behavior: core::marker::PhantomData<fn() -> B>,
-}
-
-impl<B> LocalRetirement<B>
-where
-    B: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-{
-    fn new(
-        termination: TerminationPublication<MailAddr>,
-        termination_notification: oneshot::Sender<Result<(), RetirementNotificationError>>,
-    ) -> Self {
-        Self {
-            termination,
-            termination_notification,
-            behavior: core::marker::PhantomData,
-        }
-    }
 }
 
 impl<B, Descendants>

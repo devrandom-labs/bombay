@@ -3,8 +3,9 @@ use crate::ActorExecutionOutcome;
 use crate::NativeHost;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::children::{
-    BindActor, ChildBindings, ChildBindingsIn, ChildCreationAt, CreationBinding, CreationNamespace,
-    RetireChildTasks, StartupCustody, StartupRetirement, record_child_creation,
+    BindActor, ChildBindings, ChildBindingsIn, ChildCreationAt, ChildStopVisibility,
+    CreationBinding, CreationNamespace, RetireChildTasks, StartupCustody, StartupRetirement,
+    record_child_creation,
 };
 use crate::capabilities::reports::LocalParentReports;
 use crate::capabilities::{
@@ -477,11 +478,13 @@ where
                     id,
                     CreationBinding::Established {
                         kind,
+                        stop_visibility: ChildStopVisibility::UnobservedByCreator,
                         endpoint: endpoint.clone(),
                         control: installed.control,
                         task: Some(task),
                         joined: None,
                         notifications: None,
+                        own: None,
                         retirement: retirement.clone(),
                     },
                 );

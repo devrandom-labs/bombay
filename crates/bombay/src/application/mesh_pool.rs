@@ -231,6 +231,12 @@ impl MeshLease {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MeshNodePhase {
+    Active,
+    Closed,
+}
+
 /// The mesh and the routes on it.
 pub(super) struct MeshNode<Id: MeshIdentity> {
     pub(super) mesh: Arc<Mesh<Id>>,
@@ -249,7 +255,7 @@ impl<Id: MeshIdentity> MeshNode<Id> {
         self.routes.failure.take().map_or(Ok(()), Err)
     }
 
-    async fn follow(&mut self, directive: MeshDirective) {
+    async fn follow(&mut self, directive: MeshDirective, phase: &mut MeshNodePhase) {
         match directive {
             MeshDirective::Hold(routes) => self.routes = routes,
             MeshDirective::Withdraw(done) => {
@@ -258,7 +264,9 @@ impl<Id: MeshIdentity> MeshNode<Id> {
                 let _unheard = done.send(());
             }
             MeshDirective::Close(done) => {
-                let _unheard = done.send(self.close().await);
+                let closed = self.close().await;
+                *phase = MeshNodePhase::Closed;
+                let _unheard = done.send(closed);
             }
         }
     }
@@ -288,6 +296,7 @@ impl<Id: MeshIdentity> CustodyRunnable<MeshEvent> for MeshJob<Id> {
         // The calls of a retiring actor go on while the routes drain.
         let calls = pool.serve_until(async move { wait_stopped(&mut pool_stopped).await });
         let steering = async move {
+            let mut phase = MeshNodePhase::Active;
             loop {
                 #[cfg(feature = "durable")]
                 let faulted = faults.recv();
@@ -297,7 +306,7 @@ impl<Id: MeshIdentity> CustodyRunnable<MeshEvent> for MeshJob<Id> {
                     biased;
                     Some(directive) = directives.recv() => tokio::select! {
                         biased;
-                        () = node.follow(directive) => {}
+                        () = node.follow(directive, &mut phase) => {}
                         () = wait_stopped(&mut stopped) => {
                             // Nobody waits for the calls still being answered any more.
                             node.mesh.cut().await;
@@ -308,7 +317,12 @@ impl<Id: MeshIdentity> CustodyRunnable<MeshEvent> for MeshJob<Id> {
                         let withdrawn = node.mesh.withdraw_discovery().await;
                         node.routes.record(withdrawn);
                     }
-                    () = wait_stopped(&mut stopped) => break,
+                    () = wait_stopped(&mut stopped) => {
+                        if matches!(phase, MeshNodePhase::Active) {
+                            node.mesh.cut().await;
+                        }
+                        break;
+                    }
                 }
             }
         };

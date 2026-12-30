@@ -42,7 +42,9 @@ use super::identity::AppIdentity;
 use super::inspect::ActorNodeKind;
 use super::pool::{OverloadPolicy, pool_recovery, queue_dwell};
 use super::pool_job::{PoolJob, PoolRefusal, PoolWorker, RestartPoolWorker, settle_each};
-use super::pool_lifecycle::{RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle};
+use super::pool_lifecycle::{
+    PoolObserver, RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle,
+};
 use super::rate_limited::{FlowOf, Gated, RateLimit, RateLimited, RateRoute};
 use super::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
 use super::root::{LaunchError, LaunchOn, Outermost, RootHost, ShutdownLane, start_root_with_host};
@@ -647,7 +649,7 @@ where
         let pool: KeyedPoolOf<Actor, Key> = match built {
             Ok(pool) => SettledSupervisor::new(
                 pool.publish_lifecycle(unrouted_worker_lifecycle()),
-                Arc::clone(&signs),
+                PoolObserver::new(Arc::clone(&signs)),
             ),
             Err(rejected) => match rejected.workers.reason {},
         };

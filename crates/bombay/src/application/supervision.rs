@@ -40,7 +40,7 @@ use super::registration::{ActorRegistration, StartRegistration, Started, Startup
 use super::root::{
     LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot, start_root_with_host,
 };
-use super::vital_signs::{ObserveLifecycle, RosterVitalSigns};
+use super::vital_signs::{ObserveLifecycle, ObserveSupervisorEvent, RosterVitalSigns};
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
@@ -165,10 +165,12 @@ type Submission<Source> = WorkerSubmission<<Source as MemberSource>::Member, Imm
 /// Rebuilds the supervised member from its registered initial state.
 pub(crate) struct Restart<Source> {
     source: Source,
+    signs: Arc<RosterVitalSigns>,
 }
 
 impl<Source: MemberSource> Restart<Source> {
-    fn member(&self) -> Submission<Source> {
+    fn member(&self, role: usize) -> Submission<Source> {
+        self.signs.recovering(role);
         WorkerSubmission::immediate(self.source.member())
     }
 }
@@ -189,17 +191,17 @@ impl<Source: MemberSource> WorkerPreparationSource<usize, Source::Member, Immedi
     )]
     async fn prepare_first(
         &mut self,
-        _role: &usize,
+        role: &usize,
     ) -> WorkerPreparationStart<Source::Member, ImmediateStartup, Never, Never> {
-        WorkerPreparationStart::Submitted(self.member())
+        WorkerPreparationStart::Submitted(self.member(*role))
     }
 
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "Clone the registered state only when the preparation future is polled."
     )]
-    async fn prepare_next(&mut self, _role: &usize) -> Result<Submission<Source>, Never> {
-        Ok(self.member())
+    async fn prepare_next(&mut self, role: &usize) -> Result<Submission<Source>, Never> {
+        Ok(self.member(*role))
     }
 }
 
@@ -239,6 +241,14 @@ impl<Message, Observer: ObserveLifecycle<Message>> LifecycleObservation<Message,
         let observation = observer.observe(&message);
         Self {
             message: Some(message),
+            observation: Some(observation),
+        }
+    }
+
+    /// Schedule a pure state observation derived without an accompanying message.
+    pub(crate) const fn recorded(observation: Observer::Observation) -> Self {
+        Self {
+            message: None,
             observation: Some(observation),
         }
     }
@@ -469,6 +479,7 @@ impl<Supervisor, Observer> BehaviorBase for SettledSupervisor<Supervisor, Observ
 impl<Supervisor, Observer> Behavior for SettledSupervisor<Supervisor, Observer>
 where
     Supervisor: Behavior<Ph = Never>,
+    Observer: ObserveSupervisorEvent<Supervisor::Event>,
     Supervisor::Sends: SettleLifecycle<Observer>,
     <Supervisor::Sends as SettleLifecycle<Observer>>::Settled: SendsFor<Supervisor::Event>,
 {
@@ -488,6 +499,7 @@ where
 
     fn transition(&mut self, turn: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
         let observer = &mut self.observer;
+        observer.before_transition(&event);
         self.inner
             .transition(turn, event)
             .map(|actions| actions.map_sends(|sends| sends.settle_lifecycle(observer)))
@@ -604,7 +616,10 @@ where
                 startup: StartupLimit::new(1)
                     .map_err(|_zero| StartupRefusal::NoWorkers { actor })?,
                 recovery: Recovery::permanent(
-                    Restart { source },
+                    Restart {
+                        source,
+                        signs: Arc::clone(&signs),
+                    },
                     RecoveryPolicy {
                         strategy: Strategy::OneForOne,
                         limit: budget.limit(),
@@ -760,7 +775,11 @@ mod tests {
 
     use super::{LifecycleObservation, record_and_dispose};
     use crate::address::MailAddr;
-    use crate::application::vital_signs::Unobserved;
+    use crate::application::custody::{FailureContainment, NodeVitalSigns};
+    use crate::application::inspect::ActorNodeKind;
+    use crate::application::vital_signs::{
+        DynamicVitalSigns, PoolVitalSigns, RosterVitalSigns, Unobserved,
+    };
     use crate::capabilities::ApplicationCapabilities;
     use crate::capabilities::children::NoChildBindings;
     use crate::launch::dispose_unread;
@@ -869,5 +888,55 @@ mod tests {
         #[crate::actor(message = Never)]
         impl Inert {}
         assert_bound::<StopOnShutdown<Inert>>();
+    }
+
+    #[test]
+    fn node_vital_signs_containment_requires_every_supervised_slot_recovered() {
+        let plain = NodeVitalSigns::Plain(ActorNodeKind::Singleton);
+        assert_eq!(plain.containment(), FailureContainment::Uncontained);
+
+        let roster_signs = RosterVitalSigns::of(2);
+        let roster = NodeVitalSigns::Roster {
+            kind: ActorNodeKind::Singleton,
+            signs: Arc::clone(&roster_signs),
+            members: Vec::new(),
+        };
+        assert_eq!(
+            roster.containment(),
+            FailureContainment::ContainedBySupervision
+        );
+        assert!(roster_signs.roles()[0].admits());
+
+        let pool_signs = Arc::new(PoolVitalSigns::default());
+        let pool = NodeVitalSigns::Pool {
+            kind: ActorNodeKind::Singleton,
+            signs: Arc::clone(&pool_signs),
+        };
+        assert_eq!(
+            pool.containment(),
+            FailureContainment::ContainedBySupervision
+        );
+        pool_signs.unrecovered_stops.store(1, Ordering::Release);
+        assert_eq!(pool.containment(), FailureContainment::Uncontained);
+        pool_signs.unrecovered_stops.store(0, Ordering::Release);
+        assert_eq!(
+            pool.containment(),
+            FailureContainment::ContainedBySupervision
+        );
+
+        let dynamic_signs = Arc::new(DynamicVitalSigns::default());
+        let dynamic = NodeVitalSigns::Dynamic {
+            kind: ActorNodeKind::DynamicSupervisor,
+            signs: Arc::clone(&dynamic_signs),
+        };
+        assert_eq!(
+            dynamic.containment(),
+            FailureContainment::ContainedBySupervision
+        );
+        dynamic_signs.unrecovered_keys.store(1, Ordering::Release);
+        assert_eq!(dynamic.containment(), FailureContainment::Uncontained);
+        dynamic_signs.unrecovered_keys.store(0, Ordering::Release);
+        dynamic_signs.permanently_unrecovered.record();
+        assert_eq!(dynamic.containment(), FailureContainment::Uncontained);
     }
 }

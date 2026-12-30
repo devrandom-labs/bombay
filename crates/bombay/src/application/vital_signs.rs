@@ -6,12 +6,13 @@
 //! calls again.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use behavior::{Behavior, BehaviorAddr, EndpointAddress, EstablishedRecipient, Protocol};
 use behavior_actors::composition::replies::ReplyRoutes;
-use behavior_actors::pool::{PoolLifecycle, PoolLifecycleEvent};
 use behavior_actors::proxy::StableProxy;
+use behavior_actors::supervisor::directory::UnexpectedExit;
 use behavior_actors::supervisor::roster::{FixedDiagnostic, FixedLifecycle, FixedLifecycleEvent};
 use behavior_actors::worker::{StartupPlan, WorkerSource};
 use behavior_actors::{Crash, Exit};
@@ -189,6 +190,10 @@ impl RoleVitalSigns {
             admission: AdmissionCell::unstarted(),
         }
     }
+
+    pub(crate) fn admits(&self) -> bool {
+        self.admission.admits()
+    }
 }
 
 /// What a fixed supervisor published: one count across every role, and the
@@ -258,6 +263,11 @@ pub(crate) trait ObserveLifecycle<Message>: Send + 'static {
     fn record(observation: Self::Observation);
 }
 
+/// Pure pre-transition input observer for [`SettledSupervisor`](super::supervision::SettledSupervisor).
+pub(crate) trait ObserveSupervisorEvent<Event> {
+    fn before_transition(&mut self, _event: &Event) {}
+}
+
 /// Records nothing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Unobserved;
@@ -289,6 +299,8 @@ pub(crate) struct RoleObservation {
     role: usize,
     change: RoleChange,
 }
+
+impl<Event> ObserveSupervisorEvent<Event> for Arc<RosterVitalSigns> {}
 
 impl<Worker, Plan> ObserveLifecycle<FixedLifecycle<usize, Worker, Plan>> for Arc<RosterVitalSigns>
 where
@@ -463,6 +475,42 @@ where
     }
 }
 
+/// Pure per-key recovery ledger for [`DynamicSupervisor`](behavior_actors::supervisor::directory::DynamicSupervisor).
+pub(crate) struct DynamicRecoveryLedger<Key> {
+    unrecovered_keys: BTreeSet<Key>,
+}
+
+impl<Key: Clone + Ord> DynamicRecoveryLedger<Key> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            unrecovered_keys: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn clear_key(&mut self, key: &Key) -> Option<u64> {
+        self.unrecovered_keys
+            .remove(key)
+            .then_some(self.unrecovered_keys.len() as u64)
+    }
+
+    pub(crate) fn worker_stopped(
+        &mut self,
+        key: &Key,
+        disposition: UnexpectedExit,
+    ) -> (DynamicChange, Option<u64>) {
+        match disposition {
+            UnexpectedExit::KeepEmpty => {
+                let updated = self
+                    .unrecovered_keys
+                    .insert(key.clone())
+                    .then_some(self.unrecovered_keys.len() as u64);
+                (DynamicChange::ChildFailed, updated)
+            }
+            UnexpectedExit::Retire => (DynamicChange::ChildFailedPermanently, None),
+        }
+    }
+}
+
 /// What a worker pool published about its workers and refused about its
 /// calls.
 #[derive(Debug, Default)]
@@ -471,6 +519,8 @@ pub(crate) struct PoolVitalSigns {
     pub(crate) restarts: Tally,
     /// Worker roles the pool permanently gave up on.
     pub(crate) retired_roles: Tally,
+    /// Failed worker stops whose replacement has not yet finished startup.
+    pub(crate) unrecovered_stops: AtomicU64,
     /// Calls the pool refused: its queue rejected them, or its mailbox was
     /// full.
     pub(crate) rejected: Tally,
@@ -487,53 +537,14 @@ impl PoolVitalSigns {
     }
 }
 
-/// What one pool lifecycle message changes.
-pub(crate) enum PoolChange {
-    Restarted,
-    RoleRetired,
-    Unrecorded,
-}
-
-/// One pool change and where it is recorded.
-pub(crate) struct PoolObservation {
-    signs: Arc<PoolVitalSigns>,
-    change: PoolChange,
-}
-
-impl<Role: 'static> ObserveLifecycle<PoolLifecycle<Role>> for Arc<PoolVitalSigns> {
-    type Observation = PoolObservation;
-
-    fn observe(&mut self, message: &PoolLifecycle<Role>) -> PoolObservation {
-        let change = match message.event() {
-            PoolLifecycleEvent::Restarted { .. } => PoolChange::Restarted,
-            PoolLifecycleEvent::RoleRetired { .. } => PoolChange::RoleRetired,
-            // An admitted replacement can still fail before it is ready; only
-            // the ready replacement counts as a restart. An evicted binding
-            // held no call; its key binds again on its next one.
-            PoolLifecycleEvent::RestartAdmitted { .. }
-            | PoolLifecycleEvent::BindingEvicted { .. } => PoolChange::Unrecorded,
-        };
-        PoolObservation {
-            signs: Arc::clone(self),
-            change,
-        }
-    }
-
-    fn record(observation: PoolObservation) {
-        match observation.change {
-            PoolChange::Restarted => observation.signs.restarts.record(),
-            PoolChange::RoleRetired => observation.signs.retired_roles.record(),
-            PoolChange::Unrecorded => {}
-        }
-    }
-}
-
 /// What a dynamic supervisor published about its children.
 #[derive(Debug, Default)]
 pub(crate) struct DynamicVitalSigns {
     pub(crate) active_children: Gauge,
     pub(crate) restarts: Tally,
     pub(crate) failures: Tally,
+    pub(crate) unrecovered_keys: AtomicU64,
+    pub(crate) permanently_unrecovered: Tally,
 }
 
 /// What one dynamic-supervisor lifecycle message changes.
@@ -541,7 +552,9 @@ pub(crate) enum DynamicChange {
     ChildStarted,
     ChildRestarted,
     ChildFailed,
+    ChildFailedPermanently,
     ChildRetired,
+    UnrecoveredChildRetired,
     Unrecorded,
 }
 
@@ -550,6 +563,7 @@ pub(crate) enum DynamicChange {
 pub(crate) struct DynamicObservation<News> {
     pub(crate) signs: Arc<DynamicVitalSigns>,
     pub(crate) change: DynamicChange,
+    pub(crate) unrecovered_keys: Option<u64>,
     pub(crate) news: Option<News>,
     pub(crate) audience: broadcast::Sender<News>,
 }
@@ -560,11 +574,22 @@ impl<News> DynamicObservation<News> {
         if let Some(news) = self.news {
             drop(self.audience.send(news));
         }
+        if let Some(count) = self.unrecovered_keys {
+            self.signs.unrecovered_keys.store(count, Ordering::Release);
+        }
         match self.change {
             DynamicChange::ChildStarted => self.signs.active_children.raise(),
             DynamicChange::ChildRestarted => self.signs.restarts.record(),
             DynamicChange::ChildFailed => self.signs.failures.record(),
+            DynamicChange::ChildFailedPermanently => {
+                self.signs.failures.record();
+                self.signs.permanently_unrecovered.record();
+            }
             DynamicChange::ChildRetired => self.signs.active_children.lower(),
+            DynamicChange::UnrecoveredChildRetired => {
+                self.signs.active_children.lower();
+                self.signs.permanently_unrecovered.record();
+            }
             DynamicChange::Unrecorded => {}
         }
     }

@@ -423,6 +423,24 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
     /// Close every session at once, without withdrawing routes or answering accepted calls.
     pub(crate) async fn cut(&self) {
+        let previous_discovery = {
+            let mut slot = self
+                .discovery_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            core::mem::replace(&mut *slot, DiscoveryPublication::Withdrawn)
+        };
+        drop(previous_discovery);
+        let previous_jobs = {
+            let mut exposures = self
+                .job_exposures_ref()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            core::mem::replace(&mut *exposures, JobExposures::Closed)
+        };
+        drop(previous_jobs);
+        let _peers = self.close_peer_subscriptions().await;
+        let _topics = self.close_topics().await;
         let _dialed = self.dialed.close().await;
         let _closed = self.session.close().await;
     }

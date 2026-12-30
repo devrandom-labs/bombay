@@ -372,7 +372,7 @@ where
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "durable"))]
     pub(super) const fn runtime(&self) -> &Arc<Runtime<Id, Command, Port>> {
         &self.inner
     }
@@ -606,7 +606,7 @@ where
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "durable"))]
     pub(super) const fn port(&self) -> &Port {
         &self.port
     }

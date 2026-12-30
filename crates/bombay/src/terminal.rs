@@ -370,6 +370,7 @@ impl RetiredActor {
         if self.join_error.is_some()
             || self.notifications.has_failures()
             || self.retirement.retirement() == RetirementAssessment::NotEstablished
+            || self.retirement.unrecovered_failures() != ActorFailureAssessment::NoFailuresFound
         {
             return ShutdownStanding::Unclean;
         }

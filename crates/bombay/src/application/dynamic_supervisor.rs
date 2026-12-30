@@ -41,7 +41,8 @@ use super::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
 use super::root::{LaunchOn, Outermost, ShutdownLane, start_root};
 use super::supervision::{LifecycleObservation, SettleLifecycle, SettledSupervisor};
 use super::vital_signs::{
-    DynamicChange, DynamicObservation, DynamicVitalSigns, ObserveLifecycle, Unobserved,
+    DynamicChange, DynamicObservation, DynamicRecoveryLedger, DynamicVitalSigns, ObserveLifecycle,
+    ObserveSupervisorEvent, Unobserved,
 };
 use super::{Custody, actor_name};
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -406,9 +407,12 @@ impl<Key: Clone + Eq> ChildNews<Key> {
 /// becomes ready, so a retirement alone does not prove a running child ended.
 pub(crate) struct StartedChildren<Key> {
     keys: BTreeSet<Key>,
+    recovery: DynamicRecoveryLedger<Key>,
     signs: Arc<DynamicVitalSigns>,
     changes: broadcast::Sender<ChildChange<Key>>,
 }
+
+impl<Key, Event> ObserveSupervisorEvent<Event> for StartedChildren<Key> {}
 
 impl<Key, Worker, Plan> ObserveLifecycle<DynamicLifecycle<Key, Worker, Plan>>
     for StartedChildren<Key>
@@ -421,6 +425,7 @@ where
     type Observation = DynamicObservation<ChildChange<Key>>;
 
     fn observe(&mut self, message: &DynamicLifecycle<Key, Worker, Plan>) -> Self::Observation {
+        let mut unrecovered_keys = None;
         let change = match message {
             DynamicLifecycle::Started { key, .. } => {
                 if self.keys.insert(key.clone()) {
@@ -430,15 +435,29 @@ where
                 }
             }
             DynamicLifecycle::EntryRetired { key, .. } => {
+                unrecovered_keys = self.recovery.clear_key(key);
                 if self.keys.remove(key) {
-                    DynamicChange::ChildRetired
+                    if unrecovered_keys.is_some() {
+                        DynamicChange::UnrecoveredChildRetired
+                    } else {
+                        DynamicChange::ChildRetired
+                    }
                 } else {
                     DynamicChange::Unrecorded
                 }
             }
-            DynamicLifecycle::Replaced { .. } => DynamicChange::ChildRestarted,
-            DynamicLifecycle::UnexpectedWorkerStopped { .. }
-            | DynamicLifecycle::ReplacementFailed { .. } => DynamicChange::ChildFailed,
+            DynamicLifecycle::Replaced { key, .. } => {
+                unrecovered_keys = self.recovery.clear_key(key);
+                DynamicChange::ChildRestarted
+            }
+            DynamicLifecycle::UnexpectedWorkerStopped {
+                key, disposition, ..
+            } => {
+                let (change, updated) = self.recovery.worker_stopped(key, *disposition);
+                unrecovered_keys = updated;
+                change
+            }
+            DynamicLifecycle::ReplacementFailed { .. } => DynamicChange::ChildFailed,
             DynamicLifecycle::StartCreationRejected { .. }
             | DynamicLifecycle::WorkerChangeInterrupted { .. }
             | DynamicLifecycle::StartInputRejected { .. }
@@ -451,6 +470,7 @@ where
         DynamicObservation {
             signs: Arc::clone(&self.signs),
             change,
+            unrecovered_keys,
             // A caller subscribes before it submits, so none can miss its own child here.
             news: (self.changes.receiver_count() > 0).then(|| ChildChange::of(message)),
             audience: self.changes.clone(),
@@ -619,6 +639,7 @@ where
         let changes = broadcast::Sender::new(CHANGE_BACKLOG);
         let started = StartedChildren {
             keys: BTreeSet::new(),
+            recovery: DynamicRecoveryLedger::new(),
             signs: Arc::clone(&signs),
             changes: changes.clone(),
         };

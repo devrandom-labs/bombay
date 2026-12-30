@@ -111,6 +111,15 @@ impl<A: behavior::Address> TerminationPublication<A> {
 
 pub(crate) type Termination<A> = Result<Exit<A>, behavior_actors::Crash>;
 
+/// Whether `termination` ended in an actor or supervisor failure rather than
+/// normal exit, collection, or owner cancellation.
+pub(crate) const fn termination_failed<A: behavior::Address>(termination: &Termination<A>) -> bool {
+    !matches!(
+        termination,
+        Ok(Exit::Normal | Exit::Collected) | Err(Crash::Cancelled)
+    )
+}
+
 /// Whether the actor and its owned subtree finished retiring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetirementAssessment {
@@ -148,10 +157,17 @@ impl ActorFailureAssessment {
 /// and errors remain in the native result; this snapshot owns no stop authority.
 /// Later report-notification or parent-conversion failures do not rewrite it.
 #[must_use = "the actor retirement assessment must be inspected or explicitly discharged"]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct ActorRetirementReport {
     retirement: RetirementAssessment,
     failures: ActorFailureAssessment,
+    unrecovered_failures: ActorFailureAssessment,
+}
+
+impl PartialEq for ActorRetirementReport {
+    fn eq(&self, other: &Self) -> bool {
+        self.retirement == other.retirement && self.failures == other.failures
+    }
 }
 
 impl ActorRetirementReport {
@@ -167,6 +183,12 @@ impl ActorRetirementReport {
         self.failures
     }
 
+    /// Failures observed during task disposal, notification publication, or
+    /// retirement of a child whose stop its creator never observed while active.
+    pub(crate) const fn unrecovered_failures(self) -> ActorFailureAssessment {
+        self.unrecovered_failures
+    }
+
     pub(crate) const fn new(
         retirement: RetirementAssessment,
         failures: ActorFailureAssessment,
@@ -174,6 +196,7 @@ impl ActorRetirementReport {
         Self {
             retirement,
             failures,
+            unrecovered_failures: ActorFailureAssessment::NoFailuresFound,
         }
     }
 
@@ -185,11 +208,29 @@ impl ActorRetirementReport {
             (RetirementAssessment::NotEstablished, _)
             | (_, RetirementAssessment::NotEstablished) => RetirementAssessment::NotEstablished,
         };
-        Self::new(retirement, self.failures.combine(later.failures))
+        Self {
+            retirement,
+            failures: self.failures.combine(later.failures),
+            unrecovered_failures: self
+                .unrecovered_failures
+                .combine(later.unrecovered_failures),
+        }
     }
 
     pub(crate) const fn with_failures(self, failures: ActorFailureAssessment) -> Self {
-        Self::new(self.retirement, self.failures.combine(failures))
+        Self {
+            retirement: self.retirement,
+            failures: self.failures.combine(failures),
+            unrecovered_failures: self.unrecovered_failures,
+        }
+    }
+
+    pub(crate) const fn with_unrecovered_failures(self, failures: ActorFailureAssessment) -> Self {
+        Self {
+            retirement: self.retirement,
+            failures: self.failures.combine(failures),
+            unrecovered_failures: self.unrecovered_failures.combine(failures),
+        }
     }
 }
 

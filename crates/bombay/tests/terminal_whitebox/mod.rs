@@ -3,7 +3,8 @@
 use std::panic::panic_any;
 
 use behavior::{ActiveTurn, BehaviorActed, MessageProtocol, Never, NoBirths, NoSends, User};
-use bombay_engine::Completion;
+use behavior_actors::{Crash, Exit, RestartDenial, SupervisionFailureReason};
+use bombay_engine::{Completion, DriverError, SettlementFailure};
 use communication::Drained;
 
 use super::{
@@ -18,7 +19,10 @@ use crate::MailAddr;
 use crate::entity::{EntityMetricState, EntityShutdown, FamilyRetirement};
 use crate::local::environment::{LocalResidual, RetirementResources};
 use crate::local::execution::{ActivationTasks, LocalRetirementRequest};
-use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
+use crate::termination::{
+    ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, Termination,
+    termination_failed,
+};
 
 struct RetiringActor;
 
@@ -78,6 +82,80 @@ async fn joined_report_preserves_primary_capability_failure_without_later_failur
     assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
     // This synthetic native fixture cannot certify standard-owner retirement.
     assert_eq!(report.retirement(), RetirementAssessment::NotEstablished);
+}
+
+#[test]
+fn own_execution_of_joined_rejects_additional_failures_and_retirement_panics_independently() {
+    let clean_residual = || LocalResidual::Retired {
+        interpretation: None,
+        source: None,
+        settlements: Vec::new(),
+        received_interpretation: None,
+        received_source: None,
+        source_index: None,
+        acquired_ingress: None,
+        resources: RetirementResources {
+            operation_failures: ActorFailureAssessment::NoFailuresFound,
+            descendant_report: ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound,
+            ),
+            ingress: Drained {
+                control: Vec::new(),
+                high: Vec::new(),
+                normal: Vec::new(),
+            },
+            activation_tasks: ActivationTasks::new(),
+            descendants: (),
+            capability_failures: Vec::new(),
+            terminal_report: None,
+            retirement_failures: Vec::new(),
+            unread_owner_cancellation: None,
+        },
+    };
+
+    let clean: Result<LocalOutcome<RetiringActor, ()>, _> = Ok(ActorExecutionOutcome::Completed {
+        behavior: RetiringActor,
+        completion: Completion::Stopped,
+        additional_failures: Vec::new(),
+        retirement_panics: Vec::new(),
+        residual: clean_residual(),
+    });
+    assert_eq!(OwnExecution::of_joined(&clean), OwnExecution::Orderly);
+
+    let with_additional: Result<LocalOutcome<RetiringActor, ()>, _> =
+        Ok(ActorExecutionOutcome::Completed {
+            behavior: RetiringActor,
+            completion: Completion::Stopped,
+            additional_failures: vec![DriverError::Settlement(SettlementFailure::Rejected)],
+            retirement_panics: Vec::new(),
+            residual: clean_residual(),
+        });
+    assert_eq!(
+        OwnExecution::of_joined(&with_additional),
+        OwnExecution::Faulted
+    );
+    assert_eq!(
+        ActorRetirementReport::from_joined(&with_additional, &Ok(())).failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+
+    let with_retirement_panic: Result<LocalOutcome<RetiringActor, ()>, _> =
+        Ok(ActorExecutionOutcome::Completed {
+            behavior: RetiringActor,
+            completion: Completion::Stopped,
+            additional_failures: Vec::new(),
+            retirement_panics: vec![Box::new("retirement panic")],
+            residual: clean_residual(),
+        });
+    assert_eq!(
+        OwnExecution::of_joined(&with_retirement_panic),
+        OwnExecution::Faulted
+    );
+    assert_eq!(
+        ActorRetirementReport::from_joined(&with_retirement_panic, &Ok(())).failures(),
+        ActorFailureAssessment::FailuresFound
+    );
 }
 
 fn retired(
@@ -237,6 +315,172 @@ fn an_actor_row_contains_only_the_failures_below_an_orderly_owner() {
         OwnExecution::Orderly,
     );
     assert_eq!(unpublished.standing(), ShutdownStanding::Unclean);
+}
+
+#[test]
+fn an_unrecovered_failure_below_an_orderly_owner_is_unclean() {
+    let established = RetirementAssessment::Established;
+    let found = ActorFailureAssessment::FailuresFound;
+    let none = ActorFailureAssessment::NoFailuresFound;
+
+    // The same failure, once contained by a restart and once left unrecovered.
+    let contained = assessed(established, none).with_failures(found);
+    let unrecovered = assessed(established, none).with_unrecovered_failures(found);
+    assert_eq!(
+        row(OwnExecution::Orderly, contained).standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+    assert_eq!(
+        row(OwnExecution::Orderly, unrecovered).standing(),
+        ShutdownStanding::Unclean
+    );
+    assert_eq!(
+        row(OwnExecution::EndedUnasked, unrecovered).standing(),
+        ShutdownStanding::Unclean
+    );
+
+    // Unrecovered failures that were not fully checked are not known to be absent.
+    let unchecked =
+        assessed(established, none).with_unrecovered_failures(ActorFailureAssessment::Incomplete);
+    assert_eq!(
+        row(OwnExecution::Orderly, unchecked).standing(),
+        ShutdownStanding::Unclean
+    );
+
+    assert_eq!(
+        ShutdownReport::new(vec![row(OwnExecution::Orderly, contained)]).standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+    assert_eq!(
+        ShutdownReport::new(vec![
+            row(OwnExecution::Orderly, contained),
+            row(OwnExecution::Orderly, unrecovered),
+        ])
+        .standing(),
+        ShutdownStanding::Unclean
+    );
+}
+
+#[test]
+fn a_report_keeps_unrecovered_failures_apart_from_contained_ones() {
+    let established = RetirementAssessment::Established;
+    let found = ActorFailureAssessment::FailuresFound;
+    let none = ActorFailureAssessment::NoFailuresFound;
+    let clean = assessed(established, none);
+    assert_eq!(clean.unrecovered_failures(), none);
+
+    let contained = clean.with_failures(found);
+    assert_eq!(contained.retirement(), established);
+    assert_eq!(contained.failures(), found);
+    assert_eq!(contained.unrecovered_failures(), none);
+    assert_eq!(contained, assessed(established, found));
+
+    let unrecovered = clean.with_unrecovered_failures(found);
+    assert_eq!(unrecovered.retirement(), established);
+    assert_eq!(unrecovered.failures(), found);
+    assert_eq!(unrecovered.unrecovered_failures(), found);
+    assert_eq!(unrecovered, contained);
+    assert_ne!(unrecovered, clean);
+    assert_ne!(
+        unrecovered.unrecovered_failures(),
+        contained.unrecovered_failures()
+    );
+}
+
+#[test]
+fn incomplete_unrecovered_failures_promote_to_found() {
+    let none = ActorFailureAssessment::NoFailuresFound;
+    let clean = assessed(RetirementAssessment::Established, none);
+    let incomplete = ActorFailureAssessment::Incomplete;
+    let found = ActorFailureAssessment::FailuresFound;
+    let contained = clean.with_failures(found);
+    let unrecovered = clean.with_unrecovered_failures(found);
+    assert_eq!(
+        clean.with_unrecovered_failures(none).unrecovered_failures(),
+        none
+    );
+    assert_eq!(
+        contained
+            .with_unrecovered_failures(none)
+            .unrecovered_failures(),
+        none
+    );
+    assert_eq!(
+        unrecovered.with_failures(found).unrecovered_failures(),
+        found
+    );
+    assert_eq!(
+        unrecovered.with_failures(none).unrecovered_failures(),
+        found
+    );
+    let unchecked = clean.with_unrecovered_failures(incomplete);
+    assert_eq!(unchecked.failures(), incomplete);
+    assert_eq!(unchecked.unrecovered_failures(), incomplete);
+    assert_eq!(
+        unchecked
+            .with_unrecovered_failures(found)
+            .unrecovered_failures(),
+        found
+    );
+}
+
+#[test]
+fn combining_reports_preserves_unrecovered_failures() {
+    let established = RetirementAssessment::Established;
+    let found = ActorFailureAssessment::FailuresFound;
+    let none = ActorFailureAssessment::NoFailuresFound;
+    let clean = assessed(established, none);
+    let contained = clean.with_failures(found);
+    let unrecovered = clean.with_unrecovered_failures(found);
+
+    // An unrecovered failure on either side of a combination stays unrecovered.
+    assert_eq!(clean.combine(unrecovered).unrecovered_failures(), found);
+    assert_eq!(unrecovered.combine(clean).unrecovered_failures(), found);
+    assert_eq!(contained.combine(unrecovered).unrecovered_failures(), found);
+    assert_eq!(contained.combine(clean).unrecovered_failures(), none);
+    assert_eq!(contained.combine(contained).unrecovered_failures(), none);
+    let unestablished = assessed(RetirementAssessment::NotEstablished, none);
+    assert_ne!(clean, unestablished);
+    let both = unrecovered.combine(unestablished);
+    assert_eq!(both.retirement(), RetirementAssessment::NotEstablished);
+    assert_eq!(both.failures(), found);
+    assert_eq!(both.unrecovered_failures(), found);
+    assert_eq!(
+        unestablished.combine(contained).unrecovered_failures(),
+        none
+    );
+}
+
+#[test]
+fn only_a_normal_collected_or_cancelled_termination_did_not_fail() {
+    let ended_in_order: [Termination<MailAddr>; 3] =
+        [Ok(Exit::Normal), Ok(Exit::Collected), Err(Crash::Cancelled)];
+    for termination in ended_in_order {
+        assert!(
+            !termination_failed(&termination),
+            "{termination:?} is no failure"
+        );
+    }
+
+    let failed: [Termination<MailAddr>; 7] = [
+        Ok(Exit::LinkDied(MailAddr(7))),
+        Ok(Exit::SupervisionFailed(
+            SupervisionFailureReason::StableChildStopped,
+        )),
+        Ok(Exit::SupervisionFailed(
+            SupervisionFailureReason::RestartDenied(RestartDenial::AttemptSequenceExhausted),
+        )),
+        Err(Crash::Failed),
+        Err(Crash::EnvironmentFailed),
+        Err(Crash::CapabilityFailed),
+        Err(Crash::Panicked),
+    ];
+    for termination in failed {
+        assert!(
+            termination_failed(&termination),
+            "{termination:?} is a failure"
+        );
+    }
 }
 
 #[tokio::test]
