@@ -14,7 +14,7 @@ mod transition;
 use super::EntityShutdownDisposition;
 use inactive::decide_inactive;
 use reservation::ReservationResolution;
-use retiring::decide_retiring;
+use retiring::{decide_draining, decide_retiring, drain_failure};
 
 pub use effects::SlotEffectBatch;
 pub use reservation::ReservationCount;
@@ -170,6 +170,16 @@ pub struct DrainingSlot<E, L> {
     endpoint: E,
     lease: L,
     progress: DrainProgress,
+}
+
+impl<E, L> DrainingSlot<E, L> {
+    pub(crate) const fn lease(&self) -> &L {
+        &self.lease
+    }
+
+    pub(crate) const fn progress(&self) -> DrainProgress {
+        self.progress
+    }
 }
 
 /// Progress of the ordered processing-fence protocol.
@@ -841,139 +851,6 @@ fn begin_drain<C, E: Clone, L>(state: ActiveSlot<E, L>) -> SlotDecision<C, E, L>
     }
 }
 
-fn decide_draining<Command, Endpoint: Clone, Lease>(
-    state: DrainingSlot<Endpoint, Lease>,
-    event: SlotEvent<Command, Endpoint, Lease>,
-) -> SlotDecision<Command, Endpoint, Lease> {
-    match event {
-        SlotEvent::Dispatch {
-            dispatch_id,
-            command,
-        }
-        | SlotEvent::ClaimActivation {
-            dispatch_id,
-            command,
-            ..
-        } => reject(
-            EntitySlot::Draining(state),
-            dispatch_id,
-            command,
-            Refusal::Draining,
-        ),
-        SlotEvent::DeliveryResolved {
-            activation_id,
-            failure,
-        } => match state.activation_id.classify(activation_id, failure) {
-            Generation::Current(failure) => resolve_draining_delivery(state, failure),
-            Generation::Stale(failure) => {
-                reject_failed_delivery(EntitySlot::Draining(state), failure, Refusal::Unavailable)
-            }
-        },
-        SlotEvent::FenceAcknowledged { activation_id } => {
-            match state.activation_id.classify(activation_id, ()) {
-                Generation::Current(()) => acknowledge_fence(state),
-                Generation::Stale(()) => {
-                    decision(EntitySlot::Draining(state), SlotEffectBatch::default())
-                }
-            }
-        }
-        SlotEvent::ForceDrain {
-            activation_id,
-            failure,
-        } => match state.activation_id.classify(activation_id, failure) {
-            Generation::Current(failure) => force_drain(state, failure, LifecycleEdge::ForceDrain),
-            Generation::Stale(_) => {
-                decision(EntitySlot::Draining(state), SlotEffectBatch::default())
-            }
-        },
-        SlotEvent::Revoke { activation_id } => {
-            match state.activation_id.classify(activation_id, ()) {
-                Generation::Current(()) => {
-                    let failure = drain_failure(state.progress);
-                    force_drain(state, failure, LifecycleEdge::Revoke)
-                }
-                Generation::Stale(()) => {
-                    decision(EntitySlot::Draining(state), SlotEffectBatch::default())
-                }
-            }
-        }
-        SlotEvent::ActivationSucceeded {
-            activation_id,
-            lease,
-            ..
-        } => retire_stale(EntitySlot::Draining(state), activation_id, lease),
-        _ => decision(EntitySlot::Draining(state), SlotEffectBatch::default()),
-    }
-}
-
-fn resolve_draining_delivery<Command, Endpoint: Clone, Lease>(
-    state: DrainingSlot<Endpoint, Lease>,
-    failure: Option<FailedDelivery<Command>>,
-) -> SlotDecision<Command, Endpoint, Lease> {
-    match state.progress {
-        DrainProgress::FenceAcknowledgement => {
-            reject_failed_delivery(EntitySlot::Draining(state), failure, Refusal::Unavailable)
-        }
-        // The count is non-zero by construction, so subtraction cannot
-        // underflow; reaching zero means the last reservation resolved.
-        DrainProgress::Reservations(pending) => {
-            if let Some(remaining) = pending.get().checked_sub(1).and_then(NonZeroUsize::new) {
-                reject_failed_delivery(
-                    EntitySlot::Draining(DrainingSlot {
-                        progress: DrainProgress::Reservations(remaining),
-                        ..state
-                    }),
-                    failure,
-                    Refusal::Unavailable,
-                )
-                .with_evidence(TransitionEvidence::SelfLoop)
-            } else {
-                let activation_id = state.activation_id;
-                let endpoint = state.endpoint.clone();
-                let next = EntitySlot::Draining(DrainingSlot {
-                    progress: DrainProgress::FenceAcknowledgement,
-                    ..state
-                });
-                with_effect(
-                    reject_failed_delivery(next, failure, Refusal::Unavailable),
-                    SlotEffect::EnqueueFence {
-                        activation_id,
-                        endpoint,
-                    },
-                )
-                .with_evidence(TransitionEvidence::SelfLoop)
-            }
-        }
-    }
-}
-
-fn acknowledge_fence<C, E, L>(state: DrainingSlot<E, L>) -> SlotDecision<C, E, L> {
-    match state.progress {
-        DrainProgress::Reservations(_) => {
-            decision(EntitySlot::Draining(state), SlotEffectBatch::default())
-        }
-        DrainProgress::FenceAcknowledgement => traversed(
-            EntitySlot::Retiring {
-                activation_id: state.activation_id,
-            },
-            SlotEffectBatch::one(SlotEffect::Retire {
-                activation_id: state.activation_id,
-                lease: state.lease,
-                retirement: RetirementMode::Graceful,
-            }),
-            LifecycleEdge::FenceAcknowledged,
-        ),
-    }
-}
-
-fn force_drain<Command, Endpoint, Lease>(
-    state: DrainingSlot<Endpoint, Lease>,
-    failure: DrainFailure,
-    edge: LifecycleEdge,
-) -> SlotDecision<Command, Endpoint, Lease> {
-    retire_forced(state.activation_id, state.lease, failure, edge)
-}
-
 fn revoke_active<Command, Endpoint, Lease>(
     state: ActiveSlot<Endpoint, Lease>,
 ) -> SlotDecision<Command, Endpoint, Lease> {
@@ -995,7 +872,7 @@ fn revoke_active<Command, Endpoint, Lease>(
     )
 }
 
-fn retire_forced<Command, Endpoint, Lease>(
+pub(super) fn retire_forced<Command, Endpoint, Lease>(
     activation_id: ActivationId,
     lease: Lease,
     failure: DrainFailure,
@@ -1012,20 +889,7 @@ fn retire_forced<Command, Endpoint, Lease>(
     )
 }
 
-const fn drain_failure(progress: DrainProgress) -> DrainFailure {
-    match progress {
-        DrainProgress::Reservations(count) => DrainFailure {
-            stage: DrainStage::Reservations,
-            outstanding_reservations: count.get(),
-        },
-        DrainProgress::FenceAcknowledgement => DrainFailure {
-            stage: DrainStage::FenceAcknowledgement,
-            outstanding_reservations: 0,
-        },
-    }
-}
-
-fn reject_failed_delivery<Command, Endpoint, Lease>(
+pub(super) fn reject_failed_delivery<Command, Endpoint, Lease>(
     state: EntitySlot<Command, Endpoint, Lease>,
     failure: Option<FailedDelivery<Command>>,
     reason: Refusal,
@@ -1046,11 +910,11 @@ fn reject_failed_delivery<Command, Endpoint, Lease>(
     }
 }
 
-fn retire_stale<C, E, L>(
-    state: EntitySlot<C, E, L>,
+pub(super) fn retire_stale<Command, Endpoint, Lease>(
+    state: EntitySlot<Command, Endpoint, Lease>,
     activation_id: ActivationId,
-    lease: L,
-) -> SlotDecision<C, E, L> {
+    lease: Lease,
+) -> SlotDecision<Command, Endpoint, Lease> {
     decision(
         state,
         SlotEffectBatch::one(SlotEffect::Retire {
@@ -1064,10 +928,10 @@ fn retire_stale<C, E, L>(
     )
 }
 
-fn with_effect<C, E, L>(
-    decision: SlotDecision<C, E, L>,
-    effect: SlotEffect<C, E, L>,
-) -> SlotDecision<C, E, L> {
+pub(super) fn with_effect<Command, Endpoint, Lease>(
+    decision: SlotDecision<Command, Endpoint, Lease>,
+    effect: SlotEffect<Command, Endpoint, Lease>,
+) -> SlotDecision<Command, Endpoint, Lease> {
     SlotDecision {
         state: decision.state,
         effects: decision.effects + SlotEffectBatch::one(effect),

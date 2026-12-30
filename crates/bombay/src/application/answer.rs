@@ -453,17 +453,6 @@ impl Answer {
             staged: AnswerKind::Single(Box::pin(SyncPublished { item: Some(staged) })),
         }
     }
-
-    /// Publish now; only outside every transition.
-    ///
-    /// The behavior that emitted a bare `Answer` takes no continuation, so
-    /// each step that would resume an actor resumes here instead.
-    async fn publish(self) {
-        let mut answer = ActorAnswer::<()>::from(self);
-        while let Some(continuation) = answer.advance().await {
-            answer = continuation.apply(&mut ());
-        }
-    }
 }
 
 enum ActorAnswerKind<Actor> {
@@ -812,7 +801,16 @@ where
             let Some(answer) = input.take() else {
                 return;
             };
-            answer.publish().await;
+            let mut staged = ActorAnswer::<()>::from(answer);
+            loop {
+                if staged.spawned_continuations() == 0 {
+                    self.mark_turn_epilogue();
+                }
+                let Some(continuation) = staged.advance().await else {
+                    break;
+                };
+                staged = continuation.apply(&mut ());
+            }
             *received = Some(ItemSettlement::Accepted(()));
         }
     }
@@ -857,6 +855,9 @@ where
             let Some(answer) = input.take() else {
                 return;
             };
+            if answer.spawned_continuations() == 0 {
+                self.mark_turn_epilogue();
+            }
             pipe::interpret_actor_answer(self, answer).await;
             *received = Some(ItemSettlement::Accepted(()));
         }

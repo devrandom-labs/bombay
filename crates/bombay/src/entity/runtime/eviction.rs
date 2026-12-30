@@ -9,9 +9,16 @@ use super::super::{ActivationId, EntityId, LifecycleEdge, LifecyclePhase, Transi
 use super::EntityReceptionist;
 use super::{EntityAdmission, EntityRuntime, LocalEntityRuntime, Passivation, Runtime};
 
-/// How often one shard is searched before the next one: a chosen resident can
-/// receive work, or end, before it is drained.
-const LOOKS_PER_SHARD: usize = 2;
+/// Whether already-departing prompt slots satisfy waiter demand without
+/// evicting another idle resident yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::entity) enum DepartureShield {
+    /// Count prompt departures toward `waiters` during the initial grace window.
+    ShieldPrompt,
+    /// A departure has not freed a slot within the grace window; evict an idle
+    /// sibling directly if one exists.
+    EvictUnshielded,
+}
 
 /// Whether some resident is on its way out for a new entity.
 #[must_use = "an eviction decides whether waiting for a resident slot can succeed"]
@@ -19,10 +26,12 @@ const LOOKS_PER_SHARD: usize = 2;
 pub(in crate::entity) enum Eviction {
     /// This call began passivating an idle resident.
     Begun,
-    /// The idle resident found was already being passivated.
+    /// Enough residents are already draining/retiring, or at least one slot is turning over.
     Underway,
-    /// Every resident has work, or the family is shutting down.
+    /// Every resident has work and none is departing.
     NoneIdle,
+    /// Family admission is closed for shutdown.
+    ShuttingDown,
 }
 
 impl<Id, Command, Port> Runtime<Id, Command, Port>
@@ -72,30 +81,74 @@ where
             return Passivation::ShuttingDown;
         }
         match self.directory.residency(id, Port::residency) {
-            SlotResidency::Busy(current) if current == activation => Passivation::Busy,
-            SlotResidency::Busy(_) | SlotResidency::Idle(_) | SlotResidency::NotActive => {
-                self.begin_passivation(id, activation)
+            SlotResidency::Busy(current) | SlotResidency::CompletingTurn(current)
+                if current == activation =>
+            {
+                Passivation::Busy
             }
+            SlotResidency::Busy(_)
+            | SlotResidency::CompletingTurn(_)
+            | SlotResidency::Idle(_)
+            | SlotResidency::LeavingPrompt
+            | SlotResidency::LeavingBusy
+            | SlotResidency::NotActive => self.begin_passivation(id, activation),
         }
     }
 
-    /// Passivate the longest idle resident of the first shard that has one,
-    /// starting with the shard of `newcomer`. One shard is locked at a time.
-    pub(super) fn evict_idle(self: &Arc<Self>, newcomer: &EntityId<Id>) -> Eviction {
-        for shard in self.directory.shards_from(newcomer) {
-            for _look in 0..LOOKS_PER_SHARD {
-                let Some(victim) = self.directory.longest_idle(shard, Port::residency) else {
-                    break;
+    /// Ensure at least `waiters` residents are departing when idle slots exist,
+    /// bypassing the `leaving_prompt` shield when `shield` is [`DepartureShield::EvictUnshielded`].
+    pub(super) fn evict_idle_for_waiters(
+        self: &Arc<Self>,
+        newcomer: &EntityId<Id>,
+        waiters: usize,
+        shield: DepartureShield,
+    ) -> Eviction {
+        const MAX_RACE_RESCANS: usize = 4;
+        let required = waiters.max(1);
+        for _attempt in 0..MAX_RACE_RESCANS {
+            {
+                let admission = self
+                    .admission
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if matches!(*admission, EntityAdmission::Closed) {
+                    return Eviction::ShuttingDown;
+                }
+            }
+            let scan = self.directory.eviction_scan(newcomer, Port::residency);
+            if shield == DepartureShield::ShieldPrompt && scan.leaving_prompt >= required {
+                return Eviction::Underway;
+            }
+            if scan.candidates.is_empty() {
+                return if scan.has_transient() {
+                    Eviction::Underway
+                } else {
+                    Eviction::NoneIdle
                 };
+            }
+            let mut leaving_prompt = scan.leaving_prompt;
+            for victim in scan.candidates {
                 match self.passivate_if_idle(&victim.id, victim.activation) {
                     Passivation::Begun => return Eviction::Begun,
-                    Passivation::AlreadyPassivating => return Eviction::Underway,
-                    Passivation::ShuttingDown => return Eviction::NoneIdle,
+                    Passivation::AlreadyPassivating => {
+                        leaving_prompt += 1;
+                        if shield == DepartureShield::ShieldPrompt && leaving_prompt >= required {
+                            return Eviction::Underway;
+                        }
+                    }
+                    Passivation::ShuttingDown => return Eviction::ShuttingDown,
                     Passivation::Busy | Passivation::NotActive | Passivation::Superseded => {}
                 }
             }
         }
-        Eviction::NoneIdle
+        if self
+            .directory
+            .has_transient_or_idle(newcomer, Port::residency)
+        {
+            Eviction::Underway
+        } else {
+            Eviction::NoneIdle
+        }
     }
 }
 
@@ -148,8 +201,13 @@ where
     }
 
     #[cfg(not(feature = "durable"))]
-    pub(in crate::entity) fn evict_idle(&self, newcomer: &EntityId<Id>) -> Eviction {
-        self.inner.evict_idle(newcomer)
+    pub(in crate::entity) fn evict_idle_for_waiters(
+        &self,
+        newcomer: &EntityId<Id>,
+        waiters: usize,
+        shield: DepartureShield,
+    ) -> Eviction {
+        self.inner.evict_idle_for_waiters(newcomer, waiters, shield)
     }
 }
 
@@ -160,7 +218,12 @@ where
     Command: Send + 'static,
     Port: LocalEntityRuntime<Id, Command>,
 {
-    pub(in crate::entity) fn evict_idle(&self, newcomer: &EntityId<Id>) -> Eviction {
-        self.inner.evict_idle(newcomer)
+    pub(in crate::entity) fn evict_idle_for_waiters(
+        &self,
+        newcomer: &EntityId<Id>,
+        waiters: usize,
+        shield: DepartureShield,
+    ) -> Eviction {
+        self.inner.evict_idle_for_waiters(newcomer, waiters, shield)
     }
 }

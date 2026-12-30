@@ -533,12 +533,14 @@
               buildPhaseCargoCommand = ''
                 mkdir -p "$out"
                 # Run under Nextest so .config/nextest.toml serializes the
-                # trybuild group (#555) and runs each test binary isolated.
+                # trybuild group (#555) and runs each test binary isolated;
+                # cap at 2 concurrent instrumented test binaries so 4-vCPU CI
+                # runners do not oversubscribe multi-threaded Tokio suites.
                 # Criterion benches reject test-list filters, so they run
                 # separately and both runs merge into one report.
                 cargo llvm-cov nextest --no-report --locked --workspace \
                   --exclude bombay-example-durable-jobs --features bombay-rs/durable \
-                  --all-targets --no-fail-fast \
+                  --all-targets --no-fail-fast --test-threads 2 \
                   -E 'not kind(bench) and not test(/${campaignLiveFilter}/)'
                 cargo llvm-cov --no-report --locked --workspace --features bombay-rs/durable --benches
                 # Subprocesses killed mid-run by SIGKILL tests can leave an

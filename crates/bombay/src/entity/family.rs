@@ -293,7 +293,8 @@ impl EntityCapacity {
         Self { retention, ..self }
     }
 
-    /// Bound how long an activation waits for the slot of the resident it evicted.
+    /// Bound how long an activation waits for an evicted, departing, or
+    /// turn-completing resident to free a slot.
     ///
     /// On expiry it is refused with [`EntityActivationError::ResidentCapacity`].
     #[must_use]
@@ -623,9 +624,17 @@ where
         self.receptionist.passivate_activation(id, activation)
     }
 
-    /// Passivate an idle resident so that `newcomer` can take its slot.
-    pub(super) fn evict_idle(&self, newcomer: &EntityId<D::Id>) -> Eviction {
-        let eviction = self.receptionist.evict_idle(newcomer);
+    /// Passivate an idle resident when fewer than `waiters` slots are departing,
+    /// or directly when `shield` no longer shields idle siblings behind a slow departure.
+    pub(super) fn evict_idle_for_waiters(
+        &self,
+        newcomer: &EntityId<D::Id>,
+        waiters: usize,
+        shield: super::runtime::DepartureShield,
+    ) -> Eviction {
+        let eviction = self
+            .receptionist
+            .evict_idle_for_waiters(newcomer, waiters, shield);
         if eviction == Eviction::Begun {
             self.metrics.evicted_idle();
         }

@@ -8,6 +8,7 @@ mod application_support;
 #[cfg(feature = "remote")]
 mod network_support;
 
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use application_support::{retired_clean, within};
@@ -283,7 +284,7 @@ async fn b15_stashed_message_in_key_x_never_delays_key_y() {
 
 #[tokio::test]
 async fn b15_idle_passivation_retires_dormant_keys_and_reactivates_on_demand() {
-    let policy = VirtualActorPolicy::standard().idle_passivate_after(Duration::from_millis(70));
+    let policy = VirtualActorPolicy::standard().idle_passivate_after(Duration::from_millis(300));
     let mut app = within(App::begin().open()).await.expect("app starts");
     let sessions = within(app.actor(VirtualActorsSpec::<KeyedSession, String>::new(policy)))
         .await
@@ -300,16 +301,23 @@ async fn b15_idle_passivation_retires_dormant_keys_and_reactivates_on_demand() {
     );
     assert_eq!(sessions.active_count(), 2);
 
-    // Keep "hot" busy across 120ms (> 70ms idle timeout) while leaving "cold" dormant.
+    // Keep "hot" busy across 400ms (> 300ms idle timeout) while leaving "cold" dormant.
     for _ in 0..5 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         let _ = within(sessions.for_key("hot").add(1))
             .await
             .expect("hot active");
     }
 
-    // Wait slightly so "cold" finishes retirement; "hot" stays resident with counter == 10!
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Wait for "cold" to finish retirement while keeping "hot" active (< 300ms idle window).
+    let passivate_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while sessions.active_count() != 1 && tokio::time::Instant::now() < passivate_deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let hot_value = within(sessions.for_key("hot").read())
+            .await
+            .expect("hot stays resident while cold passivates");
+        assert_eq!(hot_value, 10);
+    }
     assert_eq!(
         within(sessions.for_key("hot").read())
             .await
@@ -332,6 +340,38 @@ async fn b15_idle_passivation_retires_dormant_keys_and_reactivates_on_demand() {
     assert_eq!(sessions.active_count(), 2);
 
     let _report = retired_clean(app).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b15_bounded_capacity_evicts_across_method_actor_epilogue_without_spurious_refusal() {
+    let policy =
+        VirtualActorPolicy::standard().capacity(NonZeroUsize::new(2).expect("two resident slots"));
+    let mut app = within(App::begin().open()).await.expect("app starts");
+    let sessions = within(app.actor(VirtualActorsSpec::<KeyedSession, String>::new(policy)))
+        .await
+        .expect("virtual family starts");
+    let running = within(app.ready()).await.expect("app ready");
+
+    let mut tasks = Vec::new();
+    for worker in 0..2_u64 {
+        let sessions = sessions.clone();
+        tasks.push(tokio::spawn(async move {
+            for step in 0..50_u64 {
+                let key = format!("w{worker}-k{step}");
+                let value = within(sessions.for_key(&key).add(step + 1))
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("method-actor epilogue turnover refused key {key}: {err:?}")
+                    });
+                assert_eq!(value, step + 1);
+            }
+        }));
+    }
+    for task in tasks {
+        within(task).await.expect("worker does not panic");
+    }
+
+    let _report = retired_clean(running).await;
 }
 
 // =============================================================================

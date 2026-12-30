@@ -20,7 +20,10 @@ use zenoh::pubsub::Publisher;
 
 use self::replay::{IssuedSequence, ReplayRing};
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
-use super::{TopicSequenceTurn, bounded_deadline, build_topic_authority_request, join_topic_entry};
+use super::{
+    TopicSequenceTurn, TopicTurnPermit, bounded_deadline, build_topic_authority_request,
+    join_topic_entry,
+};
 use crate::address::MailAddr;
 use crate::domain::wire::json;
 use crate::domain::wire::topic as wire_topic;
@@ -513,16 +516,19 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     }
 
     /// Issue the sequence of `turn`, reserving its place in the replay history
-    /// when there is one.
+    /// when there is one while returning `turn`'s serialization permit to hold
+    /// across transport handoff.
     fn issue_sequence(
         &self,
         turn: TopicSequenceTurn,
-    ) -> Result<PublicationSequence, SequenceExhausted> {
-        let issue = || self.mesh.issue_topic_sequence(turn);
-        match &self.inner.replay {
-            Some(ring) => ring.issue(issue).map(PublicationSequence::Replayable),
-            None => issue().map(PublicationSequence::Unbuffered),
-        }
+    ) -> Result<(PublicationSequence, TopicTurnPermit), SequenceExhausted> {
+        let (claim, permit) = turn.into_claim_and_permit();
+        let issue = || self.mesh.topic_sequences_ref().issue(claim);
+        let issued = match &self.inner.replay {
+            Some(ring) => ring.issue(issue).map(PublicationSequence::Replayable)?,
+            None => issue().map(PublicationSequence::Unbuffered)?,
+        };
+        Ok((issued, permit))
     }
 
     async fn check_live_authority(&self) -> Result<(), TopicPublishError<Id::Error>> {
@@ -595,7 +601,12 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     /// allocation. A publication refused before submission consumes no sequence:
     /// the next one goes out under it, so subscribers see no gap.
     ///
-    /// Publications of one `(topic, actor)` are signed one after another.
+    /// Publications of one `(topic, actor)` serialize signing, replay
+    /// buffering, and transport handoff (`put_within`) under one per-topic
+    /// turn so wire submission preserves issued sequence order. Waiting for an
+    /// earlier in-flight publication's turn is unbounded unless the caller
+    /// bounds `publish` externally; cancelling while waiting consumes no
+    /// sequence.
     pub async fn publish(
         &self,
         payload: &Payload,
@@ -604,7 +615,8 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
         let payload_json = serde_json::to_string(payload).map_err(TopicPublishError::Encode)?;
         let turn = self
             .mesh
-            .topic_sequence_turn(&self.inner.topic, &self.inner.actor)
+            .topic_sequences_ref()
+            .turn(&self.inner.topic, &self.inner.actor)
             .await
             .map_err(|SequenceExhausted| TopicPublishError::SequenceExhausted)?;
         let identity = self.mesh.identity_ref();
@@ -634,7 +646,7 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
             drop(guard);
             return Err(self.lifecycle_publish_error());
         };
-        let issued = self
+        let (issued, turn_permit) = self
             .issue_sequence(turn)
             .map_err(|SequenceExhausted| TopicPublishError::SequenceExhausted)?;
         let sequence = issued.get();
@@ -651,6 +663,7 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
                 .attachment(proof.into_vec())
                 .into_future(),
             self.inner.put_within,
+            turn_permit,
         )
         .await
         .map_err(TopicPublishError::Uncertain)?;
@@ -662,15 +675,22 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     }
 }
 
-/// Wait at most `within` for the transport to take one publication.
-async fn hand_over<Put>(put: Put, within: Duration) -> Result<(), TopicPublishUncertainty>
+/// Wait at most `within` for the transport to take one publication while
+/// retaining `turn_permit` so no later sequence can overtake `put` on the wire.
+async fn hand_over<Put>(
+    put: Put,
+    within: Duration,
+    turn_permit: TopicTurnPermit,
+) -> Result<(), TopicPublishUncertainty>
 where
     Put: Future<Output = Result<(), Box<dyn Error + Send + Sync>>>,
 {
-    match timeout(within, put).await {
+    let outcome = match timeout(within, put).await {
         Ok(taken) => taken.map_err(TopicPublishUncertainty::Transport),
         Err(_elapsed) => Err(TopicPublishUncertainty::PutTimedOut { within }),
-    }
+    };
+    drop(turn_permit);
+    outcome
 }
 
 impl<Payload, Id: MeshIdentity> Drop for TopicPublisher<Payload, Id> {
@@ -683,26 +703,87 @@ impl<Payload, Id: MeshIdentity> Drop for TopicPublisher<Payload, Id> {
 
 #[cfg(test)]
 mod tests {
-    use core::future::{pending, ready};
+    use core::future::{pending, poll_fn, ready};
+    use core::pin::pin;
+    use core::task::Poll;
 
+    use tokio::sync::oneshot;
+
+    use super::super::TopicSequences;
+    use super::super::tests::session;
     use super::*;
 
     const WITHIN: Duration = Duration::from_millis(10);
 
+    async fn test_turn_permit(table: &TopicSequences) -> TopicTurnPermit {
+        let binding = session();
+        let turn = table
+            .turn(&binding.topic, &binding.publisher.actor)
+            .await
+            .expect("turn acquired");
+        let (claim, permit) = turn.into_claim_and_permit();
+        let _issued = table.issue(claim).expect("sequence issued");
+        permit
+    }
+
     #[tokio::test]
     async fn a_transport_that_never_takes_a_publication_leaves_it_uncertain_at_the_bound() {
+        let table = TopicSequences::default();
+        let permit = test_turn_permit(&table).await;
+        let outcome = hand_over(pending(), WITHIN, permit).await;
         assert!(matches!(
-            hand_over(pending(), WITHIN).await,
+            outcome,
             Err(TopicPublishUncertainty::PutTimedOut { within }) if within == WITHIN
         ));
     }
 
     #[tokio::test]
     async fn a_transport_answer_within_the_bound_is_kept() {
-        assert!(matches!(hand_over(ready(Ok(())), WITHIN).await, Ok(())));
+        let table = TopicSequences::default();
+        let ok = hand_over(ready(Ok(())), WITHIN, test_turn_permit(&table).await).await;
+        assert!(matches!(ok, Ok(())));
+        let err = hand_over(
+            ready(Err(Box::from("refused"))),
+            WITHIN,
+            test_turn_permit(&table).await,
+        )
+        .await;
         assert!(matches!(
-            hand_over(ready(Err(Box::from("refused"))), WITHIN).await,
+            err,
             Err(TopicPublishUncertainty::Transport(cause)) if cause.to_string() == "refused"
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hand_over_holds_turn_permit_until_pending_put_resolves() {
+        let table = TopicSequences::default();
+        let binding = session();
+        let permit = test_turn_permit(&table).await;
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let mut in_flight_put = pin!(hand_over(
+            async move {
+                let _released = release_rx.await;
+                Ok(())
+            },
+            Duration::from_secs(5),
+            permit,
+        ));
+        let put_polled = poll_fn(|cx| Poll::Ready(in_flight_put.as_mut().poll(cx))).await;
+        assert!(put_polled.is_pending());
+
+        let mut second_turn = pin!(table.turn(&binding.topic, &binding.publisher.actor));
+        let second_polled = poll_fn(|cx| Poll::Ready(second_turn.as_mut().poll(cx))).await;
+        assert!(
+            second_polled.is_pending(),
+            "second turn must stay blocked while hand_over awaits put()"
+        );
+
+        let _sent = release_tx.send(());
+        let put_done = in_flight_put.await;
+        assert!(matches!(put_done, Ok(())));
+
+        let unblocked = second_turn.await.expect("second turn unblocks after put");
+        assert_eq!(unblocked.next(), 1);
     }
 }

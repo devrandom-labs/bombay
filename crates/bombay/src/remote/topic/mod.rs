@@ -14,7 +14,7 @@ mod subscriber_ingress;
 
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
@@ -49,19 +49,24 @@ use subscriber_ingress::TopicIngressShared;
 /// per `(topic, actor)` across publisher handle close and reopen within one
 /// runtime session (`TOPIC-04`).
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(super) struct TopicSequenceKey {
-    pub(super) topic: TopicName,
-    pub(super) actor: ScopedActorId,
+struct TopicSequenceKey {
+    topic: TopicName,
+    actor: ScopedActorId,
 }
 
 /// The sequence of one `(topic, actor)` and the turn to assign its next number.
-pub(super) struct TopicSequence {
+struct TopicSequence {
     sequence: RequestSequence,
     /// The number the last turn read and did not issue.
     unissued: Option<u64>,
-    /// One permit, held from reading the next number until it is issued or given up.
+    /// One permit, held from reading the next number through signing, replay
+    /// buffering, and transport handoff (or until dropped unissued).
     turn: Arc<Semaphore>,
 }
+
+/// Per-`(topic, actor)` monotonic publication sequence table owned by [`Mesh`].
+#[derive(Default)]
+pub(super) struct TopicSequences(Mutex<BTreeMap<TopicSequenceKey, TopicSequence>>);
 
 impl Default for TopicSequence {
     fn default() -> Self {
@@ -73,18 +78,34 @@ impl Default for TopicSequence {
     }
 }
 
+/// Move-once claim to issue `next` for one `(topic, actor)`.
+pub(super) struct TopicSequenceClaim {
+    key: TopicSequenceKey,
+    next: u64,
+}
+
+/// Per-`(topic, actor)` serialization permit held through transport handoff so
+/// wire submission order matches issued sequence order.
+#[must_use = "keep the topic turn permit alive until transport handoff finishes"]
+pub(super) struct TopicTurnPermit(
+    #[expect(dead_code, reason = "held for Drop")] OwnedSemaphorePermit,
+);
+
 /// The right to issue `next`, the next sequence of one `(topic, actor)`. Dropped
 /// unissued, it leaves `next` to the publication after it.
 #[must_use = "a dropped turn issues nothing"]
 pub(super) struct TopicSequenceTurn {
-    key: TopicSequenceKey,
-    next: u64,
-    _turn: OwnedSemaphorePermit,
+    claim: TopicSequenceClaim,
+    permit: TopicTurnPermit,
 }
 
 impl TopicSequenceTurn {
     pub(super) const fn next(&self) -> u64 {
-        self.next
+        self.claim.next
+    }
+
+    pub(super) fn into_claim_and_permit(self) -> (TopicSequenceClaim, TopicTurnPermit) {
+        (self.claim, self.permit)
     }
 }
 
@@ -155,20 +176,14 @@ pub(super) struct RejectedTopicTask {
     pub(super) entry: Box<TopicLifecycleEntry>,
 }
 
-impl<Id: MeshIdentity> Mesh<Id> {
-    fn topic_sequences(&self) -> MutexGuard<'_, BTreeMap<TopicSequenceKey, TopicSequence>> {
-        self.topic_sequences_ref()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
+impl TopicSequences {
     /// Wait for the turn to issue the next strictly monotonic sequence of
     /// `(topic, actor)`.
     ///
     /// A signed publication names its sequence before anyone knows that it may go out.
     /// One publication at a time therefore reads the next number, and issues it only
     /// once nothing can refuse the publication: a refused one leaves no gap.
-    pub(super) async fn topic_sequence_turn(
+    pub(super) async fn turn(
         &self,
         topic: &TopicName,
         actor: &ScopedActorId,
@@ -177,13 +192,16 @@ impl<Id: MeshIdentity> Mesh<Id> {
             topic: topic.clone(),
             actor: actor.clone(),
         };
-        let turns = Arc::clone(&self.topic_sequences().entry(key.clone()).or_default().turn);
+        let turns = {
+            let mut sequences = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(&sequences.entry(key.clone()).or_default().turn)
+        };
         let turn = turns
             .acquire_owned()
             .await
             .expect("nothing closes the turn of a topic sequence");
         let next = {
-            let mut sequences = self.topic_sequences();
+            let mut sequences = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let TopicSequence {
                 sequence, unissued, ..
             } = sequences.entry(key.clone()).or_default();
@@ -193,25 +211,25 @@ impl<Id: MeshIdentity> Mesh<Id> {
             }
         };
         Ok(TopicSequenceTurn {
-            key,
-            next,
-            _turn: turn,
+            claim: TopicSequenceClaim { key, next },
+            permit: TopicTurnPermit(turn),
         })
     }
 
-    /// Issue the sequence `turn` was given.
-    pub(super) fn issue_topic_sequence(
-        &self,
-        turn: TopicSequenceTurn,
-    ) -> Result<u64, SequenceExhausted> {
-        self.topic_sequences()
-            .entry(turn.key)
+    /// Consume the move-once `claim` to issue its assigned sequence number.
+    pub(super) fn issue(&self, claim: TopicSequenceClaim) -> Result<u64, SequenceExhausted> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(claim.key)
             .or_default()
             .unissued
             .take()
             .ok_or(SequenceExhausted)
     }
+}
 
+impl<Id: MeshIdentity> Mesh<Id> {
     pub(super) fn is_topics_closed(&self) -> bool {
         let registry = self
             .topics_ref()
@@ -415,8 +433,10 @@ pub(super) async fn join_topic_entry(entry: TopicLifecycleEntry) -> Result<(), M
 #[cfg(test)]
 mod tests {
     use core::convert::Infallible;
-
+    use core::future::poll_fn;
     use core::num::NonZeroU64;
+    use core::pin::pin;
+    use core::task::Poll;
 
     use behavior::MessageProtocol;
 
@@ -520,6 +540,44 @@ mod tests {
         assert_boundary_traits::<TopicDelivery<u64>>();
         assert_boundary_traits::<TopicRecv<u64, Infallible>>();
         let _ = check_generic::<DummyIdentity>;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn issued_topic_sequence_holds_turn_permit_until_handoff_completes() {
+        let table = TopicSequences::default();
+        let binding = session();
+        let topic = &binding.topic;
+        let actor = &binding.publisher.actor;
+
+        // Dropping a pre-submission turn unissued leaves sequence 0 for the next caller.
+        let unissued = table.turn(topic, actor).await.expect("first turn acquired");
+        assert_eq!(unissued.next(), 0);
+        drop(unissued);
+
+        let first = table
+            .turn(topic, actor)
+            .await
+            .expect("turn re-acquired at gap-free sequence 0");
+        assert_eq!(first.next(), 0);
+        let (claim, turn_permit) = first.into_claim_and_permit();
+        let issued = table.issue(claim).expect("sequence 0 issued");
+        assert_eq!(issued, 0);
+
+        // Forced-schedule check: while `turn_permit` is still held across transport
+        // `put()`, a second publisher on `(topic, actor)` must remain `Pending`
+        // so sequence 1 cannot overtake sequence 0 onto the wire.
+        let mut second = pin!(table.turn(topic, actor));
+        let while_held = poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx))).await;
+        assert!(
+            while_held.is_pending(),
+            "second publisher must wait until transport handoff drops turn_permit"
+        );
+
+        drop(turn_permit);
+        let second_turn = second
+            .await
+            .expect("second turn unblocks once handoff completes");
+        assert_eq!(second_turn.next(), 1);
     }
 
     struct DummyIdentity;

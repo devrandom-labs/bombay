@@ -20,12 +20,11 @@ use core::time::Duration;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use application_support::{answered, within};
+use application_support::{answered, poll_once, within};
 use bombay::behavior::{ActiveTurn, Behavior, BehaviorBase, InitializationTurn, MessageProtocol};
 use bombay::prelude::*;
 use bombay::supervisor::directory::{QueryReply, UnexpectedExit};
 use bombay::{OsSignal, OsSignalListener, ShutdownBudget, ShutdownTrigger, SignalShutdown};
-use futures_util::FutureExt;
 use tokio::sync::{Mutex, MutexGuard, Notify, Semaphore};
 
 static SIGNAL_TURN: Mutex<()> = Mutex::const_new(());
@@ -192,7 +191,8 @@ async fn supervisor_group_recovered_panic_accepts_os_signal_but_fails_explicit_s
     {
         let app = recovered_group_app().await;
         let mut waiting = pin!(app.run_until_signal(&mut turn.listener));
-        assert!(waiting.as_mut().now_or_never().is_none());
+        let polled = poll_once(&mut waiting).await;
+        assert!(polled.is_pending());
         raise_signal(libc::SIGTERM);
         let trigger = within(waiting)
             .await
@@ -204,7 +204,8 @@ async fn supervisor_group_recovered_panic_accepts_os_signal_but_fails_explicit_s
     {
         let app = recovered_group_app().await;
         let mut waiting = pin!(app.run_until_signal_with_report(&mut turn.listener));
-        assert!(waiting.as_mut().now_or_never().is_none());
+        let polled = poll_once(&mut waiting).await;
+        assert!(polled.is_pending());
         raise_signal(libc::SIGINT);
         let SignalShutdown { trigger, report } = within(waiting).await.expect("joins cleanly");
         assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
@@ -280,7 +281,8 @@ async fn unsupervised_panics_and_abandoned_budgets_fail_closed_even_when_os_sign
 
         if check_report {
             let mut waiting = pin!(app.run_until_signal_with_report(&mut turn.listener));
-            assert!(waiting.as_mut().now_or_never().is_none());
+            let polled = poll_once(&mut waiting).await;
+            assert!(polled.is_pending());
             raise_signal(libc::SIGTERM);
             let outcome = within(waiting).await.expect("joins");
             assert_eq!(
@@ -290,7 +292,8 @@ async fn unsupervised_panics_and_abandoned_budgets_fail_closed_even_when_os_sign
             assert_eq!(outcome.report.standing(), ShutdownStanding::Unclean);
         } else {
             let mut waiting = pin!(app.run_until_signal(&mut turn.listener));
-            assert!(waiting.as_mut().now_or_never().is_none());
+            let polled = poll_once(&mut waiting).await;
+            assert!(polled.is_pending());
             raise_signal(libc::SIGTERM);
             let err = within(waiting)
                 .await
@@ -501,7 +504,8 @@ async fn red_witness_supervised_actor_drop_panic_during_signal_retirement_must_b
     assert!(within(actor.arm()).await.expect("armed"));
 
     let mut running = pin!(app.run_until_signal(&mut turn.listener));
-    assert!(running.as_mut().now_or_never().is_none());
+    let polled = poll_once(&mut running).await;
+    assert!(polled.is_pending());
     raise_signal(libc::SIGTERM);
     let outcome = within(running).await;
     let Err(ShutdownError::Unclean { report }) = outcome else {
@@ -556,7 +560,8 @@ async fn red_witness_supervised_actor_inflight_panic_during_signal_retirement_mu
 
         let outcome = {
             let mut running = pin!(app.run_until_signal(&mut turn.listener));
-            assert!(running.as_mut().now_or_never().is_none());
+            let polled = poll_once(&mut running).await;
+            assert!(polled.is_pending());
             raise_signal(libc::SIGTERM);
 
             let release_after_stop = async {
@@ -1046,7 +1051,8 @@ async fn retired_by_sigterm(
     app: RunningApp,
 ) -> SignalShutdown<ShutdownReport> {
     let mut running = pin!(app.run_until_signal_with_report(&mut turn.listener));
-    assert!(running.as_mut().now_or_never().is_none());
+    let polled = poll_once(&mut running).await;
+    assert!(polled.is_pending());
     raise_signal(libc::SIGTERM);
     let ended = within(running).await.expect("the application joins");
     assert_eq!(ended.trigger, ShutdownTrigger::Signal(OsSignal::Terminate));
@@ -1061,7 +1067,8 @@ async fn retired_by_sigterm_releasing_mid_drain(
     gate: &CompoundGate,
 ) -> SignalShutdown<ShutdownReport> {
     let mut running = pin!(app.run_until_signal_with_report(&mut turn.listener));
-    assert!(running.as_mut().now_or_never().is_none());
+    let polled = poll_once(&mut running).await;
+    assert!(polled.is_pending());
     raise_signal(libc::SIGTERM);
     let release_mid_drain = async {
         while reader.read().stop_state != ApplicationStopState::StopRequested {
@@ -1312,7 +1319,8 @@ async fn loop2_dynamic_supervisor_that_replaced_its_crashed_child_recovers_on_si
             );
         } else {
             let mut running = pin!(app.run_until_signal(&mut turn.listener));
-            assert!(running.as_mut().now_or_never().is_none());
+            let polled = poll_once(&mut running).await;
+            assert!(polled.is_pending());
             raise_signal(libc::SIGTERM);
             let trigger = within(running)
                 .await
@@ -1621,7 +1629,8 @@ async fn red_witness_loop2_supervised_restart_interrupted_mid_prepare_by_sigterm
     });
 
     let mut running = pin!(app.run_until_signal_with_report(&mut turn.listener));
-    assert!(running.as_mut().now_or_never().is_none());
+    let polled = poll_once(&mut running).await;
+    assert!(polled.is_pending());
 
     let actor_for_crash = actor.clone();
     let crasher = tokio::spawn(async move { actor_for_crash.crash_now().await });
@@ -1851,7 +1860,7 @@ async fn r3_witness_dynamic_supervisor_init_panics_and_normal_exits_preserve_exa
             .expect("trigger clean normal stop");
         within(async {
             while !matches!(raw_sup.query(1).await, Ok(QueryReply::Unknown { .. })) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
         .await;

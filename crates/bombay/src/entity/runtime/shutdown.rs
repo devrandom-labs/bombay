@@ -27,6 +27,8 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *admission = EntityAdmission::Closed;
+        drop(admission);
+        self.port.residency_changed();
     }
 }
 

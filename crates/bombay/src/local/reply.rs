@@ -142,6 +142,7 @@ where
             let Some(answer) = input.take() else {
                 return;
             };
+            self.mark_turn_epilogue();
             answer.publish();
             *received = Some(ItemSettlement::Accepted(()));
         }

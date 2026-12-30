@@ -5,13 +5,51 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use tokio::sync::Notify;
 
-/// Lock-free monotonic residency activity and per-entity in-flight work tracker
-/// for entity idle passivation (`B14`, `B15`, `H-1`).
+const EPILOGUE_FLAG: usize = 1;
+const WORK_UNIT: usize = 2;
+const SINGLE_TURN_EPILOGUE: usize = WORK_UNIT | EPILOGUE_FLAG;
+
+/// Shared wakeup channel between resident work trackers and capacity-queued activations.
+///
+/// Pairs `Ordering::SeqCst` operations on `waiting_activations` with `work_state`
+/// transitions so uncontended entity turns pay zero `Notify` mutex overhead while
+/// contended capacity waits never miss a wakeup.
+pub(crate) struct IdleWakeup {
+    waiting_activations: Arc<AtomicUsize>,
+    became_idle: Arc<Notify>,
+}
+
+impl IdleWakeup {
+    pub(crate) const fn new(
+        waiting_activations: Arc<AtomicUsize>,
+        became_idle: Arc<Notify>,
+    ) -> Self {
+        Self {
+            waiting_activations,
+            became_idle,
+        }
+    }
+
+    fn notify_if_waiting(&self) {
+        if self.waiting_activations.load(Ordering::SeqCst) > 0 {
+            self.became_idle.notify_waiters();
+        }
+    }
+}
+
+/// Atomic residency activity and per-entity in-flight work tracker for entity
+/// idle passivation and eviction wakeups (`B14`, `B15`, `H-1`).
+///
+/// Packs `(in_flight_count << 1) | epilogue_flag` into one atomic word so turn
+/// epilogue marking, new message arrival, and turn completion never drift or wrap;
+/// transitions notify `became_idle` only when `waiting_activations > 0`.
 pub(crate) struct ResidentActivity {
     epoch: tokio::time::Instant,
     last_activity_nanos: AtomicU64,
-    in_flight: AtomicUsize,
+    work_state: AtomicUsize,
+    wakeup: Option<IdleWakeup>,
 }
 
 /// Counts one command as unfinished work of its resident until dropped.
@@ -21,30 +59,96 @@ impl Drop for InFlightWorkGuard {
     fn drop(&mut self) {
         if let Some(activity) = &self.0 {
             activity.touch();
-            activity.in_flight.fetch_sub(1, Ordering::Release);
+            let mut prev = activity.work_state.load(Ordering::Relaxed);
+            loop {
+                let next = (prev & !EPILOGUE_FLAG)
+                    .checked_sub(WORK_UNIT)
+                    .expect("resident in-flight work count underflow");
+                match activity.work_state.compare_exchange_weak(
+                    prev,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        if (next == 0 || (prev & EPILOGUE_FLAG) != 0)
+                            && let Some(wakeup) = &activity.wakeup
+                        {
+                            wakeup.notify_if_waiting();
+                        }
+                        break;
+                    }
+                    Err(actual) => prev = actual,
+                }
+            }
         }
     }
 }
 
 impl ResidentActivity {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self {
             epoch: tokio::time::Instant::now(),
             last_activity_nanos: AtomicU64::new(0),
-            in_flight: AtomicUsize::new(0),
+            work_state: AtomicUsize::new(0),
+            wakeup: None,
+        }
+    }
+
+    pub(crate) fn with_idle_wakeup(wakeup: IdleWakeup) -> Self {
+        Self {
+            epoch: tokio::time::Instant::now(),
+            last_activity_nanos: AtomicU64::new(0),
+            work_state: AtomicUsize::new(0),
+            wakeup: Some(wakeup),
         }
     }
 
     pub(crate) fn begin_work(activity: Option<&Arc<Self>>) -> InFlightWorkGuard {
         if let Some(tracker) = activity {
-            tracker.in_flight.fetch_add(1, Ordering::AcqRel);
-            tracker.touch();
+            let mut prev = tracker.work_state.load(Ordering::Relaxed);
+            loop {
+                let next = (prev & !EPILOGUE_FLAG)
+                    .checked_add(WORK_UNIT)
+                    .expect("resident in-flight work count overflow");
+                match tracker.work_state.compare_exchange_weak(
+                    prev,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        tracker.touch();
+                        if (prev & EPILOGUE_FLAG) != 0
+                            && let Some(wakeup) = &tracker.wakeup
+                        {
+                            wakeup.notify_if_waiting();
+                        }
+                        break;
+                    }
+                    Err(actual) => prev = actual,
+                }
+            }
         }
         InFlightWorkGuard(activity.cloned())
     }
 
+    pub(crate) fn mark_turn_epilogue(&self) {
+        let _marked = self.work_state.compare_exchange(
+            WORK_UNIT,
+            SINGLE_TURN_EPILOGUE,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn is_completing_last_turn(&self) -> bool {
+        self.work_state.load(Ordering::SeqCst) == SINGLE_TURN_EPILOGUE
+    }
+
     pub(crate) fn has_in_flight_work(&self) -> bool {
-        self.in_flight.load(Ordering::Acquire) > 0
+        (self.work_state.load(Ordering::SeqCst) >> 1) > 0
     }
 
     pub(crate) fn touch(&self) {

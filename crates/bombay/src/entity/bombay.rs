@@ -1,8 +1,8 @@
 //! Native binding from Entity lifecycle effects to Bombay incarnations.
 
 use core::future::{Future, IntoFuture, pending, poll_fn};
-use core::pin::pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::pin::{Pin, pin};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,9 +17,9 @@ use behavior::{
 use behavior_actors::ShutdownRequested;
 use communication::UserPriority;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::unconstrained;
-use tokio::time::timeout;
+use tokio::time::sleep_until;
 
 use crate::ActorRetirementReport;
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -40,7 +40,7 @@ use super::family::{
     Entities, EntityCapacity, EntityDefinition, EntityMetricState, EntityRetirementFailure,
     ResidentRetention,
 };
-use super::runtime::Eviction;
+use super::runtime::{DepartureShield, Eviction};
 #[cfg(feature = "durable")]
 use super::runtime::{DrainRequest, DurableFamilyControl, FamilyJobs};
 use super::{
@@ -269,6 +269,10 @@ impl EntityWork {
     pub(super) fn begin_in_flight_work(&self) -> crate::local::ingress::InFlightWorkGuard {
         ResidentActivity::begin_work(Some(&self.activity))
     }
+
+    pub(super) fn activity_clone(&self) -> Arc<ResidentActivity> {
+        Arc::clone(&self.activity)
+    }
 }
 
 pub(crate) struct NativeEntityLease<D>
@@ -310,6 +314,8 @@ where
     metrics: Arc<EntityMetricState>,
     executor: Handle,
     mailbox_capacity: MailboxCapacity,
+    became_idle: Arc<Notify>,
+    waiting_activations: Arc<AtomicUsize>,
     self_exit_target: Option<Arc<OnceLock<Weak<Entities<D>>>>>,
     #[cfg(feature = "durable")]
     family: Option<Weak<dyn DurableFamilyControl<D::Id>>>,
@@ -331,10 +337,74 @@ where
             metrics: Arc::clone(&self.metrics),
             executor: self.executor.clone(),
             mailbox_capacity: self.mailbox_capacity,
+            became_idle: Arc::clone(&self.became_idle),
+            waiting_activations: Arc::clone(&self.waiting_activations),
             self_exit_target: self.self_exit_target.clone(),
             #[cfg(feature = "durable")]
             family: self.family.clone(),
         }
+    }
+}
+
+struct QueuedActivation<'a> {
+    counter: &'a AtomicUsize,
+    notify: &'a Notify,
+}
+
+impl<'a> QueuedActivation<'a> {
+    fn enter(counter: &'a AtomicUsize, notify: &'a Notify) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter, notify }
+    }
+
+    fn current(&self) -> usize {
+        self.counter.load(Ordering::SeqCst).max(1)
+    }
+}
+
+impl Drop for QueuedActivation<'_> {
+    fn drop(&mut self) {
+        let previous = self.counter.fetch_sub(1, Ordering::SeqCst);
+        if previous > 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvictionProgress {
+    NotYet,
+    InFlight,
+}
+
+/// Maximum grace window during which an already-departing prompt slot shields
+/// idle siblings from redundant eviction; past this bound an idle sibling is
+/// evicted so a slow `retired()` hook never starves newcomers.
+const PROMPT_DEPARTURE_GRACE: Duration = Duration::from_millis(100);
+
+fn next_shield_deadline(grace: Duration) -> Option<tokio::time::Instant> {
+    (!grace.is_zero())
+        .then(|| tokio::time::Instant::now().checked_add(grace))
+        .flatten()
+}
+
+async fn sleep_until_optional(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(instant) => sleep_until(instant).await,
+        None => pending().await,
+    }
+}
+
+async fn poll_ready_permit<F, E>(
+    mut permit: Pin<&mut F>,
+    on_closed: fn() -> E,
+) -> Option<Result<OwnedSemaphorePermit, E>>
+where
+    F: Future<Output = Result<OwnedSemaphorePermit, AcquireError>>,
+{
+    match poll_fn(|cx| Poll::Ready(permit.as_mut().poll(cx))).await {
+        Poll::Ready(acquired) => Some(acquired.map_err(|_closed| on_closed())),
+        Poll::Pending => None,
     }
 }
 
@@ -361,6 +431,8 @@ where
         metrics,
         executor,
         mailbox_capacity,
+        became_idle: Arc::new(Notify::new()),
+        waiting_activations: Arc::new(AtomicUsize::new(0)),
         self_exit_target: None,
         #[cfg(feature = "durable")]
         family: None,
@@ -408,25 +480,86 @@ where
         let Some(family) = family else {
             return Err(self.resident_capacity());
         };
-        // Tokio's semaphore serves waiters in arrival order, so the one queued by
-        // this poll gets the evicted slot ahead of any later activation. Outside
-        // the cooperative budget, a pending poll has always joined that queue.
+        // Register in `waiting_activations` before joining the semaphore's FIFO
+        // queue so any concurrent newcomer arriving after this task queues sees
+        // our pending slot demand immediately.
+        let waiter = QueuedActivation::enter(&self.waiting_activations, &self.became_idle);
         let mut permit = pin!(unconstrained(Arc::clone(&self.residents).acquire_owned()));
-        let queued = poll_fn(|cx| Poll::Ready(permit.as_mut().poll(cx))).await;
-        let acquired = match queued {
-            Poll::Ready(acquired) => acquired,
-            Poll::Pending => {
-                match family.evict_idle(newcomer) {
-                    Eviction::Begun | Eviction::Underway => {}
-                    Eviction::NoneIdle => return Err(self.resident_capacity()),
-                }
-                drop(family);
-                timeout(self.eviction_wait, permit)
-                    .await
-                    .map_err(|_elapsed| self.resident_capacity())?
+        let closed = || EntityActivationError::FamilyStopped;
+        if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+            return ready;
+        }
+        drop(family);
+        let deadline = tokio::time::Instant::now().checked_add(self.eviction_wait);
+        let shield_grace = PROMPT_DEPARTURE_GRACE.min(self.eviction_wait / 4);
+        let mut shield_until = next_shield_deadline(shield_grace);
+        let mut progress = EvictionProgress::NotYet;
+        loop {
+            let notified = self.became_idle.notified();
+            let mut notified = pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+                return ready;
             }
-        };
-        acquired.map_err(|_closed| EntityActivationError::FamilyStopped)
+            let Some(family) = self
+                .self_exit_target
+                .as_ref()
+                .and_then(|target| target.get().and_then(Weak::upgrade))
+            else {
+                return Err(EntityActivationError::FamilyStopped);
+            };
+            let shield = match shield_until {
+                Some(until) if tokio::time::Instant::now() < until => DepartureShield::ShieldPrompt,
+                _ => {
+                    shield_until = None;
+                    DepartureShield::EvictUnshielded
+                }
+            };
+            let step = family.evict_idle_for_waiters(newcomer, waiter.current(), shield);
+            drop(family);
+            match step {
+                Eviction::ShuttingDown => return Err(EntityActivationError::FamilyStopped),
+                Eviction::Begun => {
+                    progress = EvictionProgress::InFlight;
+                    shield_until = next_shield_deadline(shield_grace);
+                }
+                Eviction::Underway => {
+                    progress = EvictionProgress::InFlight;
+                }
+                Eviction::NoneIdle => {
+                    if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+                        return ready;
+                    }
+                    if progress == EvictionProgress::NotYet {
+                        return Err(self.resident_capacity());
+                    }
+                }
+            }
+            if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+                    return ready;
+                }
+                return Err(self.resident_capacity());
+            }
+            let grace_wake = matches!(step, Eviction::Begun | Eviction::Underway)
+                .then_some(shield_until)
+                .flatten();
+            tokio::select! {
+                biased;
+                acquired = permit.as_mut() => {
+                    return acquired.map_err(|_closed| EntityActivationError::FamilyStopped);
+                }
+                () = &mut notified => {}
+                () = sleep_until_optional(grace_wake) => {}
+                () = sleep_until_optional(deadline) => {
+                    if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+                        return ready;
+                    }
+                    return Err(self.resident_capacity());
+                }
+            }
+        }
     }
 
     #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
@@ -566,6 +699,9 @@ where
     }
 
     fn residency(lease: &Self::Lease) -> Residency {
+        if lease.activity.is_completing_last_turn() {
+            return Residency::CompletingTurn;
+        }
         if lease.activity.has_in_flight_work() {
             return Residency::Busy;
         }
@@ -575,13 +711,24 @@ where
             .map_or(Residency::Busy, |since| Residency::Idle { since })
     }
 
+    fn residency_changed(&self) {
+        if self.waiting_activations.load(Ordering::SeqCst) > 0 {
+            self.became_idle.notify_waiters();
+        }
+    }
+
     async fn activate(
         &self,
         entity_id: EntityId<D::Id>,
         activation: ActivationId,
     ) -> Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError> {
         let resident = self.resident_permit(&entity_id).await?;
-        let activity = Arc::new(ResidentActivity::new());
+        let activity = Arc::new(ResidentActivity::with_idle_wakeup(
+            crate::local::ingress::IdleWakeup::new(
+                Arc::clone(&self.waiting_activations),
+                Arc::clone(&self.became_idle),
+            ),
+        ));
         #[cfg(feature = "durable")]
         let work = match self.definition.hydration_timing(HydrationHost(())) {
             HydrationTiming::Activation => None,

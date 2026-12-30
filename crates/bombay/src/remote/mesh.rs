@@ -55,7 +55,7 @@ use super::query_execution::RemoteCaller;
 use super::query_execution::WrongHostRechecks;
 use super::session::SessionName;
 use super::tls::{CarrierError, MeshLinks};
-use super::topic::{TopicLifecycleRegistry, TopicSequence, TopicSequenceKey};
+use super::topic::{TopicLifecycleRegistry, TopicSequences};
 use super::{TransportSession, TransportStartupError, json};
 use crate::domain::auth::{
     ReplayRefusal, ReplayWindow, RequestSequence, RevocationView, SequenceExhausted,
@@ -152,7 +152,7 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     wrong_host_rechecks: Mutex<WrongHostRechecks>,
     peer_subscriptions: Mutex<PeerSubscriptions>,
     // Strictly monotonic publication sequences per `(topic, actor)` across handle close+reopen.
-    topic_sequences: Mutex<BTreeMap<TopicSequenceKey, TopicSequence>>,
+    topic_sequences: TopicSequences,
     // Active and retiring topic publisher/subscriber monitor/watchdog tasks.
     topics: Mutex<TopicLifecycleRegistry>,
     // Answers peers that pull this node's signed advertisement; published post-activation and withdrawn at close.
@@ -235,7 +235,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 identity.route_cache_config().max_nodes,
             )),
             peer_subscriptions: Mutex::new(PeerSubscriptions::open()),
-            topic_sequences: Mutex::default(),
+            topic_sequences: TopicSequences::default(),
             topics: Mutex::new(TopicLifecycleRegistry::open()),
             discovery: Mutex::new(DiscoveryPublication::Unpublished),
             discovery_update: AsyncMutex::new(()),
@@ -355,9 +355,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.peer_subscriptions
     }
 
-    pub(super) const fn topic_sequences_ref(
-        &self,
-    ) -> &Mutex<BTreeMap<TopicSequenceKey, TopicSequence>> {
+    pub(super) const fn topic_sequences_ref(&self) -> &TopicSequences {
         &self.topic_sequences
     }
 

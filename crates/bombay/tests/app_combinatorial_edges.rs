@@ -1602,6 +1602,8 @@ mod durable_matrix {
         StopOnShutdown::new(built)
     }
 
+    const COHOSTED_PIPELINES: usize = 16;
+
     fn loyalty_hosting() -> AggregateHosting<Loyalty> {
         let capacity = EntityCapacity::new(
             NonZeroUsize::new(2).expect("positive hydration limit"),
@@ -1610,7 +1612,7 @@ mod durable_matrix {
         .expect("valid loyalty capacity");
         let directory = DirectoryConfig::new(
             NonZeroUsize::new(2).expect("power-of-two shards"),
-            NonZeroUsize::new(8).expect("positive waiters"),
+            NonZeroUsize::new(COHOSTED_PIPELINES).expect("positive waiters"),
         )
         .expect("valid loyalty directory");
         AggregateHosting::new(Loyalty)
@@ -1653,7 +1655,7 @@ mod durable_matrix {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cohosted_registration_matrix_drives_singleton_pool_durable_and_supervised_cross_calls()
     {
-        const PIPELINES: usize = 16;
+        const PIPELINES: usize = COHOSTED_PIPELINES;
 
         let started = "full co-hosted App starts cleanly";
         let mut app = within(App::begin().store(InMemoryStore::new()).open())

@@ -12,14 +12,20 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, timeout};
 
 use super::super::{
-    Activated, AdmissionFailure, EntityRuntime, Eviction, FenceFailure, LocalEntityRuntime,
-    Passivation, Residency,
+    Activated, AdmissionFailure, DepartureShield, EntityRuntime, Eviction, FenceFailure,
+    LocalEntityRuntime, Passivation, Residency,
 };
 use crate::entity::{ActivationId, DirectoryConfig, EntityId, EntityShutdown, RetirementMode};
+
+struct DelayedResidencyFlip {
+    first_read: Residency,
+    then_install: Residency,
+}
 
 #[derive(Default)]
 struct Ledger {
     residency: Mutex<HashMap<u64, Residency>>,
+    scripted_next_read: Mutex<HashMap<u64, DelayedResidencyFlip>>,
     retired: Mutex<Vec<u64>>,
     delivering: Notify,
 }
@@ -73,6 +79,16 @@ impl LocalEntityRuntime<u64, u64> for Lodgings {
     }
 
     fn residency(lease: &Room) -> Residency {
+        let scripted = lease
+            .ledger
+            .scripted_next_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&lease.id);
+        if let Some(step) = scripted {
+            lease.ledger.state(lease.id, step.then_install);
+            return step.first_read;
+        }
         lease
             .ledger
             .residency
@@ -201,7 +217,11 @@ async fn evicts_the_longest_idle_resident_of_the_shard() {
     house.move_in(7, Residency::Busy).await;
 
     for _ in 0..3 {
-        let eviction = house.runtime.inner.evict_idle(&EntityId::new(99));
+        let eviction = house.runtime.inner.evict_idle_for_waiters(
+            &EntityId::new(99),
+            1,
+            DepartureShield::ShieldPrompt,
+        );
         assert_eq!(eviction, Eviction::Begun);
         house.settle().await;
     }
@@ -224,7 +244,11 @@ async fn eviction_looks_in_other_shards() {
         .find(|id| house.first_shard(*id) != house.first_shard(1))
         .expect("ten thousand keys do not share one of eight shards");
 
-    let eviction = house.runtime.inner.evict_idle(&EntityId::new(newcomer));
+    let eviction = house.runtime.inner.evict_idle_for_waiters(
+        &EntityId::new(newcomer),
+        1,
+        DepartureShield::ShieldPrompt,
+    );
     assert_eq!(eviction, Eviction::Begun);
     house.settle().await;
 
@@ -238,7 +262,11 @@ async fn a_busy_resident_is_neither_chosen_nor_passivated() {
     let id = EntityId::new(1);
     let activation = house.activation(1);
 
-    let eviction = house.runtime.inner.evict_idle(&EntityId::new(2));
+    let eviction = house.runtime.inner.evict_idle_for_waiters(
+        &EntityId::new(2),
+        1,
+        DepartureShield::ShieldPrompt,
+    );
     assert_eq!(eviction, Eviction::NoneIdle);
     let refused = house.runtime.inner.passivate_if_idle(&id, activation);
     assert_eq!(refused, Passivation::Busy);
@@ -294,15 +322,212 @@ async fn a_command_on_its_way_keeps_its_resident() {
     let waiting = tokio::spawn(async move { runtime.admit((), EntityId::new(1), 2).await });
     house.ledger.delivering.notified().await;
 
-    let eviction = house.runtime.inner.evict_idle(&EntityId::new(9));
+    let eviction = house.runtime.inner.evict_idle_for_waiters(
+        &EntityId::new(9),
+        1,
+        DepartureShield::ShieldPrompt,
+    );
     assert_eq!(eviction, Eviction::NoneIdle);
 
     house.door.add_permits(1);
     let admitted = waiting.await.expect("the caller is not cancelled");
     assert!(matches!(admitted, Ok(())));
     house.settle().await;
-    let eviction = house.runtime.inner.evict_idle(&EntityId::new(9));
+    let eviction = house.runtime.inner.evict_idle_for_waiters(
+        &EntityId::new(9),
+        1,
+        DepartureShield::ShieldPrompt,
+    );
     assert_eq!(eviction, Eviction::Begun);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_draining_resident_reports_eviction_underway_and_evicts_second_slot_for_second_waiter() {
+    let house = House::new(8, Semaphore::MAX_PERMITS);
+    let base = Instant::now();
+    house.move_in(1, Residency::Busy).await;
+    house
+        .move_in(
+            2,
+            Residency::Idle {
+                since: base + Duration::from_secs(1),
+            },
+        )
+        .await;
+    house
+        .move_in(
+            3,
+            Residency::Idle {
+                since: base + Duration::from_secs(2),
+            },
+        )
+        .await;
+    let newcomer = (4..10_000)
+        .find(|id| house.first_shard(*id) != house.first_shard(2))
+        .expect("ten thousand keys do not share one of eight shards");
+
+    let begun = house.runtime.passivate(&EntityId::new(2));
+    assert_eq!(begun, Passivation::Begun);
+    // For a single waiter (`waiters = 1`), slot 2's departure already covers the slot
+    // during the initial grace window without needlessly evicting idle resident 3.
+    let first_waiter = house.runtime.inner.evict_idle_for_waiters(
+        &EntityId::new(newcomer),
+        1,
+        DepartureShield::ShieldPrompt,
+    );
+    assert_eq!(first_waiter, Eviction::Underway);
+    // Once the grace window expires (`EvictUnshielded`) or a second waiter queues
+    // (`waiters = 2`), idle resident 3 is evicted immediately.
+    let second_waiter = house.runtime.inner.evict_idle_for_waiters(
+        &EntityId::new(newcomer),
+        2,
+        DepartureShield::ShieldPrompt,
+    );
+    assert_eq!(second_waiter, Eviction::Begun);
+
+    house.settle().await;
+    let mut retired = house.ledger.retired();
+    retired.sort_unstable();
+    assert_eq!(retired, [2, 3]);
+    let post_settle = house.runtime.inner.evict_idle_for_waiters(
+        &EntityId::new(newcomer),
+        1,
+        DepartureShield::ShieldPrompt,
+    );
+    assert_eq!(post_settle, Eviction::NoneIdle);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unshielded_eviction_bypasses_slow_departing_resident_to_evict_idle_sibling() {
+    let house = House::new(1, Semaphore::MAX_PERMITS);
+    house
+        .move_in(
+            1,
+            Residency::Idle {
+                since: Instant::now(),
+            },
+        )
+        .await;
+    house
+        .move_in(
+            2,
+            Residency::Idle {
+                since: Instant::now() + Duration::from_secs(1),
+            },
+        )
+        .await;
+
+    assert_eq!(
+        house.runtime.passivate(&EntityId::new(1)),
+        Passivation::Begun
+    );
+    assert_eq!(
+        house.runtime.inner.evict_idle_for_waiters(
+            &EntityId::new(99),
+            1,
+            DepartureShield::ShieldPrompt,
+        ),
+        Eviction::Underway
+    );
+    assert_eq!(
+        house.runtime.inner.evict_idle_for_waiters(
+            &EntityId::new(99),
+            1,
+            DepartureShield::EvictUnshielded,
+        ),
+        Eviction::Begun
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn busy_draining_resident_does_not_block_evicting_idle_sibling() {
+    let house = House::new(1, Semaphore::MAX_PERMITS);
+    house.move_in(1, Residency::Busy).await;
+    house
+        .move_in(
+            2,
+            Residency::Idle {
+                since: Instant::now(),
+            },
+        )
+        .await;
+
+    // Public `passivate` begins draining resident 1 even while it is busy.
+    let begun = house.runtime.passivate(&EntityId::new(1));
+    assert_eq!(begun, Passivation::Begun);
+
+    // Resident 1 is `LeavingBusy`, so a newcomer (`waiters = 1`) must still
+    // evict idle resident 2 rather than stalling behind resident 1's busy turn.
+    let evicted = house.runtime.inner.evict_idle_for_waiters(
+        &EntityId::new(99),
+        1,
+        DepartureShield::ShieldPrompt,
+    );
+    assert_eq!(evicted, Eviction::Begun);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn candidate_race_rescans_and_evicts_newly_idle_sibling_or_reports_underway() {
+    let house = House::new(1, Semaphore::MAX_PERMITS);
+    let now = Instant::now();
+    house.move_in(1, Residency::Idle { since: now }).await;
+    house.move_in(2, Residency::CompletingTurn).await;
+    // Pass 1: slot 1 reads `Idle` (selected as candidate) and flips to `Busy`
+    // (losing `passivate_if_idle(&1)`), while slot 2 remains `CompletingTurn`
+    // across rescans -> `Eviction::Underway`.
+    house
+        .ledger
+        .scripted_next_read
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            1,
+            DelayedResidencyFlip {
+                first_read: Residency::Idle { since: now },
+                then_install: Residency::Busy,
+            },
+        );
+    assert_eq!(
+        house.runtime.inner.evict_idle_for_waiters(
+            &EntityId::new(3),
+            1,
+            DepartureShield::ShieldPrompt,
+        ),
+        Eviction::Underway
+    );
+
+    // Pass 2: slot 1 reads `Idle` -> `Busy` (losing `passivate_if_idle(&1)`),
+    // while slot 2 flips `CompletingTurn` -> `Idle` -> bounded rescan evicts slot 2 immediately!
+    house.ledger.state(1, Residency::Idle { since: now });
+    {
+        let mut scripted = house
+            .ledger
+            .scripted_next_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        scripted.insert(
+            1,
+            DelayedResidencyFlip {
+                first_read: Residency::Idle { since: now },
+                then_install: Residency::Busy,
+            },
+        );
+        scripted.insert(
+            2,
+            DelayedResidencyFlip {
+                first_read: Residency::CompletingTurn,
+                then_install: Residency::Idle { since: now },
+            },
+        );
+    }
+    assert_eq!(
+        house.runtime.inner.evict_idle_for_waiters(
+            &EntityId::new(3),
+            1,
+            DepartureShield::ShieldPrompt,
+        ),
+        Eviction::Begun
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

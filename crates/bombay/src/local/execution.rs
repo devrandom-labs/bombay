@@ -85,6 +85,12 @@ impl<E> ActivationTasks<E> {
         self
     }
 
+    pub(crate) fn mark_turn_epilogue(&self) {
+        if let Some(resident) = &self.resident {
+            resident.mark_turn_epilogue();
+        }
+    }
+
     pub(crate) fn signal_retirement(&mut self) {
         if let Some(pipes) = self.pipes.as_mut() {
             pipes.signal_retirement();

@@ -460,17 +460,17 @@ impl<Outcome> Progress<Outcome> {
 struct Completion<Port: DurablePort> {
     progress: Progress<Port::Outcome>,
     reply: Option<Reply<ReplyOf<Port>>>,
+    drop_cause: Option<InterruptedBy>,
 }
 
 impl<Port: DurablePort> Completion<Port> {
-    fn finish(&mut self, update: SessionUpdate<Port::Session>) -> SessionUpdate<Port::Session> {
-        let update = if matches!(self.progress.submission, Submission::Settled(_)) {
+    fn prepare(&mut self, update: SessionUpdate<Port::Session>) -> SessionUpdate<Port::Session> {
+        self.drop_cause = Some(InterruptedBy::ReturnedWithoutOutcome);
+        if matches!(self.progress.submission, Submission::Settled(_)) {
             update
         } else {
             SessionUpdate::Drain
-        };
-        self.publish(InterruptedBy::ReturnedWithoutOutcome);
-        update
+        }
     }
 
     fn publish(&mut self, cause: InterruptedBy) {
@@ -482,7 +482,8 @@ impl<Port: DurablePort> Completion<Port> {
 
 impl<Port: DurablePort> Drop for Completion<Port> {
     fn drop(&mut self) {
-        self.publish(InterruptedBy::TaskLost);
+        let cause = self.drop_cause.take().unwrap_or(InterruptedBy::TaskLost);
+        self.publish(cause);
     }
 }
 
@@ -500,12 +501,22 @@ struct Admission {
     _released: oneshot::Sender<()>,
 }
 
+struct MarkEpilogueOnDrop(Arc<crate::local::ingress::ResidentActivity>);
+
+impl Drop for MarkEpilogueOnDrop {
+    fn drop(&mut self) {
+        self.0.mark_turn_epilogue();
+    }
+}
+
 struct DurableJob<Port: DurablePort> {
+    // Field drop order ensures unwind or cancellation releases `in_flight` and
+    // marks turn epilogue before `completion` publishes to the caller, and
+    // disposes any orphan session before `_admission` releases.
+    in_flight: Option<crate::local::ingress::InFlightWorkGuard>,
+    _epilogue_on_drop: MarkEpilogueOnDrop,
     completion: Completion<Port>,
     handoff: Handoff<Returned<Port::Session>>,
-    _in_flight: crate::local::ingress::InFlightWorkGuard,
-    // Field order keeps publication and orphan disposal ahead of release,
-    // including when the detached task unwinds or is itself dropped.
     _admission: Admission,
 }
 
@@ -558,16 +569,19 @@ where
                     scans: work.scans.clone(),
                 },
                 reply: Some(reply),
+                drop_cause: None,
             };
             let (returned, waiting) = oneshot::channel();
             let (claimed, claiming) = oneshot::channel();
             let (released, releasing) = oneshot::channel();
             let handoff = Arc::new(Mutex::new(None));
             let in_flight = work.begin_in_flight_work();
+            let epilogue_activity = work.activity_clone();
             let mut job = DurableJob {
+                in_flight: Some(in_flight),
+                _epilogue_on_drop: MarkEpilogueOnDrop(Arc::clone(&epilogue_activity)),
                 completion,
                 handoff: Handoff(Arc::clone(&handoff)),
-                _in_flight: in_flight,
                 _admission: Admission {
                     _permit: permit,
                     _released: released,
@@ -582,16 +596,22 @@ where
                 .await;
                 match result {
                     Ok(update) => {
-                        let update = job.completion.finish(update);
+                        let update = job.completion.prepare(update);
                         *job.handoff.0.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(Returned { activation, update });
+                        drop(job.in_flight.take());
+                        epilogue_activity.mark_turn_epilogue();
                         if returned.send(()).is_ok() {
                             let _claimed = claiming.await;
                         }
+                        job.completion
+                            .publish(InterruptedBy::ReturnedWithoutOutcome);
                         drop(job);
                     }
                     Err(payload) => {
                         let cause = Arc::new(DurablePanic(Mutex::new(payload)));
+                        drop(job.in_flight.take());
+                        epilogue_activity.mark_turn_epilogue();
                         job.completion
                             .publish(InterruptedBy::Panic(Arc::clone(&cause)));
                         resume_unwind(Box::new(cause));

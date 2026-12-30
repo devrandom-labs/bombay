@@ -130,6 +130,12 @@ where
         self
     }
 
+    pub(crate) fn mark_turn_epilogue(&self) {
+        if let Some(tasks) = &self.activation_tasks {
+            tasks.mark_turn_epilogue();
+        }
+    }
+
     fn with_parent<Parent>(
         self,
         parent_reports: Parent,

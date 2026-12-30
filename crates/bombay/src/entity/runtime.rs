@@ -39,7 +39,7 @@ mod shutdown;
 use dispatch::DispatchWait;
 #[cfg(feature = "durable")]
 pub(super) use durable_work::{DrainRequest, DurableFamilyControl, FamilyJobs};
-pub(super) use eviction::Eviction;
+pub(super) use eviction::{DepartureShield, Eviction};
 #[cfg(feature = "durable")]
 pub(crate) use receptionist::EntityReceptionist;
 
@@ -96,6 +96,10 @@ pub(crate) enum EntityStanding {
 pub enum Residency {
     /// Work is queued or running, or the port does not measure activity.
     Busy,
+    /// Reply publication observed unit in-flight work count and marked the slot as
+    /// finishing its turn epilogue; capacity waiters await turn completion rather
+    /// than refusing immediately, while passivation still checks work under lock.
+    CompletingTurn,
     /// Nothing is queued or running.
     Idle {
         /// When the last work ended.
@@ -165,6 +169,10 @@ pub trait LocalEntityRuntime<I, C>: Send + Sync + 'static {
     fn residency(_lease: &Self::Lease) -> Residency {
         Residency::Busy
     }
+
+    /// Notify any capacity waiter that a slot finished activating, delivering,
+    /// retiring, or closing admission.
+    fn residency_changed(&self) {}
 
     /// Prepare and transactionally activate an exact incarnation.
     fn activate(
@@ -698,12 +706,14 @@ where
                                 lease: activated.lease,
                             });
                             runtime.interpret_slot(id, slot);
+                            runtime.port.residency_changed();
                         }
                         Ok(Err(error)) => {
                             // Install all original command returns before a consuming
                             // user diagnostic callback can fail.
                             slot.submit_owned(SlotEvent::ActivationFailed { activation_id });
                             runtime.interpret_slot(DirectoryArc::clone(&id), slot);
+                            runtime.port.residency_changed();
                             runtime
                                 .port
                                 .activation_failed((*id).clone(), activation_id, error);
@@ -713,6 +723,7 @@ where
                             // panic, which family shutdown reports.
                             slot.submit_owned(SlotEvent::ActivationFailed { activation_id });
                             runtime.interpret_slot(id, slot);
+                            runtime.port.residency_changed();
                             resume_unwind(payload);
                         }
                     }
@@ -731,16 +742,13 @@ where
                         command,
                         notice,
                     } = pending;
-                    let failure = match runtime
+                    let delivered = match runtime
                         .port
                         .deliver(endpoint, origin.clone(), command)
                         .await
                     {
-                        Ok(()) => {
-                            notice.settle(Ok(()));
-                            None
-                        }
-                        Err(command) => Some(FailedDelivery {
+                        Ok(()) => Ok(notice),
+                        Err(command) => Err(FailedDelivery {
                             dispatch_id,
                             command: PendingCommand {
                                 origin,
@@ -749,18 +757,38 @@ where
                             },
                         }),
                     };
-                    if let Some(slot) = slot {
-                        slot.submit_owned(SlotEvent::DeliveryResolved {
-                            activation_id,
-                            failure,
-                        });
-                        runtime.interpret_slot(id, slot);
-                    } else if let Some(FailedDelivery {
-                        dispatch_id,
-                        command: pending,
-                    }) = failure
-                    {
-                        Self::reject(dispatch_id, pending, Refusal::Unavailable);
+                    match (slot, delivered) {
+                        (Some(slot), Ok(notice)) => {
+                            slot.submit_owned(SlotEvent::DeliveryResolved {
+                                activation_id,
+                                failure: None,
+                            });
+                            runtime.interpret_slot(id, slot);
+                            runtime.port.residency_changed();
+                            notice.settle(Ok(()));
+                        }
+                        (Some(slot), Err(failure)) => {
+                            slot.submit_owned(SlotEvent::DeliveryResolved {
+                                activation_id,
+                                failure: Some(failure),
+                            });
+                            runtime.interpret_slot(id, slot);
+                            runtime.port.residency_changed();
+                        }
+                        (None, Ok(notice)) => {
+                            runtime.port.residency_changed();
+                            notice.settle(Ok(()));
+                        }
+                        (
+                            None,
+                            Err(FailedDelivery {
+                                dispatch_id,
+                                command: pending,
+                            }),
+                        ) => {
+                            Self::reject(dispatch_id, pending, Refusal::Unavailable);
+                            runtime.port.residency_changed();
+                        }
                     }
                 });
             }
@@ -869,6 +897,7 @@ where
         });
         slot.complete_retirement(mode);
         self.interpret_slot(id, slot);
+        self.port.residency_changed();
     }
 
     fn spawn_owned(self: &Arc<Self>, task: impl Future<Output = ()> + Send + 'static) {
