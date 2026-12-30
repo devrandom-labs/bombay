@@ -99,7 +99,7 @@ pub use answer::{
 pub use batch_pool::{BatchCalls, BatchPooled, BatchedCall};
 pub use circuit_breaker::{
     BreakerAdmitError, BreakerCompletion, BreakerHosting, BreakerHostingError, BreakerPermit,
-    BreakerRef, BreakerReportError, BreakerSendError, MAX_BREAKER_DURATION,
+    BreakerRef, BreakerReportError, BreakerSendError, BreakerTrySendError, MAX_BREAKER_DURATION,
 };
 pub use dynamic_supervisor::{
     ChildNotReady, DynamicStopError, DynamicSupervisorError, DynamicSupervisorPolicy,

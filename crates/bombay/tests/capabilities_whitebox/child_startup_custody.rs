@@ -248,7 +248,8 @@ mailbox_capacity: MailboxCapacity::default(),
             ActorRetirementReport::new(
                 RetirementAssessment::Established,
                 ActorFailureAssessment::FailuresFound
-            ),
+            )
+            .with_unrecovered_failures(ActorFailureAssessment::FailuresFound),
             "the committed ledger joins cleanly; the never-acknowledged pending startup joins as an abandoned binding"
         );
         assert!(retirement.retirement_failures.is_empty());
@@ -410,7 +411,8 @@ fn pending_creation_cancellation_joins_the_raw_startup_into_the_descendant_repor
         ActorRetirementReport::new(
             RetirementAssessment::Established,
             ActorFailureAssessment::FailuresFound
-        ),
+        )
+        .with_unrecovered_failures(ActorFailureAssessment::FailuresFound),
         "raw startup report lost its known joined failure assessment"
     );
     assert!(retirement.retirement_failures.is_empty());
@@ -540,7 +542,8 @@ fn quiet_startup_keeps_failure_assessment_without_a_native_failure_row() {
         ActorRetirementReport::new(
             RetirementAssessment::Established,
             ActorFailureAssessment::FailuresFound
-        ),
+        )
+        .with_unrecovered_failures(ActorFailureAssessment::FailuresFound),
         "the quiet rejected startup keeps its failure assessment beside the joined sibling"
     );
     assert!(capability_failures.is_empty());
@@ -737,7 +740,8 @@ fn normal_native_startup_failure_retains_original_join_error_without_a_definitio
         ActorRetirementReport::new(
             RetirementAssessment::NotEstablished,
             ActorFailureAssessment::FailuresFound
-        ),
+        )
+        .with_unrecovered_failures(ActorFailureAssessment::FailuresFound),
         "the native startup task failure enters the creator's joined report"
     );
     assert!(retirement.retirement_failures.is_empty());

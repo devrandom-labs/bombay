@@ -115,34 +115,6 @@ pub(crate) enum NodeVitalSigns {
     },
 }
 
-/// Whether a supervisor root recovered every observed descendant failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FailureContainment {
-    ContainedBySupervision,
-    Uncontained,
-}
-
-impl NodeVitalSigns {
-    pub(crate) fn containment(&self) -> FailureContainment {
-        let contained = match self {
-            Self::Plain(_) => false,
-            Self::Roster { signs, .. } => signs
-                .roles()
-                .iter()
-                .all(super::vital_signs::RoleVitalSigns::admits),
-            Self::Pool { signs, .. } => signs.unrecovered_stops.load(Ordering::Acquire) == 0,
-            Self::Dynamic { signs, .. } => {
-                signs.unrecovered_keys.load(Ordering::Acquire) == 0
-                    && signs.permanently_unrecovered.read() == 0
-            }
-        };
-        if contained {
-            FailureContainment::ContainedBySupervision
-        } else {
-            FailureContainment::Uncontained
-        }
-    }
-}
 /// One entity family as the application reports it.
 #[derive(Clone)]
 pub(crate) struct FamilyNode {
@@ -771,7 +743,7 @@ impl RetirementPass {
             },
             (Ok(_) | Err(_), _, _) => OwnExecution::Faulted,
         };
-        let mut retirement = published
+        let retirement = published
             .unwrap_or_else(|| {
                 ActorRetirementReport::new(
                     RetirementAssessment::NotEstablished,
@@ -779,12 +751,6 @@ impl RetirementPass {
                 )
             })
             .with_unrecovered_failures(custody_failures);
-        if retirement.failures() == ActorFailureAssessment::FailuresFound
-            && matches!(running.node.containment(), FailureContainment::Uncontained)
-        {
-            retirement =
-                retirement.with_unrecovered_failures(ActorFailureAssessment::FailuresFound);
-        }
         let notifications = notifications.unwrap_or_else(|error| ActorNotificationReceipts {
             termination: Err(RetirementNotificationError::ReceiptClosed {
                 error: error.clone(),

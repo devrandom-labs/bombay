@@ -1270,7 +1270,8 @@ mod child_input_custody {
             ActorRetirementReport::new(
                 RetirementAssessment::Established,
                 ActorFailureAssessment::FailuresFound
-            ),
+            )
+            .with_unrecovered_failures(ActorFailureAssessment::FailuresFound),
             "the established proxy joins cleanly; the never-acknowledged pending proxy joins as an abandoned binding"
         );
         assert!(retirement.retirement_failures.is_empty());

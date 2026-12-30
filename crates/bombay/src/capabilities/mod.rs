@@ -2,6 +2,7 @@ pub use creation::{EstablishNativeChild, NativeChild, PendingChild};
 pub(crate) mod children;
 mod creation;
 mod delivery;
+mod ended_children;
 pub(crate) mod interpreters;
 pub(crate) mod observation;
 mod reports;

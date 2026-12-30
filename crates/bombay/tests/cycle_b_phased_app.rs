@@ -1015,6 +1015,150 @@ async fn admit_cancellation_before_and_after_fold_never_wedges_single_flight_bre
     let _report = retired_clean(running).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn try_succeeded_and_try_failed_retain_active_permit_on_high_lane_saturation() {
+    let mut app = App::begin()
+        .mailbox_capacity(bombay::MailboxCapacity::new(1).unwrap())
+        .open()
+        .await
+        .unwrap();
+    let breaker = app
+        .circuit_breaker(
+            BreakerHosting::new(NonZeroU32::new(2).unwrap(), Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let running = app.ready().await.unwrap();
+
+    let permit = breaker.admit().await.unwrap();
+    assert_eq!(permit.attempt(), BreakerAttempt(0));
+
+    // Fill both slots of the `MailboxCapacity(1)` -> 2-slot High lane with `CancelAdmit` before
+    // the breaker actor task polls.
+    for _ in 0..2 {
+        let mut cancelled = Box::pin(breaker.admit());
+        let first_poll = poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
+    }
+
+    let bombay::BreakerTrySendError::MailboxFull(permit) = permit.try_succeeded().unwrap_err()
+    else {
+        panic!("expected MailboxFull returning the active BreakerPermit");
+    };
+    // Active permit was retained across `MailboxFull` and can fall back to `report_succeeded()`.
+    assert_eq!(
+        permit.report_succeeded().await,
+        Ok(BreakerCompletion::Closed {
+            attempt: BreakerAttempt(0),
+        })
+    );
+
+    let fail_permit = breaker.admit().await.unwrap();
+    let second_attempt = fail_permit.attempt();
+    assert_eq!(second_attempt, BreakerAttempt(1));
+    for _ in 0..2 {
+        let mut cancelled = Box::pin(breaker.admit());
+        let first_poll = poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
+    }
+    let bombay::BreakerTrySendError::MailboxFull(fail_permit) =
+        fail_permit.try_failed().unwrap_err()
+    else {
+        panic!("expected MailboxFull returning the active BreakerPermit");
+    };
+    assert_eq!(
+        fail_permit.report_failed().await,
+        Ok(BreakerCompletion::FailureRecorded {
+            attempt: second_attempt,
+            consecutive_failures: 1,
+        })
+    );
+
+    // Consuming `succeeded()` on `MailboxFull` marks settled before drop (leaving `attempt_lease`
+    // as backstop rather than falsely queueing `Failed` on drop).
+    let lease_breaker_app = {
+        let mut second_app = App::begin()
+            .mailbox_capacity(bombay::MailboxCapacity::new(1).unwrap())
+            .open()
+            .await
+            .unwrap();
+        let lease_breaker = second_app
+            .circuit_breaker(
+                BreakerHosting::new(NonZeroU32::MIN, Duration::from_secs(5))
+                    .unwrap()
+                    .with_attempt_lease(Duration::from_millis(25))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let second_running = second_app.ready().await.unwrap();
+        let consumed = lease_breaker.admit().await.unwrap();
+        for _ in 0..2 {
+            let mut cancelled = Box::pin(lease_breaker.admit());
+            let first_poll = poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await;
+            assert!(first_poll.is_pending());
+        }
+        assert_eq!(consumed.succeeded(), Err(BreakerSendError::MailboxFull));
+        second_running
+    };
+    let _second_report = retired_clean(lease_breaker_app).await;
+
+    let reset = breaker.admit().await.unwrap();
+    assert!(reset.try_succeeded().is_ok());
+
+    let direct_fail = breaker.admit().await.unwrap();
+    assert!(direct_fail.try_failed().is_ok());
+
+    // After retirement, `try_succeeded` / `try_failed` report `Stopped`.
+    let held_after_stop_ok = breaker.admit().await.unwrap();
+    let _report = retired_clean(running).await;
+    assert!(matches!(
+        held_after_stop_ok.try_succeeded(),
+        Err(bombay::BreakerTrySendError::Stopped)
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn post_rejection_admit_drops_do_not_enqueue_high_lane_cancellations() {
+    let mut app = App::begin()
+        .mailbox_capacity(bombay::MailboxCapacity::new(1).unwrap())
+        .open()
+        .await
+        .unwrap();
+    let breaker = app
+        .circuit_breaker(
+            BreakerHosting::new(NonZeroU32::new(2).unwrap(), Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let running = app.ready().await.unwrap();
+
+    // Post-rejection `admit()` drops (after the actor already replied `Busy`) must NOT enqueue
+    // `CancelAdmit` onto the 2-slot High lane: poll two admits once, let the breaker reply `Busy`
+    // without polling those futures again, drop both WITHOUT yielding, and immediately verify the
+    // High lane still has room for `held_busy.try_succeeded()`.
+    let held_busy = breaker.admit().await.unwrap();
+    let mut rejected_one = Box::pin(breaker.admit());
+    let mut rejected_two = Box::pin(breaker.admit());
+    assert!(
+        poll_fn(|cx| Poll::Ready(rejected_one.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    assert!(
+        poll_fn(|cx| Poll::Ready(rejected_two.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    drop(rejected_one);
+    drop(rejected_two);
+    assert!(held_busy.try_succeeded().is_ok());
+
+    let _report = retired_clean(running).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn breaker_permit_drop_cancellation_and_authoritative_completion_reports() {
     let three = NonZeroU32::new(3).unwrap();

@@ -743,10 +743,12 @@ descendants that actor created.
 With `durable`, `families()` returns one `RetiredFamily` per registered
 aggregate, with its `EntityMetrics`, and `followers()` one `RetiredFollower`
 per background task that follows the store, such as a projection, a saga cursor
-or a job queue's intake, with the `FollowerEndKind` that ended it. `assessment()` combines every row into two
-answers:
-`retirement()` is `Established` or `NotEstablished`, and `failures()` is
-`NoFailuresFound`, `FailuresFound` or `Incomplete`.
+or a job queue's intake, with the `FollowerEndKind` that ended it. `assessment()` combines every row into
+`retirement()` (`Established` or `NotEstablished`), `failures()`
+(`NoFailuresFound`, `FailuresFound` or `Incomplete`), and
+`unrecovered_failures()` (`NoFailuresFound` when every recorded descendant
+failure was replaced by an established successor before retirement, or
+`FailuresFound` / `Incomplete` otherwise).
 
 Retirement is bounded. `ShutdownBudget::standard()` allows 25 s and keeps the
 last 10 s for durable families and state tables to finish the writes they
@@ -765,8 +767,8 @@ retirement evidence existed. Both errors carry the complete report.
 | Standing | Meaning |
 | --- | --- |
 | `Clean` | Everything retired and no failure was found. `shutdown()` accepts this alone |
-| `RecoveredSupervisionFailuresOnly` | Everything retired, and every failure lies below a root that was still running when shutdown asked it to stop: a supervised actor that panicked and was restarted, or a pool that replaced a failed worker |
-| `Unclean` | Anything else: an actor's own failure, a supervisor or a pool that had spent its restarts, a lost join, an abandoned root, a store follower that failed, or a faulted store |
+| `RecoveredSupervisionFailuresOnly` | Everything retired, and every recorded failure was replaced by an active supervisor before shutdown: a supervised actor that panicked and restarted, a pool that replaced a failed worker, or a `KeepEmpty` dynamic child that was replaced |
+| `Unclean` | Anything else: an actor's own failure, an unreplaced crash or failed initial child startup (such as an `.unsupervised()` pool worker, a `DynamicSupervisorPolicy::standard()` / `UnexpectedExit::Retire` child crash, a `start` / `start_ready` `init` failure, or a supervisor or pool that spent its restarts), a lost join, an abandoned root, a store follower that failed, or a faulted store |
 
 A process that an operating system signal stops accepts the second standing as
 well ([Hosting an application](#hosting-an-application)), so a panic that the
@@ -1258,10 +1260,17 @@ durations and durations above `MAX_BREAKER_DURATION`) and returns a cloneable
 - `breaker.admit().await` acquires a `BreakerPermit` (`permit.attempt()`) or
   returns `BreakerAdmitError::Rejected(BreakerRejection)` (`Busy`, `Open` or
   `Exhausted`) or `BreakerAdmitError::Stopped`. Dropping the `admit()` future
-  before it resolves cancels a still-queued request without counting a failure,
-  or immediately releases an already-granted lease.
-- `permit.succeeded()` and `permit.failed()` queue the outcome on the
-  high-priority completion lane without waiting (`Result<(), BreakerSendError>`).
+  before it resolves cancels a still-queued request on a best-effort basis
+  without counting a failure when the high-priority completion lane has
+  capacity, or immediately releases an already-granted lease via `Failed`
+  (`attempt_lease` remains the backstop under high-lane saturation).
+- `permit.try_succeeded()`, `permit.try_failed()`, `permit.succeeded()` and
+  `permit.failed()` consume the permit to queue the outcome on the high-priority
+  completion lane without waiting (`try_*` returns
+  `Result<(), BreakerTrySendError>`, returning the still-active permit inside
+  `BreakerTrySendError::MailboxFull(permit)` so callers can fall back to
+  `report_*`; `succeeded` and `failed` return `Result<(), BreakerSendError>`,
+  leaving `attempt_lease` as backstop on `MailboxFull`).
   `permit.report_succeeded().await` and `permit.report_failed().await` deliver
   the outcome and return the authoritative `BreakerCompletion` (`Closed`,
   `FailureRecorded { attempt, consecutive_failures }` or `Opened`), or
@@ -3701,7 +3710,7 @@ app.shutdown().await?;
 `BatchedCall`, `RatePolicy`, `PubSubHosting`, `PubSubRef`, `BreakerHosting`,
 `BreakerRef`, `BreakerPermit`, `BreakerAttempt`, `BreakerCompletion`,
 `BreakerRejection`, `BreakerAdmitError`, `BreakerHostingError`,
-`BreakerReportError`, `BreakerSendError`, `ShutdownStanding`, with
+`BreakerReportError`, `BreakerSendError`, `BreakerTrySendError`, `ShutdownStanding`, with
 `durable` `Decision`, `DurableState`, `DurableStateHosting`, `Entities`,
 `EntityRef`, `Hosted`, `JobDraft`, `JobQueue`, `JobQueueHosting`,
 `JobQueueSchema`, `JobSource`, `JobTimings`, `JobWorker`, `ProjectionHosting`,
@@ -3725,7 +3734,7 @@ mint `Identity` is in `bombay::identity`.
 | Method actors, calls, `Answer::then`, `Answer::pipe` | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`application/answer.rs`](../crates/bombay/src/application/answer.rs), [`application/answer/pipe.rs`](../crates/bombay/src/application/answer/pipe.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs), [`tests/app_actor_answer.rs`](../crates/bombay/tests/app_actor_answer.rs), [`tests/answer_pipe.rs`](../crates/bombay/tests/answer_pipe.rs) |
 | Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs), [`application/keyed_pool.rs`](../crates/bombay/src/application/keyed_pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs), [keyed-pool](../examples/keyed-pool/src/main.rs), [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Batching, rate limits, held calls | [`application/batch_pool.rs`](../crates/bombay/src/application/batch_pool.rs), [`application/rate_limited.rs`](../crates/bombay/src/application/rate_limited.rs), [`application/stash.rs`](../crates/bombay/src/application/stash.rs) | [`application_whitebox/`](../crates/bombay/tests/application_whitebox) |
-| Circuit breakers (`BreakerHosting`, `BreakerRef`, `BreakerPermit`, `BreakerCompletion`, `BreakerAdmitError`, `BreakerHostingError`, `BreakerReportError`, `BreakerSendError`) | [`application/circuit_breaker.rs`](../crates/bombay/src/application/circuit_breaker.rs) | [`tests/app_inspect.rs`](../crates/bombay/tests/app_inspect.rs) |
+| Circuit breakers (`BreakerHosting`, `BreakerRef`, `BreakerPermit`, `BreakerCompletion`, `BreakerAdmitError`, `BreakerHostingError`, `BreakerReportError`, `BreakerSendError`, `BreakerTrySendError`) | [`application/circuit_breaker.rs`](../crates/bombay/src/application/circuit_breaker.rs) | [`tests/app_inspect.rs`](../crates/bombay/tests/app_inspect.rs) |
 | Local IPC, subprocess ports | [`http/local_ipc.rs`](../crates/bombay/src/http/local_ipc.rs), [`ports/process.rs`](../crates/bombay/src/ports/process.rs), [`local/process_port/`](../crates/bombay/src/local/process_port/mod.rs) | [`local/process_port/tests.rs`](../crates/bombay/src/local/process_port/tests.rs) |
 | Publish and subscribe | [`application/pubsub.rs`](../crates/bombay/src/application/pubsub.rs) | [`application_whitebox/pubsub.rs`](../crates/bombay/tests/application_whitebox/pubsub.rs) |
 | Supervision | [`application/supervision.rs`](../crates/bombay/src/application/supervision.rs) | [supervision](../examples/supervision/src/main.rs) |

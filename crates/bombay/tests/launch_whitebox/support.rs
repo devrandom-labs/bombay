@@ -23,9 +23,26 @@ use crate::local::timers::LocalTimers;
 use crate::terminal::{ActorNotificationReceipts, LocalOutcome, RetirementNotificationError};
 
 use super::{
-    ActorSpace, OwnedActor, OwnedTask, ReportedTask, RootActor, SpawnError, spawn_local_with,
-    spawn_owned_entity_with,
+    ActorSpace, LocalRetirement, OwnedActor, OwnedTask, ReportedTask, RootActor, SpawnError,
+    spawn_local_with, spawn_owned_entity_with,
 };
+use crate::termination::TerminationPublication;
+
+impl<B> LocalRetirement<B>
+where
+    B: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+{
+    pub(crate) fn new(
+        termination: TerminationPublication<MailAddr>,
+        termination_notification: oneshot::Sender<Result<(), RetirementNotificationError>>,
+    ) -> Self {
+        Self {
+            termination,
+            termination_notification,
+            behavior: core::marker::PhantomData,
+        }
+    }
+}
 
 impl<B, Descendants> OwnedTask<B, Descendants>
 where

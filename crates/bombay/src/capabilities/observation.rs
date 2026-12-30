@@ -82,8 +82,8 @@ where
                     Some(ChildAuthority::Ended(child)) => {
                         self.inject_control_event::<_, Path>(CreationResolved::installed(
                             request.creation,
-                            child.kind,
-                            child.address,
+                            child.kind(),
+                            child.address(),
                         ));
                         ItemSettlement::Accepted(())
                     }
@@ -371,7 +371,7 @@ where
                     Some(ChildAuthority::Ended(child)) => {
                         if !self
                             .observations
-                            .admit_child_shutdown::<Path>(child.address)
+                            .admit_child_shutdown::<Path>(child.address())
                         {
                             break 'settlement ItemSettlement::Rejected {
                                 item: request,

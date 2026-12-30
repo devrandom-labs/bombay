@@ -1,10 +1,13 @@
+pub(crate) use super::ended_children::{
+    ChildFailureStanding, ChildStopVisibility, EndedChild, EndedChildren,
+};
 use crate::address::MailAddr;
 use crate::capabilities::NativeChild;
 use crate::launch::{OwnedTask, ReportedTask};
 use crate::local::endpoint::ActorRef;
 use crate::local::endpoint::ActorSpace;
 use crate::local::environment::{LocalActivationRejection, PrivateCommitment};
-use crate::observe::{Observation, pair};
+use crate::observe::Observation;
 use crate::terminal::{LocalOutcome, OwnExecution, RetirementNotificationError};
 use crate::termination::{Termination, termination_failed};
 use crate::topology::{FindSpace, ResolveSpaces, TargetProtocols};
@@ -155,7 +158,7 @@ where
     type Child = Child;
     fn creation_at(&self, id: CreationId) -> Option<ChildAuthority<'_, Child>> {
         let Some(binding) = self.creations.get(&id) else {
-            return self.ended.children.get(&id).map(ChildAuthority::Ended);
+            return self.ended.get(id).map(ChildAuthority::Ended);
         };
         Some(match binding {
             CreationBinding::Established {
@@ -244,7 +247,7 @@ where
 {
     pub(crate) creations: &'a mut HashMap<CreationId, CreationBinding<Child>>,
     pub(crate) creation_order: &'a mut VecDeque<CreationId>,
-    pub(crate) ended: &'a EndedChildren,
+    pub(crate) ended: &'a mut EndedChildren,
     pub(crate) actors: ActorSpace<Child::Protocol>,
 }
 
@@ -283,7 +286,7 @@ where
         CreationNamespace {
             creations: &mut self.creations,
             creation_order: &mut self.creation_order,
-            ended: &self.ended,
+            ended: &mut self.ended,
             actors: self.actors.clone(),
         }
     }
@@ -452,7 +455,7 @@ where
         let Some(owner) = bindings.as_mut() else {
             return;
         };
-        *descendant_report = descendant_report.combine(owner.ended.report);
+        *descendant_report = descendant_report.combine(owner.ended.report());
         for binding in owner.creations.values() {
             if let CreationBinding::StartupRejected {
                 retirement_report, ..
@@ -492,9 +495,13 @@ where
             let binding = owner.take_next_retirement();
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(binding))) {
                 retirement_failures.push(payload);
-                *descendant_report =
-                    descendant_report.with_failures(ActorFailureAssessment::FailuresFound);
+                *descendant_report = descendant_report
+                    .with_unrecovered_failures(ActorFailureAssessment::FailuresFound);
             }
+        }
+        if owner.ended.has_unrecovered_failures() {
+            *descendant_report =
+                descendant_report.with_unrecovered_failures(ActorFailureAssessment::FailuresFound);
         }
         Tail::receive_retirement(&mut owner.tail, descendant_report, retirement_failures).await;
         if owner.tail.is_none() {
@@ -549,6 +556,7 @@ where
             .creation_order
             .pop_front()
             .expect("the borrowed creation row remains ordered");
+        self.ended.forget_row(id);
         self.creations
             .remove(&id)
             .expect("the borrowed creation row remains installed")
@@ -574,7 +582,7 @@ where
         if task.as_ref().is_some_and(|task| !task.is_finished()) {
             return EndedCustody::Unjoined;
         }
-        let mut report = self.ended.report;
+        let mut report = self.ended.report();
         let joined = unconstrained(self.receive_child_retirement(id, &mut report)).now_or_never();
         if joined.flatten().is_none() {
             return EndedCustody::Unjoined;
@@ -595,15 +603,10 @@ where
         if receipts.has_failures() {
             return EndedCustody::Settled;
         }
-        self.ended.report = report;
-        self.ended.children.insert(
-            id,
-            EndedChild {
-                kind: *kind,
-                address: endpoint.address(),
-                termination,
-            },
-        );
+        self.ended.set_report(report);
+        self.ended
+            .record_ended(id, EndedChild::new(*kind, endpoint.address(), termination));
+        self.ended.forget_row(id);
         drop(row.remove());
         self.creation_order.retain(|owned| *owned != id);
         EndedCustody::Settled
@@ -649,7 +652,14 @@ where
                         ActorFailureAssessment::Incomplete,
                     )
                 });
-                *descendant_report = descendant_report.combine(report);
+                *descendant_report = descendant_report.combine(ActorRetirementReport::new(
+                    report.retirement(),
+                    report.failures(),
+                ));
+                if report.unrecovered_failures() == ActorFailureAssessment::Incomplete {
+                    *descendant_report = descendant_report
+                        .with_unrecovered_failures(ActorFailureAssessment::Incomplete);
+                }
                 if matches!(joined, Some(Err(_) | Ok(Err(_))))
                     || matches!(notifications, Some(Err(_)))
                     || matches!(notifications, Some(Ok(receipts)) if receipts.has_failures())
@@ -657,16 +667,19 @@ where
                     *descendant_report = descendant_report
                         .with_unrecovered_failures(ActorFailureAssessment::FailuresFound);
                 }
-                if *stop_visibility == ChildStopVisibility::UnobservedByCreator
-                    && (!matches!(own, Some(OwnExecution::Orderly))
-                        || endpoint
-                            .termination_observation()
-                            .try_get()
-                            .is_none_or(|termination| termination_failed(&termination)))
-                {
-                    *descendant_report = descendant_report
-                        .with_unrecovered_failures(ActorFailureAssessment::FailuresFound);
-                }
+                let child_failed = !matches!(own, Some(OwnExecution::Orderly))
+                    || report.unrecovered_failures() == ActorFailureAssessment::FailuresFound
+                    || endpoint
+                        .termination_observation()
+                        .try_get()
+                        .is_none_or(|termination| termination_failed(&termination));
+                let standing = if child_failed {
+                    ChildFailureStanding::Failed
+                } else {
+                    ChildFailureStanding::NoFailure
+                };
+                let visibility = *stop_visibility;
+                self.ended.note_retired(id, visibility, standing);
             }
             CreationBinding::RetiringStartup { custody } => {
                 let StartupRetirement {
@@ -763,45 +776,6 @@ pub(crate) enum EndedCustody {
     Unjoined,
 }
 
-/// What a creator may still ask about a child whose task it already joined.
-pub(crate) struct EndedChild {
-    pub(crate) kind: CreationKind,
-    pub(crate) address: MailAddr,
-    termination: Termination<MailAddr>,
-}
-
-impl EndedChild {
-    pub(crate) fn termination_observation(&self) -> Observation<Termination<MailAddr>> {
-        let (publisher, observation) = pair();
-        publisher.complete(self.termination);
-        observation
-    }
-}
-
-/// The cleanly joined children of one occurrence and their combined report.
-pub(crate) struct EndedChildren {
-    children: HashMap<CreationId, EndedChild>,
-    report: ActorRetirementReport,
-}
-
-impl EndedChildren {
-    pub(crate) fn contains(&self, id: CreationId) -> bool {
-        self.children.contains_key(&id)
-    }
-}
-
-impl Default for EndedChildren {
-    fn default() -> Self {
-        Self {
-            children: HashMap::new(),
-            report: ActorRetirementReport::new(
-                RetirementAssessment::Established,
-                ActorFailureAssessment::NoFailuresFound,
-            ),
-        }
-    }
-}
-
 /// Raw task custody of one child whose startup did not reach its binding.
 pub(crate) struct StartupRetirement<Child>
 where
@@ -819,14 +793,6 @@ where
 {
     pub(crate) control: ControlSender<Child::Event>,
     pub(crate) task: OwnedTask<Child, ()>,
-}
-
-/// Whether a child's stop was delivered to its creator's active behavior
-/// before the creator itself began retiring.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ChildStopVisibility {
-    UnobservedByCreator,
-    ObservedByCreator,
 }
 
 pub(crate) enum CreationBinding<Child>
@@ -1054,7 +1020,8 @@ mod tests {
             ActorRetirementReport::new(
                 RetirementAssessment::NotEstablished,
                 ActorFailureAssessment::FailuresFound
-            ),
+            )
+            .with_unrecovered_failures(ActorFailureAssessment::FailuresFound),
             "the inert later child is incomplete; only the disposal panic supplies a found failure"
         );
         assert_eq!(later.actor.termination().await, Err(Crash::Cancelled));

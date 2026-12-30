@@ -109,8 +109,9 @@ impl OwnExecution {
 pub enum ShutdownStanding {
     /// Everything retired and no failure was recorded.
     Clean,
-    /// Everything retired, and every recorded failure was contained below an actor that
-    /// itself ended in order: a supervisor restarted or stopped the child that failed.
+    /// Everything retired, and every recorded descendant failure was replaced by an
+    /// established successor under an active supervisor that itself ended in order (an
+    /// unreplaced child crash or failed initial child startup stands [`Self::Unclean`]).
     RecoveredSupervisionFailuresOnly,
     /// Something failed without being contained, or did not establish its retirement.
     Unclean,
@@ -362,9 +363,10 @@ impl RetiredActor {
     ///
     /// [`ShutdownStanding::RecoveredSupervisionFailuresOnly`] when this actor still ran
     /// when shutdown asked it to stop and then stopped in order, both notifications were
-    /// published and its subtree retired, yet a descendant recorded a failure: the failure
-    /// never left the subtree. A supervisor or pool that spent its restarts ended before
-    /// shutdown asked, so its row is unclean.
+    /// published and its subtree retired, and every failed descendant had been replaced by an
+    /// established successor before shutdown (so [`ActorRetirementReport::unrecovered_failures`]
+    /// is [`ActorFailureAssessment::NoFailuresFound`]). A supervisor or pool that spent its
+    /// restarts, or left a failed child unreplaced, stands [`ShutdownStanding::Unclean`].
     #[must_use]
     pub fn standing(&self) -> ShutdownStanding {
         if self.join_error.is_some()

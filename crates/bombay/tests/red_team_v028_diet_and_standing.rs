@@ -1651,6 +1651,227 @@ async fn red_witness_loop2_supervised_restart_interrupted_mid_prepare_by_sigterm
     );
 }
 
+#[derive(Clone, Copy)]
+enum AfterFailedReplace {
+    LeaveUnreplaced,
+    RecoverWithHealthy,
+}
+#[derive(Clone, Copy)]
+enum RawDynamicInit {
+    PanicOnInit,
+    ReadyThenNormalStop,
+    ReadyThenPanic,
+}
+
+struct RawDynamicChild(RawDynamicInit);
+
+impl BehaviorBase for RawDynamicChild {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl Behavior for RawDynamicChild {
+    type Protocol = MessageProtocol<MailAddr, ()>;
+    type Event = bombay::behavior::User<MailAddr, ()>;
+    type Sends = bombay::behavior::NoSends;
+    type Ph = Never;
+    type Error = Never;
+    type Birth = bombay::behavior::NoBirths;
+
+    fn init(&mut self, _: InitializationTurn) -> bombay::behavior::BehaviorActed<Self> {
+        match self.0 {
+            RawDynamicInit::PanicOnInit => panic!("raw dynamic child panicked in init"),
+            RawDynamicInit::ReadyThenNormalStop | RawDynamicInit::ReadyThenPanic => {
+                Ok(bombay::behavior::Actions::cont())
+            }
+        }
+    }
+
+    fn transition(
+        &mut self,
+        _: ActiveTurn,
+        _: Self::Event,
+    ) -> bombay::behavior::BehaviorActed<Self> {
+        match self.0 {
+            RawDynamicInit::ReadyThenPanic => panic!("raw dynamic child panicked in turn"),
+            RawDynamicInit::PanicOnInit | RawDynamicInit::ReadyThenNormalStop => {
+                Ok(bombay::behavior::Actions::stop())
+            }
+        }
+    }
+}
+
+/// R3 Council B-2 & B-3 witness:
+/// 1. `StartOutcomeRejected` (child panics in `Behavior::init` on `start_ready`) MUST stand
+///    `Unclean` on `SIGTERM`.
+/// 2. `ReplacementFailed` (healthy child hot-replaced with an `init`-panicking child) MUST stand
+///    `Unclean` on `SIGTERM`, unless a subsequent healthy replacement succeeds.
+/// 3. A raw behavior child exiting cleanly (`Ok(Actions::stop())` -> `Ok(Exit::Normal)`) MUST NOT
+///    poison `ShutdownStanding::RecoveredSupervisionFailuresOnly` of a recovered sibling crash.
+#[bombay::test(worker_threads = 2)]
+async fn r3_witness_dynamic_supervisor_init_panics_and_normal_exits_preserve_exact_standing() {
+    let mut turn = SignalTurn::take().await;
+
+    // 1. `StartOutcomeRejected` on `start_ready` -> `Unclean` on SIGTERM.
+    {
+        let mut app = App::begin().open().await.expect("open");
+        let sup = app
+            .dynamic_supervisor::<StopOnShutdown<RawDynamicChild>, u8>(
+                DynamicSupervisorPolicy::standard(),
+            )
+            .await
+            .expect("dynamic supervisor starts");
+        let app = app.ready().await.expect("ready");
+        assert!(
+            within(sup.start_ready(
+                1,
+                StopOnShutdown::new(RawDynamicChild(RawDynamicInit::PanicOnInit))
+            ))
+            .await
+            .is_err()
+        );
+        let ended = retired_by_sigterm(&mut turn, app).await;
+        assert_eq!(ended.report.standing(), ShutdownStanding::Unclean);
+    }
+
+    // 2. `ReplacementFailed` on `replace_ready` -> `Unclean` when unreplaced, and
+    //    `RecoveredSupervisionFailuresOnly` once a healthy replacement succeeds.
+    for follow_up in [
+        AfterFailedReplace::LeaveUnreplaced,
+        AfterFailedReplace::RecoverWithHealthy,
+    ] {
+        let mut app = App::begin().open().await.expect("open");
+        let sup = app
+            .dynamic_supervisor::<StopOnShutdown<RawDynamicChild>, u8>(
+                DynamicSupervisorPolicy::standard().unexpected_exit(UnexpectedExit::KeepEmpty),
+            )
+            .await
+            .expect("dynamic supervisor starts");
+        let app = app.ready().await.expect("ready");
+        let _initial = within(sup.start_ready(
+            1,
+            StopOnShutdown::new(RawDynamicChild(RawDynamicInit::ReadyThenNormalStop)),
+        ))
+        .await
+        .expect("healthy initial child starts");
+        assert!(
+            within(sup.replace_ready(
+                1,
+                StopOnShutdown::new(RawDynamicChild(RawDynamicInit::PanicOnInit)),
+            ))
+            .await
+            .is_err()
+        );
+        let expected = match follow_up {
+            AfterFailedReplace::LeaveUnreplaced => ShutdownStanding::Unclean,
+            AfterFailedReplace::RecoverWithHealthy => {
+                let _recovered = within(sup.replace_ready(
+                    1,
+                    StopOnShutdown::new(RawDynamicChild(RawDynamicInit::ReadyThenNormalStop)),
+                ))
+                .await
+                .expect("subsequent healthy replacement recovers key 1");
+                ShutdownStanding::RecoveredSupervisionFailuresOnly
+            }
+        };
+        let ended = retired_by_sigterm(&mut turn, app).await;
+        assert_eq!(ended.report.standing(), expected);
+    }
+
+    // 2b. Crashed predecessor -> failed `init` replacement -> healthy replacement recovers both.
+    {
+        let mut app = App::begin().open().await.expect("open");
+        let reader = app.supervision_tree_reader();
+        let sup = app
+            .dynamic_supervisor::<StopOnShutdown<RawDynamicChild>, u8>(
+                DynamicSupervisorPolicy::standard().unexpected_exit(UnexpectedExit::KeepEmpty),
+            )
+            .await
+            .expect("dynamic supervisor starts");
+        let app = app.ready().await.expect("ready");
+        let initial = within(sup.start_ready(
+            1,
+            StopOnShutdown::new(RawDynamicChild(RawDynamicInit::ReadyThenPanic)),
+        ))
+        .await
+        .expect("initial child starts");
+        initial.endpoint.try_send(()).expect("trigger turn panic");
+        until_supervising_root(&reader, |root| root.failures == 1).await;
+        assert!(
+            within(sup.replace_ready(
+                1,
+                StopOnShutdown::new(RawDynamicChild(RawDynamicInit::PanicOnInit)),
+            ))
+            .await
+            .is_err()
+        );
+        let _recovered = within(sup.replace_ready(
+            1,
+            StopOnShutdown::new(RawDynamicChild(RawDynamicInit::ReadyThenNormalStop)),
+        ))
+        .await
+        .expect("healthy replacement recovers crashed predecessor and failed attempt");
+        let ended = retired_by_sigterm(&mut turn, app).await;
+        assert_eq!(
+            ended.report.standing(),
+            ShutdownStanding::RecoveredSupervisionFailuresOnly
+        );
+    }
+
+    // 3. Clean `Ok(Exit::Normal)` exit on one dynamic child + recovered crash on another ->
+    //    `RecoveredSupervisionFailuresOnly` (never falsely poisoned by normal exit).
+    {
+        let mut app = App::begin().open().await.expect("open");
+        let raw_sup = app
+            .dynamic_supervisor::<StopOnShutdown<RawDynamicChild>, u8>(
+                DynamicSupervisorPolicy::standard(),
+            )
+            .await
+            .expect("raw dynamic supervisor starts");
+        let actor_sup = app
+            .dynamic_supervisor::<FragileMember<0>, u8>(
+                DynamicSupervisorPolicy::standard().unexpected_exit(UnexpectedExit::KeepEmpty),
+            )
+            .await
+            .expect("actor dynamic supervisor starts");
+        let app = app.ready().await.expect("ready");
+
+        let clean_child = within(raw_sup.start_ready(
+            1,
+            StopOnShutdown::new(RawDynamicChild(RawDynamicInit::ReadyThenNormalStop)),
+        ))
+        .await
+        .expect("clean child starts");
+        clean_child
+            .endpoint
+            .try_send(())
+            .expect("trigger clean normal stop");
+        within(async {
+            while !matches!(raw_sup.query(1).await, Ok(QueryReply::Unknown { .. })) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        let doomed = within(actor_sup.start_ready(7, FragileMember::<0> { value: 1 }))
+            .await
+            .expect("doomed starts");
+        assert!(within(doomed.actor.explode()).await.is_err());
+        let _replaced = within(actor_sup.replace_ready(7, FragileMember::<0> { value: 2 }))
+            .await
+            .expect("doomed replaced");
+
+        let ended = retired_by_sigterm(&mut turn, app).await;
+        assert_eq!(
+            ended.report.standing(),
+            ShutdownStanding::RecoveredSupervisionFailuresOnly
+        );
+    }
+}
+
 #[cfg(feature = "axum")]
 mod http_boundaries {
     use core::net::Ipv4Addr;

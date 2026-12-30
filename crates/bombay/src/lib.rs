@@ -84,8 +84,8 @@ pub use crate::application::{
 };
 pub use crate::application::{
     BreakerAdmitError, BreakerCompletion, BreakerHosting, BreakerHostingError, BreakerPermit,
-    BreakerRef, BreakerReportError, BreakerSendError, MAX_BREAKER_DURATION, PubSubError,
-    PubSubHosting, PubSubRef, PubSubSubscription, Published,
+    BreakerRef, BreakerReportError, BreakerSendError, BreakerTrySendError, MAX_BREAKER_DURATION,
+    PubSubError, PubSubHosting, PubSubRef, PubSubSubscription, Published,
 };
 pub use crate::application::{blocking, calls, time};
 pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
@@ -308,8 +308,9 @@ pub mod prelude {
     pub use crate::{
         BatchLimits, BatchedCall, BreakerAdmitError, BreakerAttempt, BreakerCompletion,
         BreakerConfigError, BreakerHosting, BreakerHostingError, BreakerPermit, BreakerRef,
-        BreakerRejection, BreakerReportError, BreakerSendError, FlowCalls, MAX_BREAKER_DURATION,
-        PubSubHosting, PubSubRef, PubSubSubscription, RatePolicy, UserPriority, calls,
+        BreakerRejection, BreakerReportError, BreakerSendError, BreakerTrySendError, FlowCalls,
+        MAX_BREAKER_DURATION, PubSubHosting, PubSubRef, PubSubSubscription, RatePolicy,
+        UserPriority, calls,
     };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub use crate::{FramedProcessPort, FramedProcessPortFactory};

@@ -379,12 +379,8 @@ fn a_report_keeps_unrecovered_failures_apart_from_contained_ones() {
     assert_eq!(unrecovered.retirement(), established);
     assert_eq!(unrecovered.failures(), found);
     assert_eq!(unrecovered.unrecovered_failures(), found);
-    assert_eq!(unrecovered, contained);
+    assert_ne!(unrecovered, contained);
     assert_ne!(unrecovered, clean);
-    assert_ne!(
-        unrecovered.unrecovered_failures(),
-        contained.unrecovered_failures()
-    );
 }
 
 #[test]

@@ -157,17 +157,11 @@ impl ActorFailureAssessment {
 /// and errors remain in the native result; this snapshot owns no stop authority.
 /// Later report-notification or parent-conversion failures do not rewrite it.
 #[must_use = "the actor retirement assessment must be inspected or explicitly discharged"]
-#[derive(Clone, Copy, Debug, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActorRetirementReport {
     retirement: RetirementAssessment,
     failures: ActorFailureAssessment,
     unrecovered_failures: ActorFailureAssessment,
-}
-
-impl PartialEq for ActorRetirementReport {
-    fn eq(&self, other: &Self) -> bool {
-        self.retirement == other.retirement && self.failures == other.failures
-    }
 }
 
 impl ActorRetirementReport {
@@ -183,9 +177,13 @@ impl ActorRetirementReport {
         self.failures
     }
 
-    /// Failures observed during task disposal, notification publication, or
-    /// retirement of a child whose stop its creator never observed while active.
-    pub(crate) const fn unrecovered_failures(self) -> ActorFailureAssessment {
+    /// Return descendant or disposal failures that were not recovered by an
+    /// established replacement child before retirement: child startup rejections
+    /// without a subsequent established replacement, failed children that were
+    /// stopped or retired without replacement, child-binding disposal panics,
+    /// notification publication failures, or unjoined task custody.
+    #[must_use]
+    pub const fn unrecovered_failures(&self) -> ActorFailureAssessment {
         self.unrecovered_failures
     }
 
@@ -338,5 +336,18 @@ mod tests {
 
         let termination = observed.wait();
         assert_eq!(termination, selected_termination);
+    }
+
+    #[test]
+    fn ended_children_termination_failed_classifies_orderly_and_faulted_exits() {
+        assert!(!super::termination_failed::<MailAddr>(&Ok(Exit::Normal)));
+        assert!(!super::termination_failed::<MailAddr>(&Ok(Exit::Collected)));
+        assert!(!super::termination_failed::<MailAddr>(&Err(
+            Crash::Cancelled
+        )));
+        assert!(super::termination_failed::<MailAddr>(&Ok(Exit::LinkDied(
+            MailAddr(7)
+        ))));
+        assert!(super::termination_failed::<MailAddr>(&Err(Crash::Panicked)));
     }
 }

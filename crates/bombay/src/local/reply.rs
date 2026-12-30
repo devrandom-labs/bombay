@@ -15,6 +15,8 @@ use behavior_actors::ReplySink;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// One caller's non-cloneable publication capability for a correlated call.
@@ -241,6 +243,21 @@ impl<Value> AwaitedReply<Value> {
     /// Wait for the interpreter's publication of the terminal answer.
     pub(crate) async fn answer<Refusal>(self) -> Result<Value, CallError<Refusal>> {
         self.observation.await.ok_or(CallError::Declined)
+    }
+
+    /// Wait for the interpreter's publication while borrowing this handle so a
+    /// cancellation guard can inspect whether an answer already arrived on drop.
+    pub(crate) async fn answer_mut<Refusal>(&mut self) -> Result<Value, CallError<Refusal>> {
+        (&mut self.observation).await.ok_or(CallError::Declined)
+    }
+
+    /// Take an already-published terminal answer via a single non-blocking poll
+    /// with [`Waker::noop`]. Must not be called again after returning `Some`.
+    pub(crate) fn try_take<Refusal>(&mut self) -> Option<Result<Value, CallError<Refusal>>> {
+        match Pin::new(&mut self.observation).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(answer) => Some(answer.ok_or(CallError::Declined)),
+            Poll::Pending => None,
+        }
     }
 }
 

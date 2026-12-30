@@ -458,8 +458,9 @@ impl Network {
     }
 
     /// `layout` with [`LinkKeepAlive::standard()`] and bounded native capacity: 64
-    /// retained queries, 16 sessions, pending links and TLS connections, an 8 KiB
-    /// batch offer and the other buffers of [`WireProfile::Standard`]. Every field stays public.
+    /// retained queries, 16 sessions, pending links, TLS connections and dialed federated
+    /// sessions ([`Self::max_dialed_sessions`]), an 8 KiB batch offer and the other
+    /// buffers of [`WireProfile::Standard`].
     #[must_use]
     pub const fn with_defaults(layout: NetworkLayout) -> Self {
         Self::with_link_keep_alive(layout, LinkKeepAlive::standard())

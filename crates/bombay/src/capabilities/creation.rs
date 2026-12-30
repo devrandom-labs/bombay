@@ -4,8 +4,8 @@ use crate::NativeHost;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::children::{
     BindActor, ChildBindings, ChildBindingsIn, ChildCreationAt, ChildStopVisibility,
-    CreationBinding, CreationNamespace, RetireChildTasks, StartupCustody, StartupRetirement,
-    record_child_creation,
+    CreationBinding, CreationNamespace, EndedChildren, RetireChildTasks, StartupCustody,
+    StartupRetirement, record_child_creation,
 };
 use crate::capabilities::reports::LocalParentReports;
 use crate::capabilities::{
@@ -173,6 +173,7 @@ where
         let PendingChild {
             creations,
             creation_order,
+            ended,
             mailbox_capacity,
             actors,
             actor_spaces,
@@ -184,6 +185,7 @@ where
         N::establish(PendingChild {
             creations,
             creation_order,
+            ended,
             mailbox_capacity,
             actors,
             actor_spaces: Arc::clone(actor_spaces.as_ref()),
@@ -204,6 +206,7 @@ where
 {
     creations: &'a mut HashMap<CreationId, CreationBinding<Child>>,
     creation_order: &'a mut VecDeque<CreationId>,
+    ended: &'a mut EndedChildren,
     actors: ActorSpace<Child::Protocol>,
     actor_spaces: Arc<N>,
     allocations: ApplicationAddresses,
@@ -438,6 +441,7 @@ where
                 .expect("raw startup retirement remains outside its waiter");
             OwnedTask::receive_finish(task, received, termination_notification).await;
             if matches!(received, Some(Err(_))) {
+                pending.ended.note_startup_failed(id, kind);
                 return ItemSettlement::Accepted(ChildCreationOutcome::Unavailable { id, kind });
             }
             let retirement_report = ActorRetirementReport::from_joined(
@@ -472,6 +476,7 @@ where
                 let (retirement_publisher, retirement) = observe::pair();
                 let task =
                     ReportedTask::report(installed.task, retirement_publisher, dispose_unread);
+                pending.ended.note_established(kind);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
@@ -549,6 +554,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::InitializationRejected {
                     creation: routed_creation(id, kind, route, behavior),
                     error,
@@ -591,6 +597,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::InitializationPanicked {
                     creation: routed_creation(id, kind, route, behavior),
                 })
@@ -641,6 +648,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::HostRejected {
                     creation: routed_creation(id, kind, route, behavior),
                     initialization,
@@ -686,6 +694,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::HostRejected {
                     creation: routed_creation(id, kind, route, behavior),
                     initialization,
@@ -744,6 +753,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::HostRejected {
                     creation: routed_creation(id, kind, route, behavior),
                     initialization,
@@ -815,6 +825,7 @@ where
         N::establish(PendingChild {
             creations,
             creation_order,
+            ended,
             actors,
             actor_spaces: self.actor_spaces.clone(),
             mailbox_capacity: self.mailbox_capacity,

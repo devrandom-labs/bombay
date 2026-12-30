@@ -39,9 +39,7 @@ use super::inspect::ActorNodeKind;
 use super::pool_job::{
     PoolJob, PoolRefusal, PoolTicket, PoolWorker, RestartPoolWorker, settle_each,
 };
-use super::pool_lifecycle::{
-    PoolObserver, RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle,
-};
+use super::pool_lifecycle::{RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle};
 use super::rate_limited::{FlowOf, RateLimited};
 use super::registration::{ActorRegistration, StartRegistration, Started, StartupRefusal};
 use super::root::{LaunchOn, Outermost, RootHost, ShutdownLane, start_root_with_host};
@@ -576,7 +574,7 @@ where
         .build();
         let signs = Arc::new(PoolVitalSigns::default());
         let pool: PoolOf<A, Ticket> = match built {
-            Ok(pool) => SettledSupervisor::new(pool, PoolObserver::new(Arc::clone(&signs))),
+            Ok(pool) => SettledSupervisor::new(pool, Arc::clone(&signs)),
             Err(rejected) => match rejected.workers.reason {},
         };
         let unread_signs = Arc::clone(&signs);
