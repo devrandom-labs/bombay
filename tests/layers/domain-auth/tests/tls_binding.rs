@@ -390,3 +390,24 @@ fn a_grant_covers_one_issuer_holder_deployment_and_scope() {
         admitted_with(&router, covered, NOW).unwrap();
     }
 }
+
+#[test]
+fn scope_labels_and_grant_signed_bytes_distinguish_protected_fields() {
+    assert_eq!(BindingScope::ClusterMember.to_string(), "cluster member");
+    assert_eq!(BindingScope::ClusterRouter.to_string(), "cluster router");
+    assert_eq!(BindingScope::FederatedPointToPoint.to_string(), "federated");
+
+    let base = grant();
+    let base_signed = base.signed_bytes().unwrap();
+    assert!(base_signed.len() > 16);
+    let re_signed = MeshAdmissionGrant {
+        signature: Bytes::from_static(b"different-signature"),
+        ..base.clone()
+    };
+    assert_eq!(re_signed.signed_bytes().unwrap(), base_signed);
+    let altered = MeshAdmissionGrant {
+        expires_at_ms: base.expires_at_ms + 1,
+        ..base
+    };
+    assert_ne!(altered.signed_bytes().unwrap(), base_signed);
+}

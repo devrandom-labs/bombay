@@ -79,6 +79,7 @@ pub(crate) use retirement::Retirement;
 pub use terminal::RetiredFamily;
 pub use terminal::{
     ActorNotificationReceipts, RetiredActor, RetirementNotificationError, ShutdownReport,
+    ShutdownStanding,
 };
 pub use termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use topology::Hosts;

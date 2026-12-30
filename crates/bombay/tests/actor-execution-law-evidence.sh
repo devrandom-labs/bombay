@@ -243,6 +243,7 @@ apply_mutation() {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 error,
             },' \
         '            Err(DriverError::Behavior(_)) => panic!("mutated Behavior failure"),'
@@ -253,6 +254,7 @@ apply_mutation() {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 error,
             },' \
         '            Err(DriverError::Activation(_)) => panic!("mutated activation failure"),'
@@ -263,6 +265,7 @@ apply_mutation() {
                 behavior,
                 residual,
                 additional_failures,
+                retirement_panics,
                 error,
             },' \
         '            Err(DriverError::Settlement(_)) => panic!("mutated settlement failure"),'

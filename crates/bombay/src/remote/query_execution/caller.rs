@@ -62,8 +62,7 @@ pub(crate) struct ReadOperation {
 /// Calls the actor exposed as one protocol on one target node.
 ///
 /// It names no identity provider: the application's outbound pool, which owns the mesh session,
-/// signs, sends and verifies every call. A provider failure reaches the caller as a
-/// [`SharedError`](crate::shared_error::SharedError).
+/// signs, sends and verifies every call. A provider failure reaches the caller as a `SharedError`.
 #[derive(Clone)]
 pub struct RemoteCaller {
     mesh: OutboundMesh,

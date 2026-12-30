@@ -88,8 +88,7 @@ pub enum MeshControlError {
 
 /// Cloneable runtime control handle for an application's live mTLS mesh (`B11`).
 ///
-/// Obtained via [`OpenApp::mesh_control`](crate::OpenApp::mesh_control); it stays valid while
-/// the application runs.
+/// Obtained via `OpenApp::mesh_control`; it stays valid while the application runs.
 pub struct MeshControl<Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
 }

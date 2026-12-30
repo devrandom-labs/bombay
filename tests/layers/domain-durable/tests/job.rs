@@ -884,3 +884,82 @@ fn machine_error_display_and_source_report_exact_diagnostics() {
         .expect("JobSettleRefusal::Schedule must expose its JobScheduleError source");
     assert_eq!(source.to_string(), schedule_error.to_string());
 }
+
+#[test]
+fn identity_accessors_and_error_displays_are_exact() {
+    let queue = JobQueueName::new("billing.jobs_v1-a").expect("valid queue name");
+    assert_eq!(queue.as_str(), "billing.jobs_v1-a");
+    assert_eq!(queue.to_string(), "billing.jobs_v1-a");
+    assert_eq!(
+        JobNameError::Empty.to_string(),
+        "a job queue name must not be empty"
+    );
+    assert_eq!(
+        JobNameError::TooLong { actual: 129 }.to_string(),
+        "a job queue name of 129 bytes exceeds 128"
+    );
+    assert_eq!(
+        JobNameError::ForbiddenByte { position: 5 }.to_string(),
+        "a job queue name holds a byte outside `[a-z0-9._-]` at 5"
+    );
+
+    let id = JobId::from_bytes([0xab; 32]);
+    assert_eq!(format!("{id:?}"), format!("JobId({id})"));
+    assert_eq!(EventOrigin::new(b"s".as_slice(), nz(1), 7).index(), 7);
+    assert_eq!(
+        RowOrigin::new(b"t".as_slice(), b"k".as_slice(), nz(2), 9).index(),
+        9
+    );
+    assert_eq!(
+        JobKeyError::Empty.to_string(),
+        "a job key must not be empty"
+    );
+    assert_eq!(
+        JobKeyError::TooLong { actual: 513 }.to_string(),
+        "a job key of 513 bytes exceeds 512"
+    );
+}
+
+#[test]
+fn timings_boundaries_and_error_displays_are_exact() {
+    let retry = RetryPolicy::new(MS, 10 * MS, 2.5, NonZeroU32::MIN).expect("valid policy");
+    assert!((retry.factor() - 2.5).abs() < f32::EPSILON);
+    assert_eq!(
+        RetryPolicyError::ZeroMinDelay.to_string(),
+        "the smallest retry delay must not be zero"
+    );
+    assert_eq!(
+        RetryPolicyError::MinAboveMax {
+            min_delay: 2 * MS,
+            max_delay: MS,
+        }
+        .to_string(),
+        "the smallest retry delay 2ms exceeds the largest 1ms"
+    );
+    assert_eq!(
+        RetryPolicyError::Factor { factor: 0.5 }.to_string(),
+        "the retry factor 0.5 is not a finite number of at least 1"
+    );
+
+    let exact_ms = JobTimings::standard(MS)
+        .expect("1 ms attempt timeout is accepted")
+        .with_retain_settled(Duration::from_secs(120))
+        .expect("120 s retention is accepted");
+    assert_eq!(exact_ms.attempt_timeout(), MS);
+    assert_eq!(exact_ms.retain_settled(), Duration::from_secs(120));
+    assert_eq!(
+        JobTimingsError::BelowOneMillisecond {
+            timing: JobTiming::Lease,
+        }
+        .to_string(),
+        "Lease must be at least one millisecond"
+    );
+    assert_eq!(
+        JobTimingsError::LeaseWithinSkew {
+            lease: 2 * MS,
+            max_clock_skew: MS,
+        }
+        .to_string(),
+        "a lease of 2ms is not longer than twice the clock skew 1ms"
+    );
+}

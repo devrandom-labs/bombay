@@ -5,14 +5,14 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
    |               ^^^^^^^^ the trait `InjectEvent<behavior_actors::protocol::ShutdownRequested, _>` is not implemented for `behavior::User<bombay::MailAddr, u64>`
    |
    = help: the following other types implement trait `InjectEvent<Input, Path>`:
+             `BatcherEvent<Part, Item, Target, ReplyRoute>` implements `InjectEvent<behavior_actors::protocol::PeerStopped<<Target as Protocol>::Addr>, Here>`
+             `BatcherEvent<Part, Item, Target, ReplyRoute>` implements `InjectEvent<behavior_actors::protocol::timer::TimerElapsed<TimerId>, Here>`
              `EventLayer<Owned, Inner>` implements `InjectEvent<Input, behavior::Inside<Path>>`
              `EventLayer<Owned, Inner>` implements `InjectEvent<Owned, Here>`
+             `PubSubEvent<K, P, Sub, Sink>` implements `InjectEvent<behavior_actors::protocol::PeerStopped<<Sub as Protocol>::Addr>, Here>`
+             `PubSubEvent<K, P, Sub, Sink>` implements `InjectEvent<behavior_actors::protocol::established::EstablishedObservation<Sub>, Here>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<Input, behavior::Inside<Path>>`
              `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<InstallShutdownPlan<P>, Here>`
-             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildShutdownRejected, Here>`
-             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ChildStopped<<E as UserEvent>::Addr>, Here>`
-             `ShutdownCoordinatorEvent<E, P>` implements `InjectEvent<behavior_actors::protocol::ShutdownRequested, Here>`
-             `SumEvent<L, R>` implements `InjectEvent<Input, behavior::InLeft<Path>>`
            and $N others
 note: required by a bound in `ApplicationLifecycle::<P, Event>::shutdown`
   --> src/interface.rs

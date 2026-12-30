@@ -238,7 +238,7 @@ impl<Key: Ord> RevocationView<Key> {
     /// Whether no floor was ever raised, so that every key is accepted.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.overflow_floor == AuthorityFloor::OPEN
+        self.entries.is_empty()
     }
 
     /// Whether `key` is revoked for good.

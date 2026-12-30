@@ -475,6 +475,50 @@ fn missing_before_a_session_observe_resets_to_starts_at_its_first_sequence() {
 }
 
 #[test]
+fn displaced_volatile_session_tracks_its_own_gap_resumes_in_order_and_retires_when_replaced() {
+    let mut tracker = TopicProvenanceTracker::new(TopicProvenanceConfig::standard());
+    let rt1 = publisher(NODE_A, "orders", "rt-1");
+    let rt2 = publisher(NODE_A, "orders", "rt-2");
+    let rt3 = publisher(NODE_A, "orders", "rt-3");
+
+    assert_eq!(
+        observe_ok(&mut tracker, &rt1, DiscoveryEpoch::Volatile, 5),
+        TopicSequenceProvenance::Initial { sequence: 5 }
+    );
+    assert_eq!(
+        observe_ok(&mut tracker, &rt2, DiscoveryEpoch::Volatile, 10),
+        TopicSequenceProvenance::SessionReset {
+            previous_runtime: runtime("rt-1"),
+            current_runtime: runtime("rt-2"),
+            sequence: 10,
+        }
+    );
+    assert_eq!(
+        tracker.missing_before(&rt1, DiscoveryEpoch::Volatile, 8),
+        Some(6..8)
+    );
+    assert_eq!(
+        observe_ok(&mut tracker, &rt1, DiscoveryEpoch::Volatile, 6),
+        TopicSequenceProvenance::InOrder
+    );
+    assert_eq!(
+        observe_ok(&mut tracker, &rt3, DiscoveryEpoch::Volatile, 20),
+        TopicSequenceProvenance::SessionReset {
+            previous_runtime: runtime("rt-1"),
+            current_runtime: runtime("rt-3"),
+            sequence: 20,
+        }
+    );
+    assert_eq!(
+        observe_ok(&mut tracker, &rt2, DiscoveryEpoch::Volatile, 11),
+        TopicSequenceProvenance::StaleSession {
+            observed_runtime: runtime("rt-2"),
+            current_runtime: runtime("rt-3"),
+        }
+    );
+}
+
+#[test]
 fn a_session_is_its_coordinates_and_not_the_authority_one_publication_carries() {
     let session = TopicPublicationBinding {
         deployment: DeploymentId::try_from(Box::from("prod")).expect("valid deployment"),

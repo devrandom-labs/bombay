@@ -786,10 +786,9 @@ impl ShutdownReport {
     /// Otherwise [`ShutdownStanding::RecoveredSupervisionFailuresOnly`] when an actor row
     /// contained a failure of its own subtree, and [`ShutdownStanding::Clean`] when none did.
     ///
-    /// [`RunningApp::shutdown`](crate::RunningApp::shutdown) succeeds only on
-    /// [`ShutdownStanding::Clean`]. Shutdown after an operating-system signal, such as
-    /// [`RunningApp::run_until_shutdown_signal`](crate::RunningApp::run_until_shutdown_signal),
-    /// also accepts [`ShutdownStanding::RecoveredSupervisionFailuresOnly`].
+    /// `RunningApp::shutdown` succeeds only on [`ShutdownStanding::Clean`]. Shutdown after
+    /// an operating-system signal, such as `RunningApp::run_until_shutdown_signal`, also
+    /// accepts [`ShutdownStanding::RecoveredSupervisionFailuresOnly`].
     #[must_use]
     pub fn standing(&self) -> ShutdownStanding {
         if self.store != StoreStanding::Sound

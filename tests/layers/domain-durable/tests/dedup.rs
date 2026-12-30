@@ -558,3 +558,50 @@ proptest! {
         prop_assert_eq!(ordinary / 2, value / 2);
     }
 }
+
+#[test]
+fn ordinary_command_id_and_deduplication_fence_recheck_enforce_tag_and_horizon() {
+    for even in [2_u128, 6_u128] {
+        let id = command_id(FIRST, even);
+        let ordinary = OrdinaryCommandId::try_from(id).expect("even discriminator is ordinary");
+        assert_eq!(ordinary.get(), id);
+    }
+    for odd in [1_u128, 3_u128] {
+        let id = command_id(FIRST, odd);
+        let reserved = OrdinaryCommandId::try_from(id).expect_err("odd bit is reserved for jobs");
+        assert_eq!(reserved.id(), id);
+    }
+
+    let window = DeduplicationWindow::new(SCOPE, FIRST, None).expect("initial horizon");
+    let fence = fresh(window.classify(
+        &KEY,
+        b"ab",
+        DeduplicationLookup::<StoredAnswer>::Missing(KEY),
+    ));
+    assert_eq!(
+        fence.check(&window, DeduplicationLookup::<StoredAnswer>::Missing(KEY)),
+        Ok(())
+    );
+    assert_eq!(
+        fence.check_scoped(&window, DeduplicationLookup::<StoredAnswer>::Missing(KEY)),
+        Ok(())
+    );
+    let expired = window.advance(FIRST, Some(FIRST)).expect("expire first");
+    assert_eq!(
+        fence.check(&expired, DeduplicationLookup::<StoredAnswer>::Missing(KEY)),
+        Err(DeduplicationStop::RetentionExpired {
+            through: FIRST,
+            recorded: None,
+        })
+    );
+    let scoped = fence
+        .check_scoped(&expired, DeduplicationLookup::<StoredAnswer>::Missing(KEY))
+        .expect_err("expired horizon refuses recheck");
+    assert_eq!(
+        scoped.stop(),
+        &DeduplicationStop::RetentionExpired {
+            through: FIRST,
+            recorded: None,
+        }
+    );
+}
