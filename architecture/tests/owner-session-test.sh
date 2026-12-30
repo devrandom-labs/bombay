@@ -134,6 +134,10 @@ FIXTURE_MV=$(command -v mv)
 FIXTURE_NOHUP=$(command -v nohup)
 FIXTURE_DATE=$(command -v date)
 FIXTURE_SLEEP=$(command -v sleep)
+set_clock() {
+  printf '%s\n' "$1" > "$fixture/clock.next.$$"
+  "$FIXTURE_MV" -f "$fixture/clock.next.$$" "$fixture/clock"
+}
 for name in timeout gtimeout; do ln -s unexpected "$fixture/bin/$name"; done
 export FIXTURE_FLOCK
 FIXTURE_FLOCK=$(command -v flock || true)
@@ -249,7 +253,11 @@ case "${CLAUDE_TEST_MODE:-agy}" in
   expired) echo 'The sign-in window ends soon.' ;;
   signin) echo 'Not logged in. Please run /login.' >&2; exit 1 ;;
   long) printf '%.0sX' {1..220}; printf '\n\t\n' ;;
-  elapsed) echo 1795168930 > "$FIXTURE/clock"; echo measured ;;
+  elapsed)
+    printf '1795168930\n' > "$FIXTURE/clock.next.$$"
+    "$FIXTURE_MV" -f "$FIXTURE/clock.next.$$" "$FIXTURE/clock"
+    echo measured
+    ;;
   hold|timeout|deaf)
     # No handler: bash can lose a trapped signal that arrives just before `read`.
     # An ignored signal has no handler to lose.
@@ -522,7 +530,7 @@ stale_lock() {
   printf '%s\n' "${2:-Fri Nov 20 10:00:00 2026}" > "$state/owner.lock/started"
 }
 stale_lock 999999999
-echo 1795168800 > "$fixture/clock"
+set_clock 1795168800
 # Stale talk is taken over. Check has /dev/null, even if given input.
 invoke 0 "$BASH" "$session" check <<< 'must not reach Claude'
 expect '' "$actual"
@@ -639,7 +647,7 @@ for ((index = 1; index <= 51; index++)); do
   printf -v name '20200101-0000%02d' "$index"
   touch "$state/owner-checks/$name.log"
 done
-echo 1795168800 > "$fixture/clock"
+set_clock 1795168800
 export CLAUDE_TEST_MODE=elapsed
 invoke 0 "$BASH" "$session" check
 expect_history ok measured 2
@@ -713,7 +721,7 @@ wait "$impostor"
 rm "$fixture/loop-impostor.parent"
 
 export CLAUDE_TEST_MODE=fail OWNER_CHECK_SECONDS=2 OWNER_POLL_SECONDS=1
-echo 1795168800 > "$fixture/clock"
+set_clock 1795168800
 sleep_mark=$(awk 'END {print NR}' "$fixture/sleeps")
 start_count=$(awk 'END {print NR}' "$state/owner.history")
 invoke 0 "$BASH" "$session" loop start
@@ -734,7 +742,7 @@ saw_sleep() {
   tail -n "+$((sleep_mark + 1))" "$fixture/sleeps" | grep -Fxq "$1"
 }
 await saw_sleep 1
-echo 1795168811 > "$fixture/clock"
+set_clock 1795168811
 await history_count "$((start_count + 2))"
 expect 1795168812 "$(cat "$state/owner-loop.next")"
 next=$("$FIXTURE_DATE" -d @1795168812 '+%Y-%m-%d %H:%M:%S' 2>/dev/null ||
@@ -743,11 +751,11 @@ expect "$(printf '%s\n' "owner loop is running (process $loop)" "next check: $ne
   "$("$BASH" "$other_session" loop status)"
 expect "$(printf '%s\n' "owner loop is running (process $loop)" "next check: $next")" \
   "$(HARNESS_OWNER_REPORT="$fixture/measure.report" "$BASH" "$other_session" loop status)"
-echo 1795168800 > "$fixture/clock"
+set_clock 1795168800
 next_is_reset() { [ "$(cat "$state/owner-loop.next")" = 1795168802 ]; }
 await next_is_reset
 [ "$(awk 'END { print NR }' "$state/owner.history")" = "$((start_count + 2))" ]
-echo 1795168802 > "$fixture/clock"
+set_clock 1795168802
 await history_count "$((start_count + 3))"
 expect 1795168804 "$(cat "$state/owner-loop.next")"
 expect 'owner loop stopped' "$("$BASH" "$other_session" loop stop)"
@@ -900,13 +908,13 @@ HARNESS_OWNER_CLI=claude CLAUDE_TEST_MODE=marked invoke 0 "$BASH" "$session" che
 expect_history ok 'owner check ok: 8 tools passed'
 
 cutover=1796515200 # 2026-12-06 00:00 UTC
-printf '%s\n' "$((cutover - 1))" > "$fixture/clock"
+set_clock "$((cutover - 1))"
 HARNESS_OWNER_CLI=auto invoke 0 "$BASH" "$session" check
 expect_history ok 'Claude check output'
 expect "$saved_agy" "$(cat "$fixture/agy-args")"
 [ ! -e "$state/owner-agy.last" ]
 
-printf '%s\n' "$cutover" > "$fixture/clock"
+set_clock "$cutover"
 HARNESS_OWNER_CLI=auto FIXTURE_NO_AGY=1 invoke 0 "$BASH" "$session" check
 expect 'owner: agy is not on PATH; using Claude' "$actual"
 expect_history ok 'Claude check output'
@@ -931,11 +939,11 @@ grep -Fxq 'owner: runner agy' "$state"/owner-checks/*.log
 
 # A restarted check still spends the same slot, even with a failed attempt on
 # record. Use Claude until the entire rolling interval has elapsed.
-printf '%s\n' "$((cutover + 86399))" > "$fixture/clock"
+set_clock "$((cutover + 86399))"
 HARNESS_OWNER_CLI=auto CLAUDE_TEST_MODE=quota invoke 0 "$BASH" "$other_session" check
 expect_history ok 'Claude check output'
 expect "$cutover" "$(cat "$state/owner-agy.last")"
-printf '%s\n' "$((cutover + 86400))" > "$fixture/clock"
+set_clock "$((cutover + 86400))"
 rm -f "$fixture/claude-ready"
 sleep_mark=$(awk 'END { print NR }' "$fixture/sleeps")
 HARNESS_OWNER_CLI=auto CLAUDE_TEST_MODE=hold OWNER_CHECK_MINUTES=15.01 \
@@ -1074,7 +1082,7 @@ for runner in agy claude; do
 done
 
 start_count=$(awk 'END { print NR }' "$state/owner.history")
-printf '%s\n' "$cutover" > "$fixture/clock"
+set_clock "$cutover"
 HARNESS_OWNER_CLI=agy invoke 0 "$BASH" "$session" loop start
 loop=$(cat "$state/owner-loop.pid")
 await history_count "$((start_count + 1))"
@@ -1112,7 +1120,7 @@ await fixture_dead "$loop"
 # that goes on, and never while a loop lives that still has to end by it.
 controls_file=$state/run.controls
 window_now=$((cutover + 200000))
-printf '%s\n' "$window_now" > "$fixture/clock"
+set_clock "$window_now"
 runs() { awk 'END { print NR }' "$fixture/claude-lock-kinds"; }
 # Holds the provider until the watchdog of <seconds> sleeps.
 watched_check() { # seconds
@@ -1253,12 +1261,12 @@ rm "$fixture/bin/cat" "$fixture/controls-reads" "$fixture/loop-locked" "$fixture
 mv "$fixture/bin/date" "$fixture/bin/fixture-date"
 fixture_stub date <<'STUB'
 now=$("$FIXTURE/bin/fixture-date" "$@") || exit
-if [ -e "$FIXTURE/due" ] && [ "$now" = "$("$FIXTURE_CAT" "$FIXTURE/due")" ]; then : > "$FIXTURE/due-seen"; fi
+if [ -s "$FIXTURE/due" ] && [ "$now" = "$("$FIXTURE_CAT" "$FIXTURE/due")" ]; then : > "$FIXTURE/due-seen"; fi
 printf '%s\n' "$now"
 STUB
 fixture_stub cat <<'STUB'
 case "$*" in *run.controls)
-  if [ -e "$FIXTURE/due-seen" ] && [ -e "$FIXTURE/next-clock" ]; then "$FIXTURE_MV" "$FIXTURE/next-clock" "$FIXTURE/clock"; fi ;;
+  if [ -e "$FIXTURE/due-seen" ] && [ -s "$FIXTURE/next-clock" ]; then "$FIXTURE_MV" -f "$FIXTURE/next-clock" "$FIXTURE/clock"; fi ;;
 esac
 exec "$FIXTURE_CAT" "$@"
 STUB
@@ -1278,9 +1286,11 @@ await test ! -e "$state/owner.lock"
 holder=$!
 echo "$holder" > "$fixture/holder.parent"
 await test -e "$fixture/loop-locked"
-echo "$((window_now + 300))" > "$fixture/next-clock"
-echo "$((window_now + 5))" > "$fixture/due"
-echo "$((window_now + 5))" > "$fixture/clock"
+printf '%s\n' "$((window_now + 300))" > "$fixture/next-clock.tmp"
+"$FIXTURE_MV" -f "$fixture/next-clock.tmp" "$fixture/next-clock"
+printf '%s\n' "$((window_now + 5))" > "$fixture/due.tmp"
+"$FIXTURE_MV" -f "$fixture/due.tmp" "$fixture/due"
+set_clock "$((window_now + 5))"
 await history_count "$((start_count + 2))"
 expect "$(history_line skipped 'owner: the time window ends; no check starts')" "$(sed -n "$((start_count + 2))p" "$state/owner.history")"
 await fixture_dead "$loop"
@@ -1290,7 +1300,7 @@ ends 'the holder of the lock of the loop' "$holder"
 wait "$holder"
 mv "$fixture/bin/fixture-date" "$fixture/bin/date"
 rm "$fixture/bin/cat" "$fixture/due" "$fixture/due-seen" "$fixture/loop-locked" "$fixture/holder.parent"
-printf '%s\n' "$window_now" > "$fixture/clock"
+set_clock "$window_now"
 # The next cases count from here.
 window_runs=$(($(runs) - 2))
 
@@ -1316,7 +1326,7 @@ loop=$(cat "$state/owner-loop.pid")
 await history_count "$((start_count + 1))"
 await test ! -e "$state/owner.lock"
 expect "$((window_runs + 3))" "$(runs)"
-echo "$((window_now + 5))" > "$fixture/clock"
+set_clock "$((window_now + 5))"
 await history_count "$((start_count + 2))"
 await test ! -e "$state/owner.lock"
 expect_history skipped 'owner: the time window ends; no check starts'
@@ -1379,7 +1389,7 @@ expect_history ok 'owner check (0-token bash, disk below floor): check: measure 
 expect "$runs_before" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
 
 # When actionable report state changes on a healthy disk, on-change runs one LLM check.
-printf '%s\n' "$((cutover - 1))" > "$fixture/clock"
+set_clock "$((cutover - 1))"
 cat > "$checkout/architecture/owner/check.sh" <<'HEALTHY_CHANGE'
 printf '== main ==\ncheck: main is at 2251f6ad\n== measure ==\nwindow: 2026-12-07 06:36 to 2026-12-07 08:36 (2 hours)\n'
 printf '== board ==\nPhase 1 task cards Merged: 75 of 100\n'
@@ -1432,7 +1442,7 @@ expect "$((runs_before + 2))" "$(awk 'END { print NR }' "$fixture/claude-lock-ki
 # a read-only target makes Bash write there. The check keeps such a line out of
 # its output and beside its log.
 sealed_check() { # clock
-  printf '%s\n' "$1" > "$fixture/clock"
+  set_clock "$1"
   sealed=$("$FIXTURE_DATE" -d "@$1" '+%Y%m%d-%H%M%S' 2>/dev/null ||
     "$FIXTURE_DATE" -r "$1" '+%Y%m%d-%H%M%S')
   sealed=$state/owner-checks/$sealed
@@ -1577,7 +1587,7 @@ pinned_check() { # pin, HARNESS_OWNER_CLI, wanted output, then settings
     "$BASH" "$session" check > /dev/null 2>&1 || { echo "owner-session-test: pinned check $* failed"; exit 1; }
   expect_history ok "$3"
 }
-printf '%s\n' "$cutover" > "$fixture/clock"
+set_clock "$cutover"
 for mode in on-change auto claude; do
   pinned_check claude "$mode" 'Claude check output' FIXTURE_NO_AGY=1
   expect "$state/pin-bin/claude/agy" "$(cat "$fixture/other-cli")"
@@ -1593,7 +1603,7 @@ pinned_check agy claude "owner check (0-token bash, pinned to agy): $whole" FIXT
 pinned_check agy on-change "owner check (0-token bash, pinned to agy): $whole" OWNER_PERMISSION_MODE=acceptEdits FIXTURE_NO_CLAUDE=1
 pinned_check agy auto "owner check (0-token bash, pinned to agy): $whole" OWNER_PERMISSION_MODE=acceptEdits FIXTURE_NO_CLAUDE=1
 pinned_check agy on-change "owner check (0-token bash, pinned to agy): $whole" HARNESS_AGY_DAILY_LIMIT=0 FIXTURE_NO_CLAUDE=1
-printf '%s\n' "$((cutover - 1))" > "$fixture/clock"
+set_clock "$((cutover - 1))"
 pinned_check agy auto "owner check (0-token bash, pinned to agy): $whole" FIXTURE_NO_CLAUDE=1
 # The pinned program has to exist.
 echo provider=agy > "$controls_file"
