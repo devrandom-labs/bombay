@@ -208,17 +208,27 @@ neutralize_quoted_seps() {
         c = substr(s, i, 1)
         if (q == sq) {
           if (c == sq) { q = ""; out = out c }
+          else if (c == "\n") { out = out " " }
           else if (c == ";" || c == "|" || c == "&") { out = out "_" }
           else { out = out c }
         } else if (q == "\"") {
-          if (esc) { esc = 0; out = out c }
-          else if (c == "\\") { esc = 1; out = out c }
+          if (esc) {
+            esc = 0
+            if (c == "\n") { out = substr(out, 1, length(out) - 1) " " }
+            else if (c == ";" || c == "|" || c == "&") { out = out "_" }
+            else { out = out c }
+          } else if (c == "\\") { esc = 1; out = out c }
           else if (c == "\"") { q = ""; out = out c }
+          else if (c == "\n") { out = out " " }
           else if (c == ";" || c == "|" || c == "&") { out = out "_" }
           else { out = out c }
         } else {
-          if (esc) { esc = 0; out = out c }
-          else if (c == "\\") { esc = 1; out = out c }
+          if (esc) {
+            esc = 0
+            if (c == "\n") { out = substr(out, 1, length(out) - 1) " " }
+            else if (c == ";" || c == "|" || c == "&") { out = out "_" }
+            else { out = out c }
+          } else if (c == "\\") { esc = 1; out = out c }
           else if (c == sq || c == "\"") { q = c; out = out c }
           else { out = out c }
         }
@@ -230,7 +240,7 @@ neutralize_quoted_seps() {
 
 sed_has_inplace_flag() {
   local sep='[;|&()/"'\''`[:space:]]'
-  grep -Eq "(^|${sep})sed[[:space:]]([^;|&]*[[:space:]])?(-[A-Za-z0-9]*i[^[:space:];|&]*|--in-place(=[^[:space:];|&]*)?)(${sep}|$)" <<< "$1"
+  grep -Eq "(^|${sep})sed[[:space:]]([^;|&]*([[:space:]]|['\"]))?(-[A-Za-z0-9]*i[^[:space:];|&]*|--in-place(=[^[:space:];|&]*)?)(${sep}|$)" <<< "$1"
 }
 
 cmd_looks_mutating() {
@@ -238,18 +248,20 @@ cmd_looks_mutating() {
   stripped=$(strip_safe_redirections "$1")
   neutralized=$(neutralize_quoted_seps "$stripped")
   grep -Eq "(^|${sep})(rm|mv|cp|ln|touch|truncate|tee|dd|chmod|chown|install|patch|perl|python[0-9.]*|ruby)[[:space:]]" <<< "$stripped" ||
+    grep -Eq "(^|${sep})(rm|mv|cp|ln|touch|truncate|tee|dd|chmod|chown|install|patch|perl|python[0-9.]*|ruby)[[:space:]]" <<< "$neutralized" ||
     sed_has_inplace_flag "$stripped" ||
     sed_has_inplace_flag "$neutralized" ||
     grep -Eq "(^|${sep})find[[:space:]][^;|&]*[[:space:]]-delete(${sep}|$)" <<< "$stripped" ||
     grep -Eq "(^|${sep})find[[:space:]][^;|&]*[[:space:]]-delete(${sep}|$)" <<< "$neutralized" ||
     grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+(checkout|restore|reset|clean|apply|am|mv|rm|stash)(${sep}|$)" <<< "$stripped" ||
+    grep -Eq "(^|${sep})git([[:space:]]+-C[[:space:]]+[^[:space:]]+)*[[:space:]]+(checkout|restore|reset|clean|apply|am|mv|rm|stash)(${sep}|$)" <<< "$neutralized" ||
     grep -Eq '(^|[^-=])>>?' <<< "$stripped"
 }
 
 scan_segment_is_recursive_or_git_content() {
   local sep='[;|&()/"'\''`[:space:]]'
   grep -Eq "(^|${sep})(rg|ag|ack)[[:space:]]" <<< "$1" ||
-    grep -Eq "(^|${sep})grep[[:space:]]([^;|&]*[[:space:]])?(-[A-Za-z0-9]*[rR][A-Za-z0-9]*|--(dereference-)?recursive)(${sep}|$)" <<< "$1" ||
+    grep -Eq "(^|${sep})grep[[:space:]]([^;|&]*([[:space:]]|['\"]))?(-[A-Za-z0-9]*[rR][^[:space:];|&]*|--(dereference-)?recursive|--directories=recurse|-d[[:space:]]*['\"]?recurse)(${sep}|$)" <<< "$1" ||
     grep -Eq "(^|${sep})git([[:space:]]+(-C[[:space:]]+[^[:space:]]+|--no-pager))*[[:space:]]+(grep|show)([[:space:];|&\"'\''\`)]|$)" <<< "$1" ||
     grep -Eq "(^|${sep})git([[:space:]]+(-C[[:space:]]+[^[:space:]]+|--no-pager))*[[:space:]]+log[[:space:]][^;|&]*(-p|--patch)([[:space:];|&\"'\''\`)]|$)" <<< "$1"
 }
