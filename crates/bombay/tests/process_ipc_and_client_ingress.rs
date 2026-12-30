@@ -1467,16 +1467,22 @@ mod ipc_and_ingress {
         let own_uid = unsafe { libc::geteuid() };
         let directory = PrivateDirectory::create("b17-peer");
         let path = directory.path.join("s");
-        for (peer_policy, expected_calls) in [
+        for (case_label, peer_policy, expected_calls) in [
             (
+                "unlisted_uid",
                 PeerCredentialPolicy::AllowExplicitUids(Arc::from([u32::MAX - 1])),
                 0,
             ),
             (
+                "explicit_with_own_uid",
                 PeerCredentialPolicy::AllowExplicitUids(Arc::from([u32::MAX - 1, own_uid])),
                 1,
             ),
-            (PeerCredentialPolicy::SameEffectiveUid, 1),
+            (
+                "same_effective_uid",
+                PeerCredentialPolicy::SameEffectiveUid,
+                1,
+            ),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let counted = Arc::clone(&calls);
@@ -1487,12 +1493,12 @@ mod ipc_and_ingress {
                 },
             ));
             let mut endpoint = directory.endpoint("s");
-            endpoint.policy.peer_policy = peer_policy.clone();
+            endpoint.policy.peer_policy = peer_policy;
             let serving =
                 IpcServing::start(LocalIpcEndpoint::UnixDomainSocket(endpoint), router).await;
             let answer = ping(connect(&path).await).await;
             if expected_calls == 0 {
-                assert_eq!(answer, "", "{peer_policy:?} must not answer");
+                assert_eq!(answer, "", "{case_label} must not answer");
             } else {
                 assert_pong(&answer);
             }
@@ -1500,7 +1506,7 @@ mod ipc_and_ingress {
             assert_eq!(
                 calls.load(Ordering::Acquire),
                 expected_calls,
-                "{peer_policy:?}"
+                "{case_label}"
             );
         }
     }

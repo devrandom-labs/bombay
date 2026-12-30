@@ -156,39 +156,28 @@ impl Drop for AllocTagScope {
     }
 }
 
-const fn pad_for(layout: Layout) -> usize {
-    if layout.align() > 16 {
-        layout.align()
-    } else {
-        16
-    }
-}
-
 const TAG_BYTES: usize = size_of::<usize>();
 
-// SAFETY: Every pointer returned by `alloc` / `alloc_zeroed` / `realloc` is offset by
-// `pad = layout.align().max(16)` (a power of two >= 16 and >= `layout.align()`), keeping
-// the `TAG_BYTES` header at `user_ptr - TAG_BYTES` disjoint from the caller's bytes.
+// SAFETY: Every pointer returned by `alloc` / `alloc_zeroed` / `realloc` allocates
+// `layout.size() + TAG_BYTES` bytes at `layout.align()` and stores the 1-byte-aligned
+// `[u8; TAG_BYTES]` trailer at `ptr.add(layout.size())`, avoiding negative pointer offsets.
 unsafe impl GlobalAlloc for TaggedSystemAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pad = pad_for(layout);
-        let Some(total) = pad.checked_add(layout.size()) else {
+        let Some(total) = layout.size().checked_add(TAG_BYTES) else {
             return core::ptr::null_mut();
         };
-        let Ok(padded) = Layout::from_size_align(total, pad) else {
+        let Ok(padded) = Layout::from_size_align(total, layout.align()) else {
             return core::ptr::null_mut();
         };
-        // SAFETY: `padded` has non-zero size (`pad >= 16`).
-        let base = unsafe { System.alloc(padded) };
-        if base.is_null() {
-            return base;
+        // SAFETY: `padded` has non-zero size (`total >= TAG_BYTES > 0`).
+        let user = unsafe { System.alloc(padded) };
+        if user.is_null() {
+            return user;
         }
         let tag = CURRENT_ALLOC_TAG.try_with(Cell::get).unwrap_or(0);
-        // SAFETY: `base` points to `total >= pad >= 16` allocated bytes aligned to `pad >= 16`.
-        let user = unsafe { base.add(pad) };
-        // SAFETY: `user.sub(TAG_BYTES)` lies inside the `pad` header with alignment-1 byte array write.
+        // SAFETY: `user.add(layout.size())` lies inside the `TAG_BYTES` trailer with 1-byte alignment.
         unsafe {
-            user.sub(TAG_BYTES)
+            user.add(layout.size())
                 .cast::<[u8; TAG_BYTES]>()
                 .write(tag.to_ne_bytes());
         }
@@ -199,24 +188,21 @@ unsafe impl GlobalAlloc for TaggedSystemAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pad = pad_for(layout);
-        let Some(total) = pad.checked_add(layout.size()) else {
+        let Some(total) = layout.size().checked_add(TAG_BYTES) else {
             return core::ptr::null_mut();
         };
-        let Ok(padded) = Layout::from_size_align(total, pad) else {
+        let Ok(padded) = Layout::from_size_align(total, layout.align()) else {
             return core::ptr::null_mut();
         };
-        // SAFETY: `padded` has non-zero size (`pad >= 16`).
-        let base = unsafe { System.alloc_zeroed(padded) };
-        if base.is_null() {
-            return base;
+        // SAFETY: `padded` has non-zero size (`total >= TAG_BYTES > 0`).
+        let user = unsafe { System.alloc_zeroed(padded) };
+        if user.is_null() {
+            return user;
         }
         let tag = CURRENT_ALLOC_TAG.try_with(Cell::get).unwrap_or(0);
-        // SAFETY: `base` points to `total >= pad >= 16` zeroed bytes.
-        let user = unsafe { base.add(pad) };
-        // SAFETY: `user.sub(TAG_BYTES)` lies inside the `pad` header.
+        // SAFETY: `user.add(layout.size())` lies inside the `TAG_BYTES` trailer.
         unsafe {
-            user.sub(TAG_BYTES)
+            user.add(layout.size())
                 .cast::<[u8; TAG_BYTES]>()
                 .write(tag.to_ne_bytes());
         }
@@ -227,47 +213,57 @@ unsafe impl GlobalAlloc for TaggedSystemAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let pad = pad_for(layout);
-        let Some(total) = pad.checked_add(layout.size()) else {
+        let Some(total) = layout.size().checked_add(TAG_BYTES) else {
             return;
         };
-        let Ok(padded) = Layout::from_size_align(total, pad) else {
+        let Ok(padded) = Layout::from_size_align(total, layout.align()) else {
             return;
         };
-        // SAFETY: `ptr` was returned by `TaggedSystemAlloc` with `TAG_BYTES` at `ptr - TAG_BYTES`.
-        let tag =
-            usize::from_ne_bytes(unsafe { ptr.sub(TAG_BYTES).cast::<[u8; TAG_BYTES]>().read() });
+        // SAFETY: `ptr` was returned by `TaggedSystemAlloc` with `TAG_BYTES` at `ptr + layout.size()`.
+        let tag = usize::from_ne_bytes(unsafe {
+            ptr.add(layout.size()).cast::<[u8; TAG_BYTES]>().read()
+        });
         if let Ok(bytes) = isize::try_from(layout.size()) {
             self.record_delta(tag, -bytes);
         }
-        // SAFETY: `ptr.sub(pad)` is the original `System` base pointer for `padded`.
-        unsafe { System.dealloc(ptr.sub(pad), padded) };
+        // SAFETY: `ptr` is the original `System` base pointer for `padded`.
+        unsafe { System.dealloc(ptr, padded) };
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let pad = pad_for(layout);
-        let (Some(old_total), Some(new_total)) =
-            (pad.checked_add(layout.size()), pad.checked_add(new_size))
-        else {
+        let (Some(old_total), Some(new_total)) = (
+            layout.size().checked_add(TAG_BYTES),
+            new_size.checked_add(TAG_BYTES),
+        ) else {
             return core::ptr::null_mut();
         };
-        let Ok(padded) = Layout::from_size_align(old_total, pad) else {
+        let (Ok(padded), Ok(_)) = (
+            Layout::from_size_align(old_total, layout.align()),
+            Layout::from_size_align(new_total, layout.align()),
+        ) else {
             return core::ptr::null_mut();
         };
-        // SAFETY: `ptr - TAG_BYTES` holds the original allocation's tag bytes.
-        let tag =
-            usize::from_ne_bytes(unsafe { ptr.sub(TAG_BYTES).cast::<[u8; TAG_BYTES]>().read() });
-        // SAFETY: `ptr.sub(pad)` is the original base pointer and `new_total >= 16`.
-        let moved_base = unsafe { System.realloc(ptr.sub(pad), padded, new_total) };
-        if moved_base.is_null() {
-            return moved_base;
+        // SAFETY: `ptr + layout.size()` holds the original allocation's tag trailer before resize.
+        let tag = usize::from_ne_bytes(unsafe {
+            ptr.add(layout.size()).cast::<[u8; TAG_BYTES]>().read()
+        });
+        // SAFETY: `ptr` is the original base pointer and `new_total >= TAG_BYTES > 0`.
+        let moved = unsafe { System.realloc(ptr, padded, new_total) };
+        if moved.is_null() {
+            return moved;
+        }
+        // SAFETY: `moved + new_size` lies inside the resized `[0 .. new_size + TAG_BYTES)` block.
+        unsafe {
+            moved
+                .add(new_size)
+                .cast::<[u8; TAG_BYTES]>()
+                .write(tag.to_ne_bytes());
         }
         if let (Ok(old_b), Ok(new_b)) = (isize::try_from(layout.size()), isize::try_from(new_size))
         {
             self.record_delta(tag, new_b - old_b);
         }
-        // SAFETY: `moved_base` has `new_total >= pad` bytes, preserving the header bytes.
-        unsafe { moved_base.add(pad) }
+        moved
     }
 }
 

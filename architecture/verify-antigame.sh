@@ -113,48 +113,228 @@ fi
 check_theatrical_file() {
   local f=$1
   [ -f "$f" ] || return 0
-  python3 - "$f" <<'PY'
-import re, sys
-path = sys.argv[1]
-src = open(path, encoding="utf-8", errors="ignore").read()
-attr_re = re.compile(r'#\[(?:tokio::|bombay::)?test[^\]]*\]\s*(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*(?:->\s*[^{]+)?\{', re.M)
-bad = []
-for m in attr_re.finditer(src):
-    name = m.group(1)
-    i = m.end() - 1
-    depth = 0
-    end = len(src)
-    in_str = False
-    esc = False
-    for j in range(i, len(src)):
-        ch = src[j]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == '\\':
-                esc = True
-            elif ch == '"':
-                in_str = False
+  awk -v path="$f" -v sq="'" '
+    { src = src $0 "\n" }
+    END {
+      n = length(src)
+      clean = ""
+      i = 1
+      while (i <= n) {
+        ch = substr(src, i, 1)
+        ch2 = (i < n) ? substr(src, i + 1, 1) : ""
+
+        # Line comment
+        if (ch == "/" && ch2 == "/") {
+          i += 2
+          while (i <= n && substr(src, i, 1) != "\n") i++
+          continue
+        }
+
+        # Nested block comment
+        if (ch == "/" && ch2 == "*") {
+          cdepth = 1
+          i += 2
+          while (i <= n && cdepth > 0) {
+            c1 = substr(src, i, 1)
+            c2 = (i < n) ? substr(src, i + 1, 1) : ""
+            if (c1 == "/" && c2 == "*") { cdepth++; i += 2 }
+            else if (c1 == "*" && c2 == "/") { cdepth--; i += 2 }
+            else if (c1 == "\n") { clean = clean "\n"; i++ }
+            else { i++ }
+          }
+          if (cdepth != 0) {
+            printf "error[theatrical-test]: %s: unclosed block comment\n", path > "/dev/stderr"
+            exit 1
+          }
+          clean = clean " "
+          continue
+        }
+
+        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        prev = (i > 1) ? substr(src, i - 1, 1) : ""
+        raw_start = 0
+        if ((ch == "r" && prev != sq && prev !~ /[A-Za-z0-9_]/) ||
+            ((ch == "b" || ch == "c") && ch2 == "r" && prev != sq && prev !~ /[A-Za-z0-9_]/)) {
+          k = (ch == "r") ? i + 1 : i + 2
+          hashes = 0
+          while (k <= n && substr(src, k, 1) == "#") { hashes++; k++ }
+          if (k <= n && substr(src, k, 1) == "\"") {
+            raw_start = 1
+            k++
+            closed_raw = 0
+            while (k <= n) {
+              rc = substr(src, k, 1)
+              if (rc == "\n") clean = clean "\n"
+              if (rc == "\"") {
+                ok_h = 1
+                for (h = 1; h <= hashes; h++) {
+                  if (k + h > n || substr(src, k + h, 1) != "#") { ok_h = 0; break }
+                }
+                if (ok_h) {
+                  k += hashes + 1
+                  closed_raw = 1
+                  break
+                }
+              }
+              k++
+            }
+            if (!closed_raw) {
+              printf "error[theatrical-test]: %s: unclosed raw string literal\n", path > "/dev/stderr"
+              exit 1
+            }
+            clean = clean "\"\""
+            i = k
+          }
+        }
+        if (raw_start) continue
+
+        # Normal double-quoted string literal
+        if (ch == "\"") {
+          i++
+          closed_s = 0
+          while (i <= n) {
+            sc = substr(src, i, 1)
+            if (sc == "\\") {
+              if (i + 1 <= n && substr(src, i + 1, 1) == "\n") clean = clean "\n"
+              i += 2
+              continue
+            }
+            if (sc == "\n") clean = clean "\n"
+            if (sc == "\"") { closed_s = 1; i++; break }
+            i++
+          }
+          if (!closed_s) {
+            printf "error[theatrical-test]: %s: unclosed string literal\n", path > "/dev/stderr"
+            exit 1
+          }
+          clean = clean "\"\""
+          continue
+        }
+
+        # Character literal and byte-character literal vs lifetime
+        q_pos = 0
+        if (ch == sq && prev !~ /[A-Za-z0-9_]/) {
+          q_pos = i
+        } else if (ch == "b" && ch2 == sq && prev != sq && prev !~ /[A-Za-z0-9_]/) {
+          q_pos = i + 1
+        }
+        if (q_pos > 0) {
+          q_next = (q_pos < n) ? substr(src, q_pos + 1, 1) : ""
+          if (q_next == "\\") {
+            k = q_pos + 2
+            limit = (q_pos + 14 < n) ? q_pos + 14 : n
+            found_q = 0
+            while (k <= limit) {
+              qc = substr(src, k, 1)
+              if (qc == "\n") break
+              if (qc == sq) { found_q = k; break }
+              k++
+            }
+            if (found_q > 0) {
+              clean = clean sq "a" sq
+              i = found_q + 1
+              continue
+            }
+          } else if (q_pos + 2 <= n && substr(src, q_pos + 2, 1) == sq && q_next != sq && q_next != "\n") {
+            clean = clean sq "a" sq
+            i = q_pos + 3
             continue
-        if ch == '"':
-            in_str = True
-        elif ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                end = j + 1
-                break
-    body = src[i:end]
-    has_weak = bool(re.search(r'assert!\s*\([^;]*\.(is_ok|is_err)\(\)', body))
-    has_strong = bool(re.search(r'\b(prop_)?assert_(eq|ne)!\(|\bmatches!\(|\bassert_cancellation_safe\(|\bassert_linear_budget\(|\bassert_zero_retained\(', body))
-    if has_weak and not has_strong:
-        bad.append(name)
-if bad:
-    for fn_name in bad:
-        print(f"error[theatrical-test]: {path}: fn {fn_name} asserts only is_ok()/is_err() without exact value/variant assertion", file=sys.stderr)
-    sys.exit(1)
-PY
+          }
+        }
+
+        clean = clean ch
+        i++
+      }
+
+      # Pass 2: scan sanitized Rust token stream (including inside proptest! { ... })
+      cn = length(clean)
+      p = 1
+      bad = 0
+      saw_test = 0
+      while (p <= cn) {
+        c = substr(clean, p, 1)
+        if (c ~ /[[:space:]]/) { p++; continue }
+
+        # Attribute #[ ... ]
+        if (c == "#" && p < cn && substr(clean, p + 1, 1) == "[") {
+          bdepth = 1
+          q = p + 2
+          while (q <= cn && bdepth > 0) {
+            bc = substr(clean, q, 1)
+            if (bc == "[") bdepth++
+            else if (bc == "]") bdepth--
+            q++
+          }
+          if (bdepth != 0) {
+            printf "error[theatrical-test]: %s: unclosed attribute bracket\n", path > "/dev/stderr"
+            exit 1
+          }
+          attr_inner = substr(clean, p + 2, (q - 1) - (p + 2))
+          if (attr_inner ~ /(^|[[:space:]]|::)test([[:space:]]*\(|[[:space:]]*$)/) {
+            saw_test = 1
+          }
+          p = q
+          continue
+        }
+
+        if (saw_test) {
+          rest = substr(clean, p)
+          if (match(rest, /^(pub([[:space:]]*\([^)]*\))?[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+[A-Za-z0-9_]+/)) {
+            header = substr(rest, 1, RLENGTH)
+            fn_name = header
+            sub(/.*fn[[:space:]]+/, "", fn_name)
+            p += RLENGTH
+            # Advance past parameters/return type/where-clause to opening `{` of fn body
+            pdepth = 0
+            while (p <= cn) {
+              fc = substr(clean, p, 1)
+              if (fc == "(") pdepth++
+              else if (fc == ")" && pdepth > 0) pdepth--
+              else if (fc == "{" && pdepth == 0) break
+              else if (fc == ";" && pdepth == 0) { break }
+              p++
+            }
+            if (p > cn || substr(clean, p, 1) != "{") {
+              printf "error[theatrical-test]: %s: fn %s missing body brace\n", path, fn_name > "/dev/stderr"
+              exit 1
+            }
+            bstart = p
+            fdepth = 1
+            p++
+            while (p <= cn && fdepth > 0) {
+              fc = substr(clean, p, 1)
+              if (fc == "{") fdepth++
+              else if (fc == "}") fdepth--
+              p++
+            }
+            if (fdepth != 0) {
+              printf "error[theatrical-test]: %s: fn %s has unclosed body brace\n", path, fn_name > "/dev/stderr"
+              exit 1
+            }
+            body = substr(clean, bstart, p - bstart)
+            has_weak = (body ~ /(^|[^A-Za-z0-9_])(prop_|debug_)?assert![[:space:]]*\([^;]*\.(is_ok|is_err)[[:space:]]*\([[:space:]]*\)/)
+            has_strong = (body ~ /(^|[^A-Za-z0-9_])((prop_|debug_)?assert_(eq|ne)!|matches!|assert_(cancellation_safe|linear_budget|zero_retained))[[:space:]]*\(/)
+            if (has_weak && !has_strong) {
+              printf "error[theatrical-test]: %s: fn %s asserts only is_ok()/is_err() without exact value/variant assertion\n", path, fn_name > "/dev/stderr"
+              bad = 1
+            }
+            saw_test = 0
+            continue
+          }
+          saw_test = 0
+        }
+
+        # Advance one token or delimiter
+        rest = substr(clean, p)
+        if (match(rest, /^[A-Za-z0-9_]+/)) {
+          p += RLENGTH
+        } else {
+          p++
+        }
+      }
+      exit bad
+    }
+  ' "$f"
 }
 
 while IFS= read -r tf; do
@@ -169,9 +349,9 @@ while IFS= read -r tf; do
 done <<< "$changed"
 
 # 3. Ban #[mutants::skip] and enforce G5/G6 AST rules.
-if [ -d crates ] && rg -n 'mutants::skip' crates/ >/dev/null 2>&1; then
+if [ -d crates ] && git grep -n --untracked 'mutants::skip' -- crates/ >/dev/null 2>&1; then
   echo "error[mutants-skip-banned]: #[mutants::skip] is forbidden in crates/:" >&2
-  rg -n 'mutants::skip' crates/ >&2
+  git grep -n --untracked 'mutants::skip' -- crates/ >&2
   failed=1
 fi
 
@@ -238,16 +418,11 @@ if (( ${#invert_cmd[@]} > 0 )); then
       git apply --whitespace=nowarn "$backup/tracked.patch"
     fi
     if [ -d "$backup/untracked" ]; then
-      (cd "$backup/untracked" && find . -type f -exec cp --parents {} "$root/" \; 2>/dev/null ||
-        python3 -c 'import os,shutil,sys
-src,dst=sys.argv[1],sys.argv[2]
-for dp,_,fs in os.walk(src):
-    for f in fs:
-        sp=os.path.join(dp,f)
-        rp=os.path.relpath(sp,src)
-        tp=os.path.join(dst,rp)
-        os.makedirs(os.path.dirname(tp),exist_ok=True)
-        shutil.copy2(sp,tp)' "$backup/untracked" "$root")
+      while IFS= read -r -d '' rel_f; do
+        rel_f=${rel_f#./}
+        mkdir -p "$root/$(dirname -- "$rel_f")"
+        cp -p "$backup/untracked/$rel_f" "$root/$rel_f"
+      done < <(cd "$backup/untracked" && find . -type f -print0)
     fi
     rm -rf "$backup"
   }

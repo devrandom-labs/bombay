@@ -162,11 +162,12 @@ fn framed(event: &SerializedEvent, custodian: &SaltyCustodian) -> Vec<u8> {
 }
 
 impl RotatingKeys {
-    fn incept(salt: &[u8; 16]) -> Self {
-        // One salt derives the same keys for both stages.
+    fn generate() -> Self {
+        // One random salt derives the same keys for both stages.
+        let qb64 = Salt::generate().unwrap().primitive().unwrap().to_qb64();
         let [(before, incepted), (mut after, _)] = [(); 2].map(|()| {
             let mut custodian = SaltyCustodian::new(SaltyStretcher::new(
-                Salt::from_raw(salt).unwrap(),
+                Salt::from_qb64(&qb64).unwrap(),
                 Tier::Low,
                 PathConvention::Keripy,
             ));
@@ -908,7 +909,7 @@ async fn a_node_learns_at_startup_what_is_wrong_with_its_grant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transferable_node_keeps_its_identifier_across_a_key_rotation() {
     timeout(BOUND, async {
-        let keys = Arc::new(RotatingKeys::incept(b"bombay-host-0001"));
+        let keys = Arc::new(RotatingKeys::generate());
         let node = keys.node.clone();
         assert!(node.to_qb64().starts_with('E'));
         let identity = Keyed::new(Keys::Rotating(Arc::clone(&keys)), "orders", listening());

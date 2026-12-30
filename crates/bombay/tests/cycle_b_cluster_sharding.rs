@@ -449,16 +449,16 @@ async fn every_node_of_three_reaches_every_entity_at_its_owner() {
         }
         for (position, (_, node)) in nodes.iter().enumerate() {
             // Only the owner has the entities. The others forwarded every call.
-            let account = node.resident(id).await;
+            let balance = node.resident(id).await;
             let ledger = node.ledgers.get(id).state().await;
             if position == shard.served_by {
-                assert_eq!(account.unwrap(), Some(30));
+                assert_eq!(balance.unwrap(), Some(30));
                 assert_eq!(ledger.unwrap(), Total(30));
                 continue;
             }
-            let Err(DurableStateError::Shard(ShardRefusal::NotOwned { owner, .. })) = account
+            let Err(DurableStateError::Shard(ShardRefusal::NotOwned { owner, .. })) = balance
             else {
-                panic!("another node serves {id}: {account:?}");
+                panic!("another node serves {id}: {balance:?}");
             };
             let serving = nodes.get(shard.served_by).map(|(name, _)| *name);
             assert_eq!(owner.as_ref().and_then(|owner| owner.endpoint()), serving);
